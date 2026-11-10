@@ -483,6 +483,11 @@ impl Store {
             }
         }
     }
+
+    /// Rises with every insert, update or delete this connection makes, and not with reads.
+    pub fn revision(&self) -> u64 {
+        self.conn.total_changes()
+    }
 }
 
 /// False for a missing file and for an empty one; any other file has content.
@@ -691,5 +696,26 @@ mod tests {
             })
             .unwrap();
         assert_eq!(created_at, 1001);
+    }
+
+    #[test]
+    fn the_revision_counts_writes_and_not_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eve.db");
+        let mut store = Store::open(&path, 1).unwrap().store;
+        let before = store.revision();
+
+        assert_eq!(store.setting("revision.test").unwrap(), None);
+        assert_eq!(store.setting("revision.test").unwrap(), None);
+        assert_eq!(store.revision(), before);
+
+        store.set_setting("revision.test", "one").unwrap();
+        assert_eq!(store.revision(), before + 1);
+
+        assert_eq!(
+            store.setting("revision.test").unwrap(),
+            Some("one".to_owned())
+        );
+        assert_eq!(store.revision(), before + 1);
     }
 }

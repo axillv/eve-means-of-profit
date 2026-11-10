@@ -90,6 +90,9 @@ pub struct Session {
     jeve: Option<JeveData>,
     structures: StructureNames,
     typed: BTreeMap<i64, String>,
+    stock: Arc<[CharacterAssets]>,
+    sources: BTreeMap<u64, Source>,
+    stock_revision: u64,
 }
 
 impl Session {
@@ -103,6 +106,9 @@ impl Session {
             jeve: None,
             structures: StructureNames::new(),
             typed: BTreeMap::new(),
+            stock: Vec::new().into(),
+            sources: BTreeMap::new(),
+            stock_revision: 0,
         }
     }
 
@@ -145,6 +151,7 @@ impl Session {
             .map(|held| (held.character_id, held))
             .collect();
         self.structures = saved.structures;
+        self.rebuild_stock();
     }
 
     /// Drops everything read for the login and jEve, after a start-up read failed.
@@ -152,10 +159,12 @@ impl Session {
         self.login.clear();
         self.data.clear();
         self.jeve = None;
+        self.rebuild_stock();
     }
 
     pub fn set_jeve(&mut self, jeve: Option<JeveData>) {
         self.jeve = jeve;
+        self.rebuild_stock();
     }
 
     /// Adds a login character, or replaces the one with the same id. Its data and the other
@@ -165,6 +174,7 @@ impl Session {
             Some(held) => *held = character,
             None => self.login.push(character),
         }
+        self.rebuild_stock();
     }
 
     /// Drops one login character and its data. The other characters, the structure names and
@@ -172,6 +182,7 @@ impl Session {
     pub fn remove_character(&mut self, character_id: u64) {
         self.login.retain(|held| held.id != character_id);
         self.data.remove(&character_id);
+        self.rebuild_stock();
     }
 
     pub fn set_structures(&mut self, structures: StructureNames) {
@@ -199,6 +210,7 @@ impl Session {
         // Cannot saturate: the count goes up by one per refresh click, never near u64::MAX.
         *count = count.saturating_add(1);
         self.data.insert(id, data);
+        self.rebuild_stock();
     }
 
     /// The oldest fetch time among the login characters' data, or `None` when none holds any.
@@ -213,18 +225,27 @@ impl Session {
     /// The assets the stock counts, one entry per character, sorted by character id. A login
     /// character's assets come first; a jEve character is used only when the login holds none for it.
     pub fn stock_characters(&self) -> Vec<CharacterAssets> {
-        self.stock()
-            .into_values()
-            .map(|(_, assets)| assets)
-            .collect()
+        self.stock.to_vec()
     }
 
     /// Where a character's assets in the stock come from, or `None` when the stock has none for it.
     pub fn source(&self, character_id: u64) -> Option<Source> {
-        self.stock().get(&character_id).map(|(source, _)| *source)
+        self.sources.get(&character_id).copied()
     }
 
-    fn stock(&self) -> BTreeMap<u64, (Source, CharacterAssets)> {
+    /// The cached stock, one entry per character, sorted by character id. A cheap `Arc` clone.
+    pub fn stock(&self) -> Arc<[CharacterAssets]> {
+        Arc::clone(&self.stock)
+    }
+
+    /// How many times the stock has been rebuilt. Rises by one per mutation, even when the data is
+    /// the same.
+    pub fn stock_revision(&self) -> u64 {
+        self.stock_revision
+    }
+
+    /// Builds the stock from the login data and jEve's profile, then caches it.
+    fn rebuild_stock(&mut self) {
         let mut stock = BTreeMap::new();
         for character in &self.login {
             let assets = self
@@ -245,7 +266,15 @@ impl Session {
                     .or_insert_with(|| (Source::Jeve, held.assets.clone()));
             }
         }
-        stock
+        let assets: Vec<CharacterAssets> =
+            stock.values().map(|(_, assets)| assets.clone()).collect();
+        let sources = stock
+            .into_iter()
+            .map(|(id, (source, _))| (id, source))
+            .collect();
+        self.stock = assets.into();
+        self.sources = sources;
+        self.stock_revision = self.stock_revision.saturating_add(1);
     }
 
     /// The name a place shows: the typed name, EVE's name for a structure, or the game data's name
@@ -287,4 +316,87 @@ fn oldest_of(held: &CharacterData) -> Option<i64> {
 /// Locks the login. A lock poisoned by a panicked job is still used.
 pub fn lock_eve(eve: &Mutex<Box<dyn EveAccess>>) -> std::sync::MutexGuard<'_, Box<dyn EveAccess>> {
     eve.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use mop_core::stock::Asset;
+    use mop_jeve::JeveCharacter;
+
+    const CHARACTER: i64 = 42;
+
+    fn asset(item_id: i64) -> Asset {
+        Asset {
+            item_id,
+            type_id: 34,
+            location_id: 60_003_760,
+            flag: Some("Hangar".to_owned()),
+            quantity: 1,
+            singleton: false,
+        }
+    }
+
+    fn jeve(assets: Vec<Asset>) -> JeveData {
+        JeveData {
+            characters: vec![JeveCharacter {
+                character_id: CHARACTER,
+                name: "Pilot".to_owned(),
+                shown: true,
+                login_expired: false,
+                assets_updated: None,
+                assets: CharacterAssets {
+                    character_id: CHARACTER,
+                    updated: None,
+                    assets,
+                },
+                blueprints: Vec::new(),
+            }],
+            skipped_corporations: 0,
+            orphan_rows: 0,
+            unnamed_rows: 0,
+        }
+    }
+
+    #[test]
+    fn a_new_session_has_an_empty_stock_at_revision_zero() {
+        let session = Session::new(Box::new(NoEve));
+
+        assert_eq!(session.stock_revision(), 0);
+        assert!(session.stock().is_empty());
+    }
+
+    #[test]
+    fn the_stock_is_cached_and_sourced_from_jeve() {
+        let mut session = Session::new(Box::new(NoEve));
+        session.set_jeve(Some(jeve(vec![asset(1)])));
+
+        assert_eq!(session.stock_revision(), 1);
+        assert_eq!(session.stock().len(), 1);
+        assert_eq!(
+            session.source(u64::try_from(CHARACTER).expect("an id that fits")),
+            Some(Source::Jeve)
+        );
+        let first = session.stock();
+        assert!(Arc::ptr_eq(&first, &session.stock()));
+    }
+
+    #[test]
+    fn a_replaced_stock_changes_the_slice_and_stock_characters_copies() {
+        let mut session = Session::new(Box::new(NoEve));
+        session.set_jeve(Some(jeve(vec![asset(1)])));
+        let first = session.stock();
+
+        session.set_jeve(Some(jeve(vec![asset(1), asset(2)])));
+        assert_eq!(session.stock_revision(), 2);
+        let second = session.stock();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second[0].assets.len(), 2);
+
+        let mut characters = session.stock_characters();
+        assert_eq!(characters[0].assets.len(), 2);
+        characters[0].assets.clear();
+        assert_eq!(session.stock()[0].assets.len(), 2);
+    }
 }
