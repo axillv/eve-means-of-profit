@@ -3,9 +3,11 @@
 
 use std::error::Error;
 use std::fmt;
+use std::path::PathBuf;
 
 pub mod download;
 pub mod github;
+pub mod install;
 pub mod release;
 pub mod verify;
 
@@ -83,6 +85,10 @@ pub enum UpdateError {
     BadSignature,
     /// The signature is valid but names a different release.
     WrongRelease(String),
+    /// This copy of the app was not started from a release file, so it cannot update itself.
+    NotARelease,
+    /// The app's folder is not writable, so the program cannot be replaced there.
+    ReadOnlyFolder(PathBuf),
 }
 
 impl fmt::Display for UpdateError {
@@ -120,6 +126,15 @@ impl fmt::Display for UpdateError {
             UpdateError::WrongRelease(comment) => {
                 write!(f, "the signature is for a different file: {comment}")
             }
+            UpdateError::NotARelease => write!(
+                f,
+                "this copy was not started from a release file, so it cannot update itself"
+            ),
+            UpdateError::ReadOnlyFolder(folder) => write!(
+                f,
+                "the app's folder {} cannot be written to: move the app into a folder of your own, then update again",
+                folder.display()
+            ),
         }
     }
 }
