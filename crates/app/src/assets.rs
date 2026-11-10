@@ -53,7 +53,7 @@ pub fn show(_page: &mut AssetsPage, panel: AssetsPanel, ui: &mut Ui, cx: &mut Sh
 /// The empty state both the Places and Assets panels draw, or `None` when they can show their
 /// tables. The two panels read the same stock and game data, so they always agree.
 fn empty_state(cx: &Shared) -> Option<(&'static str, &'static str, Option<Fill>)> {
-    let stock = cx.session.stock_characters();
+    let stock = cx.session.stock();
     if stock.is_empty() {
         if cx.session.characters().is_empty() && cx.session.jeve().is_none() {
             Some((
