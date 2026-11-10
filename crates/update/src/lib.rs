@@ -4,6 +4,7 @@
 use std::error::Error;
 use std::fmt;
 
+pub mod github;
 pub mod release;
 pub mod verify;
 
@@ -61,6 +62,8 @@ impl fmt::Display for Version {
 pub enum UpdateError {
     /// The text is not a stable version number.
     BadVersion(String),
+    /// GitHub could not be asked for the newest release.
+    Fetch(String),
     /// GitHub's release answer lacks a field or has one of the wrong shape.
     BadRelease(String),
     /// The release does not offer the file this build needs.
@@ -81,6 +84,7 @@ impl fmt::Display for UpdateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             UpdateError::BadVersion(text) => write!(f, "not a version number: \"{text}\""),
+            UpdateError::Fetch(message) => write!(f, "could not reach GitHub: {message}"),
             UpdateError::BadRelease(why) => {
                 write!(f, "GitHub's release answer is unreadable: {why}")
             }
