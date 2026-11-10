@@ -442,10 +442,17 @@ fn network(error: impl fmt::Display) -> FetchError {
 mod tests {
     use std::io;
     use std::path::Path;
+    use std::time::Duration;
 
     use tempfile::TempDir;
 
-    use super::{FetchError, discard, remove, short_or_network};
+    use super::{CONNECT_TIMEOUT, DOWNLOAD_TIMEOUT, FetchError, discard, remove, short_or_network};
+
+    #[test]
+    fn the_download_has_fifteen_minutes_and_the_connect_twenty_seconds() {
+        assert_eq!(DOWNLOAD_TIMEOUT, Duration::from_secs(900));
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(20));
+    }
 
     #[test]
     fn only_an_early_end_of_a_body_with_a_known_length_is_truncated() {
