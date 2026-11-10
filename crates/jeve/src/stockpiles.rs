@@ -323,7 +323,7 @@ fn read_multiplier(node: Node, written: &str, notes: &mut Vec<String>) -> Result
             Ok(units)
         }
         None => {
-            notes.push(format!("multiplier {text} is too big; set to 1"));
+            notes.push(format!("multiplier {text} is too big; left out"));
             Ok(1)
         }
     }
@@ -476,10 +476,10 @@ fn resolve(
         Some((count, false)) => count,
         None => {
             entry.notes.includes.push(format!(
-                "includes \"{name}\" {} times is too big; set to 1",
+                "includes \"{name}\" {} times is too big; left out",
                 include.text
             ));
-            1
+            return;
         }
     };
     let Some(owner) = all.get_mut(&id) else {

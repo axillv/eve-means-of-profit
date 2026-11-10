@@ -583,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn a_huge_multiplier_comes_in_at_1_and_is_listed() {
+    fn a_huge_multiplier_is_left_out_and_listed() {
         let xml = one(
             r#"<stockpile name="Ammo" multiplier="5000000000"><item typeid="34" minimum="10"/></stockpile>"#,
         );
@@ -591,26 +591,27 @@ mod tests {
         let result = import(&xml, &[]).expect("import");
 
         assert_eq!(only_stockpile(&result).multiplier, 1);
+        assert_eq!(only_stockpile(&result).targets, vec![target(34, 10, false)]);
         assert_eq!(
             notes(&result),
-            vec![note("Ammo", "multiplier 5000000000 is too big; set to 1")]
+            vec![note("Ammo", "multiplier 5000000000 is too big; left out")]
         );
     }
 
     #[test]
-    fn a_huge_subpile_count_comes_in_at_1_and_is_listed() {
+    fn a_huge_subpile_count_is_left_out_and_listed() {
         let xml = one(
             r#"<stockpile name="Kit"><item typeid="34" minimum="1"/></stockpile><stockpile name="Weekly"><subpile name="Kit" minimum="5000000000"/></stockpile>"#,
         );
 
         let result = import(&xml, &[]).expect("import");
 
-        assert_eq!(result.stockpiles[1].includes, vec![("Kit".to_owned(), 1)]);
+        assert!(result.stockpiles[1].includes.is_empty());
         assert_eq!(
             notes(&result),
             vec![note(
                 "Weekly",
-                "includes \"Kit\" 5000000000 times is too big; set to 1"
+                "includes \"Kit\" 5000000000 times is too big; left out"
             )]
         );
     }
