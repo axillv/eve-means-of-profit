@@ -4,8 +4,9 @@
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::{Result, StoreError};
 
@@ -488,7 +489,11 @@ fn exists_with_content(path: &Path) -> Result<bool> {
 }
 
 fn open_connection(path: &Path) -> Result<Connection> {
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
+    // Ask for the write lock when a transaction starts, so a save that begins after another
+    // connection's save waits for it instead of failing once it has already read.
+    conn.set_transaction_behavior(TransactionBehavior::Immediate);
+    conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "foreign_keys", true)?;
     Ok(conn)
 }
@@ -562,6 +567,10 @@ fn io_error(path: &Path, source: io::Error) -> StoreError {
 mod tests {
     use super::*;
 
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Instant;
+
     #[test]
     fn a_metadata_error_that_is_not_not_found_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -574,5 +583,107 @@ mod tests {
             }
             other => panic!("expected an I/O error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_read_then_write_waits_for_another_connection_s_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eve.db");
+        drop(Store::open(&path, 1).unwrap());
+
+        let (ready, wait) = mpsc::channel();
+        let writer_path = path.clone();
+        let writer = thread::spawn(move || {
+            let conn = open_connection(&writer_path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            ready.send(()).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            conn.execute_batch("COMMIT").unwrap();
+        });
+        wait.recv().unwrap();
+        let started = Instant::now();
+
+        let mut conn = open_connection(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        let created_at: i64 = tx
+            .query_row("SELECT created_at FROM meta WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(created_at, 1);
+        tx.execute("UPDATE meta SET created_at = 1001 WHERE id = 1", [])
+            .unwrap();
+        tx.commit().unwrap();
+        writer.join().unwrap();
+
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "the save did not wait for the other connection"
+        );
+        let created_at: i64 = conn
+            .query_row("SELECT created_at FROM meta WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(created_at, 1001);
+    }
+
+    #[test]
+    fn a_wait_longer_than_five_seconds_still_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eve.db");
+        drop(Store::open(&path, 1).unwrap());
+
+        let (ready, wait) = mpsc::channel();
+        let writer_path = path.clone();
+        let writer = thread::spawn(move || {
+            let conn = open_connection(&writer_path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            ready.send(()).unwrap();
+            thread::sleep(Duration::from_secs(6));
+            conn.execute_batch("COMMIT").unwrap();
+        });
+        wait.recv().unwrap();
+        let started = Instant::now();
+
+        let mut conn = open_connection(&path).unwrap();
+        let error = match conn.transaction() {
+            Ok(tx) => {
+                drop(tx);
+                panic!("expected the save to fail after the busy timeout");
+            }
+            Err(err) => err,
+        };
+        let waited = started.elapsed();
+        assert!(
+            error.to_string().contains("database is locked"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            waited >= Duration::from_millis(4500),
+            "the save gave up after {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(6),
+            "the save outlasted the other connection after {waited:?}"
+        );
+        writer.join().unwrap();
+
+        let tx = conn.transaction().unwrap();
+        let created_at: i64 = tx
+            .query_row("SELECT created_at FROM meta WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(created_at, 1);
+        tx.execute("UPDATE meta SET created_at = 1001 WHERE id = 1", [])
+            .unwrap();
+        tx.commit().unwrap();
+        let created_at: i64 = conn
+            .query_row("SELECT created_at FROM meta WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(created_at, 1001);
     }
 }
