@@ -14,6 +14,7 @@ mop-jeve = { version = "0.1.0", path = "../jeve" }
 mop-market = { version = "0.1.0", path = "../market" }
 mop-sde = { version = "0.1.0", path = "../sde" }
 mop-store = { version = "0.1.0", path = "../store" }
+mop-update = { version = "0.1.0", path = "../update" }
 eframe = "0.36.2"
 egui = "0.36.2"
 egui_dock = "0.21.1"

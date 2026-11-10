@@ -56,6 +56,9 @@ use mop_sde::{
     needs_update, update_due,
 };
 use mop_store::{Density, InterfaceSize, Settings, Store};
+use mop_update::github::{self, Check};
+use mop_update::release::Release;
+use mop_update::{UpdateError, Version};
 
 use assets::{AssetsPage, AssetsPanel};
 use build::{BuildPage, BuildPanel};
@@ -138,6 +141,11 @@ pub enum Event {
         update: bool,
         build: u64,
         result: Result<ImportReport, FetchError>,
+    },
+    /// The version check finished; `manual` is true when the player asked for it.
+    NewVersion {
+        manual: bool,
+        result: Result<Check, UpdateError>,
     },
 }
 
@@ -324,6 +332,16 @@ fn saved_docks(store: &Store) -> Result<Docks, mop_store::StoreError> {
 /// The egui temp id that holds the text in the `Paste layout` window while it is open.
 fn paste_layout_id() -> egui::Id {
     egui::Id::new("paste layout window text")
+}
+
+/// Asks the next frame to check for a new version as the player's own request.
+pub fn request_new_version_check(ctx: &Context) {
+    ctx.data_mut(|data| data.insert_temp(new_version_check_id(), true));
+}
+
+/// The egui temp flag a player's version-check request leaves for the next frame.
+fn new_version_check_id() -> egui::Id {
+    egui::Id::new("new version check asked")
 }
 
 /// The arrangement of a shipped page's dock as a player's layout: every tab by its panel's title,
@@ -708,6 +726,15 @@ fn saved_window(store: &Store) -> Result<Option<WindowGeometry>, mop_store::Stor
         .and_then(WindowGeometry::parse))
 }
 
+/// The saved settings, the keep-refreshing choice and the window geometry, read once at start.
+fn saved_start(
+    store: &mut Store,
+) -> Result<(Settings, bool, Option<WindowGeometry>), mop_store::StoreError> {
+    let settings = store.settings()?;
+    let keep_refreshing = store.setting("refresh_while_open")?.as_deref() == Some("1");
+    Ok((settings, keep_refreshing, saved_window(store)?))
+}
+
 /// The window's current size and position, as the toolkit reports them.
 fn window_geometry(ctx: &Context) -> WindowGeometry {
     let (inner, outer) = ctx.input(|input| {
@@ -738,6 +765,10 @@ pub struct App {
     cancel: Arc<AtomicBool>,
     /// The build of the game data in use.
     installed: Option<u64>,
+    /// The GitHub version check: whether one runs and whether it must answer a player's request.
+    version_check: VersionCheck,
+    /// The newest release found, kept for the update window.
+    new_release: Option<Release>,
     /// Progress of a background update: bytes done and the total when known.
     update: Option<(u64, Option<u64>)>,
     /// Saves the readings of the downloads; the Setup panel reads the history through the shared store.
@@ -789,6 +820,15 @@ pub struct App {
     window_restore: Option<WindowGeometry>,
 }
 
+/// Whether a GitHub version check is running, and whether a player asked for one while it runs.
+#[derive(Debug, Default)]
+struct VersionCheck {
+    /// Whether a check is running.
+    running: bool,
+    /// Set by a player's request while a check runs, so that check answers as a manual one.
+    answer: bool,
+}
+
 /// When one kind of industry data may be fetched again, and whether a request is running.
 #[derive(Debug, Default, Clone, Copy)]
 struct IndustryTiming {
@@ -836,7 +876,7 @@ impl App {
             &config.data_dir.join(USER_DB),
             now,
         )?);
-        let settings = store.settings()?;
+        let (settings, keep_refreshing, window_restore) = saved_start(&mut store)?;
         let sde_path = config.data_dir.join(SDE_DB);
         let sde = open_sde(&sde_path)?;
         let installed = sde
@@ -845,8 +885,6 @@ impl App {
             .transpose()?
             .map(|build| build.number);
         let style = start_style(ctx, settings.interface_size.percent());
-        let keep_refreshing = store.setting("refresh_while_open")?.as_deref() == Some("1");
-        let window_restore = saved_window(&store)?;
         let (docks, (events_tx, events)) = (saved_docks(&store)?, mpsc::channel());
         let mut app = Self {
             ctx: ctx.clone(),
@@ -877,6 +915,8 @@ impl App {
             cancel: Arc::new(AtomicBool::new(false)),
             installed,
             update: None,
+            version_check: VersionCheck::default(),
+            new_release: None,
             recorder,
             events,
             events_tx,
@@ -973,6 +1013,14 @@ impl App {
         let ctx = ui.ctx().clone();
         self.remember_window_if_closing(&ctx);
         self.drain_events();
+        // A player's Settings button leaves this flag for the frame after the click.
+        let asked = self
+            .ctx
+            .data_mut(|data| data.remove_temp::<bool>(new_version_check_id()))
+            .unwrap_or(false);
+        if asked {
+            self.check_for_new_version(true);
+        }
         characters::tick(&mut self.shared, &self.ctx);
         // The keep-refreshing setting's own tick: one quiet refresh each time its gap runs out.
         self.refresh_when_due();
@@ -1693,6 +1741,7 @@ impl App {
                 build,
                 result,
             } => self.finished(update, build, result),
+            Event::NewVersion { manual, result } => self.new_version(manual, result),
         }
     }
 
@@ -2014,6 +2063,81 @@ impl App {
         }
     }
 
+    /// Asks GitHub in the background whether a newer release exists. A player's request while a
+    /// check runs starts nothing and makes that check answer as a manual one.
+    pub fn check_for_new_version(&mut self, manual: bool) {
+        if self.version_check.running {
+            if manual {
+                self.version_check.answer = true;
+            }
+            return;
+        }
+        self.version_check.running = true;
+        let fetch = self.shared.worker.fetch();
+        let (tx, ctx) = (self.events_tx.clone(), self.ctx.clone());
+        let job: Job = Box::new(move || {
+            let result = Version::parse(settings_window::VERSION)
+                .and_then(|running| github::check(&**lock(&fetch), running));
+            notify(&tx, &ctx, Event::NewVersion { manual, result });
+        });
+        if !self.shared.worker.run(job) {
+            // The worker's thread is gone, so no event will come to clear the flag.
+            self.version_check.running = false;
+        }
+    }
+
+    /// Asks at start unless the saved `new_version_check` setting is `"0"`. A failed read counts
+    /// as on: a player who never chose sees the news, and one who turned it off does not.
+    pub fn check_for_new_version_at_start(&mut self) {
+        let on = self
+            .shared
+            .store
+            .setting("new_version_check")
+            .map(|value| value.as_deref() != Some("0"))
+            .unwrap_or(true);
+        if on {
+            self.check_for_new_version(false);
+        }
+    }
+
+    /// Takes a finished check. The player's own request always answers; the automatic one speaks
+    /// only of news it has not already shown.
+    fn new_version(&mut self, manual: bool, result: Result<Check, UpdateError>) {
+        let manual = manual || self.version_check.answer;
+        self.version_check = VersionCheck::default();
+        match result {
+            Ok(Check::Newer(release)) => {
+                let already = self
+                    .new_release
+                    .as_ref()
+                    .is_some_and(|found| found.version == release.version);
+                if manual || !already {
+                    self.shared.notices.push(Notice::info(format!(
+                        "Version {} is out (you have {}).",
+                        release.version,
+                        settings_window::VERSION
+                    )));
+                }
+                self.new_release = Some(release);
+            }
+            Ok(Check::UpToDate { .. } | Check::NoRelease) => {
+                if manual {
+                    self.shared.notices.push(Notice::info(format!(
+                        "You have the newest version, {}.",
+                        settings_window::VERSION
+                    )));
+                }
+            }
+            Err(error) => {
+                if manual {
+                    self.shared.notices.push(Notice::error(format!(
+                        "Could not check for a new version: {error}"
+                    )));
+                }
+            }
+        }
+    }
+
     fn spawn_check(&self, first_run: bool) {
         let fetch = self.shared.worker.fetch();
         let (tx, ctx) = (self.events_tx.clone(), self.ctx.clone());
@@ -2120,6 +2244,8 @@ fn open_sde(path: &Path) -> Result<Option<Sde>, SdeError> {
 mod tests {
     use std::io::Write;
     use std::ops::ControlFlow;
+    use std::sync::Condvar;
+    use std::time::{Duration, Instant};
 
     use egui::{RawInput, ViewportEvent, ViewportId, ViewportInfo};
     use egui_kittest::kittest::Queryable;
@@ -2212,6 +2338,314 @@ mod tests {
             eve: Box::new(NoEve),
             market: Box::new(NoHttp),
         }
+    }
+
+    /// What a fake GitHub answers a version check with.
+    #[derive(Clone)]
+    enum GithubAnswer {
+        Text(&'static str),
+        Http(u16),
+    }
+
+    /// A fake GitHub that records every address asked. Anything but the release answer is a 503,
+    /// which is what the first-run game data check gets.
+    #[derive(Clone)]
+    struct FakeGithub {
+        inner: Arc<FakeGithubInner>,
+    }
+
+    struct FakeGithubInner {
+        answer: GithubAnswer,
+        asked: Mutex<Vec<String>>,
+        gate: Option<Arc<Gate>>,
+    }
+
+    impl FakeGithub {
+        fn new(answer: GithubAnswer) -> Self {
+            Self {
+                inner: Arc::new(FakeGithubInner {
+                    answer,
+                    asked: Mutex::new(Vec::new()),
+                    gate: None,
+                }),
+            }
+        }
+
+        /// A fake that stops inside the version check until [`Gate::open`] is called.
+        fn gated(answer: GithubAnswer) -> (Self, Arc<Gate>) {
+            let gate = Arc::new(Gate::default());
+            let fake = Self {
+                inner: Arc::new(FakeGithubInner {
+                    answer,
+                    asked: Mutex::new(Vec::new()),
+                    gate: Some(Arc::clone(&gate)),
+                }),
+            };
+            (fake, gate)
+        }
+
+        /// How many times the version check itself was asked.
+        fn version_asks(&self) -> usize {
+            self.inner
+                .asked
+                .lock()
+                .expect("the asks lock")
+                .iter()
+                .filter(|url| *url == github::LATEST_URL)
+                .count()
+        }
+    }
+
+    impl Fetch for FakeGithub {
+        fn get_text(&self, url: &str) -> Result<String, FetchError> {
+            self.inner
+                .asked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(url.to_owned());
+            if url != github::LATEST_URL {
+                return Err(FetchError::Http { status: 503 });
+            }
+            if let Some(gate) = &self.inner.gate {
+                gate.enter();
+            }
+            match self.inner.answer {
+                GithubAnswer::Text(text) => Ok(text.to_owned()),
+                GithubAnswer::Http(status) => Err(FetchError::Http { status }),
+            }
+        }
+
+        fn download(
+            &self,
+            _url: &str,
+            _dest: &mut dyn Write,
+            _progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
+        ) -> Result<u64, FetchError> {
+            Err(FetchError::Http { status: 503 })
+        }
+    }
+
+    /// Stops a fake fetch inside a version check until it is opened.
+    #[derive(Default)]
+    struct Gate {
+        /// Whether the check has reached the gate, and whether the gate has been opened.
+        state: Mutex<(bool, bool)>,
+        ready: Condvar,
+    }
+
+    impl Gate {
+        fn enter(&self) {
+            let mut state = self.state.lock().expect("the gate lock");
+            state.0 = true;
+            self.ready.notify_all();
+            while !state.1 {
+                state = self.ready.wait(state).expect("the gate wait");
+            }
+        }
+
+        fn wait_entered(&self) {
+            let mut state = self.state.lock().expect("the gate lock");
+            while !state.0 {
+                state = self.ready.wait(state).expect("the gate wait");
+            }
+        }
+
+        fn open(&self) {
+            let mut state = self.state.lock().expect("the gate lock");
+            state.1 = true;
+            self.ready.notify_all();
+        }
+    }
+
+    /// Draws one frame of `app`.
+    fn run_frame(ctx: &Context, app: &mut App) {
+        let raw = RawInput::default();
+        ctx.run_ui(raw, |ui| app.show(ui))
+            .drop_without_applying_deltas();
+    }
+
+    /// An app on `dir` whose worker asks `fake`, with the start-up jobs already answered and the
+    /// notice list cleared. The first-run game data check fails on this fake, which is harmless.
+    fn app_with_fake(dir: &TempDir, fake: &FakeGithub) -> (Context, App) {
+        let data = dir.path().join("data");
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(&data).expect("the data folder");
+        let ctx = Context::default();
+        let mut config = config(data, cache);
+        config.fetch = Box::new(fake.clone());
+        let mut app = App::new(&ctx, config).expect("the app starts");
+        while matches!(app.startup, Startup::Checking) {
+            run_frame(&ctx, &mut app);
+        }
+        app.shared.notices.clear();
+        app.startup = Startup::Ready;
+        (ctx, app)
+    }
+
+    /// Runs frames until the running version check has been answered.
+    fn run_until_answered(ctx: &Context, app: &mut App) {
+        assert!(app.version_check.running, "a check is running");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.version_check.running {
+            assert!(
+                Instant::now() < deadline,
+                "the version check answers in time"
+            );
+            run_frame(ctx, app);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    const NEWER: &str = r#"{"tag_name":"v0.2.0","body":null,"assets":[]}"#;
+    const SAME: &str = r#"{"tag_name":"v0.1.0","body":null,"assets":[]}"#;
+
+    #[test]
+    fn a_newer_release_is_announced_once_and_a_manual_check_answers_again() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+        let notice = Notice::info("Version 0.2.0 is out (you have 0.1.0).");
+
+        app.check_for_new_version(false);
+        run_until_answered(&ctx, &mut app);
+        assert_eq!(app.shared.notices, vec![notice.clone()]);
+        assert_eq!(
+            app.new_release.as_ref().map(|release| release.version),
+            Some(Version::parse("0.2.0").expect("the version parses"))
+        );
+
+        app.check_for_new_version(false);
+        run_until_answered(&ctx, &mut app);
+        assert_eq!(
+            app.shared.notices,
+            vec![notice.clone()],
+            "the same news is not shown twice"
+        );
+
+        app.check_for_new_version(true);
+        run_until_answered(&ctx, &mut app);
+        assert_eq!(
+            app.shared.notices,
+            vec![notice.clone(), notice],
+            "the player's own check always answers"
+        );
+        assert_eq!(fake.version_asks(), 3);
+    }
+
+    #[test]
+    fn an_up_to_date_manual_check_answers_and_an_automatic_one_stays_quiet() {
+        let manual_dir = TempDir::new().expect("a temp folder");
+        let manual_fake = FakeGithub::new(GithubAnswer::Text(SAME));
+        let (ctx, mut app) = app_with_fake(&manual_dir, &manual_fake);
+        app.check_for_new_version(true);
+        run_until_answered(&ctx, &mut app);
+        assert_eq!(
+            app.shared.notices,
+            vec![Notice::info("You have the newest version, 0.1.0.")]
+        );
+
+        let auto_dir = TempDir::new().expect("a temp folder");
+        let auto_fake = FakeGithub::new(GithubAnswer::Text(SAME));
+        let (ctx, mut app) = app_with_fake(&auto_dir, &auto_fake);
+        app.check_for_new_version(false);
+        run_until_answered(&ctx, &mut app);
+        assert!(app.shared.notices.is_empty(), "nothing new to say");
+    }
+
+    #[test]
+    fn a_manual_request_during_a_check_answers_once_and_asks_nothing_more() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (fake, gate) = FakeGithub::gated(GithubAnswer::Text(SAME));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+
+        app.check_for_new_version(false);
+        gate.wait_entered();
+        app.check_for_new_version(true);
+        assert!(app.version_check.running, "the running check keeps running");
+        assert!(
+            app.version_check.answer,
+            "the running check will answer the request"
+        );
+        assert_eq!(fake.version_asks(), 1, "the request starts no second fetch");
+
+        gate.open();
+        run_until_answered(&ctx, &mut app);
+        assert_eq!(
+            app.shared.notices,
+            vec![Notice::info("You have the newest version, 0.1.0.")]
+        );
+        assert_eq!(fake.version_asks(), 1, "one check, one fetch");
+    }
+
+    #[test]
+    fn a_failed_manual_check_is_an_error_and_an_automatic_one_is_quiet() {
+        let manual_dir = TempDir::new().expect("a temp folder");
+        let manual_fake = FakeGithub::new(GithubAnswer::Http(503));
+        let (ctx, mut app) = app_with_fake(&manual_dir, &manual_fake);
+        app.check_for_new_version(true);
+        run_until_answered(&ctx, &mut app);
+        assert_eq!(
+            app.shared.notices,
+            vec![Notice::error(
+                "Could not check for a new version: could not reach GitHub: the server answered with status 503"
+            )]
+        );
+
+        let auto_dir = TempDir::new().expect("a temp folder");
+        let auto_fake = FakeGithub::new(GithubAnswer::Http(503));
+        let (ctx, mut app) = app_with_fake(&auto_dir, &auto_fake);
+        app.check_for_new_version(false);
+        run_until_answered(&ctx, &mut app);
+        assert!(
+            app.shared.notices.is_empty(),
+            "a start-up check that fails says nothing"
+        );
+    }
+
+    #[test]
+    fn a_saved_off_setting_stops_the_start_up_check() {
+        let off_dir = TempDir::new().expect("a temp folder");
+        let off_fake = FakeGithub::new(GithubAnswer::Text(SAME));
+        let (_ctx, mut app) = app_with_fake(&off_dir, &off_fake);
+        app.shared
+            .store
+            .set_setting("new_version_check", "0")
+            .expect("the setting saves");
+        app.check_for_new_version_at_start();
+        assert!(
+            !app.version_check.running,
+            "the setting turns the check off"
+        );
+        assert_eq!(off_fake.version_asks(), 0, "nothing is asked");
+
+        let on_dir = TempDir::new().expect("a temp folder");
+        let on_fake = FakeGithub::new(GithubAnswer::Text(SAME));
+        let (ctx, mut app) = app_with_fake(&on_dir, &on_fake);
+        app.check_for_new_version_at_start();
+        run_until_answered(&ctx, &mut app);
+        assert_eq!(on_fake.version_asks(), 1, "no setting means on");
+    }
+
+    #[test]
+    fn a_player_request_is_taken_out_of_the_context_on_the_next_frame() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+
+        request_new_version_check(&ctx);
+        run_frame(&ctx, &mut app);
+        run_until_answered(&ctx, &mut app);
+
+        assert_eq!(
+            app.shared.notices,
+            vec![Notice::info("Version 0.2.0 is out (you have 0.1.0).")]
+        );
+        assert_eq!(fake.version_asks(), 1);
+        assert!(
+            ctx.data(|data| data.get_temp::<bool>(new_version_check_id()))
+                .is_none(),
+            "the flag is used once"
+        );
     }
 
     fn tabs<T: Copy>(state: &DockState<T>) -> Vec<T> {

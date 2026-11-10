@@ -1471,6 +1471,7 @@ dependencies = [
  "mop-market",
  "mop-sde",
  "mop-store",
+ "mop-update",
  "rfd",
  "rusqlite",
  "serde_json",
