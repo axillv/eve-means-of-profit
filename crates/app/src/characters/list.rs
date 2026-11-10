@@ -263,7 +263,7 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Shared, view: &View) -> Option<Click> {
             None
         }
     };
-    if accounts.is_some() {
+    if accounts.is_some() && view.login_possible {
         new_account(ui, cx);
     }
     if let Some(text) = view.keychain {
@@ -605,6 +605,9 @@ fn top(ui: &mut Ui, view: &View, gates: &Gates) -> Option<Click> {
     ui.horizontal(|ui| {
         if gated(ui, "Add character", gates.login.as_deref()) {
             click = Some(Click::Add);
+        }
+        if !view.login_possible {
+            ui.label(NO_CLIENT_ID);
         }
         if gated(ui, "Refresh all", gates.busy.as_deref()) {
             click = Some(Click::RefreshAll);

@@ -75,9 +75,13 @@ fn without_a_client_id_both_login_buttons_are_disabled() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
+    assert!(shown(&harness, "New account"));
     set_client_id_present(&harness.ctx, false);
     frames(&mut harness);
     frames(&mut harness);
+    assert!(shown(&harness, "This build has no EVE login yet."));
+    assert!(!shown(&harness, "New account"));
+    assert!(!shown(&harness, "Add account"));
     assert!(disabled(&harness, "Add character"));
     assert!(disabled(&harness, "Log in again"));
     assert!(!disabled(&harness, "Refresh all"));
