@@ -29,10 +29,10 @@ pub struct Secrets {
 
 /// Probes the keychain once. When it works the keychain is used (and a token left in the file by an earlier fallback is still found); when not, the file is used.
 pub fn open_secrets(dir: &Path) -> Secrets {
-    match probe() {
+    match probe(&Platform) {
         Ok(()) => Secrets {
             store: Box::new(KeychainFirst {
-                keychain: Box::new(KeychainStore),
+                keychain: Box::new(KeychainStore::new(Box::new(Platform))),
                 file: Box::new(FileStore::new(dir)),
             }),
             fallback: None,
@@ -44,15 +44,40 @@ pub fn open_secrets(dir: &Path) -> Secrets {
     }
 }
 
-fn probe() -> Result<(), String> {
-    let entry = Entry::new(SERVICE, PROBE_USER).map_err(|error| error.to_string())?;
-    entry
-        .set_password("probe")
+/// The one seam to the keychain, so the store can be tested without a platform keychain.
+trait Keychain: Send + Sync {
+    fn set_password(&self, user: &str, password: &str) -> keyring::Result<()>;
+    fn get_password(&self, user: &str) -> keyring::Result<String>;
+    fn delete_credential(&self, user: &str) -> keyring::Result<()>;
+}
+
+/// The real system keychain. It is the only code that opens a `keyring::Entry`.
+struct Platform;
+
+impl Keychain for Platform {
+    fn set_password(&self, user: &str, password: &str) -> keyring::Result<()> {
+        Entry::new(SERVICE, user)?.set_password(password)
+    }
+
+    fn get_password(&self, user: &str) -> keyring::Result<String> {
+        Entry::new(SERVICE, user)?.get_password()
+    }
+
+    fn delete_credential(&self, user: &str) -> keyring::Result<()> {
+        Entry::new(SERVICE, user)?.delete_credential()
+    }
+}
+
+fn probe(keychain: &dyn Keychain) -> Result<(), String> {
+    keychain
+        .set_password(PROBE_USER, "probe")
         .map_err(|error| error.to_string())?;
-    let read = entry.get_password().map_err(|error| error.to_string());
+    let read = keychain
+        .get_password(PROBE_USER)
+        .map_err(|error| error.to_string());
     // The probe entry is removed whether or not it could be read back.
-    entry
-        .delete_credential()
+    keychain
+        .delete_credential(PROBE_USER)
         .map_err(|error| error.to_string())?;
     if read? == "probe" {
         Ok(())
@@ -70,11 +95,18 @@ pub fn fallback_warning(dir: impl AsRef<Path>, reason: &str) -> String {
 }
 
 /// The system keychain, one entry per character.
-pub struct KeychainStore;
+pub struct KeychainStore {
+    keychain: Box<dyn Keychain>,
+}
 
-fn entry(character_id: u64) -> Result<Entry, EsiError> {
-    Entry::new(SERVICE, &format!("character-{character_id}"))
-        .map_err(|error| keychain_error(&error))
+impl KeychainStore {
+    fn new(keychain: Box<dyn Keychain>) -> Self {
+        Self { keychain }
+    }
+}
+
+fn user(character_id: u64) -> String {
+    format!("character-{character_id}")
 }
 
 fn keychain_error(error: &keyring::Error) -> EsiError {
@@ -83,7 +115,7 @@ fn keychain_error(error: &keyring::Error) -> EsiError {
 
 impl SecretStore for KeychainStore {
     fn get(&self, character_id: u64) -> Result<Option<RefreshToken>, EsiError> {
-        match entry(character_id)?.get_password() {
+        match self.keychain.get_password(&user(character_id)) {
             Ok(text) => Ok(Some(RefreshToken::new(text))),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(error) => Err(keychain_error(&error)),
@@ -91,13 +123,13 @@ impl SecretStore for KeychainStore {
     }
 
     fn set(&self, character_id: u64, token: &RefreshToken) -> Result<(), EsiError> {
-        entry(character_id)?
-            .set_password(token.as_str())
+        self.keychain
+            .set_password(&user(character_id), token.as_str())
             .map_err(|error| keychain_error(&error))
     }
 
     fn delete(&self, character_id: u64) -> Result<(), EsiError> {
-        match entry(character_id)?.delete_credential() {
+        match self.keychain.delete_credential(&user(character_id)) {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(error) => Err(keychain_error(&error)),
         }
@@ -246,4 +278,204 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<(
         path: path.to_owned(),
         source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    const CHARACTER: u64 = 90_000_001;
+    const OTHER_CHARACTER: u64 = 90_000_002;
+    const NO_DEFAULT_STORE: &str =
+        "No default store has been set, so cannot search or create entries";
+
+    /// An in-memory keychain whose next call can be made to fail, or whose next read returns another text.
+    #[derive(Default)]
+    struct FakeKeychain {
+        entries: Mutex<BTreeMap<String, String>>,
+        set_failure: Mutex<Option<keyring::Error>>,
+        get_failure: Mutex<Option<keyring::Error>>,
+        delete_failure: Mutex<Option<keyring::Error>>,
+        get_text: Mutex<Option<String>>,
+    }
+
+    impl FakeKeychain {
+        fn fail_next_set(&self) {
+            *self.set_failure.lock().unwrap() = Some(keyring::Error::NoDefaultStore);
+        }
+
+        fn fail_next_get(&self) {
+            *self.get_failure.lock().unwrap() = Some(keyring::Error::NoDefaultStore);
+        }
+
+        fn fail_next_delete(&self) {
+            *self.delete_failure.lock().unwrap() = Some(keyring::Error::NoDefaultStore);
+        }
+
+        fn answer_next_get(&self, text: &str) {
+            *self.get_text.lock().unwrap() = Some(text.to_owned());
+        }
+
+        fn holds(&self, user: &str) -> bool {
+            self.entries.lock().unwrap().contains_key(user)
+        }
+
+        fn text(&self, user: &str) -> Option<String> {
+            self.entries.lock().unwrap().get(user).cloned()
+        }
+
+        fn is_empty(&self) -> bool {
+            self.entries.lock().unwrap().is_empty()
+        }
+    }
+
+    fn guard<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap()
+    }
+
+    impl Keychain for FakeKeychain {
+        fn set_password(&self, user: &str, password: &str) -> keyring::Result<()> {
+            if let Some(error) = guard(&self.set_failure).take() {
+                return Err(error);
+            }
+            guard(&self.entries).insert(user.to_owned(), password.to_owned());
+            Ok(())
+        }
+
+        fn get_password(&self, user: &str) -> keyring::Result<String> {
+            if let Some(error) = guard(&self.get_failure).take() {
+                return Err(error);
+            }
+            if let Some(text) = guard(&self.get_text).take() {
+                return Ok(text);
+            }
+            guard(&self.entries)
+                .get(user)
+                .cloned()
+                .ok_or(keyring::Error::NoEntry)
+        }
+
+        fn delete_credential(&self, user: &str) -> keyring::Result<()> {
+            if let Some(error) = guard(&self.delete_failure).take() {
+                return Err(error);
+            }
+            let mut entries = guard(&self.entries);
+            match entries.remove(user) {
+                Some(_) => Ok(()),
+                None => Err(keyring::Error::NoEntry),
+            }
+        }
+    }
+
+    /// Lets the store own a handle while the test keeps one to inspect the fake.
+    impl Keychain for Arc<FakeKeychain> {
+        fn set_password(&self, user: &str, password: &str) -> keyring::Result<()> {
+            self.as_ref().set_password(user, password)
+        }
+
+        fn get_password(&self, user: &str) -> keyring::Result<String> {
+            self.as_ref().get_password(user)
+        }
+
+        fn delete_credential(&self, user: &str) -> keyring::Result<()> {
+            self.as_ref().delete_credential(user)
+        }
+    }
+
+    fn store(fake: &Arc<FakeKeychain>) -> KeychainStore {
+        KeychainStore::new(Box::new(Arc::clone(fake)))
+    }
+
+    // Catches `KeychainStore::set` replaced with `Ok(())`: the token never reaches the fake.
+    #[test]
+    fn saves_reads_and_deletes_a_login_through_the_fake_keychain() {
+        let fake = Arc::new(FakeKeychain::default());
+        let store = store(&fake);
+        let token = RefreshToken::new("abc");
+
+        store.set(CHARACTER, &token).unwrap();
+        assert_eq!(fake.text("character-90000001").as_deref(), Some("abc"));
+        assert_eq!(store.get(CHARACTER).unwrap(), Some(token));
+        assert_eq!(store.get(OTHER_CHARACTER).unwrap(), None);
+
+        store.delete(CHARACTER).unwrap();
+        assert_eq!(store.get(CHARACTER).unwrap(), None);
+        store.delete(OTHER_CHARACTER).unwrap();
+        assert!(fake.is_empty());
+    }
+
+    #[test]
+    fn a_keychain_that_cannot_write_reports_it_and_saves_nothing() {
+        let fake = Arc::new(FakeKeychain::default());
+        fake.fail_next_set();
+        let store = store(&fake);
+
+        assert!(matches!(
+            store.set(CHARACTER, &RefreshToken::new("abc")),
+            Err(EsiError::Keychain(_))
+        ));
+        assert!(fake.is_empty());
+    }
+
+    #[test]
+    fn a_keychain_that_cannot_read_reports_it_instead_of_no_login() {
+        let fake = Arc::new(FakeKeychain::default());
+        fake.fail_next_get();
+        let store = store(&fake);
+
+        assert!(matches!(store.get(CHARACTER), Err(EsiError::Keychain(_))));
+    }
+
+    #[test]
+    fn a_keychain_that_cannot_delete_reports_it() {
+        let fake = Arc::new(FakeKeychain::default());
+        fake.fail_next_delete();
+        let store = store(&fake);
+
+        assert!(matches!(
+            store.delete(CHARACTER),
+            Err(EsiError::Keychain(_))
+        ));
+    }
+
+    // Catches `probe` replaced with `Ok(())`: a working keychain is accepted, so a wrong value must be rejected.
+    #[test]
+    fn probe_rejects_a_keychain_that_returns_another_value() {
+        let fake = Arc::new(FakeKeychain::default());
+        fake.answer_next_get("other");
+
+        assert_eq!(
+            probe(fake.as_ref()),
+            Err("the keychain returned a different value".to_owned())
+        );
+        assert!(!fake.holds(PROBE_USER));
+    }
+
+    #[test]
+    fn probe_accepts_a_working_keychain_and_removes_its_entry() {
+        let fake = Arc::new(FakeKeychain::default());
+
+        assert_eq!(probe(fake.as_ref()), Ok(()));
+        assert!(!fake.holds(PROBE_USER));
+    }
+
+    #[test]
+    fn probe_reports_a_keychain_that_cannot_write() {
+        let fake = Arc::new(FakeKeychain::default());
+        fake.fail_next_set();
+
+        assert_eq!(probe(fake.as_ref()), Err(NO_DEFAULT_STORE.to_owned()));
+        assert!(fake.is_empty());
+    }
+
+    #[test]
+    fn probe_reports_a_keychain_that_cannot_read_and_removes_its_entry() {
+        let fake = Arc::new(FakeKeychain::default());
+        fake.fail_next_get();
+
+        assert_eq!(probe(fake.as_ref()), Err(NO_DEFAULT_STORE.to_owned()));
+        assert!(!fake.holds(PROBE_USER));
+    }
 }
