@@ -4,6 +4,8 @@
 use std::error::Error;
 use std::fmt;
 
+pub mod release;
+
 /// A stable version number: three non-negative parts, compared in order.
 ///
 /// The field order gives the comparison: major, then minor, then patch.
@@ -58,12 +60,20 @@ impl fmt::Display for Version {
 pub enum UpdateError {
     /// The text is not a stable version number.
     BadVersion(String),
+    /// GitHub's release answer lacks a field or has one of the wrong shape.
+    BadRelease(String),
+    /// The release does not offer the file this build needs.
+    NoFile(String),
 }
 
 impl fmt::Display for UpdateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             UpdateError::BadVersion(text) => write!(f, "not a version number: \"{text}\""),
+            UpdateError::BadRelease(why) => {
+                write!(f, "GitHub's release answer is unreadable: {why}")
+            }
+            UpdateError::NoFile(name) => write!(f, "the release has no file {name}"),
         }
     }
 }
