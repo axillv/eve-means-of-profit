@@ -2,7 +2,7 @@ use super::*;
 
 /// Scrolls the Display panel with the pointer held at `at`, by `delta` points down (negative)
 /// or up (positive). The controls at the bottom of the panel need it.
-fn scroll_display(harness: &mut Harness<'_, App>, at: Pos2, delta: f32) {
+pub(super) fn scroll_display(harness: &mut Harness<'_, App>, at: Pos2, delta: f32) {
     harness.hover_at(at);
     harness.event(Event::MouseWheel {
         unit: MouseWheelUnit::Point,
@@ -245,6 +245,29 @@ fn the_settings_page_saves_150_percent_and_copies_the_data_folder_path() {
         copied_text(&harness),
         Some(folders.data.display().to_string()),
         "Copy path copies the data folder"
+    );
+}
+
+#[test]
+fn the_settings_page_shows_the_app_version_below_the_data_folder() {
+    let folders = Folders::new();
+    folders.install_game_data();
+    folders.set_last_check(990_000);
+    let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
+    until(&mut harness, "the build pages", build_page_shown);
+    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
+    until(&mut harness, "the settings page", |h| {
+        shown(h, "Interface size")
+    });
+
+    assert!(
+        shown(&harness, "Version 0.1.0"),
+        "the running app's version is shown"
+    );
+    harness.get_by_label("Version 0.1.0");
+    assert!(
+        top_of(&harness, "Copy path") < top_of(&harness, "Version 0.1.0"),
+        "the version is below the data folder row"
     );
 }
 

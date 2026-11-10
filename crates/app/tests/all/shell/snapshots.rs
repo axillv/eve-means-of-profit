@@ -71,6 +71,11 @@ fn the_snapshots_for_the_owner_are_taken() {
         0,
         "the Settings page stands in for the window"
     );
+    // The Display panel scrolls: its version line sits below the fold.
+    let at = harness.get_by_label("Interface size").rect().center();
+    settings::scroll_display(&mut harness, at, -400.0);
+    harness.remove_cursor();
+    harness.run();
     harness.snapshot("shell-settings");
 }
 

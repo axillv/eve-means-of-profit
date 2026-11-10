@@ -1,5 +1,6 @@
 //! The Settings page's Display panel: the interface size, the market density and the rail's look
-//! (all saved at once), whether to keep refreshing while open, and the data folder.
+//! (all saved at once), whether to keep refreshing while open, the data folder, and the app's
+//! version.
 
 use std::path::Path;
 
@@ -7,6 +8,9 @@ use egui::Ui;
 use mop_store::{Density, InterfaceSize};
 
 use crate::Shared;
+
+/// The version of the running app.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Draws every Settings control. Choosing an interface size, a density or a rail look saves it at
 /// once; the keep-refreshing choice saves as soon as it is ticked or unticked.
@@ -62,6 +66,8 @@ pub fn show(ui: &mut Ui, shared: &mut Shared, data_dir: &Path) {
             ui.ctx().copy_text(data_dir.display().to_string());
         }
     });
+    ui.add_space(8.0);
+    ui.label(format!("Version {VERSION}"));
 }
 
 /// The interface size whose zoom is `zoom`: the saved size, which the app starts with and Ctrl +
