@@ -633,6 +633,101 @@ fn icon_entry(
     response.on_hover_text(hover)
 }
 
+/// The size and position of the main window, saved as `"1280x800"` or `"1280x800@100,50"`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WindowGeometry {
+    size: egui::Vec2,
+    position: Option<egui::Pos2>,
+}
+
+impl WindowGeometry {
+    /// Reads a saved geometry. Malformed text is no geometry at all.
+    fn parse(text: &str) -> Option<Self> {
+        let (size_text, position_text) = match text.split_once('@') {
+            Some((size, position)) => (size, Some(position)),
+            None => (text, None),
+        };
+        let (width, height) = size_text.split_once('x')?;
+        let size = vec2(width.parse().ok()?, height.parse().ok()?);
+        if !size.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+            return None;
+        }
+        let position = match position_text {
+            Some(position) => {
+                let (x, y) = position.split_once(',')?;
+                let position = egui::pos2(x.parse().ok()?, y.parse().ok()?);
+                if !position.is_finite() {
+                    return None;
+                }
+                Some(position)
+            }
+            None => None,
+        };
+        Some(Self { size, position })
+    }
+
+    /// The text form, with the position only when one was saved.
+    fn text(&self) -> String {
+        match self.position {
+            Some(position) => {
+                format!(
+                    "{}x{}@{},{}",
+                    self.size.x, self.size.y, position.x, position.y
+                )
+            }
+            None => format!("{}x{}", self.size.x, self.size.y),
+        }
+    }
+}
+
+/// The commands that put a saved geometry back on the first frame.
+fn restore_window(geometry: WindowGeometry) -> Vec<ViewportCommand> {
+    let mut commands = vec![ViewportCommand::InnerSize(geometry.size)];
+    if let Some(position) = geometry.position {
+        commands.push(ViewportCommand::OuterPosition(position));
+    }
+    commands
+}
+
+/// Saves `geometry` under `window`. A save that fails becomes an error notice.
+fn save_window(store: &mut Store, notices: &mut Vec<Notice>, geometry: WindowGeometry) {
+    let text = geometry.text();
+    if let Err(error) = store.set_setting("window", &text) {
+        notices.push(Notice::error(format!(
+            "Could not save the settings: {error}"
+        )));
+    }
+}
+
+/// The window geometry a saved earlier run opens with, `None` when none was saved or the text is
+/// malformed.
+fn saved_window(store: &Store) -> Result<Option<WindowGeometry>, mop_store::StoreError> {
+    Ok(store
+        .setting("window")?
+        .as_deref()
+        .and_then(WindowGeometry::parse))
+}
+
+/// The window's current size and position, as the toolkit reports them.
+fn window_geometry(ctx: &Context) -> WindowGeometry {
+    let (inner, outer) = ctx.input(|input| {
+        let viewport = input.viewport();
+        (viewport.inner_rect, viewport.outer_rect)
+    });
+    WindowGeometry {
+        size: inner.map_or_else(|| ctx.viewport_rect().size(), |rect| rect.size()),
+        position: outer.map(|rect| rect.min),
+    }
+}
+
+/// When the keep-refreshing setting's first refresh falls due, `None` when the setting is off or
+/// the sum overflows (then the refresh is due once the session loads).
+fn first_refresh_at(keep_refreshing: bool, now: i64) -> Option<i64> {
+    keep_refreshing
+        .then_some(now.checked_add(MIN_GAP_SECS))
+        .flatten()
+}
+
 pub struct App {
     ctx: Context,
     shared: Shared,
@@ -690,6 +785,8 @@ pub struct App {
     /// When the keep-refreshing setting's next automatic refresh falls due, `None` when one is
     /// due now or nothing is due at all (the setting off leaves it `None`).
     refresh_at: Option<i64>,
+    /// The size and position a saved earlier run opens with, sent on the first frame.
+    window_restore: Option<WindowGeometry>,
 }
 
 /// When one kind of industry data may be fetched again, and whether a request is running.
@@ -749,6 +846,7 @@ impl App {
             .map(|build| build.number);
         let style = start_style(ctx, settings.interface_size.percent());
         let keep_refreshing = store.setting("refresh_while_open")?.as_deref() == Some("1");
+        let window_restore = saved_window(&store)?;
         let (docks, (events_tx, events)) = (saved_docks(&store)?, mpsc::channel());
         let mut app = Self {
             ctx: ctx.clone(),
@@ -812,9 +910,8 @@ impl App {
             industry_loaded: false,
             industry_timing: IndustryTimings::default(),
             // An overflowing sum leaves `None`, so the refresh falls due once the session loads.
-            refresh_at: keep_refreshing
-                .then_some(now.checked_add(MIN_GAP_SECS))
-                .flatten(),
+            refresh_at: first_refresh_at(keep_refreshing, now),
+            window_restore,
         };
         app.begin(settings.last_sde_check, now);
         Ok(app)
@@ -853,8 +950,28 @@ impl App {
         self.layout_shown = None;
     }
 
+    /// Saves the window's current size and position, so the next run opens it there.
+    fn save_window_now(&mut self, ctx: &Context) {
+        let geometry = window_geometry(ctx);
+        save_window(&mut self.shared.store, &mut self.shared.notices, geometry);
+    }
+
+    /// Saves the window when the toolkit says it is closing.
+    fn remember_window_if_closing(&mut self, ctx: &Context) {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.save_window_now(ctx);
+        }
+    }
+
     /// One frame: take the worker's results, then draw.
     pub fn show(&mut self, ui: &mut Ui) {
+        if let Some(geometry) = self.window_restore.take() {
+            for command in restore_window(geometry) {
+                ui.ctx().send_viewport_cmd(command);
+            }
+        }
+        let ctx = ui.ctx().clone();
+        self.remember_window_if_closing(&ctx);
         self.drain_events();
         characters::tick(&mut self.shared, &self.ctx);
         // The keep-refreshing setting's own tick: one quiet refresh each time its gap runs out.
@@ -954,7 +1071,9 @@ impl App {
                     }
                     ui.separator();
                     if ui.button("Quit").clicked() {
-                        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                        let ctx = ui.ctx().clone();
+                        self.save_window_now(&ctx);
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
                         ui.close();
                     }
                 });
@@ -2002,6 +2121,7 @@ mod tests {
     use std::io::Write;
     use std::ops::ControlFlow;
 
+    use egui::{RawInput, ViewportEvent, ViewportId, ViewportInfo};
     use egui_kittest::kittest::Queryable;
     use mop_market::cache::HttpResponse;
     use mop_market::error::MarketError;
@@ -2127,6 +2247,195 @@ mod tests {
         let mut cx = shared(&dir);
         // A space is not allowed in a setting name, so the store refuses the key.
         save_panels(&mut cx, "Build page", Some("Plans".to_owned()));
+        assert_eq!(cx.notices.len(), 1);
+        assert!(
+            cx.notices[0]
+                .text
+                .starts_with("Could not save the settings:"),
+            "the notice names the save failure"
+        );
+    }
+
+    #[test]
+    fn a_window_geometry_parses_and_writes_back_its_text() {
+        let geometry = WindowGeometry::parse("1280x800@100,50").expect("the geometry parses");
+        assert_eq!(geometry.size, vec2(1280.0, 800.0));
+        assert_eq!(geometry.position, Some(egui::pos2(100.0, 50.0)));
+
+        let geometry =
+            WindowGeometry::parse("1280.5x800.25@-100.5,50").expect("the geometry parses");
+        assert_eq!(geometry.size, vec2(1280.5, 800.25));
+        assert_eq!(geometry.position, Some(egui::pos2(-100.5, 50.0)));
+        assert_eq!(geometry.text(), "1280.5x800.25@-100.5,50");
+
+        let geometry = WindowGeometry::parse("1280x800").expect("the geometry parses");
+        assert_eq!(geometry.position, None);
+
+        for text in ["1280x800", "1280x800@100,50"] {
+            assert_eq!(
+                WindowGeometry::parse(text)
+                    .expect("the geometry parses")
+                    .text(),
+                text,
+                "the integral form round-trips exactly"
+            );
+        }
+
+        for text in [
+            "wide",
+            "1280",
+            "0x800",
+            "NaNx800",
+            "1e999x800",
+            "1280x800@NaN,50",
+            "1280x800@inf,50",
+            "1280x800@1e999,50",
+            "1280x800@100",
+            "1280x800@a,b",
+        ] {
+            assert_eq!(WindowGeometry::parse(text), None, "{text:?} is no geometry");
+        }
+    }
+
+    #[test]
+    fn a_saved_window_geometry_restores_its_size_then_its_position() {
+        let geometry = WindowGeometry::parse("1280x800@100,50").expect("the geometry parses");
+        assert_eq!(
+            restore_window(geometry),
+            [
+                ViewportCommand::InnerSize(vec2(1280.0, 800.0)),
+                ViewportCommand::OuterPosition(egui::pos2(100.0, 50.0)),
+            ]
+        );
+
+        let geometry = WindowGeometry::parse("1280x800").expect("the geometry parses");
+        assert_eq!(
+            restore_window(geometry),
+            [ViewportCommand::InnerSize(vec2(1280.0, 800.0))]
+        );
+    }
+
+    /// Stores the window geometry, as an earlier run of the app would have.
+    fn set_window_geometry(data: &Path, value: &str) {
+        let mut store = Store::open(&data.join(USER_DB), NOW)
+            .expect("the store opens")
+            .store;
+        store
+            .set_setting("window", value)
+            .expect("the window saves");
+    }
+
+    #[test]
+    fn a_new_app_reads_the_saved_window_geometry() {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path().join("data");
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(&data).expect("the data folder");
+
+        // No key at all: the window keeps the size from `main.rs`.
+        let app = App::new(&Context::default(), config(data.clone(), cache.clone()))
+            .expect("the app starts");
+        assert_eq!(app.window_restore, None);
+        drop(app);
+
+        set_window_geometry(&data, "1280x800@100,50");
+        let app = App::new(&Context::default(), config(data.clone(), cache.clone()))
+            .expect("the app starts");
+        assert_eq!(
+            app.window_restore,
+            Some(WindowGeometry {
+                size: vec2(1280.0, 800.0),
+                position: Some(egui::pos2(100.0, 50.0)),
+            })
+        );
+        drop(app);
+
+        // Malformed text is ignored, so the window opens at the size from `main.rs`.
+        set_window_geometry(&data, "nonsense");
+        let app = App::new(&Context::default(), config(data, cache)).expect("the app starts");
+        assert_eq!(app.window_restore, None);
+    }
+
+    /// A viewport at `(100, 50)` of `1280x800`, closing when `close` is true.
+    fn closing_viewport(close: bool) -> ViewportInfo {
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), vec2(1280.0, 800.0));
+        ViewportInfo {
+            events: if close {
+                vec![ViewportEvent::Close]
+            } else {
+                Vec::new()
+            },
+            inner_rect: Some(rect),
+            outer_rect: Some(rect),
+            ..Default::default()
+        }
+    }
+
+    fn show_viewport(ctx: &Context, info: ViewportInfo) {
+        let raw = RawInput {
+            viewports: std::iter::once((ViewportId::ROOT, info)).collect(),
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn a_close_request_saves_the_window_size_and_position() {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path().join("data");
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(&data).expect("the data folder");
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, config(data, cache)).expect("the app starts");
+
+        show_viewport(&ctx, closing_viewport(true));
+        app.remember_window_if_closing(&ctx);
+
+        assert_eq!(
+            app.shared
+                .store
+                .setting("window")
+                .expect("the setting reads")
+                .as_deref(),
+            Some("1280x800@100,50")
+        );
+    }
+
+    #[test]
+    fn a_window_that_is_not_closing_is_not_saved() {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path().join("data");
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(&data).expect("the data folder");
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, config(data, cache)).expect("the app starts");
+
+        show_viewport(&ctx, closing_viewport(false));
+        app.remember_window_if_closing(&ctx);
+
+        assert_eq!(
+            app.shared
+                .store
+                .setting("window")
+                .expect("the setting reads"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_failed_window_save_becomes_an_error_notice() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        // Another connection holds the database, so the save cannot write.
+        let lock = rusqlite::Connection::open(dir.path().join(USER_DB))
+            .expect("the second connection opens");
+        lock.execute_batch("BEGIN EXCLUSIVE;")
+            .expect("the database is locked");
+        save_window(
+            &mut cx.store,
+            &mut cx.notices,
+            WindowGeometry::parse("1280x800").expect("the geometry parses"),
+        );
         assert_eq!(cx.notices.len(), 1);
         assert!(
             cx.notices[0]

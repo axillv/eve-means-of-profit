@@ -1,4 +1,19 @@
+use mop_market::cache::{Http, HttpResponse};
+
 use super::*;
+
+/// A PLEX market that answers with no orders, so a test's price copy never reaches the network.
+pub(super) struct NoPlex;
+
+impl Http for NoPlex {
+    fn get(&self, _url: &str, _if_none_match: Option<&str>) -> Result<HttpResponse, MarketError> {
+        Ok(HttpResponse {
+            status: 200,
+            body: "[]".to_owned(),
+            ..HttpResponse::default()
+        })
+    }
+}
 
 pub(super) fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE)
