@@ -328,6 +328,28 @@ mod tests {
     }
 
     #[test]
+    fn begin_login_with_asks_for_exactly_the_given_scopes() {
+        let dir = TempDir::new().expect("temp dir");
+        let secrets = Secrets {
+            store: Box::new(Memory::default()),
+            fallback: None,
+        };
+        let auth =
+            Auth::open(dir.path(), Box::new(Fake::default()), secrets, "abc123").expect("open");
+        let scopes = [
+            "esi-assets.read_assets.v1",
+            "esi-wallet.read_character_wallet.v1",
+        ];
+        let start = auth.begin_login_with(&scopes).expect("login starts");
+        assert_eq!(start.url, authorize_url("abc123", &scopes, &start.pkce));
+        assert!(
+            start.url.contains(
+                "&scope=esi-assets.read_assets.v1%20esi-wallet.read_character_wallet.v1&"
+            )
+        );
+    }
+
+    #[test]
     fn exchange_stores_the_token_and_lists_the_character() {
         let mut setup = setup(vec![
             token_reply(&character_token(), "R1"),

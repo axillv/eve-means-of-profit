@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mop_core::stock::CharacterId;
-use mop_esi::auth::{Auth, CLIENT_ID, LoginStart};
+use mop_esi::auth::{Auth, CLIENT_ID, LoginStart, SCOPES};
 use mop_esi::callback;
 use mop_esi::character_data::{self, CharacterData, Kind, Refreshed};
 use mop_esi::characters::Character;
@@ -66,6 +66,11 @@ pub trait EveAccess: Send {
     /// Starts a login. The pending login holds the address the browser opens and the wait for the
     /// answer. The text is what the player reads when the login cannot start.
     fn begin_login(&mut self) -> Result<PendingLogin, String>;
+    /// Starts a login that asks for the player's `scopes`, in the order given. The default asks
+    /// for the app's full [`SCOPES`] list, so fakes need not implement it.
+    fn begin_login_with(&mut self, _scopes: &[&str]) -> Result<PendingLogin, String> {
+        self.begin_login()
+    }
     /// Completes the login begun last with the code the wait gave: trades it for tokens and adds
     /// the character. Quick; the wait for the browser is [`PendingLogin::wait`].
     fn finish_login(&mut self, code: &str) -> Result<Character, EsiError>;
@@ -153,7 +158,11 @@ impl EveAccess for LiveEve {
     }
 
     fn begin_login(&mut self) -> Result<PendingLogin, String> {
-        match self.auth.begin_login() {
+        self.begin_login_with(&SCOPES)
+    }
+
+    fn begin_login_with(&mut self, scopes: &[&str]) -> Result<PendingLogin, String> {
+        match self.auth.begin_login_with(scopes) {
             Ok(start) => {
                 let url = start.url.clone();
                 let state = start.pkce.state().to_owned();

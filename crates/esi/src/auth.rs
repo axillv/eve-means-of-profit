@@ -116,11 +116,17 @@ impl Auth {
     }
 
     pub fn begin_login(&self) -> Result<LoginStart, EsiError> {
+        self.begin_login_with(&SCOPES)
+    }
+
+    /// Starts a login that asks for `scopes`, in the order given: the authorize URL lists exactly
+    /// those permissions.
+    pub fn begin_login_with(&self, scopes: &[&str]) -> Result<LoginStart, EsiError> {
         if self.client_id.is_empty() {
             return Err(EsiError::NoClientId);
         }
         let pkce = Pkce::new()?;
-        let url = authorize_url(&self.client_id, &SCOPES, &pkce);
+        let url = authorize_url(&self.client_id, scopes, &pkce);
         Ok(LoginStart { url, pkce })
     }
 
