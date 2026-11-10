@@ -15,6 +15,8 @@ pub enum SdeError {
     Zip(zip::result::ZipError),
     /// The source has no file with this name.
     MissingFile(String),
+    /// A whole part of the download is empty, so the game data is not usable.
+    EmptyPart(&'static str),
     Json {
         file: String,
         line: usize,
@@ -79,6 +81,7 @@ impl fmt::Display for SdeError {
             Self::Io { path, source } => write!(f, "cannot read {}: {source}", path.display()),
             Self::Zip(error) => write!(f, "cannot read the zip archive: {error}"),
             Self::MissingFile(name) => write!(f, "the source has no {name}"),
+            Self::EmptyPart(part) => write!(f, "the download has no {part}"),
             Self::Json {
                 file,
                 line,
@@ -141,6 +144,7 @@ impl std::error::Error for SdeError {
             Self::Zip(error) => Some(error),
             Self::Sqlite(error) => Some(error),
             Self::MissingFile(_)
+            | Self::EmptyPart(_)
             | Self::Json { .. }
             | Self::MissingField { .. }
             | Self::MissingEnglishName { .. }

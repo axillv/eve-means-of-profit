@@ -103,6 +103,7 @@ pub fn import(source: &Path, db: &Path) -> Result<ImportReport, SdeError> {
     remove_if_exists(&pending)?;
     let download = Download::read(&mut Source::open(source)?)?;
     let report = download.report();
+    check_parts(&report)?;
     match write_pending(&pending, &download).and_then(|()| rename_over(&pending, db)) {
         Ok(()) => Ok(report),
         Err(error) => Err(match try_remove(&pending) {
@@ -110,6 +111,32 @@ pub fn import(source: &Path, db: &Path) -> Result<ImportReport, SdeError> {
             Err(cleanup) => cleanup_failed(&pending, &cleanup, &error),
         }),
     }
+}
+
+/// Refuses a download in which a whole part of the game data is empty. The parts are checked in a
+/// fixed order, so the first one that is missing is the one named.
+fn check_parts(report: &ImportReport) -> Result<(), SdeError> {
+    let parts = [
+        (report.types, "items"),
+        (report.groups, "groups"),
+        (report.categories, "categories"),
+        (report.recipes, "recipes"),
+        (report.material_rows, "recipe materials"),
+        (report.structures, "structures"),
+        (report.rigs, "rigs"),
+        (report.systems, "solar systems"),
+        (report.regions, "regions"),
+        (report.stations, "stations"),
+        (report.decryptors, "decryptors"),
+        (report.structure_job_costs, "structure job costs"),
+        (report.invention_activities, "invention recipes"),
+    ];
+    for (count, part) in parts {
+        if count == 0 {
+            return Err(SdeError::EmptyPart(part));
+        }
+    }
+    Ok(())
 }
 
 /// Where the files come from: a directory, or a zip with the files at its root.
@@ -817,4 +844,119 @@ fn optional_volume(
             }
         })
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use tempfile::TempDir;
+
+    use super::write::pending_path;
+    use super::{Download, ImportReport, Source, check_parts, import};
+    use crate::SdeError;
+
+    type EmptiedPart = (&'static str, fn(&mut ImportReport));
+
+    fn fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sde-3607705")
+    }
+
+    /// The report of the fixture, read the way `import` reads it.
+    fn fixture_report() -> ImportReport {
+        let mut source = Source::open(&fixture()).unwrap();
+        Download::read(&mut source).unwrap().report()
+    }
+
+    /// A fresh copy of the fixture directory, which a test may change.
+    fn fixture_copy(dir: &TempDir) -> PathBuf {
+        let copy = dir.path().join("source");
+        fs::create_dir(&copy).unwrap();
+        for entry in fs::read_dir(fixture()).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
+        }
+        copy
+    }
+
+    #[test]
+    fn the_fixture_has_every_part() {
+        check_parts(&fixture_report()).unwrap();
+    }
+
+    #[test]
+    fn each_empty_part_is_named() {
+        let report = fixture_report();
+        let emptied: [EmptiedPart; 13] = [
+            ("items", |report| report.types = 0),
+            ("groups", |report| report.groups = 0),
+            ("categories", |report| report.categories = 0),
+            ("recipes", |report| report.recipes = 0),
+            ("recipe materials", |report| report.material_rows = 0),
+            ("structures", |report| report.structures = 0),
+            ("rigs", |report| report.rigs = 0),
+            ("solar systems", |report| report.systems = 0),
+            ("regions", |report| report.regions = 0),
+            ("stations", |report| report.stations = 0),
+            ("decryptors", |report| report.decryptors = 0),
+            ("structure job costs", |report| {
+                report.structure_job_costs = 0;
+            }),
+            ("invention recipes", |report| {
+                report.invention_activities = 0;
+            }),
+        ];
+        for (name, empty) in emptied {
+            let mut report = report.clone();
+            empty(&mut report);
+            assert!(
+                matches!(check_parts(&report), Err(SdeError::EmptyPart(part)) if part == name),
+                "{name} was not refused"
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_empty_part_in_the_order_is_named() {
+        let mut report = fixture_report();
+        report.rigs = 0;
+        report.decryptors = 0;
+        assert!(matches!(
+            check_parts(&report),
+            Err(SdeError::EmptyPart("rigs"))
+        ));
+    }
+
+    #[test]
+    fn counts_of_left_out_rows_may_be_zero() {
+        let mut report = fixture_report();
+        report.stargates = 0;
+        report.skipped_unpublished = 0;
+        report.duplicates = 0;
+        check_parts(&report).unwrap();
+    }
+
+    #[test]
+    fn a_download_with_no_stations_keeps_the_old_data() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("sde.db");
+        import(&fixture(), &db).unwrap();
+        let source = fixture_copy(&dir);
+        fs::write(source.join("npcStations.jsonl"), "").unwrap();
+
+        let error = import(&source, &db).unwrap_err();
+        assert!(
+            matches!(&error, SdeError::EmptyPart("stations")),
+            "expected no stations, got {error:?}"
+        );
+        assert_eq!(error.to_string(), "the download has no stations");
+
+        let sde = crate::Sde::open(&db).unwrap();
+        assert_eq!(
+            sde.station(60003760).unwrap().unwrap().name,
+            "Jita IV - Moon 4 - Caldari Navy Assembly Plant"
+        );
+        assert!(!pending_path(&db).exists());
+    }
 }
