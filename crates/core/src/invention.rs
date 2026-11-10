@@ -8,7 +8,9 @@
     clippy::integer_division
 )]
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Mutex;
 
 use crate::decimal::div_round;
 use crate::industry::TypeId;
@@ -224,6 +226,36 @@ pub fn copies_needed(t2_runs: u64, runs_per_copy: u32) -> Result<u64, InventionE
     ok(whole.checked_add(partial))
 }
 
+/// The key of one confidence result: copies, chance numerator, chance denominator, confidence ppm.
+type MemoKey = (u64, u128, u128, u32);
+
+/// The most confidence results the memo keeps before it starts over.
+const MEMO_LIMIT: usize = 1_024;
+
+/// Confidence results worked out before, so a plan line is counted once rather than on each frame.
+#[derive(Default)]
+struct Memo {
+    results: BTreeMap<MemoKey, Result<u64, InventionError>>,
+}
+
+impl Memo {
+    fn get(&self, key: &MemoKey) -> Option<Result<u64, InventionError>> {
+        self.results.get(key).copied()
+    }
+
+    fn insert(&mut self, key: MemoKey, result: Result<u64, InventionError>) {
+        if self.results.len() >= MEMO_LIMIT {
+            self.results.clear();
+        }
+        self.results.insert(key, result);
+    }
+}
+
+/// The memo of confidence results; a poisoned lock means nothing is read or stored.
+static CONFIDENCE_MEMO: Mutex<Memo> = Mutex::new(Memo {
+    results: BTreeMap::new(),
+});
+
 /// The attempts to buy for `copies` copies, under `rule`.
 pub fn attempts(copies: u64, chance: Chance, rule: AttemptRule) -> Result<u64, InventionError> {
     let confidence = match rule {
@@ -243,7 +275,17 @@ pub fn attempts(copies: u64, chance: Chance, rule: AttemptRule) -> Result<u64, I
     }
     match confidence {
         None => expected_attempts(copies, chance),
-        Some(ppm) => attempts_for_confidence(copies, chance, ppm),
+        Some(ppm) => {
+            let key = (copies, chance.num, chance.den, ppm);
+            if let Some(hit) = CONFIDENCE_MEMO.lock().ok().and_then(|memo| memo.get(&key)) {
+                return hit;
+            }
+            let result = attempts_for_confidence(copies, chance, ppm);
+            if let Ok(mut memo) = CONFIDENCE_MEMO.lock() {
+                memo.insert(key, result);
+            }
+            result
+        }
     }
 }
 
@@ -308,16 +350,42 @@ fn attempts_for_confidence(
     if let Some(first) = below.first_mut() {
         *first = FP;
     }
+    let last = successes.saturating_sub(1);
+    // Only slots `low ..= high` may be non-zero: a slot that held 0 with 0 below it stays 0.
+    let mut low = 0usize;
+    let mut high = 0usize;
+    let mut any = true;
     let mut at_least = 0u128;
     for n in 1..=MAX_ATTEMPTS {
-        let top = below.last().copied().unwrap_or(0);
+        let top = below.get(last).copied().unwrap_or(0);
         at_least = ok(at_least.checked_add(fp_mul(top, p)?))?;
-        // Walk up so each slot still holds its old value when the slot above it reads it.
-        let mut prev_old = 0u128;
-        for slot in below.iter_mut() {
-            let current_old = *slot;
-            *slot = ok(fp_mul(current_old, q)?.checked_add(fp_mul(prev_old, p)?))?;
-            prev_old = current_old;
+        if any {
+            let end = high.saturating_add(1).min(last);
+            // Walk up so each slot still holds its old value when the slot above it reads it.
+            let mut prev_old = 0u128;
+            let mut next_low = None;
+            let mut next_high = 0usize;
+            for slot in low..=end {
+                let cell = below.get_mut(slot).ok_or(InventionError::Overflow)?;
+                let current_old = *cell;
+                let value = ok(fp_mul(current_old, q)?.checked_add(fp_mul(prev_old, p)?))?;
+                *cell = value;
+                prev_old = current_old;
+                if value != 0 {
+                    if next_low.is_none() {
+                        next_low = Some(slot);
+                    }
+                    next_high = slot;
+                }
+            }
+            match next_low {
+                Some(slot) => {
+                    low = slot;
+                    high = next_high;
+                }
+                // Every remaining probability underflowed to 0, so no slot can change again.
+                None => any = false,
+            }
         }
         if at_least >= target {
             return Ok(n);
@@ -562,6 +630,69 @@ mod tests {
             assert_eq!(attempts(copies, chance, at(900_000)), Ok(ninety));
             assert_eq!(attempts(copies, chance, at(990_000)), Ok(ninety_nine));
         }
+    }
+
+    #[test]
+    fn confidence_attempts_at_scale() {
+        let at = |ppm| AttemptRule::Confidence(Rate::from_ppm(ppm));
+        assert_eq!(attempts(200, b(), at(990_000)), Ok(670));
+        assert_eq!(attempts(500, b(), at(990_000)), Ok(1_598));
+        assert_eq!(attempts(500, b(), at(500_000)), Ok(1_470));
+        assert_eq!(attempts(2_000, b(), at(990_000)), Ok(6_135));
+    }
+
+    #[test]
+    fn a_confidence_result_is_memoised() {
+        let key = (321, b().num, b().den, 990_000);
+        // Start empty so inserts from another test cannot fill the memo in between.
+        if let Ok(mut memo) = CONFIDENCE_MEMO.lock() {
+            memo.results.clear();
+        }
+        let answer = attempts(321, b(), AttemptRule::Confidence(Rate::from_ppm(990_000)))
+            .expect("321 copies are under the cap");
+        let stored = CONFIDENCE_MEMO
+            .lock()
+            .expect("the memo lock is not poisoned")
+            .get(&key);
+        assert_eq!(stored, Some(Ok(answer)));
+        assert_eq!(
+            attempts(321, b(), AttemptRule::Confidence(Rate::from_ppm(990_000))),
+            Ok(answer)
+        );
+    }
+
+    #[test]
+    fn the_memo_starts_over_at_its_limit() {
+        let mut memo = Memo::default();
+        for copies in 1..=1_024u64 {
+            memo.insert((copies, 1, 2, 500_000), Ok(copies));
+        }
+        memo.insert((1_025, 1, 2, 500_000), Ok(1_025));
+        assert_eq!(memo.results.len(), 1);
+        assert_eq!(memo.get(&(1_025, 1, 2, 500_000)), Some(Ok(1_025)));
+        assert_eq!(memo.get(&(1, 1, 2, 500_000)), None);
+
+        let mut memo = Memo::default();
+        for copies in 1..=1_023u64 {
+            memo.insert((copies, 1, 2, 500_000), Ok(copies));
+        }
+        memo.insert((1_024, 1, 2, 500_000), Ok(1_024));
+        assert_eq!(memo.results.len(), 1_024);
+        assert_eq!(memo.get(&(1_024, 1, 2, 500_000)), Some(Ok(1_024)));
+    }
+
+    #[test]
+    fn a_count_at_the_cap_finishes_or_reports_too_many() {
+        let near_certain = Chance {
+            num: 9_999_999,
+            den: 10_000_000,
+        };
+        let at = |ppm| AttemptRule::Confidence(Rate::from_ppm(ppm));
+        assert_eq!(attempts(100_000, near_certain, at(990_000)), Ok(100_000));
+        assert_eq!(
+            attempts(100_000, near_certain, at(990_050)),
+            Err(InventionError::TooManyAttempts)
+        );
     }
 
     #[test]
