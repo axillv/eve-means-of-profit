@@ -16,7 +16,7 @@ How the app is put together: what each part does, where its data comes from, and
                               prices)     data)      read-only)  SQLite)    profit, stock)
 ```
 
-Every crate except `app` is plain Rust with no UI. `core` depends on nothing; the others depend on `core`, and `store` also on `market` and `sde`. Only `app` uses egui. A different front end would replace `crates/app` and keep the rest.
+Every crate except `app` is plain Rust with no UI. `core` depends on nothing; the others depend on `core`, and `store` also on `market` and `sde`. `update` also depends on `sde` (for its downloader). Only `app` uses egui. A different front end would replace `crates/app` and keep the rest.
 
 ## The crates
 
@@ -28,6 +28,7 @@ Every crate except `app` is plain Rust with no UI. `core` depends on nothing; th
 | `sde` | `mop-sde` | The game's static data (item names, volumes, recipes, invention, structures and rigs, the map), downloaded from EVE's developer site and imported into a local database. |
 | `jeve` | `mop-jeve` | Reads a jEveAssets profile file: its characters, assets, blueprints and stockpiles. Read-only. The file also holds login tokens; the reader never selects them. |
 | `store` | `mop-store` | Everything the user owns or set up: plans, facilities, freight routes, settings, stockpiles, reservations, blueprints, wallet journal and transactions, the change log, net worth history and price history. One SQLite file, one transaction per method. |
+| `update` | `mop-update` | The app's own updates: asks GitHub for the newest release, downloads this system's program, checks its size and its minisign signature against the release key built into the app, replaces the program and keeps the old one, and decides at start whether a new version failed and must be rolled back. No UI. |
 | `app` | `eve-means-of-profit` | The desktop program: pages, panels, layouts, the first-run setup, and the worker thread. |
 
 ## Where data comes from
@@ -39,8 +40,9 @@ Every crate except `app` is plain Rust with no UI. `core` depends on nothing; th
 | Fuzzwork (`market.fuzzwork.co.uk`) | The Forge's summary prices for every item | `market` |
 | EVE developer site (static data export) | Items, recipes, map, structures | `sde` |
 | jEveAssets on the same machine | An existing profile, so you don't start from nothing | `jeve` |
+| GitHub (`api.github.com`) | Whether a newer version of the app is out, and its download, once at start (can be turned off in Settings) and when you click Check now | `update` |
 
-Nothing is sent anywhere else. There is no server: all data stays on your machine.
+Apart from that check, nothing is sent anywhere else. There is no server: all data stays on your machine.
 
 ## Where it lives on disk
 
@@ -53,6 +55,7 @@ In the system's data folder for `eve-means-of-profit` (on Linux `~/.local/share/
 | `esi/` | Login data for your characters. |
 | `images/` | Item icons and character portraits from `images.evetech.net`. |
 | `layouts.txt` | Your saved page layouts. |
+| `update/` | A downloaded new version while it is checked, the previous program and a copy of `user.sqlite` from just before the new version's first start, and a short note (`pending.txt`) about an update in progress. |
 
 Until the first release, `user.sqlite` has no upgrade steps: when its stored layout differs from the one the program expects, the old file is set aside and a fresh one is made. Numbered upgrade steps start at the first release.
 
