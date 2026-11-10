@@ -320,7 +320,10 @@ fn read_owners(connection: &Connection) -> Result<Loaded, JeveError> {
         }
         let character = JeveCharacter {
             character_id,
-            name: cell(row.name, "owners", "name", character_id)?,
+            name: row
+                .name
+                .filter(|name| name.chars().any(|character| !character.is_whitespace()))
+                .unwrap_or_else(|| format!("Character {character_id}")),
             shown: row.show.is_none_or(|show| show != 0),
             login_expired: row.invalid.is_some_and(|invalid| invalid != 0),
             assets_updated: row.assetslastupdate.map(|ms| ms.div_euclid(1000)),

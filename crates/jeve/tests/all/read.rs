@@ -208,6 +208,43 @@ INSERT INTO blueprints (accountid, itemid, locationid, typeid, flagid, flagstrin
     }
 
     #[test]
+    fn a_null_name_becomes_a_character_placeholder() {
+        let data = read(&fixture(
+            "UPDATE owners SET name = NULL WHERE accountid = 'a1';",
+        ));
+
+        assert_eq!(character(&data, 90000001).name, "Character 90000001");
+        assert_eq!(character(&data, 90000002).name, "Bo Lin");
+    }
+
+    #[test]
+    fn an_empty_name_becomes_a_character_placeholder() {
+        let data = read(&fixture(
+            "UPDATE owners SET name = '' WHERE accountid = 'a2';",
+        ));
+
+        assert_eq!(character(&data, 90000002).name, "Character 90000002");
+    }
+
+    #[test]
+    fn a_name_of_spaces_becomes_a_character_placeholder() {
+        let data = read(&fixture(
+            "UPDATE owners SET name = '   ' WHERE accountid = 'a2';",
+        ));
+
+        assert_eq!(character(&data, 90000002).name, "Character 90000002");
+    }
+
+    #[test]
+    fn a_name_with_text_is_kept_as_written() {
+        let data = read(&fixture(
+            "UPDATE owners SET name = ' Ana Ward' WHERE accountid = 'a1';",
+        ));
+
+        assert_eq!(character(&data, 90000001).name, " Ana Ward");
+    }
+
+    #[test]
     fn ana_assets_are_exact() {
         let data = read(&fixture(""));
 
@@ -466,10 +503,6 @@ INSERT INTO blueprints (accountid, itemid, locationid, typeid, flagid, flagstrin
             (
                 "UPDATE blueprints SET quantity = 4294967296 WHERE itemid = 2002;",
                 ("blueprints", "quantity", 2002),
-            ),
-            (
-                "UPDATE owners SET name = NULL WHERE accountid = 'a1';",
-                ("owners", "name", 90_000_001),
             ),
         ];
         for (extra, expected) in cases {
