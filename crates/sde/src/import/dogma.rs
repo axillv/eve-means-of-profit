@@ -10,8 +10,8 @@ use crate::error::SdeError;
 use super::{
     ATTR_CHANCE, ATTR_DECRYPTOR_ME, ATTR_DECRYPTOR_RUNS, ATTR_DECRYPTOR_TE, ATTR_HIGH_SECURITY,
     ATTR_JOB_COST, ATTR_LOW_SECURITY, ATTR_NULL_SECURITY, ATTR_RIG_MATERIAL_MANUFACTURING,
-    ATTR_RIG_MATERIAL_REACTION, ATTR_RIG_SIZE, ATTR_STRUCTURE_MATERIAL, DECRYPTOR_GROUP_NAME,
-    GroupRow, MODIFIER_SOURCES_FILE, RIG_CATEGORY, RIG_FIT_ATTRIBUTES, STRUCTURE_GROUPS, Source,
+    ATTR_RIG_MATERIAL_REACTION, ATTR_RIG_SIZE, ATTR_STRUCTURE_MATERIAL, DECRYPTOR_GROUP, GroupRow,
+    MODIFIER_SOURCES_FILE, RIG_CATEGORY, RIG_FIT_ATTRIBUTES, STRUCTURE_GROUPS, Source,
     TARGET_FILTERS_FILE, TYPE_DOGMA_FILE, TypeRow, parse_file, required,
 };
 
@@ -253,16 +253,10 @@ type Attributes = (Vec<Decryptor>, Vec<(TypeId, u32)>);
 pub(super) fn read_attributes(
     source: &mut Source,
     types: &[TypeRow],
-    groups: &[GroupRow],
 ) -> Result<Attributes, SdeError> {
-    let decryptor_groups: BTreeSet<u32> = groups
-        .iter()
-        .filter(|group| group.name.as_deref() == Some(DECRYPTOR_GROUP_NAME))
-        .map(|group| group.id)
-        .collect();
     let decryptor_ids: BTreeSet<TypeId> = types
         .iter()
-        .filter(|row| row.published && decryptor_groups.contains(&row.group_id))
+        .filter(|row| row.published && row.group_id == DECRYPTOR_GROUP)
         .map(|row| row.id)
         .collect();
     let mut decryptor_dogma = BTreeMap::new();

@@ -47,7 +47,8 @@ const MAP_REGIONS_FILE: &str = "mapRegions.jsonl";
 const STRUCTURE_GROUPS: [u32; 2] = [ENGINEERING_COMPLEX_GROUP, REFINERY_GROUP];
 const RIG_CATEGORY: u32 = 66;
 /// The group of the eight decryptors the app reads. Other decryptor groups are not read.
-const DECRYPTOR_GROUP_NAME: &str = "Generic Decryptor";
+/// (Generic Decryptor)
+const DECRYPTOR_GROUP: u32 = 1304;
 
 /// Dogma attributes, as in the download. Values are read as exact decimals at the stated places.
 const ATTR_CHANCE: u32 = 1112;
@@ -280,7 +281,7 @@ impl Download {
         let categories = read_rows(source, CATEGORIES_FILE, CategoryRow::from_record)?;
         let groups = read_rows(source, GROUPS_FILE, GroupRow::from_record)?;
         let types = read_types(source, &groups)?;
-        let (decryptors, job_costs) = read_attributes(source, &types, &groups)?;
+        let (decryptors, job_costs) = read_attributes(source, &types)?;
         let blueprints: Vec<(usize, BlueprintRecord)> = parse_file(source, BLUEPRINTS_FILE)?;
         let inventions = read_inventions(&types, &blueprints)?;
         let recipes = Recipes::from_blueprints(&types, blueprints)?;
@@ -878,6 +879,69 @@ mod tests {
             fs::copy(entry.path(), copy.join(entry.file_name())).unwrap();
         }
         copy
+    }
+
+    /// Changes the line of a copied `.jsonl` file whose `_key` is `key`, as JSON.
+    fn edit_key(file: &Path, key: u64, edit: impl FnOnce(&mut serde_json::Value)) {
+        let content = fs::read_to_string(file).unwrap();
+        let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
+        let index = lines
+            .iter()
+            .position(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .is_ok_and(|value| value["_key"] == key)
+            })
+            .unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&lines[index]).unwrap();
+        edit(&mut value);
+        lines[index] = value.to_string();
+        fs::write(file, lines.join("\n") + "\n").unwrap();
+    }
+
+    /// Sets `published` to false on every copied type in group 1304. Returns how many changed.
+    fn unpublish_decryptors(file: &Path) -> usize {
+        let content = fs::read_to_string(file).unwrap();
+        let mut changed = 0;
+        let lines: Vec<String> = content
+            .lines()
+            .map(|line| {
+                let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+                if value["groupID"] == 1304 {
+                    value["published"] = serde_json::json!(false);
+                    changed += 1;
+                }
+                value.to_string()
+            })
+            .collect();
+        fs::write(file, lines.join("\n") + "\n").unwrap();
+        changed
+    }
+
+    #[test]
+    fn a_renamed_decryptor_group_still_gives_the_eight_decryptors() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("sde.db");
+        let source = fixture_copy(&dir);
+        edit_key(&source.join("groups.jsonl"), 1304, |value| {
+            value["name"]["en"] = serde_json::json!("Renamed Decryptor");
+        });
+
+        let report = import(&source, &db).unwrap();
+        assert_eq!(report.decryptors, 8);
+    }
+
+    #[test]
+    fn unpublished_decryptors_are_refused() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("sde.db");
+        let source = fixture_copy(&dir);
+        assert_eq!(unpublish_decryptors(&source.join("types.jsonl")), 8);
+
+        let error = import(&source, &db).unwrap_err();
+        assert!(
+            matches!(error, SdeError::EmptyPart("decryptors")),
+            "expected no decryptors, got {error:?}"
+        );
     }
 
     #[test]
