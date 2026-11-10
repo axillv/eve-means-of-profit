@@ -1,10 +1,8 @@
 //! The Places panel of the Assets page: regions, systems, places and the containers that hold items,
 //! with the item count and the value under each. [`build`] is pure; [`show`] draws the panel.
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use egui::{Color32, Id, Label, RichText, Sense, Ui};
@@ -15,7 +13,6 @@ use mop_core::stock::{CharacterAssets, ItemId, LocationId, ResolvedAsset, resolv
 use mop_esi::places::FIRST_STRUCTURE_ID;
 use mop_market::book::PriceRule;
 use mop_sde::{Sde, SdeError};
-use mop_store::settings::{RuleTarget, RuleValue};
 
 use super::name_dialog::{self, Dialog};
 use super::worth::Worth;
@@ -300,16 +297,11 @@ fn columns() -> Vec<Column> {
 /// What the panel reads. The tree is rebuilt only when one of these changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Key {
-    /// Each stock character with its data revision.
-    characters: Vec<(i64, u64)>,
-    /// A hash of jEve's assets: jEve's data is replaced whole, and any change in it changes this.
-    jeve_hash: u64,
+    /// How many times the stock has been rebuilt.
+    stock: u64,
     unticked: BTreeSet<i64>,
-    /// The app-wide `Value items at` price.
-    rule: PriceRule,
-    /// The price rules in force when the tree is built.
-    rules: BTreeMap<RuleTarget, RuleValue>,
-    typed: BTreeMap<i64, String>,
+    /// The store's write revision when the tree was built.
+    settings: u64,
     /// When the held market file was published; a new file changes it.
     published_at: Option<i64>,
 }
@@ -324,10 +316,17 @@ struct Built {
     index: HashMap<u64, usize>,
     /// When the market published the held file, if it has rows.
     published_at: Option<i64>,
+    /// The app-wide `Value items at` price the tree was built with.
+    rule: PriceRule,
 }
 
 impl Built {
-    fn new(key: Key, tree: Result<Tree, TreeError>, published_at: Option<i64>) -> Self {
+    fn new(
+        key: Key,
+        tree: Result<Tree, TreeError>,
+        published_at: Option<i64>,
+        rule: PriceRule,
+    ) -> Self {
         let rows = tree
             .as_ref()
             .map(|tree| rows(&tree.entries))
@@ -348,6 +347,7 @@ impl Built {
             rows,
             index,
             published_at,
+            rule,
         }
     }
 }
@@ -359,6 +359,8 @@ struct State {
     dialog: Option<Dialog>,
     /// What the player typed in `Search places`.
     search: String,
+    /// The unticked characters and the store revision they were read at.
+    unticked: Option<(u64, BTreeSet<i64>)>,
 }
 
 /// What the table asked for this frame: a row picked, and a structure to name.
@@ -383,13 +385,25 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Shared) {
 }
 
 fn draw(state: &mut State, ui: &mut Ui, cx: &mut Shared) {
-    let stock = cx.session.stock_characters();
-    let unticked = match unticked(cx) {
-        Ok(unticked) => unticked,
-        Err(message) => {
-            ui.colored_label(cx.style.neg, message);
-            BTreeSet::new()
-        }
+    let stock = cx.session.stock();
+    let revision = cx.store.revision();
+    let cached = state
+        .unticked
+        .as_ref()
+        .filter(|(cached, _)| *cached == revision)
+        .map(|(_, set)| set.clone());
+    let unticked = match cached {
+        Some(unticked) => unticked,
+        None => match unticked(cx) {
+            Ok(unticked) => {
+                state.unticked = Some((revision, unticked.clone()));
+                unticked
+            }
+            Err(message) => {
+                ui.colored_label(cx.style.neg, message);
+                BTreeSet::new()
+            }
+        },
     };
     filter(ui, cx, &stock, &unticked);
     ui.add(egui::TextEdit::singleline(&mut state.search).hint_text("Search places"));
@@ -435,7 +449,7 @@ fn draw(state: &mut State, ui: &mut Ui, cx: &mut Shared) {
         }
     }
     let now = (cx.clock)();
-    ui.label(footer(built.key.rule, built.published_at, now));
+    ui.label(footer(built.rule, built.published_at, now));
     name_dialog::show(&mut state.dialog, ui.ctx(), cx);
 }
 
@@ -675,7 +689,7 @@ fn current(
     picked: &BTreeSet<i64>,
 ) -> Result<Arc<Built>, String> {
     let now = (cx.clock)();
-    let key = cache_key(cx, stock, unticked, now)?;
+    let key = cache_key(cx, unticked);
     if let Some(built) = state.built.as_ref().filter(|built| built.key == key) {
         return Ok(Arc::clone(built));
     }
@@ -684,59 +698,13 @@ fn current(
     Ok(built)
 }
 
-fn cache_key(
-    cx: &mut Shared,
-    stock: &[CharacterAssets],
-    unticked: &BTreeSet<i64>,
-    now: i64,
-) -> Result<Key, String> {
-    let rule = cx
-        .store
-        .value_price()
-        .map_err(|error| format!("Could not read the value price: {error}"))?;
-    let rules = cx
-        .store
-        .price_rules_at(now)
-        .map_err(|error| format!("Could not read the price rules: {error}"))?;
-    let published_at = cx.market.held().published_at;
-    let typed = cx
-        .store
-        .structure_names()
-        .map_err(|error| format!("Could not read the structure names: {error}"))?;
-    let characters = stock
-        .iter()
-        .map(|character| {
-            let revision =
-                u64::try_from(character.character_id).map_or(0, |id| cx.session.revision(id));
-            (character.character_id, revision)
-        })
-        .collect();
-    let jeve_hash = cx.session.jeve().map_or(0, |jeve| {
-        let mut hasher = DefaultHasher::new();
-        for held in &jeve.characters {
-            for asset in &held.assets.assets {
-                (
-                    asset.item_id,
-                    asset.type_id,
-                    asset.location_id,
-                    asset.quantity,
-                    asset.singleton,
-                    &asset.flag,
-                )
-                    .hash(&mut hasher);
-            }
-        }
-        hasher.finish()
-    });
-    Ok(Key {
-        characters,
-        jeve_hash,
+fn cache_key(cx: &Shared, unticked: &BTreeSet<i64>) -> Key {
+    Key {
+        stock: cx.session.stock_revision(),
         unticked: unticked.clone(),
-        rule,
-        rules,
-        typed,
-        published_at,
-    })
+        settings: cx.store.revision(),
+        published_at: cx.market.held().published_at,
+    }
 }
 
 /// Reads the game data and the held market file, and builds the tree of the picked characters' assets.
@@ -774,6 +742,7 @@ fn build_for(
     let held = cx.market.held();
     let worth = Worth::load(&cx.store, &held, sde, &valued, now)?;
     let published_at = worth.published_at();
+    let rule = worth.rule();
     let types: HashMap<TypeId, TypeFacts> = named
         .into_iter()
         .map(|(type_id, name, valued)| {
@@ -804,7 +773,7 @@ fn build_for(
         cx.notices
             .push(Notice::error(TreeError::ValueTooLarge.to_string()));
     }
-    Ok(Built::new(key, tree, published_at))
+    Ok(Built::new(key, tree, published_at, rule))
 }
 
 pub(super) fn game_data_error(error: &SdeError) -> String {
@@ -987,6 +956,28 @@ mod tests {
             .iter()
             .find(|entry| entry.key == wanted)
             .unwrap()
+    }
+
+    #[test]
+    fn the_built_tree_keeps_the_rule_it_was_priced_with() {
+        let key = Key {
+            stock: 7,
+            unticked: BTreeSet::new(),
+            settings: 3,
+            published_at: Some(5),
+        };
+        let built = Built::new(
+            key,
+            Ok(Tree {
+                entries: Vec::new(),
+                too_large: false,
+            }),
+            Some(5),
+            PriceRule::BuyMedian,
+        );
+        assert_eq!(built.rule, PriceRule::BuyMedian);
+        assert_eq!(built.published_at, Some(5));
+        assert!(footer(built.rule, built.published_at, 5).starts_with("Prices: Forge buy, middle"));
     }
 
     #[test]

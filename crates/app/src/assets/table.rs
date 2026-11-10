@@ -13,9 +13,7 @@ use mop_core::industry::TypeId;
 use mop_core::money::Money;
 use mop_core::stock::{Asset, CharacterAssets, ItemId, LocationId, ResolvedAsset, resolve};
 use mop_core::volume::Volume;
-use mop_market::book::PriceRule;
 use mop_market::fuzzwork::Side;
-use mop_store::settings::{RuleTarget, RuleValue};
 
 use super::tree::{self, CATEGORY_BLUEPRINT, Geo};
 use super::value::stack_value;
@@ -777,6 +775,8 @@ fn inside_of(
 struct State {
     built: Option<Arc<Built>>,
     choices: Option<Choices>,
+    /// The unticked characters and the store revision they were read at.
+    unticked: Option<(u64, BTreeSet<i64>)>,
 }
 
 /// The choices the player made, and the settings that did not read.
@@ -790,16 +790,11 @@ struct Choices {
 /// What the panel reads. The table is rebuilt only when one of these changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Key {
-    /// Each stock character with its data revision.
-    characters: Vec<(i64, u64)>,
-    /// A hash of jEve's assets: jEve's data is replaced whole, and any change in it changes this.
-    jeve_hash: u64,
+    /// How many times the stock has been rebuilt.
+    stock: u64,
     unticked: BTreeSet<i64>,
-    /// The app-wide `Value items at` price.
-    rule: PriceRule,
-    /// The price rules in force when the table is built.
-    rules: BTreeMap<RuleTarget, RuleValue>,
-    typed: BTreeMap<i64, String>,
+    /// The store's write revision when the table was built.
+    settings: u64,
     /// When the held market file was published; a new file changes it.
     published_at: Option<i64>,
     /// The place, region, system or container picked.
@@ -841,13 +836,25 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Shared) {
 }
 
 fn draw(state: &mut State, ui: &mut Ui, cx: &mut Shared) {
-    let stock = cx.session.stock_characters();
-    let unticked = match tree::unticked(cx) {
-        Ok(unticked) => unticked,
-        Err(message) => {
-            ui.colored_label(cx.style.neg, message);
-            BTreeSet::new()
-        }
+    let stock = cx.session.stock();
+    let revision = cx.store.revision();
+    let cached = state
+        .unticked
+        .as_ref()
+        .filter(|(cached, _)| *cached == revision)
+        .map(|(_, set)| set.clone());
+    let unticked = match cached {
+        Some(unticked) => unticked,
+        None => match tree::unticked(cx) {
+            Ok(unticked) => {
+                state.unticked = Some((revision, unticked.clone()));
+                unticked
+            }
+            Err(message) => {
+                ui.colored_label(cx.style.neg, message);
+                BTreeSet::new()
+            }
+        },
     };
     let picked: BTreeSet<i64> = stock
         .iter()
@@ -1141,7 +1148,7 @@ fn current(
     group: Group,
     prices: PriceColumns,
 ) -> Result<Arc<Built>, String> {
-    let key = cache_key(cx, stock, unticked, now, group, prices)?;
+    let key = cache_key(cx, unticked, group, prices);
     if let Some(built) = state.built.as_ref().filter(|built| built.key == key) {
         return Ok(Arc::clone(built));
     }
@@ -1150,64 +1157,16 @@ fn current(
     Ok(built)
 }
 
-fn cache_key(
-    cx: &mut Shared,
-    stock: &[CharacterAssets],
-    unticked: &BTreeSet<i64>,
-    now: i64,
-    group: Group,
-    prices: PriceColumns,
-) -> Result<Key, String> {
-    let rule = cx
-        .store
-        .value_price()
-        .map_err(|error| format!("Could not read the value price: {error}"))?;
-    let rules = cx
-        .store
-        .price_rules_at(now)
-        .map_err(|error| format!("Could not read the price rules: {error}"))?;
-    let published_at = cx.market.held().published_at;
-    let typed = cx
-        .store
-        .structure_names()
-        .map_err(|error| format!("Could not read the structure names: {error}"))?;
-    let characters = stock
-        .iter()
-        .map(|character| {
-            let revision =
-                u64::try_from(character.character_id).map_or(0, |id| cx.session.revision(id));
-            (character.character_id, revision)
-        })
-        .collect();
-    let jeve_hash = cx.session.jeve().map_or(0, |jeve| {
-        let mut hasher = DefaultHasher::new();
-        for held in &jeve.characters {
-            for asset in &held.assets.assets {
-                (
-                    asset.item_id,
-                    asset.type_id,
-                    asset.location_id,
-                    asset.quantity,
-                    asset.singleton,
-                    &asset.flag,
-                )
-                    .hash(&mut hasher);
-            }
-        }
-        hasher.finish()
-    });
-    Ok(Key {
-        characters,
-        jeve_hash,
+fn cache_key(cx: &Shared, unticked: &BTreeSet<i64>, group: Group, prices: PriceColumns) -> Key {
+    Key {
+        stock: cx.session.stock_revision(),
         unticked: unticked.clone(),
-        rule,
-        rules,
-        typed,
-        published_at,
+        settings: cx.store.revision(),
+        published_at: cx.market.held().published_at,
         place: cx.selection.place,
         group,
         prices,
-    })
+    }
 }
 
 /// Reads the game data and the held market file, and builds the table of the picked characters'
@@ -1493,6 +1452,59 @@ mod tests {
             .iter()
             .find(|entry| entry.name == name)
             .unwrap_or_else(|| panic!("no entry named {name}"))
+    }
+
+    #[test]
+    fn the_cache_key_changes_with_each_input_it_reads() {
+        let key = Key {
+            stock: 7,
+            settings: 3,
+            published_at: Some(5),
+            place: None,
+            group: Group::Nothing,
+            prices: PriceColumns::default(),
+            unticked: BTreeSet::new(),
+        };
+        assert_eq!(
+            key,
+            Key {
+                stock: 7,
+                settings: 3,
+                published_at: Some(5),
+                place: None,
+                group: Group::Nothing,
+                prices: PriceColumns::default(),
+                unticked: BTreeSet::new(),
+            }
+        );
+        assert_ne!(
+            Key {
+                stock: 8,
+                ..key.clone()
+            },
+            key
+        );
+        assert_ne!(
+            Key {
+                settings: 4,
+                ..key.clone()
+            },
+            key
+        );
+        assert_ne!(
+            Key {
+                published_at: None,
+                ..key.clone()
+            },
+            key
+        );
+        assert_ne!(
+            Key {
+                unticked: BTreeSet::from([MAIN]),
+                ..key.clone()
+            },
+            key
+        );
     }
 
     #[test]
