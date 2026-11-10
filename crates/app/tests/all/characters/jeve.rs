@@ -108,6 +108,8 @@ fn a_jeve_read_during_a_login_wait_does_not_wait_for_the_login() {
     let mut harness = open(&env, &eve);
     until(&mut harness, "the jEve rows", |h| shown(h, "Hauler"));
     harness.get_by_label("Add character").click();
+    frames(&mut harness);
+    harness.get_by_label("LOG IN with EVE Online").click();
     until(&mut harness, "the waiting text", |h| {
         shown(h, "Waiting for the EVE login in your browser…")
     });
@@ -186,6 +188,8 @@ fn a_cancel_the_player_did_not_cause_is_an_error() {
     let mut harness = open(&env, &eve);
     harness.state_mut().shared_mut().notices.clear();
     harness.get_by_label("Add character").click();
+    frames(&mut harness);
+    harness.get_by_label("LOG IN with EVE Online").click();
     let expected = format!("Could not log in: {}", EsiError::Cancelled);
     until_notice_text(&mut harness, &expected);
     let held = &harness.state_mut().shared_mut().notices;
@@ -207,6 +211,8 @@ fn a_browser_that_will_not_open_is_an_error_and_the_login_goes_on() {
     let mut harness = open(&env, &eve);
     set_opener(&harness.ctx, Arc::new(|_| Err("no browser".to_owned())));
     harness.get_by_label("Add character").click();
+    frames(&mut harness);
+    harness.get_by_label("LOG IN with EVE Online").click();
     until_notice(&mut harness);
     let held = &harness.state_mut().shared_mut().notices;
     assert_eq!(
@@ -333,6 +339,8 @@ fn first_show_during_a_login(eve: &FakeEve, env: &Env) -> Harness<'static, App> 
         until(&mut harness, "the keychain notice", |h| shown(h, KEYCHAIN));
     }
     harness.get_by_label("Add character").click();
+    frames(&mut harness);
+    harness.get_by_label("LOG IN with EVE Online").click();
     until(&mut harness, "the waiting text", |h| {
         shown(h, "Waiting for the EVE login in your browser…")
     });
@@ -386,6 +394,8 @@ fn a_login_that_panics_ends_the_wait_with_an_error() {
     eve.panics = true;
     let mut harness = open(&env, &eve);
     harness.get_by_label("Add character").click();
+    frames(&mut harness);
+    harness.get_by_label("LOG IN with EVE Online").click();
     until_notice(&mut harness);
     frames(&mut harness);
     let held = &harness.state_mut().shared_mut().notices;

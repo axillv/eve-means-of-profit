@@ -8,6 +8,7 @@
 
 mod jeve;
 pub mod list;
+mod permissions;
 mod refresh;
 pub mod short_names;
 
@@ -154,6 +155,8 @@ struct Inner {
     waiting: Option<Arc<AtomicBool>>,
     /// The character whose Remove… asks for a confirmation.
     confirm: Option<(u64, String)>,
+    /// The Add character dialog, while it is open.
+    permissions: Option<permissions::Dialog>,
     keychain: Option<String>,
     keychain_asked: bool,
     jeve: jeve::State,
@@ -174,6 +177,7 @@ fn handle(ctx: &Context) -> Handle {
         busy: None,
         waiting: None,
         confirm: None,
+        permissions: None,
         keychain: None,
         keychain_asked: false,
         jeve: jeve::State::default(),
@@ -241,6 +245,16 @@ pub fn show(_page: &mut CharactersPage, panel: CharactersPanel, ui: &mut Ui, cx:
             if let Some(click) = click {
                 act(&mut inner, cx, &ctx, click);
             }
+            if let Some(dialog) = inner.permissions.as_mut() {
+                match permissions::show(&ctx, dialog) {
+                    permissions::Outcome::None => {}
+                    permissions::Outcome::Cancel => inner.permissions = None,
+                    permissions::Outcome::Login(scopes) => {
+                        inner.permissions = None;
+                        start_login(&mut inner, cx, &ctx, scopes);
+                    }
+                }
+            }
         }
         CharactersPanel::JeveData => jeve::show(ui, cx, &mut inner, &ctx),
     }
@@ -274,7 +288,7 @@ fn queue(inner: &mut Inner, cx: &mut Shared, job: impl FnOnce() + Send + 'static
 
 fn act(inner: &mut Inner, cx: &mut Shared, ctx: &Context, click: list::Click) {
     match click {
-        list::Click::Add => start_login(inner, cx, ctx),
+        list::Click::Add => inner.permissions = Some(permissions::Dialog::new()),
         list::Click::RefreshAll => {
             // The player started this refresh, so the tables sort at once with the new values.
             crate::table::resort_all(ctx);
@@ -312,7 +326,7 @@ fn name_of(cx: &Shared, id: u64) -> String {
         .map_or_else(|| id.to_string(), |character| character.name.clone())
 }
 
-fn start_login(inner: &mut Inner, cx: &mut Shared, ctx: &Context) {
+fn start_login(inner: &mut Inner, cx: &mut Shared, ctx: &Context, scopes: Vec<&'static str>) {
     let cancel = Arc::new(AtomicBool::new(false));
     inner.waiting = Some(Arc::clone(&cancel));
     inner.busy = Some("waiting for the EVE login".to_owned());
@@ -326,7 +340,7 @@ fn start_login(inner: &mut Inner, cx: &mut Shared, ctx: &Context) {
         .name("eve-login".to_owned())
         .spawn(move || {
             let attempt = catch_unwind(AssertUnwindSafe(|| {
-                run_login(&eve, &open, &cancel, &|msg| send(&tx, &ctx, msg))
+                run_login(&eve, &open, &cancel, &scopes, &|msg| send(&tx, &ctx, msg))
             }));
             let ended = attempt.unwrap_or_else(|_| {
                 Msg::LoginEnded(Notice::error(
@@ -345,14 +359,15 @@ fn start_login(inner: &mut Inner, cx: &mut Shared, ctx: &Context) {
 
 /// Begins the login, opens the browser, waits for the answer and completes the login. Returns
 /// what the page is told at the end; the notice about a browser that would not open is sent on
-/// the way. The lock on the login is held only for `begin_login` and `finish_login`.
+/// the way. The lock on the login is held only for `begin_login_with` and `finish_login`.
 fn run_login(
     eve: &Mutex<Box<dyn EveAccess>>,
     open: &Opener,
     cancel: &AtomicBool,
+    scopes: &[&'static str],
     send: &dyn Fn(Msg),
 ) -> Msg {
-    let begun = lock_eve(eve).begin_login();
+    let begun = lock_eve(eve).begin_login_with(scopes);
     let pending = match begun {
         Ok(pending) => pending,
         Err(text) => return Msg::LoginEnded(Notice::error(format!("Could not log in: {text}"))),

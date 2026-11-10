@@ -7,6 +7,7 @@ fn add_character_opens_the_browser_and_adds_the_character_that_logs_in() {
     let mut harness = open(&env, &eve);
     harness.get_by_label("Add character").click();
     frames(&mut harness);
+    harness.get_by_label("LOG IN with EVE Online").click();
     until(&mut harness, "the waiting text", |h| {
         shown(h, "Waiting for the EVE login in your browser…")
     });
@@ -37,6 +38,7 @@ fn cancel_while_waiting_is_a_notice_and_not_an_error() {
     let mut harness = open(&env, &eve);
     harness.get_by_label("Add character").click();
     frames(&mut harness);
+    harness.get_by_label("LOG IN with EVE Online").click();
     until(&mut harness, "the waiting text", |h| shown(h, "Cancel"));
     harness.get_by_label("Cancel").click();
     until_notice(&mut harness);
@@ -57,6 +59,8 @@ fn a_login_that_cannot_start_is_an_error() {
     eve.begin = Err("This build has no EVE login yet.".to_owned());
     let mut harness = open(&env, &eve);
     harness.get_by_label("Add character").click();
+    frames(&mut harness);
+    harness.get_by_label("LOG IN with EVE Online").click();
     until_notice(&mut harness);
     let held = &harness.state_mut().shared_mut().notices;
     assert_eq!(
