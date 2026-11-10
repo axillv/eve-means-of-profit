@@ -144,6 +144,11 @@ fn refresh_all_at_the_rate_limit_shows_one_notice_and_keeps_the_rows() {
 
     world.at(NOW + 899);
     click(&mut harness, "Refresh all");
+    settle(
+        &mut harness,
+        "No character is logged in. Prices can be asked for again in 1s. (1 of 2)",
+    );
+    click(&mut harness, "Dismiss");
     let notice = "Prices are 15m old; next refresh in 1s";
     settle(&mut harness, notice);
     assert_eq!(harness.query_all_by_label(notice).count(), 1);

@@ -27,6 +27,7 @@ use mop_esi::places::StructureNames;
 use mop_jeve::JeveData;
 
 use crate::Shared;
+use crate::build::prices::age_text;
 use crate::dock;
 use crate::session::{EveAccess, lock_eve};
 use crate::status::Notice;
@@ -109,7 +110,7 @@ fn check_exit(status: ExitStatus) -> Result<(), String> {
 mod tests {
     use std::process::Command;
 
-    use super::check_exit;
+    use super::{PriceState, check_exit, refresh_answer};
 
     #[cfg(unix)]
     #[test]
@@ -125,6 +126,26 @@ mod tests {
             .status()
             .expect("sh runs");
         assert_eq!(check_exit(fine), Ok(()));
+    }
+
+    #[test]
+    fn a_refresh_answer_says_what_the_characters_and_the_prices_will_do() {
+        assert_eq!(
+            refresh_answer(0, PriceState::Fresh(720), 0),
+            "No character is logged in. Prices can be asked for again in 12m."
+        );
+        assert_eq!(
+            refresh_answer(2, PriceState::Asking, 0),
+            "Refreshing the characters. Asking for the prices."
+        );
+        assert_eq!(
+            refresh_answer(0, PriceState::Stopped, 0),
+            "No character is logged in. Prices cannot refresh until the app restarts."
+        );
+        assert_eq!(
+            refresh_answer(1, PriceState::Running, 0),
+            "Refreshing the characters. Prices are already being refreshed."
+        );
     }
 }
 
@@ -205,6 +226,33 @@ pub fn tick(cx: &mut Shared, ctx: &Context) {
     drain(&mut inner, cx, ctx);
 }
 
+/// What the prices part of a player's refresh will do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PriceState {
+    Stopped,
+    Running,
+    Fresh(i64),
+    Asking,
+}
+
+/// One sentence saying what a player's refresh does about the characters and the prices.
+fn refresh_answer(characters: usize, prices: PriceState, now: i64) -> String {
+    let who = if characters == 0 {
+        "No character is logged in."
+    } else {
+        "Refreshing the characters."
+    };
+    let prices = match prices {
+        PriceState::Stopped => "Prices cannot refresh until the app restarts.".to_owned(),
+        PriceState::Running => "Prices are already being refreshed.".to_owned(),
+        PriceState::Fresh(at) => {
+            format!("Prices can be asked for again in {}.", age_text(at - now))
+        }
+        PriceState::Asking => "Asking for the prices.".to_owned(),
+    };
+    format!("{who} {prices}")
+}
+
 /// Refreshes every login character and asks for The Forge prices. `explicit` is set when the player
 /// pressed `Refresh all`, so a price answer that is too soon is shown only then. A character job
 /// already running is left alone; `Prices::refresh` refuses a second price request itself.
@@ -228,6 +276,21 @@ pub fn refresh_all(cx: &mut Shared, ctx: &Context, explicit: bool) {
         jeve::read_again(&mut inner, cx, ctx);
     }
     let now = (cx.clock)();
+    if explicit {
+        let prices = if cx.market.stopped() {
+            PriceState::Stopped
+        } else if cx.market.running() {
+            PriceState::Running
+        } else if let Some(at) = cx.market.held().next_refresh_at
+            && at > now
+        {
+            PriceState::Fresh(at)
+        } else {
+            PriceState::Asking
+        };
+        let answer = refresh_answer(cx.session.characters().len(), prices, now);
+        cx.notices.push(Notice::info(answer));
+    }
     cx.market.refresh(&cx.worker, now, explicit);
 }
 
