@@ -279,7 +279,8 @@ fn save(panel: &mut Panel, cx: &mut Shared, costs: FacilityCosts) {
 }
 
 /// Draws the form. Returns the button pressed, if any. Save is off while the name is empty or the
-/// set-up is not one the game allows; the reason is shown under the form.
+/// set-up is not one the game allows; a rig error is shown under the rig it names, the rest under
+/// the form.
 fn draw_form(
     ui: &mut Ui,
     style: &Style,
@@ -292,19 +293,19 @@ fn draw_form(
     let structure = structure_of(structures, form.structure);
     security_field(ui, form, structure);
     if let Some(structure) = structure {
-        rig_fields(ui, sde, structure, form);
+        rig_fields(ui, style, sde, structure, form);
     }
     let system = system_field(ui, style, sde, &mut form.system);
     let tax = tax_field(ui, style, form);
 
-    let error = sde
-        .check_facility(&form.facility(), activity_of(structure))
-        .err()
-        .map(|error| facility_error_text(sde, &error));
-    if let Some(error) = &error {
-        ui.colored_label(style.neg, error.as_str());
+    let error = sde.check_facility(&form.facility(), activity_of(structure));
+    // A rig error belongs under its dropdown; without rig dropdowns there is none to put it under.
+    if let Err(error) = &error
+        && (structure.is_none() || rig_of(error).is_none())
+    {
+        ui.colored_label(style.neg, facility_error_text(sde, error));
     }
-    let can_save = error.is_none() && tax.is_ok() && !form.name.trim().is_empty();
+    let can_save = error.is_ok() && tax.is_ok() && !form.name.trim().is_empty();
     let costs = FacilityCosts {
         system,
         tax: tax.ok().flatten(),
@@ -439,18 +440,39 @@ fn security_field(ui: &mut Ui, form: &mut Form, structure: Option<&Structure>) {
     });
 }
 
-/// One dropdown per rig slot, each listing the rigs that fit this structure for its activity.
-fn rig_fields(ui: &mut Ui, sde: &Sde, structure: &Structure, form: &mut Form) {
+/// The rig an error is about, if it names one.
+fn rig_of(error: &FacilityError) -> Option<TypeId> {
+    match error {
+        FacilityError::RigGroupTwice(rig) | FacilityError::RigDoesNotFit { rig, .. } => Some(*rig),
+        FacilityError::NotAStructure(_)
+        | FacilityError::ActivityNotAvailable { .. }
+        | FacilityError::TooManyRigs(_)
+        | FacilityError::NotARig(_)
+        | FacilityError::MeOnReaction(_)
+        | FacilityError::UnknownProduct(_)
+        | FacilityError::Industry(_)
+        | FacilityError::Sde(_) => None,
+    }
+}
+
+/// One dropdown per rig slot, each listing the rigs that fit this structure for its activity. A rig
+/// error is drawn under the dropdown that holds the rig it names.
+fn rig_fields(ui: &mut Ui, style: &Style, sde: &Sde, structure: &Structure, form: &mut Form) {
+    let activity = activity_of(Some(structure));
     let rigs = sde
-        .rigs_for(structure.type_id, activity_of(Some(structure)))
+        .rigs_for(structure.type_id, activity)
         .unwrap_or_default();
-    for (slot, choice) in form.rigs.iter_mut().enumerate() {
+    let mut drawn = false;
+    for slot in 0..RIG_SLOTS {
+        let Some(choice) = form.rigs.get_mut(slot) else {
+            break;
+        };
+        let current = rigs
+            .iter()
+            .find(|rig| Some(rig.type_id) == *choice)
+            .map_or("(none)", |rig| rig.name.as_str());
         ui.horizontal(|ui| {
             ui.label(format!("Rig {}", slot + 1));
-            let current = rigs
-                .iter()
-                .find(|rig| Some(rig.type_id) == *choice)
-                .map_or("(none)", |rig| rig.name.as_str());
             // Rig names are long: use the room there is, up to the length of the longest.
             ComboBox::from_id_salt(("facility rig", slot))
                 .width((ui.available_width() - 24.0).clamp(120.0, 440.0))
@@ -462,6 +484,22 @@ fn rig_fields(ui: &mut Ui, sde: &Sde, structure: &Structure, form: &mut Form) {
                     }
                 });
         });
+        // Check only the slots up to this one: the game reports the first rig that is wrong, so the
+        // error belongs under the slot that holds it, and not under a later one.
+        let prefix = Facility {
+            structure: form.structure,
+            security: form.security,
+            rigs: form.rigs.iter().take(slot + 1).flatten().copied().collect(),
+        };
+        // An error that names no rig is drawn under the form, not under an empty slot.
+        if let Err(error) = sde.check_facility(&prefix, activity)
+            && !drawn
+            && let Some(named) = rig_of(&error)
+            && Some(named) == form.rigs.get(slot).copied().flatten()
+        {
+            ui.colored_label(style.neg, facility_error_text(sde, &error));
+            drawn = true;
+        }
     }
 }
 
