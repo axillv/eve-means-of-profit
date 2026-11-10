@@ -1,4 +1,7 @@
-use super::{CargoLine, Contract, FreightError, FreightQuote, Packing, RateCard, cheapest, quote};
+use super::{
+    CargoLine, Contract, FreightError, FreightQuote, Load, Packing, RateCard, cheapest,
+    largest_holding, quote, units_to_reach,
+};
 use crate::industry::TypeId;
 use crate::money::{Money, Rate};
 use crate::volume::Volume;
@@ -540,6 +543,31 @@ fn top_up_works_with_three_contracts() {
             total: isk("30000000"),
         }
     );
+}
+
+#[test]
+fn units_to_reach_with_no_units_to_add_returns_zero() {
+    let card = RateCard {
+        per_m3: Some(isk("1000")),
+        ..RateCard::default()
+    };
+    let last = Load {
+        pieces: vec![line(34, 1_500_000, "0.01", "4")],
+        volume: m3("15000"),
+        value: isk("6000000"),
+    };
+    let piece = line(34, 100, "0.01", "4");
+    assert_eq!(
+        units_to_reach(&card, 0, isk("10000000"), &last, &piece, 0),
+        Ok(0)
+    );
+}
+
+#[test]
+fn largest_holding_where_every_count_holds_is_the_high() {
+    assert_eq!(largest_holding(5, |_| Ok(true)), Ok(5));
+    assert_eq!(largest_holding(5, |count| Ok(count <= 3)), Ok(3));
+    assert_eq!(largest_holding(5, |count| Ok(count == 0)), Ok(0));
 }
 
 #[test]
