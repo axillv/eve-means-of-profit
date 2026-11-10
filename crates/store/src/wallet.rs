@@ -796,4 +796,38 @@ mod tests {
                 .expect("delete");
         }
     }
+
+    #[test]
+    fn a_journal_with_id_zero_is_kept() {
+        let (_dir, _path, mut store) = open_temp();
+        store
+            .save_journal(CHARACTER, 1_000, &[journal(0)])
+            .expect("save");
+        let stored = store.journal(CHARACTER).expect("read").expect("some");
+        assert_eq!(stored.fetched_at, 1_000);
+        assert_eq!(stored.rows, vec![journal(0)]);
+    }
+
+    #[test]
+    fn a_transaction_with_id_zero_is_kept() {
+        let (_dir, _path, mut store) = open_temp();
+        store
+            .save_transactions(CHARACTER, 1_000, &[transaction(0)])
+            .expect("save");
+        let stored = store.transactions(CHARACTER).expect("read").expect("some");
+        assert_eq!(stored.fetched_at, 1_000);
+        assert_eq!(stored.rows, vec![transaction(0)]);
+    }
+
+    #[test]
+    fn a_transaction_at_zero_price_is_kept() {
+        let (_dir, _path, mut store) = open_temp();
+        let mut free = transaction(7_000_000_009);
+        free.unit_price = Money::ZERO;
+        store
+            .save_transactions(CHARACTER, 1_000, std::slice::from_ref(&free))
+            .expect("save");
+        let stored = store.transactions(CHARACTER).expect("read").expect("some");
+        assert_eq!(stored.rows, vec![free]);
+    }
 }
