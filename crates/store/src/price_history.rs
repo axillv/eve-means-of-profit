@@ -736,27 +736,79 @@ impl Store {
         Ok(stats)
     }
 
-    /// Saves the market prices of one net worth point. A copy already saved at the same time is
-    /// replaced whole. A failed row writes nothing.
+    /// Saves the market prices of one net worth point. Only the rows that differ from the state
+    /// just before `at` are stored; keys that disappear get a gone mark. A copy already saved at
+    /// the same time is replaced whole, and the first copy after it is rewritten so it still reads
+    /// back unchanged. A failed row writes nothing.
     pub fn save_point_prices(&mut self, prices: &PointPrices) -> Result<()> {
+        let at = prices.at;
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM point_price_rows WHERE at = ?1",
-            params![prices.at],
-        )?;
-        tx.execute("DELETE FROM point_prices WHERE at = ?1", params![prices.at])?;
+        let mut base = BTreeMap::new();
+        for delta in point_deltas(&tx, PointBound::Before(at))? {
+            apply_delta(&mut base, &delta);
+        }
+        // The copy that was at `at` before this save, if any. A later copy was stored against it,
+        // so its state is needed before the copy is replaced.
+        let mut old_state = base.clone();
+        for delta in point_deltas(&tx, PointBound::At(at))? {
+            apply_delta(&mut old_state, &delta);
+        }
+        let next = next_head(&tx, at)?;
+        let old_next = match next {
+            Some(next_at) => {
+                let mut state = old_state.clone();
+                for delta in point_deltas(&tx, PointBound::At(next_at))? {
+                    apply_delta(&mut state, &delta);
+                }
+                Some((next_at, state))
+            }
+            None => None,
+        };
+
+        tx.execute("DELETE FROM point_price_gone WHERE at = ?1", params![at])?;
+        tx.execute("DELETE FROM point_price_rows WHERE at = ?1", params![at])?;
+        tx.execute("DELETE FROM point_prices WHERE at = ?1", params![at])?;
         tx.execute(
             "INSERT INTO point_prices (at, published_at) VALUES (?1, ?2)",
-            params![prices.at, prices.published_at],
+            params![at, prices.published_at],
         )?;
         for ((type_id, side), row) in &prices.rows {
-            write_point_row(&tx, prices.at, *type_id, *side, row)?;
+            if base.get(&(*type_id, *side)) != Some(row) {
+                write_point_row(&tx, at, *type_id, *side, row)?;
+            }
+        }
+        for (type_id, side) in base.keys() {
+            if !prices.rows.contains_key(&(*type_id, *side)) {
+                write_gone_mark(&tx, at, *type_id, *side)?;
+            }
+        }
+
+        if let Some((next_at, old_next_state)) = old_next {
+            tx.execute(
+                "DELETE FROM point_price_gone WHERE at = ?1",
+                params![next_at],
+            )?;
+            tx.execute(
+                "DELETE FROM point_price_rows WHERE at = ?1",
+                params![next_at],
+            )?;
+            for ((type_id, side), row) in &old_next_state {
+                if prices.rows.get(&(*type_id, *side)) != Some(row) {
+                    write_point_row(&tx, next_at, *type_id, *side, row)?;
+                }
+            }
+            for (type_id, side) in prices.rows.keys() {
+                if !old_next_state.contains_key(&(*type_id, *side)) {
+                    write_gone_mark(&tx, next_at, *type_id, *side)?;
+                }
+            }
         }
         tx.commit()?;
         Ok(())
     }
 
-    /// The saved copies whose time is from `from` to `to`, both included, oldest first.
+    /// The saved copies whose time is from `from` to `to`, both included, oldest first. Each copy
+    /// holds every key present at its moment; entries before `from` count.
     pub fn point_prices(&self, from: i64, to: i64) -> Result<Vec<PointPrices>> {
         let mut heads = self.conn.prepare(
             "SELECT at, published_at FROM point_prices WHERE at BETWEEN ?1 AND ?2 ORDER BY at",
@@ -766,16 +818,21 @@ impl Store {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<(i64, Option<i64>)>>>()?;
-        heads
-            .into_iter()
-            .map(|(at, published_at)| {
-                Ok(PointPrices {
-                    at,
-                    published_at,
-                    rows: point_rows(&self.conn, at)?,
-                })
-            })
-            .collect()
+        let deltas = point_deltas(&self.conn, PointBound::Through(to))?;
+        let mut deltas = deltas.into_iter().peekable();
+        let mut state = BTreeMap::new();
+        let mut copies = Vec::with_capacity(heads.len());
+        for (at, published_at) in heads {
+            while let Some(delta) = deltas.next_if(|delta| delta.at <= at) {
+                apply_delta(&mut state, &delta);
+            }
+            copies.push(PointPrices {
+                at,
+                published_at,
+                rows: state.clone(),
+            });
+        }
+        Ok(copies)
     }
 
     /// How many copies and how many price rows are saved, in that order.
@@ -806,8 +863,35 @@ pub struct PointPrices {
     pub rows: BTreeMap<(TypeId, Side), SummaryRow>,
 }
 
-/// One saved price row: type, side code, then the five prices, volume and orders as stored.
-type RawPointRow = (i64, i64, i64, i64, i64, i64, i64, i64, i64);
+/// One saved price row: the time, type, side code, then the five prices, volume and orders.
+type RawPointRow = (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+
+/// A change to the state of one type and side at one time: a row, or a gone mark when `row` is
+/// `None`.
+struct PointDelta {
+    at: i64,
+    type_id: TypeId,
+    side: Side,
+    row: Option<SummaryRow>,
+}
+
+/// Which saved times a query of the state's changes covers.
+#[derive(Clone, Copy)]
+enum PointBound {
+    Before(i64),
+    At(i64),
+    Through(i64),
+}
+
+impl PointBound {
+    fn compare(self) -> (&'static str, i64) {
+        match self {
+            PointBound::Before(at) => ("<", at),
+            PointBound::At(at) => ("=", at),
+            PointBound::Through(at) => ("<=", at),
+        }
+    }
+}
 
 fn write_point_row(
     conn: &Connection,
@@ -836,44 +920,105 @@ fn write_point_row(
     Ok(())
 }
 
-/// The saved price rows of one copy, by type and side.
-fn point_rows(conn: &Connection, at: i64) -> Result<BTreeMap<(TypeId, Side), SummaryRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT type_id, side, min, max, weighted_average, median, five_percent, volume, orders \
-         FROM point_price_rows WHERE at = ?1",
+fn write_gone_mark(conn: &Connection, at: i64, type_id: TypeId, side: Side) -> Result<()> {
+    conn.execute(
+        "INSERT INTO point_price_gone (at, type_id, side) VALUES (?1, ?2, ?3)",
+        params![at, i64::from(type_id), side_code(side)],
     )?;
-    let raws = stmt
+    Ok(())
+}
+
+/// The saved changes at the times `bound` covers, oldest first. Within one time, rows come before
+/// gone marks; a writer never puts both on the same key.
+fn point_deltas(conn: &Connection, bound: PointBound) -> Result<Vec<PointDelta>> {
+    let (op, at) = bound.compare();
+    let mut deltas = Vec::new();
+    let mut rows = conn.prepare(&format!(
+        "SELECT at, type_id, side, min, max, weighted_average, median, five_percent, volume, orders \
+         FROM point_price_rows WHERE at {op} ?1 ORDER BY at"
+    ))?;
+    let raws = rows
         .query_map(params![at], |row| {
             Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, i64>(9)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<RawPointRow>>>()?;
-    let mut rows = BTreeMap::new();
-    for (type_value, side_value, min, max, weighted, median, five, volume, orders) in raws {
+    for (at, type_value, side_value, min, max, weighted, median, five, volume, orders) in raws {
         let type_id: TypeId = from_stored(type_value, "point_price_rows", at, "type_id")?;
         let side = side_from_code(side_value)
             .ok_or_else(|| bad_code("point_price_rows", at, "side", side_value))?;
-        let row = SummaryRow {
-            min: Money::from_ten_thousandths(min),
-            max: Money::from_ten_thousandths(max),
-            weighted_average: Money::from_ten_thousandths(weighted),
-            median: Money::from_ten_thousandths(median),
-            five_percent: Money::from_ten_thousandths(five),
-            volume: from_stored(volume, "point_price_rows", at, "volume")?,
-            orders: from_stored(orders, "point_price_rows", at, "orders")?,
-        };
-        rows.insert((type_id, side), row);
+        deltas.push(PointDelta {
+            at,
+            type_id,
+            side,
+            row: Some(SummaryRow {
+                min: Money::from_ten_thousandths(min),
+                max: Money::from_ten_thousandths(max),
+                weighted_average: Money::from_ten_thousandths(weighted),
+                median: Money::from_ten_thousandths(median),
+                five_percent: Money::from_ten_thousandths(five),
+                volume: from_stored(volume, "point_price_rows", at, "volume")?,
+                orders: from_stored(orders, "point_price_rows", at, "orders")?,
+            }),
+        });
     }
-    Ok(rows)
+    let mut gone = conn.prepare(&format!(
+        "SELECT at, type_id, side FROM point_price_gone WHERE at {op} ?1 ORDER BY at"
+    ))?;
+    let marks = gone
+        .query_map(params![at], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<(i64, i64, i64)>>>()?;
+    for (at, type_value, side_value) in marks {
+        let type_id: TypeId = from_stored(type_value, "point_price_gone", at, "type_id")?;
+        let side = side_from_code(side_value)
+            .ok_or_else(|| bad_code("point_price_gone", at, "side", side_value))?;
+        deltas.push(PointDelta {
+            at,
+            type_id,
+            side,
+            row: None,
+        });
+    }
+    deltas.sort_by_key(|delta| (delta.at, delta.row.is_none()));
+    Ok(deltas)
+}
+
+/// Applies one change to a state: a row sets the key, a gone mark removes it.
+fn apply_delta(state: &mut BTreeMap<(TypeId, Side), SummaryRow>, delta: &PointDelta) {
+    let key = (delta.type_id, delta.side);
+    match &delta.row {
+        Some(row) => {
+            state.insert(key, row.clone());
+        }
+        None => {
+            state.remove(&key);
+        }
+    }
+}
+
+/// The time of the first copy after `at`, if there is one.
+fn next_head(conn: &Connection, at: i64) -> Result<Option<i64>> {
+    Ok(conn.query_row(
+        "SELECT MIN(at) FROM point_prices WHERE at > ?1",
+        params![at],
+        |row| row.get(0),
+    )?)
 }
 
 #[cfg(test)]
@@ -891,6 +1036,10 @@ mod tests {
     const FORGE_PLACE: u64 = 10_000_002;
     const TRITANIUM: TypeId = 34;
     const PAU: TypeId = 11_688;
+    const PLEX: TypeId = 44_992;
+    const T1: i64 = 1_000_000_000;
+    const T2: i64 = T1 + 3_600;
+    const T3: i64 = T1 + 7_200;
 
     fn isk(whole: i64) -> Money {
         Money::from_ten_thousandths(whole * 10_000)
@@ -1022,6 +1171,154 @@ mod tests {
 
         assert_eq!(store.point_prices(0, i64::MAX).expect("read").len(), 1);
         assert_eq!(store.point_prices_size().expect("size"), (1, 2));
+    }
+
+    /// The three copies of the acceptance case: three keys at t1, PAU sell at t2, and PAU sell
+    /// and buy at t3. Every row repeats one of t1's rows.
+    fn three_copies() -> (PointPrices, PointPrices, PointPrices) {
+        let first = PointPrices {
+            at: T1,
+            published_at: None,
+            rows: BTreeMap::from([
+                ((PAU, Side::Sell), pau_sell()),
+                ((PAU, Side::Buy), pau_buy()),
+                ((TRITANIUM, Side::Sell), pau_sell()),
+            ]),
+        };
+        let second = PointPrices {
+            at: T2,
+            published_at: None,
+            rows: BTreeMap::from([((PAU, Side::Sell), pau_sell())]),
+        };
+        let third = PointPrices {
+            at: T3,
+            published_at: None,
+            rows: BTreeMap::from([
+                ((PAU, Side::Sell), pau_sell()),
+                ((PAU, Side::Buy), pau_buy()),
+            ]),
+        };
+        (first, second, third)
+    }
+
+    #[test]
+    fn a_copy_keeps_only_the_rows_that_changed() {
+        let (_dir, _path, mut store) = open_temp();
+        let first = pau_copy(T1, Some(T1 - 600));
+        let second = pau_copy(T2, Some(T2 - 600));
+        store.save_point_prices(&first).expect("first");
+        store.save_point_prices(&second).expect("second");
+
+        assert_eq!(
+            store.point_prices(0, i64::MAX).expect("read"),
+            vec![first.clone(), second.clone()]
+        );
+        assert_eq!(store.point_prices_size().expect("size"), (2, 2));
+
+        let third = PointPrices {
+            at: T3,
+            published_at: None,
+            rows: BTreeMap::from([
+                (
+                    (PAU, Side::Sell),
+                    SummaryRow {
+                        min: isk(60_900),
+                        ..pau_sell()
+                    },
+                ),
+                ((PAU, Side::Buy), pau_buy()),
+            ]),
+        };
+        store.save_point_prices(&third).expect("third");
+
+        assert_eq!(
+            store.point_prices(0, i64::MAX).expect("read"),
+            vec![first, second, third]
+        );
+        assert_eq!(store.point_prices_size().expect("size"), (3, 3));
+    }
+
+    #[test]
+    fn a_copy_that_drops_a_key_marks_it_gone() {
+        let (_dir, _path, mut store) = open_temp();
+        let (first, second, third) = three_copies();
+        store.save_point_prices(&first).expect("first");
+        store.save_point_prices(&second).expect("second");
+        store.save_point_prices(&third).expect("third");
+
+        assert_eq!(
+            store.point_prices(0, i64::MAX).expect("read"),
+            vec![first, second, third]
+        );
+        assert_eq!(store.point_prices_size().expect("size"), (3, 4));
+    }
+
+    #[test]
+    fn a_copy_with_only_plex_reads_back_with_only_plex() {
+        let (_dir, _path, mut store) = open_temp();
+        let first = PointPrices {
+            at: T1,
+            published_at: None,
+            rows: BTreeMap::from([
+                ((PAU, Side::Sell), pau_sell()),
+                ((PAU, Side::Buy), pau_buy()),
+                ((TRITANIUM, Side::Sell), pau_sell()),
+            ]),
+        };
+        let plex = PointPrices {
+            at: T2,
+            published_at: None,
+            rows: BTreeMap::from([((PLEX, Side::Sell), pau_sell())]),
+        };
+        store.save_point_prices(&first).expect("first");
+        store.save_point_prices(&plex).expect("plex");
+
+        assert_eq!(
+            store.point_prices(0, i64::MAX).expect("read"),
+            vec![first, plex]
+        );
+    }
+
+    #[test]
+    fn a_range_returns_rows_saved_before_it() {
+        let (_dir, _path, mut store) = open_temp();
+        let (first, second, third) = three_copies();
+        store.save_point_prices(&first).expect("first");
+        store.save_point_prices(&second).expect("second");
+        store.save_point_prices(&third).expect("third");
+
+        assert_eq!(
+            store.point_prices(T2, T3).expect("read"),
+            vec![second, third]
+        );
+    }
+
+    #[test]
+    fn rewriting_an_earlier_copy_keeps_the_copies_after_it() {
+        let (_dir, _path, mut store) = open_temp();
+        let (first, second, third) = three_copies();
+        for copy in [&first, &second, &third] {
+            store.save_point_prices(copy).expect("save");
+        }
+
+        let later = PointPrices {
+            at: T1 + 1_800,
+            published_at: None,
+            rows: BTreeMap::from([((TRITANIUM, Side::Sell), pau_sell())]),
+        };
+        store.save_point_prices(&later).expect("later");
+
+        let replaced = PointPrices {
+            at: T2,
+            published_at: None,
+            rows: BTreeMap::from([((PAU, Side::Buy), pau_buy())]),
+        };
+        store.save_point_prices(&replaced).expect("replaced");
+
+        assert_eq!(
+            store.point_prices(0, i64::MAX).expect("read"),
+            vec![first, later, replaced, third]
+        );
     }
 
     fn history_day(day: i64, average: i64, volume: u64) -> HistoryDay {

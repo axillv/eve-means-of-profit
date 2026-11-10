@@ -278,6 +278,12 @@ CREATE TABLE point_price_rows (
     orders INTEGER NOT NULL CHECK (orders >= 0),
     PRIMARY KEY (at, type_id, side)
 ) WITHOUT ROWID;
+CREATE TABLE point_price_gone (
+    at INTEGER NOT NULL REFERENCES point_prices (at),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    side INTEGER NOT NULL CHECK (side IN (0, 1)),
+    PRIMARY KEY (at, type_id, side)
+) WITHOUT ROWID;
 CREATE TABLE history_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     limit_bytes INTEGER,
