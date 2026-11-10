@@ -980,6 +980,22 @@ mod tests {
     }
 
     #[test]
+    fn an_override_that_paid_nothing_is_saved_and_read_back() {
+        let (_dir, _path, mut store) = open_temp();
+        store
+            .set_override(&answer(9, 14, Some(Money::ZERO), 4_000))
+            .expect("a price of zero is fine");
+        assert_eq!(
+            store.overrides().expect("one row"),
+            vec![answer(9, 14, Some(Money::ZERO), 4_000)]
+        );
+        assert_eq!(
+            store.override_for(2455).expect("by blueprint"),
+            Some(answer(9, 14, Some(Money::ZERO), 4_000))
+        );
+    }
+
+    #[test]
     fn a_stored_override_outside_the_checks_is_bad_data() {
         let (_dir, _path, mut store) = open_temp();
         // A table without the checks stands for a file another build wrote.

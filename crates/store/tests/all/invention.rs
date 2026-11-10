@@ -183,6 +183,17 @@ mod tests {
     }
 
     #[test]
+    fn the_top_invention_skill_is_saved() {
+        let (_dir, path, mut store) = fresh();
+        store.set_invention_skill(11453, 5).expect("skill");
+        assert_eq!(
+            store.invention_skills().expect("skills"),
+            BTreeMap::from([(11453, 5)])
+        );
+        assert_eq!(raw_setting(&path, "invention.skill.11453"), "5");
+    }
+
+    #[test]
     fn stored_skills_outside_the_rules_are_bad_data() {
         let (_dir, _path, mut store) = fresh();
         store
