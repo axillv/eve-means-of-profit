@@ -1,6 +1,6 @@
 //! The Settings page's Display panel: the interface size, the market density and the rail's look
-//! (all saved at once), whether to keep refreshing while open, the data folder, and the app's
-//! version.
+//! (all saved at once), whether to keep refreshing while open, the data folder, the app's version,
+//! and whether to check for a new version at start.
 
 use std::path::Path;
 
@@ -8,12 +8,15 @@ use egui::Ui;
 use mop_store::{Density, InterfaceSize};
 
 use crate::Shared;
+use crate::request_new_version_check;
+use crate::status::Notice;
 
 /// The version of the running app.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Draws every Settings control. Choosing an interface size, a density or a rail look saves it at
-/// once; the keep-refreshing choice saves as soon as it is ticked or unticked.
+/// once; the keep-refreshing and new-version-check choices save as soon as they are ticked or
+/// unticked.
 pub fn show(ui: &mut Ui, shared: &mut Shared, data_dir: &Path) {
     ui.label("Interface size");
     let mut size = zoomed_size(ui.ctx().zoom_factor());
@@ -68,6 +71,33 @@ pub fn show(ui: &mut Ui, shared: &mut Shared, data_dir: &Path) {
     });
     ui.add_space(8.0);
     ui.label(format!("Version {VERSION}"));
+    ui.horizontal(|ui| {
+        let mut at_start = new_version_check_at_start(shared);
+        if ui
+            .checkbox(&mut at_start, "Check for a new version at start")
+            .changed()
+        {
+            let value = if at_start { "1" } else { "0" };
+            if let Err(error) = shared.store.set_setting("new_version_check", value) {
+                shared.notices.push(Notice::error(format!(
+                    "Could not save the settings: {error}"
+                )));
+            }
+        }
+        if ui.button("Check now").clicked() {
+            request_new_version_check(ui.ctx());
+        }
+    });
+}
+
+/// Whether the app checks for a new version at start: on unless the saved value is `"0"`. A failed
+/// read counts as on, as the start-up check does.
+fn new_version_check_at_start(shared: &Shared) -> bool {
+    shared
+        .store
+        .setting("new_version_check")
+        .map(|value| value.as_deref() != Some("0"))
+        .unwrap_or(true)
 }
 
 /// The interface size whose zoom is `zoom`: the saved size, which the app starts with and Ctrl +

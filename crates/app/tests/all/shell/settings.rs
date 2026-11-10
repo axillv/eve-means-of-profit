@@ -19,6 +19,12 @@ fn saved_rail_icons_only(folders: &Folders) -> bool {
     store.settings().unwrap().rail_icons_only
 }
 
+/// The new-version-check choice as the test's data folder holds it, `None` when never saved.
+fn saved_new_version_check(folders: &Folders) -> Option<String> {
+    let store = Store::open(&folders.user_db(), NOW).unwrap().store;
+    store.setting("new_version_check").unwrap()
+}
+
 /// The text put on the clipboard by the frame just drawn, if any.
 fn copied_text(harness: &Harness<'_, App>) -> Option<String> {
     harness
@@ -334,7 +340,7 @@ fn a_rail_choice_is_saved_at_once_and_resizes_the_build_entry() {
     assert!(harness.get_by_label("Build").rect().width() > 48.0);
 
     let at = harness.get_by_label("Interface size").rect().center();
-    scroll_display(&mut harness, at, -250.0);
+    scroll_display(&mut harness, at, -200.0);
     harness.get_by_label("Icons only").click();
     settle(&mut harness);
     assert!(
@@ -422,4 +428,66 @@ fn the_keep_refreshing_box_saves_a_1_and_a_0_and_a_new_app_reads_them() {
     fresh.set_last_check(990_000);
     let mut harness = start(Fake::new(Latest::Status(503)), &fresh);
     assert!(!harness.state_mut().shared_mut().refresh_while_open);
+}
+
+#[test]
+fn the_new_version_check_box_is_ticked_at_start_and_saves_a_0_and_a_1() {
+    let folders = Folders::new();
+    folders.install_game_data();
+    folders.set_last_check(990_000);
+    let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
+    until(&mut harness, "the build pages", build_page_shown);
+    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
+    until(&mut harness, "the settings page", |h| {
+        shown(h, "Interface size")
+    });
+
+    assert!(shown(&harness, "Check for a new version at start"));
+    assert!(shown(&harness, "Check now"));
+    assert!(
+        ticked(&harness, "Check for a new version at start"),
+        "a fresh store ticks the box"
+    );
+    assert_eq!(saved_new_version_check(&folders).as_deref(), None);
+    assert!(
+        top_of(&harness, "Version 0.1.0") < top_of(&harness, "Check for a new version at start"),
+        "the version-check row sits under the version line"
+    );
+    assert!(
+        top_of(&harness, "Check for a new version at start") <= top_of(&harness, "Check now"),
+        "Check now sits on the same row after the checkbox"
+    );
+
+    click_checkbox(&mut harness, "Check for a new version at start");
+    settle(&mut harness);
+    assert!(!ticked(&harness, "Check for a new version at start"));
+    assert_eq!(saved_new_version_check(&folders).as_deref(), Some("0"));
+
+    click_checkbox(&mut harness, "Check for a new version at start");
+    settle(&mut harness);
+    assert!(ticked(&harness, "Check for a new version at start"));
+    assert_eq!(saved_new_version_check(&folders).as_deref(), Some("1"));
+}
+
+#[test]
+fn check_now_that_cannot_reach_github_shows_the_status_notice() {
+    let folders = Folders::new();
+    folders.install_game_data();
+    folders.set_last_check(990_000);
+    let mut harness = start(Fake::new(Latest::Status(503)), &folders);
+    until(&mut harness, "the build pages", build_page_shown);
+    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
+    until(&mut harness, "the settings page", |h| {
+        shown(h, "Interface size")
+    });
+    let at = harness.get_by_label("Interface size").rect().center();
+    scroll_display(&mut harness, at, -400.0);
+
+    harness.get_by_label("Check now").click();
+    until(&mut harness, "the version-check notice", |h| {
+        shown(
+            h,
+            "Could not check for a new version: could not reach GitHub: the server answered with status 503",
+        )
+    });
 }
