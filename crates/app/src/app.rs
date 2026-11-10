@@ -57,7 +57,7 @@ use mop_sde::{
 };
 use mop_store::{Density, InterfaceSize, Settings, Store};
 use mop_update::github::{self, Check};
-use mop_update::install::Target;
+use mop_update::install::{Target, install};
 use mop_update::release::{Platform, Release};
 use mop_update::{UpdateError, Version, flow, pending, verify};
 
@@ -760,6 +760,167 @@ fn first_refresh_at(keep_refreshing: bool, now: i64) -> Option<i64> {
         .flatten()
 }
 
+/// What the app must do before it opens its window, given the update note this start finds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeforeWindow {
+    /// Open the window, showing `notices`; a first start clears the note after the first frame.
+    Run {
+        notices: Vec<Notice>,
+        first_start: bool,
+    },
+    /// Start `start` instead and exit without opening a window.
+    Exit { start: PathBuf },
+}
+
+/// The update folder inside the data folder.
+fn update_folder(data_dir: &Path) -> PathBuf {
+    data_dir.join("update")
+}
+
+/// Reads the note and does what this start must do about it: keep the user database for a
+/// rollback, put a failed new version back, or report that the old version is running again.
+///
+/// Errors leave the note as it is and become a notice.
+pub fn before_window(
+    data_dir: &Path,
+    running: Version,
+    target: Result<Target, UpdateError>,
+) -> BeforeWindow {
+    let folder = update_folder(data_dir);
+    let note = match pending::read(&folder) {
+        Ok(note) => note,
+        Err(error) => return failure(&error),
+    };
+    match pending::start_step(note.as_ref(), running) {
+        pending::StartStep::Normal => ordinary(),
+        pending::StartStep::Stale => match pending::clear(&folder) {
+            Ok(()) => ordinary(),
+            Err(error) => failure(&error),
+        },
+        pending::StartStep::FirstStart => {
+            let Some(note) = note else {
+                return ordinary();
+            };
+            match keep_database(data_dir, &folder.join(flow::PREVIOUS_DIR)) {
+                Ok(()) => first_start(&folder, &note),
+                Err(error) => failure(&error),
+            }
+        }
+        pending::StartStep::RollBack => {
+            let Some(note) = note else {
+                return ordinary();
+            };
+            match roll_back(data_dir, &folder, target, &note) {
+                Ok(()) => BeforeWindow::Exit {
+                    start: note.program,
+                },
+                Err(error) => failure(&error),
+            }
+        }
+        pending::StartStep::CameBack {
+            failed: failed_version,
+            back_on,
+        } => match pending::clear(&folder) {
+            Ok(()) => BeforeWindow::Run {
+                notices: vec![Notice::info(format!(
+                    "Version {failed_version} did not start, so the app went back to {back_on}."
+                ))],
+                first_start: false,
+            },
+            Err(error) => failure(&error),
+        },
+    }
+}
+
+/// An ordinary start: no notices and no update bookkeeping.
+fn ordinary() -> BeforeWindow {
+    BeforeWindow::Run {
+        notices: Vec::new(),
+        first_start: false,
+    }
+}
+
+/// The start-up failure notice; the note stays as it is.
+fn failure(error: &UpdateError) -> BeforeWindow {
+    BeforeWindow::Run {
+        notices: vec![Notice::error(format!("Update: {error}"))],
+        first_start: false,
+    }
+}
+
+/// Copies the user database aside, so a failed first start can put it back. There being no
+/// database yet is fine.
+fn keep_database(data_dir: &Path, previous: &Path) -> Result<(), UpdateError> {
+    let database = data_dir.join(USER_DB);
+    if !database.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(previous).map_err(|error| update_io(previous, &error))?;
+    fs::copy(&database, previous.join(USER_DB)).map_err(|error| update_io(&database, &error))?;
+    Ok(())
+}
+
+/// Marks the installed version as started and asks the window's first frame to clear the note.
+fn first_start(folder: &Path, note: &pending::Pending) -> BeforeWindow {
+    let mut started = note.clone();
+    started.stage = pending::Stage::Starting;
+    match pending::write(folder, &started) {
+        Ok(()) => BeforeWindow::Run {
+            notices: Vec::new(),
+            first_start: true,
+        },
+        Err(error) => failure(&error),
+    }
+}
+
+/// Puts the kept old program and user database back, then records that the update was rolled back.
+fn roll_back(
+    data_dir: &Path,
+    folder: &Path,
+    target: Result<Target, UpdateError>,
+    note: &pending::Pending,
+) -> Result<(), UpdateError> {
+    let target = target?;
+    let previous = folder.join(flow::PREVIOUS_DIR);
+    let name = target.program().file_name().ok_or_else(|| {
+        UpdateError::Io(format!("{}: has no file name", target.program().display()))
+    })?;
+    install(&previous.join(name), &target, None)?;
+    let kept = previous.join(USER_DB);
+    if kept.exists() {
+        let database = data_dir.join(USER_DB);
+        fs::copy(&kept, &database).map_err(|error| update_io(&database, &error))?;
+    }
+    let mut rolled_back = note.clone();
+    rolled_back.stage = pending::Stage::RolledBack;
+    rolled_back.restart = false;
+    pending::write(folder, &rolled_back)
+}
+
+/// Returns the program a restart-for-update note names, once the note no longer asks for one.
+/// No note, no restart flag, an unreadable note or a failed rewrite all give `None`.
+pub fn after_window(data_dir: &Path) -> Option<PathBuf> {
+    let folder = update_folder(data_dir);
+    let note = pending::read(&folder).ok()??;
+    if !note.restart {
+        return None;
+    }
+    let program = note.program.clone();
+    let mut kept = note;
+    kept.restart = false;
+    pending::write(&folder, &kept).ok()?;
+    Some(program)
+}
+
+fn update_io(path: &Path, error: &std::io::Error) -> UpdateError {
+    UpdateError::Io(format!("{}: {error}", path.display()))
+}
+
+/// Starts the image loader on the data folder's `images` folder.
+fn start_images(ctx: &Context, data_dir: &Path) {
+    images::init(ctx, data_dir.join("images"), Arc::new(images::Ureq::new()));
+}
+
 pub struct App {
     ctx: Context,
     shared: Shared,
@@ -825,6 +986,8 @@ pub struct App {
     refresh_at: Option<i64>,
     /// The size and position a saved earlier run opens with, sent on the first frame.
     window_restore: Option<WindowGeometry>,
+    /// Set by a first start; the end of the next frame removes the update note.
+    clear_update_note: bool,
 }
 
 /// Whether a GitHub version check is running, and whether a player asked for one while it runs.
@@ -889,11 +1052,7 @@ impl App {
     pub fn new(ctx: &Context, config: AppConfig) -> Result<Self, Box<dyn Error + Send + Sync>> {
         fs::create_dir_all(&config.data_dir)?;
         fs::create_dir_all(&config.cache_dir)?;
-        images::init(
-            ctx,
-            config.data_dir.join("images"),
-            Arc::new(images::Ureq::new()),
-        );
+        start_images(ctx, &config.data_dir);
         let now = (config.clock)();
         let (user, layout_notices) = UserLayouts::load(
             config.data_dir.join("layouts.txt"),
@@ -984,6 +1143,7 @@ impl App {
             industry_timing: IndustryTimings::default(),
             refresh_at: first_refresh_at(keep_refreshing, now),
             window_restore,
+            clear_update_note: false,
         };
         app.begin(settings.last_sde_check, now);
         Ok(app)
@@ -1009,6 +1169,21 @@ impl App {
     /// Makes `page` the page on show, for code that drives the app from outside.
     pub fn show_page(&mut self, page: Page) {
         self.go_to(page);
+    }
+
+    /// Removes the update note at the end of the next frame, once the window is up. A failed
+    /// clear becomes a notice.
+    pub fn clear_update_note_after_first_frame(&mut self) {
+        self.clear_update_note = true;
+    }
+
+    /// Removes the note now that the window is up. A failed clear becomes a notice.
+    fn clear_note_after_first_frame(&mut self) {
+        if let Err(error) = pending::clear(&update_folder(&self.shared.data_dir)) {
+            self.shared
+                .notices
+                .push(Notice::error(format!("Update: {error}")));
+        }
     }
 
     /// Replaces the open and save dialogs, for code that drives the app from outside.
@@ -1107,6 +1282,9 @@ impl App {
             self.shared.notices.extend(notices);
         }
         table::sync_sorts(&ui.ctx().clone(), &mut self.shared);
+        if std::mem::take(&mut self.clear_update_note) {
+            self.clear_note_after_first_frame();
+        }
     }
 
     /// Steps the interface size with Ctrl +, Ctrl − and Ctrl 0, then saves it. At 200% Ctrl +
@@ -3624,6 +3802,164 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&layouts).expect("the file is read"),
             MARKET_WATCH
+        );
+    }
+
+    fn update_version(text: &str) -> Version {
+        Version::parse(text).expect("the version parses")
+    }
+
+    /// A temp data folder with `apps/eve.AppImage` holding `b"new"` and
+    /// `update/previous/eve.AppImage` holding `b"old"`.
+    fn update_folder_with_a_kept_program() -> (TempDir, PathBuf, PathBuf) {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path().to_path_buf();
+        let apps = data.join("apps");
+        fs::create_dir_all(&apps).expect("the apps folder");
+        fs::create_dir_all(data.join("update/previous")).expect("the update folder");
+        let program = apps.join("eve.AppImage");
+        fs::write(&program, b"new").expect("the new program");
+        fs::write(data.join("update/previous/eve.AppImage"), b"old").expect("the kept program");
+        (dir, data, program)
+    }
+
+    fn note(program: &Path, stage: pending::Stage, restart: bool) -> pending::Pending {
+        pending::Pending {
+            from: update_version("0.1.0"),
+            to: update_version("0.2.0"),
+            program: program.to_path_buf(),
+            stage,
+            restart,
+        }
+    }
+
+    #[test]
+    fn the_first_start_keeps_the_database_and_clears_the_note_after_one_frame() {
+        let (dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::Installed, false))
+            .expect("the note is written");
+        fs::write(data.join(USER_DB), b"db").expect("the database");
+
+        assert_eq!(
+            before_window(
+                &data,
+                update_version("0.2.0"),
+                Ok(Target::AppImage(program))
+            ),
+            BeforeWindow::Run {
+                notices: Vec::new(),
+                first_start: true,
+            }
+        );
+        assert_eq!(
+            fs::read(update.join("previous/user.sqlite")).expect("the kept database"),
+            b"db"
+        );
+        assert_eq!(
+            pending::read(&update)
+                .expect("the note is read")
+                .map(|note| note.stage),
+            Some(pending::Stage::Starting)
+        );
+
+        // The window opens on a real database, and the note goes at the end of its first frame.
+        fs::remove_file(data.join(USER_DB)).expect("the placeholder is removed");
+        let ctx = Context::default();
+        let mut app =
+            App::new(&ctx, config(data, dir.path().join("cache"))).expect("the app starts");
+        app.clear_update_note_after_first_frame();
+        assert!(
+            update.join(pending::PENDING_FILE).exists(),
+            "the note waits for the frame"
+        );
+        run_frame(&ctx, &mut app);
+        assert_eq!(pending::read(&update), Ok(None));
+    }
+
+    #[test]
+    fn a_failed_first_start_is_rolled_back_and_the_old_version_says_so() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::Starting, false))
+            .expect("the note is written");
+        fs::write(update.join("previous/user.sqlite"), b"db").expect("the kept database");
+        fs::write(data.join(USER_DB), b"db2").expect("the newer database");
+
+        assert_eq!(
+            before_window(
+                &data,
+                update_version("0.2.0"),
+                Ok(Target::AppImage(program.clone()))
+            ),
+            BeforeWindow::Exit {
+                start: program.clone(),
+            }
+        );
+        assert_eq!(fs::read(&program).expect("the program"), b"old");
+        assert_eq!(fs::read(data.join(USER_DB)).expect("the database"), b"db");
+        let rolled_back = pending::read(&update)
+            .expect("the note is read")
+            .expect("a note is left");
+        assert_eq!(rolled_back.stage, pending::Stage::RolledBack);
+        assert!(!rolled_back.restart);
+
+        assert_eq!(
+            before_window(
+                &data,
+                update_version("0.1.0"),
+                Ok(Target::AppImage(program))
+            ),
+            BeforeWindow::Run {
+                notices: vec![Notice::info(
+                    "Version 0.2.0 did not start, so the app went back to 0.1.0."
+                )],
+                first_start: false,
+            }
+        );
+        assert_eq!(pending::read(&update), Ok(None));
+    }
+
+    #[test]
+    fn after_window_asks_for_the_restart_once() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::Starting, true))
+            .expect("the note is written");
+
+        assert_eq!(after_window(&data), Some(program));
+        assert!(
+            !pending::read(&update)
+                .expect("the note is read")
+                .expect("a note is left")
+                .restart
+        );
+        assert_eq!(after_window(&data), None);
+    }
+
+    #[test]
+    fn an_unreadable_note_becomes_a_notice_and_stays_as_it_is() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        let text = "from 0.1.0\nto 0.2.0\nprogram /p\nstage done\nrestart no\n";
+        fs::write(update.join(pending::PENDING_FILE), text).expect("the broken note");
+
+        assert_eq!(
+            before_window(
+                &data,
+                update_version("0.2.0"),
+                Ok(Target::AppImage(program))
+            ),
+            BeforeWindow::Run {
+                notices: vec![Notice::error(
+                    "Update: the pending-update note is unreadable at line 4"
+                )],
+                first_start: false,
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(update.join(pending::PENDING_FILE)).expect("the note is read"),
+            text
         );
     }
 }
