@@ -81,7 +81,7 @@ pub struct ImportReport {
     pub material_rows: usize,
     pub structures: usize,
     pub rigs: usize,
-    /// Recipes made by unpublished blueprints. They are not imported.
+    /// Recipes whose blueprint or product is unpublished. They are not imported.
     pub skipped_unpublished: usize,
     /// Recipes that lost to a blueprint with a lower id for the same product.
     pub duplicates: usize,
@@ -580,7 +580,7 @@ impl Recipes {
                 let Some(product) = record.products.first() else {
                     continue;
                 };
-                if !is_published {
+                if !is_published || published.get(&product.type_id) != Some(&true) {
                     recipes.skipped_unpublished += 1;
                     continue;
                 }

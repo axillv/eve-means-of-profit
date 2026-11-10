@@ -616,6 +616,35 @@ mod tests {
     }
 
     #[test]
+    fn a_recipe_whose_product_is_unpublished_is_not_imported() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("sde.db");
+        let source = fixture_copy(&dir);
+        // Line 26 is type 4247, the product of the manufacturing recipe on line 6.
+        edit_line(&source.join("types.jsonl"), 26, |value| {
+            value["published"] = json!(false);
+        });
+        let report = import(&source, &db).unwrap();
+        assert_eq!(report.recipes, 11);
+        assert_eq!(report.skipped_unpublished, 2);
+        let book = Sde::open(&db).unwrap().recipe_book().unwrap();
+        assert_eq!(book.get(4247), None);
+    }
+
+    #[test]
+    fn a_recipe_whose_product_is_not_in_the_types_is_not_imported() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("sde.db");
+        let source = fixture_copy(&dir);
+        edit_line(&source.join("blueprints.jsonl"), 6, |value| {
+            value["activities"]["manufacturing"]["products"][0]["typeID"] = json!(999_999_999);
+        });
+        let report = import(&source, &db).unwrap();
+        assert_eq!(report.recipes, 11);
+        assert_eq!(report.skipped_unpublished, 2);
+    }
+
+    #[test]
     fn a_recipe_without_a_run_limit_is_refused_with_its_line() {
         let dir = TempDir::new().unwrap();
         let db = dir.path().join("sde.db");
