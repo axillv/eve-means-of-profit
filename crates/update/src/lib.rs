@@ -4,6 +4,7 @@
 use std::error::Error;
 use std::fmt;
 
+pub mod download;
 pub mod github;
 pub mod release;
 pub mod verify;
@@ -70,6 +71,10 @@ pub enum UpdateError {
     NoFile(String),
     /// The download's byte count is not the release's.
     WrongSize { expected: u64, got: u64 },
+    /// The release's program file is larger than the app accepts.
+    TooLarge { size: u64 },
+    /// A download file could not be written, read or removed.
+    Io(String),
     /// This copy of the app has no release key built in.
     NoReleaseKey,
     /// The release key built into the app does not decode.
@@ -94,6 +99,15 @@ impl fmt::Display for UpdateError {
                     f,
                     "the download is {got} bytes, the release says {expected}"
                 )
+            }
+            UpdateError::TooLarge { size } => {
+                write!(
+                    f,
+                    "the release file is {size} bytes, more than the 200 MiB the app accepts"
+                )
+            }
+            UpdateError::Io(message) => {
+                write!(f, "could not write the download: {message}")
             }
             UpdateError::NoReleaseKey => {
                 write!(
