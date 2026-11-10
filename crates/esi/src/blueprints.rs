@@ -7,8 +7,8 @@ use mop_core::industry::TypeId;
 use mop_core::stock::{ItemId, LocationId};
 use serde_json::Value;
 
-use crate::character_data::{Fetched, array, fetched, signed, text, unsigned};
-use crate::client::{Answer, Client, bad_data};
+use crate::character_data::{Fetched, array, fetched, page_count, signed, text, unsigned};
+use crate::client::{Client, bad_data};
 use crate::error::EsiError;
 use crate::token::AccessToken;
 
@@ -50,13 +50,33 @@ pub fn read_blueprints(
 ) -> Result<Fetched<Vec<OwnedBlueprint>>, EsiError> {
     let path = format!("/characters/{character}/{BLUEPRINTS_PATH}");
     let group = format!("{character}/{BLUEPRINTS_PATH}");
-    let answer = client.get_json(now, token, &path, &group)?;
-    let blueprints = parse_blueprints(&answer, &path)?;
-    fetched(blueprints, &answer, &path, now)
+    let mut run = 1;
+    let (page_one, blueprints) = loop {
+        let page_one = client.get_json(now, token, &format!("{path}?page=1"), &group)?;
+        let pages = page_count(&page_one, &path)?;
+        let last_modified = page_one.http_date("last-modified", &path)?;
+        let mut rows = array(&page_one.body, &path)?.clone();
+        let mut changed = false;
+        for page in 2..=pages {
+            let answer = client.get_json(now, token, &format!("{path}?page={page}"), &group)?;
+            if answer.http_date("last-modified", &path)? != last_modified {
+                changed = true;
+                break;
+            }
+            rows.extend_from_slice(array(&answer.body, &path)?);
+        }
+        if !changed {
+            break (page_one, parse_blueprints(&rows, &path)?);
+        }
+        if run == 2 {
+            return Err(EsiError::Inconsistent { route: path });
+        }
+        run += 1;
+    };
+    fetched(blueprints, &page_one, &path, now)
 }
 
-fn parse_blueprints(answer: &Answer, route: &str) -> Result<Vec<OwnedBlueprint>, EsiError> {
-    let rows = array(&answer.body, route)?;
+fn parse_blueprints(rows: &[Value], route: &str) -> Result<Vec<OwnedBlueprint>, EsiError> {
     let mut blueprints = Vec::with_capacity(rows.len());
     let mut seen = BTreeSet::new();
     for row in rows {
@@ -171,6 +191,16 @@ mod tests {
         r#"{"item_id":2002,"type_id":691,"location_id":60003760,"location_flag":"Hangar","#,
         r#""quantity":3,"material_efficiency":0,"time_efficiency":0,"runs":-1}]"#
     );
+    const PAGE_ONE: &str = concat!(
+        r#"[{"item_id":1003,"type_id":2455,"location_id":60003760,"location_flag":"Hangar","#,
+        r#""quantity":-2,"material_efficiency":10,"time_efficiency":20,"runs":7},"#,
+        r#"{"item_id":1007,"type_id":2455,"location_id":60003760,"location_flag":"Hangar","#,
+        r#""quantity":-1,"material_efficiency":9,"time_efficiency":14,"runs":-1}]"#
+    );
+    const PAGE_TWO: &str = concat!(
+        r#"[{"item_id":2002,"type_id":691,"location_id":60003760,"location_flag":"Hangar","#,
+        r#""quantity":3,"material_efficiency":0,"time_efficiency":0,"runs":-1}]"#
+    );
 
     fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -217,7 +247,11 @@ mod tests {
     }
 
     fn bad_field(body: &str) -> &'static str {
-        let (_fake, result) = read_with(vec![reply(200, &[], body)]);
+        bad_field_with_headers(body, &[])
+    }
+
+    fn bad_field_with_headers(body: &str, headers: &[(&str, &str)]) -> &'static str {
+        let (_fake, result) = read_with(vec![reply(200, headers, body)]);
         match result {
             Err(EsiError::BadData { route, field, .. }) => {
                 assert_eq!(route, ROUTE);
@@ -278,7 +312,7 @@ mod tests {
         ];
         assert_eq!(held.data, expected);
         let calls = locked(&fake.calls);
-        assert_eq!(calls[0].url, format!("{BASE_URL}{ROUTE}"));
+        assert_eq!(calls[0].url, format!("{BASE_URL}{ROUTE}?page=1"));
         let auth = calls[0]
             .headers
             .iter()
@@ -290,6 +324,110 @@ mod tests {
             .iter()
             .any(|(name, _)| name == "If-None-Match");
         assert!(!cached);
+    }
+
+    #[test]
+    fn blueprints_are_read_from_every_page() {
+        let modified = http_date(LAST_MODIFIED);
+        let headers = [("x-pages", "2"), ("last-modified", modified.as_str())];
+        let (fake, result) = read_with(vec![
+            reply(200, &headers, PAGE_ONE),
+            reply(200, &headers, PAGE_TWO),
+        ]);
+        let held = result.expect("blueprints");
+        assert_eq!(held.fetched_at, NOW);
+        assert_eq!(held.last_modified, Some(LAST_MODIFIED));
+        let item_ids: Vec<ItemId> = held
+            .data
+            .iter()
+            .map(|blueprint| blueprint.item_id)
+            .collect();
+        assert_eq!(item_ids, vec![1003, 1007, 2002]);
+        let calls = locked(&fake.calls);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].url, format!("{BASE_URL}{ROUTE}?page=1"));
+        assert_eq!(calls[1].url, format!("{BASE_URL}{ROUTE}?page=2"));
+    }
+
+    #[test]
+    fn a_page_that_changed_starts_the_read_again_once() {
+        let modified = http_date(LAST_MODIFIED);
+        let newer = http_date(LAST_MODIFIED + 60);
+        let first_headers = [("x-pages", "2"), ("last-modified", modified.as_str())];
+        let changed_headers = [("x-pages", "2"), ("last-modified", newer.as_str())];
+        let page_two_headers = [("last-modified", modified.as_str())];
+        let stale = PAGE_ONE.replace("\"item_id\":1003", "\"item_id\":9001");
+        let (fake, result) = read_with(vec![
+            reply(200, &first_headers, &stale),
+            reply(200, &changed_headers, PAGE_TWO),
+            reply(200, &first_headers, PAGE_ONE),
+            reply(200, &page_two_headers, PAGE_TWO),
+        ]);
+        let held = result.expect("blueprints");
+        let item_ids: Vec<ItemId> = held
+            .data
+            .iter()
+            .map(|blueprint| blueprint.item_id)
+            .collect();
+        assert_eq!(item_ids, vec![1003, 1007, 2002]);
+        let calls = locked(&fake.calls);
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].url, format!("{BASE_URL}{ROUTE}?page=1"));
+        assert_eq!(calls[1].url, format!("{BASE_URL}{ROUTE}?page=2"));
+        assert_eq!(calls[2].url, format!("{BASE_URL}{ROUTE}?page=1"));
+        assert_eq!(calls[3].url, format!("{BASE_URL}{ROUTE}?page=2"));
+    }
+
+    #[test]
+    fn pages_that_change_in_both_runs_are_inconsistent() {
+        let modified = http_date(LAST_MODIFIED);
+        let newer = http_date(LAST_MODIFIED + 60);
+        let first_headers = [("x-pages", "2"), ("last-modified", modified.as_str())];
+        let changed_headers = [("x-pages", "2"), ("last-modified", newer.as_str())];
+        let (fake, result) = read_with(vec![
+            reply(200, &first_headers, PAGE_ONE),
+            reply(200, &changed_headers, PAGE_TWO),
+            reply(200, &first_headers, PAGE_ONE),
+            reply(200, &changed_headers, PAGE_TWO),
+        ]);
+        assert!(matches!(
+            result,
+            Err(EsiError::Inconsistent { route }) if route == ROUTE
+        ));
+        assert_eq!(locked(&fake.calls).len(), 4);
+    }
+
+    #[test]
+    fn an_item_id_repeated_across_pages_is_bad_data() {
+        let modified = http_date(LAST_MODIFIED);
+        let headers = [("x-pages", "2"), ("last-modified", modified.as_str())];
+        let repeated = PAGE_TWO.replace("\"item_id\":2002", "\"item_id\":1003");
+        let (_fake, result) = read_with(vec![
+            reply(200, &headers, PAGE_ONE),
+            reply(200, &headers, &repeated),
+        ]);
+        assert!(matches!(
+            result,
+            Err(EsiError::BadData { route, field: "item_id", .. }) if route == ROUTE
+        ));
+    }
+
+    #[test]
+    fn a_bad_page_count_is_bad_data_naming_x_pages() {
+        assert_eq!(bad_field_with_headers(BODY, &[("x-pages", "0")]), "x-pages");
+        assert_eq!(
+            bad_field_with_headers(BODY, &[("x-pages", "two")]),
+            "x-pages"
+        );
+    }
+
+    #[test]
+    fn a_forbidden_second_page_fails_the_whole_read() {
+        let modified = http_date(LAST_MODIFIED);
+        let headers = [("x-pages", "2"), ("last-modified", modified.as_str())];
+        let (fake, result) = read_with(vec![reply(200, &headers, PAGE_ONE), reply(403, &[], "{}")]);
+        assert!(matches!(result, Err(EsiError::Forbidden { route }) if route == ROUTE));
+        assert_eq!(locked(&fake.calls).len(), 2);
     }
 
     #[test]

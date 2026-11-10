@@ -390,7 +390,7 @@ fn fetch_wallet(
 }
 
 /// The number of pages an answer says it has; a missing header means one page.
-fn page_count(answer: &Answer, route: &str) -> Result<u32, EsiError> {
+pub(crate) fn page_count(answer: &Answer, route: &str) -> Result<u32, EsiError> {
     let Some(text) = answer.header("x-pages") else {
         return Ok(1);
     };
