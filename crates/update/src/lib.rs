@@ -6,6 +6,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 pub mod download;
+pub mod flow;
 pub mod github;
 pub mod install;
 pub mod pending;
