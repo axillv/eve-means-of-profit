@@ -3,7 +3,7 @@
 
 pub(crate) mod rows;
 
-use egui::{Id, RichText, Ui};
+use egui::{Color32, Id, Label, RichText, TextStyle, Ui};
 
 use crate::Shared;
 use crate::build::prices::OLD_HOVER;
@@ -150,8 +150,8 @@ pub fn show(_page: &mut OrdersPage, panel: OrdersPanel, ui: &mut Ui, cx: &mut Sh
                 true
             }
             ("forge", Some(gap), Some(best)) => {
-                ui.colored_label(style.stale, best.format_isk())
-                    .on_hover_text(format!("Beaten by {}", gap.format_isk()));
+                let text = format!("{} · beaten by {}", best.format_isk(), gap.format_isk());
+                beaten_label(ui, style.stale, &text);
                 true
             }
             ("age", _, _) => match entry.age {
@@ -221,6 +221,21 @@ fn columns() -> Vec<Column> {
         column("forge", "Forge best", ColumnKind::Money, 100.0),
         column("age", "Age", ColumnKind::Number, 60.0),
     ]
+}
+
+/// The beaten Forge price in its cell. Text too long for the column is cut, and hovering the cut
+/// cell shows the whole text; text that fits has no hover of its own.
+fn beaten_label(ui: &mut Ui, colour: Color32, text: &str) {
+    let font = TextStyle::Body.resolve(ui.style());
+    let width = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, colour)
+        .size()
+        .x;
+    let response = ui.add(Label::new(RichText::new(text).color(colour)).truncate());
+    if width > ui.available_width() {
+        response.on_hover_text(text);
+    }
 }
 
 fn cells(entry: &Entry) -> Vec<Cell> {

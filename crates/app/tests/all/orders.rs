@@ -13,7 +13,7 @@ mod tests {
     use crate::ui::{click, coloured, hover, on_row, shown, snapshot, top, until};
     use egui::vec2;
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use eve_means_of_profit::build::prices::Prices;
     use eve_means_of_profit::session::{EveAccess, PendingLogin};
     use eve_means_of_profit::{App, AppConfig};
@@ -303,6 +303,18 @@ mod tests {
         }
     }
 
+    /// Every label and value in the accessibility tree, in tree order.
+    fn texts(harness: &Harness<'_, App>) -> Vec<String> {
+        harness
+            .root()
+            .children_recursive()
+            .filter_map(|node| {
+                let node = node.accesskit_node();
+                node.label().or_else(|| node.value())
+            })
+            .collect()
+    }
+
     fn start(
         env: &Env,
         characters: Vec<Character>,
@@ -369,8 +381,8 @@ mod tests {
         assert!(shown(&harness, "2,100.00"));
         assert!(shown(&harness, "in 3d"));
         assert!(shown(&harness, "expired"));
-        assert!(shown(&harness, "61,200.00"));
-        assert!(shown(&harness, "2,150.00"));
+        assert!(shown(&harness, "61,200.00 · beaten by 300.00"));
+        assert!(shown(&harness, "2,150.00 · beaten by 50.00"));
         assert!(shown(&harness, "1970-01-11 10:00"));
         assert!(shown(&harness, "2m"));
         assert!(shown(&harness, "Main"));
@@ -467,19 +479,23 @@ mod tests {
         assert!(on_row(&harness, pau, &["100 / 200"]));
         assert!(on_row(&harness, pau, &["61,500.00"]));
         assert!(on_row(&harness, pau, &["in 3d"]));
-        assert!(on_row(&harness, pau, &["61,200.00"]));
+        assert!(on_row(&harness, pau, &["61,200.00 · beaten by 300.00"]));
         assert!(on_row(&harness, pau, &["2m"]));
         assert!(on_row(&harness, pau, &["Main"]));
         assert!(on_row(&harness, "Morphite", &["10 / 10"]));
         assert!(on_row(&harness, "Morphite", &["2,100.00"]));
         assert!(on_row(&harness, "Morphite", &["expired"]));
-        assert!(on_row(&harness, "Morphite", &["2,150.00"]));
+        assert!(on_row(
+            &harness,
+            "Morphite",
+            &["2,150.00 · beaten by 50.00"]
+        ));
         assert!(on_row(&harness, "Morphite", &["1970-01-11 10:00"]));
         assert!(on_row(&harness, "Sell (corp)", &["50 / 50"]));
     }
 
     #[test]
-    fn a_beaten_buy_says_by_how_much_on_hover() {
+    fn a_beaten_buy_says_by_how_much_in_the_cell() {
         let env = env();
         saved::save_character(&esi_dir(&env), &main_data(NOW - 120)).expect("Main's orders saved");
         let requests = Arc::new(Mutex::new(0));
@@ -488,7 +504,11 @@ mod tests {
         hold_forge(&mut harness);
         click(&mut harness, "Orders");
 
-        assert_eq!(hover(&mut harness, "2,150.00"), vec!["Beaten by 50.00"]);
+        assert!(shown(&harness, "2,150.00 · beaten by 50.00"));
+        assert_eq!(
+            hover(&mut harness, "2,150.00 · beaten by 50.00"),
+            vec!["2,150.00 · beaten by 50.00"]
+        );
     }
 
     #[test]
@@ -502,15 +522,22 @@ mod tests {
         click(&mut harness, "Orders");
 
         let area = harness
-            .get_all_by_label("2,150.00")
+            .get_all_by_label("61,200.00 · beaten by 300.00")
+            .next()
+            .expect("the Forge best cell of the sell order")
+            .rect();
+        assert!(coloured(&mut harness, area));
+
+        let buy = harness
+            .get_all_by_label("2,150.00 · beaten by 50.00")
             .next()
             .expect("the Forge best cell of the buy order")
             .rect();
-        assert!(coloured(&mut harness, area));
+        assert!(coloured(&mut harness, buy));
     }
 
     #[test]
-    fn a_beaten_order_says_by_how_much_on_hover() {
+    fn a_beaten_order_says_by_how_much_in_the_cell() {
         let env = env();
         saved::save_character(&esi_dir(&env), &main_data(NOW - 120)).expect("Main's orders saved");
         let requests = Arc::new(Mutex::new(0));
@@ -519,7 +546,18 @@ mod tests {
         hold_forge(&mut harness);
         click(&mut harness, "Orders");
 
-        assert_eq!(hover(&mut harness, "61,200.00"), vec!["Beaten by 300.00"]);
+        assert!(shown(&harness, "61,200.00 · beaten by 300.00"));
+        assert_eq!(
+            hover(&mut harness, "61,200.00 · beaten by 300.00"),
+            vec!["61,200.00 · beaten by 300.00"]
+        );
+
+        let area = harness
+            .get_all_by_label("61,200.00 · beaten by 300.00")
+            .next()
+            .expect("the Forge best cell of the sell order")
+            .rect();
+        assert!(coloured(&mut harness, area));
     }
 
     #[test]
@@ -546,6 +584,33 @@ mod tests {
             &harness,
             "2 orders · sell 9,650,000.00 · escrow 0.00"
         ));
+    }
+
+    #[test]
+    fn a_forge_best_with_no_gap_shows_only_the_best() {
+        let env = env();
+        let mut data = main_data(NOW - 120);
+        if let Some(fetched) = data.orders.as_mut() {
+            fetched.data = vec![order(
+                4,
+                PAU,
+                JITA_4_4,
+                false,
+                Money::from_ten_thousandths(612_000_000),
+                (100, 100),
+                NOW + 260_000,
+            )];
+        }
+        saved::save_character(&esi_dir(&env), &data).expect("the order saved");
+        let requests = Arc::new(Mutex::new(0));
+        let mut harness = start(&env, vec![character(MAIN, "Main")], requests);
+        loaded(&mut harness);
+        hold_forge(&mut harness);
+        click(&mut harness, "Orders");
+
+        assert!(shown(&harness, "61,200.00"));
+        assert!(!texts(&harness).iter().any(|text| text.contains("beaten")));
+        assert!(hover(&mut harness, "61,200.00").is_empty());
     }
 
     #[test]
@@ -710,5 +775,17 @@ mod tests {
         hold_forge(&mut harness);
         click(&mut harness, "Orders");
         snapshot(&mut harness, "orders-page");
+    }
+
+    #[test]
+    fn the_beaten_orders_page_matches_its_snapshot() {
+        let env = env();
+        saved::save_character(&esi_dir(&env), &main_data(NOW - 120)).expect("Main's orders saved");
+        let requests = Arc::new(Mutex::new(0));
+        let mut harness = start(&env, vec![character(MAIN, "Main")], requests);
+        loaded(&mut harness);
+        hold_forge(&mut harness);
+        click(&mut harness, "Orders");
+        snapshot(&mut harness, "orders-beaten");
     }
 }
