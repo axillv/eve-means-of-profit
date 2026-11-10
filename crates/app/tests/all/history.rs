@@ -81,6 +81,36 @@ mod tests {
     }
 
     #[test]
+    fn a_save_that_fails_is_kept_as_an_error_for_the_status_line() {
+        let (dir, _store, recorder) = history();
+        {
+            let connection = rusqlite::Connection::open(dir.path().join("user.sqlite"))
+                .expect("the history file opens");
+            connection
+                .execute("DROP TABLE price_history", [])
+                .expect("the table is dropped");
+        }
+        recorder.record_download(&held(100));
+
+        let errors = recorder.take_errors();
+        assert_eq!(errors.len(), 1, "one failure is kept: {errors:?}");
+        assert!(
+            errors[0].starts_with("Could not save price history: "),
+            "the error names the save: {:?}",
+            errors[0]
+        );
+        assert!(
+            errors[0].contains("no such table: price_history"),
+            "the error names the cause: {:?}",
+            errors[0]
+        );
+        assert!(
+            recorder.take_errors().is_empty(),
+            "the errors are emptied by the first call"
+        );
+    }
+
+    #[test]
     fn a_second_download_the_same_day_replaces_the_reading() {
         let (_dir, store, recorder) = history();
         recorder.record_download(&held(100));

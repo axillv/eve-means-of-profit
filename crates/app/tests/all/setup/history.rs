@@ -114,6 +114,75 @@ fn net_worth_price_copies_show_apart_from_the_daily_history() {
 }
 
 #[test]
+fn the_forge_row_shows_its_seeded_history() {
+    let folders = Folders::new();
+    seed_forge_history(&folders);
+    let harness = start(&folders);
+
+    assert!(shown(&harness, "The Forge"), "the market row shows");
+    assert!(shown(&harness, "91 readings"), "the kept readings show");
+    assert!(shown(&harness, "2024-10-04"), "the first day shows");
+    assert!(shown(&harness, "90 days"), "the daily part shows");
+    assert!(shown(&harness, "forever"), "the weekly part shows");
+    assert!(shown(&harness, "27.3 kB"), "the reading size shows");
+}
+
+#[test]
+fn remove_market_keeps_on_keep_and_deletes_on_remove() {
+    let folders = Folders::new();
+    seed_forge_history(&folders);
+    let mut harness = start(&folders);
+    click_nth(&mut harness, "The Forge", 0);
+    click(&mut harness, "Remove market");
+    assert!(
+        shown(&harness, "Remove The Forge and all its readings?"),
+        "the question shows"
+    );
+
+    click(&mut harness, "Keep");
+    assert!(
+        !shown(&harness, "Remove The Forge and all its readings?"),
+        "the question is gone"
+    );
+    assert!(shown(&harness, "Remove market"), "the button is back");
+    assert!(shown(&harness, "91 readings"), "the readings are kept");
+    let forge = Store::open(&folders.data.join("user.sqlite"), NOW)
+        .expect("the store opens")
+        .store
+        .history_markets()
+        .expect("the markets")
+        .into_iter()
+        .find(|market| market.place == 10_000_002)
+        .expect("the Forge is still listed");
+
+    click(&mut harness, "Remove market");
+    click(&mut harness, "Remove");
+    assert!(shown(&harness, "Removed The Forge"), "the removal shows");
+    assert!(!shown(&harness, "91 readings"), "the readings are gone");
+    drop(harness);
+
+    let store = Store::open(&folders.data.join("user.sqlite"), NOW)
+        .expect("the store opens")
+        .store;
+    assert!(
+        store
+            .history_markets()
+            .expect("the markets")
+            .iter()
+            .all(|market| market.place != 10_000_002),
+        "the Forge is no longer listed"
+    );
+    assert!(
+        store
+            .history_usage()
+            .expect("the usage")
+            .iter()
+            .all(|usage| usage.market != forge.id),
+        "the removed market keeps no usage"
+    );
+}
+
+#[test]
 fn a_size_limit_thins_the_history_but_keeps_the_net_worth_copies() {
     let folders = Folders::new();
     seed_forge_history(&folders);
