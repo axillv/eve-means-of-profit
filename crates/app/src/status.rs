@@ -31,6 +31,10 @@ pub enum Level {
 pub enum Action {
     /// Downloads and imports build `build` in the background.
     Update { build: u64 },
+    /// Opens the newest release's notes.
+    WhatsNew,
+    /// Writes the restart flag, then closes the window so the installed version starts.
+    RestartForUpdate,
     /// Refreshes every login character and The Forge prices.
     RefreshAll,
 }
@@ -210,6 +214,8 @@ fn bar_button(ui: &mut Ui, style: &Style, text: &str) -> Response {
 fn button_text(action: Action) -> &'static str {
     match action {
         Action::Update { .. } => "Update",
+        Action::WhatsNew => "What's new",
+        Action::RestartForUpdate => "Restart now",
         Action::RefreshAll => "Refresh all",
     }
 }
@@ -237,7 +243,7 @@ mod tests {
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
-    use super::{Action, IDLE_TEXT, Notice, bar_frame, characters_text, show};
+    use super::{Action, IDLE_TEXT, Notice, bar_frame, button_text, characters_text, show};
     use crate::session::eve::NoEve;
     use crate::session::{Saved, Session};
     use crate::theme::Style;
@@ -398,5 +404,11 @@ mod tests {
         assert!(harness.query_by_label("Prices could not be read").is_some());
         click(&mut harness, "Dismiss");
         assert!(harness.state().notices.is_empty());
+    }
+
+    #[test]
+    fn the_update_buttons_say_what_they_do() {
+        assert_eq!(button_text(Action::WhatsNew), "What's new");
+        assert_eq!(button_text(Action::RestartForUpdate), "Restart now");
     }
 }

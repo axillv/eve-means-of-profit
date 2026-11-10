@@ -57,8 +57,9 @@ use mop_sde::{
 };
 use mop_store::{Density, InterfaceSize, Settings, Store};
 use mop_update::github::{self, Check};
-use mop_update::release::Release;
-use mop_update::{UpdateError, Version};
+use mop_update::install::Target;
+use mop_update::release::{Platform, Release};
+use mop_update::{UpdateError, Version, flow, pending, verify};
 
 use assets::{AssetsPage, AssetsPanel};
 use build::{BuildPage, BuildPanel};
@@ -147,6 +148,10 @@ pub enum Event {
         manual: bool,
         result: Result<Check, UpdateError>,
     },
+    /// Bytes of the release download so far, and the release's size.
+    VersionProgress { done: u64, total: u64 },
+    /// The version update finished, or failed before installing; the text says why.
+    VersionFinished(Result<(), String>),
 }
 
 /// State the pages and the windows share.
@@ -771,6 +776,8 @@ pub struct App {
     new_release: Option<Release>,
     /// Progress of a background update: bytes done and the total when known.
     update: Option<(u64, Option<u64>)>,
+    /// The release update running on the worker, and the newest release's notes window.
+    versions: Versions,
     /// Saves the readings of the downloads; the Setup panel reads the history through the shared store.
     recorder: Arc<history::Recorder>,
     events: Receiver<Event>,
@@ -829,6 +836,30 @@ struct VersionCheck {
     answer: bool,
 }
 
+/// A release update running on the worker: the version being installed and the bytes so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VersionUpdate {
+    version: Version,
+    done: u64,
+    total: u64,
+}
+
+/// The release-update state the app keeps between frames.
+#[derive(Debug, Default)]
+struct Versions {
+    /// The release update running on the worker, once the player chose to install it.
+    update: Option<VersionUpdate>,
+    /// Whether the newest release's `What's new` window is open.
+    whats_new_open: bool,
+}
+
+/// What the player chose in the `What's new` window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhatsNewReply {
+    Update,
+    Later,
+}
+
 /// When one kind of industry data may be fetched again, and whether a request is running.
 #[derive(Debug, Default, Clone, Copy)]
 struct IndustryTiming {
@@ -853,7 +884,8 @@ impl IndustryTimings {
 
 impl App {
     /// Opens the databases and starts the first-run download, or the daily check when the game
-    /// data is due for one. Fails only when a database cannot be opened or read.
+    /// data is due for one. Fails only when a database cannot be opened or read. An overflowing
+    /// sum leaves the refresh `None`, so it falls due once the session loads.
     pub fn new(ctx: &Context, config: AppConfig) -> Result<Self, Box<dyn Error + Send + Sync>> {
         fs::create_dir_all(&config.data_dir)?;
         fs::create_dir_all(&config.cache_dir)?;
@@ -915,6 +947,7 @@ impl App {
             cancel: Arc::new(AtomicBool::new(false)),
             installed,
             update: None,
+            versions: Versions::default(),
             version_check: VersionCheck::default(),
             new_release: None,
             recorder,
@@ -949,7 +982,6 @@ impl App {
             interface_size: settings.interface_size,
             industry_loaded: false,
             industry_timing: IndustryTimings::default(),
-            // An overflowing sum leaves `None`, so the refresh falls due once the session loads.
             refresh_at: first_refresh_at(keep_refreshing, now),
             window_restore,
         };
@@ -1053,11 +1085,14 @@ impl App {
         );
         match clicked {
             Some(Action::Update { build }) => self.start_update(build),
+            Some(Action::WhatsNew) => self.versions.whats_new_open = true,
+            Some(Action::RestartForUpdate) => self.restart_for_update(),
             Some(Action::RefreshAll) => {
                 characters::refresh_all(&mut self.shared, &self.ctx, true);
             }
             None => {}
         }
+        self.whats_new(ui);
         match self.startup {
             Startup::Ready => self.pages(ui),
             Startup::Welcome
@@ -1166,6 +1201,51 @@ impl App {
             ui.ctx().data_mut(|data| data.remove::<String>(id));
         } else {
             ui.ctx().data_mut(|data| data.insert_temp(id, text));
+        }
+    }
+
+    /// Draws the newest release's `What's new` window while it is open, and takes the answer.
+    /// `Later` closes the window but keeps the release for a check or the next start to announce.
+    fn whats_new(&mut self, ui: &mut Ui) {
+        if !self.versions.whats_new_open {
+            return;
+        }
+        let Some(release) = self.new_release.clone() else {
+            self.versions.whats_new_open = false;
+            return;
+        };
+        match whats_new_window(ui.ctx(), &release) {
+            Some(WhatsNewReply::Update) => {
+                self.versions.whats_new_open = false;
+                self.start_version_update(release);
+            }
+            Some(WhatsNewReply::Later) => self.versions.whats_new_open = false,
+            None => {}
+        }
+    }
+
+    /// Reads the update note, asks the next start to restart into the new version, then closes
+    /// the window. A missing or unreadable note leaves the window open with an error notice.
+    fn restart_for_update(&mut self) {
+        let dir = self.shared.data_dir.join("update");
+        match pending::read(&dir) {
+            Ok(Some(mut note)) => {
+                note.restart = true;
+                match pending::write(&dir, &note) {
+                    Ok(()) => self.ctx.send_viewport_cmd(ViewportCommand::Close),
+                    Err(error) => self
+                        .shared
+                        .notices
+                        .push(Notice::error(format!("Could not restart: {error}"))),
+                }
+            }
+            Ok(None) => self.shared.notices.push(Notice::error(
+                "Could not restart: the update note is missing",
+            )),
+            Err(error) => self
+                .shared
+                .notices
+                .push(Notice::error(format!("Could not restart: {error}"))),
         }
     }
 
@@ -1689,12 +1769,20 @@ impl App {
         }
     }
 
-    /// The activity text shown in the status line while a background update runs.
+    /// The activity text shown in the status line while a background update runs. A game-data
+    /// update shows first; a release update shows only while no game-data update runs.
     fn activity(&self) -> Option<String> {
-        self.update.map(|(done, total)| {
-            format!(
+        if let Some((done, total)) = self.update {
+            return Some(format!(
                 "Updating game data: {}",
                 first_run::progress_text(done, total)
+            ));
+        }
+        self.versions.update.map(|running| {
+            format!(
+                "Downloading version {}: {}",
+                running.version,
+                first_run::progress_text(running.done, Some(running.total))
             )
         })
     }
@@ -1742,6 +1830,8 @@ impl App {
                 result,
             } => self.finished(update, build, result),
             Event::NewVersion { manual, result } => self.new_version(manual, result),
+            Event::VersionProgress { done, total } => self.version_progress(done, total),
+            Event::VersionFinished(result) => self.version_finished(result),
         }
     }
 
@@ -1893,6 +1983,64 @@ impl App {
     fn start_update(&mut self, build: u64) {
         self.update = Some((0, None));
         self.spawn_download(build, true, Arc::new(AtomicBool::new(false)));
+    }
+
+    /// Downloads, checks and installs `release` on the worker. A second request while one runs
+    /// does nothing.
+    fn start_version_update(&mut self, release: Release) {
+        if self.versions.update.is_some() {
+            return;
+        }
+        self.versions.update = Some(VersionUpdate {
+            version: release.version,
+            done: 0,
+            total: 0,
+        });
+        let fetch = self.shared.worker.fetch();
+        let (tx, ctx) = (self.events_tx.clone(), self.ctx.clone());
+        let update_dir = self.shared.data_dir.join("update");
+        let job: Job = Box::new(move || {
+            let result = install_version(
+                &**lock(&fetch),
+                &release,
+                &update_dir,
+                &mut |done, total| {
+                    notify(&tx, &ctx, Event::VersionProgress { done, total });
+                },
+            );
+            notify(&tx, &ctx, Event::VersionFinished(result));
+        });
+        if !self.shared.worker.run(job) {
+            // The worker's thread is gone, so no event will come to clear the flag.
+            self.versions.update = None;
+        }
+    }
+
+    fn version_progress(&mut self, done: u64, total: u64) {
+        if let Some(running) = self.versions.update.as_mut() {
+            running.done = done;
+            running.total = total;
+        }
+    }
+
+    /// Takes the install's answer: the success offers a restart, and a failure says why.
+    fn version_finished(&mut self, result: Result<(), String>) {
+        let Some(running) = self.versions.update.take() else {
+            return;
+        };
+        match result {
+            Ok(()) => self.shared.notices.push(
+                Notice::info(format!(
+                    "Version {} is installed. Restart to use it.",
+                    running.version
+                ))
+                .with_action(Action::RestartForUpdate),
+            ),
+            Err(text) => self.shared.notices.push(Notice::error(format!(
+                "Could not update to {}: {text}",
+                running.version
+            ))),
+        }
     }
 
     /// Reads the saved character data and jEve's profile on the worker.
@@ -2112,11 +2260,14 @@ impl App {
                     .as_ref()
                     .is_some_and(|found| found.version == release.version);
                 if manual || !already {
-                    self.shared.notices.push(Notice::info(format!(
-                        "Version {} is out (you have {}).",
-                        release.version,
-                        settings_window::VERSION
-                    )));
+                    self.shared.notices.push(
+                        Notice::info(format!(
+                            "Version {} is out (you have {}).",
+                            release.version,
+                            settings_window::VERSION
+                        ))
+                        .with_action(Action::WhatsNew),
+                    );
                 }
                 self.new_release = Some(release);
             }
@@ -2219,6 +2370,65 @@ fn notify(tx: &Sender<Event>, ctx: &Context, event: Event) {
     // The receiver is gone only when the app is closing, and then nobody needs the event.
     drop(tx.send(event));
     ctx.request_repaint();
+}
+
+/// Draws the newest release's `What's new` window. Returns the player's choice; closing the
+/// window with its own button counts as `Later`.
+fn whats_new_window(ctx: &Context, release: &Release) -> Option<WhatsNewReply> {
+    let mut open = true;
+    let mut reply = None;
+    egui::Window::new(format!("What's new in {}", release.version))
+        .id(egui::Id::new("whats new window"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    let notes = release.notes.trim();
+                    if notes.is_empty() {
+                        ui.label("No notes for this release.");
+                    } else {
+                        ui.label(notes);
+                    }
+                });
+            ui.horizontal(|ui| {
+                if ui
+                    .button(format!("Update to {}", release.version))
+                    .clicked()
+                {
+                    reply = Some(WhatsNewReply::Update);
+                }
+                if ui.button("Later").clicked() {
+                    reply = Some(WhatsNewReply::Later);
+                }
+            });
+        });
+    reply.or((!open).then_some(WhatsNewReply::Later))
+}
+
+/// The release update's work: find this system's target and key, then download, check and
+/// install `release` into `update_dir`. Errors are the text the notice shows.
+fn install_version(
+    fetch: &dyn Fetch,
+    release: &Release,
+    update_dir: &Path,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(), String> {
+    let platform = Platform::current()
+        .ok_or_else(|| "there is no build of the app for this system".to_owned())?;
+    let target = Target::running().map_err(|error| error.to_string())?;
+    let public_key = verify::release_key().map_err(|error| error.to_string())?;
+    let running = Version::parse(settings_window::VERSION).map_err(|error| error.to_string())?;
+    let here = flow::Here {
+        running,
+        platform,
+        target: &target,
+        public_key,
+    };
+    flow::install_release(fetch, release, &here, update_dir, progress)
+        .map_err(|error| error.to_string())
 }
 
 /// The theme the run starts with: applied to the context, along with the zoom the saved interface
@@ -2459,9 +2669,21 @@ mod tests {
 
     /// Draws one frame of `app`.
     fn run_frame(ctx: &Context, app: &mut App) {
+        run_frame_output(ctx, app).drop_without_applying_deltas();
+    }
+
+    /// Draws one frame of `app`, returning what it asked the backend to do.
+    fn run_frame_output(ctx: &Context, app: &mut App) -> egui::FullOutput {
         let raw = RawInput::default();
         ctx.run_ui(raw, |ui| app.show(ui))
-            .drop_without_applying_deltas();
+    }
+
+    /// Whether the frame asked for the window to close.
+    fn asked_to_close(output: &egui::FullOutput) -> bool {
+        output
+            .viewport_output
+            .values()
+            .any(|viewport| viewport.commands.contains(&ViewportCommand::Close))
     }
 
     /// An app on `dir` whose worker asks `fake`, with the start-up jobs already answered and the
@@ -2504,7 +2726,8 @@ mod tests {
         let dir = TempDir::new().expect("a temp folder");
         let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
         let (ctx, mut app) = app_with_fake(&dir, &fake);
-        let notice = Notice::info("Version 0.2.0 is out (you have 0.1.0).");
+        let notice =
+            Notice::info("Version 0.2.0 is out (you have 0.1.0).").with_action(Action::WhatsNew);
 
         app.check_for_new_version(false);
         run_until_answered(&ctx, &mut app);
@@ -2638,13 +2861,168 @@ mod tests {
 
         assert_eq!(
             app.shared.notices,
-            vec![Notice::info("Version 0.2.0 is out (you have 0.1.0).")]
+            vec![
+                Notice::info("Version 0.2.0 is out (you have 0.1.0).")
+                    .with_action(Action::WhatsNew)
+            ]
         );
         assert_eq!(fake.version_asks(), 1);
         assert!(
             ctx.data(|data| data.get_temp::<bool>(new_version_check_id()))
                 .is_none(),
             "the flag is used once"
+        );
+    }
+
+    /// A release whose install can be exercised without a network answer.
+    fn release(notes: &str) -> Release {
+        Release {
+            version: Version::parse("0.2.0").expect("the version parses"),
+            notes: notes.to_owned(),
+            assets: Vec::new(),
+        }
+    }
+
+    /// Runs frames until the running release update has answered.
+    fn run_until_version_update_answered(ctx: &Context, app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.versions.update.is_some() {
+            assert!(Instant::now() < deadline, "the update answers in time");
+            run_frame(ctx, app);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A harness drawing the `What's new` window alone.
+    fn whats_new_harness(notes: &str) -> egui_kittest::Harness<'static, Option<WhatsNewReply>> {
+        let release = release(notes);
+        egui_kittest::Harness::builder()
+            .with_size(vec2(600.0, 400.0))
+            .build_ui_state(
+                move |ui, reply: &mut Option<WhatsNewReply>| {
+                    if let Some(next) = whats_new_window(ui.ctx(), &release) {
+                        *reply = Some(next);
+                    }
+                },
+                None,
+            )
+    }
+
+    #[test]
+    fn the_whats_new_window_shows_the_notes_and_its_buttons() {
+        let mut harness = whats_new_harness("Faster Today page.");
+        harness.run_steps(2);
+        assert!(
+            harness.query_by_label("What's new in 0.2.0").is_some(),
+            "the window carries the release's title"
+        );
+        assert!(harness.query_by_label("Faster Today page.").is_some());
+        assert!(harness.query_by_label("Update to 0.2.0").is_some());
+        assert!(harness.query_by_label("Later").is_some());
+
+        harness.get_by_label("Later").click();
+        harness.run_steps(2);
+        assert_eq!(*harness.state(), Some(WhatsNewReply::Later));
+
+        let mut empty = whats_new_harness("");
+        empty.run_steps(2);
+        assert!(
+            empty.query_by_label("No notes for this release.").is_some(),
+            "an empty release says so"
+        );
+    }
+
+    #[test]
+    fn a_copy_that_is_not_a_release_file_fails_the_update_without_a_note() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+
+        app.start_version_update(release(""));
+        run_until_version_update_answered(&ctx, &mut app);
+
+        assert_eq!(
+            app.shared.notices,
+            vec![Notice::error(
+                "Could not update to 0.2.0: this copy was not started from a release file, so it cannot update itself"
+            )]
+        );
+        assert!(
+            !app.shared
+                .data_dir
+                .join("update")
+                .join("pending.txt")
+                .exists(),
+            "nothing was installed"
+        );
+    }
+
+    #[test]
+    fn restart_for_update_rewrites_the_note_and_closes_the_window() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+        let update_dir = app.shared.data_dir.join("update");
+        let note = pending::Pending {
+            from: Version::parse("0.1.0").expect("the version parses"),
+            to: Version::parse("0.2.0").expect("the version parses"),
+            program: PathBuf::from("/opt/eve-means-of-profit.AppImage"),
+            stage: pending::Stage::Installed,
+            restart: false,
+        };
+        pending::write(&update_dir, &note).expect("the note writes");
+
+        app.restart_for_update();
+
+        let rewritten = pending::read(&update_dir)
+            .expect("the note reads")
+            .expect("the note is there");
+        assert!(rewritten.restart, "the next start is asked to restart");
+
+        let output = run_frame_output(&ctx, &mut app);
+        assert!(asked_to_close(&output), "the window is asked to close");
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn restart_for_update_without_a_note_says_so_and_keeps_the_window_open() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+
+        app.restart_for_update();
+        assert_eq!(
+            app.shared.notices,
+            vec![Notice::error(
+                "Could not restart: the update note is missing"
+            )]
+        );
+
+        let output = run_frame_output(&ctx, &mut app);
+        assert!(!asked_to_close(&output), "the window stays open");
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn a_running_release_update_shows_its_progress_on_the_activity_line() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
+        let (_ctx, mut app) = app_with_fake(&dir, &fake);
+        app.versions.update = Some(VersionUpdate {
+            version: Version::parse("0.2.0").expect("the version parses"),
+            done: 12_000_000,
+            total: 46_000_000,
+        });
+        assert_eq!(
+            app.activity().as_deref(),
+            Some("Downloading version 0.2.0: 12.0 of 46.0 MB")
+        );
+
+        app.update = Some((1_000_000, None));
+        assert_eq!(
+            app.activity().as_deref(),
+            Some("Updating game data: 1.0 MB"),
+            "a game-data update shows first"
         );
     }
 
