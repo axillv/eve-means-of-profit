@@ -56,6 +56,14 @@ mod tests {
         fs::write(file, lines.join("\n") + "\n").unwrap();
     }
 
+    /// Appends one line to a copied `.jsonl` file as JSON.
+    fn append_line(file: &Path, value: &Value) {
+        let mut content = fs::read_to_string(file).unwrap();
+        content.push_str(&value.to_string());
+        content.push('\n');
+        fs::write(file, content).unwrap();
+    }
+
     /// The fixture imported into a temporary database. Keep the directory alive while using the data.
     fn imported() -> (TempDir, Sde) {
         let dir = TempDir::new().unwrap();
@@ -620,22 +628,86 @@ mod tests {
 
     #[test]
     fn a_need_follows_the_activity_and_the_capital_hull_groups() {
-        for group_id in [30, 485, 547, 659, 883, 1538] {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("sde.db");
+        let source = fixture_copy(&dir);
+        append_line(
+            &source.join("industryTargetFilters.jsonl"),
+            &json!({
+                "_key": 11,
+                "groupIDs": [485, 547, 883, 1538, 4594, 5120],
+                "name": "Capital Ship"
+            }),
+        );
+        import(&source, &db).unwrap();
+        let sde = Sde::open(&db).unwrap();
+
+        for group_id in [485, 547, 883, 1538, 4594, 5120] {
             assert_eq!(
-                FacilityNeed::of(Activity::Manufacturing, group_id),
+                sde.need_of(Activity::Manufacturing, group_id).unwrap(),
                 FacilityNeed::CapitalHull
+            );
+        }
+        for group_id in [30, 659] {
+            assert_eq!(
+                sde.need_of(Activity::Manufacturing, group_id).unwrap(),
+                FacilityNeed::Supercapital
             );
         }
         for group_id in [25, 513, 902, 941, 1404] {
             assert_eq!(
-                FacilityNeed::of(Activity::Manufacturing, group_id),
+                sde.need_of(Activity::Manufacturing, group_id).unwrap(),
                 FacilityNeed::Manufacturing
             );
         }
         assert_eq!(
-            FacilityNeed::of(Activity::Reaction, 485),
+            sde.need_of(Activity::Reaction, 485).unwrap(),
             FacilityNeed::Reaction
         );
+        assert_eq!(
+            sde.need_of(Activity::Reaction, 30).unwrap(),
+            FacilityNeed::Reaction
+        );
+    }
+
+    #[test]
+    fn a_capital_hull_comes_from_the_game_data() {
+        let (_dir, sde) = imported();
+        assert_eq!(
+            sde.need_of(Activity::Manufacturing, 485).unwrap(),
+            FacilityNeed::Manufacturing
+        );
+        assert_eq!(
+            sde.need_of(Activity::Manufacturing, 30).unwrap(),
+            FacilityNeed::Supercapital
+        );
+    }
+
+    #[test]
+    fn a_supercapital_needs_a_sotiyo_in_null() {
+        let (_dir, sde) = imported();
+        let sotiyo_null = facility(Some(SOTIYO), Security::Null, &[]);
+        let sotiyo_low = facility(Some(SOTIYO), Security::Low, &[]);
+        let azbel_null = facility(Some(AZBEL), Security::Null, &[]);
+        let raitaru_null = facility(Some(RAITARU), Security::Null, &[]);
+        let npc_null = facility(None, Security::Null, &[]);
+
+        assert!(sde.supercapital_shipyard(&sotiyo_null).unwrap());
+        assert!(
+            sde.can_build(
+                std::slice::from_ref(&sotiyo_null),
+                FacilityNeed::Supercapital
+            )
+            .unwrap()
+        );
+        for wrong in [sotiyo_low, azbel_null, raitaru_null, npc_null] {
+            assert!(!sde.supercapital_shipyard(&wrong).unwrap());
+            assert!(
+                !sde.can_build(std::slice::from_ref(&wrong), FacilityNeed::Supercapital)
+                    .unwrap()
+            );
+        }
+        assert!(!sde.can_build(&[], FacilityNeed::Supercapital).unwrap());
     }
 
     #[test]

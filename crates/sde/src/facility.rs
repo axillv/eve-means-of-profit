@@ -16,8 +16,10 @@ use crate::schema::{activity_from_name, activity_name};
 pub(crate) const ENGINEERING_COMPLEX_GROUP: u32 = 1404;
 /// The group of refineries: reactions only, in low or null security.
 pub(crate) const REFINERY_GROUP: u32 = 1406;
-/// The capital ship groups: hulls need a capital shipyard.
-const CAPITAL_SHIP_GROUPS: [u32; 6] = [30, 485, 547, 659, 883, 1538];
+/// CCP's target filter of the capital ship manufacturing rigs ("Capital Ship").
+const CAPITAL_SHIP_FILTER: i64 = 11;
+/// Titan and Supercarrier: no rig filter names them, and they need a supercapital shipyard.
+const SUPERCAPITAL_GROUPS: [u32; 2] = [30, 659];
 /// The most rigs one structure takes.
 const MAX_RIGS: usize = 3;
 
@@ -40,22 +42,14 @@ pub enum FacilityNeed {
     Manufacturing,
     Reaction,
     CapitalHull,
+    Supercapital,
 }
 
 impl FacilityNeed {
-    /// The need of `group_id` built by `activity`: a capital hull needs a capital shipyard.
-    pub fn of(activity: Activity, group_id: u32) -> Self {
-        match activity {
-            Activity::Reaction => Self::Reaction,
-            Activity::Manufacturing if CAPITAL_SHIP_GROUPS.contains(&group_id) => Self::CapitalHull,
-            Activity::Manufacturing => Self::Manufacturing,
-        }
-    }
-
     /// The activity a job of this need runs under.
     fn activity(self) -> Activity {
         match self {
-            Self::Manufacturing | Self::CapitalHull => Activity::Manufacturing,
+            Self::Manufacturing | Self::CapitalHull | Self::Supercapital => Activity::Manufacturing,
             Self::Reaction => Activity::Reaction,
         }
     }
@@ -341,6 +335,28 @@ impl Sde {
         self.setup(facility, activity).map(|_| ())
     }
 
+    /// What `group_id` built by `activity` needs of a facility: a capital hull needs a capital
+    /// shipyard, and a supercapital a supercapital shipyard.
+    pub fn need_of(&self, activity: Activity, group_id: u32) -> Result<FacilityNeed, SdeError> {
+        if activity == Activity::Reaction {
+            return Ok(FacilityNeed::Reaction);
+        }
+        if SUPERCAPITAL_GROUPS.contains(&group_id) {
+            return Ok(FacilityNeed::Supercapital);
+        }
+        let capital: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM filter_groups
+                            WHERE filter_id = ?1 AND group_id = ?2)",
+            params![CAPITAL_SHIP_FILTER, group_id],
+            |row| row.get(0),
+        )?;
+        Ok(if capital {
+            FacilityNeed::CapitalHull
+        } else {
+            FacilityNeed::Manufacturing
+        })
+    }
+
     /// Whether `facility` can house a capital shipyard: a large or XL engineering complex outside
     /// high security, which is the app's proxy for one with the capital shipyard service fitted.
     pub fn capital_shipyard(&self, facility: &Facility) -> Result<bool, SdeError> {
@@ -353,6 +369,20 @@ impl Sde {
         Ok(info.kind == StructureKind::EngineeringComplex
             && matches!(info.rig_size, 3 | 4)
             && facility.security != Security::High)
+    }
+
+    /// Whether `facility` can house a supercapital shipyard: an XL engineering complex in null
+    /// security, which is the app's proxy for a Sotiyo with the supercapital shipyard service.
+    pub fn supercapital_shipyard(&self, facility: &Facility) -> Result<bool, SdeError> {
+        let Some(id) = facility.structure else {
+            return Ok(false);
+        };
+        let Some(info) = self.structure_info(id)? else {
+            return Ok(false);
+        };
+        Ok(info.kind == StructureKind::EngineeringComplex
+            && info.rig_size == 4
+            && facility.security == Security::Null)
     }
 
     /// Whether one of `facilities` can build a product that needs `need`.
@@ -369,7 +399,12 @@ impl Sde {
                 Err(FacilityError::Sde(error)) => return Err(FacilityError::Sde(error)),
                 Err(_) => continue,
             }
-            if need == FacilityNeed::CapitalHull && !self.capital_shipyard(facility)? {
+            let shipyard = match need {
+                FacilityNeed::Manufacturing | FacilityNeed::Reaction => true,
+                FacilityNeed::CapitalHull => self.capital_shipyard(facility)?,
+                FacilityNeed::Supercapital => self.supercapital_shipyard(facility)?,
+            };
+            if !shipyard {
                 continue;
             }
             return Ok(true);
