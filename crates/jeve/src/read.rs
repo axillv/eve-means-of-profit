@@ -321,8 +321,8 @@ fn read_owners(connection: &Connection) -> Result<Loaded, JeveError> {
         let character = JeveCharacter {
             character_id,
             name: cell(row.name, "owners", "name", character_id)?,
-            shown: cell(row.show, "owners", "show", character_id)? != 0,
-            login_expired: cell(row.invalid, "owners", "invalid", character_id)? != 0,
+            shown: row.show.is_none_or(|show| show != 0),
+            login_expired: row.invalid.is_some_and(|invalid| invalid != 0),
             assets_updated: row.assetslastupdate.map(|ms| ms.div_euclid(1000)),
             assets: CharacterAssets {
                 character_id,

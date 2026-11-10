@@ -169,6 +169,45 @@ INSERT INTO blueprints (accountid, itemid, locationid, typeid, flagid, flagstrin
     }
 
     #[test]
+    fn an_empty_show_cell_means_shown() {
+        let data = read(&fixture(
+            "UPDATE owners SET show = NULL WHERE accountid = 'a2';",
+        ));
+
+        let bo = character(&data, 90000002);
+        assert!(bo.shown);
+        assert!(!bo.login_expired);
+
+        let ana = character(&data, 90000001);
+        assert!(ana.shown);
+        assert!(ana.login_expired);
+    }
+
+    #[test]
+    fn an_empty_invalid_cell_means_not_expired() {
+        let data = read(&fixture(
+            "UPDATE owners SET invalid = NULL WHERE accountid = 'a1';",
+        ));
+
+        let ana = character(&data, 90000001);
+        assert!(ana.shown);
+        assert!(!ana.login_expired);
+    }
+
+    #[test]
+    fn both_flag_cells_empty_reads_as_shown_and_logged_in() {
+        let data = read(&fixture(
+            "UPDATE owners SET show = NULL, invalid = NULL WHERE accountid IN ('a1', 'a2');",
+        ));
+
+        for character_id in [90000001, 90000002] {
+            let character = character(&data, character_id);
+            assert!(character.shown, "{character_id}");
+            assert!(!character.login_expired, "{character_id}");
+        }
+    }
+
+    #[test]
     fn ana_assets_are_exact() {
         let data = read(&fixture(""));
 
