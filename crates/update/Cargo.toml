@@ -1,0 +1,20 @@
+[package]
+name = "mop-update"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mop-sde = { version = "0.1.0", path = "../sde" }
+serde_json = "1.0.154"
+minisign-verify = "0.3.0"
+
+[target.'cfg(windows)'.dependencies]
+self-replace = "1.5.1"
+
+[dev-dependencies]
+minisign = "0.10.0"
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

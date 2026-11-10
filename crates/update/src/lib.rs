@@ -1,0 +1,164 @@
+//! The app's own updates: which version runs, whether GitHub has a newer release, checking and
+//! installing it. No UI.
+
+use std::error::Error;
+use std::fmt;
+
+/// A stable version number: three non-negative parts, compared in order.
+///
+/// The field order gives the comparison: major, then minor, then patch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Version {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+impl Version {
+    /// Parses a stable version such as `0.2.0`, with an optional leading `v`.
+    ///
+    /// Each part is plain ASCII digits without a leading zero (unless it is `0`) and must fit in
+    /// a `u32`. Pre-release and build suffixes are not stable versions and are refused.
+    pub fn parse(text: &str) -> Result<Version, UpdateError> {
+        let digits = text.strip_prefix('v').unwrap_or(text);
+        let mut parts = digits.split('.');
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(major), Some(minor), Some(patch), None) => Ok(Version {
+                major: part(major).ok_or_else(|| bad_version(text))?,
+                minor: part(minor).ok_or_else(|| bad_version(text))?,
+                patch: part(patch).ok_or_else(|| bad_version(text))?,
+            }),
+            _ => Err(bad_version(text)),
+        }
+    }
+}
+
+/// Parses one dot-separated part, or `None` when it is not a canonical `u32`.
+fn part(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    let leading_zero = bytes.len() > 1 && bytes.first() == Some(&b'0');
+    if bytes.is_empty() || leading_zero || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn bad_version(text: &str) -> UpdateError {
+    UpdateError::BadVersion(text.to_owned())
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// Why an update operation failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateError {
+    /// The text is not a stable version number.
+    BadVersion(String),
+}
+
+impl fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UpdateError::BadVersion(text) => write!(f, "not a version number: \"{text}\""),
+        }
+    }
+}
+
+impl Error for UpdateError {}
+
+#[cfg(test)]
+mod tests {
+    use super::{UpdateError, Version};
+
+    #[test]
+    fn parse_accepts_an_optional_v() {
+        let expected = Version {
+            major: 0,
+            minor: 2,
+            patch: 0,
+        };
+        assert_eq!(Version::parse("v0.2.0"), Ok(expected));
+        assert_eq!(Version::parse("0.2.0"), Ok(expected));
+        assert_eq!(expected.to_string(), "0.2.0");
+    }
+
+    #[test]
+    fn version_display_has_no_v() {
+        let version = Version {
+            major: 1,
+            minor: 10,
+            patch: 3,
+        };
+        assert_eq!(version.to_string(), "1.10.3");
+    }
+
+    fn version(text: &str) -> Version {
+        Version::parse(text).unwrap()
+    }
+
+    #[test]
+    fn comparison_is_by_major_then_minor_then_patch() {
+        assert!(version("0.10.0") > version("0.9.9"));
+        assert!(version("1.0.0") > version("0.99.99"));
+        assert!(version("0.2.1") > version("0.2.0"));
+    }
+
+    #[test]
+    fn parse_refuses_non_versions() {
+        for text in [
+            "",
+            "v",
+            "0.2",
+            "0.2.0.1",
+            "0.2.0-rc.1",
+            "0.2.0+abc",
+            "V0.2.0",
+            "vv0.2.0",
+            "01.2.3",
+            "0.+2.0",
+            "4294967296.0.0",
+            "0. 2.0",
+            ".2.0",
+            "0..0",
+            "0.2.",
+        ] {
+            assert_eq!(
+                Version::parse(text),
+                Err(UpdateError::BadVersion(text.to_owned())),
+                "{text:?} should be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_accepts_zero_parts_and_u32_max() {
+        assert_eq!(
+            Version::parse("0.0.0"),
+            Ok(Version {
+                major: 0,
+                minor: 0,
+                patch: 0,
+            })
+        );
+        assert_eq!(
+            Version::parse("4294967295.0.0"),
+            Ok(Version {
+                major: u32::MAX,
+                minor: 0,
+                patch: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn bad_version_display_quotes_the_input() {
+        let error = UpdateError::BadVersion("0.2".to_owned());
+        assert_eq!(error.to_string(), "not a version number: \"0.2\"");
+        let quoted = UpdateError::BadVersion("a\"b\\c".to_owned());
+        assert_eq!(quoted.to_string(), "not a version number: \"a\"b\\c\"");
+    }
+}

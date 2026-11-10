@@ -35,6 +35,7 @@ mod tests {
                 "mop-market",
                 "mop-sde",
                 "mop-store",
+                "mop-update",
             ]
         );
     }
