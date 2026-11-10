@@ -5,6 +5,7 @@ use std::error::Error;
 use std::fmt;
 
 pub mod release;
+pub mod verify;
 
 /// A stable version number: three non-negative parts, compared in order.
 ///
@@ -64,6 +65,16 @@ pub enum UpdateError {
     BadRelease(String),
     /// The release does not offer the file this build needs.
     NoFile(String),
+    /// The download's byte count is not the release's.
+    WrongSize { expected: u64, got: u64 },
+    /// This copy of the app has no release key built in.
+    NoReleaseKey,
+    /// The release key built into the app does not decode.
+    BadKey,
+    /// The download's signature does not decode or does not match.
+    BadSignature,
+    /// The signature is valid but names a different release.
+    WrongRelease(String),
 }
 
 impl fmt::Display for UpdateError {
@@ -74,6 +85,23 @@ impl fmt::Display for UpdateError {
                 write!(f, "GitHub's release answer is unreadable: {why}")
             }
             UpdateError::NoFile(name) => write!(f, "the release has no file {name}"),
+            UpdateError::WrongSize { expected, got } => {
+                write!(
+                    f,
+                    "the download is {got} bytes, the release says {expected}"
+                )
+            }
+            UpdateError::NoReleaseKey => {
+                write!(
+                    f,
+                    "this copy of the app has no release key, so it cannot check an update"
+                )
+            }
+            UpdateError::BadKey => write!(f, "the release key built into the app is unreadable"),
+            UpdateError::BadSignature => write!(f, "the download's signature does not match"),
+            UpdateError::WrongRelease(comment) => {
+                write!(f, "the signature is for a different file: {comment}")
+            }
         }
     }
 }
