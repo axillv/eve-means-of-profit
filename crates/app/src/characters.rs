@@ -224,6 +224,9 @@ pub fn refresh_all(cx: &mut Shared, ctx: &Context, explicit: bool) {
             .collect();
         start_refresh(&mut inner, cx, ctx, &ids);
     }
+    if explicit {
+        jeve::read_again(&mut inner, cx, ctx);
+    }
     let now = (cx.clock)();
     cx.market.refresh(&cx.worker, now, explicit);
 }

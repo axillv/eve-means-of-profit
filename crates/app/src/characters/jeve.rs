@@ -62,6 +62,17 @@ fn saved_choice(cx: &mut Shared) -> Option<String> {
     }
 }
 
+/// Re-reads the profile file, the profile in use when the panel already knows it.
+pub(super) fn read_again(inner: &mut Inner, cx: &mut Shared, ctx: &Context) {
+    let choice = inner
+        .jeve
+        .listing
+        .as_ref()
+        .and_then(|listing| listing.chosen.clone())
+        .or_else(|| saved_choice(cx));
+    start(inner, cx, ctx, choice, Read::Always);
+}
+
 /// Looks in jEve's folder on the worker, then reads the profile picked when `read` says so.
 fn start(inner: &mut Inner, cx: &mut Shared, ctx: &Context, choice: Option<String>, read: Read) {
     let eve = cx.session.eve();
@@ -169,7 +180,7 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Shared, inner: &mut Inner, ctx: &Contex
         }
         start(inner, cx, ctx, choice, Read::Always);
     } else if again {
-        start(inner, cx, ctx, choice, Read::Always);
+        read_again(inner, cx, ctx);
     }
     if cx.session.jeve().is_none() {
         let text = match &listing.folder {
