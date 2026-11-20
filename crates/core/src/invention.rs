@@ -256,6 +256,24 @@ static CONFIDENCE_MEMO: Mutex<Memo> = Mutex::new(Memo {
     results: BTreeMap::new(),
 });
 
+/// Looks `key` up in `memo`, and on a miss computes the result and stores it.
+///
+/// A poisoned lock means the result is computed without reading or storing.
+fn memoised(
+    memo: &Mutex<Memo>,
+    key: MemoKey,
+    compute: impl FnOnce() -> Result<u64, InventionError>,
+) -> Result<u64, InventionError> {
+    if let Some(hit) = memo.lock().ok().and_then(|memo| memo.get(&key)) {
+        return hit;
+    }
+    let result = compute();
+    if let Ok(mut memo) = memo.lock() {
+        memo.insert(key, result);
+    }
+    result
+}
+
 /// The attempts to buy for `copies` copies, under `rule`.
 pub fn attempts(copies: u64, chance: Chance, rule: AttemptRule) -> Result<u64, InventionError> {
     let confidence = match rule {
@@ -277,14 +295,9 @@ pub fn attempts(copies: u64, chance: Chance, rule: AttemptRule) -> Result<u64, I
         None => expected_attempts(copies, chance),
         Some(ppm) => {
             let key = (copies, chance.num, chance.den, ppm);
-            if let Some(hit) = CONFIDENCE_MEMO.lock().ok().and_then(|memo| memo.get(&key)) {
-                return hit;
-            }
-            let result = attempts_for_confidence(copies, chance, ppm);
-            if let Ok(mut memo) = CONFIDENCE_MEMO.lock() {
-                memo.insert(key, result);
-            }
-            result
+            memoised(&CONFIDENCE_MEMO, key, || {
+                attempts_for_confidence(copies, chance, ppm)
+            })
         }
     }
 }
@@ -350,7 +363,8 @@ fn attempts_for_confidence(
     if let Some(first) = below.first_mut() {
         *first = FP;
     }
-    let last = successes.saturating_sub(1);
+    // copies ≥ 1 here: attempts returns 0 before calling this function.
+    let last = ok(successes.checked_sub(1))?;
     // Only slots `low ..= high` may be non-zero: a slot that held 0 with 0 below it stays 0.
     let mut low = 0usize;
     let mut high = 0usize;
@@ -360,7 +374,8 @@ fn attempts_for_confidence(
         let top = below.get(last).copied().unwrap_or(0);
         at_least = ok(at_least.checked_add(fp_mul(top, p)?))?;
         if any {
-            let end = high.saturating_add(1).min(last);
+            // high ≤ last ≤ successes − 1 ≤ MAX_ATTEMPTS − 1, so adding 1 cannot overflow.
+            let end = ok(high.checked_add(1))?.min(last);
             // Walk up so each slot still holds its old value when the slot above it reads it.
             let mut prev_old = 0u128;
             let mut next_low = None;
@@ -644,21 +659,27 @@ mod tests {
     #[test]
     fn a_confidence_result_is_memoised() {
         let key = (321, b().num, b().den, 990_000);
-        // Start empty so inserts from another test cannot fill the memo in between.
-        if let Ok(mut memo) = CONFIDENCE_MEMO.lock() {
-            memo.results.clear();
-        }
-        let answer = attempts(321, b(), AttemptRule::Confidence(Rate::from_ppm(990_000)))
-            .expect("321 copies are under the cap");
-        let stored = CONFIDENCE_MEMO
-            .lock()
-            .expect("the memo lock is not poisoned")
-            .get(&key);
-        assert_eq!(stored, Some(Ok(answer)));
+        let memo = Mutex::new(Memo::default());
+        let mut computed = 0u32;
+        let first = memoised(&memo, key, || {
+            computed = computed.checked_add(1).expect("the counter stays small");
+            attempts_for_confidence(321, b(), 990_000)
+        })
+        .expect("321 copies are under the cap");
+        assert_eq!(computed, 1);
         assert_eq!(
-            attempts(321, b(), AttemptRule::Confidence(Rate::from_ppm(990_000))),
-            Ok(answer)
+            memo.lock()
+                .expect("the memo lock is not poisoned")
+                .get(&key),
+            Some(Ok(first))
         );
+        let second = memoised(&memo, key, || {
+            computed = computed.checked_add(1).expect("the counter stays small");
+            Ok(0)
+        })
+        .expect("the stored answer is returned");
+        assert_eq!(computed, 1);
+        assert_eq!(second, first);
     }
 
     #[test]
