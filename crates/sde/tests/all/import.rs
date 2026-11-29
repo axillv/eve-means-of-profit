@@ -404,6 +404,35 @@ mod tests {
     }
 
     #[test]
+    fn blueprints_without_their_repeated_id_import_with_the_expected_report() {
+        let dir = TempDir::new().unwrap();
+        let source = fixture_copy(&dir);
+        let file = source.join("blueprints.jsonl");
+        let content = fs::read_to_string(&file).unwrap();
+        let mut stripped = String::new();
+        for line in content.lines().filter(|line| !line.trim().is_empty()) {
+            let mut value: Value = serde_json::from_str(line).unwrap();
+            assert!(
+                value
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("blueprintTypeID")
+                    .is_some()
+            );
+            stripped.push_str(&value.to_string());
+            stripped.push('\n');
+        }
+        fs::write(&file, stripped).unwrap();
+
+        let db = dir.path().join("sde.db");
+        let report = import(&source, &db).unwrap();
+
+        assert_eq!(report, expected_report());
+        let sde = Sde::open(&db).unwrap();
+        check_recipe_book_holds_every_recipe(&sde);
+    }
+
+    #[test]
     fn product_blueprints_lists_each_product_with_its_blueprint() {
         let (_dir, sde) = imported();
         let pairs = sde.product_blueprints().unwrap();

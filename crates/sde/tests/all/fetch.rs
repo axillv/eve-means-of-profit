@@ -29,27 +29,40 @@ mod tests {
 
     /// The fixture files, zipped with them at the root.
     fn fixture_zip() -> Vec<u8> {
+        fixture_zip_with_first_blueprint(None)
+    }
+
+    /// The fixture zip, with the first line of `blueprints.jsonl` replaced when `line` is given.
+    fn fixture_zip_with_first_blueprint(line: Option<&str>) -> Vec<u8> {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for entry in fs::read_dir(fixture()).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name().to_string_lossy().into_owned();
+            let mut content = fs::read(entry.path()).unwrap();
+            if let (Some(line), "blueprints.jsonl") = (line, name.as_str()) {
+                let text = String::from_utf8(content).unwrap();
+                let rest: Vec<&str> = text.lines().skip(1).collect();
+                content = format!("{line}\n{}\n", rest.join("\n")).into_bytes();
+            }
             writer
                 .start_file(name, zip::write::SimpleFileOptions::default())
                 .unwrap();
-            writer.write_all(&fs::read(entry.path()).unwrap()).unwrap();
+            writer.write_all(&content).unwrap();
         }
         writer.finish().unwrap().into_inner()
     }
 
-    /// The names of the files left in `work`. A directory that does not exist has none.
+    /// The names of the files left in `work`, sorted. A directory that does not exist has none.
     fn leftovers(work: &Path) -> Vec<String> {
         if !work.exists() {
             return Vec::new();
         }
-        fs::read_dir(work)
+        let mut names: Vec<String> = fs::read_dir(work)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect()
+            .collect();
+        names.sort();
+        names
     }
 
     /// A network that records the URLs asked for and serves fixed answers.
@@ -376,6 +389,104 @@ mod tests {
         assert_eq!(fake.asked(), vec![zip_url(3_607_800)]);
         assert!(leftovers(&work).is_empty());
         assert_eq!(fs::read(&db).unwrap(), before);
+    }
+
+    fn kept_zip(work: &Path) -> PathBuf {
+        work.join(format!("sde-{BUILD}.zip"))
+    }
+
+    #[test]
+    fn a_zip_whose_data_is_not_understood_is_kept_and_read_again_without_downloading() {
+        let dir = TempDir::new().unwrap();
+        let work = dir.path().join("work");
+        let db = dir.path().join("sde.db");
+        let fake = Fake::serving(
+            LATEST_BODY,
+            fixture_zip_with_first_blueprint(Some(r#"{"activities": {}}"#)),
+        );
+
+        for _ in 0..2 {
+            let result = download_and_import(&fake, BUILD, &work, &db, &mut |_, _| {
+                ControlFlow::Continue(())
+            });
+            assert!(
+                matches!(
+                    &result,
+                    Err(FetchError::Import(SdeError::MissingField { field, line: 1, .. }))
+                        if field == "_key"
+                ),
+                "{result:?}"
+            );
+            assert_eq!(leftovers(&work), vec![format!("sde-{BUILD}.zip")]);
+        }
+        assert_eq!(fake.asked(), vec![zip_url(BUILD)]);
+        assert!(!db.exists());
+    }
+
+    #[test]
+    fn a_kept_zip_of_the_build_is_imported_without_downloading_and_then_removed() {
+        let dir = TempDir::new().unwrap();
+        let work = dir.path().join("work");
+        let db = dir.path().join("sde.db");
+        fs::create_dir(&work).unwrap();
+        fs::write(kept_zip(&work), fixture_zip()).unwrap();
+        let fake = Fake::answering(404);
+
+        let report = download_and_import(&fake, BUILD, &work, &db, &mut |_, _| {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+
+        assert_eq!(report, import_fixture(&dir.path().join("reference.db")));
+        assert!(fake.asked().is_empty());
+        assert!(leftovers(&work).is_empty());
+    }
+
+    #[test]
+    fn a_kept_file_that_is_not_a_zip_of_the_build_is_downloaded_again() {
+        let dir = TempDir::new().unwrap();
+        let work = dir.path().join("work");
+        let db = dir.path().join("sde.db");
+        fs::create_dir(&work).unwrap();
+        fs::write(kept_zip(&work), b"not a zip").unwrap();
+        let fake = Fake::serving(LATEST_BODY, fixture_zip());
+
+        let report = download_and_import(&fake, BUILD, &work, &db, &mut |_, _| {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+
+        assert_eq!(report, import_fixture(&dir.path().join("reference.db")));
+        assert_eq!(fake.asked(), vec![zip_url(BUILD)]);
+        assert!(leftovers(&work).is_empty());
+    }
+
+    #[test]
+    fn zips_of_other_builds_are_removed_and_other_files_left_alone() {
+        let dir = TempDir::new().unwrap();
+        let work = dir.path().join("work");
+        let db = dir.path().join("sde.db");
+        fs::create_dir(&work).unwrap();
+        for name in [
+            "sde-3600000.zip",
+            "sde-3600000.zip.part",
+            "sde-.zip",
+            "sde-old.zip",
+            "prices.json",
+        ] {
+            fs::write(work.join(name), b"x").unwrap();
+        }
+        let fake = Fake::serving(LATEST_BODY, fixture_zip());
+
+        download_and_import(&fake, BUILD, &work, &db, &mut |_, _| {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            leftovers(&work),
+            vec!["prices.json", "sde-.zip", "sde-old.zip"]
+        );
     }
 
     fn io_error() -> FetchError {

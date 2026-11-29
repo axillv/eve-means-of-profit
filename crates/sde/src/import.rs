@@ -420,6 +420,8 @@ pub(crate) struct LocalizedName {
 struct BlueprintRecord {
     #[serde(rename = "_key")]
     key: Option<TypeId>,
+    /// Builds up to 3607705 repeat the blueprint's own id here; later builds leave it out, and then
+    /// `_key` is used.
     #[serde(rename = "blueprintTypeID")]
     type_id: Option<TypeId>,
     #[serde(rename = "maxProductionLimit")]
@@ -558,7 +560,7 @@ impl Recipes {
         let mut recipes = Self::default();
         for (line, blueprint) in blueprints {
             let blueprint_id = required(blueprint.key, BLUEPRINTS_FILE, line, "_key")?;
-            let type_id = required(blueprint.type_id, BLUEPRINTS_FILE, line, "blueprintTypeID")?;
+            let type_id = blueprint.type_id.unwrap_or(blueprint_id);
             let is_published = published
                 .get(&type_id)
                 .copied()

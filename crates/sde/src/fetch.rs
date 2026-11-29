@@ -251,8 +251,11 @@ pub fn needs_update(installed: Option<u64>, latest: u64) -> bool {
 
 /// Downloads `build` into `work_dir`, checks it is that build and imports it into `db`.
 ///
-/// The download goes to a `.part` file, then to a zip. Both are removed on every error and on
-/// success, so `work_dir` is left as it was. `db` is written only after the zip has been checked.
+/// The download goes to a `.part` file, then to a zip. A zip of `build` already in `work_dir` is
+/// used without downloading again. The zip is kept when the import fails on what the game data
+/// holds, so the next try reads it again; on any other error, and on success, both files are
+/// removed. Zips of other builds in `work_dir` are removed first. `db` is written only after the
+/// zip has been checked.
 pub fn download_and_import(
     f: &dyn Fetch,
     build: u64,
@@ -262,22 +265,36 @@ pub fn download_and_import(
 ) -> Result<ImportReport, FetchError> {
     let part = work_dir.join(format!("sde-{build}.zip.part"));
     let zip = work_dir.join(format!("sde-{build}.zip"));
-    match fetch_and_import(f, build, work_dir, &part, &zip, db, progress) {
-        Ok(report) => Ok(report),
-        Err(error) => Err(discard(&part, &zip, error)),
+    if let Err(error) = ready_zip(f, build, work_dir, &part, &zip, progress) {
+        return Err(discard(&part, &zip, error));
+    }
+    match import(&zip, db) {
+        Ok(report) => {
+            remove(&zip).map_err(|source| io_error(&zip, source))?;
+            Ok(report)
+        }
+        Err(error) if keeps_download(&error) => Err(FetchError::Import(error)),
+        Err(error) => Err(discard(&part, &zip, FetchError::Import(error))),
     }
 }
 
-fn fetch_and_import(
+/// Leaves a checked zip of `build` at `zip`: the one already there, or a new download.
+fn ready_zip(
     f: &dyn Fetch,
     build: u64,
     work_dir: &Path,
     part: &Path,
     zip: &Path,
-    db: &Path,
     progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
-) -> Result<ImportReport, FetchError> {
+) -> Result<(), FetchError> {
     fs::create_dir_all(work_dir).map_err(|source| io_error(work_dir, source))?;
+    remove_other_builds(work_dir, build)?;
+    if zip.exists() {
+        if matches!(zip_build(zip), Ok(got) if got == build) {
+            return Ok(());
+        }
+        remove(zip).map_err(|source| io_error(zip, source))?;
+    }
     download_to(f, build, part, progress)?;
     fs::rename(part, zip).map_err(|source| io_error(part, source))?;
     let got = zip_build(zip)?;
@@ -287,9 +304,53 @@ fn fetch_and_import(
             got,
         });
     }
-    let report = import(zip, db).map_err(FetchError::Import)?;
-    remove(zip).map_err(|source| io_error(zip, source))?;
-    Ok(report)
+    Ok(())
+}
+
+/// Whether a failed import leaves the download worth reading again: the zip itself was read, but
+/// its game data was not understood (a new layout, for instance). A zip or file that could not be
+/// read is downloaded again instead.
+fn keeps_download(error: &SdeError) -> bool {
+    match error {
+        SdeError::Io { .. } | SdeError::Zip(_) | SdeError::Sqlite(_) | SdeError::NotImported => {
+            false
+        }
+        SdeError::MissingFile(_)
+        | SdeError::EmptyPart(_)
+        | SdeError::Json { .. }
+        | SdeError::MissingField { .. }
+        | SdeError::MissingEnglishName { .. }
+        | SdeError::BadNumber { .. }
+        | SdeError::UnknownType { .. }
+        | SdeError::UnknownGroup { .. }
+        | SdeError::BadReference { .. }
+        | SdeError::NoDogma { .. }
+        | SdeError::IncompleteDecryptor { .. }
+        | SdeError::TooLarge { .. } => true,
+    }
+}
+
+/// Removes the zips and part files of builds other than `build` from `work_dir`.
+fn remove_other_builds(work_dir: &Path, build: u64) -> Result<(), FetchError> {
+    let keep = [format!("sde-{build}.zip"), format!("sde-{build}.zip.part")];
+    let entries = fs::read_dir(work_dir).map_err(|source| io_error(work_dir, source))?;
+    for entry in entries {
+        let entry = entry.map_err(|source| io_error(work_dir, source))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix("sde-") else {
+            continue;
+        };
+        let digits = rest
+            .strip_suffix(".zip.part")
+            .or_else(|| rest.strip_suffix(".zip"));
+        let is_build_file =
+            digits.is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+        if is_build_file && !keep.contains(&name) {
+            let path = entry.path();
+            remove(&path).map_err(|source| io_error(&path, source))?;
+        }
+    }
+    Ok(())
 }
 
 /// Writes the zip for `build` to `part`, replacing any earlier file there.
