@@ -201,19 +201,24 @@ impl Walk {
         )
         .map_err(RouteError::Profit)?;
 
+        let threshold = if input.min_margin == Rate::from_ppm(0) {
+            Money::ZERO
+        } else {
+            buy_price
+                .checked_mul_rate(input.min_margin)
+                .ok_or(RouteError::OutOfRange)?
+        };
         let accepted = if input.min_margin == Rate::from_ppm(0) {
             slice.profit > Money::ZERO
         } else {
-            self.threshold = buy_price
-                .checked_mul_rate(input.min_margin)
-                .ok_or(RouteError::OutOfRange)?;
             slice
                 .profit
                 .checked_div_qty(take)
                 .ok_or(RouteError::OutOfRange)?
-                >= self.threshold
+                >= threshold
         };
         if accepted {
+            self.threshold = threshold;
             self.units = self.units.checked_add(take).ok_or(RouteError::OutOfRange)?;
             self.materials = self
                 .materials
@@ -472,8 +477,8 @@ mod tests {
     #[test]
     fn any_profit_walks_both_books() {
         let sell = [
-            order("4.50", 40_000),
             order("4.60", 100_000),
+            order("4.50", 40_000),
             order("4.80", 300_000),
         ];
         let buy = [order("5.05", 200_000)];
@@ -484,8 +489,15 @@ mod tests {
                 140_000, "4.5714", "5.05", "640000", "13975", "0.0998", 99_821,
             )
         );
-        assert_eq!(sell[0], order("4.50", 40_000));
-        assert_eq!(buy[0], order("5.05", 200_000));
+        assert_eq!(
+            sell,
+            [
+                order("4.60", 100_000),
+                order("4.50", 40_000),
+                order("4.80", 300_000),
+            ]
+        );
+        assert_eq!(buy, [order("5.05", 200_000)]);
     }
 
     #[test]
@@ -513,6 +525,23 @@ mod tests {
         let buy = [order("5.05", 1)];
         let result = route(&RouteInput {
             min_margin: rate("1"),
+            ..input(&sell, &buy)
+        })
+        .unwrap();
+        assert_eq!(result, row(0, "0", "0", "0", "0", "0", 0));
+    }
+
+    #[test]
+    fn a_rejected_slice_keeps_the_last_accepted_threshold() {
+        let sell = [order("4.5595", 5_000_000), order("4.60", 2_000_000)];
+        let buy = [order("5.20", 5_000_000), order("5.00", 2_000_000)];
+        let card = RateCard {
+            minimum: Some(isk("1000000")),
+            ..RateCard::default()
+        };
+        let result = route(&RouteInput {
+            min_margin: rate("1"),
+            freight: Some(&card),
             ..input(&sell, &buy)
         })
         .unwrap();
