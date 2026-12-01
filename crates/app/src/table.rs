@@ -74,17 +74,20 @@ pub fn hidden_to_text(hidden: &[String]) -> String {
     hidden.join(",")
 }
 
+/// The memory key of the level the table with this id was left at.
+fn level_key(id: Id) -> Id {
+    id.with("column level")
+}
+
 /// The level the table with `id` was left at, or `start` before the table has drawn with one.
 pub fn level(ui: &Ui, id: Id, start: Level) -> Level {
-    ui.data(|data| data.get_temp::<State>(id).and_then(|state| state.level))
+    ui.data(|data| data.get_temp::<Level>(level_key(id)))
         .unwrap_or(start)
 }
 
 /// Sets the level of the table with `id`; the table takes it up the next time it draws.
 pub fn set_level(ui: &mut Ui, id: Id, level: Level) {
-    ui.data_mut(|data| {
-        data.get_temp_mut_or_default::<State>(id).level = Some(level);
-    });
+    ui.data_mut(|data| data.insert_temp(level_key(id), level));
 }
 
 /// The level choices of a Columns menu, with `current` selected. Returns the one clicked.
@@ -146,12 +149,13 @@ fn visible_columns(
 
 /// The level this frame draws with: the kept level, else `start`, else Technical. A change clears
 /// the sort, whose index belongs to the columns of the old level.
-fn keep_level(state: &mut State, start: Option<Level>) -> Level {
-    let level = state.level.unwrap_or(start.unwrap_or(Level::Technical));
-    if state.level.is_some_and(|previous| previous != level) {
+fn keep_level(ui: &Ui, id: Id, state: &mut State, start: Option<Level>) -> Level {
+    let kept = ui.data(|data| data.get_temp::<Level>(level_key(id)));
+    let level = kept.unwrap_or(start.unwrap_or(Level::Technical));
+    if kept.is_some_and(|previous| previous != level) {
         state.sort = None;
     }
-    state.level = Some(level);
+    ui.data_mut(|data| data.insert_temp(level_key(id), level));
     level
 }
 
@@ -171,6 +175,7 @@ fn apply_header_click(
     state: &mut State,
     click: Option<HeaderClick>,
     level: Level,
+    id: Id,
     ui: &Ui,
 ) -> bool {
     match click {
@@ -184,7 +189,7 @@ fn apply_header_click(
         Some(HeaderClick::More) => {
             // The player asked for the hidden columns: raise the level and redraw at once.
             state.sort = None;
-            state.level = Some(level.next());
+            ui.data_mut(|data| data.insert_temp(level_key(id), level.next()));
             ui.ctx().request_repaint();
             false
         }
@@ -342,8 +347,6 @@ struct State {
     sort: Option<(usize, Direction)>,
     /// Whether the sort is the player's or the saved one: until then a table waits for its answer.
     sort_loaded: bool,
-    /// The level the player last chose, once the table has drawn with one.
-    level: Option<Level>,
     /// Whether the start fields have been applied.
     started: bool,
     collapsed: BTreeSet<u64>,
@@ -361,6 +364,29 @@ struct State {
     resort_seen: u64,
     /// Whether the next changed value must sort at once instead of keeping the order.
     resort_pending: bool,
+    /// What the order and the shown rows were built from, so a frame can tell when they are stale.
+    built: Option<Built>,
+    /// The row indices in the order the last build gave.
+    order: Vec<usize>,
+    /// The row indices in view after the folds, in the order the last build gave.
+    shown: Vec<usize>,
+    /// The rows that moved from the kept order, for the panel's re-sort button.
+    moved: usize,
+    /// How many times the folds changed; the shown rows rebuild when it moves.
+    folds: u64,
+    /// How many times the order was built. A test reads it to see that a still frame builds nothing.
+    sorts: u64,
+    /// How many times the cells were copied into `seen`. A test reads it beside `sorts`.
+    cell_copies: u64,
+}
+
+/// What the kept order and the shown rows were built from: the rows, the sort and the folds.
+#[derive(Debug, Clone)]
+struct Built {
+    rows: Vec<Row>,
+    sort: Option<(usize, Direction)>,
+    folds: u64,
+    expanded: bool,
 }
 
 /// Takes the saved sort from the mailbox, or asks for it, until the table has an answer.
@@ -389,23 +415,26 @@ fn load_sort(ui: &Ui, columns: &[Column], id: Id, state: &mut State) {
 }
 
 /// Clears the kept order and the marks a hidden column or a refresh the player started makes
-/// meaningless.
-fn notice_changes(ui: &Ui, columns: &[Column], panel: Id, state: &mut State) {
+/// meaningless, and reports whether the order must be rebuilt.
+fn notice_changes(ui: &Ui, columns: &[Column], panel: Id, state: &mut State) -> bool {
+    let mut resort = false;
     // A hidden or restored column shifts every cell position, so the old values mean nothing.
     let column_ids: Vec<&'static str> = columns.iter().map(|column| column.id).collect();
     if state.column_ids != column_ids {
         state.column_ids = column_ids;
         state.seen.clear();
         state.changed.clear();
+        resort = true;
     }
     // A refresh the player started asks every table to sort at once; the panel's re-sort button
     // asks one table to.
-    let resort = ui.data(|data| data.get_temp::<u64>(resort_all_key()).unwrap_or(0));
-    if resort > state.resort_seen {
-        state.resort_seen = resort;
+    let all = ui.data(|data| data.get_temp::<u64>(resort_all_key()).unwrap_or(0));
+    if all > state.resort_seen {
+        state.resort_seen = all;
         state.frozen = None;
         state.changed.clear();
         state.resort_pending = true;
+        resort = true;
     }
     if ui
         .data_mut(|data| data.remove_temp::<bool>(resort_request(panel)))
@@ -414,14 +443,19 @@ fn notice_changes(ui: &Ui, columns: &[Column], panel: Id, state: &mut State) {
         state.frozen = None;
         state.changed.clear();
         state.resort_pending = false;
+        resort = true;
     }
+    resort
 }
 
 /// The order to show this frame and how many rows it moved from the kept order, after marking the
 /// cells whose value changed. `fresh` is the order the sort gives now.
-fn arrange(rows: &[Row], fresh: Vec<usize>, state: &mut State) -> (Vec<usize>, usize) {
-    let values = cell_values(rows);
-    let now_changed = changed_cells(rows, &state.seen);
+fn arrange(
+    rows: &[Row],
+    fresh: Vec<usize>,
+    now_changed: BTreeSet<(u64, usize)>,
+    state: &mut State,
+) -> (Vec<usize>, usize) {
     if !now_changed.is_empty() {
         if state.resort_pending {
             // The player started this refresh, so it sorts at once instead of keeping the order.
@@ -434,7 +468,6 @@ fn arrange(rows: &[Row], fresh: Vec<usize>, state: &mut State) -> (Vec<usize>, u
             state.changed.extend(now_changed);
         }
     }
-    state.seen = values;
 
     let frozen = state.frozen.take();
     let (order, moved) = match &frozen {
@@ -457,6 +490,79 @@ fn arrange(rows: &[Row], fresh: Vec<usize>, state: &mut State) -> (Vec<usize>, u
     };
     state.last = keys_of(rows, &order);
     (order, moved)
+}
+
+/// Rebuilds the order and the shown rows only when the rows, the sort or the folds changed. Each
+/// build adds one to its counter; a session would need 2^64 frames to reach the top, so none
+/// saturates.
+fn refresh(
+    rows: &[Row],
+    sort: Option<(usize, Direction)>,
+    collapsed: &BTreeSet<u64>,
+    expanded: bool,
+    resort: bool,
+    state: &mut State,
+) {
+    let stale = resort
+        || state
+            .built
+            .as_ref()
+            .is_none_or(|built| built.sort != sort || built.rows.as_slice() != rows);
+    if stale {
+        state.sorts = state.sorts.saturating_add(1);
+        let (column, direction) = sort
+            .map_or((None, Direction::Ascending), |(column, direction)| {
+                (Some(column), direction)
+            });
+        let fresh = sort_order(rows, column, direction);
+        let now_changed = changed_cells(rows, &state.seen);
+        let (order, moved) = arrange(rows, fresh, now_changed, state);
+        state.order = order;
+        state.moved = moved;
+        state.seen = cell_values(rows);
+        state.cell_copies = state.cell_copies.saturating_add(1);
+        state.built = Some(Built {
+            rows: rows.to_vec(),
+            sort,
+            folds: state.folds,
+            expanded,
+        });
+    }
+    // The shown rows follow the order and the folds, not the values: a changed value keeps them.
+    let shown_stale = stale
+        || state
+            .built
+            .as_ref()
+            .is_none_or(|built| built.folds != state.folds || built.expanded != expanded);
+    if shown_stale {
+        state.shown = visible(rows, &state.order, collapsed);
+        if let Some(built) = state.built.as_mut() {
+            built.folds = state.folds;
+            built.expanded = expanded;
+        }
+    }
+}
+
+/// Unfolds the row if it was folded, else folds it, and notes the change for the shown rows. An
+/// expanded table keeps its folds for when it shrinks again.
+fn toggle_fold(state: &mut State, toggled: Option<u64>, expanded: bool) {
+    if let Some(key) = toggled
+        && !expanded
+    {
+        if !state.collapsed.remove(&key) {
+            state.collapsed.insert(key);
+        }
+        state.folds = state.folds.saturating_add(1);
+    }
+}
+
+/// The folds to draw arrows with: none while the table shows every row.
+fn drawn_folds<'a>(
+    no_folds: &'a BTreeSet<u64>,
+    state: &'a State,
+    expanded: bool,
+) -> &'a BTreeSet<u64> {
+    if expanded { no_folds } else { &state.collapsed }
 }
 
 /// What a row click did.
@@ -542,6 +648,7 @@ impl<'a> Table<'a> {
         state.collapsed = self.start_folded.clone();
         state.sort = self.start_sort;
         state.started = true;
+        state.folds = state.folds.saturating_add(1);
     }
 
     /// Draws the item icon of each row before the text of `column`. `icon` reads the row key and
@@ -598,10 +705,7 @@ impl<'a> Table<'a> {
         let panel_height = ui.available_height();
         // The kept level, else the one the table was built with: Summary and Standard fit the
         // panel, while Technical and a table with no level scroll sideways instead.
-        let kept = ui.data(|data| {
-            data.get_temp::<State>(self.id)
-                .and_then(|state| state.level)
-        });
+        let kept = ui.data(|data| data.get_temp::<Level>(level_key(self.id)));
         let scroll = match kept.or(self.level) {
             Some(Level::Summary | Level::Standard) => false,
             Some(Level::Technical) | None => true,
@@ -645,12 +749,13 @@ impl<'a> Table<'a> {
     ) -> TableResponse {
         // The panel header reads this to show its copy button, so it is set every frame the table draws.
         ui.data_mut(|data| data.insert_temp(has_table(self.panel), true));
-        let mut state: State =
-            ui.data_mut(|data| data.get_temp_mut_or_default::<State>(self.id).clone());
+        let mut state = ui
+            .data_mut(|data| data.remove_temp::<State>(self.id))
+            .unwrap_or_default();
         self.seed_start(&mut state);
         let table = self.id.value();
         load_sort(ui, self.columns, self.id, &mut state);
-        let level = keep_level(&mut state, self.level);
+        let level = keep_level(ui, self.id, &mut state, self.level);
         let height = row_height(density);
         let mut response = TableResponse::default();
 
@@ -658,33 +763,38 @@ impl<'a> Table<'a> {
         // A saved or start sort may name a column the level hides.
         drop_hidden_sort(&mut state, level, columns.len());
         let sort_before = state.sort;
-        notice_changes(ui, self.columns, self.panel, &mut state);
+        let resort = notice_changes(ui, self.columns, self.panel, &mut state);
 
         let (header, _) = ui.allocate_exact_size(vec2(width, HEADER_HEIGHT), Sense::hover());
         let click = draw_header(ui, self.id, columns, more, header, style, &mut state.sort);
-        let save_sort = apply_header_click(&mut state, click, level, ui);
+        let save_sort = apply_header_click(&mut state, click, level, self.id, ui);
         // The hairline under the header takes its own point, so no data row loses one.
         horizontal(ui, header.min.x, header.max.x, header.max.y, style.line);
         // The header allocation already left the item spacing after it: take it back, then leave
         // exactly the one point of the hairline.
         ui.add_space(1.0 - ui.spacing().item_spacing.y);
 
-        let (column, direction) = state
-            .sort
-            .map_or((None, Direction::Ascending), |(column, direction)| {
-                (Some(column), direction)
-            });
-        let fresh = sort_order(rows, column, direction);
-        let (order, moved) = arrange(rows, fresh, &mut state);
-        // An expanded table, such as a search's ancestors, shows every row whatever the folds.
+        // An expanded table, such as a search's ancestors, shows every row whatever the folds. Its
+        // own folds are left in the state, so they come back when it shrinks again.
         let no_folds = BTreeSet::new();
         let collapsed = if self.expanded {
-            &no_folds
+            BTreeSet::new()
         } else {
-            &state.collapsed
+            std::mem::take(&mut state.collapsed)
         };
-        let shown = visible(rows, &order, collapsed);
-        copy_if_asked(ui, self.panel, self.columns, rows, &shown, footer);
+        refresh(
+            rows,
+            state.sort,
+            &collapsed,
+            self.expanded,
+            resort,
+            &mut state,
+        );
+        if !self.expanded {
+            state.collapsed = collapsed;
+        }
+        copy_if_asked(ui, self.panel, self.columns, rows, &state.shown, footer);
+        let collapsed = drawn_folds(&no_folds, &state, self.expanded);
 
         let look = Look {
             id: self.id,
@@ -701,7 +811,7 @@ impl<'a> Table<'a> {
         let mut body = (panel_height - footer_height - HEADER_HEIGHT - 1.0).max(0.0);
         if let Some(fit) = self.fit_rows {
             // A table with no rows keeps one row of room, so it does not vanish.
-            let wanted = shown.len().clamp(1, fit.max(1));
+            let wanted = state.shown.len().clamp(1, fit.max(1));
             // Past 65,535 rows the table is as tall as the panel allows anyway.
             let content = f32::from(u16::try_from(wanted).unwrap_or(u16::MAX)) * height;
             body = body.min(content);
@@ -711,13 +821,13 @@ impl<'a> Table<'a> {
             .auto_shrink([false, false])
             .max_height(body)
             .show_viewport(ui, |ui, viewport| {
-                let view = span(viewport.min.y, viewport.height(), height, shown.len());
+                let view = span(viewport.min.y, viewport.height(), height, state.shown.len());
                 ui.set_height(view.total);
                 let origin = ui.max_rect().min;
                 let row_width = ui.max_rect().width();
                 let tops = iter::successors(Some(origin.y + view.top), |top| Some(top + height));
                 for (position, top) in view.rows.zip(tops) {
-                    let Some(&index) = shown.get(position) else {
+                    let Some(&index) = state.shown.get(position) else {
                         continue;
                     };
                     let rect = Rect::from_min_size(pos2(origin.x, top), vec2(row_width, height));
@@ -737,12 +847,7 @@ impl<'a> Table<'a> {
 
         // Unfold the row if it was folded, else fold it. An expanded table keeps its folds for
         // when it shrinks again.
-        if let Some(key) = response.toggled
-            && !self.expanded
-            && !state.collapsed.remove(&key)
-        {
-            state.collapsed.insert(key);
-        }
+        toggle_fold(&mut state, response.toggled, self.expanded);
         if save_sort && state.sort != sort_before {
             // The saved sort, or the player's click, is the sort from now on; the mailbox saves it.
             state.sort_loaded = true;
@@ -756,7 +861,7 @@ impl<'a> Table<'a> {
             ui.ctx().request_repaint();
         }
         // The panel header reads this next frame to show its re-sort button.
-        ui.data_mut(|data| data.insert_temp(rows_moved(self.panel), moved));
+        ui.data_mut(|data| data.insert_temp(rows_moved(self.panel), state.moved));
         ui.data_mut(|data| data.insert_temp(self.id, state));
         response
     }
@@ -1641,5 +1746,47 @@ mod tests {
             "4,307 ends {CELL_PAD} before its cell's right edge: {}",
             value_right - value.max.x
         );
+    }
+
+    /// The table's kept state, read after a frame.
+    fn state_of(harness: &Harness<'_>, id: Id) -> State {
+        harness
+            .ctx
+            .data(|data| data.get_temp(id))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_frame_with_nothing_changed_does_not_sort_or_copy_cells() {
+        let style = Style::eve_dense();
+        let id = Id::new("steady test");
+        let rows = Arc::new(Mutex::new(
+            (0..5_000u64)
+                .map(|key| value_row(key, &format!("Item {key}"), i128::from(key)))
+                .collect::<Vec<_>>(),
+        ));
+        let shared = Arc::clone(&rows);
+        let mut harness = Harness::builder()
+            .with_size(vec2(800.0, 400.0))
+            .build_ui(move |ui| {
+                style.apply(ui.ctx());
+                let columns = columns();
+                let rows = shared.lock().unwrap().clone();
+                Table::new(id, &columns)
+                    .start(BTreeSet::new(), Some((2, Direction::Descending)))
+                    .show(ui, &style, Density::Normal, &rows, None);
+            });
+        harness.run_steps(3);
+        let state = state_of(&harness, id);
+        assert_eq!(state.sorts, 1);
+        assert_eq!(state.cell_copies, 1);
+        assert_eq!(state.shown.len(), 5_000);
+
+        // One changed value rebuilds the order and the copied values once, then still frames rest.
+        rows.lock().unwrap()[0] = value_row(0, "Item 0", 9_999);
+        harness.run_steps(2);
+        let state = state_of(&harness, id);
+        assert_eq!(state.sorts, 2);
+        assert_eq!(state.cell_copies, 2);
     }
 }

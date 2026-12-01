@@ -290,40 +290,36 @@ pub fn span(scroll_y: f32, view_height: f32, row_height: f32, count: usize) -> S
     }
     let top_edge = scroll_y.max(0.0);
     let bottom_edge = top_edge + view_height.max(0.0);
-    // Each row's top is the sum of the heights above it, accumulated in `f32`. The sum is exact
-    // for whole-point heights up to about 16.7 million points, far beyond any list shown here.
-    let mut first = None; // (index, top, top of the row above) of the first row that touches the view
-    let mut last = None; // index of the first row that starts below the view
-    let mut above = 0.0_f32;
-    let mut top = 0.0_f32;
-    for index in 0..count {
-        let bottom = top + row_height;
-        if first.is_none() && bottom > top_edge {
-            first = Some((index, top, above));
-        }
-        if last.is_none() && top >= bottom_edge {
-            last = Some(index);
-        }
-        above = top;
-        top = bottom;
-    }
-    // Without a row in view, the span is the last row, so it still sits inside the list.
-    let (first_index, _, top_above_first) = first.unwrap_or((count, top, above));
-    // One row above the first one that touches the view, and never before the first row.
-    let start = first_index.max(1) - 1;
-    // One row below the last one that touches the view, and never past the last row.
-    let end = last.map_or(count, |index| index + 1);
-    let start = start.min(end);
-    let top_of_start = if start + 1 == first_index.max(1) {
-        top_above_first
-    } else {
-        0.0
-    };
+    // Row tops sit at whole multiples of the row height, so a point position divides into rows.
+    // Counted in f64, whole-point heights stay exact below 2^24 points, far beyond any list here.
+    let row = f64::from(row_height);
+    let first = row_index((f64::from(top_edge) / row).floor()).min(count);
+    let last = row_index((f64::from(bottom_edge) / row).ceil()).min(count);
+    // One row below the last one in view, and never past the last row.
+    let end = (last + 1).min(count);
+    // One row above the first one in view, and never before the first row.
+    let start = (first.max(1) - 1).min(end);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a row number stays far below 2^24, where f32 holds whole points exactly"
+    )]
+    let (start_f, count_f) = (start as f32, count as f32);
     Span {
         rows: start..end,
-        top: top_of_start,
-        total: top,
+        top: start_f * row_height,
+        total: count_f * row_height,
     }
+}
+
+/// A whole row number from a point position, for [`span`]. The position is already divided by the
+/// row height and rounded, so the cast drops nothing.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is a whole row number from zero upwards, so the cast neither truncates nor loses a sign"
+)]
+fn row_index(value: f64) -> usize {
+    value as usize
 }
 
 /// The rows in view; see [`span`].
@@ -438,6 +434,19 @@ mod tests {
     fn frozen_order_gives_none_when_a_new_key_is_a_child() {
         let rows = vec![row(1, 0, 10), row(2, 0, 20), row(3, 0, 30), row(4, 1, 40)];
         assert_eq!(frozen_order(&rows, &[0, 1, 2, 3], &[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn span_past_the_end_and_above_the_top_keep_the_same_rows() {
+        let past = span(1_100_000.0, 600.0, 22.0, 50_000);
+        assert_eq!(past.rows, 49_999..50_000);
+        assert_eq!(past.top, 1_099_978.0);
+        assert_eq!(past.total, 1_100_000.0);
+        assert_eq!(
+            span(-5.0, 600.0, 22.0, 50_000),
+            span(0.0, 600.0, 22.0, 50_000)
+        );
+        assert_eq!(span(2_200.0, 0.0, 22.0, 50_000).rows, 99..101);
     }
 
     #[test]
