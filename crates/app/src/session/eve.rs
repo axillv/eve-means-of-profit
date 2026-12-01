@@ -12,10 +12,10 @@ use mop_esi::auth::{Auth, CLIENT_ID, LoginStart, SCOPES};
 use mop_esi::callback;
 use mop_esi::character_data::{self, CharacterData, Kind, Refreshed};
 use mop_esi::characters::Character;
-use mop_esi::client::Client;
 use mop_esi::error::EsiError;
 use mop_esi::http::UreqHttp;
 use mop_esi::industry::{self, IndustryData, IndustryKind};
+use mop_esi::layer::Layer;
 use mop_esi::places::{self, NamingReport, StructureNames};
 use mop_esi::saved;
 use mop_esi::secrets::{fallback_warning, open_secrets};
@@ -74,7 +74,9 @@ pub trait EveAccess: Send {
     /// Completes the login begun last with the code the wait gave: trades it for tokens and adds
     /// the character. Quick; the wait for the browser is [`PendingLogin::wait`].
     fn finish_login(&mut self, code: &str) -> Result<Character, EsiError>;
-    /// Fetches each kind of one character's data that is due, and gives one result per kind.
+    /// Fetches each kind of one character's data that is due, and gives one result per kind. When
+    /// the shared ESI state cannot be opened, that is one result for assets, so the player reads one
+    /// notice and the app counts one ask.
     fn refresh_all(
         &mut self,
         data: &mut CharacterData,
@@ -193,8 +195,11 @@ impl EveAccess for LiveEve {
         data: &mut CharacterData,
         now: i64,
     ) -> Vec<(Kind, Result<Refreshed, EsiError>)> {
-        let mut client = Client::new(&self.http);
-        character_data::refresh_all(data, &mut self.auth, &mut client, now)
+        let mut layer = match Layer::open(&self.esi_dir, &self.http) {
+            Ok(layer) => layer,
+            Err(error) => return vec![(Kind::Assets, Err(error))],
+        };
+        character_data::refresh_all(data, &mut self.auth, &mut layer, now)
     }
 
     fn refresh_industry(
@@ -203,7 +208,8 @@ impl EveAccess for LiveEve {
         kind: IndustryKind,
         now: i64,
     ) -> Result<Refreshed, EsiError> {
-        let done = industry::refresh_industry(data, kind, &self.http, now)?;
+        let mut layer = Layer::open(&self.esi_dir, &self.http)?;
+        let done = industry::refresh_industry(data, kind, &mut layer, now)?;
         save_fetched(&self.esi_dir, data, kind)?;
         Ok(done)
     }
@@ -217,9 +223,9 @@ impl EveAccess for LiveEve {
             return Err(EsiError::UnknownCharacter(character_id));
         };
         let token = self.auth.access_token(character_id, now)?;
-        let mut client = Client::new(&self.http);
-        let skills = skills::read_skills(&mut client, now, &token, character)?;
-        let standings = skills::read_standings(&mut client, now, &token, character)?;
+        let mut layer = Layer::open(&self.esi_dir, &self.http)?;
+        let skills = skills::read_skills(&mut layer, now, &token, character)?;
+        let standings = skills::read_standings(&mut layer, now, &token, character)?;
         Ok((skills, standings))
     }
 

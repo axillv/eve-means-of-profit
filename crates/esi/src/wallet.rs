@@ -1,5 +1,5 @@
 //! A character's wallet journal and market transactions from ESI, read through every page EVE
-//! serves. Nothing is saved here: the store keeps each row by EVE's id.
+//! serves. The layer caches the answers in `esi-http.json`; the store keeps each row by EVE's id.
 
 use std::collections::BTreeSet;
 
@@ -11,8 +11,8 @@ use crate::character_data::{
     Fetched, array, fetched, flag, money, optional_money, optional_signed, optional_text, signed,
     text, time, unsigned,
 };
-use crate::client::{Answer, Client, bad_data};
 use crate::error::EsiError;
+use crate::layer::{Answer, Layer, bad_data};
 use crate::token::AccessToken;
 
 /// The most pages a list may claim or a transaction walk may make.
@@ -56,29 +56,30 @@ pub struct WalletTransaction {
 
 /// The character's whole wallet journal, page by page. A repeated id is kept once, the first time.
 pub fn read_journal(
-    client: &mut Client<'_>,
+    layer: &mut Layer<'_>,
     token: &AccessToken,
     character: u32,
     now: i64,
 ) -> Result<Fetched<Vec<JournalEntry>>, EsiError> {
     let route = format!("/characters/{character}/wallet/{JOURNAL}");
     let group = format!("{character}/wallet");
-    let page_one = client.get_json(now, token, &format!("{route}?page=1"), &group)?;
-    let pages = page_count(&page_one, &route)?;
+    let answers = layer.all_pages(now, &route, Some(token), &group, MAX_PAGES)?;
+    let Some((page_one, later)) = answers.split_first() else {
+        return Err(bad_data(&route, "body", "no pages"));
+    };
     let mut entries = Vec::new();
     let mut seen = BTreeSet::new();
-    collect_journal(&page_one, &route, &mut entries, &mut seen)?;
-    for page in 2..=pages {
-        let answer = client.get_json(now, token, &format!("{route}?page={page}"), &group)?;
-        collect_journal(&answer, &route, &mut entries, &mut seen)?;
+    collect_journal(page_one, &route, &mut entries, &mut seen)?;
+    for answer in later {
+        collect_journal(answer, &route, &mut entries, &mut seen)?;
     }
-    fetched(entries, &page_one, &route, now)
+    Ok(fetched(entries, page_one, now))
 }
 
 /// The character's market transactions, oldest page after oldest page. A repeated transaction id
 /// is kept once, the first time.
 pub fn read_transactions(
-    client: &mut Client<'_>,
+    layer: &mut Layer<'_>,
     token: &AccessToken,
     character: u32,
     now: i64,
@@ -104,7 +105,7 @@ pub fn read_transactions(
             Some(id) => format!("{route}?from_id={id}"),
             None => route.clone(),
         };
-        let answer = client.get_json(now, token, &path, &group)?;
+        let answer = layer.get(now, &path, Some(token), &group)?;
         let batch = array(&answer.body, &route)?;
         if batch.is_empty() {
             if page_one.is_none() {
@@ -133,7 +134,7 @@ pub fn read_transactions(
         from_id = Some(last);
     }
     let page_one = page_one.ok_or_else(|| bad_data(&route, "body", "missing"))?;
-    fetched(transactions, &page_one, &route, now)
+    Ok(fetched(transactions, &page_one, now))
 }
 
 fn collect_journal(
@@ -149,17 +150,6 @@ fn collect_journal(
         }
     }
     Ok(())
-}
-
-/// The number of pages an answer says it has; a missing header means one page.
-fn page_count(answer: &Answer, route: &str) -> Result<u32, EsiError> {
-    let Some(text) = answer.header("x-pages") else {
-        return Ok(1);
-    };
-    match text.trim().parse::<u32>() {
-        Ok(pages) if (1..=MAX_PAGES).contains(&pages) => Ok(pages),
-        _ => Err(bad_data(route, "x-pages", text)),
-    }
 }
 
 fn journal_entry(row: &Value, route: &str) -> Result<JournalEntry, EsiError> {
@@ -223,8 +213,8 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
-    use crate::client::BASE_URL;
     use crate::http::{Http, HttpRequest, HttpResponse};
+    use crate::layer::BASE_URL;
 
     const CHARACTER: u32 = 90_000_001;
     const NOW: i64 = 1_792_404_100;
@@ -283,31 +273,32 @@ mod tests {
 
     fn with_replies<T>(
         replies: Vec<HttpResponse>,
-        read: impl FnOnce(&mut Client<'_>, &AccessToken) -> Result<Fetched<T>, EsiError>,
+        read: impl FnOnce(&mut Layer<'_>, &AccessToken) -> Result<Fetched<T>, EsiError>,
     ) -> (Fake, Result<Fetched<T>, EsiError>) {
         let fake = Fake {
             replies: Arc::new(Mutex::new(replies.into())),
             calls: Arc::default(),
         };
-        let mut client = Client::new(&fake);
+        let dir = tempfile::tempdir().expect("dir");
+        let mut layer = Layer::open(dir.path(), &fake).expect("open layer");
         let token = AccessToken::new(SECRET);
-        let result = read(&mut client, &token);
+        let result = read(&mut layer, &token);
         (fake, result)
     }
 
     fn read_journal_with(
         replies: Vec<HttpResponse>,
     ) -> (Fake, Result<Fetched<Vec<JournalEntry>>, EsiError>) {
-        with_replies(replies, |client, token| {
-            read_journal(client, token, CHARACTER, NOW)
+        with_replies(replies, |layer, token| {
+            read_journal(layer, token, CHARACTER, NOW)
         })
     }
 
     fn read_transactions_with(
         replies: Vec<HttpResponse>,
     ) -> (Fake, Result<Fetched<Vec<WalletTransaction>>, EsiError>) {
-        with_replies(replies, |client, token| {
-            read_transactions(client, token, CHARACTER, NOW)
+        with_replies(replies, |layer, token| {
+            read_transactions(layer, token, CHARACTER, NOW)
         })
     }
 

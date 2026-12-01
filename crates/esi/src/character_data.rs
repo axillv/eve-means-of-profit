@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::Auth;
-use crate::client::{Answer, Client, bad_data};
 use crate::error::EsiError;
+use crate::layer::{Answer, Layer, bad_data};
 
 const DAY_SECONDS: i64 = 86_400;
 /// ESI takes at most this many item ids in one names request.
@@ -165,7 +165,7 @@ pub fn refresh(
     data: &mut CharacterData,
     kind: Kind,
     auth: &mut Auth,
-    client: &mut Client<'_>,
+    layer: &mut Layer<'_>,
     now: i64,
 ) -> Result<Refreshed, EsiError> {
     if let Some(until) = next_refresh_held(data, kind)?.filter(|until| now < *until) {
@@ -173,10 +173,10 @@ pub fn refresh(
     }
     let character = data.character_id;
     match kind {
-        Kind::Assets => data.assets = Some(fetch_assets(auth, client, character, now)?),
-        Kind::Orders => data.orders = Some(fetch_orders(auth, client, character, now)?),
-        Kind::Jobs => data.jobs = Some(fetch_jobs(auth, client, character, now)?),
-        Kind::Wallet => data.wallet = Some(fetch_wallet(auth, client, character, now)?),
+        Kind::Assets => data.assets = Some(fetch_assets(auth, layer, character, now)?),
+        Kind::Orders => data.orders = Some(fetch_orders(auth, layer, character, now)?),
+        Kind::Jobs => data.jobs = Some(fetch_jobs(auth, layer, character, now)?),
+        Kind::Wallet => data.wallet = Some(fetch_wallet(auth, layer, character, now)?),
     }
     Ok(Refreshed::Fetched)
 }
@@ -186,7 +186,7 @@ pub fn refresh(
 pub fn refresh_all(
     data: &mut CharacterData,
     auth: &mut Auth,
-    client: &mut Client<'_>,
+    layer: &mut Layer<'_>,
     now: i64,
 ) -> Vec<(Kind, Result<Refreshed, EsiError>)> {
     let mut results = Vec::with_capacity(Kind::ALL.len());
@@ -196,7 +196,7 @@ pub fn refresh_all(
             results.push((kind, Err(EsiError::ErrorLimited { reset_seconds })));
             continue;
         }
-        let result = refresh(data, kind, auth, client, now);
+        let result = refresh(data, kind, auth, layer, now);
         if let Err(EsiError::ErrorLimited { reset_seconds }) = &result {
             limit = Some(*reset_seconds);
         }
@@ -235,24 +235,19 @@ fn group(character: u64, kind: Kind) -> String {
     format!("{character}/{}", kind.name())
 }
 
-/// Wraps `data` with the fetch time and expiry taken from the answer's headers.
-pub(crate) fn fetched<T>(
-    data: T,
-    answer: &Answer,
-    route: &str,
-    now: i64,
-) -> Result<Fetched<T>, EsiError> {
-    Ok(Fetched {
+/// Wraps `data` with the fetch time and EVE's own times from the answer's headers.
+pub(crate) fn fetched<T>(data: T, answer: &Answer, now: i64) -> Fetched<T> {
+    Fetched {
         data,
         fetched_at: now,
-        last_modified: answer.http_date("last-modified", route)?,
-        expires: answer.http_date("expires", route)?,
-    })
+        last_modified: answer.headers.last_modified,
+        expires: answer.headers.expires,
+    }
 }
 
 fn fetch_assets(
     auth: &mut Auth,
-    client: &mut Client<'_>,
+    layer: &mut Layer<'_>,
     character: u64,
     now: i64,
 ) -> Result<Fetched<OwnedAssets>, EsiError> {
@@ -261,14 +256,17 @@ fn fetch_assets(
     let token = auth.access_token(character, now)?;
     let mut run = 1;
     let (page_one, rows) = loop {
-        let page_one = client.get_json(now, &token, &format!("{route}?page=1"), &group)?;
-        let pages = page_count(&page_one, &route)?;
-        let last_modified = page_one.http_date("last-modified", &route)?;
+        let mut pages = layer
+            .all_pages(now, &route, Some(&token), &group, MAX_PAGES)?
+            .into_iter();
+        let Some(page_one) = pages.next() else {
+            return Err(bad_data(&route, "body", "no pages"));
+        };
+        let last_modified = page_one.headers.last_modified;
         let mut rows = rows_of(&page_one, &route)?.to_vec();
         let mut changed = false;
-        for page in 2..=pages {
-            let answer = client.get_json(now, &token, &format!("{route}?page={page}"), &group)?;
-            if answer.http_date("last-modified", &route)? != last_modified {
+        for answer in pages {
+            if answer.headers.last_modified != last_modified {
                 changed = true;
                 break;
             }
@@ -280,6 +278,7 @@ fn fetch_assets(
         if run == 2 {
             return Err(EsiError::Inconsistent { route });
         }
+        layer.forget(&route);
         run += 1;
     };
     let assets = rows
@@ -291,24 +290,24 @@ fn fetch_assets(
         .filter(|asset| asset.singleton)
         .map(|asset| asset.item_id)
         .collect();
-    let names = fetch_names(auth, client, character, &singletons, now)?;
+    let names = fetch_names(auth, layer, character, &singletons, now)?;
     let owned = OwnedAssets {
         assets: CharacterAssets {
             character_id: i64::try_from(character)
                 .ok()
                 .ok_or_else(|| bad_data(&route, "character_id", &character.to_string()))?,
-            updated: Some(page_one.http_date("last-modified", &route)?.unwrap_or(now)),
+            updated: Some(page_one.headers.last_modified.unwrap_or(now)),
             assets,
         },
         names,
     };
-    fetched(owned, &page_one, &route, now)
+    Ok(fetched(owned, &page_one, now))
 }
 
 /// The names of the given items, in batches. A batch EVE answers with an error stays unnamed; the assets are still fetched.
 fn fetch_names(
     auth: &mut Auth,
-    client: &mut Client<'_>,
+    layer: &mut Layer<'_>,
     character: u64,
     items: &[ItemId],
     now: i64,
@@ -318,8 +317,8 @@ fn fetch_names(
     let mut names = BTreeMap::new();
     for batch in items.chunks(NAME_BATCH) {
         let token = auth.access_token(character, now)?;
-        let found = client
-            .post_json(now, &token, &route, &group, &json!(batch))
+        let found = layer
+            .post_json(now, &route, Some(&token), &group, &json!(batch))
             .and_then(|answer| name_pairs(&answer.body, &route));
         if let Ok(found) = found {
             names.extend(found);
@@ -345,59 +344,48 @@ fn name_pairs(body: &Value, route: &str) -> Result<Vec<(ItemId, String)>, EsiErr
 
 fn fetch_orders(
     auth: &mut Auth,
-    client: &mut Client<'_>,
+    layer: &mut Layer<'_>,
     character: u64,
     now: i64,
 ) -> Result<Fetched<Vec<Order>>, EsiError> {
     let route = format!("/characters/{character}/orders");
     let token = auth.access_token(character, now)?;
-    let answer = client.get_json(now, &token, &route, &group(character, Kind::Orders))?;
+    let answer = layer.get(now, &route, Some(&token), &group(character, Kind::Orders))?;
     let orders = rows_of(&answer, &route)?
         .iter()
         .map(|row| order(row, &route))
         .collect::<Result<Vec<_>, _>>()?;
-    fetched(orders, &answer, &route, now)
+    Ok(fetched(orders, &answer, now))
 }
 
 fn fetch_jobs(
     auth: &mut Auth,
-    client: &mut Client<'_>,
+    layer: &mut Layer<'_>,
     character: u64,
     now: i64,
 ) -> Result<Fetched<Vec<Job>>, EsiError> {
     let route = format!("/characters/{character}/industry/jobs");
     let token = auth.access_token(character, now)?;
     let path = format!("{route}?include_completed=true");
-    let answer = client.get_json(now, &token, &path, &group(character, Kind::Jobs))?;
+    let answer = layer.get(now, &path, Some(&token), &group(character, Kind::Jobs))?;
     let jobs = rows_of(&answer, &route)?
         .iter()
         .map(|row| job(row, &route))
         .collect::<Result<Vec<_>, _>>()?;
-    fetched(jobs, &answer, &route, now)
+    Ok(fetched(jobs, &answer, now))
 }
 
 fn fetch_wallet(
     auth: &mut Auth,
-    client: &mut Client<'_>,
+    layer: &mut Layer<'_>,
     character: u64,
     now: i64,
 ) -> Result<Fetched<Money>, EsiError> {
     let route = format!("/characters/{character}/wallet");
     let token = auth.access_token(character, now)?;
-    let answer = client.get_json(now, &token, &route, &group(character, Kind::Wallet))?;
+    let answer = layer.get(now, &route, Some(&token), &group(character, Kind::Wallet))?;
     let balance = money_of(&answer.body, "wallet", &route)?;
-    fetched(balance, &answer, &route, now)
-}
-
-/// The number of pages an answer says it has; a missing header means one page.
-pub(crate) fn page_count(answer: &Answer, route: &str) -> Result<u32, EsiError> {
-    let Some(text) = answer.header("x-pages") else {
-        return Ok(1);
-    };
-    match text.trim().parse::<u32>() {
-        Ok(pages) if (1..=MAX_PAGES).contains(&pages) => Ok(pages),
-        _ => Err(bad_data(route, "x-pages", text)),
-    }
+    Ok(fetched(balance, &answer, now))
 }
 
 fn rows_of<'a>(answer: &'a Answer, route: &str) -> Result<&'a [Value], EsiError> {

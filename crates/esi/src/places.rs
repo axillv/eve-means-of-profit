@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::auth::Auth;
-use crate::client::{Answer, Client, bad_data};
 use crate::error::EsiError;
 use crate::http::Http;
+use crate::layer::{Answer, Layer, bad_data};
 use crate::secrets::write_atomic;
 
 const VERSION: u32 = 1;
@@ -75,7 +75,7 @@ pub fn name_structures(
     if usable.is_empty() {
         return Ok(report);
     }
-    let mut client = Client::new(http);
+    let mut layer = Layer::open(dir, http)?;
     let mut seen = BTreeSet::new();
     let mut changed = false;
     let mut stopped = None;
@@ -92,7 +92,7 @@ pub fn name_structures(
             }
         }
         report.asked += 1;
-        match check(&mut client, auth, &usable, id, names.get(&id), now) {
+        match check(&mut layer, auth, &usable, id, names.get(&id), now) {
             Ok(Check::Entry(entry)) => {
                 names.insert(id, entry);
                 changed = true;
@@ -133,7 +133,7 @@ fn is_due(entry: Option<&StructureEntry>, now: i64) -> Result<bool, EsiError> {
 
 /// Asks the characters in order until one gives the name. Every character refused gives a refused entry that keeps the old name. Any other failure is reported, and the entry stays as it was. `Err` only for `ErrorLimited`.
 fn check(
-    client: &mut Client<'_>,
+    layer: &mut Layer<'_>,
     auth: &mut Auth,
     characters: &[u64],
     id: i64,
@@ -152,7 +152,7 @@ fn check(
             }
         };
         let group = format!("{character}/structures");
-        match client.get_json(now, &token, &path, &group) {
+        match layer.get(now, &path, Some(&token), &group) {
             Ok(answer) => match named(&answer, &path) {
                 Ok((name, system_id)) => {
                     return Ok(Check::Entry(StructureEntry {

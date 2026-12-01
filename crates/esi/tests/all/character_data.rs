@@ -13,9 +13,9 @@ mod tests {
         CharacterData, Job, JobStatus, Kind, Order, Refreshed, refresh, refresh_all,
     };
     use mop_esi::characters::{Character, CharacterList, Login};
-    use mop_esi::client::{BASE_URL, Client};
     use mop_esi::error::EsiError;
     use mop_esi::http::{Http, HttpRequest, HttpResponse};
+    use mop_esi::layer::{BASE_URL, Layer};
     use mop_esi::saved::{forget, load_character, save_character};
     use mop_esi::secrets::{FileStore, SecretStore, Secrets};
     use mop_esi::token::RefreshToken;
@@ -160,8 +160,8 @@ mod tests {
         kind: Kind,
         now: i64,
     ) -> Result<Refreshed, EsiError> {
-        let mut client = Client::new(&setup.fake);
-        refresh(data, kind, &mut setup.auth, &mut client, now)
+        let mut layer = Layer::open(setup.dir.path(), &setup.fake)?;
+        refresh(data, kind, &mut setup.auth, &mut layer, now)
     }
 
     fn header<'r>(request: &'r HttpRequest, name: &str) -> Option<&'r str> {
@@ -273,13 +273,23 @@ mod tests {
         let mut data = CharacterData::new(CHARACTER);
         let outcome = run(&mut setup, &mut data, Kind::Assets, NOW).expect("assets");
         assert_eq!(outcome, Refreshed::Fetched);
-        let pages = setup
+        let pages: Vec<String> = setup
             .fake
             .esi_calls()
-            .iter()
-            .filter(|call| call.url.contains("/assets?page="))
-            .count();
-        assert_eq!(pages, 4);
+            .into_iter()
+            .map(|call| call.url)
+            .filter(|url| url.contains("/assets?page="))
+            .collect();
+        assert_eq!(pages.len(), 4);
+        assert_eq!(
+            pages,
+            [
+                "https://esi.evetech.net/characters/2112625428/assets?page=1",
+                "https://esi.evetech.net/characters/2112625428/assets?page=2",
+                "https://esi.evetech.net/characters/2112625428/assets?page=1",
+                "https://esi.evetech.net/characters/2112625428/assets?page=2",
+            ]
+        );
         assert_eq!(data.assets.expect("held").data.assets.assets.len(), 3);
     }
 
@@ -294,7 +304,11 @@ mod tests {
         let before = data.assets.clone();
         let calls_before = setup.fake.esi_calls().len();
         let result = run(&mut setup, &mut data, Kind::Assets, 1_792_407_600);
-        assert!(matches!(result, Err(EsiError::Inconsistent { .. })));
+        assert!(matches!(
+            result,
+            Err(EsiError::Inconsistent { route })
+                if route == "/characters/2112625428/assets"
+        ));
         assert_eq!(setup.fake.esi_calls().len() - calls_before, 4);
         assert_eq!(data.assets, before);
     }
@@ -514,8 +528,8 @@ mod tests {
     fn a_429_without_retry_after_waits_a_minute_for_that_kind_only() {
         let mut setup = setup(vec![failed(429, &[]), ok(&[], "5")]);
         let mut data = CharacterData::new(CHARACTER);
-        let mut client = Client::new(&setup.fake);
-        let result = refresh(&mut data, Kind::Orders, &mut setup.auth, &mut client, NOW);
+        let mut layer = Layer::open(setup.dir.path(), &setup.fake).expect("open layer");
+        let result = refresh(&mut data, Kind::Orders, &mut setup.auth, &mut layer, NOW);
         assert!(matches!(
             result,
             Err(EsiError::RateLimited {
@@ -526,7 +540,7 @@ mod tests {
             &mut data,
             Kind::Orders,
             &mut setup.auth,
-            &mut client,
+            &mut layer,
             NOW + 10,
         );
         assert!(matches!(
@@ -540,7 +554,7 @@ mod tests {
             &mut data,
             Kind::Wallet,
             &mut setup.auth,
-            &mut client,
+            &mut layer,
             NOW + 10,
         )
         .expect("wallet is not held back");
@@ -550,8 +564,8 @@ mod tests {
     fn an_error_limit_stops_the_remaining_kinds() {
         let mut setup = setup(vec![failed(420, &[("x-esi-error-limit-reset", "41")])]);
         let mut data = CharacterData::new(CHARACTER);
-        let mut client = Client::new(&setup.fake);
-        let results = refresh_all(&mut data, &mut setup.auth, &mut client, NOW);
+        let mut layer = Layer::open(setup.dir.path(), &setup.fake).expect("open layer");
+        let results = refresh_all(&mut data, &mut setup.auth, &mut layer, NOW);
         let kinds: Vec<Kind> = results.iter().map(|(kind, _)| *kind).collect();
         assert_eq!(kinds, Kind::ALL);
         for (kind, result) in &results {
@@ -566,7 +580,7 @@ mod tests {
             &mut other,
             Kind::Wallet,
             &mut setup.auth,
-            &mut client,
+            &mut layer,
             NOW + 1,
         );
         assert!(matches!(
@@ -580,8 +594,8 @@ mod tests {
         let replies = vec![ok(&[], "[]"), ok(&[], "[]"), ok(&[], "[]"), ok(&[], "10.5")];
         let mut setup = setup(replies);
         let mut data = CharacterData::new(CHARACTER);
-        let mut client = Client::new(&setup.fake);
-        let results = refresh_all(&mut data, &mut setup.auth, &mut client, NOW);
+        let mut layer = Layer::open(setup.dir.path(), &setup.fake).expect("open layer");
+        let results = refresh_all(&mut data, &mut setup.auth, &mut layer, NOW);
         assert_eq!(results.len(), 4);
         for (_, result) in &results {
             assert!(matches!(result, Ok(Refreshed::Fetched)));
@@ -603,9 +617,9 @@ mod tests {
     fn few_error_allowances_left_hold_the_next_request() {
         let mut setup = setup(vec![ok(&[("x-esi-error-limit-remain", "9")], "1")]);
         let mut data = CharacterData::new(CHARACTER);
-        let mut client = Client::new(&setup.fake);
-        refresh(&mut data, Kind::Wallet, &mut setup.auth, &mut client, NOW).expect("wallet");
-        let result = refresh(&mut data, Kind::Orders, &mut setup.auth, &mut client, NOW);
+        let mut layer = Layer::open(setup.dir.path(), &setup.fake).expect("open layer");
+        refresh(&mut data, Kind::Wallet, &mut setup.auth, &mut layer, NOW).expect("wallet");
+        let result = refresh(&mut data, Kind::Orders, &mut setup.auth, &mut layer, NOW);
         assert!(matches!(
             result,
             Err(EsiError::ErrorLimited { reset_seconds: 60 })
@@ -621,9 +635,9 @@ mod tests {
         ];
         let mut setup = setup(replies);
         let mut data = CharacterData::new(CHARACTER);
-        let mut client = Client::new(&setup.fake);
-        refresh(&mut data, Kind::Wallet, &mut setup.auth, &mut client, NOW).expect("wallet");
-        refresh(&mut data, Kind::Orders, &mut setup.auth, &mut client, NOW).expect("orders");
+        let mut layer = Layer::open(setup.dir.path(), &setup.fake).expect("open layer");
+        refresh(&mut data, Kind::Wallet, &mut setup.auth, &mut layer, NOW).expect("wallet");
+        refresh(&mut data, Kind::Orders, &mut setup.auth, &mut layer, NOW).expect("orders");
         assert_eq!(setup.fake.esi_calls().len(), 2);
     }
 
@@ -843,13 +857,13 @@ mod tests {
     fn a_pause_ends_at_its_time() {
         let mut setup = setup(vec![failed(429, &[("retry-after", "30")]), ok(&[], "7")]);
         let mut data = CharacterData::new(CHARACTER);
-        let mut client = Client::new(&setup.fake);
-        refresh(&mut data, Kind::Wallet, &mut setup.auth, &mut client, NOW).expect_err("limited");
+        let mut layer = Layer::open(setup.dir.path(), &setup.fake).expect("open layer");
+        refresh(&mut data, Kind::Wallet, &mut setup.auth, &mut layer, NOW).expect_err("limited");
         let held = refresh(
             &mut data,
             Kind::Wallet,
             &mut setup.auth,
-            &mut client,
+            &mut layer,
             NOW + 29,
         );
         assert!(matches!(
@@ -862,7 +876,7 @@ mod tests {
             &mut data,
             Kind::Wallet,
             &mut setup.auth,
-            &mut client,
+            &mut layer,
             NOW + 30,
         )
         .expect("free again");
@@ -878,13 +892,13 @@ mod tests {
             ok(&[], "[]"),
         ]);
         let mut data = CharacterData::new(CHARACTER);
-        let mut client = Client::new(&setup.fake);
-        refresh(&mut data, Kind::Wallet, &mut setup.auth, &mut client, NOW).expect("wallet");
+        let mut layer = Layer::open(setup.dir.path(), &setup.fake).expect("open layer");
+        refresh(&mut data, Kind::Wallet, &mut setup.auth, &mut layer, NOW).expect("wallet");
         let held = refresh(
             &mut data,
             Kind::Orders,
             &mut setup.auth,
-            &mut client,
+            &mut layer,
             NOW + 19,
         );
         assert!(matches!(
@@ -895,7 +909,7 @@ mod tests {
             &mut data,
             Kind::Orders,
             &mut setup.auth,
-            &mut client,
+            &mut layer,
             NOW + 20,
         )
         .expect("free again");

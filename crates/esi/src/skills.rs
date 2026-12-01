@@ -1,4 +1,5 @@
-//! A character's trained skill levels and NPC standings from ESI. Read on a click, never saved to disk.
+//! A character's trained skill levels and NPC standings from ESI. Read on a click; the layer caches
+//! the answers in `esi-http.json`.
 
 use std::collections::BTreeMap;
 
@@ -6,8 +7,8 @@ use mop_core::industry::TypeId;
 use serde_json::Value;
 
 use crate::character_data::{array, field};
-use crate::client::{Answer, Client, bad_data};
 use crate::error::EsiError;
+use crate::layer::{Answer, Layer, bad_data};
 use crate::token::AccessToken;
 
 /// The highest level a skill can have in EVE.
@@ -45,27 +46,27 @@ const STANDINGS_PATH: &str = "standings";
 
 /// The character's trained skill levels, read from ESI on each call.
 pub fn read_skills(
-    client: &mut Client<'_>,
+    layer: &mut Layer<'_>,
     now: i64,
     token: &AccessToken,
     character: u32,
 ) -> Result<CharacterSkills, EsiError> {
     let path = format!("/characters/{character}/{SKILLS_PATH}");
     let group = format!("{character}/{SKILLS_PATH}");
-    let answer = client.get_json(now, token, &path, &group)?;
+    let answer = layer.get(now, &path, Some(token), &group)?;
     parse_skills(&answer, &path)
 }
 
 /// The character's standings with agents, NPC corporations and factions, in ESI's order.
 pub fn read_standings(
-    client: &mut Client<'_>,
+    layer: &mut Layer<'_>,
     now: i64,
     token: &AccessToken,
     character: u32,
 ) -> Result<Vec<NpcStanding>, EsiError> {
     let path = format!("/characters/{character}/{STANDINGS_PATH}");
     let group = format!("{character}/{STANDINGS_PATH}");
-    let answer = client.get_json(now, token, &path, &group)?;
+    let answer = layer.get(now, &path, Some(token), &group)?;
     parse_standings(&answer, &path)
 }
 

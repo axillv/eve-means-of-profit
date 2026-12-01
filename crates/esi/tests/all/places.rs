@@ -8,9 +8,9 @@ mod tests {
 
     use mop_esi::auth::{Auth, TOKEN_URL};
     use mop_esi::characters::{Character, CharacterList, Login};
-    use mop_esi::client::BASE_URL;
     use mop_esi::error::EsiError;
     use mop_esi::http::{Http, HttpRequest, HttpResponse};
+    use mop_esi::layer::BASE_URL;
     use mop_esi::places::{
         FIRST_STRUCTURE_ID, NamingReport, StructureEntry, StructureNames, load_places,
         name_structures, place_label,

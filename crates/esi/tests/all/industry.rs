@@ -9,12 +9,12 @@ mod tests {
     use mop_core::industry::Activity;
     use mop_core::money::{Money, Rate};
     use mop_esi::character_data::Refreshed;
-    use mop_esi::client::BASE_URL;
     use mop_esi::error::EsiError;
     use mop_esi::http::{Http, HttpRequest, HttpResponse};
     use mop_esi::industry::{
         IndustryData, IndustryKind, load_industry, refresh_industry, save_industry,
     };
+    use mop_esi::layer::{BASE_URL, Layer};
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
@@ -81,8 +81,16 @@ mod tests {
         reply(200, headers, body)
     }
 
+    fn with_layer<T>(fake: &Fake, read: impl FnOnce(&mut Layer<'_>) -> T) -> T {
+        let dir = TempDir::new().expect("temp dir");
+        let mut layer = Layer::open(dir.path(), fake).expect("open layer");
+        read(&mut layer)
+    }
+
     fn refresh(data: &mut IndustryData, kind: IndustryKind, fake: &Fake, now: i64) -> Refreshed {
-        refresh_industry(data, kind, fake, now).expect("refresh")
+        with_layer(fake, |layer| {
+            refresh_industry(data, kind, layer, now).expect("refresh")
+        })
     }
 
     fn header<'r>(request: &'r HttpRequest, name: &str) -> Option<&'r str> {
@@ -264,8 +272,9 @@ mod tests {
         let mut data = held_systems();
         let before = data.clone();
         let fake = Fake::with(vec![ok(SYSTEMS_HEADERS, body)]);
-        let error =
-            refresh_industry(&mut data, IndustryKind::Systems, &fake, LATER).expect_err("refused");
+        let error = with_layer(&fake, |layer| {
+            refresh_industry(&mut data, IndustryKind::Systems, layer, LATER).expect_err("refused")
+        });
         assert_eq!(data, before);
         error
     }
@@ -274,8 +283,9 @@ mod tests {
         let mut data = held_prices();
         let before = data.clone();
         let fake = Fake::with(vec![ok(PRICES_HEADERS, body)]);
-        let error =
-            refresh_industry(&mut data, IndustryKind::Prices, &fake, LATER).expect_err("refused");
+        let error = with_layer(&fake, |layer| {
+            refresh_industry(&mut data, IndustryKind::Prices, layer, LATER).expect_err("refused")
+        });
         assert_eq!(data, before);
         error
     }
@@ -399,8 +409,11 @@ mod tests {
         let mut data = held_systems();
         let before = data.clone();
         let fake = Fake::with(vec![reply(429, &[("retry-after", "30")], "")]);
+        let error = with_layer(&fake, |layer| {
+            refresh_industry(&mut data, IndustryKind::Systems, layer, LATER)
+        });
         assert!(matches!(
-            refresh_industry(&mut data, IndustryKind::Systems, &fake, LATER),
+            error,
             Err(EsiError::RateLimited {
                 retry_after_seconds: 30
             })
@@ -413,10 +426,10 @@ mod tests {
         let mut data = held_systems();
         let before = data.clone();
         let fake = Fake::with(vec![reply(503, &[], "")]);
-        assert!(matches!(
-            refresh_industry(&mut data, IndustryKind::Systems, &fake, LATER),
-            Err(EsiError::Server(503))
-        ));
+        let error = with_layer(&fake, |layer| {
+            refresh_industry(&mut data, IndustryKind::Systems, layer, LATER)
+        });
+        assert!(matches!(error, Err(EsiError::Server(503))));
         assert_eq!(data, before);
     }
 

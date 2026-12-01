@@ -1,5 +1,6 @@
 //! A character's blueprints from ESI: originals and copies, their stacks, runs, material and time
-//! efficiency. Read on a click for the what-to-build feed, never saved to disk here.
+//! efficiency. Read on a click for the what-to-build feed; the layer caches the answers in
+//! `esi-http.json`.
 
 use std::collections::BTreeSet;
 
@@ -7,9 +8,9 @@ use mop_core::industry::TypeId;
 use mop_core::stock::{ItemId, LocationId};
 use serde_json::Value;
 
-use crate::character_data::{Fetched, array, fetched, page_count, signed, text, unsigned};
-use crate::client::{Client, bad_data};
+use crate::character_data::{Fetched, array, fetched, signed, text, unsigned};
 use crate::error::EsiError;
+use crate::layer::{Layer, bad_data};
 use crate::token::AccessToken;
 
 /// The most material efficiency a blueprint can have.
@@ -19,6 +20,8 @@ const MAX_TE: u8 = 20;
 /// What EVE sends as `runs` for an original.
 const ORIGINAL_RUNS: i64 = -1;
 const BLUEPRINTS_PATH: &str = "blueprints";
+/// A list claiming more pages than this is refused, so a bad header cannot start thousands of requests.
+const MAX_PAGES: u32 = 1_000;
 
 /// Whether a blueprint is an original or a copy, and how many runs a copy has left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +46,7 @@ pub struct OwnedBlueprint {
 
 /// The character's blueprints, read from ESI on each call.
 pub fn read_blueprints(
-    client: &mut Client<'_>,
+    layer: &mut Layer<'_>,
     token: &AccessToken,
     character: u32,
     now: i64,
@@ -52,14 +55,17 @@ pub fn read_blueprints(
     let group = format!("{character}/{BLUEPRINTS_PATH}");
     let mut run = 1;
     let (page_one, blueprints) = loop {
-        let page_one = client.get_json(now, token, &format!("{path}?page=1"), &group)?;
-        let pages = page_count(&page_one, &path)?;
-        let last_modified = page_one.http_date("last-modified", &path)?;
+        let mut pages = layer
+            .all_pages(now, &path, Some(token), &group, MAX_PAGES)?
+            .into_iter();
+        let Some(page_one) = pages.next() else {
+            return Err(bad_data(&path, "body", "no pages"));
+        };
+        let last_modified = page_one.headers.last_modified;
         let mut rows = array(&page_one.body, &path)?.clone();
         let mut changed = false;
-        for page in 2..=pages {
-            let answer = client.get_json(now, token, &format!("{path}?page={page}"), &group)?;
-            if answer.http_date("last-modified", &path)? != last_modified {
+        for answer in pages {
+            if answer.headers.last_modified != last_modified {
                 changed = true;
                 break;
             }
@@ -71,9 +77,10 @@ pub fn read_blueprints(
         if run == 2 {
             return Err(EsiError::Inconsistent { route: path });
         }
+        layer.forget(&path);
         run += 1;
     };
-    fetched(blueprints, &page_one, &path, now)
+    Ok(fetched(blueprints, &page_one, now))
 }
 
 fn parse_blueprints(rows: &[Value], route: &str) -> Result<Vec<OwnedBlueprint>, EsiError> {
@@ -174,8 +181,8 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
-    use crate::client::BASE_URL;
     use crate::http::{Http, HttpRequest, HttpResponse};
+    use crate::layer::BASE_URL;
 
     const CHARACTER: u32 = 90_000_001;
     const NOW: i64 = 1_792_404_100;
@@ -240,9 +247,10 @@ mod tests {
             replies: Arc::new(Mutex::new(replies.into())),
             calls: Arc::default(),
         };
-        let mut client = Client::new(&fake);
+        let dir = tempfile::tempdir().expect("dir");
+        let mut layer = Layer::open(dir.path(), &fake).expect("open layer");
         let token = AccessToken::new(SECRET);
-        let result = read_blueprints(&mut client, &token, CHARACTER, NOW);
+        let result = read_blueprints(&mut layer, &token, CHARACTER, NOW);
         (fake, result)
     }
 

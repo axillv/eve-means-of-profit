@@ -194,6 +194,13 @@ impl<'a> Layer<'a> {
         answer
     }
 
+    /// Forgets a stored path and every page stored under it (`path?page=N`, `path&page=N`), so the
+    /// next read asks ESI. Writes nothing itself; the next request saves the state.
+    pub fn forget(&mut self, path: &str) {
+        self.state.entries.retain(|key, _| !paged_under(key, path));
+        self.dirty = true;
+    }
+
     /// Pauses, then a fresh cache entry, then one request. Does not write the state file.
     fn read(
         &mut self,
@@ -463,6 +470,19 @@ fn page_path(path: &str, page: u32) -> String {
     } else {
         format!("{path}?page={page}")
     }
+}
+
+/// Whether `key` is `path` itself or one of its stored pages.
+fn paged_under(key: &str, path: &str) -> bool {
+    if key == path {
+        return true;
+    }
+    let Some(rest) = key.strip_prefix(path) else {
+        return false;
+    };
+    rest.strip_prefix("?page=")
+        .or_else(|| rest.strip_prefix("&page="))
+        .is_some_and(|page| page.parse::<u32>().is_ok())
 }
 
 fn header_of<'h>(headers: &'h [(String, String)], name: &str) -> Option<&'h str> {
@@ -825,5 +845,62 @@ mod tests {
         let state: Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(state["entries"]["/stored"]["body"], r#"{"n":1}"#);
         assert!(!dir.path().join("esi-http.json.tmp").exists());
+    }
+
+    #[test]
+    fn a_forgotten_path_asks_again() {
+        let dir = tempfile::tempdir().expect("dir");
+        let expires = http_date(NOW + 300);
+        let later = http_date(NOW + 600);
+        let http = fake(vec![
+            reply(
+                200,
+                &[("etag", "\"v1\""), ("expires", &expires)],
+                r#"{"body":"A"}"#,
+            ),
+            reply(
+                200,
+                &[("etag", "\"p2\""), ("expires", &expires)],
+                r#"{"body":"P2"}"#,
+            ),
+            reply(
+                200,
+                &[("etag", "\"v2\""), ("expires", &later)],
+                r#"{"body":"B"}"#,
+            ),
+            reply(200, &[], r#"{"body":"Q2"}"#),
+        ]);
+        let mut layer = Layer::open(dir.path(), &http).expect("open");
+        let route = "/characters/90000001/assets";
+        let page_two = "/characters/90000001/assets?page=2";
+
+        layer.get(NOW, route, None, "assets").expect("first");
+        layer.get(NOW, page_two, None, "assets").expect("page two");
+        assert_eq!(locked(&http.calls).len(), 2);
+
+        let cached = layer
+            .get(NOW + 1, page_two, None, "assets")
+            .expect("cached page");
+        assert!(cached.from_cache);
+        assert_eq!(locked(&http.calls).len(), 2);
+
+        layer.forget(route);
+        let third = layer.get(NOW + 1, route, None, "assets").expect("third");
+        let calls = locked(&http.calls);
+        assert_eq!(calls.len(), 3);
+        assert!(
+            !calls[2]
+                .headers
+                .iter()
+                .any(|(name, _)| name == "If-None-Match")
+        );
+        assert_eq!(third.body, serde_json::json!({"body":"B"}));
+        drop(calls);
+
+        let fourth = layer
+            .get(NOW + 1, page_two, None, "assets")
+            .expect("fourth");
+        assert_eq!(fourth.body, serde_json::json!({"body":"Q2"}));
+        assert_eq!(locked(&http.calls).len(), 4);
     }
 }

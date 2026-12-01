@@ -5,11 +5,12 @@ mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-    use mop_esi::client::{BASE_URL, Client};
     use mop_esi::error::EsiError;
     use mop_esi::http::{Http, HttpRequest, HttpResponse};
+    use mop_esi::layer::{BASE_URL, Layer};
     use mop_esi::skills::{NpcStanding, StandingFrom, read_skills, read_standings};
     use mop_esi::token::AccessToken;
+    use tempfile::TempDir;
 
     const CHARACTER: u32 = 90_000_001;
     const NOW: i64 = 1_792_404_100;
@@ -59,16 +60,22 @@ mod tests {
         AccessToken::new(SECRET)
     }
 
+    fn with_layer<T>(fake: &Fake, read: impl FnOnce(&mut Layer<'_>) -> T) -> T {
+        let dir = TempDir::new().expect("temp dir");
+        let mut layer = Layer::open(dir.path(), fake).expect("open layer");
+        read(&mut layer)
+    }
+
     fn skills_of(body: &str) -> Result<mop_esi::skills::CharacterSkills, EsiError> {
         let fake = fake_with(vec![reply(200, &[], body)]);
-        let mut client = Client::new(&fake);
-        read_skills(&mut client, NOW, &token(), CHARACTER)
+        with_layer(&fake, |layer| read_skills(layer, NOW, &token(), CHARACTER))
     }
 
     fn standings_of(body: &str) -> Result<Vec<NpcStanding>, EsiError> {
         let fake = fake_with(vec![reply(200, &[], body)]);
-        let mut client = Client::new(&fake);
-        read_standings(&mut client, NOW, &token(), CHARACTER)
+        with_layer(&fake, |layer| {
+            read_standings(layer, NOW, &token(), CHARACTER)
+        })
     }
 
     fn bad_field(result: Result<impl std::fmt::Debug, EsiError>) -> &'static str {
@@ -94,8 +101,9 @@ mod tests {
     #[test]
     fn skills_are_read_at_active_levels_with_the_bearer_token() {
         let fake = fake_with(vec![reply(200, &[], SKILLS)]);
-        let mut client = Client::new(&fake);
-        let skills = read_skills(&mut client, NOW, &token(), CHARACTER).expect("skills");
+        let dir = TempDir::new().expect("temp dir");
+        let mut layer = Layer::open(dir.path(), &fake).expect("open layer");
+        let skills = read_skills(&mut layer, NOW, &token(), CHARACTER).expect("skills");
         let expected: BTreeMap<u32, u8> = [(3446, 5), (11453, 4), (16622, 4), (23121, 3)]
             .into_iter()
             .collect();
@@ -178,8 +186,9 @@ mod tests {
     #[test]
     fn a_403_is_forbidden_for_the_route() {
         let fake = fake_with(vec![reply(403, &[], "{}")]);
-        let mut client = Client::new(&fake);
-        let result = read_standings(&mut client, NOW, &token(), CHARACTER);
+        let dir = TempDir::new().expect("temp dir");
+        let mut layer = Layer::open(dir.path(), &fake).expect("open layer");
+        let result = read_standings(&mut layer, NOW, &token(), CHARACTER);
         assert!(matches!(
             result,
             Err(EsiError::Forbidden { route }) if route == "/characters/90000001/standings"
@@ -189,8 +198,9 @@ mod tests {
     #[test]
     fn a_429_gives_rate_limited_with_retry_after() {
         let fake = fake_with(vec![reply(429, &[("retry-after", "30")], "{}")]);
-        let mut client = Client::new(&fake);
-        let result = read_skills(&mut client, NOW, &token(), CHARACTER);
+        let dir = TempDir::new().expect("temp dir");
+        let mut layer = Layer::open(dir.path(), &fake).expect("open layer");
+        let result = read_skills(&mut layer, NOW, &token(), CHARACTER);
         assert!(matches!(
             result,
             Err(EsiError::RateLimited {

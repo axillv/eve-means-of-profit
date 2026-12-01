@@ -13,9 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::character_data::{Fetched, Refreshed, fetched};
-use crate::client::{Client, bad_data};
 use crate::error::EsiError;
-use crate::http::Http;
+use crate::layer::{Layer, bad_data};
 use crate::saved::with_data;
 use crate::secrets::write_atomic;
 
@@ -61,23 +60,22 @@ pub struct IndustryData {
 pub fn refresh_industry(
     data: &mut IndustryData,
     kind: IndustryKind,
-    http: &dyn Http,
+    layer: &mut Layer<'_>,
     now: i64,
 ) -> Result<Refreshed, EsiError> {
     if let Some(until) = next_refresh_held(data, kind)?.filter(|until| now < *until) {
         return Ok(Refreshed::NotYet { until });
     }
-    let mut client = Client::new(http);
     match kind {
         IndustryKind::Systems => {
-            let answer = client.get_public_json(now, SYSTEMS_PATH, "public/systems")?;
+            let answer = layer.get(now, SYSTEMS_PATH, None, "public/systems")?;
             let systems = systems_of(&answer.body)?;
-            data.systems = Some(fetched(systems, &answer, SYSTEMS_PATH, now)?);
+            data.systems = Some(fetched(systems, &answer, now));
         }
         IndustryKind::Prices => {
-            let answer = client.get_public_json(now, PRICES_PATH, "public/prices")?;
+            let answer = layer.get(now, PRICES_PATH, None, "public/prices")?;
             let prices = prices_of(&answer.body)?;
-            data.prices = Some(fetched(prices, &answer, PRICES_PATH, now)?);
+            data.prices = Some(fetched(prices, &answer, now));
         }
     }
     Ok(Refreshed::Fetched)
