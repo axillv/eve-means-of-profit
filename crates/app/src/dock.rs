@@ -1227,7 +1227,10 @@ mod tests {
             Stroke::new(1.0, theme.line),
             "the card has a one point outline"
         );
-        assert_eq!(drawn.tab.tab_body.corner_radius, CornerRadius::same(12));
+        assert_eq!(
+            drawn.tab.tab_body.corner_radius,
+            CornerRadius::same(theme.radius)
+        );
         assert_eq!(drawn.tab.tab_body.inner_margin, Margin::ZERO);
         assert_eq!(drawn.separator.width, 10.0);
         assert_eq!(

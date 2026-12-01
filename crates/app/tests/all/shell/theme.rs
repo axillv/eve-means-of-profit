@@ -10,7 +10,9 @@ fn the_colour_tokens_meet_the_contrast_values_of_the_design_note() {
     assert_eq!(ratio(style.mute, style.bg), "5.54");
     assert_eq!(ratio(style.mute, style.row), "4.73");
     assert_eq!(ratio(style.on_accent, style.accent), "7.96");
-    assert_eq!(ratio(style.stale, style.bg), "5.78");
+    assert_eq!(ratio(style.stale, style.bg), "6.14");
+    assert_eq!(ratio(style.stale, style.panel), "5.73");
+    assert_eq!(ratio(style.tick, style.panel), "3.41");
     assert_eq!(ratio(style.pos, style.bg), "7.03");
     assert_eq!(ratio(style.neg, style.bg), "5.43");
     assert_eq!(ratio(style.row, style.line), "1.16");

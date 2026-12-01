@@ -3,13 +3,24 @@
 //! [`Style::apply`] maps the tokens onto egui's visuals. [`Style::row_fill`] gives the background
 //! of one table row. [`contrast`] is the WCAG ratio the design note's tests check.
 
+use std::sync::Arc;
+
 use egui::{
-    Color32, Context, CornerRadius, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Theme,
-    Visuals, vec2,
+    Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke,
+    TextStyle, Theme, Visuals, vec2,
 };
 
 /// The name of the text style for big numbers.
 pub const BIG: &str = "Big";
+
+/// The name of the family of the bundled semibold face.
+pub const SEMIBOLD: &str = "Semibold";
+
+/// The key of the bundled regular face in egui's font data.
+const OPEN_SANS: &str = "open_sans_regular";
+
+/// The key of the bundled semibold face in egui's font data.
+const OPEN_SANS_SEMIBOLD: &str = "open_sans_semibold";
 
 /// The sizes the widgets lay pages out with, in points.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,6 +70,8 @@ pub struct Style {
     pub radius: u8,
     /// Corner radius of controls.
     pub control_radius: u8,
+    /// Corner radius of item icons and checkboxes.
+    pub icon_radius: u8,
     /// Width of the page rail, in points.
     pub rail_width: f32,
     /// Width of the rail in icons-only mode, in points.
@@ -67,9 +80,25 @@ pub struct Style {
     pub sizes: Sizes,
 }
 
-/// The default fonts plus Phosphor Regular as a fallback for icons.
+/// The bundled Open Sans faces, plus Phosphor Regular as a fallback for icons.
 pub fn fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        OPEN_SANS.into(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../assets/fonts/OpenSans-Regular.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        OPEN_SANS_SEMIBOLD.into(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../assets/fonts/OpenSans-Semibold.ttf"
+        ))),
+    );
+    // The bundled regular face leads the text; the default face stays right behind it.
+    if let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional) {
+        proportional.insert(0, OPEN_SANS.into());
+    }
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     // egui-phosphor inserts the icons second, ahead of the emoji fallbacks; as a fallback they
     // belong last, so the text and emoji fonts win for anything they cover.
@@ -79,6 +108,16 @@ pub fn fonts() -> FontDefinitions {
         let icons = proportional.remove(at);
         proportional.push(icons);
     }
+    fonts.families.insert(
+        FontFamily::Name(SEMIBOLD.into()),
+        vec![
+            OPEN_SANS_SEMIBOLD.into(),
+            "Ubuntu-Light".into(),
+            "NotoEmoji-Regular".into(),
+            "emoji-icon-font".into(),
+            "phosphor".into(),
+        ],
+    );
     fonts
 }
 
@@ -90,17 +129,18 @@ impl Style {
             panel: Color32::from_rgb(0x1a, 0x1b, 0x1e),
             row: Color32::from_rgb(0x21, 0x23, 0x27),
             line: Color32::from_rgb(0x2c, 0x2e, 0x33),
-            tick: Color32::from_rgb(0x45, 0x48, 0x50),
+            tick: Color32::from_rgb(0x6a, 0x6f, 0x78),
             sel: Color32::from_rgb(0x2a, 0x24, 0x18),
             text: Color32::from_rgb(0xd2, 0xd0, 0xcb),
             mute: Color32::from_rgb(0x8d, 0x8d, 0x8a),
             accent: Color32::from_rgb(0xd6, 0xa2, 0x4a),
             on_accent: Color32::from_rgb(0x1a, 0x14, 0x05),
-            stale: Color32::from_rgb(0xb0, 0x8a, 0x4a),
+            stale: Color32::from_rgb(0xe8, 0x74, 0x3b),
             pos: Color32::from_rgb(0x86, 0xa9, 0x82),
             neg: Color32::from_rgb(0xc4, 0x77, 0x68),
-            radius: 12,
-            control_radius: 8,
+            radius: 3,
+            control_radius: 3,
+            icon_radius: 2,
             rail_width: 172.0,
             rail_narrow: 48.0,
             sizes: Sizes {
@@ -174,11 +214,11 @@ impl Style {
             ),
             (
                 TextStyle::Heading,
-                FontId::new(20.0, FontFamily::Proportional),
+                FontId::new(20.0, FontFamily::Name(SEMIBOLD.into())),
             ),
             (
                 TextStyle::Name(BIG.into()),
-                FontId::new(32.0, FontFamily::Proportional),
+                FontId::new(32.0, FontFamily::Name(SEMIBOLD.into())),
             ),
         ]
         .into();
@@ -229,17 +269,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_icons_are_one_extra_fallback_font() {
+    fn the_bundled_faces_lead_the_families() {
         let fonts = fonts();
         let default = FontDefinitions::default();
-        assert_eq!(fonts.font_data.len(), default.font_data.len() + 1);
-        let icon = fonts
-            .font_data
-            .keys()
-            .find(|name| !default.font_data.contains_key(*name))
-            .expect("the icon font is the one new entry");
         let proportional = &fonts.families[&FontFamily::Proportional];
-        assert_eq!(proportional.last(), Some(icon));
+        assert_eq!(proportional.first().map(String::as_str), Some(OPEN_SANS));
+        assert_eq!(proportional.last().map(String::as_str), Some("phosphor"));
+        assert_eq!(
+            fonts.families[&FontFamily::Monospace],
+            default.families[&FontFamily::Monospace]
+        );
+        let semibold = &fonts.families[&FontFamily::Name(SEMIBOLD.into())];
+        assert_eq!(
+            semibold.first().map(String::as_str),
+            Some(OPEN_SANS_SEMIBOLD)
+        );
+    }
+
+    #[test]
+    fn the_t0_tokens_and_corners() {
+        let style = Style::eve_dense();
+        assert_eq!(style.radius, 3);
+        assert_eq!(style.control_radius, 3);
+        assert_eq!(style.icon_radius, 2);
+        assert_eq!(style.tick, Color32::from_rgb(0x6a, 0x6f, 0x78));
+        assert_eq!(style.stale, Color32::from_rgb(0xe8, 0x74, 0x3b));
+        assert_eq!(style.accent, Color32::from_rgb(0xd6, 0xa2, 0x4a));
+        let ctx = Context::default();
+        style.apply(&ctx);
+        let widgets = &ctx.global_style().visuals.widgets;
+        assert_eq!(widgets.noninteractive.corner_radius, CornerRadius::same(3));
+        assert_eq!(widgets.inactive.corner_radius, CornerRadius::same(3));
+        assert_eq!(widgets.hovered.corner_radius, CornerRadius::same(3));
+        assert_eq!(widgets.active.corner_radius, CornerRadius::same(3));
+    }
+
+    #[test]
+    fn heading_and_the_big_number_use_semibold() {
+        let ctx = Context::default();
+        Style::eve_dense().apply(&ctx);
+        let styles = &ctx.global_style().text_styles;
+        let semibold = FontFamily::Name(SEMIBOLD.into());
+        assert_eq!(styles[&TextStyle::Heading].family, semibold);
+        assert_eq!(styles[&TextStyle::Name(BIG.into())].family, semibold);
+        assert_eq!(styles[&TextStyle::Small].family, FontFamily::Proportional);
+        assert_eq!(styles[&TextStyle::Body].family, FontFamily::Proportional);
+        assert_eq!(styles[&TextStyle::Button].family, FontFamily::Proportional);
     }
 
     #[test]
@@ -275,7 +350,7 @@ mod tests {
                 rail_icon: 18.0,
             }
         );
-        assert_eq!(style.tick, Color32::from_rgb(0x45, 0x48, 0x50));
+        assert_eq!(style.tick, Color32::from_rgb(0x6a, 0x6f, 0x78));
         assert_eq!(style.rail_width, 172.0);
     }
 }
