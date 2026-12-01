@@ -8,6 +8,7 @@
 mod assets;
 mod build;
 mod login;
+mod markets;
 mod net_worth;
 mod rail;
 mod today;

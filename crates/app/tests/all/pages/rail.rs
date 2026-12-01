@@ -329,11 +329,17 @@ fn clicking_markets_shows_the_header_and_both_cards() {
     for text in [
         "Your setup",
         "Trade routes",
-        "Your stations, cargo, budget and fees will show here; not built yet.",
-        "What to buy and haul, and the profit on each, will show here; not built yet.",
+        eve_means_of_profit::markets::EMPTY_ROUTES,
     ] {
         assert!(shown(&harness, text), "{text:?} is shown");
     }
+    assert!(
+        !shown(
+            &harness,
+            "Your stations, cargo, budget and fees will show here; not built yet."
+        ),
+        "the old setup note is gone"
+    );
     assert!(
         !shown(&harness, "Item prices"),
         "no prices table on this page"
@@ -367,7 +373,7 @@ fn the_panels_menu_lists_both_cards() {
 }
 
 /// A Markets harness at the snapshot's size, with the same start-up as `start`.
-fn markets_harness(env: &Env) -> Harness<'static, App> {
+pub(super) fn markets_harness(env: &Env) -> Harness<'static, App> {
     let config = AppConfig {
         data_dir: env.data.clone(),
         cache_dir: env.cache.clone(),
