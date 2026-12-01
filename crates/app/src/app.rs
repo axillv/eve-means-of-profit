@@ -6,6 +6,7 @@
 
 pub mod assets;
 pub mod build;
+pub mod card_page;
 pub mod characters;
 pub mod claims;
 pub mod dock;
