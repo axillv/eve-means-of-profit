@@ -121,8 +121,9 @@ pub struct StationRef {
 }
 
 /// Whether `order` can be filled by someone at `station`. A sell order serves only its own station; a
-/// buy order serves as far as its range reaches. `book_region` is the region the book was fetched
-/// for, which ESI's orders do not name, and `jumps` gives the jump distance between two systems.
+/// buy order serves as far as its range reaches, never past its own region. `book_region` is the
+/// region the book was fetched for, which ESI's orders do not name, and `jumps` gives the jump
+/// distance between two systems.
 pub fn serves(
     order: &Order,
     station: StationRef,
@@ -136,7 +137,10 @@ pub fn serves(
         Range::Station => order.location_id == station.id,
         Range::SolarSystem => order.system_id == station.system,
         Range::Region => book_region == station.region,
-        Range::Jumps(max) => jumps(order.system_id, station.system).is_some_and(|d| d <= max),
+        Range::Jumps(max) => {
+            book_region == station.region
+                && jumps(order.system_id, station.system).is_some_and(|d| d <= max)
+        }
     }
 }
 

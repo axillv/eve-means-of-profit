@@ -131,6 +131,8 @@ mod tests {
         assert!(serves(&jumps, station, DOMAIN, |_, _| Some(5)));
         assert!(!serves(&jumps, station, DOMAIN, |_, _| Some(6)));
         assert!(!serves(&jumps, station, DOMAIN, nowhere));
+        // A jump range never reaches past the order's own region.
+        assert!(!serves(&jumps, station, 10_000_002, |_, _| Some(1)));
     }
 
     #[test]
