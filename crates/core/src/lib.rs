@@ -21,5 +21,6 @@ pub mod profit;
 pub mod reserve;
 pub mod stock;
 pub mod stockpile;
+pub mod trade_route;
 pub mod user_agent;
 pub mod volume;

@@ -37,6 +37,7 @@ mod tests {
         RateCard {
             per_m3: Some(isk(850)),
             per_jump: None,
+            per_contract: None,
             collateral: Some(Rate::from_ppm(5_000)),
             minimum: Some(isk(5_000_000)),
             max_m3: Some(Volume::from_ten_thousandths(360_000 * 10_000)),

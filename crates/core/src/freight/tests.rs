@@ -275,6 +275,29 @@ fn jumps_are_charged_per_contract() {
 }
 
 #[test]
+fn a_contract_charge_is_added_once_per_contract() {
+    let card = RateCard {
+        per_m3: Some(isk("1000")),
+        per_contract: Some(isk("5000")),
+        max_m3: Some(m3("30000")),
+        ..RateCard::default()
+    };
+    let cargo = [line(34, 3_200_000, "0.01", "4")];
+    let quoted = quote(&card, 0, &cargo, Packing::FillOnly).unwrap();
+    assert_eq!(
+        quoted.contracts[0].charge,
+        isk("30005000"),
+        "first contract: per m³ plus one contract charge"
+    );
+    assert_eq!(
+        quoted.contracts[1].charge,
+        isk("2005000"),
+        "second contract: per m³ plus one contract charge"
+    );
+    assert_eq!(quoted.total, isk("32010000"));
+}
+
+#[test]
 fn a_single_contract_under_the_minimum_pays_the_minimum() {
     let card = RateCard {
         per_m3: Some(isk("1000")),
@@ -295,6 +318,20 @@ fn a_single_contract_under_the_minimum_pays_the_minimum() {
     let (fill_only, top_up) = both_packings(&card, 0, &cargo);
     assert_eq!(fill_only, expected);
     assert_eq!(top_up, expected);
+}
+
+#[test]
+fn a_contract_charge_counts_towards_the_minimum() {
+    let card = RateCard {
+        per_m3: Some(isk("1000")),
+        per_contract: Some(isk("5000")),
+        minimum: Some(isk("8000")),
+        ..RateCard::default()
+    };
+    let cargo = [line(34, 600, "0.01", "4")];
+    let quoted = quote(&card, 0, &cargo, Packing::TopUp).unwrap();
+    assert_eq!(quoted.total, isk("11000"));
+    assert!(!quoted.contracts[0].pays_minimum);
 }
 
 #[test]
@@ -353,6 +390,14 @@ fn negative_rates_and_limits_are_refused() {
     };
     assert_eq!(
         quote(&negative_price, 0, &cargo, Packing::TopUp),
+        Err(FreightError::NegativeRate)
+    );
+    let negative_contract = RateCard {
+        per_contract: Some(isk("-0.0001")),
+        ..RateCard::default()
+    };
+    assert_eq!(
+        quote(&negative_contract, 0, &cargo, Packing::TopUp),
         Err(FreightError::NegativeRate)
     );
     let negative_limit = RateCard {

@@ -59,6 +59,7 @@ fn alliance_stores_its_rate_card_and_shows_the_map_jumps_until_overridden() {
         RateCard {
             per_m3: Some(Money::from_ten_thousandths(8_500_000)),
             per_jump: None,
+            per_contract: None,
             collateral: Some(Rate::from_ppm(5_000)),
             minimum: Some(Money::from_ten_thousandths(50_000_000_000)),
             max_m3: Some(Volume::from_ten_thousandths(3_600_000_000)),

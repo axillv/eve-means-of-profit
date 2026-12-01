@@ -78,6 +78,7 @@ fn service_from_raw(raw: RawService) -> Result<ServiceRow> {
     let card = RateCard {
         per_m3: per_m3.map(Money::from_ten_thousandths),
         per_jump: per_jump.map(Money::from_ten_thousandths),
+        per_contract: None,
         collateral: raw
             .collateral_ppm
             .map(|ppm| from_stored(ppm, TABLE, id, "collateral_ppm").map(Rate::from_ppm))

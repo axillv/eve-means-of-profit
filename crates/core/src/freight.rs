@@ -19,6 +19,8 @@ pub struct RateCard {
     pub per_m3: Option<Money>,
     /// Charge per jump.
     pub per_jump: Option<Money>,
+    /// Charge for each contract.
+    pub per_contract: Option<Money>,
     /// Share of the contract's value that is charged.
     pub collateral: Option<Rate>,
     /// Least a contract is charged.
@@ -127,6 +129,7 @@ fn check_rate_card(card: &RateCard) -> Result<(), FreightError> {
     let negative_money = [
         card.per_m3,
         card.per_jump,
+        card.per_contract,
         card.minimum,
         card.max_collateral,
     ]
@@ -485,7 +488,7 @@ fn build_contract(card: &RateCard, jumps: u32, load: &Load) -> Result<Contract, 
     })
 }
 
-/// The charge before the minimum: per m³, per jump and collateral, each part rounded on its own.
+/// The charge before the minimum: per contract, per m³, per jump and collateral, each rounded on its own.
 fn linear_charge(
     card: &RateCard,
     jumps: u32,
@@ -501,7 +504,7 @@ fn linear_charge(
     parts
         .into_iter()
         .flatten()
-        .try_fold(Money::ZERO, |sum, part| {
+        .try_fold(card.per_contract.unwrap_or(Money::ZERO), |sum, part| {
             let part = part.ok_or(FreightError::Overflow)?;
             sum.checked_add(part).ok_or(FreightError::Overflow)
         })

@@ -534,6 +534,7 @@ mod tests {
                 freight: Some(RateCard {
                     per_m3: Some(isk("100")),
                     per_jump: Some(isk("1000")),
+                    per_contract: None,
                     collateral: Some(Rate::from_ppm(10_000)),
                     minimum: Some(isk("5000000")),
                     max_m3: None,

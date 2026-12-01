@@ -700,6 +700,7 @@ fn values(numbers: &Numbers, route_kind: RouteKind) -> Option<ServiceValues> {
         card: RateCard {
             per_m3: *per_m3,
             per_jump: *per_jump,
+            per_contract: None,
             collateral: *collateral,
             minimum: *minimum,
             max_m3: *max_m3,
