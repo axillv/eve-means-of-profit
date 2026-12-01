@@ -10,6 +10,7 @@ use mop_core::money::Rate;
 use mop_core::profit::SellMode;
 use mop_core::trade_route::{self, RouteInput};
 use mop_core::volume::Volume;
+use mop_sde::RouteKind;
 use mop_sde::Sde;
 use mop_sde::map::StarMap;
 use mop_store::FeeSettings;
@@ -74,10 +75,6 @@ impl Resolved {
             .as_ref()
             .map(|freight| freight.name.as_str())
             .or(self.unusable_service.as_deref())
-    }
-
-    pub(super) fn freight_has_no_jumps(&self) -> bool {
-        self.unusable_service.is_some()
     }
 }
 
@@ -229,6 +226,34 @@ fn station_system(sde: &Sde, station: i64) -> Option<u32> {
     sde.station(station).ok()?.map(|station| station.system_id)
 }
 
+/// The shortest gate route between the two stations of the setup, when the game data has one.
+pub(super) fn route_jumps(setup: &TradeRouteSetup, cx: &Shared) -> Option<u32> {
+    let sde = cx.sde.as_ref()?;
+    let from = station_system(sde, setup.from_station)?;
+    let to = station_system(sde, setup.to_station)?;
+    let star: StarMap = sde.star_map().ok()?;
+    star.jumps(from, to, RouteKind::Shortest).ok().flatten()
+}
+
+/// A side count: `21.0 k` for 21,000 and `3.2 M` for 3,200,000, exact counts below 10,000.
+pub(super) fn short_count(value: u64) -> String {
+    if value >= 1_000_000 {
+        format!("{}.{} M", value / 1_000_000, (value / 100_000) % 10)
+    } else if value >= 10_000 {
+        format!("{}.{} k", value / 1_000, (value / 100) % 10)
+    } else {
+        grouped(value)
+    }
+}
+
+/// The units listed on a book's side of the trade.
+fn listed(orders: &[trade_route::Order]) -> u64 {
+    orders
+        .iter()
+        .try_fold(0_u64, |sum, order| sum.checked_add(order.units))
+        .unwrap_or(u64::MAX)
+}
+
 fn sell_mode(stored: StoredSellMode, fees: &FeeSettings) -> SellMode {
     match stored {
         StoredSellMode::BuyOrders => SellMode::BuyOrders,
@@ -237,8 +262,9 @@ fn sell_mode(stored: StoredSellMode, fees: &FeeSettings) -> SellMode {
     }
 }
 
-/// One table row per book that still makes a profit, ordered by profit per m³.
-pub(super) fn rows(ui: &Ui, cx: &mut Shared, books: &[Book], tax: Rate) -> Vec<Row> {
+/// One table row per book that still makes a profit, ordered by profit per m³, with the type id
+/// of each row's icon in the same order.
+pub(super) fn rows(ui: &Ui, cx: &mut Shared, books: &[Book], tax: Rate) -> (Vec<Row>, Vec<u32>) {
     let resolved = resolve(ui, cx);
     let now = (cx.clock)();
     let mut found: Vec<_> = books
@@ -271,7 +297,8 @@ pub(super) fn rows(ui: &Ui, cx: &mut Shared, books: &[Book], tax: Rate) -> Vec<R
             .cmp(&left.1.profit_per_m3)
             .then_with(|| left.0.type_id.cmp(&right.0.type_id))
     });
-    found
+    let icons = found.iter().map(|(book, _)| book.type_id).collect();
+    let rows = found
         .into_iter()
         .enumerate()
         .map(|(key, (book, result))| Row {
@@ -279,33 +306,39 @@ pub(super) fn rows(ui: &Ui, cx: &mut Shared, books: &[Book], tax: Rate) -> Vec<R
             depth: 0,
             cells: vec![
                 Cell::text(type_name(book.type_id, cx.sde.as_ref(), &mut cx.notices)),
-                Cell::money(result.avg_buy),
-                Cell::money(result.avg_sell),
+                Cell {
+                    note: Some(short_count(listed(&book.sell))),
+                    ..Cell::money(result.avg_buy)
+                },
+                Cell {
+                    note: Some(book.sold_a_day.map_or_else(
+                        || "—/day".to_owned(),
+                        |sold| format!("{}/day", short_count(sold)),
+                    )),
+                    ..Cell::money(result.avg_sell)
+                },
                 Cell::money(result.net_per_unit),
                 Cell::money(result.profit_per_m3),
-                Cell::int(
-                    i128::from(result.units),
-                    format!(
-                        "{} · {}",
-                        grouped(result.units),
-                        result.run_profit.format_isk()
-                    ),
-                ),
+                Cell {
+                    lead: Some(grouped(result.units)),
+                    ..Cell::money(result.run_profit)
+                },
                 risk(book, now),
             ],
         })
-        .collect()
+        .collect();
+    (rows, icons)
 }
 
 /// Competing orders need the source buy and destination sell books, which a `Book` does not hold.
 fn risk(book: &Book, now: i64) -> Cell {
-    match book.sold_a_day {
-        Some(sold) => Cell::text(format!(
-            "{} · {} · —",
-            grouped(sold),
+    let bids = book.sold_a_day.map_or_else(|| "—".to_owned(), grouped);
+    Cell {
+        lead: Some(format!(
+            "{bids} bids · {}",
             age_label(now.checked_sub(book.fetched_at))
         )),
-        None => Cell::missing(),
+        ..Cell::text(String::new())
     }
 }
 
@@ -336,6 +369,17 @@ mod tests {
             ],
             buy: vec![order("5.05", 200_000)],
         }
+    }
+
+    #[test]
+    fn side_counts_shorten_only_past_ten_thousand() {
+        assert_eq!(short_count(999), "999");
+        assert_eq!(short_count(9_999), "9,999");
+        assert_eq!(short_count(10_000), "10.0 k");
+        assert_eq!(short_count(21_000), "21.0 k");
+        assert_eq!(short_count(999_999), "999.9 k");
+        assert_eq!(short_count(1_000_000), "1.0 M");
+        assert_eq!(short_count(3_200_000), "3.2 M");
     }
 
     #[test]

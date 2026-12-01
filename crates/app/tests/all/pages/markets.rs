@@ -122,14 +122,16 @@ fn the_owner_example_and_a_second_item_are_sorted() {
         "Tritanium",
         "Pyerite",
         "140,000 · 13,975.00",
-        "12,000 · 0s · —",
+        "12,000 bids · 0s",
+        "2 items make a profit",
         "Item",
-        "Buy at",
-        "Sell at",
+        "Buy at Jita 4-4",
+        "Sell at Amarr VIII",
         "Net/unit",
         "ISK/m³",
-        "Run",
+        "Run: units · ISK",
         "Risk",
+        "sorted by profit per m³",
     ] {
         assert!(shown(&harness, text), "{text:?} is shown");
     }
@@ -140,7 +142,7 @@ fn the_owner_example_and_a_second_item_are_sorted() {
         "the higher profit per m³ row comes first"
     );
     let risk = harness
-        .query_all_by_label("12,000 · 0s · —")
+        .query_all_by_label("12,000 bids · 0s")
         .next()
         .expect("the risk cell")
         .rect();
@@ -173,14 +175,33 @@ fn default_chips_are_dashed() {
     let mut harness = rail::markets_harness(&env);
     loaded(&mut harness);
     rail(&mut harness, "Markets");
-    assert!(shown(&harness, "assumed, click to set"));
+    assert!(!shown(&harness, "assumed, click to set"));
+    assert_eq!(
+        harness.query_all_by_label("assumed").count(),
+        3,
+        "the assumed cargo, budget and taxes chips say so"
+    );
+    let tip = crate::ui::hover(&mut harness, "Jita 4-4");
+    assert!(
+        tip.iter().any(|text| text == JITA_4_4),
+        "the chip's hover shows the full station name: {tip:?}"
+    );
     for chip in [
-        JITA_4_4,
-        AMARR_VIII,
-        "no budget limit",
+        "From",
+        "Jita 4-4",
+        "To",
+        "Amarr VIII",
+        "Cargo",
+        "62,500 m³",
+        "Budget",
+        "no limit",
+        "Sell",
         "into buy orders",
+        "Margin",
         "any profit",
+        "Taxes",
         "7.5% sales · 3% broker",
+        "Freight",
         "I fly it myself",
     ] {
         assert!(shown(&harness, chip), "{chip:?} is a chip");
@@ -237,7 +258,7 @@ fn a_service_without_jumps_stays_named_and_noticed() {
     }
     rail(&mut harness, "Markets");
     harness.run_steps(2);
-    assert!(shown(&harness, "Courier freight · jumps unknown"));
+    assert!(shown(&harness, "Courier"));
     assert_eq!(
         notices(&mut harness)
             .iter()

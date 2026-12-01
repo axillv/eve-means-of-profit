@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
 
 use egui::epaint::PathStroke;
+use egui::text::{LayoutJob, TextFormat};
 use egui::{
     Align, Color32, CornerRadius, Id, Label, Layout, Pos2, Rect, RichText, ScrollArea, Sense,
     Shape, TextStyle, TextWrapMode, Ui, UiBuilder, WidgetInfo, WidgetText, WidgetType, pos2, vec2,
@@ -586,6 +587,7 @@ struct Look<'a> {
     collapsed: &'a BTreeSet<u64>,
     changed: &'a BTreeSet<(u64, usize)>,
     icons: Option<Icon<'a>>,
+    no_arrows: bool,
 }
 
 /// A table of `rows` under `columns`. Pass the same `id` every frame: the sort and the folds are kept under it.
@@ -596,6 +598,7 @@ pub struct Table<'a> {
     selected: Option<u64>,
     fit_rows: Option<usize>,
     icons: Option<Icon<'a>>,
+    no_arrows: bool,
     start_folded: BTreeSet<u64>,
     start_sort: Option<(usize, Direction)>,
     expanded: bool,
@@ -611,6 +614,7 @@ impl<'a> Table<'a> {
             selected: None,
             fit_rows: None,
             icons: None,
+            no_arrows: false,
             start_folded: BTreeSet::new(),
             start_sort: None,
             expanded: false,
@@ -655,6 +659,13 @@ impl<'a> Table<'a> {
     /// gives the type id of its picture, or none when the row has no icon.
     pub fn icons(mut self, column: &'static str, icon: &'a dyn Fn(u64) -> Option<u32>) -> Self {
         self.icons = Some((column, icon));
+        self
+    }
+
+    /// Leaves out the fold arrow's place in the first column, for a flat table whose icons sit at
+    /// the cell's left edge.
+    pub fn no_arrows(mut self) -> Self {
+        self.no_arrows = true;
         self
     }
 
@@ -805,6 +816,7 @@ impl<'a> Table<'a> {
             collapsed,
             changed: &state.changed,
             icons: self.icons,
+            no_arrows: self.no_arrows,
         };
         // The footer is drawn below the scroll area, so the rows leave room for it.
         let footer_height = if footer.is_some() { height } else { 0.0 };
@@ -906,8 +918,47 @@ fn cell_rects(columns: &[Column], rect: Rect) -> Vec<Rect> {
 }
 
 /// A label that takes no clicks, so the click area under it still gets the click.
-fn plain_label(ui: &mut Ui, text: &str) {
+fn plain_label(ui: &mut Ui, text: impl Into<WidgetText>) {
     ui.add(Label::new(text).selectable(false));
+}
+
+/// A cell's shown text: its `lead` and `note` in mute, before and after the value with a dot.
+fn cell_label(ui: &Ui, cell: &Cell, style: &Style) -> WidgetText {
+    let font = TextStyle::Body.resolve(ui.style());
+    let mut job = LayoutJob::default();
+    let mut part = |text: &str, color: Color32| {
+        if text.is_empty() {
+            return;
+        }
+        if !job.is_empty() {
+            job.append(
+                " · ",
+                0.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    color: style.mute,
+                    ..TextFormat::default()
+                },
+            );
+        }
+        job.append(
+            text,
+            0.0,
+            TextFormat {
+                font_id: font.clone(),
+                color,
+                ..TextFormat::default()
+            },
+        );
+    };
+    if let Some(lead) = &cell.lead {
+        part(lead, style.mute);
+    }
+    part(&cell.text, style.text);
+    if let Some(note) = &cell.note {
+        part(note, style.mute);
+    }
+    WidgetText::from(job)
 }
 
 /// A one-point line across the table from `left` to `right` at `top`.
@@ -1145,6 +1196,8 @@ fn draw_row(
             );
             arrow = Some(arrow_rect);
             Rect::from_min_max(pos2(arrow_rect.max.x, cell.min.y), cell.max)
+        } else if position == 0 && look.no_arrows {
+            Rect::from_min_max(pos2(cell.min.x + CELL_PAD, cell.min.y), cell.max)
         } else if position == 0 {
             // A leaf keeps the text place an arrow would take, so siblings line up.
             let left = cell.min.x + CELL_PAD + depth * INDENT + ARROW_WIDTH;
@@ -1180,11 +1233,9 @@ fn draw_row(
                         );
                         ui.add_space(4.0);
                     }
-                    let text = row
-                        .cells
-                        .get(position)
-                        .map_or("", |cell| cell.text.as_str());
-                    plain_label(ui, text);
+                    if let Some(cell) = row.cells.get(position) {
+                        plain_label(ui, cell_label(ui, cell, look.style));
+                    }
                 }
             },
         );

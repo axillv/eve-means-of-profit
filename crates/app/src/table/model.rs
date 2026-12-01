@@ -39,6 +39,10 @@ pub enum SortKey {
 pub struct Cell {
     /// What is drawn, such as `31,500,000.00`.
     pub text: String,
+    /// A muted part drawn before `text`, such as a run's unit count.
+    pub lead: Option<String>,
+    /// A muted part drawn after `text`, such as a sold-a-day count.
+    pub note: Option<String>,
     /// What is copied, such as `31500000`. Empty for a missing value.
     pub plain: String,
     pub key: SortKey,
@@ -49,6 +53,8 @@ impl Cell {
     pub fn missing() -> Cell {
         Cell {
             text: "—".to_owned(),
+            lead: None,
+            note: None,
             plain: String::new(),
             key: SortKey::Missing,
         }
@@ -61,6 +67,8 @@ impl Cell {
             key: SortKey::Text(text.to_lowercase()),
             plain: text.clone(),
             text,
+            lead: None,
+            note: None,
         }
     }
 
@@ -68,6 +76,8 @@ impl Cell {
     pub fn int(value: i128, shown: impl Into<String>) -> Cell {
         Cell {
             text: shown.into(),
+            lead: None,
+            note: None,
             plain: value.to_string(),
             key: SortKey::Int(value),
         }
@@ -77,6 +87,8 @@ impl Cell {
     pub fn money(amount: Money) -> Cell {
         Cell {
             text: amount.format_isk(),
+            lead: None,
+            note: None,
             plain: amount.to_plain(),
             key: SortKey::Int(i128::from(amount.ten_thousandths())),
         }
@@ -392,6 +404,37 @@ mod tests {
 
     fn keys(rows: &[Row]) -> Vec<u64> {
         rows.iter().map(|row| row.key).collect()
+    }
+
+    #[test]
+    fn a_cell_draws_its_lead_and_note_but_copy_and_sort_ignore_them() {
+        let cell = Cell {
+            lead: Some("140,000".to_owned()),
+            note: Some("2m".to_owned()),
+            ..Cell::int(13_975, "13,975.00")
+        };
+        let text = to_tsv(
+            &[Column {
+                id: "run",
+                label: "Run".to_owned(),
+                kind: ColumnKind::Number,
+                width: 100.0,
+            }],
+            &[Row {
+                key: 1,
+                depth: 0,
+                cells: vec![cell.clone()],
+            }],
+            &[0],
+            None,
+        );
+        assert!(text.contains("13975"), "the exact value is copied");
+        assert!(!text.contains("140,000"), "the lead is not copied");
+        assert!(!text.contains("2m"), "the note is not copied");
+        assert_eq!(cell.key, SortKey::Int(13_975));
+        assert_eq!(cell.plain, "13975");
+        assert_eq!(cell.lead.as_deref(), Some("140,000"));
+        assert_eq!(cell.note.as_deref(), Some("2m"));
     }
 
     #[test]

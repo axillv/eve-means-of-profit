@@ -610,6 +610,8 @@ fn diff_text(manual: Option<Manual>, live: Option<Money>) -> String {
 fn volume_cell(volume: Volume) -> Cell {
     Cell {
         text: volume.format_m3(),
+        lead: None,
+        note: None,
         plain: volume.to_plain(),
         key: SortKey::Int(i128::from(volume.ten_thousandths())),
     }

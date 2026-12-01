@@ -327,18 +327,16 @@ fn clicking_markets_shows_the_header_and_both_cards() {
         "the rail entry and the page header"
     );
     for text in [
-        "Your setup",
+        "Markets",
+        "From",
         "Trade routes",
         "Prices are not loaded yet. Update prices will fill the table.",
     ] {
         assert!(shown(&harness, text), "{text:?} is shown");
     }
     assert!(
-        !shown(
-            &harness,
-            "Your stations, cargo, budget and fees will show here; not built yet."
-        ),
-        "the old setup note is gone"
+        !shown(&harness, "assumed, click to set"),
+        "the old assumption note is gone"
     );
     assert!(
         !shown(&harness, "Item prices"),
@@ -352,24 +350,15 @@ fn clicking_markets_shows_the_header_and_both_cards() {
 }
 
 #[test]
-fn the_panels_menu_lists_both_cards() {
+fn markets_has_no_panels_menu() {
     let env = env();
     let mut harness = start(&env, FakeEve::new(Vec::new(), None), NOW);
     loaded(&mut harness);
     rail(&mut harness, "Markets");
 
-    harness.get_by_label("Panels").click();
-    harness.run_steps(2);
-    for title in ["Your setup", "Trade routes"] {
-        assert_eq!(
-            harness
-                .get_by_role_and_label(Role::CheckBox, title)
-                .accesskit_node()
-                .toggled(),
-            Some(Toggled::True),
-            "{title} starts shown"
-        );
-    }
+    assert!(!shown(&harness, "Panels"), "no Panels menu");
+    assert!(!shown(&harness, "Reset page"), "no Reset page button");
+    assert!(shown(&harness, "Trade routes"), "the results card is shown");
 }
 
 /// A Markets harness at the snapshot's size, with the same start-up as `start`.

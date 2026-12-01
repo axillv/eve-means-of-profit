@@ -4,9 +4,10 @@
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 
+use egui::epaint::PathStroke;
 use egui::{
     Align, Color32, CornerRadius, FontId, Frame, Galley, Layout, Pos2, Rect, Response, RichText,
-    Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, WidgetInfo,
+    Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2, WidgetInfo,
     WidgetText, WidgetType, pos2, vec2,
 };
 
@@ -161,6 +162,66 @@ fn draw_tag(ui: &mut Ui, style: &Style, text: &str, tone: Tone, dashed: bool) ->
     response
 }
 
+/// One setting of a trade route: a muted label, its value and a small drop mark. A value the page
+/// only assumes has a dashed outline and the word `assumed` before the mark.
+pub fn setting_chip(
+    ui: &mut Ui,
+    style: &Style,
+    label: &str,
+    value: &str,
+    assumed: bool,
+) -> Response {
+    let font = FontId::proportional(13.0);
+    let label_galley = text_galley(ui, label, style.mute, font.clone(), false);
+    let value_galley = text_galley(ui, value, style.text, font.clone(), false);
+    let assumed_galley = assumed.then(|| text_galley(ui, "assumed", style.stale, font, false));
+    let gap = 4.0;
+    let mark = 4.0;
+    let mut width = 10.0 + label_galley.size().x + gap + value_galley.size().x + gap + mark + 10.0;
+    if let Some(galley) = &assumed_galley {
+        width += gap + galley.size().x;
+    }
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+    let outline = if assumed { style.stale } else { style.line };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(3),
+        style.bg,
+        Stroke::new(1.0, outline),
+        StrokeKind::Inside,
+    );
+    if assumed {
+        let stroke = Stroke::new(1.0, style.stale);
+        for shape in Shape::dashed_line(&round_path(rect, 3.0), stroke, 3.0, 2.0) {
+            ui.painter().add(shape);
+        }
+    }
+    let mut parts = vec![(label_galley, label), (value_galley, value)];
+    if let Some(galley) = assumed_galley {
+        parts.push((galley, "assumed"));
+    }
+    let mut x = rect.min.x + 10.0;
+    let y = rect.center().y;
+    for (galley, text) in parts {
+        let pos = pos2(x, y - galley.size().y / 2.0);
+        let part = Rect::from_min_size(pos, galley.size());
+        ui.interact(part, response.id.with(text), Sense::hover())
+            .widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), text));
+        let width = galley.size().x;
+        ui.painter().galley(pos, galley, style.text);
+        x += width + gap;
+    }
+    let tip = vec![
+        pos2(x, y - 2.0),
+        pos2(x + mark, y - 2.0),
+        pos2(x + mark / 2.0, y + 2.0),
+    ];
+    ui.painter()
+        .add(Shape::convex_polygon(tip, style.mute, PathStroke::NONE));
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), label));
+    response
+}
+
 /// The corners of a tag's outline, close enough to a nine-point round for a dashed line.
 fn round_path(rect: Rect, radius: f32) -> Vec<Pos2> {
     let radius = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
@@ -280,6 +341,14 @@ pub fn sheet<R>(
         .inner
 }
 
+/// A full-width sheet with no title row: the frame and `pad` around its body.
+pub fn sheet_body<R>(ui: &mut Ui, style: &Style, pad: Vec2, body: impl FnOnce(&mut Ui) -> R) -> R {
+    sheet_frame(style)
+        .inner_margin(pad)
+        .show(ui, |ui| ui.vertical(body).inner)
+        .inner
+}
+
 /// A card with no body: only its title row, without the line under it.
 pub fn folded_sheet(
     ui: &mut Ui,
@@ -384,6 +453,34 @@ mod tests {
                     clicks.set(clicks.get() + 1);
                 }
             })
+    }
+
+    fn chip_harness(assumed: bool) -> Harness<'static> {
+        let style = Style::eve_dense();
+        Harness::builder()
+            .with_size(vec2(400.0, 200.0))
+            .build_ui(move |ui| {
+                style.apply(ui.ctx());
+                setting_chip(ui, &style, "From", "Jita 4-4", assumed);
+            })
+    }
+
+    #[test]
+    fn a_setting_chip_shows_its_value_and_only_an_assumed_chip_says_assumed() {
+        let mut plain = chip_harness(false);
+        plain.run_steps(2);
+        assert_eq!(plain.query_all_by_label("From").count(), 2);
+        assert!(plain.query_by_label("Jita 4-4").is_some());
+        assert!(plain.query_by_label("assumed").is_none());
+        let mut assumed = chip_harness(true);
+        assumed.run_steps(2);
+        assert!(assumed.query_by_label("assumed").is_some());
+        assert!(
+            assumed
+                .get_all_by_label("From")
+                .any(|node| (node.rect().height() - 26.0).abs() < 0.1),
+            "the chip is 26 px high"
+        );
     }
 
     #[test]
