@@ -265,13 +265,14 @@ CREATE TABLE price_history (
 ) WITHOUT ROWID;
 CREATE TABLE market_history (
     type_id INTEGER CHECK (type_id >= 0),
+    region INTEGER NOT NULL CHECK (region >= 0),
     day INTEGER CHECK (day >= 0),
     average INTEGER CHECK (average >= 0),
     highest INTEGER CHECK (highest >= 0),
     lowest INTEGER CHECK (lowest >= 0),
     volume INTEGER CHECK (volume >= 0),
     orders INTEGER CHECK (orders >= 0),
-    PRIMARY KEY (type_id, day)
+    PRIMARY KEY (type_id, region, day)
 ) WITHOUT ROWID;
 CREATE TABLE point_prices (
     at INTEGER PRIMARY KEY,
@@ -302,6 +303,25 @@ CREATE TABLE history_settings (
     auto_refresh INTEGER NOT NULL
 );
 INSERT INTO history_settings (id, limit_bytes, auto_refresh) VALUES (1, NULL, 1);
+CREATE TABLE order_books (
+    region INTEGER NOT NULL CHECK (region >= 0),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    fetched_at INTEGER NOT NULL,
+    PRIMARY KEY (region, type_id)
+) WITHOUT ROWID;
+CREATE TABLE order_book_orders (
+    region INTEGER NOT NULL CHECK (region >= 0),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    order_id INTEGER NOT NULL CHECK (order_id >= 0),
+    location_id INTEGER NOT NULL CHECK (location_id >= 0),
+    system_id INTEGER NOT NULL CHECK (system_id >= 0),
+    is_buy INTEGER NOT NULL CHECK (is_buy IN (0, 1)),
+    price INTEGER NOT NULL CHECK (price >= 0),
+    volume_remain INTEGER NOT NULL CHECK (volume_remain >= 0),
+    range TEXT NOT NULL,
+    PRIMARY KEY (region, type_id, order_id),
+    FOREIGN KEY (region, type_id) REFERENCES order_books (region, type_id) ON DELETE CASCADE
+) WITHOUT ROWID;
 CREATE TABLE accounts (
     id INTEGER PRIMARY KEY,
     name TEXT COLLATE NOCASE NOT NULL UNIQUE CHECK (length(name) > 0)

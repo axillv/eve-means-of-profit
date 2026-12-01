@@ -113,7 +113,7 @@ fn side_from_code(code: i64) -> Option<Side> {
     }
 }
 
-fn flag_from_stored(value: i64, table: &str, row: i64, column: &str) -> Result<bool> {
+pub(crate) fn flag_from_stored(value: i64, table: &str, row: i64, column: &str) -> Result<bool> {
     match value {
         0 => Ok(false),
         1 => Ok(true),
@@ -253,12 +253,18 @@ fn history_day_from_stored(type_id: TypeId, raw: RawHistoryDay) -> Result<Histor
     })
 }
 
-fn write_history_day(conn: &Connection, type_id: TypeId, day: &HistoryDay) -> Result<()> {
+fn write_history_day(
+    conn: &Connection,
+    type_id: TypeId,
+    region: u32,
+    day: &HistoryDay,
+) -> Result<()> {
     conn.execute(
-        "INSERT INTO market_history (type_id, day, average, highest, lowest, volume, orders) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO market_history (type_id, region, day, average, highest, lowest, volume, orders) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             i64::from(type_id),
+            i64::from(region),
             day.day,
             day.average.ten_thousandths(),
             day.highest.ten_thousandths(),
@@ -657,13 +663,19 @@ impl Store {
         Ok(())
     }
 
-    /// Saves an item's ESI sales history: the type's earlier rows go, then the newest 30 days are
-    /// written, all in one transaction. An empty list deletes the type's rows and writes nothing.
-    pub fn save_day_history(&mut self, type_id: TypeId, days: &[HistoryDay]) -> Result<u64> {
+    /// Saves an item's ESI sales history in one region: the type's earlier rows there go, then the
+    /// newest 30 days are written, all in one transaction. An empty list deletes the type's rows and
+    /// writes nothing.
+    pub fn save_day_history(
+        &mut self,
+        type_id: TypeId,
+        region: u32,
+        days: &[HistoryDay],
+    ) -> Result<u64> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "DELETE FROM market_history WHERE type_id = ?1",
-            params![i64::from(type_id)],
+            "DELETE FROM market_history WHERE type_id = ?1 AND region = ?2",
+            params![i64::from(type_id), i64::from(region)],
         )?;
         let keep = usize::try_from(HISTORY_DAYS)
             .ok()
@@ -675,40 +687,45 @@ impl Store {
         let kept = by_day.values().rev().take(keep).collect::<Vec<_>>();
         let mut rows_written: u64 = 0;
         for day in kept.into_iter().rev() {
-            write_history_day(&tx, type_id, day)?;
+            write_history_day(&tx, type_id, region, day)?;
             rows_written = rows_written.checked_add(1).ok_or(StoreError::TooLarge)?;
         }
         tx.commit()?;
         Ok(rows_written)
     }
 
-    /// One type's saved sales history, oldest day first.
-    pub fn day_history(&self, type_id: TypeId) -> Result<Vec<HistoryDay>> {
+    /// One type's saved sales history in one region, oldest day first.
+    pub fn day_history(&self, type_id: TypeId, region: u32) -> Result<Vec<HistoryDay>> {
         let mut stmt = self.conn.prepare(
             "SELECT day, average, highest, lowest, volume, orders FROM market_history \
-             WHERE type_id = ?1 ORDER BY day",
+             WHERE type_id = ?1 AND region = ?2 ORDER BY day",
         )?;
         let raws = stmt
-            .query_map(params![i64::from(type_id)], raw_history_day)?
+            .query_map(
+                params![i64::from(type_id), i64::from(region)],
+                raw_history_day,
+            )?
             .collect::<rusqlite::Result<Vec<RawHistoryDay>>>()?;
         raws.into_iter()
             .map(|raw| history_day_from_stored(type_id, raw))
             .collect()
     }
 
-    /// The units sold a day and 30-day middle of one type, when it has a saved history.
-    pub fn day_stat(&self, type_id: TypeId) -> Result<Option<DayStat>> {
-        Ok(summarise(&self.day_history(type_id)?))
+    /// The units sold a day and 30-day middle of one type in one region, when it has a saved
+    /// history.
+    pub fn day_stat(&self, type_id: TypeId, region: u32) -> Result<Option<DayStat>> {
+        Ok(summarise(&self.day_history(type_id, region)?))
     }
 
-    /// The units sold a day and 30-day middle of every type that has a saved history, by type.
-    pub fn day_stats(&self) -> Result<BTreeMap<TypeId, DayStat>> {
+    /// The units sold a day and 30-day middle of every type that has a saved history in one
+    /// region, by type.
+    pub fn day_stats(&self, region: u32) -> Result<BTreeMap<TypeId, DayStat>> {
         let mut stmt = self.conn.prepare(
             "SELECT type_id, day, average, highest, lowest, volume, orders FROM market_history \
-             ORDER BY type_id, day",
+             WHERE region = ?1 ORDER BY type_id, day",
         )?;
         let raws = stmt
-            .query_map([], |row| {
+            .query_map(params![i64::from(region)], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, Value>(1)?,
@@ -1034,6 +1051,8 @@ mod tests {
     use super::*;
 
     const FORGE_PLACE: u64 = 10_000_002;
+    const FORGE_REGION: u32 = 10_000_002;
+    const DOMAIN_REGION: u32 = 10_000_043;
     const TRITANIUM: TypeId = 34;
     const PAU: TypeId = 11_688;
     const PLEX: TypeId = 44_992;
@@ -1339,13 +1358,18 @@ mod tests {
             .map(|day| history_day(day, 100_000, 100))
             .collect::<Vec<_>>();
 
-        assert_eq!(store.save_day_history(34, &days).expect("save"), 30);
-        let saved = store.day_history(34).expect("days");
+        assert_eq!(
+            store
+                .save_day_history(34, FORGE_REGION, &days)
+                .expect("save"),
+            30
+        );
+        let saved = store.day_history(34, FORGE_REGION).expect("days");
         assert_eq!(saved.len(), 30);
         assert_eq!(saved.first().map(|day| day.day), Some(20_456));
         assert_eq!(saved.last().map(|day| day.day), Some(20_485));
         assert_eq!(
-            store.day_stat(34).expect("stat"),
+            store.day_stat(34, FORGE_REGION).expect("stat"),
             Some(DayStat {
                 last_day: 20_485,
                 units_day: 100,
@@ -1361,19 +1385,26 @@ mod tests {
         let first = (20_455..=20_485)
             .map(|day| history_day(day, 100_000, 100))
             .collect::<Vec<_>>();
-        store.save_day_history(34, &first).expect("first");
+        store
+            .save_day_history(34, FORGE_REGION, &first)
+            .expect("first");
 
         let changed = [
             history_day(20_485, 200_000, 30),
             history_day(20_486, 400_000, 60),
         ];
-        assert_eq!(store.save_day_history(34, &changed).expect("replace"), 2);
-        let saved = store.day_history(34).expect("days");
+        assert_eq!(
+            store
+                .save_day_history(34, FORGE_REGION, &changed)
+                .expect("replace"),
+            2
+        );
+        let saved = store.day_history(34, FORGE_REGION).expect("days");
         assert_eq!(saved.len(), 2);
         assert_eq!(saved[0].day, 20_485);
         assert_eq!(saved[0].average, Money::from_ten_thousandths(200_000));
         assert_eq!(
-            store.day_stat(34).expect("stat"),
+            store.day_stat(34, FORGE_REGION).expect("stat"),
             Some(DayStat {
                 last_day: 20_486,
                 units_day: 3,
@@ -1387,25 +1418,35 @@ mod tests {
     fn an_empty_day_history_deletes_the_type() {
         let (_dir, _path, mut store) = open_temp();
         store
-            .save_day_history(34, &[history_day(20_484, 100_000, 30)])
+            .save_day_history(34, FORGE_REGION, &[history_day(20_484, 100_000, 30)])
             .expect("save");
 
-        assert_eq!(store.save_day_history(34, &[]).expect("clear"), 0);
-        assert!(store.day_history(34).expect("days").is_empty());
-        assert_eq!(store.day_stat(34).expect("stat"), None);
+        assert_eq!(
+            store
+                .save_day_history(34, FORGE_REGION, &[])
+                .expect("clear"),
+            0
+        );
+        assert!(
+            store
+                .day_history(34, FORGE_REGION)
+                .expect("days")
+                .is_empty()
+        );
+        assert_eq!(store.day_stat(34, FORGE_REGION).expect("stat"), None);
     }
 
     #[test]
     fn day_stats_holds_every_type() {
         let (_dir, _path, mut store) = open_temp();
         store
-            .save_day_history(34, &[history_day(20_484, 100_000, 30)])
+            .save_day_history(34, FORGE_REGION, &[history_day(20_484, 100_000, 30)])
             .expect("34");
         store
-            .save_day_history(35, &[history_day(20_484, 50_000, 30)])
+            .save_day_history(35, FORGE_REGION, &[history_day(20_484, 50_000, 30)])
             .expect("35");
 
-        let stats = store.day_stats().expect("stats");
+        let stats = store.day_stats(FORGE_REGION).expect("stats");
         assert_eq!(
             stats.get(&34),
             Some(&DayStat {
@@ -1427,10 +1468,44 @@ mod tests {
     }
 
     #[test]
+    fn one_items_history_in_two_regions_is_kept_apart() {
+        let (_dir, _path, mut store) = open_temp();
+        store
+            .save_day_history(34, FORGE_REGION, &[history_day(20_484, 100_000, 30)])
+            .expect("the Forge");
+        store
+            .save_day_history(34, DOMAIN_REGION, &[history_day(20_484, 50_000, 30)])
+            .expect("Domain");
+
+        let forge = store.day_history(34, FORGE_REGION).expect("forge days");
+        let domain = store.day_history(34, DOMAIN_REGION).expect("domain days");
+        assert_eq!(forge.len(), 1);
+        assert_eq!(domain.len(), 1);
+        assert_eq!(forge[0].average, Money::from_ten_thousandths(100_000));
+        assert_eq!(domain[0].average, Money::from_ten_thousandths(50_000));
+
+        let forge_stat = store.day_stat(34, FORGE_REGION).expect("forge stat");
+        let domain_stat = store.day_stat(34, DOMAIN_REGION).expect("domain stat");
+        assert_eq!(
+            forge_stat.map(|stat| stat.middle),
+            Some(Money::from_ten_thousandths(100_000))
+        );
+        assert_eq!(
+            domain_stat.map(|stat| stat.middle),
+            Some(Money::from_ten_thousandths(50_000))
+        );
+        assert_eq!(store.day_stats(FORGE_REGION).expect("forge stats").len(), 1);
+        assert_eq!(
+            store.day_stats(DOMAIN_REGION).expect("domain stats").len(),
+            1
+        );
+    }
+
+    #[test]
     fn a_stored_type_that_does_not_fit_is_bad_data() {
         let (_dir, _path, mut store) = open_temp();
         store
-            .save_day_history(34, &[history_day(20_484, 100_000, 30)])
+            .save_day_history(34, FORGE_REGION, &[history_day(20_484, 100_000, 30)])
             .expect("save");
         store
             .conn
@@ -1440,7 +1515,7 @@ mod tests {
             )
             .expect("raw update");
 
-        let err = store.day_stats().expect_err("bad data");
+        let err = store.day_stats(FORGE_REGION).expect_err("bad data");
         let StoreError::BadData(what) = err else {
             panic!("expected BadData, got {err:?}");
         };
@@ -1452,14 +1527,14 @@ mod tests {
     fn a_stored_value_of_the_wrong_kind_is_bad_data_naming_the_column() {
         let (_dir, _path, mut store) = open_temp();
         store
-            .save_day_history(34, &[history_day(20_484, 100_000, 30)])
+            .save_day_history(34, FORGE_REGION, &[history_day(20_484, 100_000, 30)])
             .expect("save");
         store
             .conn
             .execute("UPDATE market_history SET average = 'x'", [])
             .expect("raw update");
 
-        let err = store.day_history(34).expect_err("bad data");
+        let err = store.day_history(34, FORGE_REGION).expect_err("bad data");
         let StoreError::BadData(what) = err else {
             panic!("expected BadData, got {err:?}");
         };
@@ -1528,14 +1603,18 @@ mod tests {
         let (_dir, _path, mut store) = open_temp();
         for type_id in [34, 35] {
             let days = history.fetch(&mut layer, T1, type_id).expect("fetch");
-            store.save_day_history(type_id, &days).expect("save");
+            store
+                .save_day_history(type_id, FORGE_REGION, &days)
+                .expect("save");
         }
-        assert_eq!(store.day_stats().expect("stats").len(), 2);
+        assert_eq!(store.day_stats(FORGE_REGION).expect("stats").len(), 2);
 
         // A second fetch of 34 still has the one day; no duplicate row.
         let days = history.fetch(&mut layer, T1, 34).expect("refetch");
-        store.save_day_history(34, &days).expect("replace");
-        assert_eq!(store.day_history(34).expect("days").len(), 1);
+        store
+            .save_day_history(34, FORGE_REGION, &days)
+            .expect("replace");
+        assert_eq!(store.day_history(34, FORGE_REGION).expect("days").len(), 1);
         assert_eq!(
             calls.lock().unwrap_or_else(PoisonError::into_inner).len(),
             3
@@ -1546,15 +1625,15 @@ mod tests {
     fn a_zero_day_amount_reads_but_a_negative_one_is_bad_data() {
         let (_dir, _path, mut store) = open_temp();
         store
-            .save_day_history(34, &[history_day(20_484, 0, 30)])
+            .save_day_history(34, FORGE_REGION, &[history_day(20_484, 0, 30)])
             .expect("save");
 
-        let days = store.day_history(34).expect("zero reads");
+        let days = store.day_history(34, FORGE_REGION).expect("zero reads");
         assert_eq!(days.len(), 1);
         assert_eq!(days[0].average, Money::ZERO);
 
         store
-            .save_day_history(34, &[history_day(20_484, 100_000, 30)])
+            .save_day_history(34, FORGE_REGION, &[history_day(20_484, 100_000, 30)])
             .expect("save");
         store
             .conn
@@ -1564,7 +1643,7 @@ mod tests {
             )
             .expect("raw update");
 
-        let err = store.day_history(34).expect_err("bad data");
+        let err = store.day_history(34, FORGE_REGION).expect_err("bad data");
         let StoreError::BadData(what) = err else {
             panic!("expected BadData, got {err:?}");
         };
