@@ -358,7 +358,7 @@ fn markets_has_no_panels_menu() {
 
     assert!(!shown(&harness, "Panels"), "no Panels menu");
     assert!(!shown(&harness, "Reset page"), "no Reset page button");
-    assert!(shown(&harness, "Trade routes"), "the results card is shown");
+    assert!(shown(&harness, "Trade routes"), "the routes sheet is shown");
 }
 
 /// A Markets harness at the snapshot's size, with the same start-up as `start`.

@@ -25,10 +25,10 @@ pub mod books;
 
 use books::{Book, Resolved};
 
-/// What the results card says before any prices were handed to the page.
+/// What the routes sheet says before any prices were handed to the page.
 pub const EMPTY_ROUTES: &str = "Prices are not loaded yet. Update prices will fill the table.";
 
-/// Draws the Markets page: its header, the setup strip and the full-width results card.
+/// Draws the Markets page: its header, the setup strip and the full-width routes sheet.
 pub fn show(ui: &mut Ui, cx: &mut Shared) {
     let style = cx.style;
     let books = books::books(ui);
@@ -99,7 +99,8 @@ fn setup_strip(
 ) {
     let style = cx.style;
     kit::sheet_body(ui, &style, vec2(14.0, 10.0), |ui| {
-        route_title(ui, &style, cx, &resolved.setup, names, books, count);
+        let jumps = books::route_jumps(ui, &resolved.setup, cx);
+        route_title(ui, &style, jumps, names, books, count);
         ui.add_space(9.0);
         setting_chips(ui, &style, resolved, names);
     });
@@ -109,8 +110,7 @@ fn setup_strip(
 fn route_title(
     ui: &mut Ui,
     style: &crate::theme::Style,
-    cx: &Shared,
-    setup: &TradeRouteSetup,
+    jumps: Option<u32>,
     names: &Names<'_>,
     books: &[Book],
     count: usize,
@@ -138,7 +138,7 @@ fn route_title(
     );
     title.append(names.to, 0.0, text_format(semibold));
     row.label(WidgetText::from(title));
-    if let Some(jumps) = books::route_jumps(setup, cx) {
+    if let Some(jumps) = jumps {
         row.label(RichText::new(format!("{jumps} jumps")).color(style.mute));
     }
     row.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -154,14 +154,12 @@ fn setting_chips(ui: &mut Ui, style: &crate::theme::Style, resolved: &Resolved, 
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         let setup = &resolved.setup;
         let defaults = TradeRouteSetup::default();
-        let m3 = u64::try_from(
-            setup
-                .cargo
-                .ten_thousandths()
-                .checked_div(10_000)
-                .unwrap_or(0),
-        )
-        .unwrap_or(0);
+        // A saved cargo outside the range we can draw gets a dash, never a plausible zero.
+        let m3 = setup
+            .cargo
+            .ten_thousandths()
+            .checked_div(10_000)
+            .and_then(|whole| u64::try_from(whole).ok());
         let budget = setup
             .budget
             .map_or_else(|| "no limit".to_owned(), |amount| amount.format_isk());
@@ -170,7 +168,7 @@ fn setting_chips(ui: &mut Ui, style: &crate::theme::Style, resolved: &Resolved, 
             books::sales_rate(&resolved.fees).to_percent_string(),
             books::broker_rate(&resolved.fees).to_percent_string()
         );
-        let cargo = format!("{} m³", grouped(m3));
+        let cargo = m3.map_or_else(|| "—".to_owned(), |m3| format!("{} m³", grouped(m3)));
         let margin = if setup.min_margin == Rate::from_ppm(0) {
             "any profit".to_owned()
         } else {
@@ -261,8 +259,10 @@ fn routes(
             Table::new(Id::new("markets routes"), &columns(names.from, names.to))
                 .no_arrows()
                 .icons("item", &|key| {
-                    icons
-                        .get(usize::try_from(key).unwrap_or(usize::MAX))
+                    // The key is this table's own row index, so it fits a usize.
+                    usize::try_from(key)
+                        .ok()
+                        .and_then(|index| icons.get(index))
                         .copied()
                 })
                 .start(BTreeSet::new(), Some((4, Direction::Descending)))

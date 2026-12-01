@@ -226,8 +226,47 @@ fn station_system(sde: &Sde, station: i64) -> Option<u32> {
     sde.station(station).ok()?.map(|station| station.system_id)
 }
 
+fn jumps_key() -> Id {
+    Id::new("markets route jumps")
+}
+
+const JUMPS_KEPT_SECS: f64 = 1.0;
+
+#[derive(Clone, Copy)]
+struct CachedJumps {
+    at: f64,
+    from: i64,
+    to: i64,
+    jumps: Option<u32>,
+}
+
 /// The shortest gate route between the two stations of the setup, when the game data has one.
-pub(super) fn route_jumps(setup: &TradeRouteSetup, cx: &Shared) -> Option<u32> {
+/// The star map is walked at most once a second for a station pair, not on every repaint.
+pub(super) fn route_jumps(ui: &Ui, setup: &TradeRouteSetup, cx: &Shared) -> Option<u32> {
+    let now = ui.input(|input| input.time);
+    if let Some(kept) = ui.data(|data| data.get_temp::<CachedJumps>(jumps_key()))
+        && kept.from == setup.from_station
+        && kept.to == setup.to_station
+        && now - kept.at < JUMPS_KEPT_SECS
+    {
+        return kept.jumps;
+    }
+    let jumps = gate_jumps(setup, cx);
+    ui.data_mut(|data| {
+        data.insert_temp(
+            jumps_key(),
+            CachedJumps {
+                at: now,
+                from: setup.from_station,
+                to: setup.to_station,
+                jumps,
+            },
+        );
+    });
+    jumps
+}
+
+fn gate_jumps(setup: &TradeRouteSetup, cx: &Shared) -> Option<u32> {
     let sde = cx.sde.as_ref()?;
     let from = station_system(sde, setup.from_station)?;
     let to = station_system(sde, setup.to_station)?;
@@ -246,12 +285,11 @@ pub(super) fn short_count(value: u64) -> String {
     }
 }
 
-/// The units listed on a book's side of the trade.
-fn listed(orders: &[trade_route::Order]) -> u64 {
+/// The units listed on a book's side of the trade, or `None` when the total is out of range.
+fn listed(orders: &[trade_route::Order]) -> Option<u64> {
     orders
         .iter()
         .try_fold(0_u64, |sum, order| sum.checked_add(order.units))
-        .unwrap_or(u64::MAX)
 }
 
 fn sell_mode(stored: StoredSellMode, fees: &FeeSettings) -> SellMode {
@@ -270,6 +308,8 @@ pub(super) fn rows(ui: &Ui, cx: &mut Shared, books: &[Book], tax: Rate) -> (Vec<
     let mut found: Vec<_> = books
         .iter()
         .filter_map(|book| {
+            // A side too large to count cannot show a note, so it gets no row.
+            let units_listed = listed(&book.sell)?;
             let card = resolved.freight.as_ref().map(|freight| &freight.card);
             let input = RouteInput {
                 type_id: book.type_id,
@@ -287,7 +327,7 @@ pub(super) fn rows(ui: &Ui, cx: &mut Shared, books: &[Book], tax: Rate) -> (Vec<
             let Ok(result) = trade_route::route(&input) else {
                 return None;
             };
-            (result.units > 0).then_some((book, result))
+            (result.units > 0).then_some((book, result, units_listed))
         })
         .collect();
     found.sort_by(|left, right| {
@@ -297,42 +337,49 @@ pub(super) fn rows(ui: &Ui, cx: &mut Shared, books: &[Book], tax: Rate) -> (Vec<
             .cmp(&left.1.profit_per_m3)
             .then_with(|| left.0.type_id.cmp(&right.0.type_id))
     });
-    let icons = found.iter().map(|(book, _)| book.type_id).collect();
+    let icons = found.iter().map(|(book, _, _)| book.type_id).collect();
     let rows = found
         .into_iter()
         .enumerate()
-        .map(|(key, (book, result))| Row {
-            key: u64::try_from(key).unwrap_or(u64::MAX),
-            depth: 0,
-            cells: vec![
-                Cell::text(type_name(book.type_id, cx.sde.as_ref(), &mut cx.notices)),
-                Cell {
-                    note: Some(short_count(listed(&book.sell))),
-                    ..Cell::money(result.avg_buy)
-                },
-                Cell {
-                    note: Some(book.sold_a_day.map_or_else(
-                        || "—/day".to_owned(),
-                        |sold| format!("{}/day", short_count(sold)),
-                    )),
-                    ..Cell::money(result.avg_sell)
-                },
-                Cell::money(result.net_per_unit),
-                Cell::money(result.profit_per_m3),
-                Cell {
-                    lead: Some(grouped(result.units)),
-                    ..Cell::money(result.run_profit)
-                },
-                risk(book, now),
-            ],
+        .map(|(key, (book, result, units_listed))| {
+            // The key is this run's own row index: on the platforms the app builds for it
+            // always fits a u64, so the fallback can never be reached.
+            let key = u64::try_from(key).unwrap_or(u64::MAX);
+            Row {
+                key,
+                depth: 0,
+                cells: vec![
+                    Cell::text(type_name(book.type_id, cx.sde.as_ref(), &mut cx.notices)),
+                    Cell {
+                        note: Some(short_count(units_listed)),
+                        ..Cell::money(result.avg_buy)
+                    },
+                    Cell {
+                        note: Some(book.sold_a_day.map_or_else(
+                            || "—/day".to_owned(),
+                            |sold| format!("{}/day", short_count(sold)),
+                        )),
+                        ..Cell::money(result.avg_sell)
+                    },
+                    Cell::money(result.net_per_unit),
+                    Cell::money(result.profit_per_m3),
+                    Cell {
+                        lead: Some(grouped(result.units)),
+                        ..Cell::money(result.run_profit)
+                    },
+                    risk(book, now),
+                ],
+            }
         })
         .collect();
     (rows, icons)
 }
 
-/// How many buy orders the destination holds for the item, and how old the books are.
+/// How many buy orders the destination holds for the item, and how old the books are. The count
+/// is the sort key, so clicking the column header actually reorders the bids.
 fn risk(book: &Book, now: i64) -> Cell {
-    // A `usize` always fits a `u64` on the platforms the app builds for.
+    // A `Vec` length always fits a `u64` on the platforms the app builds for, so the
+    // fallback can never be reached.
     let count = u64::try_from(book.buy.len()).unwrap_or(u64::MAX);
     let bids = if count == 1 {
         "1 bid".to_owned()
@@ -344,7 +391,7 @@ fn risk(book: &Book, now: i64) -> Cell {
             "{bids} · {}",
             age_label(now.checked_sub(book.fetched_at))
         )),
-        ..Cell::text(String::new())
+        ..Cell::int(i128::from(count), String::new())
     }
 }
 
@@ -386,6 +433,12 @@ mod tests {
         assert_eq!(short_count(999_999), "999.9 k");
         assert_eq!(short_count(1_000_000), "1.0 M");
         assert_eq!(short_count(3_200_000), "3.2 M");
+    }
+
+    #[test]
+    fn a_side_that_overflows_has_no_count_instead_of_a_huge_one() {
+        assert_eq!(listed(&[order("4.60", 100)]), Some(100));
+        assert_eq!(listed(&[order("4.60", u64::MAX), order("4.50", 1)]), None);
     }
 
     #[test]

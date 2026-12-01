@@ -182,12 +182,16 @@ pub fn setting_chip(
         width += gap + galley.size().x;
     }
     let (rect, response) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
-    let outline = if assumed { style.stale } else { style.line };
+    // An assumed chip has no solid outline: the dash would sit under it and disappear.
     ui.painter().rect(
         rect,
         CornerRadius::same(3),
         style.bg,
-        Stroke::new(1.0, outline),
+        if assumed {
+            Stroke::NONE
+        } else {
+            Stroke::new(1.0, style.line)
+        },
         StrokeKind::Inside,
     );
     if assumed {
@@ -218,7 +222,14 @@ pub fn setting_chip(
     ];
     ui.painter()
         .add(Shape::convex_polygon(tip, style.mute, PathStroke::NONE));
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), label));
+    // One name for the whole chip; its label and value parts stay separately readable.
+    response.widget_info(|| {
+        WidgetInfo::labeled(
+            WidgetType::Label,
+            ui.is_enabled(),
+            format!("{label} {value}"),
+        )
+    });
     response
 }
 
@@ -342,6 +353,7 @@ pub fn sheet<R>(
 }
 
 /// A full-width sheet with no title row: the frame and `pad` around its body.
+/// The Markets setup strip uses it, so no other sheet loses its title row.
 pub fn sheet_body<R>(ui: &mut Ui, style: &Style, pad: Vec2, body: impl FnOnce(&mut Ui) -> R) -> R {
     sheet_frame(style)
         .inner_margin(pad)
@@ -469,15 +481,18 @@ mod tests {
     fn a_setting_chip_shows_its_value_and_only_an_assumed_chip_says_assumed() {
         let mut plain = chip_harness(false);
         plain.run_steps(2);
-        assert_eq!(plain.query_all_by_label("From").count(), 2);
+        assert_eq!(plain.query_all_by_label("From").count(), 1);
+        assert_eq!(plain.query_all_by_label("From Jita 4-4").count(), 1);
         assert!(plain.query_by_label("Jita 4-4").is_some());
         assert!(plain.query_by_label("assumed").is_none());
         let mut assumed = chip_harness(true);
         assumed.run_steps(2);
         assert!(assumed.query_by_label("assumed").is_some());
+        assert_eq!(assumed.query_all_by_label("From").count(), 1);
+        assert_eq!(assumed.query_all_by_label("From Jita 4-4").count(), 1);
         assert!(
             assumed
-                .get_all_by_label("From")
+                .get_all_by_label("From Jita 4-4")
                 .any(|node| (node.rect().height() - 26.0).abs() < 0.1),
             "the chip is 26 px high"
         );

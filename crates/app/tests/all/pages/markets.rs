@@ -50,11 +50,14 @@ fn book(type_id: u32, sell: Vec<Order>, buy: Vec<Order>) -> Book {
 /// A thinner book first, so the row order has to be worked out rather than come from the seed.
 fn example_books() -> Vec<Book> {
     vec![
-        book(
-            PYERITE,
-            vec![order("4.00", 100_000)],
-            vec![order("4.35", 100_000)],
-        ),
+        Book {
+            sold_a_day: None,
+            ..book(
+                PYERITE,
+                vec![order("4.00", 100_000)],
+                vec![order("4.35", 100_000)],
+            )
+        },
         book(
             TRITANIUM,
             vec![
@@ -118,6 +121,12 @@ fn page_with_listed_order(env: &Env, broker: Option<Rate>) -> Harness<'static, A
 fn the_owner_example_and_a_second_item_are_sorted() {
     let env = env_with_amarr();
     let harness = page_with_books(&env);
+    for note in ["440.0 k", "12.0 k/day", "—/day"] {
+        assert!(
+            harness.query_all_by_label_contains(note).next().is_some(),
+            "{note:?} is a cell note"
+        );
+    }
     for text in [
         "Tritanium",
         "Pyerite",

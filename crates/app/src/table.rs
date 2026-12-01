@@ -663,7 +663,7 @@ impl<'a> Table<'a> {
     }
 
     /// Leaves out the fold arrow's place in the first column, for a flat table whose icons sit at
-    /// the cell's left edge.
+    /// the cell's left edge. The Markets routes table uses it; other tables keep their arrows.
     pub fn no_arrows(mut self) -> Self {
         self.no_arrows = true;
         self
