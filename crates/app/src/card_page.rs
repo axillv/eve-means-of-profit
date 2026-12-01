@@ -4,7 +4,7 @@
 //! The player hides the cards they do not need; the hidden ones are saved per page, and the last
 //! shown card can never be hidden.
 
-use egui::{Align, Id, Layout, ScrollArea, Ui, vec2};
+use egui::{Align, Frame, Id, Layout, ScrollArea, Ui, vec2};
 
 use crate::Shared;
 use crate::kit::{self, ButtonKind, Header, SheetHeader};
@@ -234,7 +234,12 @@ fn stack_cards(
                     count: None,
                 },
                 |_ui| {},
-                |ui| body(ui, cx, card),
+                |ui| {
+                    // The body carries the card's side padding; the title row insets itself.
+                    Frame::new()
+                        .inner_margin(style.sizes.sheet_pad)
+                        .show(ui, |ui| body(ui, cx, card));
+                },
             );
         });
     }
