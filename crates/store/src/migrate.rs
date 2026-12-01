@@ -46,12 +46,24 @@ CREATE TABLE services (
     name TEXT NOT NULL CHECK (length(name) > 0),
     per_m3 INTEGER CHECK (per_m3 >= 0),
     per_jump INTEGER CHECK (per_jump >= 0),
+    per_contract INTEGER CHECK (per_contract >= 0),
     collateral_ppm INTEGER CHECK (collateral_ppm >= 0),
     minimum INTEGER CHECK (minimum >= 0),
     max_m3 INTEGER CHECK (max_m3 >= 0),
     max_collateral INTEGER CHECK (max_collateral >= 0),
     route_kind INTEGER NOT NULL,
     jumps_override INTEGER CHECK (jumps_override >= 0)
+);
+CREATE TABLE trade_route_setups (
+    id INTEGER PRIMARY KEY,
+    name TEXT COLLATE NOCASE NOT NULL UNIQUE CHECK (length(name) > 0),
+    from_station INTEGER NOT NULL CHECK (from_station >= 0),
+    to_station INTEGER NOT NULL CHECK (to_station >= 0),
+    cargo_m3 INTEGER NOT NULL CHECK (cargo_m3 >= 0),
+    budget INTEGER CHECK (budget >= 0),
+    sell_mode INTEGER NOT NULL CHECK (sell_mode IN (0, 1)),
+    min_margin_ppm INTEGER NOT NULL CHECK (min_margin_ppm BETWEEN 0 AND 1000000),
+    service INTEGER REFERENCES services (id) ON DELETE SET NULL
 );
 CREATE TABLE plans (
     id INTEGER PRIMARY KEY,

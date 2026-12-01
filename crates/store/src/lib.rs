@@ -20,6 +20,7 @@ pub mod reservations;
 pub mod settings;
 pub mod stockpiles;
 pub mod structure_names;
+pub mod trade_routes;
 pub mod wallet;
 
 use rusqlite::Transaction;
@@ -35,6 +36,7 @@ pub use plans::{PlanRecord, PlanSummary, SellMode};
 pub use reservations::PlanStock;
 pub(crate) use reservations::copy_scope;
 pub use settings::{Density, InterfaceSize, Settings};
+pub use trade_routes::TradeRouteSetup;
 
 /// Trims a name and refuses an empty one.
 pub(crate) fn clean_name(name: &str) -> Result<String> {

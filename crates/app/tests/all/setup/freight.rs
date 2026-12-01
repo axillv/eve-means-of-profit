@@ -81,6 +81,42 @@ fn alliance_stores_its_rate_card_and_shows_the_map_jumps_until_overridden() {
 }
 
 #[test]
+fn a_contract_charge_is_saved_with_the_service_and_shown() {
+    let folders = Folders::new();
+    let mut harness = start(&folders);
+    add_route(&mut harness, "jita", "kiainti");
+    click(&mut harness, "Jita → Kiainti · 11 jumps · 12 high sec");
+    click_nth(&mut harness, "New", 1);
+    type_into(&mut harness, "Name", "Alliance");
+    type_into(&mut harness, "ISK/m³", "850");
+    type_into(&mut harness, "ISK/contract", "5,000,000");
+    click_nth(&mut harness, "Save", 0);
+
+    let route = folders.store().routes().unwrap()[0].id;
+    let services = folders.store().services(route).unwrap();
+    assert_eq!(services.len(), 1);
+    assert_eq!(
+        services[0].card.per_m3,
+        Some(Money::from_ten_thousandths(8_500_000))
+    );
+    assert_eq!(
+        services[0].card.per_contract,
+        Some(Money::from_ten_thousandths(50_000_000_000))
+    );
+    assert!(shown(&harness, "5,000,000.00"));
+
+    click_nth(&mut harness, "Edit", 1);
+    replace_into(&mut harness, "ISK/contract", "");
+    click_nth(&mut harness, "Save", 0);
+    assert_eq!(
+        folders.store().services(route).unwrap()[0]
+            .card
+            .per_contract,
+        None
+    );
+}
+
+#[test]
 fn each_bad_field_shows_its_error_and_disables_save() {
     let folders = Folders::new();
     let mut harness = start(&folders);

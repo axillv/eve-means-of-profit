@@ -28,8 +28,8 @@ pub struct ServiceRow {
     pub jumps_override: Option<u32>,
 }
 
-const SERVICE_COLUMNS: &str = "id, route_id, name, per_m3, per_jump, collateral_ppm, minimum, \
-    max_m3, max_collateral, route_kind, jumps_override";
+const SERVICE_COLUMNS: &str = "id, route_id, name, per_m3, per_jump, per_contract, collateral_ppm, \
+    minimum, max_m3, max_collateral, route_kind, jumps_override";
 
 fn route_kind_code(kind: RouteKind) -> i64 {
     match kind {
@@ -52,6 +52,7 @@ struct RawService {
     route_id: i64,
     name: String,
     money: [Option<i64>; 4],
+    per_contract: Option<i64>,
     collateral_ppm: Option<i64>,
     max_m3: Option<i64>,
     route_kind: i64,
@@ -63,11 +64,12 @@ fn raw_service(row: &Row<'_>) -> rusqlite::Result<RawService> {
         id: row.get(0)?,
         route_id: row.get(1)?,
         name: row.get(2)?,
-        money: [row.get(3)?, row.get(4)?, row.get(6)?, row.get(8)?],
-        collateral_ppm: row.get(5)?,
-        max_m3: row.get(7)?,
-        route_kind: row.get(9)?,
-        jumps_override: row.get(10)?,
+        money: [row.get(3)?, row.get(4)?, row.get(7)?, row.get(9)?],
+        per_contract: row.get(5)?,
+        collateral_ppm: row.get(6)?,
+        max_m3: row.get(8)?,
+        route_kind: row.get(10)?,
+        jumps_override: row.get(11)?,
     })
 }
 
@@ -78,7 +80,7 @@ fn service_from_raw(raw: RawService) -> Result<ServiceRow> {
     let card = RateCard {
         per_m3: per_m3.map(Money::from_ten_thousandths),
         per_jump: per_jump.map(Money::from_ten_thousandths),
-        per_contract: None,
+        per_contract: raw.per_contract.map(Money::from_ten_thousandths),
         collateral: raw
             .collateral_ppm
             .map(|ppm| from_stored(ppm, TABLE, id, "collateral_ppm").map(Rate::from_ppm))
@@ -105,10 +107,11 @@ fn service_from_raw(raw: RawService) -> Result<ServiceRow> {
 
 /// Stores a rate card's parts as they are kept in the table: money and volume as ten-thousandths,
 /// the collateral share as ppm, and an absent part as NULL.
-fn card_values(card: &RateCard) -> [Option<i64>; 6] {
+fn card_values(card: &RateCard) -> [Option<i64>; 7] {
     [
         card.per_m3.map(Money::ten_thousandths),
         card.per_jump.map(Money::ten_thousandths),
+        card.per_contract.map(Money::ten_thousandths),
         card.collateral.map(|rate| i64::from(rate.ppm())),
         card.minimum.map(Money::ten_thousandths),
         card.max_m3.map(Volume::ten_thousandths),
@@ -205,20 +208,22 @@ impl Store {
         let [
             per_m3,
             per_jump,
+            per_contract,
             collateral,
             minimum,
             max_m3,
             max_collateral,
         ] = card_values(card);
         tx.execute(
-            "INSERT INTO services (route_id, name, per_m3, per_jump, collateral_ppm, minimum, \
-                max_m3, max_collateral, route_kind, jumps_override) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO services (route_id, name, per_m3, per_jump, per_contract, collateral_ppm, \
+                minimum, max_m3, max_collateral, route_kind, jumps_override) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 route_id,
                 name,
                 per_m3,
                 per_jump,
+                per_contract,
                 collateral,
                 minimum,
                 max_m3,
@@ -262,20 +267,23 @@ impl Store {
         let [
             per_m3,
             per_jump,
+            per_contract,
             collateral,
             minimum,
             max_m3,
             max_collateral,
         ] = card_values(card);
         tx.execute(
-            "UPDATE services SET name = ?2, per_m3 = ?3, per_jump = ?4, collateral_ppm = ?5, \
-                minimum = ?6, max_m3 = ?7, max_collateral = ?8, route_kind = ?9, jumps_override = ?10 \
+            "UPDATE services SET name = ?2, per_m3 = ?3, per_jump = ?4, per_contract = ?5, \
+                collateral_ppm = ?6, minimum = ?7, max_m3 = ?8, max_collateral = ?9, \
+                route_kind = ?10, jumps_override = ?11 \
              WHERE id = ?1",
             params![
                 id,
                 name,
                 per_m3,
                 per_jump,
+                per_contract,
                 collateral,
                 minimum,
                 max_m3,
@@ -316,5 +324,63 @@ impl Store {
         services.sort_by_cached_key(|row| (row.name.to_lowercase(), row.id));
         tx.commit()?;
         Ok(services)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn open_temp() -> (tempfile::TempDir, PathBuf, Store) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        let store = Store::open(&path, 1_000).expect("open").store;
+        (dir, path, store)
+    }
+
+    #[test]
+    fn a_contract_charge_is_stored_with_the_service_and_survives_reopen() {
+        let (_dir, path, mut store) = open_temp();
+        let route = store.add_route(60_003_760, 60_008_494).expect("add route");
+        let card = RateCard {
+            per_m3: Some(Money::from_ten_thousandths(8_500_000)),
+            per_contract: Some(Money::from_ten_thousandths(50_000_000_000)),
+            ..RateCard::default()
+        };
+        let service = store
+            .add_service(route, "Alliance", &card, RouteKind::Shortest, None)
+            .expect("add service");
+        assert_eq!(store.services(route).expect("services")[0].card, card);
+        drop(store);
+
+        let mut store = Store::open(&path, 2_000).expect("reopen").store;
+        assert_eq!(store.services(route).expect("reopen")[0].card, card);
+        store
+            .update_service(
+                service,
+                "Alliance",
+                &RateCard::default(),
+                RouteKind::Shortest,
+                None,
+            )
+            .expect("update");
+        assert_eq!(
+            store.services(route).expect("services")[0]
+                .card
+                .per_contract,
+            None
+        );
+
+        let negative = RateCard {
+            per_contract: Some(Money::from_ten_thousandths(-1)),
+            ..RateCard::default()
+        };
+        assert!(matches!(
+            store.add_service(route, "Negative", &negative, RouteKind::Shortest, None),
+            Err(StoreError::Sqlite(_))
+        ));
+        assert_eq!(store.services(route).expect("services").len(), 1);
     }
 }

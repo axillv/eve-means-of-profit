@@ -48,6 +48,7 @@ struct ServiceForm {
     name: String,
     per_m3: String,
     per_jump: String,
+    per_contract: String,
     collateral: String,
     minimum: String,
     max_m3: String,
@@ -82,6 +83,7 @@ enum Action {
 struct Numbers {
     per_m3: Result<Option<Money>, String>,
     per_jump: Result<Option<Money>, String>,
+    per_contract: Result<Option<Money>, String>,
     collateral: Result<Option<Rate>, String>,
     minimum: Result<Option<Money>, String>,
     max_m3: Result<Option<Volume>, String>,
@@ -96,6 +98,7 @@ impl ServiceForm {
             name: String::new(),
             per_m3: String::new(),
             per_jump: String::new(),
+            per_contract: String::new(),
             collateral: String::new(),
             minimum: String::new(),
             max_m3: String::new(),
@@ -112,6 +115,7 @@ impl ServiceForm {
             name: service.name.clone(),
             per_m3: card.per_m3.map_or_else(String::new, Money::to_plain),
             per_jump: card.per_jump.map_or_else(String::new, Money::to_plain),
+            per_contract: card.per_contract.map_or_else(String::new, Money::to_plain),
             collateral: card
                 .collateral
                 .map_or_else(String::new, Rate::to_percent_string),
@@ -533,6 +537,7 @@ fn columns() -> Vec<Column> {
         column("name", "Name", ColumnKind::Text, 130.0),
         column("per_m3", "ISK/m³", ColumnKind::Money, 100.0),
         column("per_jump", "ISK/jump", ColumnKind::Money, 100.0),
+        column("per_contract", "ISK/contract", ColumnKind::Money, 110.0),
         column("collateral", "Collateral %", ColumnKind::Number, 110.0),
         column("minimum", "Minimum", ColumnKind::Money, 130.0),
         column("max_m3", "Max m³", ColumnKind::Number, 110.0),
@@ -568,6 +573,7 @@ fn service_row(service: &ServiceRow, map: &StarMap, route: &RouteRow) -> Row {
             Cell::text(service.name.clone()),
             card.per_m3.map_or_else(Cell::missing, Cell::money),
             card.per_jump.map_or_else(Cell::missing, Cell::money),
+            card.per_contract.map_or_else(Cell::missing, Cell::money),
             card.collateral
                 .map_or_else(Cell::missing, |rate| Cell::text(rate.to_percent_string())),
             card.minimum.map_or_else(Cell::missing, Cell::money),
@@ -609,6 +615,7 @@ fn number_fields(ui: &mut Ui, style: &Style, form: &mut ServiceForm, jumps_hint:
     let numbers = Numbers {
         per_m3: fields::isk("ISK/m³", &form.per_m3),
         per_jump: fields::isk("ISK/jump", &form.per_jump),
+        per_contract: fields::isk("ISK/contract", &form.per_contract),
         collateral: fields::percent("Collateral %", &form.collateral),
         minimum: fields::isk("Minimum", &form.minimum),
         max_m3: fields::m3("Max m³", &form.max_m3),
@@ -630,6 +637,14 @@ fn number_fields(ui: &mut Ui, style: &Style, form: &mut ServiceForm, jumps_hint:
         &mut form.per_jump,
         "",
         error_of(&numbers.per_jump),
+    );
+    text_field(
+        ui,
+        style,
+        "ISK/contract",
+        &mut form.per_contract,
+        "",
+        error_of(&numbers.per_contract),
     );
     text_field(
         ui,
@@ -679,6 +694,7 @@ fn values(numbers: &Numbers, route_kind: RouteKind) -> Option<ServiceValues> {
     let (
         Ok(per_m3),
         Ok(per_jump),
+        Ok(per_contract),
         Ok(collateral),
         Ok(minimum),
         Ok(max_m3),
@@ -687,6 +703,7 @@ fn values(numbers: &Numbers, route_kind: RouteKind) -> Option<ServiceValues> {
     ) = (
         &numbers.per_m3,
         &numbers.per_jump,
+        &numbers.per_contract,
         &numbers.collateral,
         &numbers.minimum,
         &numbers.max_m3,
@@ -700,7 +717,7 @@ fn values(numbers: &Numbers, route_kind: RouteKind) -> Option<ServiceValues> {
         card: RateCard {
             per_m3: *per_m3,
             per_jump: *per_jump,
-            per_contract: None,
+            per_contract: *per_contract,
             collateral: *collateral,
             minimum: *minimum,
             max_m3: *max_m3,
