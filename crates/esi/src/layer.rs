@@ -1,0 +1,829 @@
+//! One ESI layer every caller can share: conditional requests, paging, a disk cache and EVE's pauses.
+//! Times are Unix seconds passed in by the caller; this module never reads the clock.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::EsiError;
+use crate::http::{Http, HttpRequest, HttpResponse, Method};
+use crate::secrets::write_atomic;
+use crate::token::AccessToken;
+
+pub const BASE_URL: &str = "https://esi.evetech.net";
+pub const COMPATIBILITY_DATE: &str = "2025-12-16";
+
+const STATE_VERSION: u32 = 1;
+const ERROR_MARGIN: u64 = 10;
+const DEFAULT_WAIT_SECONDS: u64 = 60;
+const BODY_IN_ERROR: usize = 80;
+
+/// The state kept on disk: cached answers and the pauses EVE asked for.
+#[derive(Serialize, Deserialize)]
+struct State {
+    version: u32,
+    entries: BTreeMap<String, Cached>,
+    stopped_until: Option<i64>,
+    group_until: BTreeMap<String, i64>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            version: STATE_VERSION,
+            entries: BTreeMap::new(),
+            stopped_until: None,
+            group_until: BTreeMap::new(),
+        }
+    }
+}
+
+/// One stored answer. `pages` is the count seen on the 200 that stored it.
+#[derive(Serialize, Deserialize)]
+struct Cached {
+    body: String,
+    etag: Option<String>,
+    last_modified: Option<i64>,
+    expires: Option<i64>,
+    pages: Option<u32>,
+}
+
+/// The cache headers an answer carries, with dates as Unix seconds.
+#[derive(Debug, Clone)]
+pub struct Headers {
+    pub etag: Option<String>,
+    pub last_modified: Option<i64>,
+    pub expires: Option<i64>,
+}
+
+/// One answer from ESI, whether it came from the cache or from a request.
+#[derive(Debug)]
+pub struct Answer {
+    pub body: Value,
+    pub headers: Headers,
+    pub pages: Option<u32>,
+    pub from_cache: bool,
+}
+
+/// A GET's answer and the entry the caller may store once it has checked the page count.
+struct Fetch {
+    answer: Answer,
+    store: Option<Cached>,
+}
+
+/// The shared ESI layer: one agent behind `Http`, one state file, one set of pauses.
+pub struct Layer<'a> {
+    http: &'a dyn Http,
+    path: PathBuf,
+    state: State,
+    dirty: bool,
+}
+
+impl<'a> Layer<'a> {
+    /// Opens the state file in `dir`. A missing file is empty state; a bad one is left alone.
+    pub fn open(dir: &Path, http: &'a dyn Http) -> Result<Layer<'a>, EsiError> {
+        let path = dir.join("esi-http.json");
+        let state = match fs::read(&path) {
+            Ok(bytes) => {
+                let state: State = serde_json::from_slice(&bytes)
+                    .map_err(|error| EsiError::bad_file(&path, error.to_string()))?;
+                if state.version != STATE_VERSION {
+                    return Err(EsiError::bad_file(
+                        &path,
+                        format!("unknown state version {}", state.version),
+                    ));
+                }
+                state
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => State::default(),
+            Err(error) => return Err(EsiError::bad_file(&path, error.to_string())),
+        };
+        Ok(Layer {
+            http,
+            path,
+            state,
+            dirty: false,
+        })
+    }
+
+    /// GET `path`. Pauses are checked before a fresh cache entry; no clock is read.
+    pub fn get(
+        &mut self,
+        now: i64,
+        path: &str,
+        token: Option<&AccessToken>,
+        group: &str,
+    ) -> Result<Answer, EsiError> {
+        let mut fetched = self.read(now, path, token, group);
+        if let Ok(fetch) = &mut fetched
+            && let Some(entry) = fetch.store.take()
+        {
+            self.state.entries.insert(path.to_owned(), entry);
+            self.dirty = true;
+        }
+        self.save()?;
+        fetched.map(|fetch| fetch.answer)
+    }
+
+    /// GET every page of a list in order. `path` has no `page` parameter.
+    /// Page 1 is stored only after its count passes `max_pages`.
+    pub fn all_pages(
+        &mut self,
+        now: i64,
+        path: &str,
+        token: Option<&AccessToken>,
+        group: &str,
+        max_pages: u32,
+    ) -> Result<Vec<Answer>, EsiError> {
+        let first_path = page_path(path, 1);
+        let mut first = self.read(now, &first_path, token, group);
+        let count = match &first {
+            Ok(fetch) => {
+                let count = fetch.answer.pages.unwrap_or(1);
+                if !(1..=max_pages).contains(&count) {
+                    Err(bad_data(route_of(path), "x-pages", &count.to_string()))
+                } else {
+                    Ok(count)
+                }
+            }
+            Err(_) => Ok(1),
+        };
+        match count {
+            Ok(count) => {
+                if let Ok(fetch) = &mut first
+                    && let Some(entry) = fetch.store.take()
+                {
+                    self.state.entries.insert(first_path, entry);
+                    self.dirty = true;
+                }
+                self.save()?;
+                let mut answers = vec![first?.answer];
+                for page in 2..=count {
+                    answers.push(self.get(now, &page_path(path, page), token, group)?);
+                }
+                Ok(answers)
+            }
+            Err(error) => {
+                self.save()?;
+                Err(error)
+            }
+        }
+    }
+
+    /// POST a JSON body with the same headers and pauses. Nothing is cached.
+    pub fn post_json(
+        &mut self,
+        now: i64,
+        path: &str,
+        token: Option<&AccessToken>,
+        group: &str,
+        body: &Value,
+    ) -> Result<Answer, EsiError> {
+        self.check_pauses(now, group)?;
+        let request = request(Method::Post, path, token, None, Some(body))?;
+        let response = self.send(now, path, group, &request)?;
+        let answer = self
+            .interpret(&response, path, None)
+            .map(|fetch| fetch.answer);
+        self.save()?;
+        answer
+    }
+
+    /// Pauses, then a fresh cache entry, then one request. Does not write the state file.
+    fn read(
+        &mut self,
+        now: i64,
+        path: &str,
+        token: Option<&AccessToken>,
+        group: &str,
+    ) -> Result<Fetch, EsiError> {
+        self.check_pauses(now, group)?;
+        if let Some(answer) = self.cached(now, path) {
+            return Ok(Fetch {
+                answer,
+                store: None,
+            });
+        }
+        let etag = self
+            .state
+            .entries
+            .get(path)
+            .and_then(|entry| entry.etag.clone());
+        let request = request(Method::Get, path, token, etag.as_deref(), None)?;
+        let response = self.send(now, path, group, &request)?;
+        self.interpret(&response, path, etag.as_deref())
+    }
+
+    fn check_pauses(&self, now: i64, group: &str) -> Result<(), EsiError> {
+        if let Some(until) = self.state.stopped_until.filter(|until| now < *until) {
+            return Err(EsiError::ErrorLimited {
+                reset_seconds: wait(until, now),
+            });
+        }
+        if let Some(until) = self
+            .state
+            .group_until
+            .get(group)
+            .copied()
+            .filter(|until| now < *until)
+        {
+            return Err(EsiError::RateLimited {
+                retry_after_seconds: wait(until, now),
+            });
+        }
+        Ok(())
+    }
+
+    /// An entry is fresh while EVE says it has not expired.
+    fn cached(&self, now: i64, path: &str) -> Option<Answer> {
+        let entry = self.state.entries.get(path)?;
+        if !entry.expires.is_some_and(|expires| now < expires) {
+            return None;
+        }
+        Some(Answer {
+            body: serde_json::from_str(&entry.body).ok()?,
+            headers: Headers {
+                etag: entry.etag.clone(),
+                last_modified: entry.last_modified,
+                expires: entry.expires,
+            },
+            pages: entry.pages,
+            from_cache: true,
+        })
+    }
+
+    /// Sends a request and notes the pauses EVE asked for, without writing them yet.
+    fn send(
+        &mut self,
+        now: i64,
+        path: &str,
+        group: &str,
+        request: &HttpRequest,
+    ) -> Result<HttpResponse, EsiError> {
+        let route = route_of(path);
+        let response = self.http.send(request)?;
+        let reset = wait_header(&response.headers, "x-esi-error-limit-reset");
+        let remain = number_header(&response.headers, "x-esi-error-limit-remain");
+        if response.status == 420 || remain.is_some_and(|left| left < ERROR_MARGIN) {
+            self.state.stopped_until =
+                Some(pause_until(now, reset, route, "x-esi-error-limit-reset")?);
+            self.dirty = true;
+        }
+        if response.status == 429 {
+            let retry = wait_header(&response.headers, "retry-after");
+            self.state.group_until.insert(
+                group.to_owned(),
+                pause_until(now, retry, route, "retry-after")?,
+            );
+            self.dirty = true;
+        }
+        Ok(response)
+    }
+
+    /// Maps EVE's status to an answer and an entry to store. A failure leaves stored entries alone.
+    fn interpret(
+        &self,
+        response: &HttpResponse,
+        path: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<Fetch, EsiError> {
+        let route = route_of(path);
+        let headers = &response.headers;
+        match response.status {
+            200 => {
+                let parsed = Headers::read(headers, route)?;
+                let pages = pages_header(headers, route)?;
+                let text = std::str::from_utf8(&response.body)
+                    .ok()
+                    .ok_or_else(|| bad_data(route, "body", &preview(&response.body)))?;
+                let body = serde_json::from_str(text)
+                    .ok()
+                    .ok_or_else(|| bad_data(route, "body", &preview(&response.body)))?;
+                let store = Cached {
+                    body: text.to_owned(),
+                    etag: parsed.etag.clone(),
+                    last_modified: parsed.last_modified,
+                    expires: parsed.expires,
+                    pages,
+                };
+                Ok(Fetch {
+                    answer: Answer {
+                        body,
+                        headers: parsed,
+                        pages,
+                        from_cache: false,
+                    },
+                    store: Some(store),
+                })
+            }
+            304 if if_none_match.is_some() => self.not_modified(response, path),
+            420 => Err(EsiError::ErrorLimited {
+                reset_seconds: wait_header(headers, "x-esi-error-limit-reset"),
+            }),
+            429 => Err(EsiError::RateLimited {
+                retry_after_seconds: wait_header(headers, "retry-after"),
+            }),
+            403 => Err(EsiError::Forbidden {
+                route: route.to_owned(),
+            }),
+            404 => Err(EsiError::NotFound {
+                route: route.to_owned(),
+            }),
+            500..=599 => Err(EsiError::Server(response.status)),
+            status => Err(EsiError::Unexpected {
+                status,
+                route: route.to_owned(),
+            }),
+        }
+    }
+
+    /// A 304 keeps the stored body and pages, taking only the dates EVE sent again.
+    fn not_modified(&self, response: &HttpResponse, path: &str) -> Result<Fetch, EsiError> {
+        let route = route_of(path);
+        let old = self
+            .state
+            .entries
+            .get(path)
+            .ok_or_else(|| EsiError::Unexpected {
+                status: 304,
+                route: route.to_owned(),
+            })?;
+        let headers = Headers {
+            etag: old.etag.clone(),
+            last_modified: http_date(&response.headers, "last-modified", route)?
+                .or(old.last_modified),
+            expires: http_date(&response.headers, "expires", route)?.or(old.expires),
+        };
+        let body = serde_json::from_str(&old.body)
+            .ok()
+            .ok_or_else(|| bad_data(route, "body", &preview(old.body.as_bytes())))?;
+        let store = Cached {
+            body: old.body.clone(),
+            etag: old.etag.clone(),
+            last_modified: headers.last_modified,
+            expires: headers.expires,
+            pages: old.pages,
+        };
+        Ok(Fetch {
+            answer: Answer {
+                body,
+                headers,
+                pages: old.pages,
+                from_cache: false,
+            },
+            store: Some(store),
+        })
+    }
+
+    /// Writes the whole state with an atomic rename, only when something changed.
+    fn save(&mut self) -> Result<(), EsiError> {
+        if !self.dirty {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&self.state)
+            .map_err(|error| EsiError::bad_file(&self.path, error.to_string()))?;
+        write_atomic(&self.path, &bytes, false)?;
+        self.dirty = false;
+        Ok(())
+    }
+}
+
+impl Headers {
+    fn read(headers: &[(String, String)], route: &str) -> Result<Headers, EsiError> {
+        Ok(Headers {
+            etag: header_of(headers, "etag").map(str::to_owned),
+            last_modified: http_date(headers, "last-modified", route)?,
+            expires: http_date(headers, "expires", route)?,
+        })
+    }
+}
+
+/// A value read from a field EVE sent, with the route it came from, for errors.
+pub(crate) fn bad_data(route: &str, field: &'static str, text: &str) -> EsiError {
+    EsiError::BadData {
+        route: route.to_owned(),
+        field,
+        text: text.to_owned(),
+    }
+}
+
+fn request(
+    method: Method,
+    path: &str,
+    token: Option<&AccessToken>,
+    if_none_match: Option<&str>,
+    body: Option<&Value>,
+) -> Result<HttpRequest, EsiError> {
+    let mut headers = vec![("Accept".to_owned(), "application/json".to_owned())];
+    if let Some(token) = token {
+        headers.push((
+            "Authorization".to_owned(),
+            format!("Bearer {}", token.as_str()),
+        ));
+    }
+    headers.push((
+        "X-Compatibility-Date".to_owned(),
+        COMPATIBILITY_DATE.to_owned(),
+    ));
+    if let Some(etag) = if_none_match {
+        headers.push(("If-None-Match".to_owned(), etag.to_owned()));
+    }
+    let body =
+        match body {
+            Some(value) => {
+                headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
+                Some(serde_json::to_vec(value).map_err(|error| {
+                    bad_data(route_of(path), "request body", &error.to_string())
+                })?)
+            }
+            None => None,
+        };
+    Ok(HttpRequest {
+        method,
+        url: format!("{BASE_URL}{path}"),
+        headers,
+        body,
+    })
+}
+
+/// The path without its query: the name used in errors.
+fn route_of(path: &str) -> &str {
+    path.split('?').next().unwrap_or(path)
+}
+
+/// Adds `page=N` to a path that has no page parameter.
+fn page_path(path: &str, page: u32) -> String {
+    if path.contains('?') {
+        format!("{path}&page={page}")
+    } else {
+        format!("{path}?page={page}")
+    }
+}
+
+fn header_of<'h>(headers: &'h [(String, String)], name: &str) -> Option<&'h str> {
+    headers
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+/// A header read as a whole number; a missing or unreadable one is `None`.
+fn number_header(headers: &[(String, String)], name: &str) -> Option<u64> {
+    header_of(headers, name).and_then(|text| text.trim().parse().ok())
+}
+
+/// The wait EVE asked for, or the default when the header is missing or unreadable.
+fn wait_header(headers: &[(String, String)], name: &str) -> u64 {
+    number_header(headers, name).unwrap_or(DEFAULT_WAIT_SECONDS)
+}
+
+/// An HTTP date header as Unix seconds; absent is `None`, unreadable is `BadData`.
+fn http_date(
+    headers: &[(String, String)],
+    name: &'static str,
+    route: &str,
+) -> Result<Option<i64>, EsiError> {
+    let Some(text) = header_of(headers, name) else {
+        return Ok(None);
+    };
+    httpdate::parse_http_date(text)
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .and_then(|span| i64::try_from(span.as_secs()).ok())
+        .map(Some)
+        .ok_or_else(|| bad_data(route, name, text))
+}
+
+/// The `x-pages` header as a whole number.
+fn pages_header(headers: &[(String, String)], route: &str) -> Result<Option<u32>, EsiError> {
+    match header_of(headers, "x-pages") {
+        None => Ok(None),
+        Some(text) => text
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .map(Some)
+            .ok_or_else(|| bad_data(route, "x-pages", text)),
+    }
+}
+
+/// The Unix time `seconds` after `now`, or `BadData` when that does not fit a time.
+fn pause_until(now: i64, seconds: u64, route: &str, field: &'static str) -> Result<i64, EsiError> {
+    i64::try_from(seconds)
+        .ok()
+        .and_then(|seconds| now.checked_add(seconds))
+        .ok_or_else(|| bad_data(route, field, &seconds.to_string()))
+}
+
+/// Seconds from `now` until `until`; only called when `now` is before `until`, so it fits `u64`.
+fn wait(until: i64, now: i64) -> u64 {
+    until
+        .checked_sub(now)
+        .and_then(|seconds| u64::try_from(seconds).ok())
+        .unwrap_or(0)
+}
+
+/// The start of a body for an error message, so a long answer is not copied whole.
+fn preview(body: &[u8]) -> String {
+    String::from_utf8_lossy(body)
+        .chars()
+        .take(BODY_IN_ERROR)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::Duration;
+
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Answers from a queue and records every request. No network and no clock.
+    #[derive(Clone, Default)]
+    struct Fake {
+        replies: Arc<Mutex<VecDeque<HttpResponse>>>,
+        calls: Arc<Mutex<Vec<HttpRequest>>>,
+    }
+
+    impl Http for Fake {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            locked(&self.calls).push(request.clone());
+            locked(&self.replies)
+                .pop_front()
+                .ok_or_else(|| EsiError::Network("no canned answer".to_owned()))
+        }
+    }
+
+    fn fake(replies: Vec<HttpResponse>) -> Fake {
+        Fake {
+            replies: Arc::new(Mutex::new(replies.into())),
+            calls: Arc::default(),
+        }
+    }
+
+    fn reply(status: u16, headers: &[(&str, &str)], body: &str) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn http_date(at: i64) -> String {
+        httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(at.unsigned_abs()))
+    }
+
+    fn has_header(request: &HttpRequest, name: &str, value: &str) -> bool {
+        request
+            .headers
+            .iter()
+            .any(|(key, found)| key == name && found == value)
+    }
+
+    #[test]
+    fn a_second_fetch_sends_if_none_match_and_reuses_the_body() {
+        let dir = tempfile::tempdir().expect("dir");
+        let modified = http_date(NOW);
+        let expires = http_date(NOW + 300);
+        let later = http_date(NOW + 600);
+        let http = fake(vec![
+            reply(
+                200,
+                &[
+                    ("etag", "\"v1\""),
+                    ("last-modified", &modified),
+                    ("expires", &expires),
+                ],
+                r#"[{"order_id":1}]"#,
+            ),
+            reply(304, &[("expires", &later)], ""),
+        ]);
+        let mut layer = Layer::open(dir.path(), &http).expect("open");
+        let token = AccessToken::new("secret");
+        let route = "/market/10000002/orders/?type_id=34";
+
+        let first = layer
+            .get(NOW, route, Some(&token), "market")
+            .expect("first");
+        assert!(!first.from_cache);
+        assert_eq!(first.body, serde_json::json!([{"order_id":1}]));
+        let second = layer
+            .get(NOW + 300, route, Some(&token), "market")
+            .expect("second");
+        assert!(!second.from_cache);
+        assert_eq!(second.body, first.body);
+        assert_eq!(second.headers.expires, Some(NOW + 600));
+
+        let calls = locked(&http.calls);
+        assert_eq!(calls.len(), 2);
+        assert!(has_header(
+            &calls[0],
+            "X-Compatibility-Date",
+            COMPATIBILITY_DATE
+        ));
+        assert!(has_header(&calls[0], "Authorization", "Bearer secret"));
+        assert!(has_header(
+            &calls[1],
+            "X-Compatibility-Date",
+            COMPATIBILITY_DATE
+        ));
+        assert!(has_header(&calls[1], "If-None-Match", "\"v1\""));
+        drop(calls);
+
+        let third = layer
+            .get(NOW + 301, route, Some(&token), "market")
+            .expect("third");
+        assert!(third.from_cache);
+        assert_eq!(locked(&http.calls).len(), 2);
+    }
+
+    #[test]
+    fn a_paged_list_is_read_in_one_call() {
+        let dir = tempfile::tempdir().expect("dir");
+        let expires = http_date(NOW + 600);
+        let page = |body: &str, count: u32| {
+            reply(
+                200,
+                &[("x-pages", &count.to_string()), ("expires", &expires)],
+                body,
+            )
+        };
+        let http = fake(vec![
+            page(r#"[{"id":1}]"#, 3),
+            page(r#"[{"id":2}]"#, 3),
+            page(r#"[{"id":3}]"#, 3),
+        ]);
+        let mut layer = Layer::open(dir.path(), &http).expect("open");
+        let route = "/characters/90000001/orders/";
+
+        let answers = layer
+            .all_pages(NOW, route, None, "orders", 100)
+            .expect("three pages");
+        assert_eq!(answers.len(), 3);
+        assert_eq!(answers[0].body, serde_json::json!([{"id":1}]));
+        assert_eq!(answers[1].body, serde_json::json!([{"id":2}]));
+        assert_eq!(answers[2].body, serde_json::json!([{"id":3}]));
+        let calls = locked(&http.calls);
+        assert_eq!(calls.len(), 3);
+        assert!(calls[1].url.ends_with("?page=2"));
+        assert!(calls[2].url.ends_with("?page=3"));
+        drop(calls);
+
+        let other_dir = tempfile::tempdir().expect("other dir");
+        let other = fake(vec![page(r#"[{"id":1}]"#, 4)]);
+        let mut layer = Layer::open(other_dir.path(), &other).expect("open");
+        let error = layer
+            .all_pages(NOW, route, None, "orders", 3)
+            .expect_err("too many pages");
+        assert!(matches!(
+            error,
+            EsiError::BadData {
+                field: "x-pages",
+                ..
+            }
+        ));
+        assert_eq!(locked(&other.calls).len(), 1);
+        let state_file = other_dir.path().join("esi-http.json");
+        if let Ok(bytes) = fs::read(&state_file) {
+            let state: Value = serde_json::from_slice(&bytes).expect("json");
+            assert!(state["entries"].as_object().expect("entries").is_empty());
+        }
+    }
+
+    #[test]
+    fn an_error_limit_stops_every_group_and_survives_a_restart() {
+        let dir = tempfile::tempdir().expect("dir");
+        let http = fake(vec![
+            reply(420, &[("x-esi-error-limit-reset", "41")], ""),
+            reply(200, &[], r#"{"ok":true}"#),
+        ]);
+        let mut layer = Layer::open(dir.path(), &http).expect("open");
+        let error = layer
+            .get(NOW, "/one", None, "alpha")
+            .expect_err("error limited");
+        assert!(matches!(
+            error,
+            EsiError::ErrorLimited { reset_seconds: 41 }
+        ));
+
+        let mut layer = Layer::open(dir.path(), &http).expect("reopen");
+        let error = layer
+            .get(NOW + 10, "/one", None, "alpha")
+            .expect_err("still stopped");
+        assert!(matches!(
+            error,
+            EsiError::ErrorLimited { reset_seconds: 31 }
+        ));
+        assert_eq!(locked(&http.calls).len(), 1);
+        let answer = layer.get(NOW + 41, "/one", None, "alpha").expect("resumed");
+        assert_eq!(answer.body, serde_json::json!({"ok":true}));
+        assert_eq!(locked(&http.calls).len(), 2);
+
+        let other_dir = tempfile::tempdir().expect("other dir");
+        let other = fake(vec![
+            reply(429, &[("retry-after", "30")], ""),
+            reply(200, &[], "{}"),
+            reply(200, &[], "{}"),
+        ]);
+        let mut layer = Layer::open(other_dir.path(), &other).expect("open");
+        let error = layer
+            .get(NOW, "/two", None, "alpha")
+            .expect_err("group limited");
+        assert!(matches!(
+            error,
+            EsiError::RateLimited {
+                retry_after_seconds: 30
+            }
+        ));
+        let mut layer = Layer::open(other_dir.path(), &other).expect("reopen");
+        let error = layer
+            .get(NOW + 10, "/two", None, "alpha")
+            .expect_err("group still limited");
+        assert!(matches!(
+            error,
+            EsiError::RateLimited {
+                retry_after_seconds: 20
+            }
+        ));
+        layer
+            .get(NOW + 10, "/two", None, "beta")
+            .expect("another group");
+        assert_eq!(locked(&other.calls).len(), 2);
+        layer
+            .get(NOW + 30, "/two", None, "alpha")
+            .expect("group resumed");
+        assert_eq!(locked(&other.calls).len(), 3);
+
+        let low_dir = tempfile::tempdir().expect("low dir");
+        let low = fake(vec![
+            reply(
+                200,
+                &[
+                    ("x-esi-error-limit-remain", "9"),
+                    ("x-esi-error-limit-reset", "12"),
+                ],
+                r#"{"ok":1}"#,
+            ),
+            reply(200, &[], "{}"),
+        ]);
+        let mut layer = Layer::open(low_dir.path(), &low).expect("open");
+        let answer = layer.get(NOW, "/low", None, "gamma").expect("body");
+        assert_eq!(answer.body, serde_json::json!({"ok":1}));
+        let error = layer
+            .get(NOW + 1, "/low", None, "gamma")
+            .expect_err("later calls paused");
+        assert!(matches!(
+            error,
+            EsiError::ErrorLimited { reset_seconds: 11 }
+        ));
+        assert_eq!(locked(&low.calls).len(), 1);
+    }
+
+    #[test]
+    fn a_write_leaves_no_temp_and_a_bad_date_keeps_the_body() {
+        let dir = tempfile::tempdir().expect("dir");
+        let expires = http_date(NOW + 600);
+        let http = fake(vec![
+            reply(200, &[("expires", &expires)], r#"{"n":1}"#),
+            reply(200, &[("expires", "not a date")], r#"{"n":2}"#),
+        ]);
+        let mut layer = Layer::open(dir.path(), &http).expect("open");
+        layer.get(NOW, "/stored", None, "group").expect("first");
+
+        let file = dir.path().join("esi-http.json");
+        let bytes = fs::read(&file).expect("state");
+        let state: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(state["version"], 1);
+        assert!(!dir.path().join("esi-http.json.tmp").exists());
+
+        let error = layer
+            .get(NOW + 601, "/stored", None, "group")
+            .expect_err("bad date");
+        assert!(matches!(
+            error,
+            EsiError::BadData {
+                field: "expires",
+                ..
+            }
+        ));
+        let bytes = fs::read(&file).expect("state");
+        let state: Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(state["entries"]["/stored"]["body"], r#"{"n":1}"#);
+        assert!(!dir.path().join("esi-http.json.tmp").exists());
+    }
+}
