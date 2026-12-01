@@ -171,6 +171,8 @@ mod tests {
 
     use super::*;
 
+    use crate::book::Range;
+
     const NOW: i64 = 1_800_000_000;
 
     fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -233,7 +235,7 @@ mod tests {
 
     fn json(id: u64, is_buy: bool, price: &str, units: u64) -> String {
         format!(
-            r#"{{"order_id":{id},"type_id":44992,"location_id":60000001,"is_buy_order":{is_buy},"price":{price},"volume_remain":{units}}}"#
+            r#"{{"order_id":{id},"type_id":44992,"location_id":60000001,"system_id":30000142,"is_buy_order":{is_buy},"price":{price},"volume_remain":{units},"range":"region"}}"#
         )
     }
 
@@ -242,9 +244,11 @@ mod tests {
             order_id: id,
             type_id: PLEX,
             location_id: 60_000_001,
+            system_id: 30_000_142,
             is_buy,
             price: money(price),
             volume_remain: units,
+            range: Range::Region,
         }
     }
 

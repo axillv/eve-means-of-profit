@@ -1,6 +1,8 @@
 //! Summary prices from Fuzzwork's market file: one download holds the cheapest, 5%, weighted average,
 //! middle and highest prices of every item in every region, read here for one region.
 //!
+//! Its rows are per region, never per station, so per-station figures come from the ESI book.
+//!
 //! Times are Unix seconds and always passed in by the caller, so this module never reads the clock.
 
 #![deny(

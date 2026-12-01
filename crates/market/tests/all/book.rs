@@ -3,7 +3,9 @@
 #[cfg(test)]
 mod tests {
     use mop_core::money::Money;
-    use mop_market::book::{Order, PriceRule, Quote, parse_orders, quote};
+    use mop_market::book::{
+        Order, PriceRule, Quote, Range, StationRef, parse_orders, quote, serves, serving_orders,
+    };
     use mop_market::error::MarketError;
     use mop_market::fuzzwork::{Side, Stat};
 
@@ -11,6 +13,10 @@ mod tests {
     const JITA: u64 = 60003760;
     const JITA_SELL_UNITS: u64 = 1_948_417;
     const JITA_BUY_UNITS: u64 = 378_358;
+    const AMARR_VIII: u64 = 60_008_494;
+    const AMARR: u32 = 30_002_187;
+    const DOMAIN: u32 = 10_000_043;
+    const NEXT_STATION: u64 = 60_008_495;
 
     fn isk(text: &str) -> Money {
         Money::parse_isk(text).expect("test amount")
@@ -18,6 +24,27 @@ mod tests {
 
     fn fixture() -> Vec<Order> {
         parse_orders(FIXTURE).expect("fixture parses")
+    }
+
+    fn amarr() -> StationRef {
+        StationRef {
+            id: AMARR_VIII,
+            system: AMARR,
+            region: DOMAIN,
+        }
+    }
+
+    fn order(order_id: u64, is_buy: bool, location_id: u64, system_id: u32, range: Range) -> Order {
+        Order {
+            order_id,
+            type_id: 34,
+            location_id,
+            system_id,
+            is_buy,
+            price: isk("5.00"),
+            volume_remain: 100,
+            range,
+        }
     }
 
     fn price(rule: PriceRule, qty: u64) -> Quote {
@@ -52,6 +79,84 @@ mod tests {
             .expect("Jita has sell orders");
         assert_eq!(cheapest.price, isk("478.60"));
         assert_eq!(cheapest.volume_remain, 7_172);
+    }
+
+    #[test]
+    fn range_text_reads_each_value_and_an_unknown_text_is_an_error() {
+        assert_eq!(Range::parse("station"), Some(Range::Station));
+        assert_eq!(Range::parse("solarsystem"), Some(Range::SolarSystem));
+        assert_eq!(Range::parse("region"), Some(Range::Region));
+        assert_eq!(Range::parse("5"), Some(Range::Jumps(5)));
+        for text in ["system", "5jumps", "-1", ""] {
+            assert_eq!(Range::parse(text), None, "{text:?}");
+        }
+
+        let broken = FIXTURE.replacen(r#""range":"region""#, r#""range":"galaxy""#, 1);
+        assert_eq!(
+            parse_orders(&broken),
+            Err(MarketError::BadRange {
+                order_id: 7_433_908_050,
+                text: "galaxy".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn orders_carry_their_system_and_range() {
+        let orders = fixture();
+        let first = &orders[0];
+        assert_eq!(first.order_id, 7_433_908_050);
+        assert_eq!(first.system_id, 30_000_142);
+        assert_eq!(first.range, Range::Region);
+    }
+
+    #[test]
+    fn buy_orders_serve_the_station_by_their_range() {
+        let station = amarr();
+        let nowhere = |_: u32, _: u32| None;
+
+        let same_system = order(1, true, NEXT_STATION, AMARR, Range::SolarSystem);
+        assert!(serves(&same_system, station, DOMAIN, nowhere));
+
+        let here = order(2, true, AMARR_VIII, AMARR, Range::Station);
+        assert!(serves(&here, station, DOMAIN, nowhere));
+        let elsewhere = order(3, true, NEXT_STATION, AMARR, Range::Station);
+        assert!(!serves(&elsewhere, station, DOMAIN, nowhere));
+
+        let region = order(4, true, NEXT_STATION, AMARR, Range::Region);
+        assert!(serves(&region, station, DOMAIN, nowhere));
+        assert!(!serves(&region, station, 10_000_002, nowhere));
+
+        let jumps = order(5, true, NEXT_STATION, 30_000_142, Range::Jumps(5));
+        assert!(serves(&jumps, station, DOMAIN, |_, _| Some(5)));
+        assert!(!serves(&jumps, station, DOMAIN, |_, _| Some(6)));
+        assert!(!serves(&jumps, station, DOMAIN, nowhere));
+    }
+
+    #[test]
+    fn sell_orders_serve_only_their_own_station() {
+        let station = amarr();
+        let nowhere = |_: u32, _: u32| None;
+        let here = order(1, false, AMARR_VIII, AMARR, Range::Station);
+        assert!(serves(&here, station, DOMAIN, nowhere));
+        let elsewhere = order(2, false, NEXT_STATION, AMARR, Range::SolarSystem);
+        assert!(!serves(&elsewhere, station, DOMAIN, nowhere));
+    }
+
+    #[test]
+    fn serving_orders_keeps_the_matching_orders() {
+        let station = amarr();
+        let orders = vec![
+            order(1, false, AMARR_VIII, AMARR, Range::Station),
+            order(2, true, NEXT_STATION, AMARR, Range::Station),
+            order(3, true, NEXT_STATION, AMARR, Range::Region),
+            order(4, false, NEXT_STATION, AMARR, Range::Station),
+        ];
+        let ids: Vec<u64> = serving_orders(&orders, station, DOMAIN, |_, _| Some(5))
+            .iter()
+            .map(|order| order.order_id)
+            .collect();
+        assert_eq!(ids, [1, 3]);
     }
 
     #[test]
@@ -163,9 +268,11 @@ mod tests {
             order_id: 1,
             type_id: 11481,
             location_id: JITA,
+            system_id: 30_000_142,
             is_buy: false,
             price: isk("9,000,000,000,000"),
             volume_remain: 2_000_000,
+            range: Range::Region,
         }];
         assert_eq!(
             quote(&book, JITA, PriceRule::WalkSell, 2_000_000),
@@ -175,7 +282,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_price_names_the_order() {
-        let json = r#"[{"order_id":42,"type_id":11481,"location_id":60003760,"is_buy_order":false,"price":478.60001,"volume_remain":5}]"#;
+        let json = r#"[{"order_id":42,"type_id":11481,"location_id":60003760,"system_id":30000142,"is_buy_order":false,"price":478.60001,"volume_remain":5,"range":"region"}]"#;
         assert_eq!(
             parse_orders(json),
             Err(MarketError::BadPrice {
@@ -212,6 +319,13 @@ mod tests {
                     text: "478.60001".to_owned(),
                 },
                 "order 42 has an unreadable price \"478.60001\"",
+            ),
+            (
+                MarketError::BadRange {
+                    order_id: 42,
+                    text: "galaxy".to_owned(),
+                },
+                "order 42 has an unreadable range \"galaxy\"",
             ),
             (
                 MarketError::BadHeader {

@@ -127,6 +127,15 @@ mod tests {
     }
 
     #[test]
+    fn a_station_shaped_row_is_not_a_region_row() {
+        let station_row = "60008494|34|false,5.0,9.0,4.0,1.0,5.0,100.0,3,4.5,175414";
+        let text = format!("{FIXTURE}{station_row}\n");
+        let (rows, order_set) = parse_aggregates(&gzip(text.as_bytes()), FORGE).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(order_set, 175_414);
+    }
+
+    #[test]
     fn the_summary_prices_are_chosen_by_side_and_stat() {
         let (rows, _) = parse_aggregates(&gzip(FIXTURE.as_bytes()), FORGE).unwrap();
         let sell = &rows[&(34, Side::Sell)];

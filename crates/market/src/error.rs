@@ -15,6 +15,8 @@ pub enum MarketError {
     Json(String),
     /// An order price is not a decimal with at most four places.
     BadPrice { order_id: u64, text: String },
+    /// An order's range is not one of ESI's words or a jump count.
+    BadRange { order_id: u64, text: String },
     /// A response header is missing or unreadable.
     BadHeader { name: &'static str, value: String },
     /// A price times a quantity does not fit the supported range.
@@ -43,6 +45,9 @@ impl fmt::Display for MarketError {
             Self::Json(reason) => write!(f, "ESI sent unreadable JSON: {reason}"),
             Self::BadPrice { order_id, text } => {
                 write!(f, "order {order_id} has an unreadable price {text:?}")
+            }
+            Self::BadRange { order_id, text } => {
+                write!(f, "order {order_id} has an unreadable range {text:?}")
             }
             Self::BadHeader { name, value } => {
                 write!(f, "ESI sent an unreadable {name} header {value:?}")

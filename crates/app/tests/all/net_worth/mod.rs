@@ -366,7 +366,7 @@ mod tests {
     /// One order of the PLEX answer: `is_buy_order` is `buy`, the price in ISK.
     fn plex_order(id: u64, buy: bool, price: &str, units: u64) -> String {
         format!(
-            r#"{{"order_id":{id},"type_id":44992,"location_id":60003760,"is_buy_order":{buy},"price":{price},"volume_remain":{units}}}"#
+            r#"{{"order_id":{id},"type_id":44992,"location_id":60003760,"system_id":30000142,"is_buy_order":{buy},"price":{price},"volume_remain":{units},"range":"region"}}"#
         )
     }
 

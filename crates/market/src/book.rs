@@ -18,15 +18,45 @@ use crate::fuzzwork::{Side, Stat};
 /// Most pages of one book that are read. A larger `x-pages` is a broken answer.
 pub const MAX_PAGES: u32 = 100;
 
+/// How far from its own station an order can be filled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Range {
+    /// Only at the order's own station.
+    Station,
+    /// Anywhere in the order's solar system.
+    SolarSystem,
+    /// Anywhere in the region the book was fetched for.
+    Region,
+    /// Within this many jumps of the order's system.
+    Jumps(u32),
+}
+
+impl Range {
+    /// Reads ESI's range text: `station`, `solarsystem`, `region`, or a jump count. `None` for
+    /// anything else.
+    pub fn parse(text: &str) -> Option<Range> {
+        match text {
+            "station" => Some(Self::Station),
+            "solarsystem" => Some(Self::SolarSystem),
+            "region" => Some(Self::Region),
+            jumps => jumps.parse().ok().map(Self::Jumps),
+        }
+    }
+}
+
 /// One buy or sell order from a region's order book.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Order {
     pub order_id: u64,
     pub type_id: TypeId,
     pub location_id: u64,
+    /// The solar system of the order's station. ESI sends no region with an order.
+    pub system_id: u32,
     pub is_buy: bool,
     pub price: Money,
     pub volume_remain: u64,
+    /// How far from its station the order can be filled.
+    pub range: Range,
 }
 
 /// The order fields we read. ESI's other fields are ignored.
@@ -35,9 +65,11 @@ struct RawOrder {
     order_id: u64,
     type_id: TypeId,
     location_id: u64,
+    system_id: u32,
     is_buy_order: bool,
     price: serde_json::Number,
     volume_remain: u64,
+    range: String,
 }
 
 impl RawOrder {
@@ -51,13 +83,19 @@ impl RawOrder {
                 order_id,
                 text: text.clone(),
             })?;
+        let range = Range::parse(&self.range).ok_or_else(|| MarketError::BadRange {
+            order_id,
+            text: self.range.clone(),
+        })?;
         Ok(Order {
             order_id,
             type_id: self.type_id,
             location_id: self.location_id,
+            system_id: self.system_id,
             is_buy: self.is_buy_order,
             price,
             volume_remain: self.volume_remain,
+            range,
         })
     }
 }
@@ -72,6 +110,47 @@ pub fn parse_orders(json: &str) -> Result<Vec<Order>, MarketError> {
 /// The ESI path for one region's order book.
 pub fn orders_path(region: u32, type_id: TypeId) -> String {
     format!("/markets/{region}/orders/?type_id={type_id}&order_type=all")
+}
+
+/// A station a book is read for, and the system and region it sits in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StationRef {
+    pub id: u64,
+    pub system: u32,
+    pub region: u32,
+}
+
+/// Whether `order` can be filled by someone at `station`. A sell order serves only its own station; a
+/// buy order serves as far as its range reaches. `book_region` is the region the book was fetched
+/// for, which ESI's orders do not name, and `jumps` gives the jump distance between two systems.
+pub fn serves(
+    order: &Order,
+    station: StationRef,
+    book_region: u32,
+    jumps: impl Fn(u32, u32) -> Option<u32>,
+) -> bool {
+    if !order.is_buy {
+        return order.location_id == station.id;
+    }
+    match order.range {
+        Range::Station => order.location_id == station.id,
+        Range::SolarSystem => order.system_id == station.system,
+        Range::Region => book_region == station.region,
+        Range::Jumps(max) => jumps(order.system_id, station.system).is_some_and(|d| d <= max),
+    }
+}
+
+/// The orders `station` can use, in their original order.
+pub fn serving_orders(
+    orders: &[Order],
+    station: StationRef,
+    book_region: u32,
+    jumps: impl Fn(u32, u32) -> Option<u32>,
+) -> Vec<&Order> {
+    orders
+        .iter()
+        .filter(|order| serves(order, station, book_region, &jumps))
+        .collect()
 }
 
 /// A whole book as read from the shared ESI layer.
@@ -129,6 +208,11 @@ fn order_error(route: &str, error: MarketError) -> EsiError {
         MarketError::BadPrice { order_id, text } => EsiError::BadData {
             route: route.to_owned(),
             field: "price",
+            text: format!("order {order_id}: {text}"),
+        },
+        MarketError::BadRange { order_id, text } => EsiError::BadData {
+            route: route.to_owned(),
+            field: "range",
             text: format!("order {order_id}: {text}"),
         },
         MarketError::Network(_)

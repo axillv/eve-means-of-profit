@@ -127,7 +127,7 @@ mod tests {
 
     fn one_order(order_id: u64) -> String {
         format!(
-            r#"[{{"order_id":{order_id},"type_id":11481,"location_id":60003760,"is_buy_order":false,"price":478.6,"volume_remain":5}}]"#
+            r#"[{{"order_id":{order_id},"type_id":11481,"location_id":60003760,"system_id":30000142,"is_buy_order":false,"price":478.6,"volume_remain":5,"range":"region"}}]"#
         )
     }
 
