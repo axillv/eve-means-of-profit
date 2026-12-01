@@ -6,20 +6,25 @@ use std::collections::BTreeSet;
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align, FontFamily, FontId, Id, Layout, RichText, Sense, Ui, UiBuilder, WidgetText, vec2,
+    Align, FontFamily, FontId, Id, Label, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder,
+    WidgetText, vec2,
 };
-use mop_core::money::Rate;
+use mop_core::freight::RateCard;
+use mop_core::money::{Money, Rate};
+use mop_core::trade_route::{HoldFill, RouteError, RouteInput, fill_hold};
 use mop_store::Density;
 use mop_store::FeeSettings;
 use mop_store::plans::SellMode;
 use mop_store::trade_routes::TradeRouteSetup;
 
 use crate::Shared;
-use crate::kit::{self, Header, SheetHeader};
+use crate::build::state::type_name;
+use crate::kit::{self, ButtonKind, Header, SheetHeader};
 use crate::orders::rows::{age_label, grouped};
-use crate::table::Table;
+use crate::status::Notice;
 use crate::table::model::{Column as TableColumn, ColumnKind, Direction, Row};
-use crate::theme::SEMIBOLD;
+use crate::table::{self, Table};
+use crate::theme::{SEMIBOLD, Style};
 
 pub mod books;
 
@@ -28,13 +33,21 @@ use books::{Book, Resolved};
 /// What the routes sheet says before any prices were handed to the page.
 pub const EMPTY_ROUTES: &str = "Prices are not loaded yet. Update prices will fill the table.";
 
+/// The routes table's id; its kept order also drives the hold fill and the multibuy copy.
+fn routes_id() -> Id {
+    Id::new("markets routes")
+}
+
+/// One point of rule, 8 points above and below the 28 point button.
+const FOOTER_HEIGHT: f32 = 45.0;
+
 /// Draws the Markets page: its header, the setup strip and the full-width routes sheet.
 pub fn show(ui: &mut Ui, cx: &mut Shared) {
     let style = cx.style;
     let books = books::books(ui);
     let resolved = books::resolve(ui, cx);
     let tax = books::sales_rate(&resolved.fees);
-    let (rows, icons) = books::rows(ui, cx, &books, tax);
+    let (rows, icons, inputs) = books::rows(cx, &books, &resolved, tax);
     let setup = &resolved.setup;
     let from_full = cx.session.place_label(setup.from_station, cx.sde.as_ref());
     let to_full = cx.session.place_label(setup.to_station, cx.sde.as_ref());
@@ -73,9 +86,12 @@ pub fn show(ui: &mut Ui, cx: &mut Shared) {
         ui,
         &style,
         cx.density,
+        cx,
         !books.is_empty(),
         &rows,
         &icons,
+        &inputs,
+        &resolved,
         &names,
     );
 }
@@ -109,7 +125,7 @@ fn setup_strip(
 /// The route's name, its jumps and the count of profitable rows, on one line.
 fn route_title(
     ui: &mut Ui,
-    style: &crate::theme::Style,
+    style: &Style,
     jumps: Option<u32>,
     names: &Names<'_>,
     books: &[Book],
@@ -149,7 +165,7 @@ fn route_title(
 }
 
 /// The eight settings, wrapped with six point gaps. A chip still holding its default says `assumed`.
-fn setting_chips(ui: &mut Ui, style: &crate::theme::Style, resolved: &Resolved, names: &Names<'_>) {
+fn setting_chips(ui: &mut Ui, style: &Style, resolved: &Resolved, names: &Names<'_>) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         let setup = &resolved.setup;
@@ -233,14 +249,21 @@ fn setting_chips(ui: &mut Ui, style: &crate::theme::Style, resolved: &Resolved, 
     });
 }
 
-/// The results table, or the one line that says what will fill it.
+/// The results table above a footer that fills one hold, or the one line that says what will fill it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the page hands the sheet its style, density, state, books, routes and names"
+)]
 fn routes(
     ui: &mut Ui,
-    style: &crate::theme::Style,
+    style: &Style,
     density: Density,
+    cx: &mut Shared,
     has_books: bool,
     rows: &[Row],
     icons: &[u32],
+    inputs: &[RouteInput<'_>],
+    resolved: &Resolved,
     names: &Names<'_>,
 ) {
     kit::sheet(
@@ -256,19 +279,226 @@ fn routes(
                 ui.label(EMPTY_ROUTES);
                 return;
             }
-            Table::new(Id::new("markets routes"), &columns(names.from, names.to))
-                .no_arrows()
-                .icons("item", &|key| {
-                    // The key is this table's own row index, so it fits a usize.
-                    usize::try_from(key)
-                        .ok()
-                        .and_then(|index| icons.get(index))
-                        .copied()
-                })
-                .start(BTreeSet::new(), Some((4, Direction::Descending)))
-                .show(ui, style, density, rows, None);
+            // The table takes the sheet above the footer; both are placed exactly, with no gap.
+            let spacing = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let height = (ui.available_height() - FOOTER_HEIGHT).max(0.0);
+            let (table_rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(table_rect)
+                    .layout(Layout::top_down(Align::Min)),
+                |ui| {
+                    Table::new(routes_id(), &columns(names.from, names.to))
+                        .no_arrows()
+                        .icons("item", &|key| {
+                            // The key is this table's own row index, so it fits a usize.
+                            usize::try_from(key)
+                                .ok()
+                                .and_then(|index| icons.get(index))
+                                .copied()
+                        })
+                        .start(BTreeSet::new(), Some((4, Direction::Descending)))
+                        .show(ui, style, density, rows, None);
+                },
+            );
+            let (footer_rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), FOOTER_HEIGHT), Sense::hover());
+            ui.spacing_mut().item_spacing.y = spacing;
+
+            // The table has drawn, so its last order is this frame's. The row key is the row index.
+            let ordered = match table::shown_order(ui.ctx(), routes_id()) {
+                Some(order) => order
+                    .iter()
+                    .filter_map(|&key| {
+                        usize::try_from(key)
+                            .ok()
+                            .and_then(|index| inputs.get(index))
+                            .copied()
+                    })
+                    .collect(),
+                None => inputs.to_vec(),
+            };
+            let freight = resolved.freight.as_ref();
+            let fill = fill_hold(
+                &ordered,
+                resolved.setup.cargo,
+                resolved.setup.budget,
+                freight.map_or(0, |freight| freight.jumps),
+                freight.map(|freight| &freight.card),
+            );
+            let chargeable = freight.is_some_and(|freight| has_charge(&freight.card));
+            routes_footer(ui, footer_rect, style, cx, fill, chargeable);
         },
     );
+}
+
+/// Whether the service charges anything: a card that only caps contracts still has no price.
+fn has_charge(card: &RateCard) -> bool {
+    card.per_m3.is_some()
+        || card.per_jump.is_some()
+        || card.per_contract.is_some()
+        || card.collateral.is_some()
+        || card.minimum.is_some()
+}
+
+/// The pinned bar: one line above, the fill in one label and the copy button at its right.
+fn routes_footer(
+    ui: &mut Ui,
+    rect: Rect,
+    style: &Style,
+    cx: &mut Shared,
+    fill: Result<HoldFill, RouteError>,
+    chargeable: bool,
+) {
+    ui.painter().hline(
+        rect.left()..=rect.right(),
+        rect.top() + 0.5,
+        Stroke::new(1.0, style.line),
+    );
+    let inner = rect.shrink2(vec2(14.0, 8.0));
+    let fill = fill.ok().filter(|fill| !fill.items.is_empty());
+    let lines = fill.as_ref().map(|fill| {
+        fill.items
+            .iter()
+            .map(|item| {
+                format!(
+                    "{}\t{}",
+                    type_name(item.type_id, cx.sde.as_ref(), &mut cx.notices),
+                    item.units
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    let count = fill.as_ref().map_or(0, |fill| fill.items.len());
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            let job = match &fill {
+                Some(fill) => fill_job(fill, style, chargeable),
+                None => {
+                    let mut job = LayoutJob::default();
+                    job.append(
+                        "Nothing fits the hold yet.",
+                        0.0,
+                        TextFormat {
+                            font_id: FontId::new(13.0, FontFamily::Proportional),
+                            color: style.mute,
+                            ..TextFormat::default()
+                        },
+                    );
+                    job
+                }
+            };
+            ui.add(Label::new(WidgetText::from(job)).selectable(false));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if kit::add_enabled_button(
+                    ui,
+                    style,
+                    count > 0,
+                    "Copy multibuy",
+                    ButtonKind::Primary,
+                )
+                .clicked()
+                    && let Some(text) = &lines
+                {
+                    ui.ctx().copy_text(text.clone());
+                    cx.notices
+                        .push(Notice::info(format!("Copied {count} lines for multibuy.")));
+                }
+            });
+        },
+    );
+}
+
+/// One label with the plain words mute, the counts and money bold, and the profit in its colour.
+fn fill_job(fill: &HoldFill, style: &Style, chargeable: bool) -> LayoutJob {
+    let plain = FontId::new(13.0, FontFamily::Proportional);
+    let bold = FontId::new(13.0, FontFamily::Name(SEMIBOLD.into()));
+    let muted = |font: FontId| TextFormat {
+        font_id: font,
+        color: style.mute,
+        ..TextFormat::default()
+    };
+    let strong = |font: FontId| TextFormat {
+        font_id: font,
+        color: style.text,
+        ..TextFormat::default()
+    };
+    let whole_m3 = fill
+        .volume
+        .ten_thousandths()
+        .checked_div(10_000)
+        .and_then(|whole| u64::try_from(whole).ok())
+        .map_or_else(|| "—".to_owned(), grouped);
+
+    let mut job = LayoutJob::default();
+    job.append("Fill the hold from the top: ", 0.0, muted(plain.clone()));
+    job.append(
+        &format!("{} items", fill.items.len()),
+        0.0,
+        strong(bold.clone()),
+    );
+    job.append(" · ", 0.0, muted(plain.clone()));
+    job.append(&format!("{whole_m3} m³"), 0.0, muted(plain.clone()));
+    job.append(" · cost ", 0.0, muted(plain.clone()));
+    job.append(
+        &format!("{} M", millions(fill.cost)),
+        0.0,
+        strong(bold.clone()),
+    );
+    if chargeable {
+        job.append(
+            &format!(" · freight {} M", millions(fill.freight)),
+            0.0,
+            muted(plain.clone()),
+        );
+    }
+    job.append(" · profit ", 0.0, muted(plain));
+    job.append(
+        &format!("{} M", millions(fill.profit)),
+        0.0,
+        TextFormat {
+            font_id: bold,
+            color: if fill.profit < Money::ZERO {
+                style.neg
+            } else {
+                style.pos
+            },
+            ..TextFormat::default()
+        },
+    );
+    job
+}
+
+/// Millions of ISK with two decimals, a minus for a loss and no plus for a gain.
+fn millions(amount: Money) -> String {
+    const PER_MILLION: i128 = 10_000_000_000;
+    let sign = if amount < Money::ZERO { "-" } else { "" };
+    let magnitude = i128::from(amount.ten_thousandths())
+        .checked_abs()
+        .unwrap_or(i128::MAX);
+    let rounded = magnitude.checked_mul(100).and_then(|hundredths| {
+        let whole = hundredths.checked_div(PER_MILLION)?;
+        let rest = hundredths.checked_rem(PER_MILLION)?;
+        if rest.checked_mul(2)? >= PER_MILLION {
+            whole.checked_add(1)
+        } else {
+            Some(whole)
+        }
+    });
+    match rounded.and_then(|value| {
+        let whole = value.checked_div(100)?;
+        let cents = value.checked_rem(100)?;
+        Some(format!("{sign}{whole}.{cents:02}"))
+    }) {
+        Some(text) => text,
+        None => "—".to_owned(),
+    }
 }
 
 fn columns(from: &str, to: &str) -> [TableColumn; 7] {

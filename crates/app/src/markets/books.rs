@@ -55,8 +55,8 @@ pub(super) fn books(ui: &Ui) -> Vec<Book> {
 #[derive(Clone)]
 pub(super) struct Freight {
     name: String,
-    card: RateCard,
-    jumps: u32,
+    pub(super) card: RateCard,
+    pub(super) jumps: u32,
 }
 
 /// What the page reads from the store: the saved setup and its freight service.
@@ -64,7 +64,7 @@ pub(super) struct Freight {
 pub(super) struct Resolved {
     pub setup: TradeRouteSetup,
     pub fees: FeeSettings,
-    freight: Option<Freight>,
+    pub(super) freight: Option<Freight>,
     /// The chosen service's name when its jumps could not be worked out.
     unusable_service: Option<String>,
 }
@@ -301,16 +301,21 @@ fn sell_mode(stored: StoredSellMode, fees: &FeeSettings) -> SellMode {
 }
 
 /// One table row per book that still makes a profit, ordered by profit per m³, with the type id
-/// of each row's icon in the same order.
-pub(super) fn rows(ui: &Ui, cx: &mut Shared, books: &[Book], tax: Rate) -> (Vec<Row>, Vec<u32>) {
-    let resolved = resolve(ui, cx);
+/// of each row's icon and the route of each row in the same order.
+pub(super) fn rows<'a>(
+    cx: &mut Shared,
+    books: &'a [Book],
+    resolved: &'a Resolved,
+    tax: Rate,
+) -> (Vec<Row>, Vec<u32>, Vec<RouteInput<'a>>) {
     let now = (cx.clock)();
+    let card = resolved.freight.as_ref().map(|freight| &freight.card);
+    let jumps = resolved.freight.as_ref().map_or(0, |freight| freight.jumps);
     let mut found: Vec<_> = books
         .iter()
         .filter_map(|book| {
             // A side too large to count cannot show a note, so it gets no row.
             let units_listed = listed(&book.sell)?;
-            let card = resolved.freight.as_ref().map(|freight| &freight.card);
             let input = RouteInput {
                 type_id: book.type_id,
                 sell_orders: &book.sell,
@@ -321,13 +326,13 @@ pub(super) fn rows(ui: &Ui, cx: &mut Shared, books: &[Book], tax: Rate) -> (Vec<
                 mode: sell_mode(resolved.setup.sell_mode, &resolved.fees),
                 tax,
                 min_margin: resolved.setup.min_margin,
-                jumps: resolved.freight.as_ref().map_or(0, |freight| freight.jumps),
+                jumps,
                 freight: card,
             };
             let Ok(result) = trade_route::route(&input) else {
                 return None;
             };
-            (result.units > 0).then_some((book, result, units_listed))
+            (result.units > 0).then_some((book, result, units_listed, input))
         })
         .collect();
     found.sort_by(|left, right| {
@@ -337,11 +342,12 @@ pub(super) fn rows(ui: &Ui, cx: &mut Shared, books: &[Book], tax: Rate) -> (Vec<
             .cmp(&left.1.profit_per_m3)
             .then_with(|| left.0.type_id.cmp(&right.0.type_id))
     });
-    let icons = found.iter().map(|(book, _, _)| book.type_id).collect();
+    let icons = found.iter().map(|(book, _, _, _)| book.type_id).collect();
+    let inputs = found.iter().map(|(_, _, _, input)| *input).collect();
     let rows = found
         .into_iter()
         .enumerate()
-        .map(|(key, (book, result, units_listed))| {
+        .map(|(key, (book, result, units_listed, _))| {
             // The key is this run's own row index: on the platforms the app builds for it
             // always fits a u64, so the fallback can never be reached.
             let key = u64::try_from(key).unwrap_or(u64::MAX);
@@ -372,7 +378,7 @@ pub(super) fn rows(ui: &Ui, cx: &mut Shared, books: &[Book], tax: Rate) -> (Vec<
             }
         })
         .collect();
-    (rows, icons)
+    (rows, icons, inputs)
 }
 
 /// How many buy orders the destination holds for the item, and how old the books are. The count

@@ -279,6 +279,97 @@ fn a_service_without_jumps_stays_named_and_noticed() {
     );
 }
 
+/// A page whose books have no profitable row, so the sheet has rows but nothing fits.
+fn page_with_no_profit(env: &Env) -> Harness<'static, App> {
+    let mut harness = rail::markets_harness(env);
+    loaded(&mut harness);
+    rail(&mut harness, "Markets");
+    books::seed(
+        &harness.ctx,
+        &[book(
+            TRITANIUM,
+            vec![order("5.00", 10_000)],
+            vec![order("4.00", 10_000)],
+        )],
+    );
+    harness.run_steps(2);
+    harness
+}
+
+#[test]
+fn the_footer_fills_the_hold_and_copies_exactly_that_fill() {
+    let env = env_with_amarr();
+    let mut harness = page_with_books(&env);
+    let footer = "Fill the hold from the top: 2 items · 2,400 m³ · cost 1.04 M · profit 0.02 M";
+    assert!(shown(&harness, footer), "{footer:?} is the footer");
+    assert!(
+        !harness
+            .query_all_by_label_contains("freight")
+            .next()
+            .is_some(),
+        "a hold the player flies has no freight line"
+    );
+
+    harness.get_by_label("Copy multibuy").click();
+    harness.step();
+    assert_eq!(
+        copied_text(&harness).as_deref(),
+        Some("Tritanium\t140000\nPyerite\t100000")
+    );
+    assert!(
+        notices(&mut harness)
+            .iter()
+            .any(|text| text == "Copied 2 lines for multibuy.")
+    );
+}
+
+#[test]
+fn the_fill_follows_a_resorted_table() {
+    let env = env_with_amarr();
+    let mut harness = page_with_books(&env);
+    // Item ascending puts Pyerite above Tritanium, so it is filled and copied first.
+    harness.get_by_label("Item").click();
+    harness.run_steps(2);
+    harness.get_by_label("Copy multibuy").click();
+    harness.step();
+    assert_eq!(
+        copied_text(&harness).as_deref(),
+        Some("Pyerite\t100000\nTritanium\t140000")
+    );
+}
+
+#[test]
+fn copy_multibuy_is_disabled_when_nothing_fits() {
+    let env = env_with_amarr();
+    let harness = page_with_no_profit(&env);
+    assert!(shown(&harness, "Nothing fits the hold yet."));
+    assert!(
+        harness
+            .get_by_label("Copy multibuy")
+            .accesskit_node()
+            .is_disabled()
+    );
+}
+
+#[test]
+fn an_empty_page_has_no_footer() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    rail(&mut harness, "Markets");
+    assert_eq!(
+        harness.query_all_by_label_contains("Fill the hold").count(),
+        0
+    );
+    assert_eq!(
+        harness
+            .query_all_by_label_contains("Nothing fits the hold")
+            .count(),
+        0
+    );
+    assert_eq!(harness.query_all_by_label("Copy multibuy").count(), 0);
+}
+
 #[test]
 fn the_page_with_rows_matches_its_snapshot() {
     let env = env_with_amarr();

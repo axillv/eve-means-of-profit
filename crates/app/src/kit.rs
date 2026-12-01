@@ -61,6 +61,23 @@ pub fn add_button(ui: &mut Ui, style: &Style, text: &str, kind: ButtonKind) -> R
     draw(ui, style, text, kind, height, 12.0, font)
 }
 
+/// Draws the same 28 px button, dimmed and unclickable when `enabled` is false.
+pub fn add_enabled_button(
+    ui: &mut Ui,
+    style: &Style,
+    enabled: bool,
+    text: &str,
+    kind: ButtonKind,
+) -> Response {
+    ui.scope(|ui| {
+        if !enabled {
+            ui.disable();
+        }
+        add_button(ui, style, text, kind)
+    })
+    .inner
+}
+
 /// Draws `text` as a small button of `kind`, 24 px tall with 9 px side padding, in a scope so the
 /// caller's spacing stays untouched.
 pub fn add_small_button(ui: &mut Ui, style: &Style, text: &str, kind: ButtonKind) -> Response {
@@ -82,7 +99,15 @@ fn draw(
     pad: f32,
     font: FontId,
 ) -> Response {
-    let colors = button_colors(style, kind);
+    let colors = if ui.is_enabled() {
+        button_colors(style, kind)
+    } else {
+        Colors {
+            fill: style.row,
+            stroke: style.line,
+            text: style.mute,
+        }
+    };
     let galley = text_galley(ui, text, colors.text, font, kind == ButtonKind::Primary);
     let size = vec2(galley.size().x + 2.0 * pad, height);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
@@ -427,7 +452,7 @@ mod tests {
     use std::rc::Rc;
 
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     use super::*;
 
@@ -475,6 +500,50 @@ mod tests {
                 style.apply(ui.ctx());
                 setting_chip(ui, &style, "From", "Jita 4-4", assumed);
             })
+    }
+
+    fn enabled_harness(clicks: Rc<Cell<usize>>, enabled: bool) -> Harness<'static> {
+        let style = Style::eve_dense();
+        Harness::builder()
+            .with_size(vec2(400.0, 200.0))
+            .build_ui(move |ui| {
+                style.apply(ui.ctx());
+                if add_enabled_button(ui, &style, enabled, "Copy multibuy", ButtonKind::Primary)
+                    .clicked()
+                {
+                    clicks.set(clicks.get() + 1);
+                }
+            })
+    }
+
+    #[test]
+    fn a_disabled_button_keeps_its_height_but_cannot_be_clicked() {
+        let clicks = Rc::new(Cell::new(0));
+        let mut disabled = enabled_harness(Rc::clone(&clicks), false);
+        disabled.run_steps(2);
+        assert!(
+            disabled
+                .get_by_label("Copy multibuy")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert_eq!(disabled.get_by_label("Copy multibuy").rect().height(), 28.0);
+        disabled.get_by_label("Copy multibuy").click();
+        disabled.run_steps(2);
+        assert_eq!(clicks.get(), 0);
+
+        let clicks = Rc::new(Cell::new(0));
+        let mut enabled = enabled_harness(Rc::clone(&clicks), true);
+        enabled.run_steps(2);
+        assert!(
+            !enabled
+                .get_by_label("Copy multibuy")
+                .accesskit_node()
+                .is_disabled()
+        );
+        enabled.get_by_label("Copy multibuy").click();
+        enabled.run_steps(2);
+        assert_eq!(clicks.get(), 1);
     }
 
     #[test]

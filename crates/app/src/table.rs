@@ -48,6 +48,13 @@ pub fn resort_request(panel: Id) -> Id {
     panel.with("re-sort")
 }
 
+/// The row keys the table with this id showed in its last frame, in the order shown. `None` before
+/// the table has drawn. Callers use it to follow a header sort without changing the table.
+pub fn shown_order(ctx: &egui::Context, id: Id) -> Option<Vec<u64>> {
+    ctx.data(|data| data.get_temp::<State>(id))
+        .map(|state| state.last)
+}
+
 /// The key of the counter that asks every table to sort at once.
 fn resort_all_key() -> Id {
     Id::new("table resort")
@@ -1805,6 +1812,29 @@ mod tests {
             .ctx
             .data(|data| data.get_temp(id))
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_shown_order_follows_a_header_click() {
+        let style = Style::eve_dense();
+        let id = Id::new("shown order test");
+        let rows = value_rows();
+        let mut harness = Harness::builder()
+            .with_size(vec2(800.0, 400.0))
+            .build_ui(move |ui| {
+                style.apply(ui.ctx());
+                let columns = columns();
+                Table::new(id, &columns).show(ui, &style, Density::Normal, &rows, None);
+            });
+        harness.run_steps(2);
+        assert_eq!(shown_order(&harness.ctx, id), Some(vec![1, 2, 3]));
+
+        // Value starts unsorted; one click sorts it descending, the next ascending.
+        harness.get_by_label("Value").click();
+        harness.run_steps(2);
+        harness.get_by_label("Value").click();
+        harness.run_steps(2);
+        assert_eq!(shown_order(&harness.ctx, id), Some(vec![3, 2, 1]));
     }
 
     #[test]

@@ -50,6 +50,24 @@ pub struct RouteInput<'a> {
     pub freight: Option<&'a RateCard>,
 }
 
+/// One item of a hold filled in the order the caller gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilledItem {
+    pub type_id: TypeId,
+    pub units: u64,
+    pub avg_buy: Money,
+}
+
+/// What one hold holds, costs and leaves after freight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldFill {
+    pub items: Vec<FilledItem>,
+    pub volume: Volume,
+    pub cost: Money,
+    pub freight: Money,
+    pub profit: Money,
+}
+
 /// The result of a viable route. A route that makes no profit has an empty row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteRow {
@@ -325,6 +343,20 @@ fn walk(
     Ok(result)
 }
 
+/// The parts of a card that grow with the units carried. Fixed charges are left out of the walk so
+/// they cannot stop the first slice; they are charged once on the finished run.
+fn variable_card(card: &RateCard) -> RateCard {
+    RateCard {
+        per_m3: card.per_m3,
+        per_jump: None,
+        per_contract: None,
+        collateral: card.collateral,
+        minimum: None,
+        max_m3: card.max_m3,
+        max_collateral: card.max_collateral,
+    }
+}
+
 /// Walk both books and work out the row of the run that still clears the margin.
 pub fn route(input: &RouteInput) -> Result<RouteRow, RouteError> {
     check_input(input)?;
@@ -335,15 +367,7 @@ pub fn route(input: &RouteInput) -> Result<RouteRow, RouteError> {
         .map(|order| order.price)
         .min()
         .unwrap_or(Money::ZERO);
-    let variable_card = input.freight.map(|card| RateCard {
-        per_m3: card.per_m3,
-        per_jump: None,
-        per_contract: None,
-        collateral: card.collateral,
-        minimum: None,
-        max_m3: card.max_m3,
-        max_collateral: card.max_collateral,
-    });
+    let variable_card = input.freight.map(variable_card);
     let result = walk(input, variable_card.as_ref(), value)?;
 
     let full_freight = match input.freight {
@@ -409,9 +433,98 @@ pub fn route(input: &RouteInput) -> Result<RouteRow, RouteError> {
     })
 }
 
+/// Fill one hold from the inputs in the order given, spending what is left of the budget on each
+/// one. The margin stop sees the freight that grows with units; the whole quote, with its fixed
+/// parts and contract minimums, is charged once on the finished hold.
+pub fn fill_hold(
+    inputs: &[RouteInput<'_>],
+    cargo: Volume,
+    budget: Option<Money>,
+    jumps: u32,
+    card: Option<&RateCard>,
+) -> Result<HoldFill, RouteError> {
+    let variable = card.map(variable_card);
+    let mut cargo_left = cargo;
+    let mut budget_left = budget;
+    let mut items = Vec::new();
+    let mut lines = Vec::new();
+    let mut volume = Volume::default();
+    let mut cost = Money::ZERO;
+    let mut profit = Money::ZERO;
+
+    for input in inputs {
+        if cargo_left == Volume::default() || budget_left == Some(Money::ZERO) {
+            break;
+        }
+        let row = route(&RouteInput {
+            cargo: cargo_left,
+            budget: budget_left,
+            jumps,
+            freight: variable.as_ref(),
+            ..*input
+        })?;
+        if row.units == 0 {
+            break;
+        }
+        let used = input
+            .unit_volume
+            .checked_mul_qty(row.units)
+            .ok_or(RouteError::OutOfRange)?;
+        cargo_left = Volume::from_ten_thousandths(
+            cargo_left
+                .ten_thousandths()
+                .checked_sub(used.ten_thousandths())
+                .ok_or(RouteError::OutOfRange)?,
+        );
+        if let Some(left) = budget_left {
+            budget_left = Some(
+                left.checked_sub(row.buy_spend)
+                    .ok_or(RouteError::OutOfRange)?,
+            );
+        }
+        volume = volume.checked_add(used).ok_or(RouteError::OutOfRange)?;
+        cost = cost
+            .checked_add(row.buy_spend)
+            .ok_or(RouteError::OutOfRange)?;
+        profit = profit
+            .checked_add(row.run_profit)
+            .ok_or(RouteError::OutOfRange)?;
+        items.push(FilledItem {
+            type_id: input.type_id,
+            units: row.units,
+            avg_buy: row.avg_buy,
+        });
+        lines.push(CargoLine {
+            type_id: input.type_id,
+            units: row.units,
+            unit_volume: input.unit_volume,
+            unit_value: row.avg_buy,
+        });
+    }
+
+    let freight = match card {
+        Some(card) => {
+            quote(card, jumps, &lines, Packing::TopUp)
+                .map_err(RouteError::Freight)?
+                .total
+        }
+        None => Money::ZERO,
+    };
+    Ok(HoldFill {
+        items,
+        volume,
+        cost,
+        freight,
+        profit: profit.checked_sub(freight).ok_or(RouteError::OutOfRange)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_CARGO, Order, RouteError, RouteInput, RouteRow, route};
+    use super::{
+        DEFAULT_CARGO, FilledItem, HoldFill, Order, RouteError, RouteInput, RouteRow, fill_hold,
+        route,
+    };
     use crate::fees::BrokerFee;
     use crate::freight::RateCard;
     use crate::money::{Money, Rate};
@@ -676,6 +789,142 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result, row(0, "0", "0", "0", "0", "0", 0));
+    }
+
+    #[test]
+    fn the_fill_walks_rows_in_order_until_the_hold_is_full() {
+        let tritanium = [order("4.00", 100_000)];
+        let tritanium_buy = [order("4.60", 100_000)];
+        let pyerite = [order("4.00", 6_150_000)];
+        let pyerite_buy = [order("4.35", 6_150_000)];
+        let inputs = [
+            RouteInput {
+                type_id: 34,
+                ..input(&tritanium, &tritanium_buy)
+            },
+            RouteInput {
+                type_id: 35,
+                ..input(&pyerite, &pyerite_buy)
+            },
+        ];
+        assert_eq!(
+            fill_hold(&inputs, DEFAULT_CARGO, None, 0, None).expect("a full hold"),
+            HoldFill {
+                items: vec![
+                    FilledItem {
+                        type_id: 34,
+                        units: 100_000,
+                        avg_buy: isk("4.00"),
+                    },
+                    FilledItem {
+                        type_id: 35,
+                        units: 6_150_000,
+                        avg_buy: isk("4.00"),
+                    },
+                ],
+                volume: m3("62500"),
+                cost: isk("25000000"),
+                freight: Money::ZERO,
+                profit: isk("171562.50"),
+            }
+        );
+    }
+
+    #[test]
+    fn a_budget_that_runs_out_mid_item_takes_a_partial_run() {
+        let cheap = [order("1.00", 400_000)];
+        let cheap_buy = [order("2.00", 400_000)];
+        let dear = [order("2.50", 1_000_000)];
+        let dear_buy = [order("3.00", 1_000_000)];
+        let inputs = [
+            RouteInput {
+                type_id: 34,
+                ..input(&cheap, &cheap_buy)
+            },
+            RouteInput {
+                type_id: 35,
+                ..input(&dear, &dear_buy)
+            },
+        ];
+        let fill = fill_hold(&inputs, DEFAULT_CARGO, Some(isk("1000000")), 0, None)
+            .expect("a partial second run");
+        assert_eq!(
+            fill.items,
+            vec![
+                FilledItem {
+                    type_id: 34,
+                    units: 400_000,
+                    avg_buy: isk("1.00"),
+                },
+                FilledItem {
+                    type_id: 35,
+                    units: 240_000,
+                    avg_buy: isk("2.50"),
+                },
+            ]
+        );
+        assert_eq!(fill.volume, m3("6400"));
+        assert_eq!(fill.cost, isk("1000000"));
+        assert_eq!(fill.freight, Money::ZERO);
+        assert_eq!(fill.profit, isk("406000"));
+    }
+
+    #[test]
+    fn a_freight_minimum_is_charged_once_on_the_filled_hold() {
+        let tritanium = [order("4.00", 100_000)];
+        let tritanium_buy = [order("4.60", 100_000)];
+        let pyerite = [order("4.00", 100_000)];
+        let pyerite_buy = [order("4.60", 100_000)];
+        let inputs = [
+            RouteInput {
+                type_id: 34,
+                ..input(&tritanium, &tritanium_buy)
+            },
+            RouteInput {
+                type_id: 35,
+                ..input(&pyerite, &pyerite_buy)
+            },
+        ];
+        let card = RateCard {
+            minimum: Some(isk("1000000")),
+            ..RateCard::default()
+        };
+        let fill = fill_hold(&inputs, DEFAULT_CARGO, None, 0, Some(&card)).expect("one contract");
+        assert_eq!(fill.items.len(), 2);
+        assert_eq!(fill.volume, m3("2000"));
+        assert_eq!(fill.cost, isk("800000"));
+        assert_eq!(fill.freight, isk("1000000"));
+        assert_eq!(fill.profit, isk("-949000"));
+    }
+
+    #[test]
+    fn nothing_fitting_leaves_an_empty_fill() {
+        let sell = [order("5.00", 100_000)];
+        let buy = [order("4.00", 100_000)];
+        let inputs = [input(&sell, &buy)];
+        let empty = HoldFill {
+            items: Vec::new(),
+            volume: Volume::default(),
+            cost: Money::ZERO,
+            freight: Money::ZERO,
+            profit: Money::ZERO,
+        };
+        assert_eq!(
+            fill_hold(&inputs, DEFAULT_CARGO, None, 0, None),
+            Ok(empty.clone())
+        );
+        assert_eq!(fill_hold(&[], DEFAULT_CARGO, None, 0, None), Ok(empty));
+    }
+
+    #[test]
+    fn an_out_of_range_fill_is_an_error() {
+        let negative = [order("-0.0001", 10)];
+        let buy = [order("5", 10)];
+        let inputs = [input(&negative, &buy)];
+        assert_eq!(
+            fill_hold(&inputs, DEFAULT_CARGO, None, 0, None),
+            Err(RouteError::OutOfRange)
+        );
     }
 
     #[test]
