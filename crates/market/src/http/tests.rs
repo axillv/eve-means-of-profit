@@ -53,6 +53,7 @@ fn over_long_request() -> (String, JoinHandle<()>) {
             if stream.write_all(&chunk[..size]).is_err() {
                 return;
             }
+            // `take` never exceeds `left`, so this cannot saturate.
             left = left.saturating_sub(take);
         }
     });
