@@ -16,7 +16,6 @@ pub mod images;
 pub mod item_panel;
 pub mod jobs;
 pub mod kit;
-pub mod layout;
 pub mod net_worth;
 pub mod orders;
 pub mod rail;
@@ -32,7 +31,7 @@ pub mod today;
 pub mod what_to_build;
 pub mod worker;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::ops::ControlFlow;
@@ -44,7 +43,7 @@ use std::sync::{Arc, Mutex};
 use egui::{
     Context, Key, Modifiers, Sense, Stroke, Ui, ViewportCommand, WidgetInfo, WidgetType, vec2,
 };
-use egui_dock::{DockState, NodeIndex};
+use egui_dock::DockState;
 use egui_phosphor::regular;
 use mop_esi::character_data::Refreshed;
 use mop_esi::error::EsiError;
@@ -65,16 +64,11 @@ use assets::{AssetsPage, AssetsPanel};
 use build::{BuildPage, BuildPanel};
 use characters::{CharactersPage, CharactersPanel};
 use claims::ClaimsState;
-use dock::UserNames;
 use first_run::{Reply, Startup};
 use jobs::{JobsPage, JobsPanel};
-use layout::add_to::AddTo;
-use layout::files::Files;
-use layout::model::{Binding, Layout, PanelRef, Slot};
-use layout::user::UserLayouts;
 use net_worth::{NetWorthPage, NetWorthPanel};
 use orders::{OrdersPage, OrdersPanel};
-use rail::{Page, RailAction, Shown};
+use rail::Page;
 use selection::Selection;
 use session::{EveAccess, Loaded, Session};
 use setup::{SetupPage, SetupPanel};
@@ -334,11 +328,6 @@ fn saved_docks(store: &Store) -> Result<Docks, mop_store::StoreError> {
     })
 }
 
-/// The egui temp id that holds the text in the `Paste layout` window while it is open.
-fn paste_layout_id() -> egui::Id {
-    egui::Id::new("paste layout window text")
-}
-
 /// Asks the next frame to check for a new version as the player's own request.
 pub fn request_new_version_check(ctx: &Context) {
     ctx.data_mut(|data| data.insert_temp(new_version_check_id(), true));
@@ -347,227 +336,6 @@ pub fn request_new_version_check(ctx: &Context) {
 /// The egui temp flag a player's version-check request leaves for the next frame.
 fn new_version_check_id() -> egui::Id {
     egui::Id::new("new version check asked")
-}
-
-/// The arrangement of a shipped page's dock as a player's layout: every tab by its panel's title,
-/// a panel this version knows by its key, and one it does not by the title as written. Every slot
-/// follows the selection.
-fn page_arrangement<P: Copy>(dock: &DockState<P>, title: fn(P) -> &'static str) -> Layout {
-    let slots = dock.map_tabs(|panel| {
-        let name = title(*panel);
-        let panel = layout::panels::panels()
-            .iter()
-            .find(|info| info.name == name)
-            .map_or_else(
-                || PanelRef::Unknown(name.to_owned()),
-                |info| PanelRef::Known(info.key),
-            );
-        Slot {
-            panel,
-            binding: Binding::Follow,
-        }
-    });
-    layout::dock_convert::from_dock(&slots, "")
-}
-
-/// The names a player's layout needs for its headers: what is selected to follow, and the name of
-/// every pin the layout holds.
-struct LayoutNames {
-    selected_plan: Option<(i64, String)>,
-    selected_stockpile: Option<(i64, String)>,
-    pins: Vec<(Binding, String)>,
-}
-
-impl LayoutNames {
-    /// Reads the selected plan from the Build page, the selected stockpile from the selection, and
-    /// the name of every pin in `layout` from the store. A lookup that fails is treated as a missing
-    /// plan or stockpile, so a damaged database shows "pinned: deleted" rather than no page.
-    fn read(
-        layout: &Layout,
-        build_page: &BuildPage,
-        selection: &Selection,
-        store: &mut Store,
-    ) -> Self {
-        let selected_plan = build_page.selected.and_then(|id| {
-            build_page
-                .record
-                .as_ref()
-                .map(|record| (id, record.name.clone()))
-        });
-        let selected_stockpile = selection
-            .stockpile
-            .and_then(|id| stockpile_name(store, id).map(|name| (id, name)));
-        let mut pins: Vec<(Binding, String)> = Vec::new();
-        if let Some(root) = &layout.root {
-            for slot in root.slots() {
-                if matches!(slot.binding, Binding::Follow)
-                    || pins.iter().any(|(pin, _)| *pin == slot.binding)
-                {
-                    continue;
-                }
-                let name = match &slot.binding {
-                    Binding::Follow => None,
-                    Binding::PinPlan(id) => plan_name(store, *id),
-                    Binding::PinStockpile(id) => stockpile_name(store, *id),
-                };
-                if let Some(name) = name {
-                    pins.push((slot.binding.clone(), name));
-                }
-            }
-        }
-        Self {
-            selected_plan,
-            selected_stockpile,
-            pins,
-        }
-    }
-}
-
-/// The saved plan `id`'s name, or `None` when it is gone or cannot be read.
-fn plan_name(store: &mut Store, id: i64) -> Option<String> {
-    match store.plan(id) {
-        Ok(plan) => plan.map(|plan| plan.name),
-        Err(_) => None,
-    }
-}
-
-/// The saved stockpile `id`'s name, or `None` when it is gone or cannot be read.
-fn stockpile_name(store: &mut Store, id: i64) -> Option<String> {
-    match store.stockpile(id) {
-        Ok(stockpile) => stockpile.map(|stockpile| stockpile.name),
-        Err(_) => None,
-    }
-}
-
-/// The page state a player's layout panel reads, one mutable reference per shipped page that a
-/// panel cannot pin. The Build and Stockpiles pages are drawn by their own code, because a pinned
-/// panel reads a page of its own.
-struct PageStates<'a> {
-    assets: &'a mut AssetsPage,
-    net_worth: &'a mut NetWorthPage,
-    orders: &'a mut OrdersPage,
-    jobs: &'a mut JobsPage,
-    characters: &'a mut CharactersPage,
-    setup: &'a mut SetupPage,
-}
-
-/// Draws the panel of a player's layout named by `key`. Only a key in the panel list reaches here,
-/// and a key with no shipped panel draws nothing. The Build and Stockpiles panels are drawn by the
-/// caller, which picks the page the slot is bound to.
-fn show_panel(key: &str, ui: &mut Ui, pages: &mut PageStates, cx: &mut Shared) {
-    match key.split_once('.') {
-        Some(("assets", _)) => show_assets_panel(key, ui, &mut *pages.assets, cx),
-        Some(("net_worth", _)) => show_net_worth_panel(key, ui, &mut *pages.net_worth, cx),
-        Some(("orders", _)) => {
-            if key == "orders.orders" {
-                orders::show(&mut *pages.orders, OrdersPanel::Orders, ui, cx);
-            }
-        }
-        Some(("jobs", _)) => {
-            if key == "jobs.industry_jobs" {
-                jobs::show(&mut *pages.jobs, JobsPanel::IndustryJobs, ui, cx);
-            }
-        }
-        Some(("characters", _)) => show_characters_panel(key, ui, &mut *pages.characters, cx),
-        Some(("setup", _)) => show_setup_panel(key, ui, &mut *pages.setup, cx),
-        _ if key == "item" => item_panel::show(ui, cx),
-        _ => {}
-    }
-}
-
-/// The Build page a slot pinned to plan `id` draws: made and loaded the first time the slot is
-/// shown, then kept for the session.
-fn pinned_plan<'a>(
-    pinned: &'a mut HashMap<i64, BuildPage>,
-    id: i64,
-    cx: &mut Shared,
-) -> &'a mut BuildPage {
-    pinned.entry(id).or_insert_with(|| {
-        let mut page = BuildPage::default();
-        page.load(id, cx);
-        page
-    })
-}
-
-/// The Stockpiles page a slot pinned to stockpile `id` draws: made with `open` the first time the
-/// slot is shown, then kept for the session. `open` selects the stockpile for the page on show, so
-/// the selection it was given is put back.
-fn pinned_stockpile<'a>(
-    pinned: &'a mut HashMap<i64, StockpilesPage>,
-    id: i64,
-    cx: &mut Shared,
-) -> &'a mut StockpilesPage {
-    pinned.entry(id).or_insert_with(|| {
-        let mut page = StockpilesPage::default();
-        let selected = cx.selection.stockpile;
-        page.open(id, cx);
-        cx.selection.stockpile = selected;
-        page
-    })
-}
-
-fn show_build_panel(key: &str, ui: &mut Ui, page: &mut BuildPage, cx: &mut Shared) {
-    let panel = match key {
-        "build.plans" => BuildPanel::Plans,
-        "build.steps" => BuildPanel::Steps,
-        "build.buy_list" => BuildPanel::BuyList,
-        // The pasted stock is a window of the Plan panel, so that panel shows its page.
-        "build.plan" | "build.pasted_stock" => BuildPanel::Plan,
-        _ => return,
-    };
-    build::show(page, panel, ui, cx);
-}
-
-fn show_assets_panel(key: &str, ui: &mut Ui, page: &mut AssetsPage, cx: &mut Shared) {
-    let panel = match key {
-        "assets.places" => AssetsPanel::Places,
-        "assets.assets" => AssetsPanel::Assets,
-        _ => return,
-    };
-    assets::show(page, panel, ui, cx);
-}
-
-fn show_net_worth_panel(key: &str, ui: &mut Ui, page: &mut NetWorthPage, cx: &mut Shared) {
-    let panel = match key {
-        "net_worth.net_worth" => NetWorthPanel::NetWorth,
-        "net_worth.by_character" => NetWorthPanel::ByCharacter,
-        "net_worth.right_now" => NetWorthPanel::RightNow,
-        _ => return,
-    };
-    net_worth::show(page, panel, ui, cx);
-}
-
-fn show_characters_panel(key: &str, ui: &mut Ui, page: &mut CharactersPage, cx: &mut Shared) {
-    let panel = match key {
-        "characters.characters" => CharactersPanel::Characters,
-        "characters.jeve_data" => CharactersPanel::JeveData,
-        _ => return,
-    };
-    characters::show(page, panel, ui, cx);
-}
-
-fn show_setup_panel(key: &str, ui: &mut Ui, page: &mut SetupPage, cx: &mut Shared) {
-    let panel = match key {
-        "setup.facilities" => SetupPanel::Facilities,
-        "setup.freight_services" => SetupPanel::FreightServices,
-        "setup.price_history" => SetupPanel::PriceHistory,
-        "setup.price_rule" => SetupPanel::PriceRule,
-        "setup.structures" => SetupPanel::Structures,
-        "setup.fees" => SetupPanel::Fees,
-        "setup.invention" => SetupPanel::Invention,
-        "setup.display" => SetupPanel::Display,
-        _ => return,
-    };
-    setup::show(page, panel, ui, cx);
-}
-
-fn show_stockpiles_panel(key: &str, ui: &mut Ui, page: &mut StockpilesPage, cx: &mut Shared) {
-    let panel = match key {
-        "stockpiles.stockpiles" => StockpilesPanel::Stockpiles,
-        "stockpiles.contents" => StockpilesPanel::Contents,
-        _ => return,
-    };
-    page.show(panel, ui, cx);
 }
 
 /// The icon a page entry shows in the icons-only rail.
@@ -944,19 +712,7 @@ pub struct App {
     events: Receiver<Event>,
     events_tx: Sender<Event>,
     page: Page,
-    /// The player's layouts and their file.
-    user: UserLayouts,
-    /// The layout on show, `None` when a shipped page is.
-    layout_shown: Option<usize>,
-    /// The `Add to layout…` window and the layout it last used.
-    add_to: AddTo,
-    /// The plan each pinned plan panel shows, made when the panel is first shown.
-    pinned_plans: HashMap<i64, BuildPage>,
-    /// The stockpile each pinned stockpile panel shows, made when the panel is first shown.
-    pinned_stockpiles: HashMap<i64, StockpilesPage>,
     what_to_build_page: WhatToBuildPage,
-    /// The open and save dialogs, and where their layouts come from and go to.
-    files: Files,
     build_page: BuildPage,
     build_dock: DockState<BuildPanel>,
     assets_page: AssetsPage,
@@ -1054,14 +810,8 @@ impl App {
         fs::create_dir_all(&config.cache_dir)?;
         start_images(ctx, &config.data_dir);
         let now = (config.clock)();
-        let (user, layout_notices) = UserLayouts::load(
-            config.data_dir.join("layouts.txt"),
-            layout::panels::panels(),
-            now,
-        );
         let opened = Store::open(&config.data_dir.join(USER_DB), now)?;
-        let mut notices = fresh_start_notice(opened.started_fresh.as_ref());
-        notices.extend(layout_notices);
+        let notices = fresh_start_notice(opened.started_fresh.as_ref());
         let mut store = opened.store;
         let recorder = Arc::new(history::Recorder::open(
             &config.data_dir.join(USER_DB),
@@ -1113,13 +863,7 @@ impl App {
             events,
             events_tx,
             page: Page::Today,
-            user,
-            layout_shown: None,
-            add_to: AddTo::default(),
-            pinned_plans: HashMap::new(),
-            pinned_stockpiles: HashMap::new(),
             what_to_build_page: WhatToBuildPage::default(),
-            files: Files::native(),
             build_page: BuildPage::default(),
             build_dock: docks.build,
             assets_page: AssetsPage,
@@ -1186,15 +930,9 @@ impl App {
         }
     }
 
-    /// Replaces the open and save dialogs, for code that drives the app from outside.
-    pub fn set_files(&mut self, files: Files) {
-        self.files = files;
-    }
-
-    /// Makes `page` the page on show, and takes any player's layout off the screen.
+    /// Makes `page` the page on show.
     fn go_to(&mut self, page: Page) {
         self.page = page;
-        self.layout_shown = None;
     }
 
     /// Saves the window's current size and position, so the next run opens it there.
@@ -1245,8 +983,6 @@ impl App {
         }
         self.zoom_with_keys(ui);
         self.menu_bar(ui);
-        self.paste_window(ui);
-        self.add_to_layout();
         let activity = self.activity();
         let idle = self.idle_text();
         let characters = status::characters_text(&self.shared.session, (self.shared.clock)());
@@ -1276,10 +1012,6 @@ impl App {
             | Startup::Importing { .. }
             | Startup::Cancelled
             | Startup::Failed(_) => self.first_run_screen(ui),
-        }
-        if let Some((index, notices)) = layout::gallery::show(ui.ctx(), &mut self.user) {
-            self.layout_shown = Some(index);
-            self.shared.notices.extend(notices);
         }
         table::sync_sorts(&ui.ctx().clone(), &mut self.shared);
         if std::mem::take(&mut self.clear_update_note) {
@@ -1316,21 +1048,6 @@ impl App {
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
-                    if ui.button("Open layout file…").clicked() {
-                        self.open_layout_file();
-                        ui.close();
-                    }
-                    if ui.button("Paste layout").clicked() {
-                        self.ctx.data_mut(|data| {
-                            data.insert_temp(paste_layout_id(), String::new());
-                        });
-                        ui.close();
-                    }
-                    if ui.button("Layout gallery…").clicked() {
-                        layout::gallery::open(ui.ctx());
-                        ui.close();
-                    }
-                    ui.separator();
                     if ui.button("Quit").clicked() {
                         let ctx = ui.ctx().clone();
                         self.save_window_now(&ctx);
@@ -1346,40 +1063,6 @@ impl App {
                 });
             });
         });
-    }
-
-    /// Draws the `Paste layout` window while it is open. `Add` reads the text and closes the
-    /// window; `Cancel` closes it and reads nothing.
-    fn paste_window(&mut self, ui: &mut Ui) {
-        let id = paste_layout_id();
-        let Some(mut text) = ui.ctx().data(|data| data.get_temp::<String>(id)) else {
-            return;
-        };
-        let mut add = false;
-        let mut cancel = false;
-        egui::Window::new("Paste layout")
-            .id(egui::Id::new("paste layout window"))
-            .collapsible(false)
-            .resizable(true)
-            .show(ui.ctx(), |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut text)
-                        .desired_rows(12)
-                        .desired_width(520.0),
-                );
-                ui.horizontal(|ui| {
-                    add = ui.button("Add").clicked();
-                    cancel = ui.button("Cancel").clicked();
-                });
-            });
-        if add {
-            self.add_pasted(&text);
-            ui.ctx().data_mut(|data| data.remove::<String>(id));
-        } else if cancel {
-            ui.ctx().data_mut(|data| data.remove::<String>(id));
-        } else {
-            ui.ctx().data_mut(|data| data.insert_temp(id, text));
-        }
     }
 
     /// Draws the newest release's `What's new` window while it is open, and takes the answer.
@@ -1427,197 +1110,27 @@ impl App {
         }
     }
 
-    /// Opens the `Add to layout…` window when a panel asked for it, and adds the panel when the
-    /// window answers. The page on show and the rail selection stay as they are.
-    fn add_to_layout(&mut self) {
-        if let Some(name) = dock::take_add_request(&self.ctx) {
-            self.add_to.open(&name, layout::panels::panels());
-        }
-        let selected_plan = self.build_page.selected.and_then(|id| {
-            self.build_page
-                .record
-                .as_ref()
-                .map(|record| (id, record.name.as_str()))
-        });
-        let selected_stockpile = self
-            .shared
-            .selection
-            .stockpile
-            .and_then(|id| stockpile_name(&mut self.shared.store, id).map(|name| (id, name)));
-        let selected_stockpile = selected_stockpile
-            .as_ref()
-            .map(|(id, name)| (*id, name.as_str()));
-        let Some(outcome) = self.add_to.show(
-            &self.ctx,
-            &self.user.layouts,
-            selected_plan,
-            selected_stockpile,
-        ) else {
-            return;
-        };
-        let Some(panel) = layout::panels::panels()
-            .iter()
-            .find(|info| outcome.slot.panel == PanelRef::Known(info.key))
-            .map(|info| info.name)
-        else {
-            return;
-        };
-        let (_, notice) = layout::add_to::add(&mut self.user.layouts, outcome, panel);
-        self.shared.notices.push(notice);
-        if let Some(notice) = self.user.save() {
-            self.shared.notices.push(notice);
-        }
-    }
-
-    /// Reads the file the player picked and adds its layout. A file dialog the player cancelled
-    /// changes nothing.
-    fn open_layout_file(&mut self) {
-        let Some(path) = (self.files.open)() else {
-            return;
-        };
-        let taken = self.taken_names();
-        let taken: Vec<&str> = taken.iter().map(String::as_str).collect();
-        match layout::files::import_file(&path, layout::panels::panels(), &taken) {
-            Ok(imported) => self.add_imported(imported),
-            Err(notice) => build::state::push_error(&mut self.shared.notices, notice.text),
-        }
-    }
-
-    /// Reads a layout pasted into the `Paste layout` window and adds it.
-    fn add_pasted(&mut self, text: &str) {
-        let taken = self.taken_names();
-        let taken: Vec<&str> = taken.iter().map(String::as_str).collect();
-        match layout::files::import_text(text, layout::panels::panels(), &taken) {
-            Ok(imported) => self.add_imported(imported),
-            Err(notice) => build::state::push_error(&mut self.shared.notices, notice.text),
-        }
-    }
-
-    /// Adds an imported layout, shows it, and reports what came in and what was left out.
-    fn add_imported(&mut self, imported: layout::files::Imported) {
-        let (index, saved) = self.user.push(imported.layout);
-        self.layout_shown = Some(index);
-        self.shared.notices.extend(imported.notices);
-        if let Some(notice) = saved {
-            build::state::push_error(&mut self.shared.notices, notice.text);
-        }
-    }
-
-    /// Every name a new layout may not take: every page label and every layout name.
-    fn taken_names(&self) -> Vec<String> {
-        let mut taken: Vec<String> = Page::ALL
-            .iter()
-            .map(|page| page.label().to_owned())
-            .collect();
-        taken.extend(self.user.names());
-        taken
-    }
-
-    /// The arrangement of a shipped page's dock as a player's layout.
-    fn page_layout(&self, page: Page) -> Layout {
-        match page {
-            Page::Today | Page::WhatToBuild => Layout {
-                name: String::new(),
-                root: None,
-            },
-            Page::Build => page_arrangement(&self.build_dock, BuildPanel::title),
-            Page::Assets => page_arrangement(&self.assets_dock, AssetsPanel::title),
-            Page::NetWorth => page_arrangement(&self.net_worth_dock, NetWorthPanel::title),
-            Page::Orders => page_arrangement(&self.orders_dock, OrdersPanel::title),
-            Page::Jobs => page_arrangement(&self.jobs_dock, JobsPanel::title),
-            Page::Characters => page_arrangement(&self.characters_dock, CharactersPanel::title),
-            Page::Stockpiles => page_arrangement(&self.stockpiles_dock, StockpilesPanel::title),
-            Page::Setup => page_arrangement(&self.setup_dock, SetupPanel::title),
-        }
-    }
-
-    /// Does what a right-click on the rail asked for.
-    fn rail_action(&mut self, action: RailAction) {
-        match action {
-            RailAction::SaveCopy(page) => {
-                let arrangement = self.page_layout(page);
-                let (index, notice) = self.user.save_copy(page.label(), arrangement);
-                self.layout_shown = Some(index);
-                if let Some(notice) = notice {
-                    build::state::push_error(&mut self.shared.notices, notice.text);
-                }
-            }
-            RailAction::Copy(index) => {
-                self.ctx.copy_text(self.user.copy_text(index));
-                self.shared.notices.push(Notice::info(
-                    "Layout copied. Paste it in Discord or in the app (File > Paste layout).",
-                ));
-            }
-            RailAction::SaveToFile(index) => {
-                let (name, text) = self.user.file_text(index);
-                if let Some(path) = (self.files.save)(&name) {
-                    let notice = layout::files::write_text(&path, &text);
-                    self.shared.notices.push(notice);
-                }
-            }
-            RailAction::Rename { index, name } => {
-                if let Some(notice) = self.user.rename(index, name) {
-                    build::state::push_error(&mut self.shared.notices, notice.text);
-                }
-            }
-            RailAction::Delete(index) => {
-                let shown = self.layout_shown;
-                if let Some(notice) = self.user.delete(index) {
-                    build::state::push_error(&mut self.shared.notices, notice.text);
-                }
-                self.layout_shown = match shown {
-                    Some(shown) if shown == index => {
-                        self.page = Page::ALL.first().copied().unwrap_or(Page::Today);
-                        None
-                    }
-                    Some(shown) if shown > index => Some(shown - 1),
-                    shown => shown,
-                };
-            }
-        }
-    }
-
-    /// Draws the rail and takes the entry the player picked, page or layout.
+    /// Draws the rail and takes the page the player picked.
     fn rail(&mut self, ui: &mut Ui, style: &Style) {
         let width = ui.ctx().content_rect().width();
         if rail_icons_only(self.shared.rail_icons_only, width) {
             self.icons_only_rail(ui, style);
             return;
         }
-        let names = self.user.names();
-        let mut shown = match self.layout_shown {
-            Some(index) => Shown::Layout(index),
-            None => Shown::Page(self.page),
-        };
-        let action = rail::show_with_layouts(ui, style, &mut shown, &names);
-        match shown {
-            Shown::Page(page) => self.go_to(page),
-            Shown::Layout(index) => self.layout_shown = Some(index),
-        }
-        if let Some(action) = action {
-            self.rail_action(action);
-        }
+        rail::show_with(ui, style, &mut self.page, false);
     }
 
-    /// Draws the icons-only rail: every page, then the player's layouts, as icons with their labels
-    /// on hover. The shipped icons-only rail draws the pages alone, so this one draws the layout
-    /// entries too rather than hide them from a player who has that setting on.
+    /// Draws the icons-only rail: every page as an icon, with its label on hover.
     fn icons_only_rail(&mut self, ui: &mut Ui, style: &Style) {
         if let Some(page) = empty::take(ui.ctx()) {
             self.go_to(page);
         }
-        let names = self.user.names();
-        let mut shown = match self.layout_shown {
-            Some(index) => Shown::Layout(index),
-            None => Shown::Page(self.page),
-        };
         let width = style.rail_narrow;
         let content_width = width
             - egui::Frame::side_top_panel(ui.style())
                 .total_margin()
                 .sum()
                 .x;
-        let mut action = None;
         egui::Panel::left("rail")
             .exact_size(width)
             .resizable(false)
@@ -1634,53 +1147,19 @@ impl App {
                             page_icon(entry),
                             entry.label(),
                             entry.title(),
-                            shown == Shown::Page(entry),
+                            self.page == entry,
                         );
                         if response.clicked() {
-                            shown = Shown::Page(entry);
-                        }
-                        response.context_menu(|menu| {
-                            if menu.button("Save a copy").clicked() {
-                                action = Some(RailAction::SaveCopy(entry));
-                                menu.close();
-                            }
-                        });
-                    }
-                    if names.is_empty() {
-                        return;
-                    }
-                    rail_divider(ui, style);
-                    for (index, name) in names.iter().enumerate() {
-                        let response = icon_entry(
-                            ui,
-                            style,
-                            content_width,
-                            regular::FOLDER,
-                            name,
-                            name,
-                            shown == Shown::Layout(index),
-                        );
-                        if response.clicked() {
-                            shown = Shown::Layout(index);
+                            self.page = entry;
                         }
                     }
                 });
             });
-        match shown {
-            Shown::Page(page) => self.go_to(page),
-            Shown::Layout(index) => self.layout_shown = Some(index),
-        }
-        if let Some(action) = action {
-            self.rail_action(action);
-        }
     }
 
     fn pages(&mut self, ui: &mut Ui) {
         let style = self.shared.style;
         self.rail(ui, &style);
-        if self.show_layout(ui, &style) {
-            return;
-        }
         let frame = page_frame(&style);
         let panel = egui::CentralPanel::default().frame(frame);
         panel.show(ui, |ui| match self.page {
@@ -1784,109 +1263,6 @@ impl App {
         if let Some(page) = what_to_build::show(ui, &mut self.what_to_build_page, &mut self.shared)
         {
             self.go_to(page);
-        }
-    }
-
-    /// Draws the player's layout on show, when there is one that still exists, and says whether it
-    /// did. A layout the rail no longer lists shows the page it was hiding.
-    fn show_layout(&mut self, ui: &mut Ui, style: &Style) -> bool {
-        let Some(index) = self.layout_shown else {
-            return false;
-        };
-        if index >= self.user.layouts.len() {
-            self.layout_shown = None;
-            return false;
-        }
-        self.user_layout(ui, index, style);
-        true
-    }
-
-    /// Draws the player's layout at `index`. A panel that follows the selection shows its shipped
-    /// page's state; a panel pinned to a plan or stockpile shows a page of its own, kept for the
-    /// session.
-    fn user_layout(&mut self, ui: &mut Ui, index: usize, style: &Style) {
-        let Some(layout) = self.user.layouts.get(index) else {
-            return;
-        };
-        let names = LayoutNames::read(
-            layout,
-            &self.build_page,
-            &self.shared.selection,
-            &mut self.shared.store,
-        );
-        let pin_name = |binding: &Binding| {
-            names
-                .pins
-                .iter()
-                .find(|(pin, _)| pin == binding)
-                .map(|(_, name)| name.clone())
-        };
-        let user_names = UserNames {
-            selected_plan: names
-                .selected_plan
-                .as_ref()
-                .map(|(id, name)| (*id, name.as_str())),
-            selected_stockpile: names
-                .selected_stockpile
-                .as_ref()
-                .map(|(id, name)| (*id, name.as_str())),
-            pin_name: &pin_name,
-        };
-        if layout.root.is_none() {
-            // The conversion gives a layout with no panel a leaf with no tabs, which the dock draws
-            // as a blank leaf. The empty-layout text needs a dock with no node at all.
-            let mut dock = DockState::new(Vec::new());
-            dock.main_surface_mut().remove_leaf(NodeIndex::root());
-            dock::show_user(
-                ui,
-                style,
-                &mut dock,
-                layout::panels::panels(),
-                &user_names,
-                |_, _| {},
-            );
-            return;
-        }
-        let mut pages = PageStates {
-            assets: &mut self.assets_page,
-            net_worth: &mut self.net_worth_page,
-            orders: &mut self.orders_page,
-            jobs: &mut self.jobs_page,
-            characters: &mut self.characters_page,
-            setup: &mut self.setup_page,
-        };
-        let notice = self.user.show(index, ui, style, &user_names, |ui, slot| {
-            let PanelRef::Known(key) = &slot.panel else {
-                return;
-            };
-            let key = *key;
-            match &slot.binding {
-                Binding::PinPlan(id) => {
-                    let page = pinned_plan(&mut self.pinned_plans, *id, &mut self.shared);
-                    show_build_panel(key, ui, page, &mut self.shared);
-                }
-                Binding::PinStockpile(id) => {
-                    let page = pinned_stockpile(&mut self.pinned_stockpiles, *id, &mut self.shared);
-                    // The Contents panel reads the selection, so a pinned page lends it the
-                    // stockpile it shows and the page on show gets the selection back.
-                    let selected = self.shared.selection.stockpile;
-                    self.shared.selection.stockpile = Some(*id);
-                    show_stockpiles_panel(key, ui, page, &mut self.shared);
-                    self.shared.selection.stockpile = selected;
-                }
-                Binding::Follow => match key.split_once('.') {
-                    Some(("build", _)) => {
-                        show_build_panel(key, ui, &mut self.build_page, &mut self.shared);
-                    }
-                    Some(("stockpiles", _)) => {
-                        show_stockpiles_panel(key, ui, &mut self.stockpiles_page, &mut self.shared);
-                    }
-                    _ => show_panel(key, ui, &mut pages, &mut self.shared),
-                },
-            }
-        });
-        if let Some(notice) = notice {
-            build::state::push_error(&mut self.shared.notices, notice.text);
         }
     }
 
@@ -3762,47 +3138,84 @@ mod tests {
         );
     }
 
-    /// The `Market watch` premade as the file holds it.
-    const MARKET_WATCH: &str =
-        "EVE Means of Profit layout 1\nname: Market watch\nsplit down 50%\n  Orders\n  Net worth\n";
-
-    #[test]
-    fn the_file_menu_opens_the_gallery_and_market_watch_is_added() {
-        let dir = TempDir::new().expect("a temp folder");
-        let data = dir.path().join("data");
-        let cache = dir.path().join("cache");
+    /// An app whose game data is installed, so its pages draw without a first run.
+    fn pages_harness(data: PathBuf, cache: PathBuf) -> egui_kittest::Harness<'static, App> {
         fs::create_dir_all(&data).expect("the data folder");
-        let layouts = data.join("layouts.txt");
-        assert!(
-            !layouts.exists(),
-            "the folder starts without a layouts file"
-        );
-
-        let mut harness = egui_kittest::Harness::builder()
+        fs::create_dir_all(&cache).expect("the cache folder");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../sde/tests/fixtures/sde-3607705");
+        mop_sde::import(&fixture, &data.join(SDE_DB)).expect("the game data imports");
+        let mut store = Store::open(&data.join(USER_DB), NOW)
+            .expect("the store opens")
+            .store;
+        let mut settings = store.settings().expect("the settings read");
+        settings.last_sde_check = Some(NOW);
+        store.save_settings(&settings).expect("the settings save");
+        drop(store);
+        egui_kittest::Harness::builder()
             .with_size(vec2(1280.0, 800.0))
             .with_max_steps(16)
             .build_eframe(move |cc| {
                 App::new(&cc.egui_ctx, config(data, cache)).expect("the app starts")
-            });
-        harness.run();
+            })
+    }
+
+    #[test]
+    fn no_page_draws_a_layout_button() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut harness = pages_harness(dir.path().join("data"), dir.path().join("cache"));
+        for page in Page::ALL {
+            harness.state_mut().show_page(page);
+            harness.run_steps(2);
+            assert!(
+                harness.query_by_label("Layout").is_none(),
+                "{} draws no Layout button",
+                page.label()
+            );
+        }
+        harness.state_mut().show_page(Page::Build);
+        harness.run_steps(2);
+        assert_eq!(
+            harness.query_all_by_label("Panels").count(),
+            1,
+            "Build keeps its Panels menu"
+        );
+    }
+
+    #[test]
+    fn a_saved_layouts_file_is_left_as_it_is() {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).expect("the data folder");
+        let layouts = data.join("layouts.txt");
+        let saved = "EVE Means of Profit layout 1\nname: Market watch\nsplit down 50%\n  Orders\n  Net worth\n";
+        fs::write(&layouts, saved).expect("the file is written");
+
+        let mut harness = pages_harness(data, dir.path().join("cache"));
+        assert_eq!(
+            fs::read(&layouts).expect("the file is read"),
+            saved.as_bytes(),
+            "the file is left untouched"
+        );
+        assert!(
+            harness
+                .state()
+                .shared
+                .notices
+                .iter()
+                .all(|notice| !notice.text.to_lowercase().contains("layout")),
+            "no notice mentions the file"
+        );
 
         harness.get_by_label("File").click();
-        harness.run_steps(3);
-        harness.get_by_label("Layout gallery…").click();
-        harness.run_steps(3);
-        assert!(
-            harness.get_by_label("Market watch").rect().width() > 0.0,
-            "the gallery window is open"
-        );
-
-        harness.get_by_label("Market watch").click();
-        harness.run_steps(3);
-        assert_eq!(harness.state().user.names(), ["Market watch"]);
-        assert_eq!(harness.state().layout_shown, Some(0));
-        assert_eq!(
-            fs::read_to_string(&layouts).expect("the file is read"),
-            MARKET_WATCH
-        );
+        harness.run_steps(2);
+        assert_eq!(harness.query_all_by_label("Quit").count(), 1);
+        for label in ["Open layout file…", "Paste layout", "Layout gallery…"] {
+            assert!(
+                harness.query_by_label(label).is_none(),
+                "the File menu has no {label} item"
+            );
+        }
     }
 
     fn update_version(text: &str) -> Version {
