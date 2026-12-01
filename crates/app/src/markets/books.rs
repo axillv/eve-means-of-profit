@@ -3,7 +3,7 @@
 //! No book is fetched here: a caller hands the page the books it has. Until then the table is empty.
 
 use egui::{Context, Id, Ui};
-use mop_core::fees::BrokerFee;
+use mop_core::fees::{BrokerFee, npc_broker_rate, sales_tax_rate};
 use mop_core::freight::RateCard;
 use mop_core::industry::TypeId;
 use mop_core::money::Rate;
@@ -63,14 +63,43 @@ pub(super) struct Freight {
 pub(super) struct Resolved {
     pub setup: TradeRouteSetup,
     pub fees: FeeSettings,
-    pub(super) freight: Option<Freight>,
+    freight: Option<Freight>,
+    /// The chosen service's name when its jumps could not be worked out.
+    unusable_service: Option<String>,
 }
 
 impl Resolved {
     pub(super) fn freight_name(&self) -> Option<&str> {
-        self.freight.as_ref().map(|freight| freight.name.as_str())
+        self.freight
+            .as_ref()
+            .map(|freight| freight.name.as_str())
+            .or(self.unusable_service.as_deref())
+    }
+
+    pub(super) fn freight_has_no_jumps(&self) -> bool {
+        self.unusable_service.is_some()
     }
 }
+
+/// The broker fee the player saved: a typed override, else the skill and standing rate.
+pub(super) fn broker_rate(fees: &FeeSettings) -> Rate {
+    fees.broker_override.unwrap_or_else(|| {
+        npc_broker_rate(
+            fees.broker_relations,
+            fees.faction_standing,
+            fees.corporation_standing,
+        )
+        .unwrap_or(DEFAULT_BROKER)
+    })
+}
+
+/// The sales tax the player saved, with the game's default when the skill level is not usable.
+pub(super) fn sales_rate(fees: &FeeSettings) -> Rate {
+    sales_tax_rate(fees.accounting).unwrap_or(DEFAULT_SALES)
+}
+
+const DEFAULT_BROKER: Rate = Rate::from_ppm(30_000);
+const DEFAULT_SALES: Rate = Rate::from_ppm(75_000);
 
 fn setup_key() -> Id {
     Id::new("markets setup")
@@ -80,13 +109,15 @@ fn setup_key() -> Id {
 pub(super) fn resolve(ui: &Ui, cx: &mut Shared) -> Resolved {
     let now = ui.input(|input| input.time);
     if let Some(kept) = ui.data(|data| data.get_temp::<Cached>(setup_key()))
-        && now - kept.read_at < SETUP_KEPT_SECS
+        && (kept.failed || now - kept.read_at < SETUP_KEPT_SECS)
     {
         return kept.value;
     }
+    let mut failed = false;
     let setup = match cx.store.trade_route_setup("Main run") {
         Ok(setup) => setup,
         Err(error) => {
+            failed = true;
             report_error(cx, format!("Could not read the trade route setup: {error}"));
             TradeRouteSetup::default()
         }
@@ -94,21 +125,25 @@ pub(super) fn resolve(ui: &Ui, cx: &mut Shared) -> Resolved {
     let fees = match cx.store.fee_settings() {
         Ok(fees) => fees,
         Err(error) => {
+            failed = true;
             report_error(cx, format!("Could not read the fees: {error}"));
             FeeSettings::default()
         }
     };
-    let freight = freight(&setup, cx);
+    let (freight, unusable_service) = freight(&setup, cx);
+    failed |= unusable_service.is_some();
     let value = Resolved {
         setup,
         fees,
         freight,
+        unusable_service,
     };
     ui.data_mut(|data| {
         data.insert_temp(
             setup_key(),
             Cached {
                 read_at: now,
+                failed,
                 value: value.clone(),
             },
         );
@@ -121,6 +156,7 @@ const SETUP_KEPT_SECS: f64 = 1.0;
 #[derive(Clone)]
 struct Cached {
     read_at: f64,
+    failed: bool,
     value: Resolved,
 }
 
@@ -130,17 +166,20 @@ fn report_error(cx: &mut Shared, text: String) {
 }
 
 /// Finds the saved service by id, then the jumps it charges. A service with no usable jumps is
-/// left out rather than charged for zero jumps.
-fn freight(setup: &TradeRouteSetup, cx: &mut Shared) -> Option<Freight> {
-    let id = setup.service?;
+/// left out rather than charged for zero jumps; its name is kept so the chip still shows the
+/// player's choice.
+fn freight(setup: &TradeRouteSetup, cx: &mut Shared) -> (Option<Freight>, Option<String>) {
+    let Some(id) = setup.service else {
+        return (None, None);
+    };
     let routes = match cx.store.routes() {
         Ok(routes) => routes,
         Err(error) => {
             report_error(cx, format!("Could not read the freight routes: {error}"));
-            return None;
+            return (None, None);
         }
     };
-    let service = routes
+    let Some(service) = routes
         .into_iter()
         .find_map(|route| match cx.store.services(route.id) {
             Ok(services) => services.into_iter().find(|service| service.id == id),
@@ -148,13 +187,25 @@ fn freight(setup: &TradeRouteSetup, cx: &mut Shared) -> Option<Freight> {
                 report_error(cx, format!("Could not read the freight services: {error}"));
                 None
             }
-        })?;
-    let jumps = jumps(service.jumps_override, setup, &service, cx)?;
-    Some(Freight {
-        name: service.name,
-        card: service.card,
-        jumps,
-    })
+        })
+    else {
+        return (None, None);
+    };
+    let Some(jumps) = jumps(service.jumps_override, setup, &service, cx) else {
+        report_error(
+            cx,
+            format!("Could not work out the jumps for {} freight.", service.name),
+        );
+        return (None, Some(service.name));
+    };
+    (
+        Some(Freight {
+            name: service.name,
+            card: service.card,
+            jumps,
+        }),
+        None,
+    )
 }
 
 /// The service's own count when it has one, else the fewest gate jumps between the two stations.
@@ -178,11 +229,11 @@ fn station_system(sde: &Sde, station: i64) -> Option<u32> {
     sde.station(station).ok()?.map(|station| station.system_id)
 }
 
-fn sell_mode(stored: StoredSellMode) -> SellMode {
+fn sell_mode(stored: StoredSellMode, fees: &FeeSettings) -> SellMode {
     match stored {
         StoredSellMode::BuyOrders => SellMode::BuyOrders,
-        // No Fees setup is read for the broker fee yet, so a listed order pays the NPC rate.
-        StoredSellMode::SellOrder => SellMode::SellOrder(BrokerFee::Npc(Rate::from_ppm(30_000))),
+        // A listed order pays the broker fee saved in Fees, not an assumed rate.
+        StoredSellMode::SellOrder => SellMode::SellOrder(BrokerFee::Npc(broker_rate(fees))),
     }
 }
 
@@ -201,7 +252,7 @@ pub(super) fn rows(ui: &Ui, cx: &mut Shared, books: &[Book], tax: Rate) -> Vec<R
                 unit_volume: book.unit_volume,
                 cargo: resolved.setup.cargo,
                 budget: resolved.setup.budget,
-                mode: sell_mode(resolved.setup.sell_mode),
+                mode: sell_mode(resolved.setup.sell_mode, &resolved.fees),
                 tax,
                 min_margin: resolved.setup.min_margin,
                 jumps: resolved.freight.as_ref().map_or(0, |freight| freight.jumps),
@@ -293,5 +344,48 @@ mod tests {
         assert_eq!(book.sell.len(), 3);
         assert_eq!(book.buy, vec![order("5.05", 200_000)]);
         assert_eq!(book.sold_a_day, Some(12_000));
+    }
+
+    #[test]
+    fn a_listed_order_pays_the_broker_fee_saved_in_fees() {
+        let saved = FeeSettings {
+            broker_override: Some(Rate::from_ppm(15_000)),
+            ..FeeSettings::default()
+        };
+        assert_eq!(
+            sell_mode(StoredSellMode::SellOrder, &saved),
+            SellMode::SellOrder(BrokerFee::Npc(Rate::from_ppm(15_000)))
+        );
+        let run = |fees: &FeeSettings| {
+            let mut book = book();
+            book.sell = vec![order("4.00", 100_000)];
+            book.buy = vec![order("5.05", 200_000)];
+            let input = RouteInput {
+                type_id: book.type_id,
+                sell_orders: &book.sell,
+                buy_orders: &book.buy,
+                unit_volume: book.unit_volume,
+                cargo: trade_route::DEFAULT_CARGO,
+                budget: None,
+                mode: sell_mode(StoredSellMode::SellOrder, fees),
+                tax: sales_rate(fees),
+                min_margin: Rate::from_ppm(0),
+                jumps: 0,
+                freight: None,
+            };
+            trade_route::route(&input).expect("a route")
+        };
+        let cheaper = run(&saved);
+        let npc = run(&FeeSettings::default());
+        assert_eq!(cheaper.units, 100_000);
+        assert_eq!(
+            cheaper.run_profit,
+            Money::parse_isk("59,550.00").expect("an exact profit")
+        );
+        assert_eq!(
+            npc.run_profit,
+            Money::parse_isk("51,975.00").expect("an exact profit")
+        );
+        assert!(cheaper.run_profit > npc.run_profit);
     }
 }

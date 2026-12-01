@@ -3,13 +3,8 @@
 //! The books are handed to the page; without any, the results card says what will fill it.
 
 use std::collections::BTreeSet;
-use std::f32::consts::FRAC_PI_2;
 
-use egui::{
-    Color32, CornerRadius, FontId, Id, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind,
-    TextWrapMode, Ui, WidgetInfo, WidgetText, WidgetType, pos2, vec2,
-};
-use mop_core::fees::{npc_broker_rate, sales_tax_rate};
+use egui::{Id, RichText, Ui, vec2};
 use mop_core::money::Rate;
 use mop_store::FeeSettings;
 use mop_store::plans::SellMode;
@@ -17,18 +12,15 @@ use mop_store::trade_routes::TradeRouteSetup;
 
 use crate::Shared;
 use crate::card_page::{self, Card, Column};
-use crate::kit::Header;
+use crate::kit::{self, Header, Tone};
 use crate::table::Table;
 use crate::table::model::{Column as TableColumn, ColumnKind, Direction};
-use crate::theme::Style;
 
 pub mod books;
 
 /// What the results card says before any prices were handed to the page.
 pub const EMPTY_ROUTES: &str = "Prices are not loaded yet. Update prices will fill the table.";
 const ASSUMED: &str = "assumed, click to set";
-const DEFAULT_SALES: Rate = Rate::from_ppm(75_000);
-const DEFAULT_BROKER: Rate = Rate::from_ppm(30_000);
 
 const CARDS: [Card<'static>; 2] = [
     Card {
@@ -84,21 +76,18 @@ fn chips(ui: &mut Ui, cx: &mut Shared) {
     let margin = if setup.min_margin == Rate::from_ppm(0) {
         "any profit".to_owned()
     } else {
-        format!("{} margin", percent(setup.min_margin))
+        format!("{}% margin", setup.min_margin.to_percent_string())
     };
     let fees = resolved.fees;
-    let sales = sales_tax_rate(fees.accounting).unwrap_or(DEFAULT_SALES);
-    let broker = match fees.broker_override {
-        Some(rate) => rate,
-        None => npc_broker_rate(
-            fees.broker_relations,
-            fees.faction_standing,
-            fees.corporation_standing,
-        )
-        .unwrap_or(DEFAULT_BROKER),
-    };
-    let taxes = format!("{} sales · {} broker", percent(sales), percent(broker));
+    let taxes = format!(
+        "{}% sales · {}% broker",
+        books::sales_rate(&fees).to_percent_string(),
+        books::broker_rate(&fees).to_percent_string()
+    );
     let freight = match resolved.freight_name() {
+        Some(name) if resolved.freight_has_no_jumps() => {
+            format!("{name} freight · jumps unknown")
+        }
         Some(name) => format!("{name} freight"),
         None => "I fly it myself".to_owned(),
     };
@@ -117,7 +106,11 @@ fn chips(ui: &mut Ui, cx: &mut Shared) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for (text, default) in items {
-            chip(ui, &style, &text, default);
+            if default {
+                kit::dashed_tag(ui, &style, &text, Tone::Plain);
+            } else {
+                kit::tag(ui, &style, &text, Tone::Stage);
+            }
         }
     });
     if assumed {
@@ -133,12 +126,8 @@ fn routes(ui: &mut Ui, cx: &mut Shared) {
         return;
     }
     let fees = books::resolve(ui, cx).fees;
-    let tax = sales_tax_rate(fees.accounting).unwrap_or(DEFAULT_SALES);
+    let tax = books::sales_rate(&fees);
     let rows = books::rows(ui, cx, &books, tax);
-    if rows.is_empty() {
-        ui.label(EMPTY_ROUTES);
-        return;
-    }
     let columns = columns();
     let style = cx.style;
     let density = cx.density;
@@ -153,31 +142,31 @@ fn columns() -> [TableColumn; 7] {
             id: "item",
             label: "Item".to_owned(),
             kind: ColumnKind::Text,
-            width: 96.0,
+            width: 80.0,
         },
         TableColumn {
             id: "buy",
             label: "Buy at".to_owned(),
             kind: ColumnKind::Money,
-            width: 48.0,
+            width: 42.0,
         },
         TableColumn {
             id: "sell",
             label: "Sell at".to_owned(),
             kind: ColumnKind::Money,
-            width: 48.0,
+            width: 42.0,
         },
         TableColumn {
             id: "net",
             label: "Net/unit".to_owned(),
             kind: ColumnKind::Money,
-            width: 55.0,
+            width: 43.0,
         },
         TableColumn {
             id: "m3",
             label: "ISK/m³".to_owned(),
             kind: ColumnKind::Money,
-            width: 55.0,
+            width: 43.0,
         },
         TableColumn {
             id: "run",
@@ -189,75 +178,7 @@ fn columns() -> [TableColumn; 7] {
             id: "risk",
             label: "Risk".to_owned(),
             kind: ColumnKind::Text,
-            width: 61.0,
+            width: 132.0,
         },
     ]
-}
-
-/// A small tag, with a dashed outline when the value is only assumed.
-fn chip(ui: &mut Ui, style: &Style, text: &str, assumed: bool) {
-    let color = if assumed { style.mute } else { style.text };
-    let font = FontId::proportional(12.0);
-    let galley = WidgetText::from(RichText::new(text).font(font.clone()).color(color)).into_galley(
-        ui,
-        Some(TextWrapMode::Extend),
-        f32::INFINITY,
-        font,
-    );
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(galley.size().x + 14.0, 18.0), Sense::hover());
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), text));
-    let outline = Stroke::new(1.0, style.tick);
-    if assumed {
-        for shape in Shape::dashed_line(&round_path(rect, 9.0), outline, 3.0, 2.0) {
-            ui.painter().add(shape);
-        }
-    } else {
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(9),
-            Color32::TRANSPARENT,
-            outline,
-            StrokeKind::Inside,
-        );
-    }
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, color);
-}
-
-/// The corners of a tag's outline, close enough to a nine-point round for a dashed line.
-fn round_path(rect: Rect, radius: f32) -> Vec<Pos2> {
-    let radius = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
-    let corners = [
-        (pos2(rect.max.x - radius, rect.min.y + radius), -FRAC_PI_2),
-        (pos2(rect.max.x - radius, rect.max.y - radius), 0.0),
-        (pos2(rect.min.x + radius, rect.max.y - radius), FRAC_PI_2),
-        (
-            pos2(rect.min.x + radius, rect.min.y + radius),
-            FRAC_PI_2 * 2.0,
-        ),
-    ];
-    let mut points = Vec::with_capacity(16);
-    for (centre, start) in corners {
-        for step in 0..=3_u8 {
-            let angle = start + FRAC_PI_2 * (f32::from(step) / 3.0);
-            points.push(pos2(
-                centre.x + radius * angle.cos(),
-                centre.y + radius * angle.sin(),
-            ));
-        }
-    }
-    if let Some(&first) = points.first() {
-        points.push(first);
-    }
-    points
-}
-
-/// A rate as the Fees panel writes it: two to four decimals, then `%`.
-fn percent(rate: Rate) -> String {
-    let ppm = rate.ppm();
-    let fraction = format!("{:04}", ppm % 10_000);
-    let kept = fraction.trim_end_matches('0').len().max(2);
-    let digits = fraction.get(..kept).unwrap_or(&fraction);
-    format!("{}.{digits}%", ppm / 10_000)
 }

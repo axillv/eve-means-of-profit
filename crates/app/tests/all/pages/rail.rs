@@ -329,7 +329,7 @@ fn clicking_markets_shows_the_header_and_both_cards() {
     for text in [
         "Your setup",
         "Trade routes",
-        eve_means_of_profit::markets::EMPTY_ROUTES,
+        "Prices are not loaded yet. Update prices will fill the table.",
     ] {
         assert!(shown(&harness, text), "{text:?} is shown");
     }
@@ -393,7 +393,7 @@ pub(super) fn markets_harness(env: &Env) -> Harness<'static, App> {
 
 #[test]
 fn the_markets_page_matches_its_snapshot() {
-    let env = env();
+    let env = markets::env_with_amarr();
     let mut harness = markets_harness(&env);
     loaded(&mut harness);
     rail(&mut harness, "Markets");

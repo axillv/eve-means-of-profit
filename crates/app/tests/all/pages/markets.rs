@@ -1,12 +1,33 @@
 use super::*;
 
 use eve_means_of_profit::markets::books::{self, Book};
-use mop_core::money::Money;
+use mop_core::freight::RateCard;
+use mop_core::money::{Money, Rate};
 use mop_core::trade_route::Order;
 use mop_core::volume::Volume;
+use mop_sde::RouteKind;
+use mop_store::FeeSettings;
+use mop_store::plans::SellMode;
+use mop_store::trade_routes::TradeRouteSetup;
+use rusqlite::{Connection, params};
 
 const TRITANIUM: u32 = 34;
 const PYERITE: u32 = 35;
+const JITA_4_4: &str = "Jita IV - Moon 4 - Caldari Navy Assembly Plant";
+const AMARR_VIII: &str = "Amarr VIII (FromOris) - Emperor Family Academy";
+
+/// The test game data names Jita; name the run's other station in the imported database too.
+pub(super) fn env_with_amarr() -> Env {
+    let env = env();
+    let db = Connection::open(env.data.join("sde.sqlite")).expect("the game data opens");
+    db.execute(
+        "INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, ?3)",
+        params![60008494_i64, AMARR_VIII, 30_002_187_i64],
+    )
+    .expect("the station is named");
+    drop(db);
+    env
+}
 
 fn order(price: &str, units: u64) -> Order {
     Order {
@@ -26,9 +47,14 @@ fn book(type_id: u32, sell: Vec<Order>, buy: Vec<Order>) -> Book {
     }
 }
 
-/// The owner's Tritanium run and a thinner, less profitable one.
+/// A thinner book first, so the row order has to be worked out rather than come from the seed.
 fn example_books() -> Vec<Book> {
     vec![
+        book(
+            PYERITE,
+            vec![order("4.00", 100_000)],
+            vec![order("4.35", 100_000)],
+        ),
         book(
             TRITANIUM,
             vec![
@@ -37,11 +63,6 @@ fn example_books() -> Vec<Book> {
                 order("4.80", 300_000),
             ],
             vec![order("5.05", 200_000)],
-        ),
-        book(
-            PYERITE,
-            vec![order("4.00", 100_000)],
-            vec![order("4.35", 100_000)],
         ),
     ]
 }
@@ -56,14 +77,52 @@ fn page_with_books(env: &Env) -> Harness<'static, App> {
     harness
 }
 
+/// A page listing one item, with the saved broker fee when one was given.
+fn page_with_listed_order(env: &Env, broker: Option<Rate>) -> Harness<'static, App> {
+    let mut harness = rail::markets_harness(env);
+    loaded(&mut harness);
+    {
+        let store = &mut harness.state_mut().shared_mut().store;
+        if let Some(rate) = broker {
+            store
+                .save_fee_settings(&FeeSettings {
+                    broker_override: Some(rate),
+                    ..FeeSettings::default()
+                })
+                .expect("the fees are saved");
+        }
+        store
+            .save_trade_route_setup(
+                "Main run",
+                &TradeRouteSetup {
+                    sell_mode: SellMode::SellOrder,
+                    ..TradeRouteSetup::default()
+                },
+            )
+            .expect("the setup is saved");
+    }
+    rail(&mut harness, "Markets");
+    books::seed(
+        &harness.ctx,
+        &[book(
+            TRITANIUM,
+            vec![order("4.00", 100_000)],
+            vec![order("5.05", 200_000)],
+        )],
+    );
+    harness.run_steps(2);
+    harness
+}
+
 #[test]
 fn the_owner_example_and_a_second_item_are_sorted() {
-    let env = env();
+    let env = env_with_amarr();
     let harness = page_with_books(&env);
     for text in [
         "Tritanium",
         "Pyerite",
         "140,000 · 13,975.00",
+        "12,000 · 0s · —",
         "Item",
         "Buy at",
         "Sell at",
@@ -80,15 +139,28 @@ fn the_owner_example_and_a_second_item_are_sorted() {
         tritanium.top() < pyerite.top(),
         "the higher profit per m³ row comes first"
     );
+    let risk = harness
+        .query_all_by_label("12,000 · 0s · —")
+        .next()
+        .expect("the risk cell")
+        .rect();
+    let header = harness.get_by_label("Risk").rect();
+    assert!(
+        risk.right() <= header.right() + 1.0,
+        "the whole risk cell fits in its column"
+    );
 }
 
 #[test]
 fn the_empty_state_needs_no_books() {
-    let env = env();
+    let env = env_with_amarr();
     let mut harness = rail::markets_harness(&env);
     loaded(&mut harness);
     rail(&mut harness, "Markets");
-    assert!(shown(&harness, eve_means_of_profit::markets::EMPTY_ROUTES));
+    assert!(shown(
+        &harness,
+        "Prices are not loaded yet. Update prices will fill the table."
+    ));
     assert!(
         !shown(&harness, "140,000 · 13,975.00"),
         "no rows without books"
@@ -97,15 +169,18 @@ fn the_empty_state_needs_no_books() {
 
 #[test]
 fn default_chips_are_dashed() {
-    let env = env();
+    let env = env_with_amarr();
     let mut harness = rail::markets_harness(&env);
     loaded(&mut harness);
     rail(&mut harness, "Markets");
     assert!(shown(&harness, "assumed, click to set"));
     for chip in [
+        JITA_4_4,
+        AMARR_VIII,
         "no budget limit",
         "into buy orders",
         "any profit",
+        "7.5% sales · 3% broker",
         "I fly it myself",
     ] {
         assert!(shown(&harness, chip), "{chip:?} is a chip");
@@ -113,8 +188,69 @@ fn default_chips_are_dashed() {
 }
 
 #[test]
+fn a_saved_broker_fee_charges_the_listed_run() {
+    let npc_fixture = env();
+    let env = env_with_amarr();
+    let saved = page_with_listed_order(&env, Some(Rate::from_ppm(15_000)));
+    for text in ["7.5% sales · 1.5% broker", "100,000 · 59,550.00"] {
+        assert!(shown(&saved, text), "{text:?} is shown");
+    }
+    assert!(
+        !shown(&saved, "100,000 · 51,975.00"),
+        "the table does not charge 3%"
+    );
+
+    let npc = page_with_listed_order(&npc_fixture, None);
+    for text in ["7.5% sales · 3% broker", "100,000 · 51,975.00"] {
+        assert!(shown(&npc, text), "{text:?} is shown");
+    }
+}
+
+#[test]
+fn a_service_without_jumps_stays_named_and_noticed() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    {
+        let store = &mut harness.state_mut().shared_mut().store;
+        let route = store
+            .add_route(30_000_142, 30_002_187)
+            .expect("the route is saved");
+        let service = store
+            .add_service(
+                route,
+                "Courier",
+                &RateCard::default(),
+                RouteKind::Shortest,
+                None,
+            )
+            .expect("the service is saved");
+        store
+            .save_trade_route_setup(
+                "Main run",
+                &TradeRouteSetup {
+                    service: Some(service),
+                    ..TradeRouteSetup::default()
+                },
+            )
+            .expect("the setup is saved");
+    }
+    rail(&mut harness, "Markets");
+    harness.run_steps(2);
+    assert!(shown(&harness, "Courier freight · jumps unknown"));
+    assert_eq!(
+        notices(&mut harness)
+            .iter()
+            .filter(|text| *text == "Could not work out the jumps for Courier freight.")
+            .count(),
+        1,
+        "the notice is shown once"
+    );
+}
+
+#[test]
 fn the_page_with_rows_matches_its_snapshot() {
-    let env = env();
+    let env = env_with_amarr();
     let mut harness = page_with_books(&env);
     crate::ui::snapshot(&mut harness, "markets-routes");
 }

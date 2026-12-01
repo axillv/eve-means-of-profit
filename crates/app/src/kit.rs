@@ -1,12 +1,13 @@
 //! The widget kit: the round-14 look's buttons and tags. Pages use it instead of styling egui
 //! widgets themselves, so amber keeps meaning "act here" everywhere.
 
+use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 
 use egui::{
-    Align, Color32, CornerRadius, FontId, Frame, Galley, Layout, Rect, Response, RichText, Sense,
-    Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, WidgetInfo, WidgetText, WidgetType,
-    vec2,
+    Align, Color32, CornerRadius, FontId, Frame, Galley, Layout, Pos2, Rect, Response, RichText,
+    Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, WidgetInfo,
+    WidgetText, WidgetType, pos2, vec2,
 };
 
 use crate::theme::Style;
@@ -128,20 +129,64 @@ pub fn tag_colors(style: &Style, tone: Tone) -> (Color32, Color32) {
 /// Draws `text` as a round 18 px tag of `tone`, with an outline and no fill. A tag hovers but does
 /// not click.
 pub fn tag(ui: &mut Ui, style: &Style, text: &str, tone: Tone) -> Response {
+    draw_tag(ui, style, text, tone, false)
+}
+
+/// Draws the same tag with a dashed outline, for a value the page only assumes.
+pub fn dashed_tag(ui: &mut Ui, style: &Style, text: &str, tone: Tone) -> Response {
+    draw_tag(ui, style, text, tone, true)
+}
+
+fn draw_tag(ui: &mut Ui, style: &Style, text: &str, tone: Tone, dashed: bool) -> Response {
     let (outline, color) = tag_colors(style, tone);
     let galley = text_galley(ui, text, color, FontId::proportional(12.0), false);
     let size = vec2(galley.size().x + 14.0, 18.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(9),
-        Color32::TRANSPARENT,
-        Stroke::new(1.0, outline),
-        StrokeKind::Inside,
-    );
+    if dashed {
+        let stroke = Stroke::new(1.0, outline);
+        for shape in Shape::dashed_line(&round_path(rect, 9.0), stroke, 3.0, 2.0) {
+            ui.painter().add(shape);
+        }
+    } else {
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(9),
+            Color32::TRANSPARENT,
+            Stroke::new(1.0, outline),
+            StrokeKind::Inside,
+        );
+    }
     paint_centered(ui, rect, galley, color);
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), text));
     response
+}
+
+/// The corners of a tag's outline, close enough to a nine-point round for a dashed line.
+fn round_path(rect: Rect, radius: f32) -> Vec<Pos2> {
+    let radius = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    let corners = [
+        (pos2(rect.max.x - radius, rect.min.y + radius), -FRAC_PI_2),
+        (pos2(rect.max.x - radius, rect.max.y - radius), 0.0),
+        (pos2(rect.min.x + radius, rect.max.y - radius), FRAC_PI_2),
+        (
+            pos2(rect.min.x + radius, rect.min.y + radius),
+            FRAC_PI_2 * 2.0,
+        ),
+    ];
+    let mut points = Vec::with_capacity(16);
+    for (centre, start) in corners {
+        for step in 0..=3_u8 {
+            let angle = start + FRAC_PI_2 * (f32::from(step) / 3.0);
+            points.push(pos2(
+                centre.x + radius * angle.cos(),
+                centre.y + radius * angle.sin(),
+            ));
+        }
+    }
+    if let Some(&first) = points.first() {
+        points.push(first);
+    }
+    points
 }
 
 /// The page frame: no fill, the page margins around `add`, laid out downwards.
