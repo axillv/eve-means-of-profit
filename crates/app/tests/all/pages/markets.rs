@@ -62,7 +62,7 @@ fn example_books() -> Vec<Book> {
                 order("4.50", 40_000),
                 order("4.80", 300_000),
             ],
-            vec![order("5.05", 200_000)],
+            vec![order("5.05", 150_000), order("5.05", 50_000)],
         ),
     ]
 }
@@ -122,7 +122,8 @@ fn the_owner_example_and_a_second_item_are_sorted() {
         "Tritanium",
         "Pyerite",
         "140,000 · 13,975.00",
-        "12,000 bids · 0s",
+        "2 bids · 0s",
+        "1 bid · 0s",
         "2 items make a profit",
         "Item",
         "Buy at Jita 4-4",
@@ -142,7 +143,7 @@ fn the_owner_example_and_a_second_item_are_sorted() {
         "the higher profit per m³ row comes first"
     );
     let risk = harness
-        .query_all_by_label("12,000 bids · 0s")
+        .query_all_by_label("2 bids · 0s")
         .next()
         .expect("the risk cell")
         .rect();
@@ -178,8 +179,8 @@ fn default_chips_are_dashed() {
     assert!(!shown(&harness, "assumed, click to set"));
     assert_eq!(
         harness.query_all_by_label("assumed").count(),
-        3,
-        "the assumed cargo, budget and taxes chips say so"
+        8,
+        "every chip still on its default says so"
     );
     let tip = crate::ui::hover(&mut harness, "Jita 4-4");
     assert!(

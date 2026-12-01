@@ -148,7 +148,7 @@ fn route_title(
     });
 }
 
-/// The eight settings, wrapped with six point gaps. Only the guessed amounts say `assumed`.
+/// The eight settings, wrapped with six point gaps. A chip still holding its default says `assumed`.
 fn setting_chips(ui: &mut Ui, style: &crate::theme::Style, resolved: &Resolved, names: &Names<'_>) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -177,8 +177,18 @@ fn setting_chips(ui: &mut Ui, style: &crate::theme::Style, resolved: &Resolved, 
             format!("{}%", setup.min_margin.to_percent_string())
         };
         let chips = [
-            ("From", names.from, false, Some(names.from_full)),
-            ("To", names.to, false, Some(names.to_full)),
+            (
+                "From",
+                names.from,
+                setup.from_station == defaults.from_station,
+                Some(names.from_full),
+            ),
+            (
+                "To",
+                names.to,
+                setup.to_station == defaults.to_station,
+                Some(names.to_full),
+            ),
             ("Cargo", cargo.as_str(), setup.cargo == defaults.cargo, None),
             (
                 "Budget",
@@ -192,10 +202,15 @@ fn setting_chips(ui: &mut Ui, style: &crate::theme::Style, resolved: &Resolved, 
                     SellMode::BuyOrders => "into buy orders",
                     SellMode::SellOrder => "list and wait",
                 },
-                false,
+                setup.sell_mode == defaults.sell_mode,
                 None,
             ),
-            ("Margin", margin.as_str(), false, None),
+            (
+                "Margin",
+                margin.as_str(),
+                setup.min_margin == defaults.min_margin,
+                None,
+            ),
             (
                 "Taxes",
                 taxes.as_str(),
@@ -205,7 +220,7 @@ fn setting_chips(ui: &mut Ui, style: &crate::theme::Style, resolved: &Resolved, 
             (
                 "Freight",
                 resolved.freight_name().unwrap_or("I fly it myself"),
-                false,
+                setup.service == defaults.service,
                 None,
             ),
         ];

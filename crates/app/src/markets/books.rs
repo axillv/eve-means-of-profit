@@ -330,12 +330,18 @@ pub(super) fn rows(ui: &Ui, cx: &mut Shared, books: &[Book], tax: Rate) -> (Vec<
     (rows, icons)
 }
 
-/// Competing orders need the source buy and destination sell books, which a `Book` does not hold.
+/// How many buy orders the destination holds for the item, and how old the books are.
 fn risk(book: &Book, now: i64) -> Cell {
-    let bids = book.sold_a_day.map_or_else(|| "—".to_owned(), grouped);
+    // A `usize` always fits a `u64` on the platforms the app builds for.
+    let count = u64::try_from(book.buy.len()).unwrap_or(u64::MAX);
+    let bids = if count == 1 {
+        "1 bid".to_owned()
+    } else {
+        format!("{} bids", grouped(count))
+    };
     Cell {
         lead: Some(format!(
-            "{bids} bids · {}",
+            "{bids} · {}",
             age_label(now.checked_sub(book.fetched_at))
         )),
         ..Cell::text(String::new())
