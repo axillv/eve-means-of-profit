@@ -8,10 +8,15 @@
 
 use mop_core::industry::TypeId;
 use mop_core::money::Money;
+use mop_esi::error::EsiError;
+use mop_esi::layer::Layer;
 use serde::Deserialize;
 
 use crate::error::MarketError;
 use crate::fuzzwork::{Side, Stat};
+
+/// Most pages of one book that are read. A larger `x-pages` is a broken answer.
+pub const MAX_PAGES: u32 = 100;
 
 /// One buy or sell order from a region's order book.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +67,89 @@ pub fn parse_orders(json: &str) -> Result<Vec<Order>, MarketError> {
     let raw: Vec<RawOrder> =
         serde_json::from_str(json).map_err(|error| MarketError::Json(error.to_string()))?;
     raw.into_iter().map(RawOrder::into_order).collect()
+}
+
+/// The ESI path for one region's order book.
+pub fn orders_path(region: u32, type_id: TypeId) -> String {
+    format!("/markets/{region}/orders/?type_id={type_id}&order_type=all")
+}
+
+/// A whole book as read from the shared ESI layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedOrders {
+    pub orders: Vec<Order>,
+    /// ESI's `last-modified`, in Unix seconds.
+    pub last_modified: i64,
+    /// `true` when no request was made for this book.
+    pub from_cache: bool,
+}
+
+/// Reads every page of a book through the shared layer. All books share one pause bucket.
+pub fn fetch_orders(
+    layer: &mut Layer<'_>,
+    now: i64,
+    region: u32,
+    type_id: TypeId,
+) -> Result<FetchedOrders, EsiError> {
+    let route = orders_path(region, type_id);
+    let answers = layer.all_pages(now, &route, None, "market/orders", MAX_PAGES)?;
+    let mut orders = Vec::new();
+    for answer in &answers {
+        let text = serde_json::to_string(&answer.body).map_err(|error| EsiError::BadData {
+            route: route.clone(),
+            field: "body",
+            text: error.to_string(),
+        })?;
+        orders.extend(parse_orders(&text).map_err(|error| order_error(&route, error))?);
+    }
+    let first = answers.first().ok_or_else(|| EsiError::BadData {
+        route: route.clone(),
+        field: "body",
+        text: String::new(),
+    })?;
+    let last_modified = first
+        .headers
+        .last_modified
+        .ok_or_else(|| EsiError::BadData {
+            route: route.clone(),
+            field: "last-modified",
+            text: String::new(),
+        })?;
+    Ok(FetchedOrders {
+        orders,
+        last_modified,
+        from_cache: first.from_cache,
+    })
+}
+
+/// An order read failure becomes bad data from ESI, with the book's route.
+fn order_error(route: &str, error: MarketError) -> EsiError {
+    let text = error.to_string();
+    match error {
+        MarketError::Json(text) => EsiError::BadData {
+            route: route.to_owned(),
+            field: "body",
+            text,
+        },
+        MarketError::BadPrice { order_id, text } => EsiError::BadData {
+            route: route.to_owned(),
+            field: "price",
+            text: format!("order {order_id}: {text}"),
+        },
+        MarketError::Network(_)
+        | MarketError::Http { .. }
+        | MarketError::RateLimited { .. }
+        | MarketError::BadHeader { .. }
+        | MarketError::Overflow
+        | MarketError::Gzip(_)
+        | MarketError::BadRow { .. }
+        | MarketError::TooLarge
+        | MarketError::SummaryRule => EsiError::BadData {
+            route: route.to_owned(),
+            field: "body",
+            text,
+        },
+    }
 }
 
 /// Which price a quote is built from.

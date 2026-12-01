@@ -6,9 +6,9 @@ use std::error::Error;
 use std::io::{self, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mop_market::book::{PriceRule, Quote, quote};
-use mop_market::cache::Market;
-use mop_market::http::UreqHttp;
+use mop_esi::http::UreqHttp;
+use mop_esi::layer::Layer;
+use mop_market::book::{PriceRule, Quote, fetch_orders, quote};
 
 const JITA: u64 = 60003760;
 const QTY: u64 = 10_000;
@@ -23,9 +23,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut out = io::stdout();
     let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
     writeln!(out, "requested at Unix {now}, {QTY} units each")?;
-    let mut market = Market::new(UreqHttp::new());
+    let http = UreqHttp::new();
+    let mut layer = Layer::open(std::env::temp_dir().as_path(), &http)?;
     for (type_id, name) in ITEMS {
-        let book = market.book(type_id, now)?;
+        let book = fetch_orders(&mut layer, now, 10_000_002, type_id)?;
         writeln!(
             out,
             "{name} ({type_id}): book last modified at Unix {}, from cache: {}",
@@ -35,7 +36,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             writeln!(
                 out,
                 "  {label:<12} {}",
-                describe(quote(book.orders, JITA, rule, QTY)?)
+                describe(quote(&book.orders, JITA, rule, QTY)?)
             )?;
         }
     }

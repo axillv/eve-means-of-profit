@@ -2564,8 +2564,10 @@ dependencies = [
  "flate2",
  "httpdate",
  "mop-core",
+ "mop-esi",
  "serde",
  "serde_json",
+ "tempfile",
  "ureq",
 ]
 
