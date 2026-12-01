@@ -185,6 +185,7 @@ fn the_icons_only_rail_is_narrow_and_lists_the_pages_in_the_same_order() {
     let icons = rail_only(true);
     let expected = [
         "Today",
+        "Markets",
         "What to build",
         "Build",
         "Stockpiles",
@@ -306,4 +307,89 @@ fn a_fill_with_a_page_makes_the_next_rail_frame_draw_it_and_stores_nothing_after
         None,
         "the rail takes the page once"
     );
+}
+
+#[test]
+fn markets_is_the_second_rail_entry() {
+    assert_eq!(Page::ALL.get(1), Some(&Page::Markets));
+}
+
+#[test]
+fn clicking_markets_shows_the_header_and_both_cards() {
+    let env = env();
+    let mut harness = start(&env, FakeEve::new(Vec::new(), None), NOW);
+    loaded(&mut harness);
+
+    rail(&mut harness, "Markets");
+    assert_eq!(
+        harness.query_all_by_label("Markets").count(),
+        2,
+        "the rail entry and the page header"
+    );
+    for text in [
+        "Your setup",
+        "Trade routes",
+        "Your stations, cargo, budget and fees will show here; not built yet.",
+        "What to buy and haul, and the profit on each, will show here; not built yet.",
+    ] {
+        assert!(shown(&harness, text), "{text:?} is shown");
+    }
+    assert!(
+        !shown(&harness, "Item prices"),
+        "no prices table on this page"
+    );
+    assert_eq!(
+        harness.query_all_by_label("Trade routes").count(),
+        1,
+        "one Trade routes card title"
+    );
+}
+
+#[test]
+fn the_panels_menu_lists_both_cards() {
+    let env = env();
+    let mut harness = start(&env, FakeEve::new(Vec::new(), None), NOW);
+    loaded(&mut harness);
+    rail(&mut harness, "Markets");
+
+    harness.get_by_label("Panels").click();
+    harness.run_steps(2);
+    for title in ["Your setup", "Trade routes"] {
+        assert_eq!(
+            harness
+                .get_by_role_and_label(Role::CheckBox, title)
+                .accesskit_node()
+                .toggled(),
+            Some(Toggled::True),
+            "{title} starts shown"
+        );
+    }
+}
+
+/// A Markets harness at the snapshot's size, with the same start-up as `start`.
+fn markets_harness(env: &Env) -> Harness<'static, App> {
+    let config = AppConfig {
+        data_dir: env.data.clone(),
+        cache_dir: env.cache.clone(),
+        fetch: Box::new(NoNetwork),
+        clock: Box::new(|| NOW),
+        eve: Box::new(FakeEve::new(Vec::new(), None)),
+        market: Box::new(crate::offline::Offline),
+    };
+    let mut harness = Harness::builder()
+        .with_size(vec2(1280.0, 720.0))
+        .with_max_steps(crate::SETTLE_STEPS)
+        .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
+    crate::ui::no_images(&mut harness);
+    harness.state_mut().shared_mut().market = Arc::new(Prices::new(Box::new(EmptyForge)));
+    harness
+}
+
+#[test]
+fn the_markets_page_matches_its_snapshot() {
+    let env = env();
+    let mut harness = markets_harness(&env);
+    loaded(&mut harness);
+    rail(&mut harness, "Markets");
+    crate::ui::snapshot(&mut harness, "markets-page");
 }

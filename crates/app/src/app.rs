@@ -17,6 +17,7 @@ pub mod images;
 pub mod item_panel;
 pub mod jobs;
 pub mod kit;
+pub mod markets;
 pub mod net_worth;
 pub mod orders;
 pub mod rail;
@@ -343,6 +344,7 @@ fn new_version_check_id() -> egui::Id {
 fn page_icon(page: Page) -> &'static str {
     match page {
         Page::Today => regular::SUN,
+        Page::Markets => regular::SHOPPING_CART,
         Page::WhatToBuild => regular::COMPASS,
         Page::Build => regular::HAMMER,
         Page::Stockpiles => regular::STACK,
@@ -1169,6 +1171,7 @@ impl App {
                     self.go_to(page);
                 }
             }
+            Page::Markets => markets::show(ui, &mut self.shared),
             Page::WhatToBuild => self.show_what_to_build(ui),
             Page::Build => {
                 let text = dock::show_page(

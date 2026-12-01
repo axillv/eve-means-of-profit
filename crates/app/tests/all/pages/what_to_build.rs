@@ -3,16 +3,16 @@ use super::*;
 use eve_means_of_profit::rail;
 
 #[test]
-fn what_to_build_is_the_second_page_and_offers_a_character_when_empty() {
+fn what_to_build_is_the_third_page_and_offers_a_character_when_empty() {
     let env = env();
     let mut harness = start(&env, FakeEve::new(Vec::new(), None), NOW);
     loaded(&mut harness);
 
-    // The decider settled the spec's "nine pages" slip: the original nine plus What to
-    // build make ten, with What to build second and Build third.
-    assert_eq!(Page::ALL.len(), 10);
-    assert_eq!(Page::ALL.get(1), Some(&Page::WhatToBuild));
-    assert_eq!(Page::ALL.get(2), Some(&Page::Build));
+    // Markets takes the second slot; What to build is third and Build fourth.
+    assert_eq!(Page::ALL.len(), 11);
+    assert_eq!(Page::ALL.get(1), Some(&Page::Markets));
+    assert_eq!(Page::ALL.get(2), Some(&Page::WhatToBuild));
+    assert_eq!(Page::ALL.get(3), Some(&Page::Build));
 
     rail(&mut harness, "What to build");
     harness.run();

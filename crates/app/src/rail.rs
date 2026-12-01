@@ -35,6 +35,7 @@ const SELECTED_BAR: f32 = 3.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Today,
+    Markets,
     WhatToBuild,
     Build,
     Stockpiles,
@@ -47,8 +48,9 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 10] = [
+    pub const ALL: [Page; 11] = [
         Page::Today,
+        Page::Markets,
         Page::WhatToBuild,
         Page::Build,
         Page::Stockpiles,
@@ -63,6 +65,7 @@ impl Page {
     pub fn label(self) -> &'static str {
         match self {
             Self::Today => "Today",
+            Self::Markets => "Markets",
             Self::WhatToBuild => "What to build",
             Self::Build => "Build",
             Self::Stockpiles => "Stockpiles",
@@ -80,6 +83,7 @@ impl Page {
         match self {
             Self::WhatToBuild => "What could I build?",
             Self::Today
+            | Self::Markets
             | Self::Build
             | Self::Stockpiles
             | Self::Assets
@@ -95,6 +99,7 @@ impl Page {
     fn icon(self) -> &'static str {
         match self {
             Self::Today => regular::SUN,
+            Self::Markets => regular::SHOPPING_CART,
             Self::WhatToBuild => regular::COMPASS,
             Self::Build => regular::HAMMER,
             Self::Stockpiles => regular::STACK,
