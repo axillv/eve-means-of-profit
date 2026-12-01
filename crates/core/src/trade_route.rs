@@ -456,16 +456,31 @@ pub fn fill_hold(
         if cargo_left == Volume::default() || budget_left == Some(Money::ZERO) {
             break;
         }
-        let row = route(&RouteInput {
+        let row_input = RouteInput {
             cargo: cargo_left,
             budget: budget_left,
             jumps,
             freight: variable.as_ref(),
             ..*input
-        })?;
+        };
+        let row = route(&row_input)?;
         if row.units == 0 {
             break;
         }
+        // The row's profit already pays its variable freight; add it back so the one quote over
+        // the whole hold below charges it once, not twice. `route` priced it at the cheapest sell.
+        let row_freight = match variable.as_ref() {
+            Some(variable) => {
+                let value = input
+                    .sell_orders
+                    .iter()
+                    .map(|order| order.price)
+                    .min()
+                    .unwrap_or(Money::ZERO);
+                quote_total(variable, &row_input, row.units, value)?
+            }
+            None => Money::ZERO,
+        };
         let used = input
             .unit_volume
             .checked_mul_qty(row.units)
@@ -488,6 +503,7 @@ pub fn fill_hold(
             .ok_or(RouteError::OutOfRange)?;
         profit = profit
             .checked_add(row.run_profit)
+            .and_then(|sum| sum.checked_add(row_freight))
             .ok_or(RouteError::OutOfRange)?;
         items.push(FilledItem {
             type_id: input.type_id,
@@ -895,6 +911,33 @@ mod tests {
         assert_eq!(fill.cost, isk("800000"));
         assert_eq!(fill.freight, isk("1000000"));
         assert_eq!(fill.profit, isk("-949000"));
+    }
+
+    #[test]
+    fn freight_per_m3_is_charged_once_on_the_filled_hold() {
+        let tritanium = [order("4.00", 100_000)];
+        let tritanium_buy = [order("4.60", 100_000)];
+        let pyerite = [order("4.00", 100_000)];
+        let pyerite_buy = [order("4.60", 100_000)];
+        let inputs = [
+            RouteInput {
+                type_id: 34,
+                ..input(&tritanium, &tritanium_buy)
+            },
+            RouteInput {
+                type_id: 35,
+                ..input(&pyerite, &pyerite_buy)
+            },
+        ];
+        let card = RateCard {
+            per_m3: Some(isk("1")),
+            ..RateCard::default()
+        };
+        let fill = fill_hold(&inputs, DEFAULT_CARGO, None, 0, Some(&card)).expect("one contract");
+        assert_eq!(fill.volume, m3("2000"));
+        // 2,000 m³ at 1 ISK: the 51,000 ISK profit without freight loses 2,000 once.
+        assert_eq!(fill.freight, isk("2000"));
+        assert_eq!(fill.profit, isk("49000"));
     }
 
     #[test]
