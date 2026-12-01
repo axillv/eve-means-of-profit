@@ -1023,12 +1023,12 @@ fn next_head(conn: &Connection, at: i64) -> Result<Option<i64>> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::collections::BTreeMap;
-    use std::rc::Rc;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::{Arc, Mutex, PoisonError};
 
-    use mop_market::error::MarketError;
-    use mop_market::fuzzwork::{BytesHttp, BytesResponse};
+    use mop_esi::error::EsiError;
+    use mop_esi::http::{Http, HttpRequest, HttpResponse};
+    use mop_esi::layer::Layer;
     use mop_market::history::History;
 
     use super::*;
@@ -1468,44 +1468,43 @@ mod tests {
     }
 
     struct DayHistoryFake {
-        bodies: BTreeMap<u32, String>,
-        calls: Rc<RefCell<Vec<String>>>,
+        replies: Arc<Mutex<VecDeque<HttpResponse>>>,
+        calls: Arc<Mutex<Vec<String>>>,
     }
 
     impl DayHistoryFake {
-        fn new(bodies: BTreeMap<u32, String>) -> (Self, Rc<RefCell<Vec<String>>>) {
-            let calls = Rc::new(RefCell::new(Vec::new()));
+        fn new(replies: Vec<HttpResponse>) -> (Self, Arc<Mutex<Vec<String>>>) {
+            let calls = Arc::new(Mutex::new(Vec::new()));
             (
                 Self {
-                    bodies,
-                    calls: Rc::clone(&calls),
+                    replies: Arc::new(Mutex::new(replies.into())),
+                    calls: Arc::clone(&calls),
                 },
                 calls,
             )
         }
     }
 
-    impl BytesHttp for DayHistoryFake {
-        fn get_bytes(
-            &self,
-            url: &str,
-            _if_none_match: Option<&str>,
-        ) -> std::result::Result<BytesResponse, MarketError> {
-            self.calls.borrow_mut().push(url.to_owned());
-            let type_id = url
-                .rsplit_once("type_id=")
-                .and_then(|(_, text)| text.parse::<u32>().ok());
-            let body = type_id
-                .and_then(|type_id| self.bodies.get(&type_id))
-                .cloned()
-                .unwrap_or_default();
-            Ok(BytesResponse {
-                status: 200,
-                etag: None,
-                last_modified: None,
-                retry_after: None,
-                body: body.into_bytes(),
-            })
+    impl Http for DayHistoryFake {
+        fn send(&self, request: &HttpRequest) -> std::result::Result<HttpResponse, EsiError> {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request.url.clone());
+            self.replies
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()
+                .ok_or_else(|| EsiError::Network("no answer in the test".to_owned()))
+        }
+    }
+
+    /// A 200 answer holding `body`.
+    fn history_reply(body: &str) -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
         }
     }
 
@@ -1517,24 +1516,30 @@ mod tests {
 
     #[test]
     fn the_refresh_loop_fetches_and_saves_every_type() {
-        let mut bodies = BTreeMap::new();
-        bodies.insert(34, history_json("10.0", 300));
-        bodies.insert(35, history_json("5.0", 150));
-        let (fake, calls) = DayHistoryFake::new(bodies);
-        let history = History::forge(fake);
+        let (fake, calls) = DayHistoryFake::new(vec![
+            history_reply(&history_json("10.0", 300)),
+            history_reply(&history_json("5.0", 150)),
+            history_reply(&history_json("10.0", 300)),
+        ]);
+        let http_dir = tempfile::tempdir().expect("dir");
+        let mut layer = Layer::open(http_dir.path(), &fake).expect("open");
+        let history = History::forge();
 
         let (_dir, _path, mut store) = open_temp();
         for type_id in [34, 35] {
-            let days = history.fetch(type_id).expect("fetch");
+            let days = history.fetch(&mut layer, T1, type_id).expect("fetch");
             store.save_day_history(type_id, &days).expect("save");
         }
         assert_eq!(store.day_stats().expect("stats").len(), 2);
 
         // A second fetch of 34 still has the one day; no duplicate row.
-        let days = history.fetch(34).expect("refetch");
+        let days = history.fetch(&mut layer, T1, 34).expect("refetch");
         store.save_day_history(34, &days).expect("replace");
         assert_eq!(store.day_history(34).expect("days").len(), 1);
-        assert_eq!(calls.borrow().len(), 3);
+        assert_eq!(
+            calls.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            3
+        );
     }
 
     #[test]

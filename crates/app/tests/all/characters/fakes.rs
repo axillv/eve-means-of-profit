@@ -1,4 +1,5 @@
-use mop_market::cache::{Http, HttpResponse};
+use mop_esi::error::EsiError;
+use mop_esi::http::{Http, HttpResponse};
 
 use super::*;
 
@@ -6,11 +7,11 @@ use super::*;
 pub(super) struct NoPlex;
 
 impl Http for NoPlex {
-    fn get(&self, _url: &str, _if_none_match: Option<&str>) -> Result<HttpResponse, MarketError> {
+    fn send(&self, _request: &mop_esi::http::HttpRequest) -> Result<HttpResponse, EsiError> {
         Ok(HttpResponse {
             status: 200,
-            body: "[]".to_owned(),
-            ..HttpResponse::default()
+            headers: Vec::new(),
+            body: b"[]".to_vec(),
         })
     }
 }

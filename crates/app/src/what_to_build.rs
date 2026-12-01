@@ -1074,8 +1074,9 @@ mod tests {
     use egui_kittest::kittest::Queryable;
     use mop_esi::character_data::{CharacterData, Fetched};
     use mop_esi::characters::{Character, Login};
+    use mop_esi::error::EsiError;
+    use mop_esi::http::{Http, HttpResponse};
     use mop_esi::industry::IndustryData;
-    use mop_market::cache::{Http, HttpResponse};
     use mop_market::error::MarketError;
     use mop_market::fuzzwork::{BytesHttp, BytesResponse};
     use mop_sde::{Fetch, FetchError};
@@ -2220,12 +2221,8 @@ mod tests {
     struct NoPlex;
 
     impl Http for NoPlex {
-        fn get(
-            &self,
-            _url: &str,
-            _if_none_match: Option<&str>,
-        ) -> Result<HttpResponse, MarketError> {
-            Err(MarketError::Network("not in this test".to_owned()))
+        fn send(&self, _request: &mop_esi::http::HttpRequest) -> Result<HttpResponse, EsiError> {
+            Err(EsiError::Network("not in this test".to_owned()))
         }
     }
 

@@ -1,6 +1,7 @@
 use super::*;
 
 use eve_means_of_profit::rail;
+use mop_esi::http::{Http, HttpRequest, HttpResponse};
 
 #[test]
 fn what_to_build_is_the_third_page_and_offers_a_character_when_empty() {
@@ -95,13 +96,8 @@ fn combo_on_row(harness: &Harness<'_, App>, label: &str, value: &str) -> bool {
 struct NoPlex;
 
 impl Http for NoPlex {
-    #[rustfmt::skip]
-    fn get(
-        &self,
-        _url: &str,
-        _if_none_match: Option<&str>,
-    ) -> Result<HttpResponse, MarketError> {
-        Err(MarketError::Network("not in this test".to_owned()))
+    fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+        Err(EsiError::Network("not in this test".to_owned()))
     }
 }
 

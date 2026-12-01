@@ -11,6 +11,7 @@ mop-sde = { path = "../sde" }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 
 [dev-dependencies]
+mop-esi = { path = "../esi" }
 tempfile = "3.27.0"
 
 [lints]

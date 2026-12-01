@@ -202,7 +202,7 @@ fn shared(env: &Env) -> Shared {
         market: Arc::new(Prices::new(Box::new(crate::offline::Offline))),
         // The net worth copy job that would ask for PLEX never runs in these tests, so the
         // client is never used.
-        plex_http: Arc::new(mop_market::http::UreqHttp::new()),
+        plex_http: Arc::new(mop_esi::http::UreqHttp::new()),
         copy_notices: Arc::new(Mutex::new(Vec::new())),
         style: Style::eve_dense(),
         density: Density::Normal,

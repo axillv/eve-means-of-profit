@@ -2589,6 +2589,7 @@ name = "mop-store"
 version = "0.1.0"
 dependencies = [
  "mop-core",
+ "mop-esi",
  "mop-market",
  "mop-sde",
  "rusqlite",

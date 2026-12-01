@@ -1,5 +1,7 @@
 use std::fmt;
 
+use mop_esi::error::EsiError;
+
 /// Why a market request or a price read failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarketError {
@@ -63,3 +65,47 @@ impl fmt::Display for MarketError {
 }
 
 impl std::error::Error for MarketError {}
+
+impl From<EsiError> for MarketError {
+    /// The layer's failures as the market crate reports them, so callers keep their wording.
+    fn from(error: EsiError) -> Self {
+        match error {
+            EsiError::Network(reason) => Self::Network(reason),
+            EsiError::Server(status) | EsiError::Unexpected { status, .. } => Self::Http { status },
+            EsiError::Forbidden { .. } => Self::Http { status: 403 },
+            EsiError::NotFound { .. } => Self::Http { status: 404 },
+            EsiError::ErrorLimited { reset_seconds } => Self::RateLimited {
+                retry_after_secs: reset_seconds,
+            },
+            EsiError::RateLimited {
+                retry_after_seconds,
+            } => Self::RateLimited {
+                retry_after_secs: retry_after_seconds,
+            },
+            EsiError::BadData {
+                field: "x-pages",
+                text,
+                ..
+            } => Self::BadHeader {
+                name: "x-pages",
+                value: text,
+            },
+            EsiError::BadData { text, .. } => Self::Json(text),
+            other @ (EsiError::Io { .. }
+            | EsiError::NoClientId
+            | EsiError::PortInUse(_)
+            | EsiError::Cancelled
+            | EsiError::TimedOut
+            | EsiError::StateMismatch
+            | EsiError::Denied(_)
+            | EsiError::LoginExpired
+            | EsiError::Sso { .. }
+            | EsiError::BadToken(_)
+            | EsiError::BadFile { .. }
+            | EsiError::Keychain(_)
+            | EsiError::UnknownCharacter(_)
+            | EsiError::Random(_)
+            | EsiError::Inconsistent { .. }) => Self::Json(other.to_string()),
+        }
+    }
+}

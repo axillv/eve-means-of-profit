@@ -53,7 +53,6 @@ use mop_esi::industry::IndustryData;
 use mop_esi::places::{NamingReport, StructureNames};
 use mop_esi::saved;
 use mop_market::book::PriceRule;
-use mop_market::cache::{Http, HttpResponse};
 use mop_market::error::MarketError;
 use mop_market::fuzzwork::{BytesHttp, BytesResponse, FORGE, Side, SummaryRow};
 use mop_sde::{Fetch, FetchError, import};

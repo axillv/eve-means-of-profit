@@ -328,7 +328,7 @@ mod tests {
                 .store,
             worker: Worker::spawn(egui::Context::default(), Box::new(NoFetch)),
             market: Arc::new(Prices::new(Box::new(NoHttp))),
-            plex_http: Arc::new(mop_market::http::UreqHttp::new()),
+            plex_http: Arc::new(mop_esi::http::UreqHttp::new()),
             copy_notices: Arc::new(Mutex::new(Vec::new())),
             style: Style::eve_dense(),
             density: Density::Normal,

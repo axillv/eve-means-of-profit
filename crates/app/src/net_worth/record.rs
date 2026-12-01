@@ -10,7 +10,9 @@ use mop_core::money::Money;
 use mop_core::net_worth::{CharacterKey, Holdings, Record, Snapshot, points};
 use mop_core::stock::Asset;
 use mop_esi::character_data::{CharacterData, Job, JobStatus, Order};
-use mop_market::cache::Http;
+use mop_esi::http::Http;
+use mop_esi::layer::Layer;
+use mop_market::error::MarketError;
 use mop_market::fuzzwork::{Side, SummaryRow};
 use mop_market::plex::{self, PLEX};
 use mop_sde::query::Sde;
@@ -299,6 +301,7 @@ fn copy_prices(shared: &mut Shared, now: i64, recorded: &[u64]) {
         plex_http: Arc::clone(&shared.plex_http),
         notices: Arc::clone(&shared.copy_notices),
         db: shared.data_dir.join(crate::USER_DB),
+        dir: shared.data_dir.join("esi"),
     };
     if !shared.worker.run(Box::new(move || job.run())) {
         shared.notices.push(Notice::error(
@@ -317,6 +320,8 @@ struct CopyJob {
     notices: Arc<Mutex<Vec<Notice>>>,
     /// The user database, opened again on the worker for the save.
     db: PathBuf,
+    /// The shared ESI layer's folder, opened on the worker for PLEX's orders.
+    dir: PathBuf,
 }
 
 impl CopyJob {
@@ -327,7 +332,14 @@ impl CopyJob {
         // The file held PLEX's row from before PLEX left it in July 2025; the live price from
         // the global market replaces it.
         self.rows.retain(|(type_id, _), _| *type_id != PLEX);
-        match plex::fetch_plex(&*self.plex_http) {
+        let dir = self.dir.clone();
+        let http = Arc::clone(&self.plex_http);
+        let found = match Layer::open(&dir, &*http) {
+            Ok(mut layer) => plex::fetch_plex(&mut layer, self.at),
+            // A cache that cannot open counts as a failed fetch.
+            Err(error) => Err(MarketError::from(error)),
+        };
+        match found {
             Ok(found) => self
                 .rows
                 .extend(found.into_iter().map(|(side, row)| ((PLEX, side), row))),

@@ -95,18 +95,13 @@ pub fn fetch_orders(
     let answers = layer.all_pages(now, &route, None, "market/orders", MAX_PAGES)?;
     let mut orders = Vec::new();
     for answer in &answers {
-        let text = serde_json::to_string(&answer.body).map_err(|error| EsiError::BadData {
-            route: route.clone(),
-            field: "body",
-            text: error.to_string(),
-        })?;
-        orders.extend(parse_orders(&text).map_err(|error| order_error(&route, error))?);
+        // `Value`'s `Display` always writes JSON, so reserialising cannot fail.
+        orders.extend(
+            parse_orders(&answer.body.to_string()).map_err(|error| order_error(&route, error))?,
+        );
     }
-    let first = answers.first().ok_or_else(|| EsiError::BadData {
-        route: route.clone(),
-        field: "body",
-        text: String::new(),
-    })?;
+    #[expect(clippy::expect_used, reason = "all_pages returns page 1")]
+    let first = answers.first().expect("all_pages returns page 1");
     let last_modified = first
         .headers
         .last_modified

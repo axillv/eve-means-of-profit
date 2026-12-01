@@ -34,9 +34,9 @@ mod tests {
     };
     use mop_esi::characters::{Character, Login};
     use mop_esi::error::EsiError;
+    use mop_esi::http::{Http, HttpRequest, HttpResponse};
     use mop_esi::places::{NamingReport, StructureNames};
     use mop_market::book::PriceRule;
-    use mop_market::cache::{Http, HttpResponse};
     use mop_market::error::MarketError;
     use mop_market::fuzzwork::{BytesHttp, BytesResponse, FORGE, Side, SummaryRow};
     use mop_market::plex::PLEX;
@@ -102,30 +102,34 @@ mod tests {
     /// can read the URLs the app's client was asked.
     #[derive(Clone)]
     struct FakePlex {
-        answer: Result<HttpResponse, MarketError>,
+        answer: Result<HttpResponse, String>,
         asked: Arc<Mutex<Vec<String>>>,
     }
 
     impl FakePlex {
         /// A market that fails every request, as on a machine with no network.
         fn offline() -> Self {
-            Self::new(Err(MarketError::Network(
-                "no PLEX market in these tests".to_owned(),
-            )))
+            Self::new(Err("no PLEX market in these tests".to_owned()))
         }
 
-        /// A market that answers the one page with `status`, its `retry_after` header, and
-        /// `body`. No `x-pages` header, so one page is read.
+        /// A market that answers the one page with `status`, its wait header, and `body`. No
+        /// `x-pages` header, so one page is read.
         fn page(status: u16, retry_after: Option<u64>, body: &str) -> Self {
+            let headers = match (status, retry_after) {
+                (420, Some(seconds)) => {
+                    vec![("x-esi-error-limit-reset".to_owned(), seconds.to_string())]
+                }
+                (429, Some(seconds)) => vec![("retry-after".to_owned(), seconds.to_string())],
+                _ => Vec::new(),
+            };
             Self::new(Ok(HttpResponse {
                 status,
-                retry_after,
-                body: body.to_owned(),
-                ..HttpResponse::default()
+                headers,
+                body: body.as_bytes().to_vec(),
             }))
         }
 
-        fn new(answer: Result<HttpResponse, MarketError>) -> Self {
+        fn new(answer: Result<HttpResponse, String>) -> Self {
             Self {
                 answer,
                 asked: Arc::new(Mutex::new(Vec::new())),
@@ -142,16 +146,12 @@ mod tests {
     }
 
     impl Http for FakePlex {
-        fn get(
-            &self,
-            url: &str,
-            _if_none_match: Option<&str>,
-        ) -> Result<HttpResponse, MarketError> {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
             self.asked
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(url.to_owned());
-            self.answer.clone()
+                .push(request.url.clone());
+            self.answer.clone().map_err(EsiError::Network)
         }
     }
 

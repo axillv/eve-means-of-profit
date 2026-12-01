@@ -12,15 +12,14 @@ use std::collections::BTreeMap;
 
 use mop_core::industry::TypeId;
 use mop_core::money::Money;
+use mop_esi::layer::Layer;
 use serde::Deserialize;
 
 use crate::error::MarketError;
-use crate::fuzzwork::{BytesHttp, FORGE};
+use crate::fuzzwork::FORGE;
 
 /// Calendar days a summary keeps: the window ending at the newest day.
 pub const HISTORY_DAYS: i64 = 30;
-/// The wait when ESI's rate-limit answer has no `retry-after`.
-const DEFAULT_RETRY_SECS: u64 = 60;
 
 /// One day of ESI's sales history for an item.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,81 +222,90 @@ fn median(prices: &mut [Money]) -> Option<Money> {
     }
 }
 
-/// The Forge's daily sales history through ESI.
-pub struct History<H: BytesHttp> {
-    http: H,
+/// The Forge's daily sales history through the shared ESI layer.
+pub struct History {
     region: u32,
 }
 
-impl<H: BytesHttp> History<H> {
-    pub fn new(http: H, region: u32) -> Self {
-        Self { http, region }
+impl History {
+    pub fn new(region: u32) -> Self {
+        Self { region }
     }
 
     /// The history of The Forge (region 10000002).
-    pub fn forge(http: H) -> Self {
-        Self::new(http, FORGE)
+    pub fn forge() -> Self {
+        Self::new(FORGE)
     }
 
-    /// Fetches one item's daily history. Nothing is cached and no clock is read.
-    pub fn fetch(&self, type_id: TypeId) -> Result<Vec<HistoryDay>, MarketError> {
-        let url = format!(
-            "https://esi.evetech.net/markets/{}/history/?type_id={type_id}",
-            self.region
-        );
-        let response = self.http.get_bytes(&url, None)?;
-        match response.status {
-            200 => {
-                let text = String::from_utf8(response.body)
-                    .map_err(|error| MarketError::Json(error.to_string()))?;
-                parse_history(&text)
-            }
-            420 | 429 => Err(MarketError::RateLimited {
-                retry_after_secs: response.retry_after.unwrap_or(DEFAULT_RETRY_SECS),
-            }),
-            status => Err(MarketError::Http { status }),
-        }
+    /// Fetches one item's daily history through the layer, which keeps it until ESI's `Expires`.
+    /// No clock is read.
+    pub fn fetch(
+        &self,
+        layer: &mut Layer<'_>,
+        now: i64,
+        type_id: TypeId,
+    ) -> Result<Vec<HistoryDay>, MarketError> {
+        let path = format!("/markets/{}/history/?type_id={type_id}", self.region);
+        let answer = layer
+            .get(now, &path, None, "market/history")
+            .map_err(MarketError::from)?;
+        parse_history(&answer.body.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-    use crate::fuzzwork::BytesResponse;
+    use mop_esi::error::EsiError;
+    use mop_esi::http::{Http, HttpRequest, HttpResponse};
 
     use super::*;
 
+    const NOW: i64 = 1_800_000_000;
+
+    fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A fake ESI: answers from a queue and records every request the layer sends.
+    #[derive(Clone, Default)]
     struct Fake {
-        response: BytesResponse,
-        calls: RefCell<Vec<(String, Option<String>)>>,
+        replies: Arc<Mutex<VecDeque<HttpResponse>>>,
+        calls: Arc<Mutex<Vec<HttpRequest>>>,
     }
 
     impl Fake {
-        fn new(status: u16, retry_after: Option<u64>, body: &str) -> Self {
+        fn new(replies: Vec<HttpResponse>) -> Self {
             Self {
-                response: BytesResponse {
-                    status,
-                    etag: None,
-                    last_modified: None,
-                    retry_after,
-                    body: body.as_bytes().to_vec(),
-                },
-                calls: RefCell::new(Vec::new()),
+                replies: Arc::new(Mutex::new(replies.into())),
+                calls: Arc::default(),
             }
+        }
+
+        fn calls(&self) -> Vec<HttpRequest> {
+            locked(&self.calls).clone()
         }
     }
 
-    impl BytesHttp for Fake {
-        fn get_bytes(
-            &self,
-            url: &str,
-            if_none_match: Option<&str>,
-        ) -> Result<BytesResponse, MarketError> {
-            self.calls
-                .borrow_mut()
-                .push((url.to_owned(), if_none_match.map(str::to_owned)));
-            Ok(self.response.clone())
+    impl Http for Fake {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            locked(&self.calls).push(request.clone());
+            locked(&self.replies)
+                .pop_front()
+                .ok_or_else(|| EsiError::Network("no answer in the test".to_owned()))
+        }
+    }
+
+    fn reply(status: u16, headers: &[(&str, &str)], body: &str) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            body: body.as_bytes().to_vec(),
         }
     }
 
@@ -355,22 +363,33 @@ mod tests {
 
     #[test]
     fn fetch_asks_esi_without_a_cache_header() {
-        let fake = Fake::new(200, None, TWO_DAYS);
-        let history = History::new(fake, 10_000_002);
-        assert_eq!(history.fetch(34).expect("fetch").len(), 2);
-        let calls = history.http.calls.borrow();
+        let fake = Fake::new(vec![reply(200, &[], TWO_DAYS)]);
+        let dir = tempfile::tempdir().expect("dir");
+        let mut layer = Layer::open(dir.path(), &fake).expect("open");
+        let history = History::new(10_000_002);
+        assert_eq!(history.fetch(&mut layer, NOW, 34).expect("fetch").len(), 2);
+        let calls = fake.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(
-            calls[0].0,
+            calls[0].url,
             "https://esi.evetech.net/markets/10000002/history/?type_id=34"
         );
-        assert_eq!(calls[0].1, None);
+        assert!(
+            !calls[0]
+                .headers
+                .iter()
+                .any(|(name, _)| name == "If-None-Match")
+        );
     }
 
     #[test]
     fn fetch_reports_rate_limits_and_other_statuses() {
-        let limited = Fake::new(429, Some(30), "");
-        let err = History::forge(limited).fetch(34).expect_err("limited");
+        let limited_dir = tempfile::tempdir().expect("dir");
+        let limited = Fake::new(vec![reply(429, &[("retry-after", "30")], "")]);
+        let mut limited_layer = Layer::open(limited_dir.path(), &limited).expect("open");
+        let err = History::forge()
+            .fetch(&mut limited_layer, NOW, 34)
+            .expect_err("limited");
         assert_eq!(
             err,
             MarketError::RateLimited {
@@ -378,8 +397,12 @@ mod tests {
             }
         );
 
-        let default_wait = Fake::new(420, None, "");
-        let err = History::forge(default_wait).fetch(34).expect_err("limited");
+        let default_dir = tempfile::tempdir().expect("dir");
+        let default_wait = Fake::new(vec![reply(420, &[], "")]);
+        let mut default_layer = Layer::open(default_dir.path(), &default_wait).expect("open");
+        let err = History::forge()
+            .fetch(&mut default_layer, NOW, 34)
+            .expect_err("limited");
         assert_eq!(
             err,
             MarketError::RateLimited {
@@ -387,8 +410,12 @@ mod tests {
             }
         );
 
-        let failed = Fake::new(503, None, "");
-        let err = History::forge(failed).fetch(34).expect_err("failed");
+        let failed_dir = tempfile::tempdir().expect("dir");
+        let failed = Fake::new(vec![reply(503, &[], "")]);
+        let mut failed_layer = Layer::open(failed_dir.path(), &failed).expect("open");
+        let err = History::forge()
+            .fetch(&mut failed_layer, NOW, 34)
+            .expect_err("failed");
         assert_eq!(err, MarketError::Http { status: 503 });
     }
 

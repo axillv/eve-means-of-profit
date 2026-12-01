@@ -1,7 +1,8 @@
 //! PLEX's price from the one global market. PLEX trades in region 19000001 only, not in The Forge,
 //! so the Fuzzwork file has no price for it and the order list is read here instead.
 //!
-//! No clock and no cache: callers fetch at each refresh and keep the result themselves.
+//! No clock is read: the caller passes the time in, and the layer keeps the answer until ESI's
+//! `Expires`.
 
 #![deny(
     clippy::arithmetic_side_effects,
@@ -13,9 +14,9 @@ use std::collections::BTreeMap;
 
 use mop_core::industry::TypeId;
 use mop_core::money::Money;
+use mop_esi::layer::Layer;
 
 use crate::book::{Order, parse_orders};
-use crate::cache::{Http, HttpResponse};
 use crate::error::MarketError;
 use crate::fuzzwork::{Side, SummaryRow};
 
@@ -23,50 +24,28 @@ use crate::fuzzwork::{Side, SummaryRow};
 pub const PLEX: TypeId = 44_992;
 /// The one global market PLEX trades on.
 pub const GLOBAL_PLEX_REGION: u64 = 19_000_001;
-/// The wait when ESI's rate-limit answer has no `retry-after`.
-const DEFAULT_RETRY_SECS: u64 = 60;
 /// Most pages read. A larger `x-pages` is treated as a broken header.
 const MAX_PAGES: u32 = 100;
 
-/// The order list for one type in the global region, one page at a time.
-fn page_url(page: u32) -> String {
-    format!(
-        "https://esi.evetech.net/markets/{GLOBAL_PLEX_REGION}/orders/?type_id={PLEX}&order_type=all&page={page}"
-    )
-}
-
-/// Reads PLEX's orders from every page the first page names. Any error gives no summary.
-pub fn fetch_plex(http: &dyn Http) -> Result<BTreeMap<Side, SummaryRow>, MarketError> {
-    let first = get_page(http, 1)?;
-    let pages = first.pages.unwrap_or(1);
-    if pages > MAX_PAGES {
-        return Err(MarketError::BadHeader {
-            name: "x-pages",
-            value: pages.to_string(),
-        });
-    }
-    let mut orders = plex_only(parse_orders(&first.body)?);
-    for page in 2..=pages {
-        let next = get_page(http, page)?;
-        orders.extend(plex_only(parse_orders(&next.body)?));
+/// Reads PLEX's orders from every page the first page names, through the shared ESI layer.
+/// Any error gives no summary.
+pub fn fetch_plex(
+    layer: &mut Layer<'_>,
+    now: i64,
+) -> Result<BTreeMap<Side, SummaryRow>, MarketError> {
+    let path = format!("/markets/{GLOBAL_PLEX_REGION}/orders/?type_id={PLEX}&order_type=all");
+    let answers = layer
+        .all_pages(now, &path, None, "market/plex", MAX_PAGES)
+        .map_err(MarketError::from)?;
+    let mut orders = Vec::new();
+    for answer in &answers {
+        orders.extend(plex_only(parse_orders(&answer.body.to_string())?));
     }
     summarise(&orders)
 }
 
 fn plex_only(orders: Vec<Order>) -> Vec<Order> {
     orders.into_iter().filter(|o| o.type_id == PLEX).collect()
-}
-
-/// One GET for a page. 200 is read; a rate limit becomes `RateLimited`; any other status is `Http`.
-fn get_page(http: &dyn Http, page: u32) -> Result<HttpResponse, MarketError> {
-    let response = http.get(&page_url(page), None)?;
-    match response.status {
-        200 => Ok(response),
-        420 | 429 => Err(MarketError::RateLimited {
-            retry_after_secs: response.retry_after.unwrap_or(DEFAULT_RETRY_SECS),
-        }),
-        status => Err(MarketError::Http { status }),
-    }
 }
 
 /// The summary of each side. Walks each side from its best price; a side with no units is absent.
@@ -184,9 +163,79 @@ fn round_half_up(magnitude: u128, den: i128) -> Result<i128, MarketError> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+    use mop_esi::error::EsiError;
+    use mop_esi::http::{Http, HttpRequest, HttpResponse};
 
     use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A fake ESI: answers from a queue and records every request the layer sends.
+    #[derive(Clone, Default)]
+    struct Fake {
+        replies: Arc<Mutex<VecDeque<HttpResponse>>>,
+        calls: Arc<Mutex<Vec<HttpRequest>>>,
+    }
+
+    impl Fake {
+        fn new(replies: Vec<HttpResponse>) -> Self {
+            Self {
+                replies: Arc::new(Mutex::new(replies.into())),
+                calls: Arc::default(),
+            }
+        }
+
+        /// The URLs asked so far, in order.
+        fn asked(&self) -> Vec<String> {
+            locked(&self.calls)
+                .iter()
+                .map(|call| call.url.clone())
+                .collect()
+        }
+    }
+
+    impl Http for Fake {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            locked(&self.calls).push(request.clone());
+            locked(&self.replies)
+                .pop_front()
+                .ok_or_else(|| EsiError::Network("no answer in the test".to_owned()))
+        }
+    }
+
+    fn page(status: u16, pages: Option<u32>, body: &str) -> HttpResponse {
+        let mut headers = Vec::new();
+        if let Some(pages) = pages {
+            headers.push(("x-pages".to_owned(), pages.to_string()));
+        }
+        HttpResponse {
+            status,
+            headers,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    /// A 420 that names how long every request must wait.
+    fn error_limited(reset: u64) -> HttpResponse {
+        HttpResponse {
+            status: 420,
+            headers: vec![("x-esi-error-limit-reset".to_owned(), reset.to_string())],
+            body: Vec::new(),
+        }
+    }
+
+    fn json(id: u64, is_buy: bool, price: &str, units: u64) -> String {
+        format!(
+            r#"{{"order_id":{id},"type_id":44992,"location_id":60000001,"is_buy_order":{is_buy},"price":{price},"volume_remain":{units}}}"#
+        )
+    }
 
     fn order(id: u64, is_buy: bool, price: &str, units: u64) -> Order {
         Order {
@@ -201,51 +250,6 @@ mod tests {
 
     fn money(text: &str) -> Money {
         Money::parse_decimal(text).expect("test price")
-    }
-
-    /// A fake ESI: answers each page URL from a table and records every URL asked.
-    struct Fake {
-        answers: Vec<(String, HttpResponse)>,
-        asked: RefCell<Vec<String>>,
-    }
-
-    impl Fake {
-        fn new(answers: Vec<(String, HttpResponse)>) -> Self {
-            Self {
-                answers,
-                asked: RefCell::new(Vec::new()),
-            }
-        }
-    }
-
-    impl Http for Fake {
-        fn get(
-            &self,
-            url: &str,
-            _if_none_match: Option<&str>,
-        ) -> Result<HttpResponse, MarketError> {
-            self.asked.borrow_mut().push(url.to_owned());
-            self.answers
-                .iter()
-                .find(|(u, _)| u == url)
-                .map(|(_, r)| r.clone())
-                .ok_or_else(|| MarketError::Network(format!("no answer for {url}")))
-        }
-    }
-
-    fn page(status: u16, pages: Option<u32>, body: &str) -> HttpResponse {
-        HttpResponse {
-            status,
-            pages,
-            body: body.to_owned(),
-            ..HttpResponse::default()
-        }
-    }
-
-    fn json(id: u64, is_buy: bool, price: &str, units: u64) -> String {
-        format!(
-            r#"{{"order_id":{id},"type_id":44992,"location_id":60000001,"is_buy_order":{is_buy},"price":{price},"volume_remain":{units}}}"#
-        )
     }
 
     #[test]
@@ -308,28 +312,24 @@ mod tests {
     #[test]
     fn fetch_reads_every_page() {
         let fake = Fake::new(vec![
-            (
-                page_url(1),
-                page(
-                    200,
-                    Some(2),
-                    &format!("[{}]", json(1, false, "5200000.00", 30)),
-                ),
+            page(
+                200,
+                Some(2),
+                &format!("[{}]", json(1, false, "5200000.00", 30)),
             ),
-            (
-                page_url(2),
-                page(
-                    200,
-                    None,
-                    &format!("[{}]", json(2, false, "5250000.00", 70)),
-                ),
+            page(
+                200,
+                None,
+                &format!("[{}]", json(2, false, "5250000.00", 70)),
             ),
         ]);
-        let got = fetch_plex(&fake).expect("fetch");
+        let dir = tempfile::tempdir().expect("dir");
+        let mut layer = Layer::open(dir.path(), &fake).expect("open");
+        let got = fetch_plex(&mut layer, NOW).expect("fetch");
         assert_eq!(got[&Side::Sell].volume, 100);
         assert_eq!(got[&Side::Sell].orders, 2);
         assert_eq!(
-            *fake.asked.borrow(),
+            fake.asked(),
             vec![
                 "https://esi.evetech.net/markets/19000001/orders/?type_id=44992&order_type=all&page=1",
                 "https://esi.evetech.net/markets/19000001/orders/?type_id=44992&order_type=all&page=2",
@@ -339,33 +339,29 @@ mod tests {
 
     #[test]
     fn fetch_errors_give_no_summary() {
-        let fail_page_2 = Fake::new(vec![
-            (page_url(1), page(200, Some(2), "[]")),
-            (page_url(2), page(503, None, "")),
-        ]);
+        let fail_page_2 = Fake::new(vec![page(200, Some(2), "[]"), page(503, None, "")]);
+        let fail_dir = tempfile::tempdir().expect("dir");
+        let mut fail_layer = Layer::open(fail_dir.path(), &fail_page_2).expect("open");
         assert_eq!(
-            fetch_plex(&fail_page_2),
+            fetch_plex(&mut fail_layer, NOW),
             Err(MarketError::Http { status: 503 })
         );
 
-        let limited = Fake::new(vec![(
-            page_url(1),
-            HttpResponse {
-                status: 420,
-                retry_after: Some(30),
-                ..HttpResponse::default()
-            },
-        )]);
+        let limited = Fake::new(vec![error_limited(30)]);
+        let limited_dir = tempfile::tempdir().expect("dir");
+        let mut limited_layer = Layer::open(limited_dir.path(), &limited).expect("open");
         assert_eq!(
-            fetch_plex(&limited),
+            fetch_plex(&mut limited_layer, NOW),
             Err(MarketError::RateLimited {
                 retry_after_secs: 30
             })
         );
 
-        let too_many = Fake::new(vec![(page_url(1), page(200, Some(101), "[]"))]);
+        let too_many = Fake::new(vec![page(200, Some(101), "[]")]);
+        let many_dir = tempfile::tempdir().expect("dir");
+        let mut many_layer = Layer::open(many_dir.path(), &too_many).expect("open");
         assert_eq!(
-            fetch_plex(&too_many),
+            fetch_plex(&mut many_layer, NOW),
             Err(MarketError::BadHeader {
                 name: "x-pages",
                 value: "101".to_owned(),
@@ -375,16 +371,18 @@ mod tests {
 
     #[test]
     fn one_hundred_pages_is_accepted() {
-        let answers = (1..=100)
+        let replies = (1..=100)
             .map(|page_number| {
                 let header = if page_number == 1 { Some(100) } else { None };
-                (page_url(page_number), page(200, header, "[]"))
+                page(200, header, "[]")
             })
             .collect();
-        let fake = Fake::new(answers);
-        let got = fetch_plex(&fake).expect("fetch");
+        let fake = Fake::new(replies);
+        let dir = tempfile::tempdir().expect("dir");
+        let mut layer = Layer::open(dir.path(), &fake).expect("open");
+        let got = fetch_plex(&mut layer, NOW).expect("fetch");
         assert!(got.is_empty());
-        assert_eq!(fake.asked.borrow().len(), 100);
+        assert_eq!(fake.asked().len(), 100);
     }
 
     #[test]

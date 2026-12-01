@@ -49,8 +49,8 @@ use egui_dock::DockState;
 use egui_phosphor::regular;
 use mop_esi::character_data::Refreshed;
 use mop_esi::error::EsiError;
+use mop_esi::http::Http;
 use mop_esi::industry::{self as esi_industry, IndustryData, IndustryKind};
-use mop_market::cache::Http;
 use mop_market::fuzzwork::MIN_GAP_SECS;
 use mop_sde::{
     Fetch, FetchError, ImportReport, Sde, SdeBuild, SdeError, download_and_import, latest_build,
@@ -839,7 +839,7 @@ impl App {
                 market: Arc::new(
                     build::prices::Prices::new(config.market).recording(Arc::clone(&recorder)),
                 ),
-                plex_http: Arc::new(mop_market::http::UreqHttp::new()),
+                plex_http: Arc::new(mop_esi::http::UreqHttp::new()),
                 copy_notices: Arc::new(Mutex::new(Vec::new())),
                 style,
                 density: settings.density,
@@ -2017,7 +2017,7 @@ mod tests {
 
     use egui::{RawInput, ViewportEvent, ViewportId, ViewportInfo};
     use egui_kittest::kittest::Queryable;
-    use mop_market::cache::HttpResponse;
+    use mop_esi::http::HttpResponse;
     use mop_market::error::MarketError;
     use mop_market::fuzzwork::{BytesHttp, BytesResponse};
     use mop_sde::{Fetch, FetchError};
@@ -2063,12 +2063,8 @@ mod tests {
     struct NoPlex;
 
     impl Http for NoPlex {
-        fn get(
-            &self,
-            _url: &str,
-            _if_none_match: Option<&str>,
-        ) -> Result<HttpResponse, MarketError> {
-            Err(MarketError::Network("not in these tests".to_owned()))
+        fn send(&self, _request: &mop_esi::http::HttpRequest) -> Result<HttpResponse, EsiError> {
+            Err(EsiError::Network("not in these tests".to_owned()))
         }
     }
 

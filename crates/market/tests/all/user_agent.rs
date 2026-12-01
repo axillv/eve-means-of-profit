@@ -7,7 +7,7 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    use mop_market::cache::Http;
+    use mop_market::fuzzwork::BytesHttp;
     use mop_market::http::UreqHttp;
 
     /// Accepts one connection, answers it with an empty 200 and returns the request head it read.
@@ -40,7 +40,7 @@ mod tests {
     #[test]
     fn requests_carry_the_app_user_agent() {
         let (url, server) = one_request();
-        UreqHttp::new().get(&url, None).unwrap();
+        UreqHttp::new().get_bytes(&url, None).unwrap();
         let head = server.join().unwrap();
         assert_eq!(
             user_agent(&head),
