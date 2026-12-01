@@ -300,7 +300,7 @@ fn show_outcome(cx: &mut Shared, outcome: Outcome, now: i64) {
 /// The notice for a refresh the market answered as too soon. It is shown only when the player asked
 /// for the refresh: a timer refresh that is too soon stays quiet. `published` is when the file held
 /// was made.
-fn too_soon_notice(
+pub(crate) fn too_soon_notice(
     explicit: bool,
     refresh: &Refresh,
     published: Option<i64>,

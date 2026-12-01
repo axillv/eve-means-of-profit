@@ -1,10 +1,19 @@
 use super::*;
 
-use eve_means_of_profit::markets::books::{self, Book};
+use std::sync::PoisonError;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::mpsc::{self, Receiver};
+
+use eve_means_of_profit::markets::books::Book;
+use eve_means_of_profit::markets::{BOOK_LIMIT_SECS, PRICE_LIMIT_SECS, books, header_age, update};
+use flate2::{Compression, write::GzEncoder};
 use mop_core::freight::RateCard;
 use mop_core::money::{Money, Rate};
 use mop_core::trade_route::Order;
 use mop_core::volume::Volume;
+use mop_esi::error::EsiError;
+use mop_esi::http::{Http, HttpRequest, HttpResponse};
+use mop_market::fuzzwork::{BytesHttp, BytesResponse};
 use mop_sde::RouteKind;
 use mop_store::FeeSettings;
 use mop_store::plans::SellMode;
@@ -20,6 +29,23 @@ const AMARR_VIII: &str = "Amarr VIII (FromOris) - Emperor Family Academy";
 pub(super) fn env_with_amarr() -> Env {
     let env = env();
     let db = Connection::open(env.data.join("sde.sqlite")).expect("the game data opens");
+    db.execute(
+        "INSERT INTO regions (region_id, name) VALUES (?1, ?2)",
+        params![10_000_043_i64, "Domain"],
+    )
+    .expect("the region is named");
+    db.execute(
+        "INSERT INTO systems (system_id, name, name_lower, region_id, security_millionths)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            30_002_187_i64,
+            "Amarr",
+            "amarr",
+            10_000_043_i64,
+            1_000_000_i32
+        ],
+    )
+    .expect("the system is named");
     db.execute(
         "INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, ?3)",
         params![60008494_i64, AMARR_VIII, 30_002_187_i64],
@@ -42,6 +68,7 @@ fn book(type_id: u32, sell: Vec<Order>, buy: Vec<Order>) -> Book {
         fetched_at: NOW,
         unit_volume: Volume::parse_decimal("0.01").expect("a volume"),
         sold_a_day: Some(12_000),
+        history_at: None,
         sell,
         buy,
     }
@@ -375,4 +402,370 @@ fn the_page_with_rows_matches_its_snapshot() {
     let env = env_with_amarr();
     let mut harness = page_with_books(&env);
     crate::ui::snapshot(&mut harness, "markets-routes");
+}
+
+/// The publish time of a file made at the harness clock.
+const AT_NOW: &str = "Mon, 12 Jan 1970 13:46:40 GMT";
+/// The same file 31 minutes earlier, old enough for the header's amber price age.
+const AT_31_MIN: &str = "Mon, 12 Jan 1970 13:15:40 GMT";
+
+/// Fuzzwork's summary file: three minerals with a sell row in The Forge and a buy row in the
+/// Domain, so the first pass has to rank them.
+fn summary() -> Vec<u8> {
+    let text = "what,weightedaverage,maxval,minval,stddev,median,volume,numorders,fivepercent,orderSet\n\
+        10000002|34|false,4.60,4.80,4.50,0.0,4.60,100000,3,4.50,1\n\
+        10000043|34|true,5.10,5.20,5.00,0.0,5.10,200000,2,5.05,1\n\
+        10000002|35|false,4.10,4.20,4.00,0.0,4.10,100000,3,4.00,1\n\
+        10000043|35|true,4.40,4.50,4.30,0.0,4.40,100000,2,4.35,1\n\
+        10000002|36|false,1.10,1.20,1.00,0.0,1.10,100000,3,1.00,1\n\
+        10000043|36|true,1.10,1.20,1.00,0.0,1.10,100000,2,1.05,1\n";
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(text.as_bytes())
+        .expect("the summary is written");
+    encoder.finish().expect("the summary is zipped")
+}
+
+/// A Fuzzwork file server that counts requests and can hold the first one open.
+#[derive(Clone)]
+struct Feed {
+    published: &'static str,
+    calls: Arc<Mutex<usize>>,
+    gate: Option<Arc<Mutex<Receiver<()>>>>,
+}
+
+impl Feed {
+    fn new(published: &'static str) -> Self {
+        Self {
+            published,
+            calls: Arc::new(Mutex::new(0)),
+            gate: None,
+        }
+    }
+
+    fn calls(&self) -> usize {
+        *self.calls.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl BytesHttp for Feed {
+    fn get_bytes(&self, _url: &str, _etag: Option<&str>) -> Result<BytesResponse, MarketError> {
+        *self.calls.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        if let Some(gate) = &self.gate {
+            gate.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv()
+                .map_err(|error| MarketError::Network(error.to_string()))?;
+        }
+        Ok(BytesResponse {
+            status: 200,
+            etag: Some("\"1\"".to_owned()),
+            last_modified: Some(self.published.to_owned()),
+            retry_after: None,
+            body: summary(),
+        })
+    }
+}
+
+/// An ESI server that records every book and history request, and can fail one item's book.
+#[derive(Clone, Default)]
+struct EsiFeed {
+    calls: Arc<Mutex<Vec<String>>>,
+    broken: Arc<Mutex<Option<u32>>>,
+}
+
+impl EsiFeed {
+    fn urls(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Http for EsiFeed {
+    fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(request.url.clone());
+        let type_id = request
+            .url
+            .split("type_id=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .and_then(|text| text.parse::<u32>().ok())
+            .unwrap_or(0);
+        if self
+            .broken
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|broken| broken == type_id)
+        {
+            return Err(EsiError::Network("the book is unavailable".to_owned()));
+        }
+        let body = if request.url.contains("/history/") {
+            r#"[{"average":5.0,"date":"2026-01-01","highest":5.5,"lowest":4.5,"order_count":3,"volume":12000}]"#.to_owned()
+        } else if request.url.contains("10000002") {
+            format!(
+                r#"[{{"order_id":1,"type_id":{type_id},"location_id":60003760,"system_id":30000142,"is_buy_order":false,"price":4.50,"volume_remain":100000,"range":"station"}}]"#
+            )
+        } else {
+            format!(
+                r#"[{{"order_id":2,"type_id":{type_id},"location_id":60008494,"system_id":30002187,"is_buy_order":true,"price":5.05,"volume_remain":200000,"range":"station"}},{{"order_id":3,"type_id":{type_id},"location_id":60008495,"system_id":30002187,"is_buy_order":true,"price":6.00,"volume_remain":50000,"range":"station"}}]"#
+            )
+        };
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![("last-modified".to_owned(), AT_NOW.to_owned())],
+            body: body.into_bytes(),
+        })
+    }
+}
+
+/// A Markets page whose update reads the two replayed feeds. The clock can be moved afterwards.
+fn update_harness_at(
+    env: &Env,
+    cap: usize,
+    feed: Feed,
+    esi: EsiFeed,
+    clock: &Arc<AtomicI64>,
+) -> Harness<'static, App> {
+    let at = Arc::clone(clock);
+    let config = AppConfig {
+        data_dir: env.data.clone(),
+        cache_dir: env.cache.clone(),
+        fetch: Box::new(NoNetwork),
+        clock: Box::new(move || at.load(Ordering::SeqCst)),
+        eve: Box::new(FakeEve::new(Vec::new(), None)),
+        market: Box::new(crate::offline::Offline),
+    };
+    let mut harness = Harness::builder()
+        .with_size(vec2(1280.0, 720.0))
+        .with_max_steps(crate::SETTLE_STEPS)
+        .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
+    crate::ui::no_images(&mut harness);
+    harness.state_mut().shared_mut().market = Arc::new(Prices::new(Box::new(EmptyForge)));
+    harness.state_mut().shared_mut().plex_http = Arc::new(esi.clone());
+    update::set_clients(&harness.ctx, Arc::new(feed), Arc::new(esi));
+    update::set_cap(&harness.ctx, cap);
+    loaded(&mut harness);
+    rail(&mut harness, "Markets");
+    harness
+}
+
+fn update_harness(env: &Env, cap: usize, feed: Feed, esi: EsiFeed) -> Harness<'static, App> {
+    let clock = Arc::new(AtomicI64::new(NOW));
+    update_harness_at(env, cap, feed, esi, &clock)
+}
+
+/// Presses Update prices and waits for the worker to answer.
+fn press_update(harness: &mut Harness<'_, App>) {
+    harness.get_by_label("Update prices").click();
+    until(harness, "the update", |h| !update::running(&h.ctx));
+}
+
+#[test]
+fn a_first_pass_keeps_the_top_two_by_profit_per_m3() {
+    let env = env_with_amarr();
+    let feed = Feed::new(AT_NOW);
+    let esi = EsiFeed::default();
+    let requests = esi.clone();
+    let mut harness = update_harness(&env, 2, feed, esi);
+    press_update(&mut harness);
+
+    let held = books::held(&harness.ctx);
+    assert_eq!(held.len(), 2, "only the top two were fetched");
+    assert_eq!(held[0].type_id, TRITANIUM);
+    assert_eq!(held[1].type_id, PYERITE);
+    assert_eq!(held[0].sold_a_day, Some(400));
+    assert_eq!(held[0].history_at, Some(20_454));
+    let urls = requests.urls();
+    assert_eq!(urls.len(), 6, "two books and a history for each item");
+    assert!(
+        urls.iter().all(|url| !url.contains("type_id=36")),
+        "the third item was never asked of ESI: {urls:?}"
+    );
+    for text in ["Tritanium", "Pyerite"] {
+        assert!(shown(&harness, text), "{text:?} is a row");
+    }
+}
+
+#[test]
+fn a_station_buy_at_another_amarr_station_is_left_out() {
+    let env = env_with_amarr();
+    let mut harness = update_harness(&env, 2, Feed::new(AT_NOW), EsiFeed::default());
+    press_update(&mut harness);
+
+    let held = books::held(&harness.ctx);
+    let tritanium = held
+        .iter()
+        .find(|book| book.type_id == TRITANIUM)
+        .expect("the source's best item");
+    assert_eq!(tritanium.buy.len(), 1, "one buy order serves the station");
+    assert_eq!(
+        tritanium.buy[0].price,
+        Money::parse_isk("5.05").expect("the bid")
+    );
+    assert_eq!(tritanium.sell.len(), 1);
+}
+
+#[test]
+fn the_header_colours_the_prices_age_and_not_the_books_age() {
+    let env = env_with_amarr();
+    let mut harness = update_harness(&env, 2, Feed::new(AT_31_MIN), EsiFeed::default());
+    press_update(&mut harness);
+    let mut held = books::held(&harness.ctx);
+    for book in &mut held {
+        book.fetched_at = NOW - 120;
+    }
+    books::seed(&harness.ctx, &held);
+    harness.run_steps(2);
+
+    assert!(
+        shown(&harness, "Prices 31 min old · order books 2 min old"),
+        "the ages share the header line"
+    );
+    assert_eq!(
+        header_age(1_860, PRICE_LIMIT_SECS),
+        ("31 min old".to_owned(), true),
+        "the prices age is amber"
+    );
+    assert_eq!(
+        header_age(120, BOOK_LIMIT_SECS),
+        ("2 min old".to_owned(), false),
+        "the books age stays muted"
+    );
+}
+
+#[test]
+fn an_age_reads_just_now_and_turns_amber_past_its_limit() {
+    assert_eq!(header_age(0, 900), ("just now".to_owned(), false));
+    assert_eq!(header_age(59, 900), ("just now".to_owned(), false));
+    assert_eq!(header_age(60, 900), ("1 min old".to_owned(), false));
+    assert_eq!(header_age(901, 900), ("15 min old".to_owned(), true));
+    assert_eq!(header_age(7_200, 900), ("2 h old".to_owned(), true));
+}
+
+#[test]
+fn both_header_buttons_are_disabled_while_the_job_runs() {
+    let env = env_with_amarr();
+    let feed = Feed::new(AT_NOW);
+    let (open, gate) = mpsc::channel();
+    let mut blocked = feed.clone();
+    blocked.gate = Some(Arc::new(Mutex::new(gate)));
+    let mut harness = update_harness(&env, 2, blocked, EsiFeed::default());
+
+    harness.get_by_label("Update prices").click();
+    until(&mut harness, "the running job", |h| update::running(&h.ctx));
+    assert!(
+        harness
+            .get_by_label("Update prices")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(
+        harness
+            .get_by_label("Refresh everything")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(
+        books::held(&harness.ctx).is_empty(),
+        "no books landed before the answer"
+    );
+    harness.get_by_label("Refresh everything").click();
+    harness.run_steps(2);
+    assert!(
+        !notices(&mut harness)
+            .iter()
+            .any(|text| text == "No character is logged in. Asking for the prices."),
+        "the disabled button did not refresh the characters"
+    );
+
+    // One market per end of the route: both ask the same feed.
+    open.send(()).expect("the source gate opens");
+    open.send(()).expect("the destination gate opens");
+    until(&mut harness, "the answer", |h| !update::running(&h.ctx));
+    harness.get_by_label("Refresh everything").click();
+    harness.run_steps(2);
+    assert!(
+        notices(&mut harness)
+            .iter()
+            .any(|text| text == "No character is logged in. Asking for the prices."),
+        "the enabled button asked for the prices explicitly"
+    );
+    assert_eq!(feed.calls(), 2, "both markets waited on the feed");
+}
+
+#[test]
+fn a_failed_book_keeps_the_old_table_and_shows_a_notice() {
+    let env = env_with_amarr();
+    let esi = EsiFeed::default();
+    let broken = Arc::clone(&esi.broken);
+    let mut harness = update_harness(&env, 2, Feed::new(AT_NOW), esi);
+    press_update(&mut harness);
+    let before = books::held(&harness.ctx);
+    let prices_at = update::prices_at(&harness.ctx);
+    harness.run_steps(2);
+
+    *broken.lock().expect("the broken item") = Some(TRITANIUM);
+    press_update(&mut harness);
+
+    assert_eq!(books::held(&harness.ctx), before, "the old rows stay");
+    assert_eq!(
+        update::prices_at(&harness.ctx),
+        prices_at,
+        "the old time stays"
+    );
+    let texts = notices(&mut harness);
+    assert_eq!(texts.len(), 1, "one notice: {texts:?}");
+    assert!(
+        texts[0].starts_with("Could not read the source order book"),
+        "the notice says what failed: {}",
+        texts[0]
+    );
+}
+
+#[test]
+fn a_second_press_within_15_minutes_keeps_prices_and_refreshes_books() {
+    let env = env_with_amarr();
+    let feed = Feed::new(AT_NOW);
+    let feed_calls = Arc::clone(&feed.calls);
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let mut harness = update_harness_at(&env, 2, feed, EsiFeed::default(), &clock);
+    press_update(&mut harness);
+    let prices_at = update::prices_at(&harness.ctx);
+    assert_eq!(prices_at, Some(NOW));
+    assert_eq!(
+        *feed_calls.lock().expect("the count"),
+        2,
+        "one answer for each summarised region"
+    );
+
+    clock.store(NOW + 60, Ordering::SeqCst);
+    harness.run_steps(2);
+    press_update(&mut harness);
+
+    assert_eq!(
+        *feed_calls.lock().expect("the count"),
+        2,
+        "no second Fuzzwork request"
+    );
+    assert_eq!(
+        update::prices_at(&harness.ctx),
+        prices_at,
+        "prices are held"
+    );
+    let held = books::held(&harness.ctx);
+    assert!(
+        held.iter().all(|book| book.fetched_at == NOW + 60),
+        "the books were fetched again"
+    );
+    assert!(
+        notices(&mut harness)
+            .iter()
+            .any(|text| text == "Prices are 1m old; next refresh in 14m"),
+        "the held prices' age is shown"
+    );
 }

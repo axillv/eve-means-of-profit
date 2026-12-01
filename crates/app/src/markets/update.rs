@@ -1,0 +1,493 @@
+//! One worker job behind the Markets page's two buttons: rank the items from Fuzzwork's summary
+//! prices, then read their exact ESI order books and sales history. Nothing here touches the store.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use egui::Context;
+use mop_core::industry::TypeId;
+use mop_core::trade_route::{self, Order, RouteInput, RouteRow};
+use mop_core::volume::Volume;
+use mop_esi::http::Http;
+use mop_esi::layer::Layer;
+use mop_market::book::{self, StationRef};
+use mop_market::error::MarketError;
+use mop_market::fuzzwork::{
+    BytesHttp, BytesResponse, FuzzworkMarket, Refresh, Side, Stat, SummaryRow,
+};
+use mop_market::history::{self, History};
+use mop_sde::map::StarMap;
+use mop_sde::{RouteKind, Sde};
+
+use crate::Shared;
+use crate::build::buy_list::too_soon_notice;
+use crate::markets::books::{self, Book, Resolved};
+use crate::status::{Level, Notice};
+
+/// The client the two Fuzzwork markets read through. A local wrapper lets an `Arc` implement the
+/// feed trait, so the worker and the page can share one client.
+#[derive(Clone)]
+struct Feed(Arc<dyn BytesHttp + Send + Sync>);
+
+impl BytesHttp for Feed {
+    fn get_bytes(
+        &self,
+        url: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<BytesResponse, MarketError> {
+        self.0.get_bytes(url, if_none_match)
+    }
+}
+
+/// The two summary markets, one per end of the route. Kept between jobs so a repeat press sees the
+/// held file and its 15-minute gap. A route change starts them afresh.
+struct Markets {
+    bytes: Arc<dyn BytesHttp + Send + Sync>,
+    from_region: u32,
+    to_region: u32,
+    from: FuzzworkMarket<Feed>,
+    to: FuzzworkMarket<Feed>,
+}
+
+impl Markets {
+    fn new(bytes: Arc<dyn BytesHttp + Send + Sync>, from: u32, to: u32) -> Self {
+        Self {
+            from_region: from,
+            to_region: to,
+            from: FuzzworkMarket::new(Feed(Arc::clone(&bytes)), from),
+            to: FuzzworkMarket::new(Feed(Arc::clone(&bytes)), to),
+            bytes,
+        }
+    }
+
+    fn set_region(&mut self, from: u32, to: u32) {
+        if self.from_region != from || self.to_region != to {
+            self.from_region = from;
+            self.to_region = to;
+            self.from = FuzzworkMarket::new(Feed(Arc::clone(&self.bytes)), from);
+            self.to = FuzzworkMarket::new(Feed(Arc::clone(&self.bytes)), to);
+        }
+    }
+}
+
+/// What the worker answers the page with.
+struct Answer {
+    books: Vec<Book>,
+    prices_at: Option<i64>,
+    /// A plain error on failure, an info note when the prices were too recent to download.
+    error: Option<Notice>,
+}
+
+struct Inner {
+    tx: Sender<Answer>,
+    rx: Receiver<Answer>,
+    running: bool,
+    prices_at: Option<i64>,
+    cap: usize,
+    bytes: Arc<dyn BytesHttp + Send + Sync>,
+    http: Option<Arc<dyn Http + Send + Sync>>,
+}
+
+/// The page's handle, kept in the egui context like the characters page's.
+#[derive(Clone)]
+pub struct Handle {
+    inner: Arc<Mutex<Inner>>,
+    markets: Arc<Mutex<Option<Markets>>>,
+}
+
+fn inner_key() -> egui::Id {
+    egui::Id::new("markets update")
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn handle(ctx: &Context) -> Handle {
+    if let Some(held) = ctx.data(|data| data.get_temp::<Handle>(inner_key())) {
+        return held;
+    }
+    let (tx, rx) = mpsc::channel();
+    let made = Handle {
+        inner: Arc::new(Mutex::new(Inner {
+            tx,
+            rx,
+            running: false,
+            prices_at: None,
+            cap: 50,
+            bytes: Arc::new(mop_market::http::UreqHttp::new()),
+            http: None,
+        })),
+        markets: Arc::new(Mutex::new(None)),
+    };
+    ctx.data_mut(|data| data.insert_temp(inner_key(), made.clone()));
+    made
+}
+
+/// Swaps both clients; tests replay canned answers through them.
+pub fn set_clients(
+    ctx: &Context,
+    bytes: Arc<dyn BytesHttp + Send + Sync>,
+    http: Arc<dyn Http + Send + Sync>,
+) {
+    let held = handle(ctx);
+    let mut inner = lock(&held.inner);
+    inner.bytes = bytes;
+    inner.http = Some(http);
+    *lock(&held.markets) = None;
+}
+
+/// Sets how many items a first pass takes. 50 in the app; a small number in tests.
+pub fn set_cap(ctx: &Context, cap: usize) {
+    lock(&handle(ctx).inner).cap = cap;
+}
+
+/// Whether an update is queued or running.
+pub fn running(ctx: &Context) -> bool {
+    lock(&handle(ctx).inner).running
+}
+
+/// When Fuzzwork made the prices the header shows, if any have been read.
+pub fn prices_at(ctx: &Context) -> Option<i64> {
+    lock(&handle(ctx).inner).prices_at
+}
+
+/// Starts one job for the route on screen. A press while one runs does nothing.
+pub(crate) fn start(cx: &mut Shared, ctx: &Context, resolved: &Resolved) {
+    let held = handle(ctx);
+    let (tx, bytes, http, cap) = {
+        let mut inner = lock(&held.inner);
+        if inner.running {
+            return;
+        }
+        inner.running = true;
+        (
+            inner.tx.clone(),
+            Arc::clone(&inner.bytes),
+            inner
+                .http
+                .clone()
+                .unwrap_or_else(|| Arc::clone(&cx.plex_http)),
+            inner.cap,
+        )
+    };
+    let Some(sde) = cx.sde.as_ref() else {
+        stopped(&held, cx, ctx, "The game data is not loaded yet.");
+        return;
+    };
+    let from = station_ref(sde, resolved.setup.from_station);
+    let to = station_ref(sde, resolved.setup.to_station);
+    if let (Ok(from), Ok(to)) = (&from, &to) {
+        let mut markets = lock(&held.markets);
+        match markets.as_mut() {
+            Some(markets) => markets.set_region(from.region, to.region),
+            None => *markets = Some(Markets::new(Arc::clone(&bytes), from.region, to.region)),
+        }
+    }
+    let job = Job {
+        markets: Arc::clone(&held.markets),
+        from,
+        to,
+        resolved: resolved.clone(),
+        now: (cx.clock)(),
+        data_dir: cx.data_dir.clone(),
+        http,
+        cap,
+        tx,
+        ctx: ctx.clone(),
+    };
+    if !cx.worker.run(Box::new(move || job.run())) {
+        stopped(
+            &held,
+            cx,
+            ctx,
+            "The background worker has stopped. Restart the app.",
+        );
+    }
+}
+
+/// Clears the running flag when a job could not be queued.
+fn stopped(held: &Handle, cx: &mut Shared, ctx: &Context, text: &str) {
+    lock(&held.inner).running = false;
+    cx.notices.push(Notice::error(text));
+    ctx.request_repaint();
+}
+
+/// A station as the book code needs it: its id, system and the region its system sits in.
+fn station_ref(sde: &Sde, id: i64) -> Result<StationRef, String> {
+    let station = sde
+        .station(id)
+        .map_err(|error| format!("Could not read the station: {error}"))?
+        .ok_or_else(|| "The route's station is not in the game data.".to_owned())?;
+    let system = sde
+        .system(station.system_id)
+        .map_err(|error| format!("Could not read the system: {error}"))?
+        .ok_or_else(|| "The route's system is not in the game data.".to_owned())?;
+    Ok(StationRef {
+        id: u64::try_from(station.id)
+            .map_err(|_outside| "A station id is outside the supported range.".to_owned())?,
+        system: station.system_id,
+        region: system.region_id,
+    })
+}
+
+/// Takes in the answer, if one arrived, and lets the buttons go.
+pub fn tick(cx: &mut Shared, ctx: &Context) {
+    let held = handle(ctx);
+    let answers: Vec<Answer> = lock(&held.inner).rx.try_iter().collect();
+    for answer in answers {
+        let mut inner = lock(&held.inner);
+        inner.running = false;
+        let failed = answer
+            .error
+            .as_ref()
+            .is_some_and(|notice| notice.level == Level::Error);
+        if !failed {
+            books::seed(ctx, &answer.books);
+            inner.prices_at = answer.prices_at;
+        }
+        if let Some(notice) = answer.error {
+            cx.notices.push(notice);
+        }
+    }
+}
+
+/// Everything the job needs, snapshotted before it leaves the UI thread.
+struct Job {
+    markets: Arc<Mutex<Option<Markets>>>,
+    from: Result<StationRef, String>,
+    to: Result<StationRef, String>,
+    resolved: Resolved,
+    now: i64,
+    data_dir: PathBuf,
+    http: Arc<dyn Http + Send + Sync>,
+    cap: usize,
+    tx: Sender<Answer>,
+    ctx: Context,
+}
+
+impl Job {
+    fn run(self) {
+        let answer = self.work();
+        drop(self.tx.send(answer));
+        self.ctx.request_repaint();
+    }
+
+    fn work(&self) -> Answer {
+        let (Ok(from), Ok(to)) = (&self.from, &self.to) else {
+            return failure("The route's stations are not in the game data.".to_owned());
+        };
+        let sde = match Sde::open(&self.data_dir.join("sde.sqlite")) {
+            Ok(sde) => sde,
+            Err(error) => return failure(format!("Could not open the game data: {error}")),
+        };
+        let star = match sde.star_map() {
+            Ok(star) => star,
+            Err(error) => return failure(format!("Could not read the map: {error}")),
+        };
+        let (sell, buy, prices_at, note) = match self.refresh() {
+            Ok(held) => held,
+            Err(text) => return failure(text),
+        };
+        let ranked = self.rank(&sde, sell, &buy);
+        self.books(&star, from, to, ranked, prices_at, note)
+    }
+
+    /// Refreshes both summaries and takes a copy of the held rows for the ranking.
+    fn refresh(&self) -> Result<(Rows, Rows, Option<i64>, Option<Notice>), String> {
+        let mut markets = lock(&self.markets);
+        let held = markets
+            .as_mut()
+            .ok_or_else(|| "The market prices are not ready.".to_owned())?;
+        let from = held
+            .from
+            .refresh(self.now)
+            .map_err(|error| format!("Could not get the source prices: {error}"))?;
+        let to = held
+            .to
+            .refresh(self.now)
+            .map_err(|error| format!("Could not get the destination prices: {error}"))?;
+        let published = [held.from.published_at(), held.to.published_at()]
+            .into_iter()
+            .flatten()
+            .min();
+        let note = [from, to]
+            .into_iter()
+            .find_map(|refresh| match refresh {
+                Refresh::TooSoon { next_at } => Some(
+                    too_soon_notice(true, &refresh, published, self.now).unwrap_or_else(|| {
+                        format!("Prices will refresh in {}.", short_age(next_at - self.now))
+                    }),
+                ),
+                Refresh::Downloaded | Refresh::NotModified => None,
+            })
+            .map(Notice::info);
+        let sell = rows_of(held.from.rows(), Side::Sell);
+        let buy = rows_of(held.to.rows(), Side::Buy);
+        Ok((sell, buy, published, note))
+    }
+
+    /// Ranks the items held on both sides by profit per m³, keeping the best `cap`.
+    fn rank(&self, sde: &Sde, sell: Rows, buy: &Rows) -> Vec<(TypeId, RouteRow, Volume)> {
+        let freight = self.resolved.freight.as_ref();
+        let jumps = freight.map_or(0, |freight| freight.jumps);
+        let card = freight.map(|freight| &freight.card);
+        let tax = books::sales_rate(&self.resolved.fees);
+        let mode = books::sell_mode(self.resolved.setup.sell_mode, &self.resolved.fees);
+        let mut found = Vec::new();
+        for (type_id, source) in sell {
+            let Some(destination) = buy.get(&type_id) else {
+                continue;
+            };
+            let Ok(Some(item)) = sde.item(type_id) else {
+                continue;
+            };
+            let Some(volume) = item.haul_volume() else {
+                continue;
+            };
+            let sell_orders = [Order {
+                price: source.price(Side::Sell, Stat::FivePercent),
+                units: source.volume,
+            }];
+            let buy_orders = [Order {
+                price: destination.price(Side::Buy, Stat::FivePercent),
+                units: destination.volume,
+            }];
+            let input = RouteInput {
+                type_id,
+                sell_orders: &sell_orders,
+                buy_orders: &buy_orders,
+                unit_volume: volume,
+                cargo: self.resolved.setup.cargo,
+                budget: self.resolved.setup.budget,
+                mode,
+                tax,
+                min_margin: self.resolved.setup.min_margin,
+                jumps,
+                freight: card,
+            };
+            let Ok(row) = trade_route::route(&input) else {
+                continue;
+            };
+            if row.units == 0 {
+                continue;
+            }
+            found.push((type_id, row, volume));
+        }
+        found.sort_by(|left, right| {
+            right
+                .1
+                .profit_per_m3
+                .cmp(&left.1.profit_per_m3)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        found.truncate(self.cap);
+        found
+    }
+
+    /// Reads the books and history of the ranked items through the shared ESI layer.
+    fn books(
+        &self,
+        star: &StarMap,
+        from: &StationRef,
+        to: &StationRef,
+        ranked: Vec<(TypeId, RouteRow, Volume)>,
+        prices_at: Option<i64>,
+        note: Option<Notice>,
+    ) -> Answer {
+        let mut layer = match Layer::open(&self.data_dir.join("esi"), &*self.http) {
+            Ok(layer) => layer,
+            Err(error) => return failure(format!("Could not open the market books: {error}")),
+        };
+        let mut books = Vec::with_capacity(ranked.len());
+        for (type_id, _, volume) in ranked {
+            let source = match book::fetch_orders(&mut layer, self.now, from.region, type_id) {
+                Ok(orders) => orders,
+                Err(error) => {
+                    return failure(format!("Could not read the source order book: {error}"));
+                }
+            };
+            let sell =
+                book::serving_orders(&source.orders, *from, from.region, |a, b| jumps(star, a, b))
+                    .into_iter()
+                    .filter(|order| !order.is_buy)
+                    .map(|order| Order {
+                        price: order.price,
+                        units: order.volume_remain,
+                    })
+                    .collect();
+            let destination = match book::fetch_orders(&mut layer, self.now, to.region, type_id) {
+                Ok(orders) => orders,
+                Err(error) => {
+                    return failure(format!(
+                        "Could not read the destination order book: {error}"
+                    ));
+                }
+            };
+            let buy = book::serving_orders(&destination.orders, *to, to.region, |a, b| {
+                jumps(star, a, b)
+            })
+            .into_iter()
+            .filter(|order| order.is_buy)
+            .map(|order| Order {
+                price: order.price,
+                units: order.volume_remain,
+            })
+            .collect();
+            let sold = match History::new(to.region).fetch(&mut layer, self.now, type_id) {
+                Ok(days) => history::summarise(&days),
+                Err(error) => {
+                    return failure(format!("Could not read the sales history: {error}"));
+                }
+            };
+            books.push(Book {
+                type_id,
+                fetched_at: self.now,
+                unit_volume: volume,
+                sold_a_day: sold.as_ref().map(|day| day.units_day),
+                sell,
+                buy,
+                history_at: sold.map(|day| day.last_day),
+            });
+        }
+        Answer {
+            books,
+            prices_at,
+            error: note,
+        }
+    }
+}
+
+/// One side of the summary file, by item.
+type Rows = BTreeMap<TypeId, SummaryRow>;
+
+fn rows_of<'a>(rows: impl Iterator<Item = (TypeId, Side, &'a SummaryRow)>, side: Side) -> Rows {
+    rows.filter(|(_, held_side, _)| *held_side == side)
+        .map(|(type_id, _, row)| (type_id, row.clone()))
+        .collect()
+}
+
+fn failure(text: String) -> Answer {
+    Answer {
+        books: Vec::new(),
+        prices_at: None,
+        error: Some(Notice::error(text)),
+    }
+}
+
+/// Gate jumps between two systems on the shortest route, when the map knows both.
+fn jumps(star: &StarMap, from: u32, to: u32) -> Option<u32> {
+    star.jumps(from, to, RouteKind::Shortest).ok().flatten()
+}
+
+/// A short age for the rare case where the too-soon note has no publish time to work from.
+fn short_age(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else {
+        format!("{}m", seconds / 60)
+    }
+}

@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align, FontFamily, FontId, Id, Label, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder,
-    WidgetText, vec2,
+    Align, Context, FontFamily, FontId, Id, Label, Layout, Rect, RichText, Sense, Stroke, Ui,
+    UiBuilder, WidgetText, vec2,
 };
 use mop_core::freight::RateCard;
 use mop_core::money::{Money, Rate};
@@ -19,16 +19,58 @@ use mop_store::trade_routes::TradeRouteSetup;
 
 use crate::Shared;
 use crate::build::state::type_name;
+use crate::characters;
 use crate::kit::{self, ButtonKind, Header, SheetHeader};
-use crate::orders::rows::{age_label, grouped};
+use crate::orders::rows::grouped;
 use crate::status::Notice;
 use crate::table::model::{Column as TableColumn, ColumnKind, Direction, Row};
 use crate::table::{self, Table};
 use crate::theme::{SEMIBOLD, Style};
 
 pub mod books;
+pub mod update;
 
 use books::{Book, Resolved};
+
+/// Past this age the prices in the header turn amber.
+pub const PRICE_LIMIT_SECS: i64 = 1_800;
+/// Past this age the order books in the header turn amber.
+pub const BOOK_LIMIT_SECS: i64 = 900;
+
+/// The words for an age and whether it is past its limit.
+pub fn header_age(age: i64, limit: i64) -> (String, bool) {
+    let seconds = age.max(0);
+    let text = if seconds < 60 {
+        "just now".to_owned()
+    } else if seconds < 3_600 {
+        format!("{} min old", seconds / 60)
+    } else {
+        format!("{} h old", seconds / 3_600)
+    };
+    (text, seconds > limit)
+}
+
+/// The age line beside the title. Before the first update only the prices' absence is said.
+fn header_sub(ctx: &Context, books: &[Book], style: Style, now: i64) -> WidgetText {
+    let Some(at) = update::prices_at(ctx) else {
+        return WidgetText::from("Prices not loaded yet");
+    };
+    let (prices, stale_prices) = header_age(now.saturating_sub(at), PRICE_LIMIT_SECS);
+    let mut job = LayoutJob::default();
+    let format = |stale: bool| TextFormat {
+        font_id: FontId::proportional(14.0),
+        color: if stale { style.stale } else { style.mute },
+        ..TextFormat::default()
+    };
+    job.append("Prices ", 0.0, format(false));
+    job.append(&prices, 0.0, format(stale_prices));
+    if let Some(fetched) = books.iter().map(|book| book.fetched_at).min() {
+        let (order_books, stale_books) = header_age(now.saturating_sub(fetched), BOOK_LIMIT_SECS);
+        job.append(" · order books ", 0.0, format(false));
+        job.append(&order_books, 0.0, format(stale_books));
+    }
+    WidgetText::from(job)
+}
 
 /// What the routes sheet says before any prices were handed to the page.
 pub const EMPTY_ROUTES: &str = "Prices are not loaded yet. Update prices will fill the table.";
@@ -60,25 +102,39 @@ pub fn show(ui: &mut Ui, cx: &mut Shared) {
         to_full: &to_full,
     };
     // The app's central panel already lays the page out and pads it.
-    let oldest = books.iter().map(|book| book.fetched_at).min();
-    let sub = oldest.map(|fetched| {
-        let age = age_label((cx.clock)().checked_sub(fetched));
-        if age.ends_with(" old") {
-            format!("order books {age}")
-        } else {
-            format!("order books {age} old")
-        }
-    });
+    let ctx = ui.ctx().clone();
+    let sub = header_sub(&ctx, &books, style, (cx.clock)());
     let mut header_style = style;
-    header_style.sizes.page_header = 26.0;
+    header_style.sizes.page_header = 28.0;
+    header_style.sizes.page_header_gap = 8.0;
+    let running = update::running(&ctx);
     kit::page_header(
         ui,
         &header_style,
         Header {
             title: "Markets",
-            sub: sub.as_deref(),
+            sub: Some(sub),
         },
-        |_ui| {},
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if kit::add_enabled_button(
+                ui,
+                &style,
+                !running,
+                "Refresh everything",
+                ButtonKind::Plain,
+            )
+            .clicked()
+            {
+                update::start(cx, &ctx, &resolved);
+                characters::refresh_all(cx, &ctx, true);
+            }
+            if kit::add_enabled_button(ui, &style, !running, "Update prices", ButtonKind::Act)
+                .clicked()
+            {
+                update::start(cx, &ctx, &resolved);
+            }
+        },
     );
     setup_strip(ui, cx, &books, &resolved, rows.len(), &names);
     ui.add_space(style.sizes.sheet_gap - 8.0);
@@ -612,6 +668,16 @@ fn roman(word: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_age_reads_in_whole_units_and_turns_amber_past_its_limit() {
+        assert_eq!(header_age(0, 900), ("just now".to_owned(), false));
+        assert_eq!(header_age(59, 900), ("just now".to_owned(), false));
+        assert_eq!(header_age(120, 900), ("2 min old".to_owned(), false));
+        assert_eq!(header_age(1_860, 1_800), ("31 min old".to_owned(), true));
+        assert_eq!(header_age(7_200, 900), ("2 h old".to_owned(), true));
+        assert_eq!(header_age(-5, 900), ("just now".to_owned(), false));
+    }
 
     #[test]
     fn short_station_names() {

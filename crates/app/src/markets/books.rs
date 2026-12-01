@@ -30,6 +30,8 @@ pub struct Book {
     pub fetched_at: i64,
     pub unit_volume: Volume,
     pub sold_a_day: Option<u64>,
+    /// The newest day of the sales history, kept but not shown on the page yet.
+    pub history_at: Option<i64>,
     /// What the source sells: walked cheapest first.
     pub sell: Vec<trade_route::Order>,
     /// What the destination buys: walked highest bid first.
@@ -45,10 +47,15 @@ pub fn seed(ctx: &Context, books: &[Book]) {
     ctx.data_mut(|data| data.insert_temp(books_key(), books.to_vec()));
 }
 
-/// The books this frame draws, empty before any were handed over.
-pub(super) fn books(ui: &Ui) -> Vec<Book> {
-    ui.data(|data| data.get_temp::<Vec<Book>>(books_key()))
+/// The books held for the page, empty before any were handed over.
+pub fn held(ctx: &Context) -> Vec<Book> {
+    ctx.data(|data| data.get_temp::<Vec<Book>>(books_key()))
         .unwrap_or_default()
+}
+
+/// The books this frame draws.
+pub(super) fn books(ui: &Ui) -> Vec<Book> {
+    held(ui.ctx())
 }
 
 /// The service and the jumps it charges for, when the setup picked one.
@@ -61,7 +68,7 @@ pub(super) struct Freight {
 
 /// What the page reads from the store: the saved setup and its freight service.
 #[derive(Clone)]
-pub(super) struct Resolved {
+pub(crate) struct Resolved {
     pub setup: TradeRouteSetup,
     pub fees: FeeSettings,
     pub(super) freight: Option<Freight>,
@@ -292,7 +299,7 @@ fn listed(orders: &[trade_route::Order]) -> Option<u64> {
         .try_fold(0_u64, |sum, order| sum.checked_add(order.units))
 }
 
-fn sell_mode(stored: StoredSellMode, fees: &FeeSettings) -> SellMode {
+pub(super) fn sell_mode(stored: StoredSellMode, fees: &FeeSettings) -> SellMode {
     match stored {
         StoredSellMode::BuyOrders => SellMode::BuyOrders,
         // A listed order pays the broker fee saved in Fees, not an assumed rate.
@@ -421,6 +428,7 @@ mod tests {
             fetched_at: 1_000_000,
             unit_volume: Volume::parse_decimal("0.01").expect("a volume"),
             sold_a_day: Some(12_000),
+            history_at: None,
             sell: vec![
                 order("4.60", 100_000),
                 order("4.50", 40_000),

@@ -295,12 +295,12 @@ pub fn page<R>(ui: &mut Ui, style: &Style, add: impl FnOnce(&mut Ui) -> R) -> R 
 }
 
 /// The title row of a page: the title and the line under it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Header<'a> {
     /// The page title.
     pub title: &'a str,
     /// The grey line beside the title, e.g. when the page was refreshed.
-    pub sub: Option<&'a str>,
+    pub sub: Option<WidgetText>,
 }
 
 /// Draws the page title row with `actions` at its right end, then the gap under it.
@@ -321,7 +321,7 @@ pub fn page_header(ui: &mut Ui, style: &Style, header: Header<'_>, actions: impl
         row.spacing_mut().item_spacing.x = 14.0;
         row.label(RichText::new(header.title).heading().strong());
         if let Some(sub) = header.sub {
-            row.label(RichText::new(sub).color(style.mute));
+            row.label(sub);
         }
         row.with_layout(Layout::right_to_left(Align::Center), |ui| actions(ui));
     }
@@ -696,7 +696,7 @@ mod tests {
                     &style,
                     Header {
                         title: "Today",
-                        sub: Some("Refreshed 18:30 EVE time, 12 min ago"),
+                        sub: Some("Refreshed 18:30 EVE time, 12 min ago".into()),
                     },
                     |ui| {
                         add_button(ui, &style, "Refresh all", ButtonKind::Act);
