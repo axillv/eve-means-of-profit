@@ -1,6 +1,7 @@
 //! The order books the Markets page draws from, and the rows worked out from them.
 //!
-//! No book is fetched here: a caller hands the page the books it has. Until then the table is empty.
+//! No book is fetched here: a caller hands the page the books it has, or the page loads the books
+//! the last run saved. Until then the table is empty.
 
 use std::collections::BTreeMap;
 

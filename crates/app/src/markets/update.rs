@@ -1,5 +1,6 @@
 //! One worker job behind the Markets page's two buttons: rank the items from Fuzzwork's summary
-//! prices, then read their exact ESI order books and sales history. Nothing here touches the store.
+//! prices, then read their exact ESI order books and sales history. The worker never touches the
+//! store; the page saves the answer when it takes it in.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
