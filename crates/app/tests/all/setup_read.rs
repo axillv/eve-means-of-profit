@@ -241,7 +241,7 @@ mod tests {
             .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
         harness.run_steps(2);
         click(&mut harness, Page::Setup.label());
-        assert!(shown(&harness, "Price rule"), "the setup panels show");
+        assert!(shown(&harness, "PRICES"), "the section list shows");
         wait_for_session(&mut harness);
         harness
     }
@@ -274,6 +274,12 @@ mod tests {
 
     fn click(harness: &mut Harness<'_, App>, label: &str) {
         click_nth(harness, label, 0);
+    }
+
+    /// Opens a Setup section by clicking its entry in the list.
+    fn open_section(harness: &mut Harness<'_, App>, section: &str) {
+        click(harness, section);
+        harness.run_steps(2);
     }
 
     /// Scrolls the `index`th node with this label into view, then clicks it. The Setup panels scroll,
@@ -439,42 +445,6 @@ mod tests {
         harness.run_steps(3);
     }
 
-    /// Presses the point: how a tab, whose title the dock paints without a labelled node, is picked.
-    fn press_at(harness: &mut Harness<'_, App>, at: egui::Pos2) {
-        harness.event(egui::Event::PointerMoved(at));
-        harness.run_steps(2);
-        for pressed in [true, false] {
-            harness.event(egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: Modifiers::NONE,
-            });
-            harness.run_steps(2);
-        }
-        harness.run_steps(3);
-    }
-
-    /// The point in the tab bar over the Structures panel, `offset` points after its left edge.
-    fn tab_bar_point(harness: &Harness<'_, App>, offset: f32) -> egui::Pos2 {
-        let header = harness
-            .query_all_by_value("Structures")
-            .next()
-            .expect("the Structures panel shows")
-            .rect();
-        egui::pos2(header.min.x + offset, header.min.y - 18.0)
-    }
-
-    /// Opens the Fees and skills tab, the second one in the node.
-    fn open_fees(harness: &mut Harness<'_, App>) {
-        press_at(harness, tab_bar_point(harness, 120.0));
-    }
-
-    /// Opens the Invention skills tab, the third one in the node.
-    fn open_invention(harness: &mut Harness<'_, App>) {
-        press_at(harness, tab_bar_point(harness, 230.0));
-    }
-
     fn standing(hundredths: i16) -> Standing {
         Standing::from_hundredths(hundredths).unwrap()
     }
@@ -502,7 +472,7 @@ mod tests {
         let env = Env::new();
         let (eve, _refuse) = FakeEve::new(vec![ana()]);
         let mut harness = start(&env, eve);
-        open_fees(&mut harness);
+        open_section(&mut harness, "Fees and skills");
         assert!(shown(&harness, "Ana Tester"), "the character is picked");
 
         click(&mut harness, "Read");
@@ -539,7 +509,7 @@ mod tests {
         let env = Env::new();
         let (eve, _refuse) = FakeEve::new(vec![ana()]);
         let mut harness = start(&env, eve);
-        open_fees(&mut harness);
+        open_section(&mut harness, "Fees and skills");
         replace_text(&mut harness, "Broker fee override %", "1.5");
         assert_eq!(
             env.store().fee_settings().unwrap().broker_override,
@@ -573,7 +543,7 @@ mod tests {
         let env = Env::new();
         let (eve, refuse) = FakeEve::new(vec![ana()]);
         let mut harness = start(&env, eve);
-        open_fees(&mut harness);
+        open_section(&mut harness, "Fees and skills");
         click_combo(&mut harness, "0", 0);
         click_nth(&mut harness, "3", 0);
         click_combo(&mut harness, "0", 0);
@@ -624,7 +594,7 @@ mod tests {
         let env = Env::new();
         let (eve, _refuse) = FakeEve::new(Vec::new());
         let mut harness = start(&env, eve);
-        open_fees(&mut harness);
+        open_section(&mut harness, "Fees and skills");
 
         assert!(shown(&harness, "No character logged in"));
         assert!(disabled(&harness, "Read"));
@@ -635,7 +605,7 @@ mod tests {
         let env = Env::new();
         let (eve, _refuse) = FakeEve::new(vec![ana()]);
         let mut harness = start(&env, eve);
-        open_invention(&mut harness);
+        open_section(&mut harness, "Invention skills");
         assert!(shown(&harness, "Ana Tester"), "the character is picked");
 
         click(&mut harness, "Read");
@@ -683,7 +653,7 @@ mod tests {
         let env = Env::new();
         let (eve, refuse) = FakeEve::new(vec![ana()]);
         let mut harness = start(&env, eve);
-        open_invention(&mut harness);
+        open_section(&mut harness, "Invention skills");
         click_combo(&mut harness, "assumed 0", 0);
         click_nth(&mut harness, "3", 0);
         let before = env.store().invention_skills().unwrap();
@@ -715,7 +685,7 @@ mod tests {
         let env = Env::new();
         let (eve, _refuse) = FakeEve::new(Vec::new());
         let mut harness = start(&env, eve);
-        open_invention(&mut harness);
+        open_section(&mut harness, "Invention skills");
 
         assert!(shown(&harness, "No character logged in"));
         assert!(disabled(&harness, "Read"));
@@ -726,7 +696,7 @@ mod tests {
         let env = Env::new();
         let (eve, _refuse) = FakeEve::new(vec![ana()]);
         let mut harness = start(&env, eve);
-        open_fees(&mut harness);
+        open_section(&mut harness, "Fees and skills");
         assert!(shown(&harness, "Ana Tester"), "Fees makes its own pick");
 
         click(&mut harness, "Read");
@@ -737,18 +707,8 @@ mod tests {
         );
         harness.run_steps(2);
 
-        // The dock paints the tab titles, and the tab_bar_point helper anchors on the Structures
-        // header, which is hidden now that Fees is the shown tab. Press where the Invention tab is
-        // drawn instead, over the shown panel's header.
-        let header = harness
-            .query_all_by_value("Fees and skills")
-            .next()
-            .expect("the Fees panel shows")
-            .rect();
-        press_at(
-            &mut harness,
-            egui::pos2(header.min.x + 230.0, header.min.y - 18.0),
-        );
+        // The section list shows every entry, so the other panel is opened from it.
+        open_section(&mut harness, "Invention skills");
         assert!(
             shown(&harness, "Ana Tester"),
             "Invention makes its own pick"
@@ -781,16 +741,8 @@ mod tests {
             "the Invention notice is still held"
         );
 
-        // The Invention tab is the shown one now, so press the Fees tab from its header.
-        let header = harness
-            .query_all_by_value("Invention skills")
-            .next()
-            .expect("the Invention panel shows")
-            .rect();
-        press_at(
-            &mut harness,
-            egui::pos2(header.min.x + 120.0, header.min.y - 18.0),
-        );
+        // Back to Fees from the list: its read still stands.
+        open_section(&mut harness, "Fees and skills");
         assert!(
             value_on_row(&harness, "Accounting", "4"),
             "the Fees read still stands"

@@ -1,6 +1,6 @@
 //! The Setup page: the facilities, freight services and default price rule the plans pick from. The
-//! dock draws each panel's header, and [`show`] draws the body. The read of a character's skills and
-//! standings that the panels share lives here.
+//! page lists its sections on the left and draws the chosen section's body on the right; [`show`]
+//! draws one body. The read of a character's skills and standings that the panels share lives here.
 
 mod facilities;
 mod fees;
@@ -15,7 +15,10 @@ pub mod value_prices;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use egui::{Button, ComboBox, Context, Ui};
+use egui::{
+    Button, Color32, ComboBox, Context, CornerRadius, FontId, Rect, Response, RichText, Sense, Ui,
+    WidgetInfo, WidgetType, vec2,
+};
 
 use mop_esi::error::EsiError;
 use mop_esi::skills::{CharacterSkills, NpcStanding};
@@ -25,6 +28,7 @@ use crate::Shared;
 use crate::session::lock_eve;
 use crate::settings_window;
 use crate::status::Notice;
+use crate::theme::Style;
 
 const NO_CHARACTER: &str = "No character logged in";
 const READING: &str = "Reading…";
@@ -49,13 +53,17 @@ pub(super) struct ReadAnswer {
     pub(super) standings: Vec<NpcStanding>,
 }
 
+/// The Settings page: the section list and which section of it is on show.
 #[derive(Debug, Default)]
-pub struct SetupPage;
+pub struct SetupPage {
+    selected: SetupPanel,
+}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SetupPanel {
     Facilities,
     FreightServices,
+    #[default]
     PriceHistory,
     PriceRule,
     Structures,
@@ -75,10 +83,138 @@ impl SetupPanel {
             Self::Structures => "Structures",
             Self::Fees => "Fees and skills",
             Self::Invention => "Invention skills",
-            Self::Display => "Display",
+            Self::Display => "Display and updates",
             Self::ValuePrices => "Value prices",
         }
     }
+}
+
+/// The sections of the Settings page, under their headings.
+pub const SECTIONS: &[(&str, &[SetupPanel])] = &[
+    (
+        "PRICES",
+        &[
+            SetupPanel::PriceHistory,
+            SetupPanel::PriceRule,
+            SetupPanel::ValuePrices,
+        ],
+    ),
+    (
+        "COSTS",
+        &[
+            SetupPanel::Fees,
+            SetupPanel::FreightServices,
+            SetupPanel::Facilities,
+            SetupPanel::Structures,
+            SetupPanel::Invention,
+        ],
+    ),
+    ("APP", &[SetupPanel::Display]),
+];
+
+/// Width of the section list, in points.
+const LIST_WIDTH: f32 = 200.0;
+/// The widest a section's body grows, in points.
+const BODY_WIDTH: f32 = 760.0;
+/// The gap between the list and the section, in points.
+const COLUMN_GAP: f32 = 16.0;
+/// Height of one section entry, in points.
+const ENTRY_HEIGHT: f32 = 28.0;
+/// Padding either side of an entry's text, in points.
+const ENTRY_PAD: f32 = 10.0;
+
+/// Draws the Settings page: the section list on the left and the chosen section's body on the right,
+/// both in one vertical scroll.
+pub fn show_page(page: &mut SetupPage, ui: &mut Ui, cx: &mut Shared) {
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.label(RichText::new("Settings").size(20.0).strong());
+        ui.add_space(12.0);
+        ui.horizontal_top(|ui| {
+            section_list(page, ui, &cx.style);
+            // The row spaces the list and the section on either side of the gap, so add only what
+            // is left of the wanted gap.
+            ui.add_space((COLUMN_GAP - 2.0 * ui.spacing().item_spacing.x).max(0.0));
+            ui.vertical(|ui| {
+                ui.set_max_width(BODY_WIDTH);
+                ui.label(RichText::new(page.selected.title()).size(17.0).strong());
+                ui.add_space(12.0);
+                show(page, page.selected, ui, cx);
+            });
+        });
+    });
+}
+
+/// Draws the section list: group headings in capitals over their entries, the chosen one marked.
+fn section_list(page: &mut SetupPage, ui: &mut Ui, style: &Style) {
+    ui.vertical(|ui| {
+        ui.set_width(LIST_WIDTH);
+        ui.spacing_mut().item_spacing.y = 1.0;
+        for (index, (heading, panels)) in SECTIONS.iter().enumerate() {
+            if index > 0 {
+                ui.add_space(10.0);
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(ENTRY_PAD);
+                ui.label(
+                    RichText::new(*heading)
+                        .size(11.0)
+                        .strong()
+                        .color(style.mute)
+                        .extra_letter_spacing(0.66),
+                );
+            });
+            ui.add_space(4.0);
+            for &panel in *panels {
+                if section_entry(ui, style, panel, page.selected == panel).clicked() {
+                    page.selected = panel;
+                }
+            }
+        }
+    });
+}
+
+/// Draws one section entry and returns its response. The chosen entry has a filled row and a bar on
+/// its left edge; a hovered one is shaded.
+fn section_entry(ui: &mut Ui, style: &Style, panel: SetupPanel, chosen: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(LIST_WIDTH, ENTRY_HEIGHT), Sense::click());
+    let fill = if chosen {
+        style.sel
+    } else if response.hovered() {
+        style.row
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(3), fill);
+    }
+    if chosen {
+        let bar = Rect::from_min_size(rect.left_top(), vec2(3.0, rect.height()));
+        let corners = CornerRadius {
+            nw: 3,
+            sw: 3,
+            ne: 0,
+            se: 0,
+        };
+        ui.painter().rect_filled(bar, corners, style.accent);
+    }
+    let color = if chosen { style.text } else { style.mute };
+    let galley = ui.painter().layout(
+        panel.title().to_owned(),
+        FontId::proportional(13.0),
+        color,
+        f32::INFINITY,
+    );
+    let at = egui::pos2(
+        rect.left() + ENTRY_PAD,
+        rect.center().y - galley.size().y / 2.0,
+    );
+    ui.painter().galley(at, galley, color);
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+        .widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), panel.title()));
+    response
 }
 
 /// The text a store error shows under a Setup panel, for the errors the panels share.
@@ -240,9 +376,7 @@ pub fn show(_page: &mut SetupPage, panel: SetupPanel, ui: &mut Ui, cx: &mut Shar
         SetupPanel::ValuePrices => value_prices::show(ui, cx),
         SetupPanel::Display => {
             let data_dir = cx.data_dir.clone();
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                settings_window::show(ui, cx, &data_dir);
-            });
+            settings_window::show(ui, cx, &data_dir);
         }
     }
 }
@@ -264,7 +398,7 @@ mod tests {
     use mop_store::{Density, Store};
     use tempfile::TempDir;
 
-    use super::{ReadResult, Reading, read_error, take_read};
+    use super::{ReadResult, Reading, SECTIONS, SetupPanel, read_error, take_read};
     use crate::Shared;
     use crate::build::prices::Prices;
     use crate::claims::ClaimsState;
@@ -434,5 +568,51 @@ mod tests {
             read_error("Ana Tester", &error),
             format!("Could not read Ana Tester: {error}")
         );
+    }
+
+    /// Every section, in the order the list shows them.
+    const ALL_PANELS: [SetupPanel; 9] = [
+        SetupPanel::PriceHistory,
+        SetupPanel::PriceRule,
+        SetupPanel::ValuePrices,
+        SetupPanel::Fees,
+        SetupPanel::FreightServices,
+        SetupPanel::Facilities,
+        SetupPanel::Structures,
+        SetupPanel::Invention,
+        SetupPanel::Display,
+    ];
+
+    #[test]
+    fn the_sections_list_each_panel_once() {
+        let listed: Vec<SetupPanel> = SECTIONS
+            .iter()
+            .flat_map(|(_, panels)| panels.iter().copied())
+            .collect();
+        assert_eq!(listed.len(), ALL_PANELS.len(), "every panel is listed");
+        for panel in ALL_PANELS {
+            let count = listed.iter().filter(|shown| **shown == panel).count();
+            assert_eq!(count, 1, "{} appears {count} times", panel.title());
+        }
+        let headings: Vec<&str> = SECTIONS.iter().map(|(heading, _)| *heading).collect();
+        assert_eq!(headings, ["PRICES", "COSTS", "APP"], "the sections' order");
+    }
+
+    #[test]
+    fn display_is_now_display_and_updates() {
+        assert_eq!(SetupPanel::Display.title(), "Display and updates");
+    }
+
+    #[test]
+    fn the_setup_panel_titles_are_unchanged_and_display_has_its_own() {
+        assert_eq!(SetupPanel::Facilities.title(), "Facilities");
+        assert_eq!(SetupPanel::FreightServices.title(), "Freight services");
+        assert_eq!(SetupPanel::PriceHistory.title(), "Price history");
+        assert_eq!(SetupPanel::PriceRule.title(), "Price rule");
+        assert_eq!(SetupPanel::Structures.title(), "Structures");
+        assert_eq!(SetupPanel::Fees.title(), "Fees and skills");
+        assert_eq!(SetupPanel::Invention.title(), "Invention skills");
+        assert_eq!(SetupPanel::ValuePrices.title(), "Value prices");
+        assert_eq!(SetupPanel::Display.title(), "Display and updates");
     }
 }

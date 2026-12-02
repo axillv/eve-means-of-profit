@@ -109,7 +109,7 @@ mod tests {
             .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
         harness.run_steps(2);
         click(&mut harness, Page::Setup.label());
-        assert!(shown(&harness, "Price rule"), "the setup panels show");
+        assert!(shown(&harness, "PRICES"), "the section list shows");
         harness
     }
 
@@ -151,6 +151,12 @@ mod tests {
 
     fn click(harness: &mut Harness<'_, App>, label: &str) {
         click_nth(harness, label, 0);
+    }
+
+    /// Opens a Setup section by clicking its entry in the list.
+    fn open_section(harness: &mut Harness<'_, App>, section: &str) {
+        click(harness, section);
+        harness.run_steps(2);
     }
 
     /// Scrolls the `index`th node with this label into view, then clicks it. The Setup panels scroll,
@@ -345,29 +351,6 @@ mod tests {
         harness.run_steps(3);
     }
 
-    /// Opens the Fees and skills tab. A tab's title is painted by the dock, not a labelled node, so the
-    /// tab is pressed where it is drawn: in the tab bar over the Structures panel, after its title.
-    fn open_fees(harness: &mut Harness<'_, App>) {
-        let header = harness
-            .query_all_by_value("Structures")
-            .next()
-            .expect("the Structures panel shows")
-            .rect();
-        let at = egui::pos2(header.min.x + 120.0, header.min.y - 18.0);
-        harness.event(egui::Event::PointerMoved(at));
-        harness.run_steps(2);
-        for pressed in [true, false] {
-            harness.event(egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: Modifiers::NONE,
-            });
-            harness.run_steps(2);
-        }
-        harness.run_steps(3);
-    }
-
     fn standing(hundredths: i16) -> Standing {
         Standing::from_hundredths(hundredths).unwrap()
     }
@@ -376,7 +359,7 @@ mod tests {
     fn a_fresh_store_shows_the_default_sales_tax_and_broker_fee() {
         let folders = Folders::new();
         let mut harness = start(&folders);
-        open_fees(&mut harness);
+        open_section(&mut harness, "Fees and skills");
         assert!(shown(&harness, "Sales tax: 7.50%"));
         assert!(shown(&harness, "Broker fee: 3.00%"));
     }
@@ -385,7 +368,7 @@ mod tests {
     fn typed_fees_are_saved_and_shown_by_a_new_app() {
         let folders = Folders::new();
         let mut harness = start(&folders);
-        open_fees(&mut harness);
+        open_section(&mut harness, "Fees and skills");
         click_combo(&mut harness, "0", 0);
         click_nth(&mut harness, "4", 0);
         click_combo(&mut harness, "0", 0);
@@ -407,7 +390,7 @@ mod tests {
         );
 
         let mut restarted = start(&folders);
-        open_fees(&mut restarted);
+        open_section(&mut restarted, "Fees and skills");
         assert!(shown(&restarted, "Sales tax: 4.20%"));
         assert!(shown(&restarted, "Broker fee: 1.3681%"));
     }
@@ -416,7 +399,7 @@ mod tests {
     fn a_typed_broker_fee_overrides_the_skills_until_cleared() {
         let folders = Folders::new();
         let mut harness = start(&folders);
-        open_fees(&mut harness);
+        open_section(&mut harness, "Fees and skills");
         replace_text(&mut harness, "Broker fee override %", "1.5");
         assert!(shown(&harness, "Broker fee: 1.50% (typed)"));
         assert_eq!(
@@ -435,7 +418,7 @@ mod tests {
     fn a_standing_out_of_range_saves_nothing_until_it_is_fixed() {
         let folders = Folders::new();
         let mut harness = start(&folders);
-        open_fees(&mut harness);
+        open_section(&mut harness, "Fees and skills");
         replace_text(&mut harness, "Caldari State standing", "10.5");
         assert!(shown(
             &harness,
@@ -476,6 +459,7 @@ mod tests {
     fn a_new_facility_saves_its_system_and_tax() {
         let folders = Folders::new();
         let mut harness = start(&folders);
+        open_section(&mut harness, "Facilities");
         save_raitaru_jita(&mut harness);
 
         let stored = folders.store().facilities().unwrap();
@@ -500,6 +484,7 @@ mod tests {
     fn a_new_npc_station_has_the_default_tax_and_no_system() {
         let folders = Folders::new();
         let mut harness = start(&folders);
+        open_section(&mut harness, "Facilities");
         click_nth(&mut harness, "New", 0);
         type_into(&mut harness, "Name", "NPC hisec");
         assert_eq!(field_text(&harness, "Tax %"), "0.25");
@@ -523,6 +508,7 @@ mod tests {
     fn editing_shows_the_system_and_tax_and_clearing_the_tax_stores_none() {
         let folders = Folders::new();
         let mut harness = start(&folders);
+        open_section(&mut harness, "Facilities");
         save_raitaru_jita(&mut harness);
         click(&mut harness, "Raitaru Jita");
         click(&mut harness, "Edit");
@@ -547,6 +533,7 @@ mod tests {
     fn picking_a_structure_sets_the_tax_until_the_user_types_one() {
         let folders = Folders::new();
         let mut harness = start(&folders);
+        open_section(&mut harness, "Facilities");
         click_nth(&mut harness, "New", 0);
         type_into(&mut harness, "Name", "Azbel test");
         click_combo(&mut harness, "NPC station", 0);
@@ -567,6 +554,7 @@ mod tests {
     fn a_tax_out_of_range_disables_save() {
         let folders = Folders::new();
         let mut harness = start(&folders);
+        open_section(&mut harness, "Facilities");
         click_nth(&mut harness, "New", 0);
         type_into(&mut harness, "Name", "Too taxed");
         replace_text(&mut harness, "Tax %", "101");
@@ -581,13 +569,23 @@ mod tests {
     fn the_setup_panels_show_their_headers() {
         let folders = Folders::new();
         let mut harness = start(&folders);
-        for header in ["Facilities", "Freight services", "Price rule", "Structures"] {
-            assert!(shown(&harness, header), "the {header} panel shows");
+        for entry in [
+            "Price history",
+            "Price rule",
+            "Value prices",
+            "Fees and skills",
+            "Freight services",
+            "Facilities",
+            "Structures",
+            "Invention skills",
+            "Display and updates",
+        ] {
+            assert!(shown(&harness, entry), "the {entry} entry shows");
         }
-        open_fees(&mut harness);
+        open_section(&mut harness, "Fees and skills");
         assert!(
             shown(&harness, "Fees and skills"),
-            "the Fees and skills panel shows"
+            "the Fees and skills section shows"
         );
         assert!(shown(&harness, "Sales tax: 7.50%"));
     }
@@ -597,7 +595,7 @@ mod tests {
         let folders = Folders::new();
         let mut harness = start_at(&folders, vec2(1280.0, 800.0));
         crate::ui::hide_database_size(&harness);
-        open_fees(&mut harness);
+        open_section(&mut harness, "Fees and skills");
         click_combo(&mut harness, "0", 0);
         click_nth(&mut harness, "4", 0);
         click_combo(&mut harness, "0", 0);

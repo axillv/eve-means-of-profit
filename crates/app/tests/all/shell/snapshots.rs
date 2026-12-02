@@ -53,16 +53,13 @@ fn the_snapshots_for_the_owner_are_taken() {
     harness.run();
     harness.snapshot("shell-build-empty");
     harness.get_by_label(Page::Setup.label()).click();
-    until(&mut harness, "the setup panels", |h| shown(h, "Price rule"));
+    until(&mut harness, "the setup sections", |h| shown(h, "PRICES"));
     harness.remove_cursor();
     harness.run();
     crate::ui::picture(&mut harness, "shell-setup-empty");
     harness.get_by_label("Build").click();
     until(&mut harness, "the build pages again", build_page_shown);
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
-    until(&mut harness, "the settings page", |h| {
-        shown(h, "Facilities") && shown(h, "Price history") && shown(h, "Display")
-    });
+    settings::open_display(&mut harness);
     settle(&mut harness);
     assert_eq!(
         harness

@@ -142,7 +142,7 @@ mod tests {
             .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
         harness.run_steps(2);
         click(&mut harness, Page::Setup.label());
-        assert!(shown(&harness, "Price rule"), "the setup panels show");
+        assert!(shown(&harness, "PRICES"), "the section list shows");
         harness
     }
 
@@ -168,6 +168,12 @@ mod tests {
             target.click();
         }
         harness.run_steps(3);
+    }
+
+    /// Opens a Setup section by clicking its entry in the list.
+    fn open_section(harness: &mut Harness<'_, App>, section: &str) {
+        click(harness, section);
+        harness.run_steps(2);
     }
 
     /// Types into the field that has the keyboard focus.
@@ -224,10 +230,21 @@ mod tests {
         let folders = Folders::new();
         folders.write_places();
         folders.type_names();
-        let harness = start(&folders);
+        let mut harness = start(&folders);
+        open_section(&mut harness, "Structures");
 
-        for header in ["Facilities", "Freight services", "Price rule", "Structures"] {
-            assert!(shown(&harness, header), "the {header} panel shows");
+        for entry in [
+            "Price history",
+            "Price rule",
+            "Value prices",
+            "Fees and skills",
+            "Freight services",
+            "Facilities",
+            "Structures",
+            "Invention skills",
+            "Display and updates",
+        ] {
+            assert!(shown(&harness, entry), "the {entry} entry shows");
         }
         assert!(!shown(&harness, WHY), "the empty text is absent");
         assert!(
@@ -311,6 +328,7 @@ mod tests {
         folders.write_places();
         folders.type_names();
         let mut harness = start(&folders);
+        open_section(&mut harness, "Structures");
 
         click(&mut harness, "Structure 1035466617999 (no access)");
         press(&mut harness, Key::Enter, 1);
@@ -331,6 +349,7 @@ mod tests {
         folders.write_places();
         folders.type_names();
         let mut harness = start(&folders);
+        open_section(&mut harness, "Structures");
 
         click(&mut harness, "Home Fort");
         press(&mut harness, Key::Enter, 1);
@@ -352,6 +371,7 @@ mod tests {
         folders.write_places();
         folders.type_names();
         let mut harness = start(&folders);
+        open_section(&mut harness, "Structures");
 
         click(&mut harness, "Home Fort");
         press(&mut harness, Key::Enter, 1);
@@ -383,7 +403,8 @@ mod tests {
     #[test]
     fn with_no_structures_the_panel_says_so() {
         let folders = Folders::new();
-        let harness = start(&folders);
+        let mut harness = start(&folders);
+        open_section(&mut harness, "Structures");
 
         assert!(shown(&harness, WHY), "the empty text shows");
         assert!(shown(&harness, MUTE), "the panel's explanation stays");
@@ -398,6 +419,7 @@ mod tests {
     fn with_no_characters_the_empty_state_offers_add_character() {
         let folders = Folders::new();
         let mut harness = start(&folders);
+        open_section(&mut harness, "Structures");
 
         assert!(shown(&harness, WHY));
         assert!(shown(&harness, WHAT_ADD), "it says what adds a character");
@@ -418,6 +440,7 @@ mod tests {
     fn with_a_character_but_no_structures_the_empty_state_offers_refresh() {
         let folders = Folders::new();
         let mut harness = start(&folders);
+        open_section(&mut harness, "Structures");
         harness
             .state_mut()
             .shared_mut()
@@ -455,6 +478,7 @@ mod tests {
         folders.write_places();
         folders.type_names();
         let mut harness = start(&folders);
+        open_section(&mut harness, "Structures");
         crate::ui::hide_database_size(&harness);
         assert!(shown(&harness, "Structures"), "the Structures panel shows");
         crate::ui::picture(&mut harness, "setup_structures");

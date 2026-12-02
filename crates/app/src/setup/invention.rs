@@ -370,6 +370,6 @@ mod tests {
         assert_eq!(SetupPanel::PriceRule.title(), "Price rule");
         assert_eq!(SetupPanel::Structures.title(), "Structures");
         assert_eq!(SetupPanel::Fees.title(), "Fees and skills");
-        assert_eq!(SetupPanel::Display.title(), "Display");
+        assert_eq!(SetupPanel::Display.title(), "Display and updates");
     }
 }

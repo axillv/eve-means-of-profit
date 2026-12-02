@@ -91,13 +91,15 @@ fn history_limit(folders: &Folders) -> Option<u64> {
 fn net_worth_price_copies_show_apart_from_the_daily_history() {
     let folders = Folders::new();
     seed_forge_history(&folders);
-    let harness = start_at(&folders, vec2(1280.0, 1400.0));
+    let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
+    open_section(&mut harness, "Price history");
     assert!(shown(&harness, "Net worth prices: none yet"));
     let without_copies = estimated_total(&harness);
     drop(harness);
 
     save_net_worth_copies(&folders);
-    let harness = start_at(&folders, vec2(1280.0, 1400.0));
+    let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
+    open_section(&mut harness, "Price history");
     assert!(shown(
         &harness,
         "Net worth prices: 2 copies, 3 rows, about 300 B"
@@ -117,7 +119,8 @@ fn net_worth_price_copies_show_apart_from_the_daily_history() {
 fn the_forge_row_shows_its_seeded_history() {
     let folders = Folders::new();
     seed_forge_history(&folders);
-    let harness = start(&folders);
+    let mut harness = start(&folders);
+    open_section(&mut harness, "Price history");
 
     assert!(shown(&harness, "The Forge"), "the market row shows");
     assert!(shown(&harness, "91 readings"), "the kept readings show");
@@ -132,6 +135,7 @@ fn remove_market_keeps_on_keep_and_deletes_on_remove() {
     let folders = Folders::new();
     seed_forge_history(&folders);
     let mut harness = start(&folders);
+    open_section(&mut harness, "Price history");
     click_nth(&mut harness, "The Forge", 0);
     click(&mut harness, "Remove market");
     assert!(
@@ -188,6 +192,7 @@ fn a_size_limit_thins_the_history_but_keeps_the_net_worth_copies() {
     seed_forge_history(&folders);
     save_net_worth_copies(&folders);
     let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
+    open_section(&mut harness, "Price history");
     assert!(shown(
         &harness,
         "Net worth prices: 2 copies, 3 rows, about 300 B"
@@ -213,7 +218,8 @@ fn a_size_limit_thins_the_history_but_keeps_the_net_worth_copies() {
 #[test]
 fn the_price_history_panel_has_no_background_refresh_control() {
     let folders = Folders::new();
-    let harness = start_at(&folders, vec2(1280.0, 1400.0));
+    let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
+    open_section(&mut harness, "Price history");
     assert!(!shown(&harness, "Refresh prices in the background"));
     assert!(shown(&harness, "Keep at most"));
     assert!(shown(
@@ -227,6 +233,7 @@ fn a_zero_daily_day_shows_its_error_under_the_daily_field() {
     let folders = Folders::new();
     seed_forge_history(&folders);
     let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
+    open_section(&mut harness, "Price history");
     click_nth(&mut harness, "The Forge", 0);
     replace_into(&mut harness, "Daily for", "0");
 
@@ -267,6 +274,7 @@ fn a_weekly_part_shorter_than_the_daily_part_shows_under_the_weekly_field() {
     let folders = Folders::new();
     seed_forge_history(&folders);
     let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
+    open_section(&mut harness, "Price history");
     click_nth(&mut harness, "The Forge", 0);
     replace_into(&mut harness, "Daily for", "30");
     replace_into(&mut harness, "Then weekly for", "20");
@@ -312,6 +320,7 @@ fn a_bad_size_limit_shows_its_error_under_the_row() {
     let folders = Folders::new();
     seed_forge_history(&folders);
     let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
+    open_section(&mut harness, "Price history");
     click_nth(&mut harness, "The Forge", 0);
     type_into(&mut harness, "Keep at most", "abc");
 
@@ -349,6 +358,7 @@ fn a_good_size_limit_saves_and_drops_days() {
     let folders = Folders::new();
     seed_forge_history(&folders);
     let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
+    open_section(&mut harness, "Price history");
     click_nth(&mut harness, "The Forge", 0);
     type_into(&mut harness, "Keep at most", "10");
     click(&mut harness, "Save limit");
@@ -376,6 +386,7 @@ fn clearing_the_size_limit_saves_no_limit() {
     drop(store);
 
     let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
+    open_section(&mut harness, "Price history");
     assert_eq!(
         harness
             .query_all_by_label("Keep at most")

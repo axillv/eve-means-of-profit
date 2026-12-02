@@ -19,7 +19,6 @@ use crate::jobs::JobsPanel;
 use crate::kit::{self, ButtonKind, SheetHeader, add_small_button};
 use crate::net_worth::NetWorthPanel;
 use crate::orders::OrdersPanel;
-use crate::setup::SetupPanel;
 use crate::stockpiles::StockpilesPanel;
 use crate::table::{copy_request, has_table, resort_request, rows_moved};
 use crate::theme::Style;
@@ -49,18 +48,6 @@ pub const CHARACTERS_PANELS: [CharactersPanel; 2] =
 /// The Stockpiles panels the Panels menu lists. Item is the inspector and is never listed.
 pub const STOCKPILES_PANELS: [StockpilesPanel; 2] =
     [StockpilesPanel::Stockpiles, StockpilesPanel::Contents];
-
-/// The Settings panels the Panels menu lists.
-pub const SETUP_PANELS: [SetupPanel; 8] = [
-    SetupPanel::Facilities,
-    SetupPanel::FreightServices,
-    SetupPanel::PriceHistory,
-    SetupPanel::PriceRule,
-    SetupPanel::Structures,
-    SetupPanel::Fees,
-    SetupPanel::Invention,
-    SetupPanel::Display,
-];
 
 /// The Build page: a narrow Plans list on the left; Plan on top, then Steps and Buy list side by
 /// side below it.
@@ -114,33 +101,6 @@ pub fn stockpiles_layout() -> DockState<StockpilesPanel> {
     let mut dock = DockState::new(vec![StockpilesPanel::Stockpiles]);
     dock.main_surface_mut()
         .split_right(NodeIndex::root(), 0.25, vec![StockpilesPanel::Contents]);
-    dock
-}
-
-/// The Setup page: Facilities, Price history and Display stacked on the left; Freight services over
-/// Price rule and Value prices over Structures, Fees and Invention on the right.
-pub fn setup_layout() -> DockState<SetupPanel> {
-    let mut dock = DockState::new(vec![SetupPanel::Facilities]);
-    let surface = dock.main_surface_mut();
-    let [facilities, freight] =
-        surface.split_right(NodeIndex::root(), 0.5, vec![SetupPanel::FreightServices]);
-    let [_facilities, history] =
-        surface.split_below(facilities, 0.4, vec![SetupPanel::PriceHistory]);
-    surface.split_below(history, 0.5, vec![SetupPanel::Display]);
-    let [_freight, price] = surface.split_below(
-        freight,
-        0.5,
-        vec![SetupPanel::PriceRule, SetupPanel::ValuePrices],
-    );
-    surface.split_below(
-        price,
-        0.5,
-        vec![
-            SetupPanel::Structures,
-            SetupPanel::Fees,
-            SetupPanel::Invention,
-        ],
-    );
     dock
 }
 
@@ -452,18 +412,6 @@ mod tests {
     use std::rc::Rc;
     use tempfile::TempDir;
 
-    const SETUP_PANELS: [SetupPanel; 9] = [
-        SetupPanel::Facilities,
-        SetupPanel::FreightServices,
-        SetupPanel::PriceHistory,
-        SetupPanel::PriceRule,
-        SetupPanel::ValuePrices,
-        SetupPanel::Structures,
-        SetupPanel::Fees,
-        SetupPanel::Invention,
-        SetupPanel::Display,
-    ];
-
     fn store(dir: &TempDir) -> Store {
         Store::open(&dir.path().join("user.sqlite"), 0)
             .expect("the store opens")
@@ -710,60 +658,65 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_setup_layout_holds_each_panel_exactly_once_including_display() {
-        let dock = setup_layout();
-        let panels: Vec<SetupPanel> = dock.iter_all_tabs().map(|(_, panel)| *panel).collect();
-        assert_eq!(panels.len(), SETUP_PANELS.len());
-        for panel in SETUP_PANELS {
-            let count = panels.iter().filter(|shown| **shown == panel).count();
-            assert_eq!(count, 1, "{} appears {count} times", panel.title());
+    /// Every panel a page's menu lists is in its layout once, in menu order.
+    fn each_page_lists_each_panel_once<T: Copy + PartialEq + std::fmt::Debug>(
+        laid_out: &DockState<T>,
+        listed: &[T],
+        title: fn(T) -> &'static str,
+    ) {
+        assert!(!listed.is_empty(), "a docked page lists its panels");
+        let panels = tabs(laid_out);
+        assert_eq!(
+            panels,
+            listed.to_vec(),
+            "the layout opens the menu's panels"
+        );
+        assert_eq!(panels.len(), listed.len(), "each listed panel opens once");
+        for panel in listed {
+            let count = panels.iter().filter(|open| **open == *panel).count();
+            assert_eq!(count, 1, "{} appears {count} times", title(*panel));
         }
+        let mut titles: Vec<&str> = listed.iter().map(|panel| title(*panel)).collect();
+        let open_titles: Vec<&str> = panels.iter().map(|panel| title(*panel)).collect();
+        assert_eq!(open_titles, titles, "the layout's titles follow the menu's");
+        titles.sort_unstable();
+        titles.dedup();
+        assert_eq!(titles.len(), listed.len(), "the menu's titles differ");
     }
 
     #[test]
-    fn invention_sits_in_the_fees_node_right_after_it() {
-        let dock = setup_layout();
-        let fees = dock
-            .iter_leaves()
-            .find(|(_, leaf)| leaf.tabs.contains(&SetupPanel::Fees))
-            .map(|(_, leaf)| leaf)
-            .expect("Fees is in the layout");
-        assert_eq!(
-            fees.tabs,
-            [
-                SetupPanel::Structures,
-                SetupPanel::Fees,
-                SetupPanel::Invention,
-            ],
-            "Invention is the tab after Fees and skills"
-        );
+    fn the_build_page_lists_each_panel_once() {
+        let layout = build_layout();
+        assert_eq!(tabs(&layout).len(), BUILD_PANELS.len());
+        each_page_lists_each_panel_once(&layout, &BUILD_PANELS, BuildPanel::title);
     }
 
     #[test]
-    fn value_prices_sits_in_the_price_rule_node_right_after_it() {
-        let dock = setup_layout();
-        let price = dock
-            .iter_leaves()
-            .find(|(_, leaf)| leaf.tabs.contains(&SetupPanel::PriceRule))
-            .map(|(_, leaf)| leaf)
-            .expect("Price rule is in the layout");
-        assert_eq!(
-            price.tabs,
-            [SetupPanel::PriceRule, SetupPanel::ValuePrices],
-            "Value prices is the tab after Price rule"
-        );
+    fn the_assets_page_lists_each_panel_once() {
+        let layout = assets_layout();
+        assert_eq!(tabs(&layout).len(), ASSETS_PANELS.len());
+        each_page_lists_each_panel_once(&layout, &ASSETS_PANELS, AssetsPanel::title);
     }
 
     #[test]
-    fn the_setup_panel_titles_are_unchanged_and_display_has_its_own() {
-        assert_eq!(SetupPanel::Facilities.title(), "Facilities");
-        assert_eq!(SetupPanel::FreightServices.title(), "Freight services");
-        assert_eq!(SetupPanel::PriceHistory.title(), "Price history");
-        assert_eq!(SetupPanel::PriceRule.title(), "Price rule");
-        assert_eq!(SetupPanel::Structures.title(), "Structures");
-        assert_eq!(SetupPanel::Fees.title(), "Fees and skills");
-        assert_eq!(SetupPanel::Display.title(), "Display");
+    fn the_net_worth_page_lists_each_panel_once() {
+        let layout = net_worth_layout();
+        assert_eq!(tabs(&layout).len(), NET_WORTH_PANELS.len());
+        each_page_lists_each_panel_once(&layout, &NET_WORTH_PANELS, NetWorthPanel::title);
+    }
+
+    #[test]
+    fn the_characters_page_lists_each_panel_once() {
+        let layout = characters_layout();
+        assert_eq!(tabs(&layout).len(), CHARACTERS_PANELS.len());
+        each_page_lists_each_panel_once(&layout, &CHARACTERS_PANELS, CharactersPanel::title);
+    }
+
+    #[test]
+    fn the_stockpiles_page_lists_each_panel_once() {
+        let layout = stockpiles_layout();
+        assert_eq!(tabs(&layout).len(), STOCKPILES_PANELS.len());
+        each_page_lists_each_panel_once(&layout, &STOCKPILES_PANELS, StockpilesPanel::title);
     }
 
     /// A locked page whose only panel has a table, so its header shows the table buttons. The body

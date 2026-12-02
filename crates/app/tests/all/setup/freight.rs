@@ -8,6 +8,7 @@ use mop_sde::RouteKind;
 fn a_route_lists_its_jumps_and_a_second_add_says_it_exists() {
     let folders = Folders::new();
     let mut harness = start(&folders);
+    open_section(&mut harness, "Freight services");
     click_nth(&mut harness, "New route", 0);
     type_into(&mut harness, "From", "jita");
     type_into(&mut harness, "To", "kiai");
@@ -26,6 +27,7 @@ fn a_route_lists_its_jumps_and_a_second_add_says_it_exists() {
 fn a_route_to_obe_has_no_high_sec_route() {
     let folders = Folders::new();
     let mut harness = start(&folders);
+    open_section(&mut harness, "Freight services");
     click_nth(&mut harness, "New route", 0);
     type_into(&mut harness, "From", "jita");
     type_into(&mut harness, "To", "obe");
@@ -37,10 +39,11 @@ fn a_route_to_obe_has_no_high_sec_route() {
 fn alliance_stores_its_rate_card_and_shows_the_map_jumps_until_overridden() {
     let folders = Folders::new();
     let mut harness = start(&folders);
+    open_section(&mut harness, "Freight services");
     add_route(&mut harness, "jita", "kiainti");
     click(&mut harness, "Jita → Kiainti · 11 jumps · 12 high sec");
-    // The facility panel's New comes first on the page; the service's New is the second.
-    click_nth(&mut harness, "New", 1);
+    // The Freight services section's New adds a service to the chosen route.
+    click_nth(&mut harness, "New", 0);
     type_into(&mut harness, "Name", "Alliance");
     type_into(&mut harness, "ISK/m³", "850");
     type_into(&mut harness, "Collateral %", "0.5");
@@ -70,7 +73,7 @@ fn alliance_stores_its_rate_card_and_shows_the_map_jumps_until_overridden() {
     assert_eq!(service.jumps_override, None);
     assert!(shown(&harness, "11 (map)"));
 
-    click_nth(&mut harness, "Edit", 1);
+    click_nth(&mut harness, "Edit", 0);
     type_into(&mut harness, "Jumps", "9");
     click_nth(&mut harness, "Save", 0);
     assert!(shown(&harness, "9"));
@@ -84,9 +87,10 @@ fn alliance_stores_its_rate_card_and_shows_the_map_jumps_until_overridden() {
 fn a_contract_charge_is_saved_with_the_service_and_shown() {
     let folders = Folders::new();
     let mut harness = start(&folders);
+    open_section(&mut harness, "Freight services");
     add_route(&mut harness, "jita", "kiainti");
     click(&mut harness, "Jita → Kiainti · 11 jumps · 12 high sec");
-    click_nth(&mut harness, "New", 1);
+    click_nth(&mut harness, "New", 0);
     type_into(&mut harness, "Name", "Alliance");
     type_into(&mut harness, "ISK/m³", "850");
     type_into(&mut harness, "ISK/contract", "5,000,000");
@@ -105,7 +109,7 @@ fn a_contract_charge_is_saved_with_the_service_and_shown() {
     );
     assert!(shown(&harness, "5,000,000.00"));
 
-    click_nth(&mut harness, "Edit", 1);
+    click_nth(&mut harness, "Edit", 0);
     replace_into(&mut harness, "ISK/contract", "");
     click_nth(&mut harness, "Save", 0);
     assert_eq!(
@@ -120,9 +124,10 @@ fn a_contract_charge_is_saved_with_the_service_and_shown() {
 fn each_bad_field_shows_its_error_and_disables_save() {
     let folders = Folders::new();
     let mut harness = start(&folders);
+    open_section(&mut harness, "Freight services");
     add_route(&mut harness, "jita", "kiainti");
     click(&mut harness, "Jita → Kiainti · 11 jumps · 12 high sec");
-    click_nth(&mut harness, "New", 1);
+    click_nth(&mut harness, "New", 0);
     type_into(&mut harness, "Name", "Alliance");
 
     type_into(&mut harness, "ISK/m³", "8.50001");

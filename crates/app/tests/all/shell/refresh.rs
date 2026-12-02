@@ -159,10 +159,7 @@ fn turning_the_keep_refreshing_choice_on_asks_once_then_waits_its_gap() {
     );
 
     // The choice was off at start, so nothing was timed: ticking it makes the next frame due.
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
-    until(&mut harness, "the settings page", |h| {
-        shown(h, "Interface size")
-    });
+    settings::open_display(&mut harness);
     click_checkbox(&mut harness, "Keep refreshing while open");
     settle(&mut harness);
     assert!(
@@ -225,10 +222,7 @@ fn turning_the_keep_refreshing_choice_off_and_on_again_asks_at_once() {
     // Off while the start-up gap still has time left: nothing is asked, and the time the
     // gap had left is dropped with the choice.
     clock.store(NOW + 120, Ordering::SeqCst);
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
-    until(&mut harness, "the settings page", |h| {
-        shown(h, "Interface size")
-    });
+    settings::open_display(&mut harness);
     click_checkbox(&mut harness, "Keep refreshing while open");
     settle(&mut harness);
     assert!(

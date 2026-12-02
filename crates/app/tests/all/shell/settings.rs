@@ -1,5 +1,18 @@
 use super::*;
 
+/// Opens the Settings page and picks Display and updates, where the interface controls live.
+pub(super) fn open_display(harness: &mut Harness<'_, App>) {
+    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
+    until(harness, "the settings page", |h| {
+        shown(h, "Display and updates")
+    });
+    harness.get_by_label("Display and updates").click();
+    until(harness, "the display section", |h| {
+        shown(h, "Interface size")
+    });
+    settle(harness);
+}
+
 /// Scrolls the Display panel with the pointer held at `at`, by `delta` points down (negative)
 /// or up (positive). The controls at the bottom of the panel need it.
 pub(super) fn scroll_display(harness: &mut Harness<'_, App>, at: Pos2, delta: f32) {
@@ -82,10 +95,7 @@ fn ctrl_comma_opens_the_settings_page_and_a_density_is_saved() {
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
 
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
-    until(&mut harness, "the settings page", |h| {
-        shown(h, "Interface size")
-    });
+    open_display(&mut harness);
     harness.get_by_label("Dense").click();
     settle(&mut harness);
 
@@ -101,14 +111,11 @@ fn ctrl_comma_and_the_view_menu_open_the_settings_page() {
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
 
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
-    until(&mut harness, "the settings page", |h| {
-        shown(h, "Facilities") && shown(h, "Price history") && shown(h, "Display")
-    });
+    open_display(&mut harness);
     assert!(
-        top_of(&harness, "Facilities") < top_of(&harness, "Price history")
-            && top_of(&harness, "Price history") < top_of(&harness, "Display"),
-        "the three panels sit down the left in that order"
+        top_of(&harness, "Price history") < top_of(&harness, "Facilities")
+            && top_of(&harness, "Facilities") < top_of(&harness, "Display and updates"),
+        "the three entries sit down the list in that order"
     );
     assert_eq!(
         harness
@@ -124,12 +131,12 @@ fn ctrl_comma_and_the_view_menu_open_the_settings_page() {
     until(&mut harness, "the View menu", |h| shown(h, "Settings…"));
     harness.get_by_label("Settings…").click();
     until(&mut harness, "the settings page from the menu", |h| {
-        shown(h, "Facilities") && shown(h, "Price history") && shown(h, "Display")
+        shown(h, "Price history") && shown(h, "Facilities") && shown(h, "Display and updates")
     });
     assert!(
-        top_of(&harness, "Facilities") < top_of(&harness, "Price history")
-            && top_of(&harness, "Price history") < top_of(&harness, "Display"),
-        "the menu opens the same page with the panels in that order"
+        top_of(&harness, "Price history") < top_of(&harness, "Facilities")
+            && top_of(&harness, "Facilities") < top_of(&harness, "Display and updates"),
+        "the menu opens the same page with the entries in that order"
     );
     assert_eq!(
         harness
@@ -174,10 +181,7 @@ fn the_settings_page_shows_the_interface_sizes_and_the_density_names() {
     folders.set_last_check(990_000);
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
-    until(&mut harness, "the settings page", |h| {
-        shown(h, "Interface size")
-    });
+    open_display(&mut harness);
 
     for label in [
         "100%", "125%", "150%", "175%", "200%", "Roomy", "Normal", "Dense",
@@ -207,10 +211,7 @@ fn a_settings_interface_size_click_is_saved_and_sets_the_zoom() {
     folders.set_last_check(990_000);
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
-    until(&mut harness, "the settings page", |h| {
-        shown(h, "Interface size")
-    });
+    open_display(&mut harness);
 
     harness.get_by_label("175%").click();
     settle(&mut harness);
@@ -229,10 +230,7 @@ fn the_settings_page_saves_150_percent_and_copies_the_data_folder_path() {
     folders.set_last_check(990_000);
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
-    until(&mut harness, "the settings page", |h| {
-        shown(h, "Interface size")
-    });
+    open_display(&mut harness);
 
     harness.get_by_label("150%").click();
     settle(&mut harness);
@@ -261,10 +259,7 @@ fn the_settings_page_shows_the_app_version_below_the_data_folder() {
     folders.set_last_check(990_000);
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
-    until(&mut harness, "the settings page", |h| {
-        shown(h, "Interface size")
-    });
+    open_display(&mut harness);
 
     assert!(
         shown(&harness, "Version 0.1.0"),
@@ -285,10 +280,7 @@ fn a_saved_interface_size_is_the_selected_settings_choice() {
     folders.set_interface_size(InterfaceSize::P125);
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
-    until(&mut harness, "the settings page", |h| {
-        shown(h, "Interface size")
-    });
+    open_display(&mut harness);
 
     assert!(selected(&harness, "125%"), "125% is the selected one");
     assert!(!selected(&harness, "100%"));
@@ -301,10 +293,7 @@ fn the_settings_page_shows_the_rail_choices_below_the_density() {
     folders.set_last_check(990_000);
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
-    until(&mut harness, "the settings page", |h| {
-        shown(h, "Interface size")
-    });
+    open_display(&mut harness);
 
     assert!(shown(&harness, "Rail"), "Rail is listed");
     assert!(
@@ -333,10 +322,7 @@ fn a_rail_choice_is_saved_at_once_and_resizes_the_build_entry() {
     folders.set_last_check(990_000);
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
-    until(&mut harness, "the settings page", |h| {
-        shown(h, "Interface size")
-    });
+    open_display(&mut harness);
     assert!(harness.get_by_label("Build").rect().width() > 48.0);
 
     let at = harness.get_by_label("Interface size").rect().center();
@@ -375,10 +361,7 @@ fn the_keep_refreshing_box_saves_a_1_and_a_0_and_a_new_app_reads_them() {
     folders.set_last_check(990_000);
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
-    until(&mut harness, "the settings page", |h| {
-        shown(h, "Interface size")
-    });
+    open_display(&mut harness);
 
     assert!(shown(&harness, "Refresh"), "the refresh section is listed");
     assert!(
@@ -410,10 +393,7 @@ fn the_keep_refreshing_box_saves_a_1_and_a_0_and_a_new_app_reads_them() {
     // The box unticks to a saved 0.
     let mut harness = start(Fake::new(Latest::Status(503)), &folders);
     until(&mut harness, "the build pages", build_page_shown);
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
-    until(&mut harness, "the settings page", |h| {
-        shown(h, "Interface size")
-    });
+    open_display(&mut harness);
     assert!(ticked(&harness, "Keep refreshing while open"));
     click_checkbox(&mut harness, "Keep refreshing while open");
     settle(&mut harness);
@@ -437,10 +417,7 @@ fn the_new_version_check_box_is_ticked_at_start_and_saves_a_0_and_a_1() {
     folders.set_last_check(990_000);
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
-    until(&mut harness, "the settings page", |h| {
-        shown(h, "Interface size")
-    });
+    open_display(&mut harness);
 
     assert!(shown(&harness, "Check for a new version at start"));
     assert!(shown(&harness, "Check now"));
@@ -476,10 +453,7 @@ fn check_now_that_cannot_reach_github_shows_the_status_notice() {
     folders.set_last_check(990_000);
     let mut harness = start(Fake::new(Latest::Status(503)), &folders);
     until(&mut harness, "the build pages", build_page_shown);
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
-    until(&mut harness, "the settings page", |h| {
-        shown(h, "Interface size")
-    });
+    open_display(&mut harness);
     let at = harness.get_by_label("Interface size").rect().center();
     scroll_display(&mut harness, at, -400.0);
 

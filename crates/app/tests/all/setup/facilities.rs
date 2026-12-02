@@ -47,6 +47,7 @@ fn raitaru_null() -> Facility {
 fn a_new_null_raitaru_lists_its_rigs_and_saves_the_pick() {
     let folders = Folders::new();
     let mut harness = start(&folders);
+    open_section(&mut harness, "Facilities");
     new_facility(&mut harness, "Raitaru null");
 
     click_combo(&mut harness, "NPC station", 0);
@@ -102,6 +103,7 @@ fn a_new_null_raitaru_lists_its_rigs_and_saves_the_pick() {
 fn a_rig_twice_shows_its_error_and_disables_save() {
     let folders = Folders::new();
     let mut harness = start(&folders);
+    open_section(&mut harness, "Facilities");
     new_facility(&mut harness, "Raitaru null");
     click_combo(&mut harness, "NPC station", 0);
     click_nth(&mut harness, "Raitaru", 0);
@@ -130,6 +132,7 @@ fn a_rig_twice_shows_its_error_and_disables_save() {
 fn a_second_rig_error_shows_under_the_rig_that_repeats() {
     let folders = Folders::new();
     let mut harness = start(&folders);
+    open_section(&mut harness, "Facilities");
     raitaru_null_with(&mut harness, &folders, &[RIGS[2], RIGS[3]]);
 
     let second = folders.sde().item(RIGS[3]).unwrap().unwrap().name;
@@ -160,6 +163,7 @@ fn a_second_rig_error_shows_under_the_rig_that_repeats() {
 fn a_second_rig_error_disables_save_and_leaves_the_fields_above_it_clear() {
     let folders = Folders::new();
     let mut harness = start(&folders);
+    open_section(&mut harness, "Facilities");
     raitaru_null_with(&mut harness, &folders, &[RIGS[2], RIGS[3]]);
 
     let first = folders.sde().item(RIGS[2]).unwrap().unwrap().name;
@@ -183,6 +187,7 @@ fn a_second_rig_error_disables_save_and_leaves_the_fields_above_it_clear() {
 fn one_rig_alone_shows_no_error_and_save_is_enabled() {
     let folders = Folders::new();
     let mut harness = start(&folders);
+    open_section(&mut harness, "Facilities");
     raitaru_null_with(&mut harness, &folders, &[RIGS[2]]);
 
     let rig = folders.sde().item(RIGS[2]).unwrap().unwrap().name;
@@ -222,6 +227,7 @@ fn a_rig_less_error_with_an_empty_rig_slot_is_drawn_once_above_save() {
         .unwrap_err()
         .to_string();
     let mut harness = start(&folders);
+    open_section(&mut harness, "Facilities");
     click(&mut harness, "Athanor high");
     click_nth(&mut harness, "Edit", 0);
     let error_nodes: Vec<_> = harness.query_all_by_label(&error).collect();
@@ -240,6 +246,7 @@ fn a_rig_less_error_with_an_empty_rig_slot_is_drawn_once_above_save() {
 fn an_athanor_is_low_or_null_with_its_own_rigs_and_an_npc_station_has_none() {
     let folders = Folders::new();
     let mut harness = start(&folders);
+    open_section(&mut harness, "Facilities");
     new_facility(&mut harness, "Athanor low");
     click_combo(&mut harness, "NPC station", 0);
     click_nth(&mut harness, "Athanor", 0);
@@ -273,6 +280,7 @@ fn an_athanor_is_low_or_null_with_its_own_rigs_and_an_npc_station_has_none() {
 fn an_npc_station_shows_no_rig_dropdowns() {
     let folders = Folders::new();
     let mut harness = start(&folders);
+    open_section(&mut harness, "Facilities");
     new_facility(&mut harness, "Station");
     assert!(
         !shown(&harness, "Rig 1"),
@@ -285,6 +293,7 @@ fn a_second_facility_with_the_same_name_shows_the_name_taken_text() {
     let folders = Folders::new();
     facility(&folders, "Raitaru null", &raitaru_null());
     let mut harness = start(&folders);
+    open_section(&mut harness, "Facilities");
     new_facility(&mut harness, " raitaru NULL ");
     click_nth(&mut harness, "Save", 0);
     assert!(shown(
@@ -322,6 +331,7 @@ fn deleting_a_facility_a_plan_uses_shows_the_plan_name_and_keeps_it() {
         )
         .unwrap();
     let mut harness = start(&folders);
+    open_section(&mut harness, "Facilities");
     click(&mut harness, "Raitaru null");
     click_nth(&mut harness, "Delete", 0);
     assert!(shown(&harness, "In use by: Hobgoblin 10"));

@@ -100,6 +100,9 @@ impl Folders {
     }
 }
 
+/// The words the Price history section opens with.
+const HISTORY_OPENS: &str = "One reading a day is kept for each market, for as long as its rule says. Sizes are estimates; the footer shows the real file size.";
+
 /// The window the checks run in: tall, so that a drop-down's list fits below its box. The
 /// pictures are taken at the size the owner asked for, see [`start_at`].
 fn start(folders: &Folders) -> Harness<'static, App> {
@@ -121,7 +124,8 @@ fn start_at(folders: &Folders, size: egui::Vec2) -> Harness<'static, App> {
         .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
     harness.run_steps(2);
     click(&mut harness, Page::Setup.label());
-    assert!(shown(&harness, "Price rule"), "the setup panels show");
+    assert!(shown(&harness, "PRICES"), "the section list shows");
+    assert!(shown(&harness, HISTORY_OPENS), "Price history opens first");
     harness
 }
 
@@ -132,6 +136,12 @@ fn shown(harness: &Harness<'_, App>, text: &str) -> bool {
 
 fn click(harness: &mut Harness<'_, App>, label: &str) {
     click_nth(harness, label, 0);
+}
+
+/// Opens a Setup section by clicking its entry in the list.
+fn open_section(harness: &mut Harness<'_, App>, section: &str) {
+    click(harness, section);
+    harness.run_steps(2);
 }
 
 /// Scrolls the `index`th node with this label into view, then clicks it. The Setup panels scroll,
@@ -371,4 +381,51 @@ fn seed_forge_history(folders: &Folders) {
             )
             .expect("the reading is recorded");
     }
+}
+
+#[test]
+fn every_section_opens_its_body() {
+    let folders = Folders::new();
+    let mut harness = start(&folders);
+    let sections = [
+        ("Price history", HISTORY_OPENS),
+        ("Price rule", "Forge sell, 5% price"),
+        ("Value prices", "Value items at"),
+        ("Fees and skills", "Sales tax"),
+        ("Freight services", "New route"),
+        ("Facilities", "New"),
+        ("Structures", "No structures yet."),
+        ("Invention skills", "Attempts to buy"),
+        ("Display and updates", "Interface size"),
+    ];
+    for (section, body) in sections {
+        open_section(&mut harness, section);
+        let found =
+            shown(&harness, body) || harness.query_all_by_label_contains(body).next().is_some();
+        assert!(found, "{section} opens its body");
+    }
+}
+
+#[test]
+fn an_old_saved_setup_panel_list_opens_the_list() {
+    let folders = Folders::new();
+    folders
+        .store()
+        .set_setting("panels.setup", "Facilities,Display,Freight services")
+        .expect("the old panel list saves");
+    let mut harness = start(&folders);
+    assert!(shown(&harness, "PRICES"), "the list opens");
+    assert!(shown(&harness, HISTORY_OPENS), "Price history opens first");
+    assert!(
+        harness.state_mut().shared_mut().notices.is_empty(),
+        "the old panel list is no error"
+    );
+    assert_eq!(
+        folders
+            .store()
+            .setting("panels.setup")
+            .expect("the setting"),
+        Some("Facilities,Display,Freight services".to_owned()),
+        "the old panel list is left as it was"
+    );
 }

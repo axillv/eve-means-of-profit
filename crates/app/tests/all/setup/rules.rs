@@ -32,6 +32,7 @@ fn a_fresh_store_lists_the_eight_rules_and_saves_a_pick_for_new_plans_only() {
         PriceRule::SellFivePercent
     );
     let mut harness = start(&folders);
+    open_section(&mut harness, "Price rule");
     let labels = [
         "Forge sell, 5% price",
         "Forge sell, cheapest",

@@ -123,7 +123,7 @@ mod tests {
             .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
         harness.run_steps(2);
         click(&mut harness, Page::Setup.label());
-        assert!(shown(&harness, "Price rule"), "the setup panels show");
+        assert!(shown(&harness, "PRICES"), "the section list shows");
         harness
     }
 
@@ -160,6 +160,12 @@ mod tests {
 
     fn click(harness: &mut Harness<'_, App>, label: &str) {
         click_nth(harness, label, 0);
+    }
+
+    /// Opens a Setup section by clicking its entry in the list.
+    fn open_section(harness: &mut Harness<'_, App>, section: &str) {
+        click(harness, section);
+        harness.run_steps(2);
     }
 
     /// Scrolls the `index`th node with this label into view, then clicks it. The Setup panels scroll,
@@ -344,41 +350,6 @@ mod tests {
             .any(|child| click_combo_in(&child, value, index, seen))
     }
 
-    /// Presses the point: how a tab, whose title the dock paints without a labelled node, is picked.
-    fn press_at(harness: &mut Harness<'_, App>, at: egui::Pos2) {
-        harness.event(egui::Event::PointerMoved(at));
-        harness.run_steps(2);
-        for pressed in [true, false] {
-            harness.event(egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: Modifiers::NONE,
-            });
-            harness.run_steps(2);
-        }
-        harness.run_steps(3);
-    }
-
-    /// The point in the tab bar over the Price rule panel, `offset` points after its left edge.
-    fn tab_bar_point(harness: &Harness<'_, App>, offset: f32) -> egui::Pos2 {
-        let header = harness
-            .query_all_by_value("Price rule")
-            .next()
-            .expect("the Price rule panel shows")
-            .rect();
-        egui::pos2(header.min.x + offset, header.min.y - 18.0)
-    }
-
-    /// Opens the Value prices tab, the second one in the node.
-    fn open_value_prices(harness: &mut Harness<'_, App>) {
-        press_at(harness, tab_bar_point(harness, 120.0));
-        assert!(
-            shown(harness, "Value items at"),
-            "the Value prices panel shows"
-        );
-    }
-
     fn isk(text: &str) -> Money {
         Money::parse_isk(text).expect("a price")
     }
@@ -413,7 +384,7 @@ mod tests {
     fn a_fresh_store_shows_the_default_value_price_and_saves_a_pick_for_a_new_app() {
         let folders = Folders::new();
         let mut harness = start(&folders);
-        open_value_prices(&mut harness);
+        open_section(&mut harness, "Value prices");
         assert!(shown(&harness, "Value items at"));
         assert!(combo_shows(&harness, "Forge sell, 5% price"));
         assert!(shown(&harness, "No rules yet."));
@@ -431,7 +402,7 @@ mod tests {
         drop(harness);
 
         let mut restarted = start(&folders);
-        open_value_prices(&mut restarted);
+        open_section(&mut restarted, "Value prices");
         assert!(combo_shows(&restarted, "Forge buy, highest"));
         assert!(shown(&restarted, "No rules yet."));
     }
@@ -440,7 +411,8 @@ mod tests {
     fn rules_for_an_item_a_group_and_a_category_show_and_survive_a_restart() {
         let folders = Folders::new();
         let mut harness = start(&folders);
-        open_value_prices(&mut harness);
+        open_section(&mut harness, "Value prices");
+        assert!(shown(&harness, "Value items at"), "the section shows");
 
         // Tritanium, by its own name in lower case and at a fixed price.
         type_into(&mut harness, "Applies to", "tritanium");
@@ -511,7 +483,7 @@ mod tests {
         drop(harness);
 
         let mut restarted = start(&folders);
-        open_value_prices(&mut restarted);
+        open_section(&mut restarted, "Value prices");
         assert!(shown(&restarted, "Tritanium"));
         assert!(shown(&restarted, "Mineral (group)"));
         assert!(shown(&restarted, "Material (category)"));
@@ -522,7 +494,7 @@ mod tests {
     fn a_missing_item_and_a_bad_price_show_errors_and_store_nothing() {
         let folders = Folders::new();
         let mut harness = start(&folders);
-        open_value_prices(&mut harness);
+        open_section(&mut harness, "Value prices");
 
         type_into(&mut harness, "Applies to", "Tritanum");
         click_nth(&mut harness, "Add rule", 0);
@@ -545,7 +517,7 @@ mod tests {
         let folders = Folders::new();
         seed_three_rules(&folders);
         let mut harness = start(&folders);
-        open_value_prices(&mut harness);
+        open_section(&mut harness, "Value prices");
         assert!(row_has(&harness, "Tritanium", &["Fixed 4.00 ISK"]));
         assert!(row_has(
             &harness,
@@ -586,7 +558,7 @@ mod tests {
         let folders = Folders::fixed();
         seed_three_rules(&folders);
         let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
-        open_value_prices(&mut harness);
+        open_section(&mut harness, "Value prices");
         harness.run_steps(2);
         crate::ui::picture(&mut harness, "setup-value-prices");
     }

@@ -73,7 +73,7 @@ use orders::{OrdersPage, OrdersPanel};
 use rail::Page;
 use selection::Selection;
 use session::{EveAccess, Loaded, Session};
-use setup::{SetupPage, SetupPanel};
+use setup::SetupPage;
 use status::{Action, Notice};
 use stockpiles::{StockpilesPage, StockpilesPanel};
 use theme::Style;
@@ -265,7 +265,6 @@ struct Docks {
     jobs: DockState<JobsPanel>,
     characters: DockState<CharactersPanel>,
     stockpiles: DockState<StockpilesPanel>,
-    setup: DockState<SetupPanel>,
 }
 
 /// Builds every page's dock from its default layout and the panel list saved for it.
@@ -319,13 +318,6 @@ fn saved_docks(store: &Store) -> Result<Docks, mop_store::StoreError> {
             dock::stockpiles_layout(),
             &dock::STOCKPILES_PANELS,
             StockpilesPanel::title,
-        )?,
-        setup: dock::with_saved(
-            store,
-            "setup",
-            dock::setup_layout(),
-            &dock::SETUP_PANELS,
-            SetupPanel::title,
         )?,
     })
 }
@@ -733,7 +725,6 @@ pub struct App {
     stockpiles_page: StockpilesPage,
     stockpiles_dock: DockState<StockpilesPanel>,
     setup_page: SetupPage,
-    setup_dock: DockState<SetupPanel>,
     /// The saved interface size, shown as the zoom factor.
     interface_size: InterfaceSize,
     /// Whether the saved industry data has been read.
@@ -883,8 +874,7 @@ impl App {
             characters_dock: docks.characters,
             stockpiles_page: StockpilesPage::default(),
             stockpiles_dock: docks.stockpiles,
-            setup_page: SetupPage,
-            setup_dock: docks.setup,
+            setup_page: SetupPage::default(),
             interface_size: settings.interface_size,
             industry_loaded: false,
             industry_timing: IndustryTimings::default(),
@@ -1244,18 +1234,7 @@ impl App {
                 self.show_stockpiles(ui, &style);
                 self.open_built_plan();
             }
-            Page::Setup => {
-                let text = dock::show_page(
-                    ui,
-                    &style,
-                    "setup",
-                    &dock::SETUP_PANELS,
-                    &mut self.setup_dock,
-                    SetupPanel::title,
-                    |ui, panel| setup::show(&mut self.setup_page, panel, ui, &mut self.shared),
-                );
-                save_panels(&mut self.shared, "setup", text);
-            }
+            Page::Setup => setup::show_page(&mut self.setup_page, ui, &mut self.shared),
         });
         // The inspector floats over the page, so it is drawn after the panels that fill it.
         if matches!(self.page, Page::Build | Page::Assets | Page::Stockpiles) {
@@ -3174,6 +3153,13 @@ mod tests {
                 page.label()
             );
         }
+        harness.state_mut().show_page(Page::Setup);
+        harness.run_steps(2);
+        assert_eq!(
+            harness.query_all_by_label("Panels").count(),
+            0,
+            "Settings draws no Panels menu"
+        );
         harness.state_mut().show_page(Page::Build);
         harness.run_steps(2);
         assert_eq!(

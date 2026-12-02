@@ -12,7 +12,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use egui::accesskit::Role;
-    use egui::{Event, Modifiers, PointerButton, vec2};
+    use egui::vec2;
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
     use eve_means_of_profit::rail::Page;
@@ -135,7 +135,7 @@ mod tests {
             .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
         harness.run_steps(2);
         click(&mut harness, Page::Setup.label());
-        assert!(shown(&harness, "Price rule"), "the setup panels show");
+        assert!(shown(&harness, "PRICES"), "the section list shows");
         harness
     }
 
@@ -146,6 +146,12 @@ mod tests {
 
     fn click(harness: &mut Harness<'_, App>, label: &str) {
         click_nth(harness, label, 0);
+    }
+
+    /// Opens a Setup section by clicking its entry in the list.
+    fn open_section(harness: &mut Harness<'_, App>, section: &str) {
+        click(harness, section);
+        harness.run_steps(2);
     }
 
     /// Scrolls the `index`th node with this label into view, then clicks it. The Setup panels scroll,
@@ -283,43 +289,11 @@ mod tests {
         node.children().find_map(|child| combo_on_row(&child, y))
     }
 
-    /// Moves onto the point and presses it: how a tab, whose title the dock paints without a
-    /// labelled node, is picked.
-    fn press_at(harness: &mut Harness<'_, App>, at: egui::Pos2) {
-        harness.event(Event::PointerMoved(at));
-        harness.run_steps(2);
-        for pressed in [true, false] {
-            harness.event(Event::PointerButton {
-                pos: at,
-                button: PointerButton::Primary,
-                pressed,
-                modifiers: Modifiers::NONE,
-            });
-            harness.run_steps(2);
-        }
-        harness.run_steps(3);
-    }
-
-    /// The point in the tab bar over the Structures panel, `offset` points after its left edge.
-    fn tab_bar_point(harness: &Harness<'_, App>, offset: f32) -> egui::Pos2 {
-        let header = harness
-            .query_all_by_value("Structures")
-            .next()
-            .expect("the Structures panel shows")
-            .rect();
-        egui::pos2(header.min.x + offset, header.min.y - 18.0)
-    }
-
-    /// Opens the Invention skills tab, the third one in the node.
-    fn open_invention(harness: &mut Harness<'_, App>) {
-        press_at(harness, tab_bar_point(harness, 230.0));
-    }
-
     #[test]
     fn a_fresh_store_shows_the_defaults_and_the_seven_skills() {
         let folders = Folders::new();
         let mut harness = start(&folders);
-        open_invention(&mut harness);
+        open_section(&mut harness, "Invention skills");
 
         assert!(shown(&harness, "Attempts to buy"), "the rule is named");
         assert_eq!(
@@ -344,7 +318,7 @@ mod tests {
     fn levels_and_the_attempts_rule_are_saved_and_read_by_a_new_app() {
         let folders = Folders::new();
         let mut harness = start(&folders);
-        open_invention(&mut harness);
+        open_section(&mut harness, "Invention skills");
 
         click_combo(&mut harness, "assumed 0", 0);
         click_nth(&mut harness, "4", 0);
@@ -364,7 +338,7 @@ mod tests {
         );
 
         let mut restarted = start(&folders);
-        open_invention(&mut restarted);
+        open_section(&mut restarted, "Invention skills");
         assert_eq!(
             row_value(&restarted, "Electronic Engineering").as_deref(),
             Some("4")
@@ -389,7 +363,7 @@ mod tests {
         let folders = Folders::fixed();
         let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
         crate::ui::hide_database_size(&harness);
-        open_invention(&mut harness);
+        open_section(&mut harness, "Invention skills");
         click_combo(&mut harness, "assumed 0", 0);
         click_nth(&mut harness, "4", 0);
         click_combo(&mut harness, "assumed 0", 0);
