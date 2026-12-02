@@ -16,8 +16,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::{
-    Button, Color32, ComboBox, Context, CornerRadius, FontId, Rect, Response, RichText, Sense, Ui,
-    WidgetInfo, WidgetType, vec2,
+    Align, Button, Color32, ComboBox, Context, CornerRadius, FontId, Id, Layout, Rect, Response,
+    RichText, Sense, Ui, WidgetInfo, WidgetType, vec2,
 };
 
 use mop_esi::error::EsiError;
@@ -25,6 +25,7 @@ use mop_esi::skills::{CharacterSkills, NpcStanding};
 use mop_store::StoreError;
 
 use crate::Shared;
+use crate::dock;
 use crate::session::lock_eve;
 use crate::settings_window;
 use crate::status::Notice;
@@ -131,14 +132,23 @@ pub fn show_page(page: &mut SetupPage, ui: &mut Ui, cx: &mut Shared) {
         ui.add_space(12.0);
         ui.horizontal_top(|ui| {
             section_list(page, ui, &cx.style);
-            // The row spaces the list and the section on either side of the gap, so add only what
-            // is left of the wanted gap.
-            ui.add_space((COLUMN_GAP - 2.0 * ui.spacing().item_spacing.x).max(0.0));
+            // The row already puts one item spacing between the list and the section, so add only
+            // what is left of the wanted gap.
+            ui.add_space((COLUMN_GAP - ui.spacing().item_spacing.x).max(0.0));
             ui.vertical(|ui| {
                 ui.set_max_width(BODY_WIDTH);
-                ui.label(RichText::new(page.selected.title()).size(17.0).strong());
+                // A section's table takes the section's title as its id, as it did in a panel, so the
+                // title row finds it and shows its Copy table and re-sort buttons.
+                let id = Id::new(page.selected.title());
+                let style = cx.style;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(page.selected.title()).size(17.0).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        dock::table_buttons(ui, &style, id);
+                    });
+                });
                 ui.add_space(12.0);
-                show(page, page.selected, ui, cx);
+                dock::panel_body(ui, id, |ui| show(page, page.selected, ui, cx));
             });
         });
     });

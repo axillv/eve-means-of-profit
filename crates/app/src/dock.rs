@@ -365,40 +365,50 @@ impl<T: Copy, B: FnMut(&mut Ui, T)> TabViewer for Locked<'_, T, B> {
         let id = self.id(tab);
         let title = (self.title)(*tab);
         let theme = self.theme;
-        // The flag was set by the body on the previous frame, so it says whether the panel had a
-        // table then.
-        let table_shown = ui
-            .data(|data| data.get_temp::<bool>(has_table(id)))
-            .unwrap_or(false);
-        // The table wrote these on the previous frame, so they say what it showed then.
-        let moved = ui
-            .data(|data| data.get_temp::<usize>(rows_moved(id)))
-            .unwrap_or(0);
-        panel_header(ui, theme, title, |ui| {
-            if table_shown && moved > 0 {
-                let label = resort_label(moved);
-                if add_small_button(ui, theme, &label, ButtonKind::Plain).clicked() {
-                    ui.data_mut(|data| data.insert_temp(resort_request(id), true));
-                }
-            }
-            if table_shown
-                && add_small_button(ui, theme, "Copy table", ButtonKind::Plain)
-                    .on_hover_text("Copies this table for a spreadsheet (tab-separated).")
-                    .clicked()
-            {
-                ui.data_mut(|data| data.insert_temp(copy_request(id), true));
-            }
-        });
-        // Cleared before the body draws, so a panel whose table stops showing loses the button on
-        // the next frame.
-        ui.data_mut(|data| data.remove_temp::<bool>(has_table(id)));
-        ui.data_mut(|data| data.remove_temp::<usize>(rows_moved(id)));
-        (self.body)(ui, *tab);
-        // A copy asked for on a panel with no table is dropped, not kept for a table shown later.
-        ui.data_mut(|data| data.remove_temp::<bool>(copy_request(id)));
-        // The table clears this itself in the same frame; a body with no table leaves it dropped.
-        ui.data_mut(|data| data.remove_temp::<bool>(resort_request(id)));
+        panel_header(ui, theme, title, |ui| table_buttons(ui, theme, id));
+        panel_body(ui, id, |ui| (self.body)(ui, *tab));
     }
+}
+
+/// Draws the buttons a panel's title row shows for its table: the re-sort button when rows moved,
+/// then Copy table. `id` is the panel's id, the one its table was given. The row lays them out right
+/// to left, so Copy table sits rightmost. Nothing is drawn for a panel without a table.
+pub fn table_buttons(ui: &mut Ui, theme: &Style, id: Id) {
+    // The flag was set by the body on the previous frame, so it says whether the panel had a table
+    // then.
+    let table_shown = ui
+        .data(|data| data.get_temp::<bool>(has_table(id)))
+        .unwrap_or(false);
+    // The table wrote these on the previous frame, so they say what it showed then.
+    let moved = ui
+        .data(|data| data.get_temp::<usize>(rows_moved(id)))
+        .unwrap_or(0);
+    if table_shown && moved > 0 {
+        let label = resort_label(moved);
+        if add_small_button(ui, theme, &label, ButtonKind::Plain).clicked() {
+            ui.data_mut(|data| data.insert_temp(resort_request(id), true));
+        }
+    }
+    if table_shown
+        && add_small_button(ui, theme, "Copy table", ButtonKind::Plain)
+            .on_hover_text("Copies this table for a spreadsheet (tab-separated).")
+            .clicked()
+    {
+        ui.data_mut(|data| data.insert_temp(copy_request(id), true));
+    }
+}
+
+/// Draws a panel's body after its title row's [`table_buttons`]: clears last frame's table flags so
+/// a panel whose table stops showing loses its buttons, draws the body, then drops any request no
+/// table took.
+pub fn panel_body(ui: &mut Ui, id: Id, body: impl FnOnce(&mut Ui)) {
+    ui.data_mut(|data| data.remove_temp::<bool>(has_table(id)));
+    ui.data_mut(|data| data.remove_temp::<usize>(rows_moved(id)));
+    body(ui);
+    // A copy asked for on a panel with no table is dropped, not kept for a table shown later.
+    ui.data_mut(|data| data.remove_temp::<bool>(copy_request(id)));
+    // The table clears this itself in the same frame; a body with no table leaves it dropped.
+    ui.data_mut(|data| data.remove_temp::<bool>(resort_request(id)));
 }
 
 #[cfg(test)]

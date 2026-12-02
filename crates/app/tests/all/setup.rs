@@ -407,6 +407,24 @@ fn every_section_opens_its_body() {
 }
 
 #[test]
+fn a_section_with_a_table_keeps_its_copy_button() {
+    let folders = Folders::new();
+    let mut harness = start(&folders);
+    open_section(&mut harness, "Facilities");
+    assert_eq!(
+        harness.query_all_by_label("Copy table").count(),
+        1,
+        "Facilities has a table, so its title row offers Copy table"
+    );
+    open_section(&mut harness, "Display and updates");
+    assert_eq!(
+        harness.query_all_by_label("Copy table").count(),
+        0,
+        "Display has no table, so no Copy table"
+    );
+}
+
+#[test]
 fn an_old_saved_setup_panel_list_opens_the_list() {
     let folders = Folders::new();
     folders
