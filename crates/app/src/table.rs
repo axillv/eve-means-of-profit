@@ -301,6 +301,10 @@ const ARROW_GAP: f32 = 4.0;
 const INDENT: f32 = 14.0;
 /// How far a sort triangle sits in from the edge of its header cell.
 const MARK_INSET: f32 = 8.0;
+/// The width of a sort triangle.
+const MARK_WIDTH: f32 = 8.0;
+/// The gap between a sorted header's label and its sort triangle.
+const MARK_GAP: f32 = 4.0;
 /// The room left at each side of a cell's text, so a number does not touch the next column's text.
 const CELL_PAD: f32 = 8.0;
 
@@ -999,6 +1003,16 @@ fn header_label(ui: &mut Ui, text: &str, style: &Style) {
     ui.painter().galley(pos2(x, y), galley, style.mute);
 }
 
+/// The room a header's label may take: the cell less the usual inset, and, when a Number or Money
+/// header is sorted, less the mark and the gap before it.
+fn header_label_rect(cell: Rect, kind: ColumnKind, sorted: bool) -> Rect {
+    let mut rect = cell.shrink2(vec2(CELL_PAD, 0.0));
+    if sorted && matches!(kind, ColumnKind::Number | ColumnKind::Money) {
+        rect.max.x = cell.max.x - MARK_INSET - MARK_WIDTH / 2.0 - MARK_GAP;
+    }
+    rect
+}
+
 fn layout_for(kind: ColumnKind) -> Layout {
     match kind {
         ColumnKind::Text => Layout::left_to_right(Align::Center),
@@ -1033,9 +1047,10 @@ fn draw_header(
             *sort = Some(next_sort(*sort, position, column.kind));
             clicked = Some(HeaderClick::Sort);
         }
+        let sorted = matches!(*sort, Some((sorted, _)) if sorted == position);
         ui.scope_builder(
             UiBuilder::new()
-                .max_rect(cell.shrink2(vec2(CELL_PAD, 0.0)))
+                .max_rect(header_label_rect(cell, column.kind, sorted))
                 .layout(layout_for(column.kind)),
             |ui| {
                 header_label(ui, &column.label, style);
@@ -1043,7 +1058,7 @@ fn draw_header(
         );
         match *sort {
             Some((sorted, direction)) if sorted == position => {
-                sort_mark(ui, cell, column.kind, direction, style.text);
+                sort_mark(ui, cell, direction, style.text);
             }
             Some(_) | None => {}
         }
@@ -1071,21 +1086,17 @@ fn draw_header(
     clicked
 }
 
-/// The corners of the sort triangle for the sort direction, on the side of the cell away from its text.
-pub fn sort_mark_points(cell: Rect, kind: ColumnKind, direction: Direction) -> Vec<Pos2> {
-    let x = match kind {
-        ColumnKind::Text => cell.max.x - MARK_INSET,
-        ColumnKind::Number | ColumnKind::Money => cell.min.x + MARK_INSET,
-    };
-    let centre = pos2(x, cell.center().y);
+/// The corners of the sort triangle for the sort direction, after the label at the right of the cell.
+pub fn sort_mark_points(cell: Rect, direction: Direction) -> Vec<Pos2> {
+    let centre = pos2(cell.max.x - MARK_INSET, cell.center().y);
     match direction {
         Direction::Ascending => triangle(centre, 3.0, -3.0),
         Direction::Descending => triangle(centre, -3.0, 3.0),
     }
 }
 
-fn sort_mark(ui: &Ui, cell: Rect, kind: ColumnKind, direction: Direction, color: Color32) {
-    let points = sort_mark_points(cell, kind, direction);
+fn sort_mark(ui: &Ui, cell: Rect, direction: Direction, color: Color32) {
+    let points = sort_mark_points(cell, direction);
     ui.painter()
         .add(Shape::convex_polygon(points, color, PathStroke::NONE));
 }
@@ -1869,5 +1880,42 @@ mod tests {
         let state = state_of(&harness, id);
         assert_eq!(state.sorts, 2);
         assert_eq!(state.cell_copies, 2);
+    }
+
+    #[test]
+    fn a_sorted_number_header_puts_its_mark_after_the_right_aligned_label() {
+        let cell = Rect::from_min_size(pos2(600.0, 40.0), vec2(120.0, 24.0));
+        let rect = header_label_rect(cell, ColumnKind::Money, true);
+        assert_eq!(rect.max.x, 704.0);
+
+        let points = sort_mark_points(cell, Direction::Descending);
+        let left = points
+            .iter()
+            .map(|point| point.x)
+            .fold(f32::INFINITY, f32::min);
+        let right = points
+            .iter()
+            .map(|point| point.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert_eq!(left, 708.0);
+        assert_eq!(right, 716.0);
+        assert!(rect.max.x < left, "the label ends before the mark");
+        assert!(right <= cell.max.x - MARK_GAP, "the mark keeps its gap");
+        assert!(right < cell.max.x, "the mark stays inside the cell");
+    }
+
+    #[test]
+    fn a_sorted_text_header_keeps_its_label_and_mark() {
+        let cell = Rect::from_min_size(pos2(600.0, 40.0), vec2(120.0, 24.0));
+        let rect = header_label_rect(cell, ColumnKind::Text, true);
+        assert_eq!(rect, cell.shrink2(vec2(CELL_PAD, 0.0)));
+        assert_eq!(
+            sort_mark_points(cell, Direction::Ascending),
+            vec![pos2(708.0, 55.0), pos2(716.0, 55.0), pos2(712.0, 49.0)]
+        );
+        assert_eq!(
+            sort_mark_points(cell, Direction::Descending),
+            vec![pos2(708.0, 49.0), pos2(716.0, 49.0), pos2(712.0, 55.0)]
+        );
     }
 }

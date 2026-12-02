@@ -102,27 +102,29 @@ fn a_panel_that_stops_showing_its_table_loses_the_copy_button() {
 
 #[test]
 fn the_sort_triangle_points_up_when_ascending_and_down_when_descending() {
-    // A 100 by 20 cell, centred at y 10. Text marks sit at the right end, the others at the left.
+    // A 100 by 20 cell, centred at y 10. The mark sits at the right end, after the label.
     let cell = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 20.0));
+    let ascending = sort_mark_points(cell, Direction::Ascending);
+    let descending = sort_mark_points(cell, Direction::Descending);
     assert_eq!(
-        sort_mark_points(cell, ColumnKind::Text, Direction::Ascending),
+        ascending,
         vec![pos2(88.0, 13.0), pos2(96.0, 13.0), pos2(92.0, 7.0)]
     );
     assert_eq!(
-        sort_mark_points(cell, ColumnKind::Text, Direction::Descending),
+        descending,
         vec![pos2(88.0, 7.0), pos2(96.0, 7.0), pos2(92.0, 13.0)]
     );
+    // Both directions share the same footprint, 4 px in from the right edge.
     assert_eq!(
-        sort_mark_points(cell, ColumnKind::Money, Direction::Ascending),
-        vec![pos2(4.0, 13.0), pos2(12.0, 13.0), pos2(8.0, 7.0)]
+        ascending.iter().map(|point| point.x).collect::<Vec<_>>(),
+        descending.iter().map(|point| point.x).collect::<Vec<_>>()
     );
-    assert_eq!(
-        sort_mark_points(cell, ColumnKind::Money, Direction::Descending),
-        vec![pos2(4.0, 7.0), pos2(12.0, 7.0), pos2(8.0, 13.0)]
-    );
-    assert_eq!(
-        sort_mark_points(cell, ColumnKind::Number, Direction::Descending),
-        vec![pos2(4.0, 7.0), pos2(12.0, 7.0), pos2(8.0, 13.0)]
+    assert_eq!(ascending[0].x, cell.max.x - 12.0);
+    assert!(
+        ascending
+            .iter()
+            .chain(&descending)
+            .all(|point| cell.contains(*point))
     );
 }
 
