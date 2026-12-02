@@ -4,6 +4,7 @@
 
 pub mod book;
 pub mod error;
+pub mod everef;
 pub mod fuzzwork;
 pub mod history;
 pub mod http;

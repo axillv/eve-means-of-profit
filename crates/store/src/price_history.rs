@@ -260,7 +260,7 @@ fn write_history_day(
     day: &HistoryDay,
 ) -> Result<()> {
     conn.execute(
-        "INSERT INTO market_history (type_id, region, day, average, highest, lowest, volume, orders) \
+        "INSERT OR REPLACE INTO market_history (type_id, region, day, average, highest, lowest, volume, orders) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             i64::from(type_id),
@@ -692,6 +692,30 @@ impl Store {
         }
         tx.commit()?;
         Ok(rows_written)
+    }
+
+    /// Saves one day's sales history rows, replacing any row with the same type, region and day.
+    /// Other days and regions stay. Returns the rows written.
+    pub fn add_day_history(&mut self, region: u32, rows: &[(TypeId, HistoryDay)]) -> Result<u64> {
+        let tx = self.conn.transaction()?;
+        let mut written: u64 = 0;
+        for (type_id, day) in rows {
+            write_history_day(&tx, *type_id, region, day)?;
+            written = written.checked_add(1).ok_or(StoreError::TooLarge)?;
+        }
+        tx.commit()?;
+        Ok(written)
+    }
+
+    /// Drops every saved day before `before_day`, in all regions. Returns the rows removed.
+    pub fn prune_day_history(&mut self, before_day: i64) -> Result<u64> {
+        let tx = self.conn.transaction()?;
+        let removed = tx.execute(
+            "DELETE FROM market_history WHERE day < ?1",
+            params![before_day],
+        )?;
+        tx.commit()?;
+        u64::try_from(removed).ok().ok_or(StoreError::TooLarge)
     }
 
     /// One type's saved sales history in one region, oldest day first.
@@ -1648,5 +1672,98 @@ mod tests {
             panic!("expected BadData, got {err:?}");
         };
         assert!(what.contains("average"), "{what}");
+    }
+
+    #[test]
+    fn adding_a_day_keeps_other_days_and_regions() {
+        let (_dir, _path, mut store) = open_temp();
+        store
+            .save_day_history(34, FORGE_REGION, &[history_day(20_484, 100_000, 30)])
+            .expect("forge old");
+        store
+            .save_day_history(34, DOMAIN_REGION, &[history_day(20_484, 50_000, 30)])
+            .expect("domain old");
+        store
+            .save_day_history(35, FORGE_REGION, &[history_day(20_484, 70_000, 30)])
+            .expect("other type");
+
+        assert_eq!(
+            store
+                .add_day_history(FORGE_REGION, &[(34, history_day(20_485, 200_000, 60))])
+                .expect("add"),
+            1
+        );
+
+        let forge = store.day_history(34, FORGE_REGION).expect("forge days");
+        assert_eq!(forge.len(), 2);
+        assert_eq!(forge[0].day, 20_484);
+        assert_eq!(forge[0].average, Money::from_ten_thousandths(100_000));
+        assert_eq!(forge[1].day, 20_485);
+        assert_eq!(forge[1].average, Money::from_ten_thousandths(200_000));
+        assert_eq!(forge[1].volume, 60);
+        let domain = store.day_history(34, DOMAIN_REGION).expect("domain days");
+        assert_eq!(domain.len(), 1);
+        assert_eq!(domain[0].average, Money::from_ten_thousandths(50_000));
+        let other = store.day_history(35, FORGE_REGION).expect("other days");
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].average, Money::from_ten_thousandths(70_000));
+    }
+
+    #[test]
+    fn adding_the_same_day_again_replaces_its_values() {
+        let (_dir, _path, mut store) = open_temp();
+        assert_eq!(
+            store
+                .add_day_history(FORGE_REGION, &[(34, history_day(20_485, 100_000, 30))])
+                .expect("first"),
+            1
+        );
+        assert_eq!(
+            store
+                .add_day_history(FORGE_REGION, &[(34, history_day(20_485, 200_000, 60))])
+                .expect("replace"),
+            1
+        );
+
+        let days = store.day_history(34, FORGE_REGION).expect("days");
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0].day, 20_485);
+        assert_eq!(days[0].average, Money::from_ten_thousandths(200_000));
+        assert_eq!(days[0].volume, 60);
+    }
+
+    #[test]
+    fn pruning_removes_only_days_before_the_cut_and_counts_them() {
+        let (_dir, _path, mut store) = open_temp();
+        store
+            .add_day_history(
+                FORGE_REGION,
+                &[
+                    (34, history_day(20_483, 100_000, 30)),
+                    (34, history_day(20_484, 100_000, 30)),
+                    (34, history_day(20_485, 100_000, 30)),
+                ],
+            )
+            .expect("forge");
+        store
+            .add_day_history(
+                DOMAIN_REGION,
+                &[
+                    (34, history_day(20_483, 100_000, 30)),
+                    (35, history_day(20_485, 100_000, 30)),
+                ],
+            )
+            .expect("domain");
+
+        assert_eq!(store.prune_day_history(20_485).expect("prune"), 3);
+
+        let forge = store.day_history(34, FORGE_REGION).expect("forge days");
+        assert_eq!(forge.len(), 1);
+        assert_eq!(forge[0].day, 20_485);
+        let domain_34 = store.day_history(34, DOMAIN_REGION).expect("domain 34");
+        assert!(domain_34.is_empty());
+        let domain_35 = store.day_history(35, DOMAIN_REGION).expect("domain 35");
+        assert_eq!(domain_35.len(), 1);
+        assert_eq!(domain_35[0].day, 20_485);
     }
 }

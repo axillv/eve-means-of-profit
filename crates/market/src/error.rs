@@ -21,9 +21,11 @@ pub enum MarketError {
     BadHeader { name: &'static str, value: String },
     /// A price times a quantity does not fit the supported range.
     Overflow,
-    /// The Fuzzwork file is not gzip, or its text is not UTF-8.
+    /// A compressed file is not gzip, or its text is not UTF-8.
     Gzip(String),
-    /// A row of the Fuzzwork file is unreadable; `line` counts from 1 with the header as line 1.
+    /// A bzip2 archive is unreadable.
+    Bzip2(String),
+    /// A row of a downloaded file is unreadable; `line` counts from 1 with the header as line 1.
     BadRow { line: usize, text: String },
     /// A download, or the file it holds once unzipped, is larger than the limit.
     TooLarge,
@@ -56,11 +58,12 @@ impl fmt::Display for MarketError {
                 f,
                 "the price times the quantity does not fit the supported range"
             ),
-            Self::Gzip(reason) => write!(f, "Fuzzwork sent a file that cannot be read: {reason}"),
+            Self::Gzip(reason) => write!(f, "a gzip file cannot be read: {reason}"),
+            Self::Bzip2(reason) => write!(f, "a bzip2 archive cannot be read: {reason}"),
             Self::BadRow { line, text } => {
-                write!(f, "Fuzzwork row {line} is unreadable: {text:?}")
+                write!(f, "row {line} is unreadable: {text:?}")
             }
-            Self::TooLarge => write!(f, "Fuzzwork sent more data than the limit"),
+            Self::TooLarge => write!(f, "a download is larger than the limit"),
             Self::SummaryRule => write!(
                 f,
                 "the summary price rule needs the summary file, not the order list"

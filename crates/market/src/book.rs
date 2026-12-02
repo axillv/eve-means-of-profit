@@ -225,6 +225,7 @@ fn order_error(route: &str, error: MarketError) -> EsiError {
         | MarketError::BadHeader { .. }
         | MarketError::Overflow
         | MarketError::Gzip(_)
+        | MarketError::Bzip2(_)
         | MarketError::BadRow { .. }
         | MarketError::TooLarge
         | MarketError::SummaryRule => EsiError::BadData {

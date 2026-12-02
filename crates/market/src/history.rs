@@ -100,7 +100,7 @@ fn price(number: &serde_json::Number, field: &str) -> Result<Money, MarketError>
 }
 
 /// A date written `YYYY-MM-DD` as whole days from 1970-01-01.
-fn parse_date(text: &str) -> Option<i64> {
+pub(crate) fn parse_date(text: &str) -> Option<i64> {
     let mut parts = text.split('-');
     let year = parts.next()?;
     let month = parts.next()?;
