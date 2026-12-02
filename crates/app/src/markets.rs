@@ -53,7 +53,9 @@ pub fn header_age(age: i64, limit: i64) -> (String, bool) {
 /// The age line beside the title. Before the first update only the prices' absence is said.
 fn header_sub(ctx: &Context, books: &[Book], style: Style, now: i64) -> WidgetText {
     let Some(at) = update::prices_at(ctx) else {
-        return WidgetText::from("Prices not loaded yet");
+        return RichText::new("Prices not loaded yet")
+            .color(style.mute)
+            .into();
     };
     // Saturating is meant: a publish time after `now` (clock skew) floors to "just now" below,
     // and a clock before 1970 is not a case the app runs in.

@@ -14,9 +14,7 @@ use mop_esi::http::Http;
 use mop_esi::layer::Layer;
 use mop_market::book::{self, StationRef};
 use mop_market::error::MarketError;
-use mop_market::fuzzwork::{
-    BytesHttp, BytesResponse, FuzzworkMarket, Refresh, Side, Stat, SummaryRow,
-};
+use mop_market::fuzzwork::{BytesHttp, BytesResponse, FuzzworkMarket, Side, Stat, SummaryRow};
 use mop_market::history::{self, History};
 use mop_sde::map::StarMap;
 use mop_sde::{RouteKind, Sde};
