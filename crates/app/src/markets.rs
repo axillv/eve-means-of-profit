@@ -28,6 +28,7 @@ use crate::table::{self, Table};
 use crate::theme::{SEMIBOLD, Style};
 
 pub mod books;
+pub mod menu;
 pub mod update;
 
 use books::{Book, Resolved};
@@ -142,7 +143,8 @@ pub fn show(ui: &mut Ui, cx: &mut Shared) {
             }
         },
     );
-    setup_strip(ui, cx, &books, &resolved, rows.len(), &names);
+    let chips = setup_strip(ui, cx, &books, &resolved, rows.len(), &names);
+    menu::show(ui, cx, &books, &inputs, &chips);
     ui.add_space(style.sizes.sheet_gap - 8.0);
     routes(
         ui,
@@ -169,19 +171,19 @@ struct Names<'a> {
 /// The route, its result and the eight settings in one full-width strip.
 fn setup_strip(
     ui: &mut Ui,
-    cx: &Shared,
+    cx: &mut Shared,
     books: &[Book],
     resolved: &Resolved,
     count: usize,
     names: &Names<'_>,
-) {
+) -> Vec<(menu::Chip, Rect)> {
     let style = cx.style;
     kit::sheet_body(ui, &style, vec2(14.0, 10.0), |ui| {
         let jumps = books::route_jumps(ui, &resolved.setup, cx);
         route_title(ui, &style, jumps, names, books, count);
         ui.add_space(9.0);
-        setting_chips(ui, &style, resolved, names);
-    });
+        setting_chips(ui, &style, cx, resolved, names)
+    })
 }
 
 /// The route's name, its jumps and the count of profitable rows, on one line.
@@ -227,10 +229,19 @@ fn route_title(
 }
 
 /// The eight settings, wrapped with six point gaps. A chip still holding its default says `assumed`.
-fn setting_chips(ui: &mut Ui, style: &Style, resolved: &Resolved, names: &Names<'_>) {
+/// The returned rects place the one popup under the chip that opened it.
+fn setting_chips(
+    ui: &mut Ui,
+    style: &Style,
+    cx: &mut Shared,
+    resolved: &Resolved,
+    names: &Names<'_>,
+) -> Vec<(menu::Chip, Rect)> {
+    use menu::Chip;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         let setup = &resolved.setup;
+        let open = menu::open(ui.ctx());
         let defaults = TradeRouteSetup::default();
         // A saved cargo outside the range we can draw gets a dash, never a plausible zero.
         let m3 = setup
@@ -254,26 +265,31 @@ fn setting_chips(ui: &mut Ui, style: &Style, resolved: &Resolved, names: &Names<
         };
         let chips = [
             (
-                "From",
+                Chip::From,
                 names.from,
                 setup.from_station == defaults.from_station,
                 Some(names.from_full),
             ),
             (
-                "To",
+                Chip::To,
                 names.to,
                 setup.to_station == defaults.to_station,
                 Some(names.to_full),
             ),
-            ("Cargo", cargo.as_str(), setup.cargo == defaults.cargo, None),
             (
-                "Budget",
+                Chip::Cargo,
+                cargo.as_str(),
+                setup.cargo == defaults.cargo,
+                None,
+            ),
+            (
+                Chip::Budget,
                 budget.as_str(),
                 setup.budget == defaults.budget,
                 None,
             ),
             (
-                "Sell",
+                Chip::Sell,
                 match setup.sell_mode {
                     SellMode::BuyOrders => "into buy orders",
                     SellMode::SellOrder => "list and wait",
@@ -282,33 +298,42 @@ fn setting_chips(ui: &mut Ui, style: &Style, resolved: &Resolved, names: &Names<
                 None,
             ),
             (
-                "Margin",
+                Chip::Margin,
                 margin.as_str(),
                 setup.min_margin == defaults.min_margin,
                 None,
             ),
             (
-                "Taxes",
+                Chip::Taxes,
                 taxes.as_str(),
                 resolved.fees == FeeSettings::default(),
                 None,
             ),
             (
-                "Freight",
+                Chip::Freight,
                 resolved.freight_name().unwrap_or("I fly it myself"),
                 setup.service == defaults.service,
                 None,
             ),
         ];
-        for (label, value, assumed, hover) in chips {
-            let response = kit::setting_chip(ui, style, label, value, assumed);
+        let mut rects = Vec::with_capacity(chips.len());
+        for (chip, value, assumed, hover) in chips {
+            let response =
+                kit::setting_chip(ui, style, chip.label(), value, assumed, open == Some(chip));
+            let rect = response.rect;
+            if response.clicked() {
+                menu::toggle(ui.ctx(), cx, chip);
+            }
             if let Some(full) = hover
                 && full != value
             {
                 response.on_hover_text(full);
             }
+            rects.push((chip, rect));
         }
-    });
+        rects
+    })
+    .inner
 }
 
 /// The results table above a footer that fills one hold, or the one line that says what will fill it.
@@ -538,7 +563,7 @@ fn fill_job(fill: &HoldFill, style: &Style, chargeable: bool) -> LayoutJob {
 }
 
 /// Millions of ISK with two decimals, a minus for a loss and no plus for a gain.
-fn millions(amount: Money) -> String {
+pub(super) fn millions(amount: Money) -> String {
     const PER_MILLION: i128 = 10_000_000_000;
     let sign = if amount < Money::ZERO { "-" } else { "" };
     let magnitude = i128::from(amount.ten_thousandths())
@@ -612,7 +637,7 @@ fn columns(from: &str, to: &str) -> [TableColumn; 7] {
 
 /// The short station name: the part before the first dash, bracketed parts dropped. A moon station
 /// uses arabic numbers, as `Jita IV - Moon 4 - …` becomes `Jita 4-4`.
-fn short_station(name: &str) -> String {
+pub(super) fn short_station(name: &str) -> String {
     let unbracketed = without_brackets(name);
     let words: Vec<&str> = unbracketed.split_whitespace().collect();
     let plain = words.join(" ");

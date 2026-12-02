@@ -5,7 +5,7 @@
 mod facilities;
 mod fees;
 mod fields;
-mod freight;
+pub(crate) mod freight;
 pub mod history;
 mod invention;
 mod price_rule;

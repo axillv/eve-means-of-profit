@@ -130,6 +130,32 @@ pub(super) fn book_of(
     }
 }
 
+/// Drops the held books and marks the saved ones loaded, so a station change stays empty until the
+/// player asks for new prices. Also drops the cached setup and route jumps for the old station.
+pub(super) fn clear(ctx: &Context) {
+    ctx.data_mut(|data| {
+        data.remove_temp::<Vec<Book>>(books_key());
+        data.insert_temp(loaded_key(), true);
+        if let Some(mut cached) = data.get_temp::<Cached>(setup_key()) {
+            cached.failed = false;
+            cached.read_at = f64::MIN;
+            data.insert_temp(setup_key(), cached);
+        }
+        data.remove_temp::<CachedJumps>(jumps_key());
+    });
+}
+
+/// Reads the store again on the next frame, so a saved setup change shows at once.
+pub(super) fn clear_cache(ctx: &Context) {
+    ctx.data_mut(|data| {
+        if let Some(mut cached) = data.get_temp::<Cached>(setup_key()) {
+            cached.failed = false;
+            cached.read_at = f64::MIN;
+            data.insert_temp(setup_key(), cached);
+        }
+    });
+}
+
 fn loaded_key() -> Id {
     Id::new("markets saved books loaded")
 }
@@ -426,7 +452,7 @@ fn jumps_key() -> Id {
 
 const JUMPS_KEPT_SECS: f64 = 1.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct CachedJumps {
     at: f64,
     from: i64,

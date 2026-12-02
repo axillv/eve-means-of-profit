@@ -195,6 +195,7 @@ pub fn setting_chip(
     label: &str,
     value: &str,
     assumed: bool,
+    open: bool,
 ) -> Response {
     let font = FontId::proportional(13.0);
     let label_galley = text_galley(ui, label, style.mute, font.clone(), false);
@@ -206,21 +207,29 @@ pub fn setting_chip(
     if let Some(galley) = &assumed_galley {
         width += gap + galley.size().x;
     }
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
-    // An assumed chip has no solid outline: the dash would sit under it and disappear.
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
+    // An assumed chip has no solid outline: the dash would sit under it and disappear. The open
+    // chip keeps its dash but changes its fill and outline, so the dash stays readable.
+    let outline = if open {
+        style.accent
+    } else if assumed {
+        style.stale
+    } else {
+        style.line
+    };
     ui.painter().rect(
         rect,
         CornerRadius::same(3),
-        style.bg,
-        if assumed {
+        if open { style.row } else { style.bg },
+        if assumed && !open {
             Stroke::NONE
         } else {
-            Stroke::new(1.0, style.line)
+            Stroke::new(1.0, outline)
         },
         StrokeKind::Inside,
     );
     if assumed {
-        let stroke = Stroke::new(1.0, style.stale);
+        let stroke = Stroke::new(1.0, if open { style.accent } else { style.stale });
         for shape in Shape::dashed_line(&round_path(rect, 3.0), stroke, 3.0, 2.0) {
             ui.painter().add(shape);
         }
@@ -499,7 +508,7 @@ mod tests {
             .with_size(vec2(400.0, 200.0))
             .build_ui(move |ui| {
                 style.apply(ui.ctx());
-                setting_chip(ui, &style, "From", "Jita 4-4", assumed);
+                setting_chip(ui, &style, "From", "Jita 4-4", assumed, false);
             })
     }
 

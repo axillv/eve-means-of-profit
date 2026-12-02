@@ -39,6 +39,12 @@ pub fn show(ui: &mut Ui, style: &Style, why: &str, what: &str, fill: Option<Fill
     clicked
 }
 
+/// Asks the rail to show `page` on the next frame, without an empty panel's button.
+pub fn request(ctx: &egui::Context, page: Page) {
+    ctx.data_mut(|data| data.insert_temp(pending(), Some(page)));
+    ctx.request_repaint();
+}
+
 /// Removes and returns the page a click on a fill asked for, if any.
 pub fn take(ctx: &egui::Context) -> Option<Page> {
     ctx.data_mut(|data| data.remove_temp(pending())).flatten()

@@ -4,7 +4,9 @@ use std::sync::PoisonError;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 
+use egui::Key;
 use eve_means_of_profit::markets::books::Book;
+use eve_means_of_profit::markets::menu;
 use eve_means_of_profit::markets::{BOOK_LIMIT_SECS, PRICE_LIMIT_SECS, books, header_age, update};
 use flate2::{Compression, write::GzEncoder};
 use mop_core::freight::RateCard;
@@ -26,6 +28,10 @@ const FORGE_REGION: u32 = 10_000_002;
 const DOMAIN_REGION: u32 = 10_000_043;
 const JITA_4_4: &str = "Jita IV - Moon 4 - Caldari Navy Assembly Plant";
 const AMARR_VIII: &str = "Amarr VIII (FromOris) - Emperor Family Academy";
+const DODIXIE_IX: &str = "Dodixie IX - Moon 20 - Federation Navy Assembly Plant";
+const DODIXIE_VIII: &str = "Dodixie VIII - Moon 3 - Roden Shipyards Factory";
+const DODIXIE_I: &str = "Dodixie I - Moon 1 - Duvolle Laboratories Factory";
+const DODIXIE_IX_ID: i64 = 60_001_216;
 
 /// The test game data names Jita; name the run's other station in the imported database too.
 pub(super) fn env_with_amarr() -> Env {
@@ -53,6 +59,42 @@ pub(super) fn env_with_amarr() -> Env {
         params![60008494_i64, AMARR_VIII, 30_002_187_i64],
     )
     .expect("the station is named");
+    drop(db);
+    env
+}
+
+/// Names three Dodixie stations in the imported game data, as the Amarr helper names its station.
+fn env_with_dodixie() -> Env {
+    let env = env_with_amarr();
+    let db = Connection::open(env.data.join("sde.sqlite")).expect("the game data opens");
+    db.execute(
+        "INSERT INTO regions (region_id, name) VALUES (?1, ?2)",
+        params![10_000_032_i64, "Sinq Laison"],
+    )
+    .expect("the region is named");
+    db.execute(
+        "INSERT INTO systems (system_id, name, name_lower, region_id, security_millionths)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            30_002_659_i64,
+            "Dodixie",
+            "dodixie",
+            10_000_032_i64,
+            1_000_000_i32
+        ],
+    )
+    .expect("the system is named");
+    for (id, name) in [
+        (DODIXIE_IX_ID, DODIXIE_IX),
+        (60_001_214_i64, DODIXIE_VIII),
+        (60_001_212_i64, DODIXIE_I),
+    ] {
+        db.execute(
+            "INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, ?3)",
+            params![id, name, 30_002_659_i64],
+        )
+        .expect("the station is named");
+    }
     drop(db);
     env
 }
@@ -128,6 +170,56 @@ fn page_with_books(env: &Env) -> Harness<'static, App> {
     books::seed(&harness.ctx, &example_books());
     harness.run_steps(2);
     harness
+}
+
+fn label_has(harness: &Harness<'_, App>, part: &str) -> bool {
+    harness.query_all_by_label_contains(part).next().is_some()
+}
+
+fn footer_text(harness: &Harness<'_, App>) -> String {
+    harness
+        .query_all_by_label_contains("Fill the hold from the top")
+        .next()
+        .and_then(|node| node.accesskit_node().label().or_else(|| node.value()))
+        .unwrap_or_default()
+}
+
+fn click_chip(harness: &mut Harness<'_, App>, label: &str) {
+    crate::ui::click(harness, label);
+}
+
+fn type_field(harness: &mut Harness<'_, App>, label: &str, text: &str) {
+    let field = harness.get_by_label(label);
+    field.click();
+    harness.run_steps(2);
+    harness.get_by_label(label).type_text(text);
+    harness.run_steps(2);
+}
+
+fn press_enter(harness: &mut Harness<'_, App>) {
+    harness.key_press(Key::Enter);
+    harness.run_steps(2);
+}
+
+/// Crops the rendered frame to the open menu, so the picture shows only the popup.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a positive menu rect in points maps to a pixel crop in a small harness"
+)]
+fn menu_picture(harness: &mut Harness<'_, App>, name: &str) {
+    crate::ui::no_images(harness);
+    harness.remove_cursor();
+    harness.run();
+    let rect = menu::rect(&harness.ctx).expect("the menu is open");
+    let scale = harness.ctx.pixels_per_point();
+    let x = (rect.min.x * scale).round() as u32;
+    let y = (rect.min.y * scale).round() as u32;
+    let width = (rect.width() * scale).round() as u32;
+    let height = (rect.height() * scale).round() as u32;
+    let mut frame = harness.render().expect("a rendered frame");
+    let cropped = image::imageops::crop(&mut frame, x, y, width, height).to_image();
+    egui_kittest::image_snapshot(&cropped, name);
 }
 
 /// A page listing one item, with the saved broker fee when one was given.
@@ -966,4 +1058,251 @@ fn a_store_error_shows_one_notice_and_keeps_the_rows() {
         None,
         "the price time was not saved either"
     );
+}
+
+#[test]
+fn a_cargo_preset_saves_and_reads_back() {
+    let env = env_with_amarr();
+    let mut harness = page_with_books(&env);
+    books::seed(
+        &harness.ctx,
+        &[book(
+            TRITANIUM,
+            vec![order("4.60", 6_500_000)],
+            vec![order("5.05", 6_500_000)],
+        )],
+    );
+    harness.run_steps(2);
+    assert!(footer_text(&harness).contains("62,500 m³"));
+
+    click_chip(&mut harness, "Cargo");
+    crate::ui::click(&mut harness, "12,500 m³");
+    harness.run_steps(2);
+    assert_eq!(
+        harness.query_all_by_label("assumed").count(),
+        7,
+        "the cargo chip is no longer assumed"
+    );
+    assert!(
+        footer_text(&harness).contains("12,500 m³"),
+        "the hold refits"
+    );
+    let setup = harness
+        .state_mut()
+        .shared_mut()
+        .store
+        .trade_route_setup("Main run")
+        .expect("a saved setup");
+    assert_eq!(setup.cargo.ten_thousandths(), 125_000_000);
+
+    drop(harness);
+    let mut fresh = rail::markets_harness(&env);
+    loaded(&mut fresh);
+    rail(&mut fresh, "Markets");
+    assert!(shown(&fresh, "12,500 m³"), "a fresh context reads it back");
+    assert_eq!(fresh.query_all_by_label("assumed").count(), 7);
+}
+
+#[test]
+fn a_courier_card_charges_the_filled_hold() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    let route = {
+        let store = &mut harness.state_mut().shared_mut().store;
+        let route = store.add_route(30_000_142, 30_002_187).expect("a route");
+        let service = store
+            .add_service(
+                route,
+                "Courier",
+                &RateCard::default(),
+                RouteKind::Shortest,
+                Some(11),
+            )
+            .expect("a service");
+        store
+            .save_trade_route_setup(
+                "Main run",
+                &TradeRouteSetup {
+                    service: Some(service),
+                    ..TradeRouteSetup::default()
+                },
+            )
+            .expect("the setup is saved");
+        route
+    };
+    rail(&mut harness, "Markets");
+    books::seed(
+        &harness.ctx,
+        &[book(
+            TRITANIUM,
+            vec![order("49.1024", 6_250_000)],
+            vec![order("60.00", 6_250_000)],
+        )],
+    );
+    harness.run_steps(2);
+
+    click_chip(&mut harness, "Freight");
+    type_field(&mut harness, "Per m³", "300.00");
+    press_enter(&mut harness);
+    type_field(&mut harness, "Collateral", "1.0");
+    press_enter(&mut harness);
+    type_field(&mut harness, "Minimum", "5,000,000.00");
+    press_enter(&mut harness);
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+
+    assert!(footer_text(&harness).contains("freight 21.82 M"));
+    click_chip(&mut harness, "Freight");
+    assert!(
+        label_has(
+            &harness,
+            "18,750,000.00 + 1% of 306.89 M = 21,818,900.00 ISK"
+        ),
+        "the menu line quotes the whole hold"
+    );
+
+    crate::ui::click(&mut harness, "I fly it myself");
+    harness.run_steps(2);
+    assert!(shown(&harness, "I fly it myself"));
+    let store = &mut harness.state_mut().shared_mut().store;
+    assert_eq!(
+        store
+            .trade_route_setup("Main run")
+            .expect("a setup")
+            .service,
+        None
+    );
+    let services = store.services(route).expect("the services are kept");
+    assert_eq!(services.len(), 1);
+    assert_eq!(
+        services[0].card.per_m3,
+        Some(Money::parse_isk("300.00").expect("the rate"))
+    );
+    assert_eq!(services[0].jumps_override, Some(11));
+}
+
+#[test]
+fn an_invalid_cargo_field_saves_nothing() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    rail(&mut harness, "Markets");
+
+    click_chip(&mut harness, "Cargo");
+    type_field(&mut harness, "Other", "0");
+    press_enter(&mut harness);
+    let message = "Cargo must be more than 0 m³.";
+    assert!(shown(&harness, message), "the error is shown");
+    let areas: Vec<_> = harness
+        .query_all_by_label(message)
+        .map(|node| node.rect())
+        .collect();
+    assert!(
+        areas
+            .iter()
+            .any(|area| crate::ui::coloured(&mut harness, *area)),
+        "the error is drawn in red: {areas:?}"
+    );
+    assert_eq!(
+        notices(&mut harness)
+            .iter()
+            .filter(|text| *text == message)
+            .count(),
+        1,
+        "one notice for the change"
+    );
+    assert_eq!(
+        harness
+            .state_mut()
+            .shared_mut()
+            .store
+            .trade_route_setup("Main run")
+            .expect("a setup")
+            .cargo,
+        TradeRouteSetup::default().cargo
+    );
+}
+
+#[test]
+fn picking_another_to_station_drops_the_books() {
+    let env = env_with_dodixie();
+    let mut harness = page_with_books(&env);
+    assert!(!books::held(&harness.ctx).is_empty());
+
+    click_chip(&mut harness, "To");
+    type_field(&mut harness, "Station name", "Dodixie");
+    crate::ui::click(&mut harness, DODIXIE_IX);
+    harness.run_steps(2);
+
+    assert!(
+        books::held(&harness.ctx).is_empty(),
+        "the old books are gone"
+    );
+    assert!(label_has(&harness, "Prices are not loaded yet."));
+    assert_eq!(
+        harness
+            .state_mut()
+            .shared_mut()
+            .store
+            .trade_route_setup("Main run")
+            .expect("a setup")
+            .to_station,
+        DODIXIE_IX_ID
+    );
+}
+
+#[test]
+fn a_cargo_menu_matches_its_picture() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    rail(&mut harness, "Markets");
+    click_chip(&mut harness, "Cargo");
+    harness.run_steps(2);
+    menu_picture(&mut harness, "markets-cargo-menu");
+}
+
+#[test]
+fn a_freight_menu_matches_its_picture() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    {
+        let store = &mut harness.state_mut().shared_mut().store;
+        let route = store.add_route(30_000_142, 30_002_187).expect("a route");
+        let card = RateCard {
+            per_m3: Some(Money::parse_isk("300.00").expect("a rate")),
+            collateral: Some(Rate::from_ppm(10_000)),
+            minimum: Some(Money::from_ten_thousandths(50_000_000_000)),
+            ..RateCard::default()
+        };
+        let service = store
+            .add_service(route, "Courier", &card, RouteKind::Shortest, Some(11))
+            .expect("a service");
+        store
+            .save_trade_route_setup(
+                "Main run",
+                &TradeRouteSetup {
+                    service: Some(service),
+                    ..TradeRouteSetup::default()
+                },
+            )
+            .expect("the setup is saved");
+    }
+    rail(&mut harness, "Markets");
+    click_chip(&mut harness, "Freight");
+    harness.run_steps(2);
+    menu_picture(&mut harness, "markets-freight-menu");
+}
+
+#[test]
+fn a_station_search_menu_matches_its_picture() {
+    let env = env_with_dodixie();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    rail(&mut harness, "Markets");
+    click_chip(&mut harness, "To");
+    type_field(&mut harness, "Station name", "Dodixie");
+    menu_picture(&mut harness, "markets-station-search");
 }
