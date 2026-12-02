@@ -315,14 +315,8 @@ impl Job {
             .min();
         let note = [from, to]
             .into_iter()
-            .find_map(|refresh| match refresh {
-                Refresh::TooSoon { next_at } => Some(
-                    too_soon_notice(true, &refresh, published, self.now).unwrap_or_else(|| {
-                        format!("Prices will refresh in {}.", short_age(next_at - self.now))
-                    }),
-                ),
-                Refresh::Downloaded | Refresh::NotModified => None,
-            })
+            // Only a too-soon answer gives a note; a download or an unchanged file says nothing.
+            .find_map(|refresh| too_soon_notice(true, &refresh, published, self.now))
             .map(Notice::info);
         let sell = rows_of(held.from.rows(), Side::Sell);
         let buy = rows_of(held.to.rows(), Side::Buy);
@@ -480,14 +474,4 @@ fn failure(text: String) -> Answer {
 /// Gate jumps between two systems on the shortest route, when the map knows both.
 fn jumps(star: &StarMap, from: u32, to: u32) -> Option<u32> {
     star.jumps(from, to, RouteKind::Shortest).ok().flatten()
-}
-
-/// A short age for the rare case where the too-soon note has no publish time to work from.
-fn short_age(seconds: i64) -> String {
-    let seconds = seconds.max(0);
-    if seconds < 60 {
-        format!("{seconds}s")
-    } else {
-        format!("{}m", seconds / 60)
-    }
 }

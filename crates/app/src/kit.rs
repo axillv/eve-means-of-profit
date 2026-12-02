@@ -299,7 +299,8 @@ pub fn page<R>(ui: &mut Ui, style: &Style, add: impl FnOnce(&mut Ui) -> R) -> R 
 pub struct Header<'a> {
     /// The page title.
     pub title: &'a str,
-    /// The grey line beside the title, e.g. when the page was refreshed.
+    /// The line beside the title, e.g. when the page was refreshed. Plain text gets the default
+    /// label colour; a page that wants grey or amber parts passes its own colours.
     pub sub: Option<WidgetText>,
 }
 
@@ -696,7 +697,11 @@ mod tests {
                     &style,
                     Header {
                         title: "Today",
-                        sub: Some("Refreshed 18:30 EVE time, 12 min ago".into()),
+                        sub: Some(
+                            RichText::new("Refreshed 18:30 EVE time, 12 min ago")
+                                .color(style.mute)
+                                .into(),
+                        ),
                     },
                     |ui| {
                         add_button(ui, &style, "Refresh all", ButtonKind::Act);

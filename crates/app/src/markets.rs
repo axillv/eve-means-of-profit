@@ -55,6 +55,8 @@ fn header_sub(ctx: &Context, books: &[Book], style: Style, now: i64) -> WidgetTe
     let Some(at) = update::prices_at(ctx) else {
         return WidgetText::from("Prices not loaded yet");
     };
+    // Saturating is meant: a publish time after `now` (clock skew) floors to "just now" below,
+    // and a clock before 1970 is not a case the app runs in.
     let (prices, stale_prices) = header_age(now.saturating_sub(at), PRICE_LIMIT_SECS);
     let mut job = LayoutJob::default();
     let format = |stale: bool| TextFormat {
@@ -65,6 +67,7 @@ fn header_sub(ctx: &Context, books: &[Book], style: Style, now: i64) -> WidgetTe
     job.append("Prices ", 0.0, format(false));
     job.append(&prices, 0.0, format(stale_prices));
     if let Some(fetched) = books.iter().map(|book| book.fetched_at).min() {
+        // Saturating is meant, as for the prices above.
         let (order_books, stale_books) = header_age(now.saturating_sub(fetched), BOOK_LIMIT_SECS);
         job.append(" · order books ", 0.0, format(false));
         job.append(&order_books, 0.0, format(stale_books));
