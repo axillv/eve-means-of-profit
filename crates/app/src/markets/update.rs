@@ -15,13 +15,13 @@ use mop_esi::layer::Layer;
 use mop_market::book::{self, StationRef};
 use mop_market::error::MarketError;
 use mop_market::fuzzwork::{BytesHttp, BytesResponse, FuzzworkMarket, Side, Stat, SummaryRow};
-use mop_market::history::{self, History};
+use mop_market::history::{History, HistoryDay};
+use mop_sde::Sde;
 use mop_sde::map::StarMap;
-use mop_sde::{RouteKind, Sde};
 
 use crate::Shared;
 use crate::build::buy_list::too_soon_notice;
-use crate::markets::books::{self, Book, Resolved};
+use crate::markets::books::{self, Book, Resolved, station_ref};
 use crate::status::{Level, Notice};
 
 /// The client the two Fuzzwork markets read through. A local wrapper lets an `Arc` implement the
@@ -73,9 +73,23 @@ impl Markets {
 /// What the worker answers the page with.
 struct Answer {
     books: Vec<Book>,
+    /// The raw answers the books were built from, for saving after the page has drawn them.
+    items: Vec<Fetched>,
+    /// The regions the two books were fetched for. Zero when the job failed before fetching.
+    from_region: u32,
+    to_region: u32,
     prices_at: Option<i64>,
     /// A plain error on failure, an info note when the prices were too recent to download.
     error: Option<Notice>,
+}
+
+/// One item's raw books and sales history, as ESI answered them.
+struct Fetched {
+    type_id: TypeId,
+    fetched_at: i64,
+    sell: Vec<book::Order>,
+    buy: Vec<book::Order>,
+    days: Vec<HistoryDay>,
 }
 
 struct Inner {
@@ -152,6 +166,11 @@ pub fn prices_at(ctx: &Context) -> Option<i64> {
     lock(&handle(ctx).inner).prices_at
 }
 
+/// Puts back the saved price time when the page loads its saved books.
+pub(crate) fn restore_prices_at(ctx: &Context, at: Option<i64>) {
+    lock(&handle(ctx).inner).prices_at = at;
+}
+
 /// Starts one job for the route on screen. A press while one runs does nothing.
 pub(crate) fn start(cx: &mut Shared, ctx: &Context, resolved: &Resolved) {
     let held = handle(ctx);
@@ -213,43 +232,55 @@ fn stopped(held: &Handle, cx: &mut Shared, ctx: &Context, text: &str) {
     ctx.request_repaint();
 }
 
-/// A station as the book code needs it: its id, system and the region its system sits in.
-fn station_ref(sde: &Sde, id: i64) -> Result<StationRef, String> {
-    let station = sde
-        .station(id)
-        .map_err(|error| format!("Could not read the station: {error}"))?
-        .ok_or_else(|| "The route's station is not in the game data.".to_owned())?;
-    let system = sde
-        .system(station.system_id)
-        .map_err(|error| format!("Could not read the system: {error}"))?
-        .ok_or_else(|| "The route's system is not in the game data.".to_owned())?;
-    Ok(StationRef {
-        id: u64::try_from(station.id)
-            .map_err(|_outside| "A station id is outside the supported range.".to_owned())?,
-        system: station.system_id,
-        region: system.region_id,
-    })
-}
-
 /// Takes in the answer, if one arrived, and lets the buttons go.
 pub fn tick(cx: &mut Shared, ctx: &Context) {
     let held = handle(ctx);
     let answers: Vec<Answer> = lock(&held.inner).rx.try_iter().collect();
     for answer in answers {
-        let mut inner = lock(&held.inner);
-        inner.running = false;
         let failed = answer
             .error
             .as_ref()
             .is_some_and(|notice| notice.level == Level::Error);
+        {
+            let mut inner = lock(&held.inner);
+            inner.running = false;
+            if !failed {
+                inner.prices_at = answer.prices_at;
+            }
+        }
         if !failed {
             books::seed(ctx, &answer.books);
-            inner.prices_at = answer.prices_at;
+            if let Err(error) = save(cx, &answer) {
+                cx.notices.push(Notice::error(format!(
+                    "Could not save the market data: {error}"
+                )));
+            }
         }
         if let Some(notice) = answer.error {
             cx.notices.push(notice);
         }
     }
+}
+
+/// Saves the answer's books, sales history and price time. The first store error stops it, so the
+/// rows already written stay and the caller shows one notice.
+fn save(cx: &mut Shared, answer: &Answer) -> Result<(), mop_store::StoreError> {
+    for item in &answer.items {
+        cx.store.save_order_book(
+            answer.from_region,
+            item.type_id,
+            item.fetched_at,
+            &item.sell,
+        )?;
+        cx.store
+            .save_order_book(answer.to_region, item.type_id, item.fetched_at, &item.buy)?;
+        cx.store
+            .save_day_history(item.type_id, answer.to_region, &item.days)?;
+    }
+    if let Some(at) = answer.prices_at {
+        cx.store.set_setting("markets.prices_at", &at.to_string())?;
+    }
+    Ok(())
 }
 
 /// Everything the job needs, snapshotted before it leaves the UI thread.
@@ -394,6 +425,7 @@ impl Job {
             Err(error) => return failure(format!("Could not open the market books: {error}")),
         };
         let mut books = Vec::with_capacity(ranked.len());
+        let mut items = Vec::with_capacity(ranked.len());
         for (type_id, _, volume) in ranked {
             let source = match book::fetch_orders(&mut layer, self.now, from.region, type_id) {
                 Ok(orders) => orders,
@@ -401,15 +433,6 @@ impl Job {
                     return failure(format!("Could not read the source order book: {error}"));
                 }
             };
-            let sell =
-                book::serving_orders(&source.orders, *from, from.region, |a, b| jumps(star, a, b))
-                    .into_iter()
-                    .filter(|order| !order.is_buy)
-                    .map(|order| Order {
-                        price: order.price,
-                        units: order.volume_remain,
-                    })
-                    .collect();
             let destination = match book::fetch_orders(&mut layer, self.now, to.region, type_id) {
                 Ok(orders) => orders,
                 Err(error) => {
@@ -418,34 +441,36 @@ impl Job {
                     ));
                 }
             };
-            let buy = book::serving_orders(&destination.orders, *to, to.region, |a, b| {
-                jumps(star, a, b)
-            })
-            .into_iter()
-            .filter(|order| order.is_buy)
-            .map(|order| Order {
-                price: order.price,
-                units: order.volume_remain,
-            })
-            .collect();
-            let sold = match History::new(to.region).fetch(&mut layer, self.now, type_id) {
-                Ok(days) => history::summarise(&days),
+            let days = match History::new(to.region).fetch(&mut layer, self.now, type_id) {
+                Ok(days) => days,
                 Err(error) => {
                     return failure(format!("Could not read the sales history: {error}"));
                 }
             };
-            books.push(Book {
+            books.push(books::book_of(
+                type_id,
+                self.now,
+                volume,
+                &source.orders,
+                &destination.orders,
+                *from,
+                *to,
+                star,
+                &days,
+            ));
+            items.push(Fetched {
                 type_id,
                 fetched_at: self.now,
-                unit_volume: volume,
-                sold_a_day: sold.as_ref().map(|day| day.units_day),
-                sell,
-                buy,
-                history_at: sold.map(|day| day.last_day),
+                sell: source.orders,
+                buy: destination.orders,
+                days,
             });
         }
         Answer {
             books,
+            items,
+            from_region: from.region,
+            to_region: to.region,
             prices_at,
             error: note,
         }
@@ -464,12 +489,10 @@ fn rows_of<'a>(rows: impl Iterator<Item = (TypeId, Side, &'a SummaryRow)>, side:
 fn failure(text: String) -> Answer {
     Answer {
         books: Vec::new(),
+        items: Vec::new(),
+        from_region: 0,
+        to_region: 0,
         prices_at: None,
         error: Some(Notice::error(text)),
     }
-}
-
-/// Gate jumps between two systems on the shortest route, when the map knows both.
-fn jumps(star: &StarMap, from: u32, to: u32) -> Option<u32> {
-    star.jumps(from, to, RouteKind::Shortest).ok().flatten()
 }

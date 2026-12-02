@@ -91,8 +91,9 @@ const FOOTER_HEIGHT: f32 = 45.0;
 /// Draws the Markets page: its header, the setup strip and the full-width routes sheet.
 pub fn show(ui: &mut Ui, cx: &mut Shared) {
     let style = cx.style;
-    let books = books::books(ui);
     let resolved = books::resolve(ui, cx);
+    books::load_saved(ui, cx, &resolved.setup);
+    let books = books::books(ui);
     let tax = books::sales_rate(&resolved.fees);
     let (rows, icons, inputs) = books::rows(cx, &books, &resolved, tax);
     let setup = &resolved.setup;

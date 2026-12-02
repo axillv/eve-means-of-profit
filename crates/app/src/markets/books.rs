@@ -2,6 +2,8 @@
 //!
 //! No book is fetched here: a caller hands the page the books it has. Until then the table is empty.
 
+use std::collections::BTreeMap;
+
 use egui::{Context, Id, Ui};
 use mop_core::fees::{BrokerFee, npc_broker_rate, sales_tax_rate};
 use mop_core::freight::RateCard;
@@ -10,6 +12,8 @@ use mop_core::money::Rate;
 use mop_core::profit::SellMode;
 use mop_core::trade_route::{self, RouteInput};
 use mop_core::volume::Volume;
+use mop_market::book::{self, StationRef};
+use mop_market::history::{self, HistoryDay};
 use mop_sde::RouteKind;
 use mop_sde::Sde;
 use mop_sde::map::StarMap;
@@ -56,6 +60,188 @@ pub fn held(ctx: &Context) -> Vec<Book> {
 /// The books this frame draws.
 pub(super) fn books(ui: &Ui) -> Vec<Book> {
     held(ui.ctx())
+}
+
+/// A station as the book code needs it: its id, system and the region its system sits in.
+pub(super) fn station_ref(sde: &Sde, id: i64) -> Result<StationRef, String> {
+    let station = sde
+        .station(id)
+        .map_err(|error| format!("Could not read the station: {error}"))?
+        .ok_or_else(|| "The route's station is not in the game data.".to_owned())?;
+    let system = sde
+        .system(station.system_id)
+        .map_err(|error| format!("Could not read the system: {error}"))?
+        .ok_or_else(|| "The route's system is not in the game data.".to_owned())?;
+    Ok(StationRef {
+        id: u64::try_from(station.id)
+            .map_err(|_outside| "A station id is outside the supported range.".to_owned())?,
+        system: station.system_id,
+        region: system.region_id,
+    })
+}
+
+/// Gate jumps between two systems on the shortest route, when the map knows both.
+fn jumps_between(star: &StarMap, from: u32, to: u32) -> Option<u32> {
+    star.jumps(from, to, RouteKind::Shortest).ok().flatten()
+}
+
+/// One item's book as the page draws it, from the two regions' orders and its sales history.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the caller hands the item, its time and volume, both books, both stations and the history"
+)]
+pub(super) fn book_of(
+    type_id: TypeId,
+    fetched_at: i64,
+    unit_volume: Volume,
+    sell: &[book::Order],
+    buy: &[book::Order],
+    from: StationRef,
+    to: StationRef,
+    star: &StarMap,
+    days: &[HistoryDay],
+) -> Book {
+    let sell = book::serving_orders(sell, from, from.region, |a, b| jumps_between(star, a, b))
+        .into_iter()
+        .filter(|order| !order.is_buy)
+        .map(|order| trade_route::Order {
+            price: order.price,
+            units: order.volume_remain,
+        })
+        .collect();
+    let buy = book::serving_orders(buy, to, to.region, |a, b| jumps_between(star, a, b))
+        .into_iter()
+        .filter(|order| order.is_buy)
+        .map(|order| trade_route::Order {
+            price: order.price,
+            units: order.volume_remain,
+        })
+        .collect();
+    let sold = history::summarise(days);
+    Book {
+        type_id,
+        fetched_at,
+        unit_volume,
+        sold_a_day: sold.as_ref().map(|day| day.units_day),
+        sell,
+        buy,
+        history_at: sold.map(|day| day.last_day),
+    }
+}
+
+fn loaded_key() -> Id {
+    Id::new("markets saved books loaded")
+}
+
+fn marked_loaded(ui: &Ui) -> bool {
+    ui.data(|data| data.get_temp::<bool>(loaded_key()))
+        .unwrap_or(false)
+}
+
+fn mark_loaded(ui: &Ui) {
+    ui.data_mut(|data| data.insert_temp(loaded_key(), true));
+}
+
+/// Puts back the saved prices' time, leaving it unset when none was saved or it cannot be read.
+fn restore_prices(ui: &Ui, cx: &Shared) {
+    let at = cx
+        .store
+        .setting("markets.prices_at")
+        .ok()
+        .flatten()
+        .and_then(|text| text.parse::<i64>().ok());
+    crate::markets::update::restore_prices_at(ui.ctx(), at);
+}
+
+/// Loads the books the last run saved, once per run, when this run has none yet.
+pub(super) fn load_saved(ui: &Ui, cx: &mut Shared, setup: &TradeRouteSetup) {
+    if !held(ui.ctx()).is_empty() || marked_loaded(ui) {
+        return;
+    }
+    let Some(sde) = cx.sde.as_ref() else {
+        return;
+    };
+    let prepared = (
+        station_ref(sde, setup.from_station),
+        station_ref(sde, setup.to_station),
+        sde.star_map(),
+    );
+    let (from, to, star) = match prepared {
+        (Ok(from), Ok(to), Ok(star)) => (from, to, star),
+        (Err(text), _, _) | (_, Err(text), _) => {
+            report_error(cx, format!("Could not load the saved market data: {text}"));
+            mark_loaded(ui);
+            return;
+        }
+        (_, _, Err(error)) => {
+            report_error(cx, format!("Could not load the saved market data: {error}"));
+            mark_loaded(ui);
+            return;
+        }
+    };
+    restore_prices(ui, cx);
+    let (from_saved, to_saved) = match (
+        cx.store.order_books(from.region),
+        cx.store.order_books(to.region),
+    ) {
+        (Ok(from_saved), Ok(to_saved)) => (from_saved, to_saved),
+        (Err(error), _) | (_, Err(error)) => {
+            report_error(cx, format!("Could not load the saved market data: {error}"));
+            mark_loaded(ui);
+            return;
+        }
+    };
+    let mut from_by_type = BTreeMap::new();
+    for book in from_saved {
+        from_by_type.insert(book.type_id, book);
+    }
+    let mut pairs: Vec<_> = to_saved
+        .into_iter()
+        .filter_map(|to_book| {
+            from_by_type
+                .remove(&to_book.type_id)
+                .map(|from_book| (from_book, to_book))
+        })
+        .collect();
+    let Some(newest) = pairs.iter().map(|(_, to_book)| to_book.fetched_at).max() else {
+        mark_loaded(ui);
+        return;
+    };
+    pairs.retain(|(_, to_book)| to_book.fetched_at == newest);
+    let mut books = Vec::with_capacity(pairs.len());
+    for (from_book, to_book) in pairs {
+        let volume = {
+            let Some(sde) = cx.sde.as_ref() else { break };
+            let Some(item) = sde.item(to_book.type_id).ok().flatten() else {
+                continue;
+            };
+            item.haul_volume()
+        };
+        let Some(volume) = volume else {
+            continue;
+        };
+        let days = match cx.store.day_history(to_book.type_id, to.region) {
+            Ok(days) => days,
+            Err(error) => {
+                report_error(cx, format!("Could not load the saved market data: {error}"));
+                mark_loaded(ui);
+                return;
+            }
+        };
+        books.push(book_of(
+            to_book.type_id,
+            to_book.fetched_at,
+            volume,
+            &from_book.orders,
+            &to_book.orders,
+            from,
+            to,
+            &star,
+            &days,
+        ));
+    }
+    seed(ui.ctx(), &books);
+    mark_loaded(ui);
 }
 
 /// The service and the jumps it charges for, when the setup picked one.

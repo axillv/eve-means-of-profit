@@ -22,6 +22,8 @@ use rusqlite::{Connection, params};
 
 const TRITANIUM: u32 = 34;
 const PYERITE: u32 = 35;
+const FORGE_REGION: u32 = 10_000_002;
+const DOMAIN_REGION: u32 = 10_000_043;
 const JITA_4_4: &str = "Jita IV - Moon 4 - Caldari Navy Assembly Plant";
 const AMARR_VIII: &str = "Amarr VIII (FromOris) - Emperor Family Academy";
 
@@ -59,6 +61,27 @@ fn order(price: &str, units: u64) -> Order {
     Order {
         price: Money::parse_isk(price).expect("a price"),
         units,
+    }
+}
+
+/// One raw order as ESI and the store keep it, for the saved-book tests.
+fn raw_order(
+    type_id: u32,
+    order_id: u64,
+    location_id: u64,
+    system_id: u32,
+    is_buy: bool,
+    price: &str,
+) -> mop_market::book::Order {
+    mop_market::book::Order {
+        order_id,
+        type_id,
+        location_id,
+        system_id,
+        is_buy,
+        price: Money::parse_isk(price).expect("a price"),
+        volume_remain: 100_000,
+        range: mop_market::book::Range::Station,
     }
 }
 
@@ -467,11 +490,13 @@ impl BytesHttp for Feed {
     }
 }
 
-/// An ESI server that records every book and history request, and can fail one item's book.
+/// An ESI server that records every book and history request, can fail one item's book, and can
+/// write an order id too large for the store into every book.
 #[derive(Clone, Default)]
 struct EsiFeed {
     calls: Arc<Mutex<Vec<String>>>,
     broken: Arc<Mutex<Option<u32>>>,
+    oversized: Arc<Mutex<bool>>,
 }
 
 impl EsiFeed {
@@ -506,14 +531,30 @@ impl Http for EsiFeed {
         }
         let body = if request.url.contains("/history/") {
             r#"[{"average":5.0,"date":"2026-01-01","highest":5.5,"lowest":4.5,"order_count":3,"volume":12000}]"#.to_owned()
-        } else if request.url.contains("10000002") {
-            format!(
-                r#"[{{"order_id":1,"type_id":{type_id},"location_id":60003760,"system_id":30000142,"is_buy_order":false,"price":4.50,"volume_remain":100000,"range":"station"}}]"#
-            )
         } else {
-            format!(
-                r#"[{{"order_id":2,"type_id":{type_id},"location_id":60008494,"system_id":30002187,"is_buy_order":true,"price":5.05,"volume_remain":200000,"range":"station"}},{{"order_id":3,"type_id":{type_id},"location_id":60008495,"system_id":30002187,"is_buy_order":true,"price":6.00,"volume_remain":50000,"range":"station"}}]"#
-            )
+            let oversized = *self
+                .oversized
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let order_id = |small: u64| {
+                if oversized {
+                    9_223_372_036_854_775_808
+                } else {
+                    small
+                }
+            };
+            if request.url.contains("10000002") {
+                let id = order_id(1);
+                format!(
+                    r#"[{{"order_id":{id},"type_id":{type_id},"location_id":60003760,"system_id":30000142,"is_buy_order":false,"price":4.50,"volume_remain":100000,"range":"station"}}]"#
+                )
+            } else {
+                let bid = order_id(2);
+                let other = order_id(3);
+                format!(
+                    r#"[{{"order_id":{bid},"type_id":{type_id},"location_id":60008494,"system_id":30002187,"is_buy_order":true,"price":5.05,"volume_remain":200000,"range":"station"}},{{"order_id":{other},"type_id":{type_id},"location_id":60008495,"system_id":30002187,"is_buy_order":true,"price":6.00,"volume_remain":50000,"range":"station"}}]"#
+                )
+            }
         };
         Ok(HttpResponse {
             status: 200,
@@ -767,5 +808,162 @@ fn a_second_press_within_15_minutes_keeps_prices_and_refreshes_books() {
             .iter()
             .any(|text| text == "Prices are 1m old; next refresh in 14m"),
         "the held prices' age is shown"
+    );
+}
+
+#[test]
+fn a_restart_shows_the_saved_rows_and_older_ages() {
+    let env = env_with_amarr();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let mut harness = update_harness_at(&env, 2, Feed::new(AT_NOW), EsiFeed::default(), &clock);
+    press_update(&mut harness);
+    let held = books::held(&harness.ctx);
+    assert!(
+        held.iter().all(|book| book.fetched_at == NOW),
+        "the update saved its fetch time"
+    );
+    drop(harness);
+
+    let clock = Arc::new(AtomicI64::new(NOW + 600));
+    let feed = Feed::new(AT_NOW);
+    let calls = feed.clone();
+    let esi = EsiFeed::default();
+    let requests = esi.clone();
+    let harness = update_harness_at(&env, 2, feed, esi, &clock);
+
+    let held = books::held(&harness.ctx);
+    assert!(!held.is_empty(), "the saved books load");
+    assert!(
+        held.iter().all(|book| book.fetched_at == NOW),
+        "the loaded books keep the saved fetch time"
+    );
+    assert!(shown(&harness, "Tritanium"), "the saved row is drawn");
+    assert!(
+        shown(&harness, "Prices 10 min old · order books 10 min old"),
+        "the ages are ten minutes older"
+    );
+    assert_eq!(calls.calls(), 0, "the restart asked for no prices");
+    assert!(requests.urls().is_empty(), "the restart asked for no books");
+}
+
+#[test]
+fn a_failed_update_saves_nothing_and_the_saved_books_load() {
+    let env = env_with_amarr();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let esi = EsiFeed::default();
+    let broken = Arc::clone(&esi.broken);
+    let mut harness = update_harness_at(&env, 2, Feed::new(AT_NOW), esi, &clock);
+    press_update(&mut harness);
+    assert!(
+        !books::held(&harness.ctx).is_empty(),
+        "the first update saves"
+    );
+
+    *broken.lock().unwrap_or_else(PoisonError::into_inner) = Some(TRITANIUM);
+    press_update(&mut harness);
+    assert!(
+        notices(&mut harness)
+            .iter()
+            .any(|text| text.starts_with("Could not read the source order book")),
+        "the failed update says what went wrong"
+    );
+    drop(harness);
+
+    let clock = Arc::new(AtomicI64::new(NOW + 120));
+    let harness = update_harness_at(&env, 2, Feed::new(AT_NOW), EsiFeed::default(), &clock);
+    let held = books::held(&harness.ctx);
+    assert_eq!(
+        held.iter().map(|book| book.type_id).collect::<Vec<_>>(),
+        vec![TRITANIUM, PYERITE],
+        "the first update's books load"
+    );
+    assert!(
+        held.iter().all(|book| book.fetched_at == NOW),
+        "the failed update saved nothing"
+    );
+    assert!(shown(&harness, "Tritanium"), "the saved rows are drawn");
+}
+
+#[test]
+fn a_dropped_out_item_from_an_older_job_is_not_loaded() {
+    let env = env_with_amarr();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let mut harness = update_harness_at(&env, 2, Feed::new(AT_NOW), EsiFeed::default(), &clock);
+    press_update(&mut harness);
+    {
+        let store = &mut harness.state_mut().shared_mut().store;
+        store
+            .save_order_book(
+                FORGE_REGION,
+                36,
+                NOW - 60,
+                &[raw_order(36, 10, 60_003_760, 30_000_142, false, "1.00")],
+            )
+            .expect("the older source book");
+        store
+            .save_order_book(
+                DOMAIN_REGION,
+                36,
+                NOW - 60,
+                &[raw_order(36, 11, 60_008_494, 30_002_187, true, "1.05")],
+            )
+            .expect("the older destination book");
+    }
+    drop(harness);
+
+    let clock = Arc::new(AtomicI64::new(NOW + 120));
+    let harness = update_harness_at(&env, 2, Feed::new(AT_NOW), EsiFeed::default(), &clock);
+    let held = books::held(&harness.ctx);
+    assert_eq!(
+        held.iter().map(|book| book.type_id).collect::<Vec<_>>(),
+        vec![TRITANIUM, PYERITE],
+        "only the newest saved time loads"
+    );
+    assert!(
+        held.iter().all(|book| book.fetched_at == NOW),
+        "the older job's book is left out"
+    );
+}
+
+#[test]
+fn a_store_error_shows_one_notice_and_keeps_the_rows() {
+    let env = env_with_amarr();
+    let esi = EsiFeed::default();
+    *esi.oversized.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    let mut harness = update_harness(&env, 2, Feed::new(AT_NOW), esi);
+    press_update(&mut harness);
+
+    assert!(
+        shown(&harness, "Tritanium"),
+        "the new rows stay on the page"
+    );
+    let texts = notices(&mut harness);
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.starts_with("Could not save the market data"))
+            .count(),
+        1,
+        "one save notice: {texts:?}"
+    );
+    let store = &harness.state_mut().shared_mut().store;
+    assert!(
+        store
+            .order_books(FORGE_REGION)
+            .expect("the saved books")
+            .is_empty(),
+        "no source book was saved"
+    );
+    assert!(
+        store
+            .order_books(DOMAIN_REGION)
+            .expect("the saved books")
+            .is_empty(),
+        "no destination book was saved"
+    );
+    assert_eq!(
+        store.setting("markets.prices_at").expect("the setting"),
+        None,
+        "the price time was not saved either"
     );
 }
