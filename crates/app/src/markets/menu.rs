@@ -165,8 +165,8 @@ struct State {
     setup: TradeRouteSetup,
     service: Option<ServiceRow>,
     card: RateCard,
+    saved_card: RateCard,
     texts: Texts,
-    dirty: bool,
 }
 
 impl Default for State {
@@ -181,8 +181,8 @@ impl Default for State {
             setup: TradeRouteSetup::default(),
             service: None,
             card: RateCard::default(),
+            saved_card: RateCard::default(),
             texts: Texts::default(),
-            dirty: false,
         }
     }
 }
@@ -268,7 +268,8 @@ fn fresh(cx: &mut Shared, chip: Chip) -> State {
         setup,
         service,
         texts: Texts::new(&setup, &card),
-        card,
+        card: card.clone(),
+        saved_card: card,
         ..State::default()
     }
 }
@@ -399,7 +400,7 @@ fn save_card(ctx: &Context, cx: &mut Shared, state: &mut State) {
     service.card = state.card.clone();
     state.service = Some(service);
     state.setup.service = Some(id);
-    state.dirty = false;
+    state.saved_card = state.card.clone();
     persist(ctx, cx, state);
 }
 
@@ -480,7 +481,6 @@ fn commit(state: &mut State, ctx: &Context, cx: &mut Shared, field: Field) {
         (field, value) => {
             if assign_card(state, field, value) {
                 clear_error(state, field);
-                state.dirty = true;
             }
         }
     }
@@ -550,7 +550,7 @@ fn close(state: &mut State, ctx: &Context, cx: &mut Shared) {
     for &field in fields {
         commit(state, ctx, cx, field);
     }
-    if chip == Chip::Freight && state.dirty {
+    if chip == Chip::Freight && state.card != state.saved_card {
         save_card(ctx, cx, state);
     }
     state.chip = None;
@@ -914,15 +914,12 @@ fn inline(
         response.request_focus();
         state.focus = None;
     }
-    if response.changed() {
-        state.dirty = true;
-    }
     if (response.has_focus() || response.lost_focus())
         && ui.input(|input| input.key_pressed(Key::Enter))
     {
         let ctx = ui.ctx().clone();
         commit(state, &ctx, cx, field);
-        if state.dirty {
+        if state.card != state.saved_card {
             save_card(&ctx, cx, state);
         }
     }
@@ -975,16 +972,13 @@ fn number_field(
         response.request_focus();
         state.focus = None;
     }
-    if response.changed() {
-        state.dirty = true;
-    }
     // A single-line edit gives up focus on Enter, so the press arrives with `lost_focus`.
     if (response.has_focus() || response.lost_focus())
         && row.input(|input| input.key_pressed(Key::Enter))
     {
         let ctx = row.ctx().clone();
         commit(state, &ctx, cx, field);
-        if is_card_field(field) && state.dirty {
+        if is_card_field(field) && state.card != state.saved_card {
             save_card(&ctx, cx, state);
         }
     }

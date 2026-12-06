@@ -1180,6 +1180,23 @@ fn a_courier_card_charges_the_filled_hold() {
         Some(Money::parse_isk("300.00").expect("the rate"))
     );
     assert_eq!(services[0].jumps_override, Some(11));
+
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    click_chip(&mut harness, "Freight");
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    assert_eq!(
+        harness
+            .state_mut()
+            .shared_mut()
+            .store
+            .trade_route_setup("Main run")
+            .expect("a setup")
+            .service,
+        None,
+        "closing an untouched menu keeps flying myself"
+    );
 }
 
 #[test]
