@@ -424,10 +424,6 @@ fn commit(state: &mut State, ctx: &Context, cx: &mut Shared, field: Field) {
         return;
     };
     let text = text.trim().to_owned();
-    if text.is_empty() {
-        clear_error(state, field);
-        return;
-    }
     let (label, kind) = match field {
         Field::Cargo => ("m³", FieldKind::M3),
         Field::Budget => ("Budget", FieldKind::Isk),
@@ -449,7 +445,8 @@ fn commit(state: &mut State, ctx: &Context, cx: &mut Shared, field: Field) {
         }
     };
     match (field, parsed) {
-        (_, None) => clear_error(state, field),
+        // Cargo has no empty value: a blank field is left as it was, not saved as zero.
+        (Field::Cargo, None) => clear_error(state, field),
         (Field::Cargo, Some(FieldValue::M3(volume))) if volume > Volume::default() => {
             if volume != state.setup.cargo {
                 set_cargo(state, ctx, cx, volume);
@@ -458,6 +455,16 @@ fn commit(state: &mut State, ctx: &Context, cx: &mut Shared, field: Field) {
             }
         }
         (Field::Cargo, Some(_)) => error(state, cx, field, "Cargo must be more than 0 m³."),
+        // An empty budget removes the limit, so the change is saved like any other.
+        (Field::Budget, None) => {
+            if state.setup.budget.is_some() {
+                state.setup.budget = None;
+                clear_error(state, field);
+                persist(ctx, cx, state);
+            } else {
+                clear_error(state, field);
+            }
+        }
         (Field::Budget, Some(FieldValue::Isk(amount))) if amount >= Money::ZERO => {
             if Some(amount) != state.setup.budget {
                 state.setup.budget = Some(amount);
@@ -468,6 +475,16 @@ fn commit(state: &mut State, ctx: &Context, cx: &mut Shared, field: Field) {
             }
         }
         (Field::Budget, Some(_)) => error(state, cx, field, "Budget cannot be negative."),
+        // An empty margin means no least margin, which is the zero the stored setup reads as blank.
+        (Field::Margin, None) => {
+            if state.setup.min_margin != Rate::from_ppm(0) {
+                state.setup.min_margin = Rate::from_ppm(0);
+                clear_error(state, field);
+                persist(ctx, cx, state);
+            } else {
+                clear_error(state, field);
+            }
+        }
         (Field::Margin, Some(FieldValue::Percent(rate))) if rate < Rate::from_ppm(1_000_000) => {
             if rate != state.setup.min_margin {
                 state.setup.min_margin = rate;
@@ -479,6 +496,12 @@ fn commit(state: &mut State, ctx: &Context, cx: &mut Shared, field: Field) {
         }
         (Field::Margin, Some(_)) => error(state, cx, field, "Margin must be less than 100%."),
         (field, value) => {
+            if let Some(FieldValue::Isk(amount)) = value
+                && amount < Money::ZERO
+            {
+                error(state, cx, field, &format!("{label} cannot be negative."));
+                return;
+            }
             if assign_card(state, field, value) {
                 clear_error(state, field);
             }

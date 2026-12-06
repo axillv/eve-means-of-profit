@@ -201,6 +201,19 @@ fn press_enter(harness: &mut Harness<'_, App>) {
     harness.run_steps(2);
 }
 
+/// Empties the text field with this caption: selects all of it and deletes it.
+fn clear_field(harness: &mut Harness<'_, App>, label: &str) {
+    harness
+        .query_all_by_label(label)
+        .find(|node| node.accesskit_node().role() == Role::TextInput)
+        .unwrap_or_else(|| panic!("no text field captioned {label}"))
+        .click();
+    harness.run_steps(2);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    harness.key_press(Key::Backspace);
+    harness.run_steps(2);
+}
+
 /// Crops the rendered frame to the open menu, so the picture shows only the popup.
 #[expect(
     clippy::cast_possible_truncation,
@@ -1238,6 +1251,121 @@ fn an_invalid_cargo_field_saves_nothing() {
             .expect("a setup")
             .cargo,
         TradeRouteSetup::default().cargo
+    );
+}
+
+#[test]
+fn a_negative_card_rate_saves_nothing() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    let route = {
+        let store = &mut harness.state_mut().shared_mut().store;
+        let route = store.add_route(30_000_142, 30_002_187).expect("a route");
+        let service = store
+            .add_service(
+                route,
+                "Courier",
+                &RateCard::default(),
+                RouteKind::Shortest,
+                Some(11),
+            )
+            .expect("a service");
+        store
+            .save_trade_route_setup(
+                "Main run",
+                &TradeRouteSetup {
+                    service: Some(service),
+                    ..TradeRouteSetup::default()
+                },
+            )
+            .expect("the setup is saved");
+        route
+    };
+    rail(&mut harness, "Markets");
+
+    click_chip(&mut harness, "Freight");
+    type_field(&mut harness, "Per m³", "-300.00");
+    press_enter(&mut harness);
+    assert!(
+        shown(&harness, "ISK/m³ cannot be negative."),
+        "the negative rate is refused"
+    );
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+
+    let services = harness
+        .state_mut()
+        .shared_mut()
+        .store
+        .services(route)
+        .expect("the services are kept");
+    assert_eq!(
+        services[0].card.per_m3, None,
+        "the negative rate is not saved"
+    );
+}
+
+#[test]
+fn clearing_a_saved_value_saves_it() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    let route = {
+        let store = &mut harness.state_mut().shared_mut().store;
+        let route = store.add_route(30_000_142, 30_002_187).expect("a route");
+        let card = RateCard {
+            per_m3: Some(Money::parse_isk("300.00").expect("a rate")),
+            ..RateCard::default()
+        };
+        let service = store
+            .add_service(route, "Courier", &card, RouteKind::Shortest, Some(11))
+            .expect("a service");
+        store
+            .save_trade_route_setup(
+                "Main run",
+                &TradeRouteSetup {
+                    service: Some(service),
+                    budget: Some(Money::parse_isk("1,000,000.00").expect("a budget")),
+                    ..TradeRouteSetup::default()
+                },
+            )
+            .expect("the setup is saved");
+        route
+    };
+    rail(&mut harness, "Markets");
+
+    click_chip(&mut harness, "Budget");
+    clear_field(&mut harness, "Budget");
+    press_enter(&mut harness);
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    assert_eq!(
+        harness
+            .state_mut()
+            .shared_mut()
+            .store
+            .trade_route_setup("Main run")
+            .expect("a setup")
+            .budget,
+        None,
+        "clearing the budget removes the limit"
+    );
+
+    click_chip(&mut harness, "Freight");
+    clear_field(&mut harness, "Per m³");
+    press_enter(&mut harness);
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    let services = harness
+        .state_mut()
+        .shared_mut()
+        .store
+        .services(route)
+        .expect("the services are kept");
+    assert_eq!(
+        services[0].card.per_m3, None,
+        "clearing the rate removes it"
     );
 }
 
