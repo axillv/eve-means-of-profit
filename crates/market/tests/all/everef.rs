@@ -22,6 +22,7 @@ mod tests {
         "average,date,highest,lowest,order_count,volume,http_last_modified,region_id,type_id";
     const FORGE: u32 = 10_000_002;
     const DOMAIN: u32 = 10_000_043;
+    const SINQ: u32 = 10_000_032;
 
     /// Answers from a queue, in order, and records the URL of every request.
     #[derive(Clone, Default)]
@@ -122,6 +123,21 @@ mod tests {
         assert_eq!(domain_row.day.average, m(50_000));
         assert_eq!(domain_row.day.highest, m(60_000));
         assert_eq!(domain_row.day.lowest, m(45_000));
+    }
+
+    #[test]
+    fn an_empty_region_list_keeps_every_region() {
+        let forge = "3.95,2026-11-30,4.10,3.80,1234,4842702234,stamp,10000002,34";
+        let domain = "5.00,2026-11-30,6.00,4.50,7,900,stamp,10000043,34";
+        let sinq = "4.25,2026-11-30,4.50,4.00,9,700,stamp,10000032,34";
+        let script = Script::with([file(200, archive(&[forge, domain, sinq]))]);
+
+        let rows = fetch_day(&script, DAY, &[]).expect("fetch").expect("a day");
+
+        assert_eq!(rows.len(), 3);
+        assert_eq!(at(&rows, FORGE, 34).day.average, m(39_500));
+        assert_eq!(at(&rows, DOMAIN, 34).day.average, m(50_000));
+        assert_eq!(at(&rows, SINQ, 34).day.average, m(42_500));
     }
 
     #[test]

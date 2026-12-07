@@ -1466,6 +1466,7 @@ dependencies = [
 name = "eve-means-of-profit"
 version = "0.1.0"
 dependencies = [
+ "bzip2",
  "directories",
  "eframe",
  "egui",

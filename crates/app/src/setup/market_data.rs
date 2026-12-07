@@ -189,10 +189,17 @@ fn sales_card(ui: &mut Ui, cx: &mut Shared, data: MarketData) {
             let value = if all { "1" } else { "0" };
             save_text(&mut cx.store, &mut cx.notices, KEY_ALL_REGIONS, value);
         }
+        let progress = markets::history_import::progress(ui.ctx());
+        let failure = markets::history_import::failure(ui.ctx());
         ui.label(
-            RichText::new(last_update_text(data.updated_at, (cx.clock)()))
-                .size(13.0)
-                .color(style.mute),
+            RichText::new(last_update_line(
+                data.updated_at,
+                (cx.clock)(),
+                progress,
+                failure,
+            ))
+            .size(13.0)
+            .color(style.mute),
         );
     });
 }
@@ -605,6 +612,25 @@ fn last_update_text(updated_at: Option<i64>, now: i64) -> String {
     }
 }
 
+/// The last update line, with the day being fetched while a run goes, or the last failure when
+/// one ended the run.
+fn last_update_line(
+    updated_at: Option<i64>,
+    now: i64,
+    progress: Option<(usize, usize)>,
+    failure: Option<String>,
+) -> String {
+    let mut text = last_update_text(updated_at, now);
+    if let Some((day, total)) = progress {
+        text.push_str(&format!(" · fetching day {day} of {total}"));
+    } else if let Some(error) = failure {
+        text.push_str(&format!(
+            " · the last try failed: {error}. Next try within the hour."
+        ));
+    }
+    text
+}
+
 /// The words for a saved keep choice.
 fn keep_label(days: i64) -> &'static str {
     KEEP_CHOICES
@@ -717,7 +743,7 @@ fn save_text(store: &mut Store, notices: &mut Vec<Notice>, key: &str, value: &st
 
 #[cfg(test)]
 mod tests {
-    use super::last_update_text;
+    use super::{last_update_line, last_update_text};
 
     const NOW: i64 = 1_000_000;
 
@@ -735,6 +761,27 @@ mod tests {
         assert_eq!(
             last_update_text(Some(NOW - 86_400), NOW),
             "Last update 1970-01-11 at 13:46"
+        );
+    }
+
+    #[test]
+    fn the_last_update_line_says_when_a_fetch_runs_or_failed() {
+        assert_eq!(
+            last_update_line(Some(NOW - 3_600), NOW, Some((3, 7)), None),
+            "Last update today at 12:46 · fetching day 3 of 7"
+        );
+        assert_eq!(
+            last_update_line(
+                None,
+                NOW,
+                None,
+                Some("ESI answered with status 500".to_owned())
+            ),
+            "Not fetched yet · the last try failed: ESI answered with status 500. Next try within the hour."
+        );
+        assert_eq!(
+            last_update_line(Some(NOW - 3_600), NOW, None, None),
+            "Last update today at 12:46"
         );
     }
 }

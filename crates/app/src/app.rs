@@ -961,6 +961,7 @@ impl App {
         }
         characters::tick(&mut self.shared, &self.ctx);
         markets::update::tick(&mut self.shared, &self.ctx);
+        markets::history_import::tick(&mut self.shared, &self.ctx);
         // The keep-refreshing setting's own tick: one quiet refresh each time its gap runs out.
         self.refresh_when_due();
         self.refresh_industry_when_due();
@@ -1784,6 +1785,15 @@ impl App {
         if on {
             self.check_for_new_version(false);
         }
+    }
+
+    /// Turns on the daily sales history download with the given client. The next frame plans the
+    /// first run and asks for its first day.
+    pub fn import_sales_history_at_start(
+        &mut self,
+        bytes: Arc<dyn mop_market::fuzzwork::BytesHttp + Send + Sync>,
+    ) {
+        markets::history_import::enable(&mut self.shared, &self.ctx, bytes);
     }
 
     /// Takes a finished check. The player's own request always answers; the automatic one speaks

@@ -1,12 +1,33 @@
 use super::*;
 
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use bzip2::Compression;
+use bzip2::write::BzEncoder;
 use egui::accesskit::Toggled;
 use egui_kittest::kittest::Queryable;
+use eve_means_of_profit::markets::history_import;
 use eve_means_of_profit::status::Level;
+use mop_market::error::MarketError;
+use mop_market::fuzzwork::{BytesHttp, BytesResponse};
+use mop_market::history::HistoryDay;
 use rusqlite::{Connection, params};
 
 /// The settings keys the cards save under.
 const KEY_KEEP_DAYS: &str = "market_data.keep_days";
+const KEY_HAVE_FROM: &str = "market_data.have_from";
+const KEY_HAVE_TO: &str = "market_data.have_to";
+const KEY_HAVE_REGIONS: &str = "market_data.have_regions";
+/// The one day files the tests script, as EVE Ref names them.
+const DAY_8: &str = "1970-01-09";
+const DAY_9: &str = "1970-01-10";
+const DAY_10: &str = "1970-01-11";
+const DAY_11: &str = "1970-01-12";
 const KEY_ALL_REGIONS: &str = "market_data.all_regions";
 const KEY_PRICE_LIMIT: &str = "market_data.price_limit_min";
 const KEY_ROWS_PER_DAY: &str = "market_data.rows_per_day";
@@ -244,4 +265,493 @@ fn a_bad_saved_market_data_value_shows_one_notice() {
         Some("30"),
         "the default price age shows"
     );
+}
+
+/// The first line of an EVE Ref day file.
+fn everef_header() -> &'static str {
+    "average,date,highest,lowest,order_count,volume,http_last_modified,region_id,type_id"
+}
+
+/// A day's file with one row an item in each of `regions`, bzip2-compressed as EVE Ref sends it.
+fn day_reply(date: &str, regions: &[u32]) -> BytesResponse {
+    let mut text = everef_header().to_owned();
+    for region in regions {
+        text.push_str(&format!("\r\n1.0,{date},1.0,1.0,1,10,stamp,{region},34"));
+    }
+    text.push_str("\r\n");
+    let mut encoder = BzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(text.as_bytes())
+        .expect("the day compresses");
+    BytesResponse {
+        status: 200,
+        etag: None,
+        last_modified: None,
+        retry_after: None,
+        body: encoder.finish().expect("the day compresses"),
+    }
+}
+
+/// The answer for a day EVE Ref does not have.
+fn missing_reply() -> BytesResponse {
+    BytesResponse {
+        status: 404,
+        etag: None,
+        last_modified: None,
+        retry_after: None,
+        body: Vec::new(),
+    }
+}
+
+/// The answer for a day EVE Ref cannot serve.
+fn failed_reply() -> BytesResponse {
+    BytesResponse {
+        status: 500,
+        etag: None,
+        last_modified: None,
+        retry_after: None,
+        body: Vec::new(),
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Answers each day with its scripted file, or a 404, and records the days asked for.
+#[derive(Clone, Default)]
+struct Everef {
+    replies: Arc<Mutex<BTreeMap<String, BytesResponse>>>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl Everef {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn put(&self, date: &str, reply: BytesResponse) {
+        locked(&self.replies).insert(date.to_owned(), reply);
+    }
+
+    fn calls(&self) -> Vec<String> {
+        locked(&self.calls).clone()
+    }
+}
+
+impl BytesHttp for Everef {
+    fn get_bytes(
+        &self,
+        url: &str,
+        _if_none_match: Option<&str>,
+    ) -> Result<BytesResponse, MarketError> {
+        let date = url
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_prefix("market-history-"))
+            .and_then(|name| name.strip_suffix(".csv.bz2"))
+            .unwrap_or_default()
+            .to_owned();
+        locked(&self.calls).push(date.clone());
+        Ok(locked(&self.replies)
+            .get(&date)
+            .cloned()
+            .unwrap_or_else(missing_reply))
+    }
+}
+
+/// Names Sinq Laison, Dodixie and its Federation Navy station, as the Markets tests do, so the
+/// route's destination can move there.
+fn with_sinq(folders: &Folders) {
+    let db = Connection::open(folders.data.join("sde.sqlite")).expect("the game data opens");
+    db.execute(
+        "INSERT INTO regions (region_id, name) VALUES (?1, ?2)",
+        params![10_000_032_i64, "Sinq Laison"],
+    )
+    .expect("the region is named");
+    db.execute(
+        "INSERT INTO systems (system_id, name, name_lower, region_id, security_millionths)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            30_002_659_i64,
+            "Dodixie",
+            "dodixie",
+            10_000_032_i64,
+            1_000_000_i32
+        ],
+    )
+    .expect("the system is named");
+    db.execute(
+        "INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, ?3)",
+        params![
+            60_001_216_i64,
+            "Dodixie IX - Moon 20 - Federation Navy Assembly Plant",
+            30_002_659_i64
+        ],
+    )
+    .expect("the station is named");
+}
+
+/// The app in a window, with its clock moved by the test.
+fn import_harness(folders: &Folders, clock: &Arc<AtomicI64>) -> Harness<'static, App> {
+    let at = Arc::clone(clock);
+    let config = AppConfig {
+        data_dir: folders.data.clone(),
+        cache_dir: folders.cache.clone(),
+        fetch: Box::new(NoNetwork),
+        clock: Box::new(move || at.load(Ordering::SeqCst)),
+        eve: Box::new(NoEve),
+        market: Box::new(crate::offline::Offline),
+    };
+    let mut harness = Harness::builder()
+        .with_size(vec2(1280.0, 720.0))
+        .with_max_steps(crate::SETTLE_STEPS)
+        .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
+    harness.run_steps(2);
+    harness
+}
+
+/// Steps frames with the clock moving, until `done`. The worker needs a second's gap between two
+/// requests, so every frame moves the clock by two seconds.
+fn settle_until(
+    harness: &mut Harness<'_, App>,
+    clock: &Arc<AtomicI64>,
+    what: &str,
+    done: impl Fn(&Harness<'_, App>) -> bool,
+) {
+    for _ in 0..4_000 {
+        clock.fetch_add(2, Ordering::SeqCst);
+        harness.run_steps(1);
+        if done(harness) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    panic!("{what} did not finish");
+}
+
+/// Steps a fixed number of frames with the clock moving.
+fn settle_steps(harness: &mut Harness<'_, App>, clock: &Arc<AtomicI64>, steps: usize) {
+    for _ in 0..steps {
+        clock.fetch_add(2, Ordering::SeqCst);
+        harness.run_steps(1);
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Whether any notice names a failed sales history fetch.
+fn sales_failure_notice(harness: &mut Harness<'_, App>) -> bool {
+    harness
+        .state_mut()
+        .shared_mut()
+        .notices
+        .iter()
+        .any(|notice| notice.text.to_lowercase().contains("fail"))
+}
+
+fn history_day(day: i64) -> HistoryDay {
+    HistoryDay {
+        day,
+        average: Money::from_ten_thousandths(10_000),
+        highest: Money::from_ten_thousandths(10_000),
+        lowest: Money::from_ten_thousandths(10_000),
+        volume: 1,
+        orders: 1,
+    }
+}
+
+/// The three data days of the first run: 10 newest, then 9 and 8.
+fn script_three_days(fake: &Everef, regions: &[u32]) {
+    fake.put(DAY_10, day_reply(DAY_10, regions));
+    fake.put(DAY_9, day_reply(DAY_9, regions));
+    fake.put(DAY_8, day_reply(DAY_8, regions));
+}
+
+#[test]
+fn the_first_run_saves_the_days_newest_first_for_the_route_regions() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    save(&folders, KEY_KEEP_DAYS, "90");
+    let fake = Everef::new();
+    script_three_days(&fake, &[10_000_002, 10_000_043, 10_000_032]);
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let mut harness = import_harness(&folders, &clock);
+    let requests = fake.clone();
+    harness
+        .state_mut()
+        .import_sales_history_at_start(Arc::new(fake));
+
+    settle_until(&mut harness, &clock, "the first run", |h| {
+        requests.calls().len() >= 90 && !history_import::running(&h.ctx)
+    });
+
+    let calls = requests.calls();
+    assert_eq!(calls.len(), 90, "the whole 90 day window is asked for");
+    assert_eq!(&calls[..3], &[DAY_10, DAY_9, DAY_8], "newest first");
+    assert!(
+        calls[3..].windows(2).all(|pair| pair[0] > pair[1]),
+        "the rest is one descending run: {:?}",
+        &calls[3..6]
+    );
+    assert_eq!(saved(&folders, KEY_HAVE_FROM).as_deref(), Some("-79"));
+    assert_eq!(saved(&folders, KEY_HAVE_TO).as_deref(), Some("10"));
+    assert_eq!(
+        saved(&folders, KEY_HAVE_REGIONS).as_deref(),
+        Some("10000002,10000043")
+    );
+    assert_eq!(saved(&folders, KEY_ROWS_PER_DAY).as_deref(), Some("2"));
+    assert!(saved(&folders, KEY_UPDATED_AT).is_some());
+
+    let store = folders.store();
+    assert_eq!(store.day_history(34, 10_000_002).expect("rows").len(), 3);
+    assert_eq!(store.day_history(34, 10_000_043).expect("rows").len(), 3);
+    assert!(
+        store.day_history(34, 10_000_032).expect("rows").is_empty(),
+        "a region the route does not use is dropped"
+    );
+
+    click(&mut harness, Page::Setup.label());
+    open_section(&mut harness, "Market data");
+    assert!(
+        harness
+            .query_all_by_label_contains("Last update today at")
+            .next()
+            .is_some(),
+        "the section names the last update"
+    );
+}
+
+#[test]
+fn a_second_start_asks_for_nothing_and_a_later_start_only_for_the_new_day() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    save(&folders, KEY_KEEP_DAYS, "90");
+    let fake = Everef::new();
+    script_three_days(&fake, &[10_000_002, 10_000_043]);
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let mut harness = import_harness(&folders, &clock);
+    let requests = fake.clone();
+    harness
+        .state_mut()
+        .import_sales_history_at_start(Arc::new(fake.clone()));
+
+    settle_until(&mut harness, &clock, "the first run", |h| {
+        requests.calls().len() >= 90 && !history_import::running(&h.ctx)
+    });
+    let first = requests.calls().len();
+    let ended = clock.load(Ordering::SeqCst);
+
+    harness
+        .state_mut()
+        .import_sales_history_at_start(Arc::new(fake.clone()));
+    settle_steps(&mut harness, &clock, 5);
+    assert_eq!(requests.calls().len(), first, "nothing is missing yet");
+
+    fake.put(DAY_11, day_reply(DAY_11, &[10_000_002, 10_000_043]));
+    clock.store(ended + 86_400 + 3_600, Ordering::SeqCst);
+    settle_until(&mut harness, &clock, "the new day", |h| {
+        requests.calls().len() > first && !history_import::running(&h.ctx)
+    });
+
+    let calls = requests.calls();
+    assert_eq!(calls.len(), first + 1, "only the new day is asked for");
+    assert_eq!(calls.last().map(String::as_str), Some(DAY_11));
+    assert_eq!(saved(&folders, KEY_HAVE_FROM).as_deref(), Some("-78"));
+    assert_eq!(saved(&folders, KEY_HAVE_TO).as_deref(), Some("11"));
+}
+
+#[test]
+fn a_changed_destination_region_drops_the_held_range_and_fetches_again() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    save(&folders, KEY_KEEP_DAYS, "90");
+    let fake = Everef::new();
+    script_three_days(&fake, &[10_000_002, 10_000_043]);
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let mut harness = import_harness(&folders, &clock);
+    let requests = fake.clone();
+    harness
+        .state_mut()
+        .import_sales_history_at_start(Arc::new(fake));
+
+    settle_until(&mut harness, &clock, "the first run", |h| {
+        requests.calls().len() >= 90 && !history_import::running(&h.ctx)
+    });
+    assert_eq!(
+        saved(&folders, KEY_HAVE_REGIONS).as_deref(),
+        Some("10000002,10000043")
+    );
+
+    with_sinq(&folders);
+    {
+        let mut store = folders.store();
+        let mut setup = store.trade_route_setup("Main run").expect("the route");
+        setup.to_station = 60_001_216;
+        store
+            .save_trade_route_setup("Main run", &setup)
+            .expect("the route saves");
+    }
+
+    settle_until(&mut harness, &clock, "the changed route", |h| {
+        requests.calls().len() >= 180 && !history_import::running(&h.ctx)
+    });
+
+    let calls = requests.calls();
+    assert_eq!(calls.len(), 180, "the whole window is fetched again");
+    assert_eq!(&calls[90..93], &[DAY_10, DAY_9, DAY_8], "newest first");
+    assert_eq!(
+        saved(&folders, KEY_HAVE_REGIONS).as_deref(),
+        Some("10000002,10000032")
+    );
+    assert_eq!(saved(&folders, KEY_HAVE_FROM).as_deref(), Some("-79"));
+    assert_eq!(saved(&folders, KEY_HAVE_TO).as_deref(), Some("10"));
+}
+
+#[test]
+fn a_missing_yesterday_stops_the_run_quietly_and_is_asked_again() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    save(&folders, KEY_KEEP_DAYS, "90");
+    let fake = Everef::new();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let mut harness = import_harness(&folders, &clock);
+    let requests = fake.clone();
+    harness
+        .state_mut()
+        .import_sales_history_at_start(Arc::new(fake));
+
+    settle_until(&mut harness, &clock, "the missing day", |h| {
+        !requests.calls().is_empty() && !history_import::running(&h.ctx)
+    });
+
+    assert_eq!(requests.calls(), vec![DAY_10.to_owned()]);
+    assert_eq!(history_import::failure(&harness.ctx), None);
+    assert_eq!(saved(&folders, KEY_HAVE_FROM), None, "nothing is saved");
+    assert_eq!(saved(&folders, KEY_UPDATED_AT), None);
+    assert!(
+        !sales_failure_notice(&mut harness),
+        "a missing day is not a failure"
+    );
+
+    let ended = clock.load(Ordering::SeqCst);
+    clock.store(ended + 3_601, Ordering::SeqCst);
+    settle_until(&mut harness, &clock, "the next ask", |h| {
+        requests.calls().len() >= 2 && !history_import::running(&h.ctx)
+    });
+
+    assert_eq!(
+        requests.calls(),
+        vec![DAY_10.to_owned(), DAY_10.to_owned()],
+        "yesterday is asked again"
+    );
+    assert_eq!(history_import::failure(&harness.ctx), None);
+}
+
+#[test]
+fn a_failed_fetch_shows_in_the_section_and_the_next_try_clears_it() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    save(&folders, KEY_KEEP_DAYS, "90");
+    let fake = Everef::new();
+    fake.put(DAY_10, failed_reply());
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let mut harness = import_harness(&folders, &clock);
+    let requests = fake.clone();
+    harness
+        .state_mut()
+        .import_sales_history_at_start(Arc::new(fake.clone()));
+
+    settle_until(&mut harness, &clock, "the failed day", |h| {
+        !requests.calls().is_empty() && !history_import::running(&h.ctx)
+    });
+
+    assert_eq!(
+        history_import::failure(&harness.ctx).as_deref(),
+        Some("ESI answered with status 500")
+    );
+    assert!(!sales_failure_notice(&mut harness), "no global notice");
+
+    click(&mut harness, Page::Setup.label());
+    open_section(&mut harness, "Market data");
+    assert!(
+        shown(
+            &harness,
+            "Not fetched yet · the last try failed: ESI answered with status 500. Next try within the hour."
+        ),
+        "the section names the failure"
+    );
+
+    let ended = clock.load(Ordering::SeqCst);
+    clock.store(ended + 3_601, Ordering::SeqCst);
+    script_three_days(&fake, &[10_000_002, 10_000_043]);
+    settle_until(&mut harness, &clock, "the next try", |h| {
+        requests.calls().len() >= 91 && !history_import::running(&h.ctx)
+    });
+
+    assert_eq!(history_import::failure(&harness.ctx), None);
+    assert!(
+        harness
+            .query_all_by_label_contains("Last update today at")
+            .next()
+            .is_some(),
+        "the successful try reads as the last update"
+    );
+}
+
+#[test]
+fn a_shorter_keep_prunes_old_days_and_moves_the_held_range() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    save(&folders, KEY_KEEP_DAYS, "90");
+    save(&folders, KEY_HAVE_FROM, "0");
+    save(&folders, KEY_HAVE_TO, "399");
+    save(&folders, KEY_HAVE_REGIONS, "10000002,10000043");
+    {
+        let mut store = folders.store();
+        store
+            .add_day_history(
+                10_000_002,
+                &[
+                    (34, history_day(0)),
+                    (34, history_day(100)),
+                    (34, history_day(399)),
+                ],
+            )
+            .expect("the old days save");
+    }
+    let fake = Everef::new();
+    // Day 400 is today, so keeping 90 days starts at day 310.
+    let clock = Arc::new(AtomicI64::new(400 * 86_400));
+    let mut harness = import_harness(&folders, &clock);
+    let requests = fake.clone();
+    harness
+        .state_mut()
+        .import_sales_history_at_start(Arc::new(fake));
+
+    settle_steps(&mut harness, &clock, 20);
+
+    assert!(requests.calls().is_empty(), "nothing is downloaded");
+    assert_eq!(saved(&folders, KEY_HAVE_FROM).as_deref(), Some("310"));
+    assert_eq!(saved(&folders, KEY_HAVE_TO).as_deref(), Some("399"));
+    let kept = folders
+        .store()
+        .day_history(34, 10_000_002)
+        .expect("the rows");
+    assert_eq!(kept.len(), 1, "only the day inside the window stays");
+    assert_eq!(kept.first().map(|day| day.day), Some(399));
+}
+
+#[test]
+fn without_the_start_call_no_request_is_made() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    let requests = Everef::new();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let mut harness = import_harness(&folders, &clock);
+
+    settle_steps(&mut harness, &clock, 30);
+
+    assert!(requests.calls().is_empty());
+    assert!(!history_import::running(&harness.ctx));
+    assert_eq!(saved(&folders, KEY_HAVE_FROM), None);
 }

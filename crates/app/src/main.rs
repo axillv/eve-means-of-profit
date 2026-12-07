@@ -2,6 +2,7 @@ use std::env;
 use std::error::Error;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eve_means_of_profit::session::LiveEve;
@@ -53,6 +54,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 app.clear_update_note_after_first_frame();
             }
             app.check_for_new_version_at_start();
+            app.import_sales_history_at_start(Arc::new(mop_market::http::UreqHttp::new()));
             Ok(Box::new(app))
         }),
     )?;

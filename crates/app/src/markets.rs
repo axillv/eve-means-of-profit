@@ -31,6 +31,7 @@ use crate::table::{self, Table};
 use crate::theme::{SEMIBOLD, Style};
 
 pub mod books;
+pub mod history_import;
 pub mod menu;
 pub mod picks;
 pub mod update;

@@ -1,7 +1,8 @@
 //! Daily market history from EVE Ref's compressed CSV: one day, several regions.
 //!
-//! The file holds one day for every type and region. Only the regions asked for are read; a missing
-//! day is not an error. Decoded text is capped before it is turned into rows.
+//! The file holds one day for every type and region. Only the regions asked for are read, and an
+//! empty list reads every region. A missing day is not an error. Decoded text is capped before it
+//! is turned into rows.
 
 #![deny(
     clippy::arithmetic_side_effects,
@@ -37,7 +38,8 @@ pub struct EverefRow {
     pub day: HistoryDay,
 }
 
-/// Downloads one day's file and reads the rows of `regions`. A day the source does not have is `None`.
+/// Downloads one day's file and reads the rows of `regions`. An empty list keeps every region. A
+/// day the source does not have is `None`.
 pub fn fetch_day(
     http: &impl BytesHttp,
     day: &str,
@@ -56,7 +58,8 @@ pub fn fetch_day(
     }
 }
 
-/// Reads one day's rows of `regions`. Rows of other regions are skipped without reading their numbers.
+/// Reads one day's rows of `regions`. An empty list keeps every row; otherwise rows of other
+/// regions are skipped without reading their numbers.
 fn parse_day(bz: &[u8], day: &str, regions: &[u32]) -> Result<Vec<EverefRow>, MarketError> {
     let text = bunzip2(bz)?;
     let mut lines = text.lines();
@@ -90,7 +93,7 @@ fn parse_day(bz: &[u8], day: &str, regions: &[u32]) -> Result<Vec<EverefRow>, Ma
             return Err(bad());
         };
         let region: u32 = region.parse().ok().ok_or_else(bad)?;
-        if !regions.contains(&region) {
+        if !regions.is_empty() && !regions.contains(&region) {
             continue;
         }
         let type_id: TypeId = type_id.parse().ok().ok_or_else(bad)?;
