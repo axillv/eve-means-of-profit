@@ -5,7 +5,8 @@
 
 use egui::{
     Align, ComboBox, CornerRadius, FontFamily, FontId, Frame, Id, Margin, Rect, Response, RichText,
-    Sense, Stroke, StrokeKind, TextEdit, Ui, WidgetInfo, WidgetType, pos2, vec2,
+    Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, WidgetInfo, WidgetType, epaint::PathStroke,
+    pos2, vec2,
 };
 use mop_store::Store;
 
@@ -78,6 +79,8 @@ struct Field<'a> {
     label: &'a str,
     key: &'a str,
     unit: &'a str,
+    /// The unit as the red line names it, in full.
+    unit_words: &'a str,
     low: i64,
     high: i64,
 }
@@ -137,28 +140,133 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared, data: MarketData) {
         panel.history = data.history_limit_days.to_string();
     }
     ui.spacing_mut().item_spacing.y = 0.0;
+    sales_card(ui, cx, data);
+    ui.add_space(12.0);
     age_card(panel, ui, cx, data);
     ui.add_space(12.0);
-    regions_card(ui, cx, data);
-    ui.add_space(12.0);
-    sales_card(ui, cx, data);
+    disk_card(ui, cx, data);
 }
 
-/// The card of the three age limits.
+/// The first card: what the daily sales history is, the regions it covers, how long it is kept and
+/// when it was last fetched.
+fn sales_card(ui: &mut Ui, cx: &mut Shared, data: MarketData) {
+    let style = cx.style;
+    card(ui, &style, "Sales history", |ui| {
+        ui.label(
+            RichText::new("How much of each item sold per day, from EVE Ref. Fetched once a day.")
+                .size(13.0)
+                .color(style.mute),
+        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(RichText::new("Regions").size(13.0).color(style.text));
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if data.all_regions {
+                region_chip(ui, &style, "All regions", None);
+            } else {
+                for (region, station) in regions(cx) {
+                    region_chip(ui, &style, &region, Some(&station));
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let caption = ui.label(RichText::new("Keep").size(13.0).color(style.text));
+            let (keep, response) = keep_combo(ui, &style, data.keep_days);
+            response.labelled_by(caption.id);
+            if let Some(keep) = keep {
+                save_text(
+                    &mut cx.store,
+                    &mut cx.notices,
+                    KEY_KEEP_DAYS,
+                    &keep.to_string(),
+                );
+            }
+        });
+        let mut all = data.all_regions;
+        let switch = switch(ui, &style, &mut all, ALL_REGIONS_LABEL);
+        if switch.clicked() {
+            let value = if all { "1" } else { "0" };
+            save_text(&mut cx.store, &mut cx.notices, KEY_ALL_REGIONS, value);
+        }
+        ui.label(
+            RichText::new(last_update_text(data.updated_at, (cx.clock)()))
+                .size(13.0)
+                .color(style.mute),
+        );
+    });
+}
+
+/// The Keep choice as a small combo: 24 px high, 8 px side padding and a 4 px mute down-triangle
+/// right after its text. Returns the newly picked days when the choice changed, with the combo's
+/// response for its caption.
+fn keep_combo(ui: &mut Ui, style: &Style, keep_days: i64) -> (Option<i64>, Response) {
+    let mut keep = keep_days;
+    let mute = style.mute;
+    let picked = ui
+        .scope(|ui| {
+            let spacing = ui.spacing_mut();
+            spacing.interact_size.y = 24.0;
+            spacing.button_padding = vec2(8.0, 2.5);
+            spacing.icon_width = 4.0;
+            spacing.icon_spacing = 8.0;
+            let widgets = &mut ui.visuals_mut().widgets;
+            for widget in [
+                &mut widgets.noninteractive,
+                &mut widgets.inactive,
+                &mut widgets.hovered,
+                &mut widgets.active,
+                &mut widgets.open,
+            ] {
+                widget.bg_fill = style.bg;
+                widget.weak_bg_fill = style.bg;
+                widget.bg_stroke = Stroke::new(1.0, style.line);
+                widget.fg_stroke = Stroke::new(1.0, style.text);
+                widget.corner_radius = CornerRadius::same(2);
+                widget.expansion = 0.0;
+            }
+            ComboBox::from_id_salt("market data keep")
+                .width(0.0)
+                .selected_text(keep_label(keep_days))
+                .icon(move |ui, rect, _visuals, _open| {
+                    ui.painter().add(Shape::convex_polygon(
+                        vec![
+                            pos2(rect.left(), rect.top()),
+                            pos2(rect.right(), rect.top()),
+                            pos2(rect.center().x, rect.bottom()),
+                        ],
+                        mute,
+                        PathStroke::NONE,
+                    ));
+                })
+                .show_ui(ui, |ui| {
+                    for (days, label) in KEEP_CHOICES {
+                        ui.selectable_value(&mut keep, days, label);
+                    }
+                })
+        })
+        .inner;
+    ((keep != keep_days).then_some(keep), picked.response)
+}
+
+/// The second card: how old a price, an order book or a sales history day may be before it is
+/// marked stale.
 fn age_card(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared, data: MarketData) {
     let style = cx.style;
-    card(ui, &style, "Age limits", |ui| {
+    card(ui, &style, "Mark as old after", |ui| {
         let prices = Field {
             label: "Prices",
             key: KEY_PRICE_LIMIT,
-            unit: "minutes",
+            unit: "min",
+            unit_words: "minutes",
             low: 1,
             high: MAX_AGE_MINUTES,
         };
         let books = Field {
             label: "Order books",
             key: KEY_BOOK_LIMIT,
-            unit: "minutes",
+            unit: "min",
+            unit_words: "minutes",
             low: 1,
             high: MAX_AGE_MINUTES,
         };
@@ -166,6 +274,7 @@ fn age_card(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared, data: MarketData) {
             label: "Sales history",
             key: KEY_HISTORY_LIMIT,
             unit: "days",
+            unit_words: "days",
             low: 1,
             high: MAX_HISTORY_DAYS,
         };
@@ -214,57 +323,48 @@ fn age_card(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared, data: MarketData) {
     });
 }
 
-/// The card of the regions the daily sales history covers.
-fn regions_card(ui: &mut Ui, cx: &mut Shared, data: MarketData) {
+/// The third card: the room the history takes now and the room these settings would allow.
+fn disk_card(ui: &mut Ui, cx: &mut Shared, data: MarketData) {
     let style = cx.style;
-    card(ui, &style, "Regions", |ui| {
-        let mut all = data.all_regions;
-        let switch = switch(ui, &style, &mut all, ALL_REGIONS_LABEL);
-        if switch.clicked() {
-            let value = if all { "1" } else { "0" };
-            if !save_text(&mut cx.store, &mut cx.notices, KEY_ALL_REGIONS, value) {
-                all = data.all_regions;
+    card(ui, &style, "Disk space", |ui| {
+        let rows = match cx.store.day_history_rows() {
+            Ok(rows) => rows,
+            Err(error) => {
+                ui.label(RichText::new(error.to_string()).size(13.0).color(style.neg));
+                return;
             }
+        };
+        if rows == 0 {
+            ui.label(
+                RichText::new("Nothing stored yet")
+                    .size(13.0)
+                    .color(style.text),
+            );
+            return;
         }
+        let Some(bytes) = rows.checked_mul(DAY_ROW_BYTES) else {
+            ui.label(RichText::new("— now").size(13.0).color(style.text));
+            return;
+        };
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if all {
-                region_chip(ui, &style, "All regions", None);
-            } else {
-                for (region, station) in regions(cx) {
-                    region_chip(ui, &style, &region, Some(&station));
-                }
-            }
-        });
-    });
-}
-
-/// The card of the keep choice and the room the history takes.
-fn sales_card(ui: &mut Ui, cx: &mut Shared, data: MarketData) {
-    let style = cx.style;
-    card(ui, &style, "Sales history", |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let caption = ui.label(RichText::new("Keep").size(13.0).color(style.text));
-            let mut keep = data.keep_days;
-            let response = ComboBox::from_id_salt("market data keep")
-                .selected_text(keep_label(data.keep_days))
-                .show_ui(ui, |ui| {
-                    for (days, label) in KEEP_CHOICES {
-                        ui.selectable_value(&mut keep, days, label);
-                    }
-                });
-            response.response.labelled_by(caption.id);
-            if keep != data.keep_days {
-                save_text(
-                    &mut cx.store,
-                    &mut cx.notices,
-                    KEY_KEEP_DAYS,
-                    &keep.to_string(),
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.label(
+                RichText::new(format!("{} now", size_text(bytes)))
+                    .size(13.0)
+                    .color(style.text),
+            );
+            if let Some(per_day) = data.rows_per_day
+                && let Some(future) = planned_bytes(per_day, data.keep_days)
+            {
+                let future = future.max(bytes);
+                ui.label(RichText::new(" · ").size(13.0).color(style.mute));
+                ui.label(
+                    RichText::new(format!("up to {} with these settings", size_text(future)))
+                        .size(13.0)
+                        .color(style.text),
                 );
             }
         });
-        size_lines(ui, &style, cx, data);
     });
 }
 
@@ -332,7 +432,7 @@ fn number_field(
         _ => {
             *error = Some(format!(
                 "{}: enter whole {} from {} to {}.",
-                field.label, field.unit, field.low, field.high
+                field.label, field.unit_words, field.low, field.high
             ));
         }
     }
@@ -456,50 +556,6 @@ fn regions(cx: &mut Shared) -> Vec<(String, String)> {
     chips
 }
 
-/// The size now and the room the settings would take, then when the history was last updated.
-fn size_lines(ui: &mut Ui, style: &Style, cx: &mut Shared, data: MarketData) {
-    let rows = match cx.store.day_history_rows() {
-        Ok(rows) => rows,
-        Err(error) => {
-            ui.label(RichText::new(error.to_string()).size(13.0).color(style.neg));
-            return;
-        }
-    };
-    if rows == 0 {
-        ui.label(
-            RichText::new("Nothing stored yet")
-                .size(13.0)
-                .color(style.text),
-        );
-    } else {
-        let now = rows.checked_mul(DAY_ROW_BYTES);
-        if let Some(bytes) = now {
-            ui.label(
-                RichText::new(format!("{} now", size_text(bytes)))
-                    .size(13.0)
-                    .color(style.text),
-            );
-            if let Some(per_day) = data.rows_per_day
-                && let Some(future) = planned_bytes(per_day, data.keep_days)
-            {
-                let future = future.max(bytes);
-                ui.label(
-                    RichText::new(format!("up to {} with these settings", size_text(future)))
-                        .size(13.0)
-                        .color(style.text),
-                );
-            }
-        } else {
-            ui.label(RichText::new("— now").size(13.0).color(style.text));
-        }
-    }
-    ui.label(
-        RichText::new(last_update_text(data.updated_at, (cx.clock)()))
-            .size(13.0)
-            .color(style.text),
-    );
-}
-
 /// The rows a day times the days kept, times a row's bytes, when none of it overflows.
 fn planned_bytes(rows_per_day: u64, keep_days: i64) -> Option<u64> {
     let keep = u64::try_from(keep_days).ok()?;
@@ -534,7 +590,7 @@ fn size_text(bytes: u64) -> String {
 /// The last update, named from the clock's UTC day.
 fn last_update_text(updated_at: Option<i64>, now: i64) -> String {
     let Some(at) = updated_at else {
-        return "No update yet".to_owned();
+        return "Not fetched yet".to_owned();
     };
     let text = utc_text(at);
     let Some((date, time)) = text.split_once(' ') else {
@@ -544,10 +600,8 @@ fn last_update_text(updated_at: Option<i64>, now: i64) -> String {
     let day = at.div_euclid(86_400);
     if day == today {
         format!("Last update today at {time}")
-    } else if day == today - 1 {
-        format!("Last update yesterday at {time}")
     } else {
-        format!("Last update on {date} at {time}")
+        format!("Last update {date} at {time}")
     }
 }
 
@@ -668,19 +722,19 @@ mod tests {
     const NOW: i64 = 1_000_000;
 
     #[test]
-    fn the_last_update_names_today_yesterday_or_its_day() {
-        assert_eq!(last_update_text(None, NOW), "No update yet");
+    fn the_last_update_names_today_or_its_day() {
+        assert_eq!(last_update_text(None, NOW), "Not fetched yet");
         assert_eq!(
             last_update_text(Some(NOW - 3_600), NOW),
             "Last update today at 12:46"
         );
         assert_eq!(
             last_update_text(Some(NOW - 2 * 86_400), NOW),
-            "Last update on 1970-01-10 at 13:46"
+            "Last update 1970-01-10 at 13:46"
         );
         assert_eq!(
             last_update_text(Some(NOW - 86_400), NOW),
-            "Last update yesterday at 13:46"
+            "Last update 1970-01-11 at 13:46"
         );
     }
 }
