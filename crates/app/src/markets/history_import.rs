@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use egui::Context;
 use mop_core::industry::TypeId;
@@ -21,6 +22,8 @@ use crate::setup::market_data;
 
 /// The seconds between two day requests' starts.
 const REQUEST_GAP_SECS: i64 = 1;
+/// The seconds between two planning passes while no run is going.
+const PLAN_GAP_SECS: i64 = 1;
 /// The seconds after a run ends before another may start.
 const RETRY_GAP_SECS: i64 = 3_600;
 /// The seconds in a whole UTC day.
@@ -104,6 +107,8 @@ struct Inner {
     newest_day: Option<i64>,
     /// The newest day a planning pass pruned before, so it runs once per window.
     pruned_from: Option<i64>,
+    /// The clock time of the last planning pass, so settings are read at most once a second.
+    last_planned: Option<i64>,
 }
 
 /// The state's handle, kept in the egui context.
@@ -146,6 +151,7 @@ fn handle(ctx: &Context) -> Handle {
             yesterday: 0,
             newest_day: None,
             pruned_from: None,
+            last_planned: None,
         })),
     };
     ctx.data_mut(|data| data.insert_temp(state_key(), made.clone()));
@@ -203,34 +209,110 @@ pub fn tick(cx: &mut Shared, ctx: &Context) {
         apply(cx, ctx, &held, answer);
     }
     let now = (cx.clock)();
-    {
+    let (busy, running) = {
         let inner = lock(&held.inner);
-        if inner.busy {
-            return;
-        }
-        if inner.running {
-            drop(inner);
-            pump(cx, ctx, &held, now);
-            return;
-        }
+        (inner.busy, inner.running)
+    };
+    if busy {
+        wake_later(ctx, &held, now);
+        return;
     }
-    let plan = match plan(cx, &held) {
+    if running {
+        pump(cx, ctx, &held, now);
+        wake_later(ctx, &held, now);
+        return;
+    }
+    if !plan_due(&held, now) {
+        wake_later(ctx, &held, now);
+        return;
+    }
+    lock(&held.inner).last_planned = Some(now);
+    let planned = plan(cx, &held);
+    let plan = match planned {
         Ok(plan) => plan,
         Err(text) => {
             end_run(&held, now, Some(text));
+            wake_later(ctx, &held, now);
             return;
         }
     };
     let mut inner = lock(&held.inner);
-    if inner.running || inner.busy || plan.days.is_empty() {
-        return;
-    }
-    if !due(inner.last_ended, now) {
+    if inner.running || inner.busy || plan.days.is_empty() || !due(inner.last_ended, now) {
+        drop(inner);
+        wake_later(ctx, &held, now);
         return;
     }
     begin(&mut inner, &plan, now);
     drop(inner);
     pump(cx, ctx, &held, now);
+    wake_later(ctx, &held, now);
+}
+
+/// Whether the second since the last planning pass has passed, so settings are read at most once a
+/// second.
+fn plan_due(held: &Handle, now: i64) -> bool {
+    match lock(&held.inner)
+        .last_planned
+        .and_then(|at| at.checked_add(PLAN_GAP_SECS))
+    {
+        Some(next) => now >= next,
+        None => true,
+    }
+}
+
+/// Asks egui for a frame when the import next has something to do. Without it an idle window would
+/// stand still between requests and before the hourly and daily checks.
+fn wake_later(ctx: &Context, held: &Handle, now: i64) {
+    let wait = {
+        let inner = lock(&held.inner);
+        wake_after(
+            inner.enabled,
+            inner.running,
+            inner.busy,
+            inner.next_at,
+            inner.last_ended,
+            now,
+        )
+    };
+    if let Some(seconds) = wait {
+        let seconds = u64::try_from(seconds).unwrap_or(0);
+        ctx.request_repaint_after(Duration::from_secs(seconds));
+    }
+}
+
+/// The seconds until the import next has something to do: the rest of the gap between requests or
+/// of a rate-limit wait while a run is going, the rest of the hour after a run ended, and never
+/// more than an hour, so the daily fetch is not missed. `None` when the import is off.
+fn wake_after(
+    enabled: bool,
+    running: bool,
+    busy: bool,
+    next_at: i64,
+    last_ended: Option<i64>,
+    now: i64,
+) -> Option<i64> {
+    if !enabled {
+        return None;
+    }
+    let wait = if running {
+        if busy {
+            // The worker asks for a frame when its answer is ready.
+            RETRY_GAP_SECS
+        } else {
+            next_at.checked_sub(now).unwrap_or(RETRY_GAP_SECS)
+        }
+    } else {
+        match last_ended {
+            // An ended time so far back that the sum overflows has its hour long past.
+            Some(at) => at
+                .checked_add(RETRY_GAP_SECS)
+                .unwrap_or(i64::MAX)
+                .checked_sub(now)
+                .unwrap_or(RETRY_GAP_SECS),
+            None => RETRY_GAP_SECS,
+        }
+    };
+    Some(wait.clamp(0, RETRY_GAP_SECS))
 }
 
 /// What the wanted window and the held range say the next run must fetch.
@@ -524,8 +606,8 @@ fn apply(cx: &mut Shared, ctx: &Context, held: &Handle, answer: Answer) {
     match answer.outcome {
         Outcome::Rows(rows) => save_day(cx, ctx, held, answer.day, rows, now),
         Outcome::Missing => {
-            if answer.day == yesterday || yesterday.checked_sub(1) == Some(answer.day) {
-                end_run(held, now, None);
+            if not_published_yet(held, answer.day, yesterday) {
+                skip_day(ctx, held, now);
             } else {
                 record_day(cx, ctx, held, answer.day, 0, now);
             }
@@ -539,6 +621,29 @@ fn apply(cx: &mut Shared, ctx: &Context, held: &Handle, answer: Answer) {
         }
         Outcome::Failed(text) => end_run(held, now, Some(text)),
     }
+}
+
+/// Whether a missing day is just not published yet: yesterday or the day before, and newer than
+/// every day held or saved so far. Such a day is left out of the held range, so the next run asks
+/// for it again.
+fn not_published_yet(held: &Handle, day: i64, yesterday: i64) -> bool {
+    let newer_than_held = lock(&held.inner).to.is_none_or(|held_to| day > held_to);
+    (day == yesterday || yesterday.checked_sub(1) == Some(day)) && newer_than_held
+}
+
+/// Counts a day EVE Ref has not published yet as done: nothing is saved and the held range does
+/// not move, so the next run asks for it again.
+fn skip_day(ctx: &Context, held: &Handle, now: i64) {
+    let finished = {
+        let mut inner = lock(&held.inner);
+        inner.busy = false;
+        inner.done = inner.done.checked_add(1).unwrap_or(inner.total);
+        inner.remaining.is_empty()
+    };
+    if finished {
+        end_run(held, now, None);
+    }
+    ctx.request_repaint();
 }
 
 /// Saves one day's rows per region, then moves the held range over it.
@@ -666,4 +771,64 @@ fn clear_held(cx: &mut Shared) -> Result<(), String> {
             .map_err(|error| save_error(&error))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_000_000;
+
+    #[test]
+    fn the_wake_covers_the_gap_the_hour_and_the_cap() {
+        // The import is off: nothing is asked for.
+        assert_eq!(
+            wake_after(false, true, false, NOW + 1, Some(NOW), NOW),
+            None
+        );
+        // A run is going and no request is on the worker: the rest of the gap.
+        assert_eq!(
+            wake_after(true, true, false, NOW + 1, Some(NOW), NOW),
+            Some(1)
+        );
+        // A rate limit waits its seconds.
+        assert_eq!(
+            wake_after(true, true, false, NOW + 120, Some(NOW), NOW),
+            Some(120)
+        );
+        // A gap already passed wakes at once.
+        assert_eq!(
+            wake_after(true, true, false, NOW - 5, Some(NOW), NOW),
+            Some(0)
+        );
+        // A wait longer than an hour still wakes at most an hour later.
+        assert_eq!(
+            wake_after(true, true, false, NOW + 7_200, Some(NOW), NOW),
+            Some(RETRY_GAP_SECS)
+        );
+        // A request is on the worker, which asks for a frame itself.
+        assert_eq!(
+            wake_after(true, true, true, NOW + 1, Some(NOW), NOW),
+            Some(RETRY_GAP_SECS)
+        );
+        // A run just ended: the rest of the hour before another may start.
+        assert_eq!(
+            wake_after(true, false, false, NOW, Some(NOW), NOW),
+            Some(RETRY_GAP_SECS)
+        );
+        assert_eq!(
+            wake_after(true, false, false, NOW, Some(NOW - 1_000), NOW),
+            Some(RETRY_GAP_SECS - 1_000)
+        );
+        // An hour long past: at once.
+        assert_eq!(
+            wake_after(true, false, false, NOW, Some(NOW - 7_200), NOW),
+            Some(0)
+        );
+        // Nothing has run yet: the hour, so the first day is not missed.
+        assert_eq!(
+            wake_after(true, false, false, NOW, None, NOW),
+            Some(RETRY_GAP_SECS)
+        );
+    }
 }

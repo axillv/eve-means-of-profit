@@ -608,11 +608,14 @@ fn a_changed_destination_region_drops_the_held_range_and_fetches_again() {
 }
 
 #[test]
-fn a_missing_yesterday_stops_the_run_quietly_and_is_asked_again() {
+fn a_missing_yesterday_is_skipped_quietly_and_asked_again() {
     let folders = Folders::new();
     with_amarr(&folders);
     save(&folders, KEY_KEEP_DAYS, "90");
     let fake = Everef::new();
+    fake.put(DAY_10, missing_reply());
+    fake.put(DAY_9, day_reply(DAY_9, &[10_000_002, 10_000_043]));
+    fake.put(DAY_8, day_reply(DAY_8, &[10_000_002, 10_000_043]));
     let clock = Arc::new(AtomicI64::new(NOW));
     let mut harness = import_harness(&folders, &clock);
     let requests = fake.clone();
@@ -621,13 +624,29 @@ fn a_missing_yesterday_stops_the_run_quietly_and_is_asked_again() {
         .import_sales_history_at_start(Arc::new(fake));
 
     settle_until(&mut harness, &clock, "the missing day", |h| {
-        !requests.calls().is_empty() && !history_import::running(&h.ctx)
+        requests.calls().len() >= 90 && !history_import::running(&h.ctx)
     });
 
-    assert_eq!(requests.calls(), vec![DAY_10.to_owned()]);
+    let calls = requests.calls();
+    assert_eq!(calls.len(), 90, "the run goes on past the missing day");
+    assert_eq!(&calls[..3], &[DAY_10, DAY_9, DAY_8], "newest first");
+    assert_eq!(
+        saved(&folders, KEY_HAVE_FROM).as_deref(),
+        Some("-79"),
+        "the older days are saved"
+    );
+    assert_eq!(
+        saved(&folders, KEY_HAVE_TO).as_deref(),
+        Some("9"),
+        "the held range ends on the day before yesterday"
+    );
+    let store = folders.store();
+    assert_eq!(
+        store.day_history(34, 10_000_002).expect("rows").len(),
+        2,
+        "the two published days are kept"
+    );
     assert_eq!(history_import::failure(&harness.ctx), None);
-    assert_eq!(saved(&folders, KEY_HAVE_FROM), None, "nothing is saved");
-    assert_eq!(saved(&folders, KEY_UPDATED_AT), None);
     assert!(
         !sales_failure_notice(&mut harness),
         "a missing day is not a failure"
@@ -636,15 +655,18 @@ fn a_missing_yesterday_stops_the_run_quietly_and_is_asked_again() {
     let ended = clock.load(Ordering::SeqCst);
     clock.store(ended + 3_601, Ordering::SeqCst);
     settle_until(&mut harness, &clock, "the next ask", |h| {
-        requests.calls().len() >= 2 && !history_import::running(&h.ctx)
+        requests.calls().len() >= 91 && !history_import::running(&h.ctx)
     });
 
-    assert_eq!(
-        requests.calls(),
-        vec![DAY_10.to_owned(), DAY_10.to_owned()],
-        "yesterday is asked again"
-    );
+    let calls = requests.calls();
+    assert_eq!(calls.len(), 91, "only yesterday is asked again");
+    assert_eq!(calls.last().map(String::as_str), Some(DAY_10));
     assert_eq!(history_import::failure(&harness.ctx), None);
+    assert_eq!(
+        saved(&folders, KEY_HAVE_TO).as_deref(),
+        Some("9"),
+        "the held range still ends on the day before yesterday"
+    );
 }
 
 #[test]
