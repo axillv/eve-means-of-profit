@@ -24,6 +24,9 @@ use crate::setup::market_data;
 const REQUEST_GAP_SECS: i64 = 1;
 /// The seconds between two planning passes while no run is going.
 const PLAN_GAP_SECS: i64 = 1;
+/// The seconds between two idle checks while no run is going: a changed Keep, a changed route or a
+/// new day is then seen within a minute without redrawing every frame.
+const IDLE_GAP_SECS: i64 = 60;
 /// The seconds after a run ends before another may start.
 const RETRY_GAP_SECS: i64 = 3_600;
 /// The seconds in a whole UTC day.
@@ -265,14 +268,7 @@ fn plan_due(held: &Handle, now: i64) -> bool {
 fn wake_later(ctx: &Context, held: &Handle, now: i64) {
     let wait = {
         let inner = lock(&held.inner);
-        wake_after(
-            inner.enabled,
-            inner.running,
-            inner.busy,
-            inner.next_at,
-            inner.last_ended,
-            now,
-        )
+        wake_after(inner.enabled, inner.running, inner.busy, inner.next_at, now)
     };
     if let Some(seconds) = wait {
         let seconds = u64::try_from(seconds).unwrap_or(0);
@@ -281,36 +277,21 @@ fn wake_later(ctx: &Context, held: &Handle, now: i64) {
 }
 
 /// The seconds until the import next has something to do: the rest of the gap between requests or
-/// of a rate-limit wait while a run is going, the rest of the hour after a run ended, and never
-/// more than an hour, so the daily fetch is not missed. `None` when the import is off.
-fn wake_after(
-    enabled: bool,
-    running: bool,
-    busy: bool,
-    next_at: i64,
-    last_ended: Option<i64>,
-    now: i64,
-) -> Option<i64> {
+/// of a rate-limit wait while a run is going, and an idle check once a minute while no run is going,
+/// so a changed Keep or route and a new day are seen soon after. A wait is never more than an hour,
+/// so the daily fetch is not missed. `None` when the import is off.
+fn wake_after(enabled: bool, running: bool, busy: bool, next_at: i64, now: i64) -> Option<i64> {
     if !enabled {
         return None;
     }
-    let wait = if running {
-        if busy {
-            // The worker asks for a frame when its answer is ready.
-            RETRY_GAP_SECS
-        } else {
-            next_at.checked_sub(now).unwrap_or(RETRY_GAP_SECS)
-        }
+    if !running {
+        return Some(IDLE_GAP_SECS);
+    }
+    let wait = if busy {
+        // The worker asks for a frame when its answer is ready.
+        RETRY_GAP_SECS
     } else {
-        match last_ended {
-            // An ended time so far back that the sum overflows has its hour long past.
-            Some(at) => at
-                .checked_add(RETRY_GAP_SECS)
-                .unwrap_or(i64::MAX)
-                .checked_sub(now)
-                .unwrap_or(RETRY_GAP_SECS),
-            None => RETRY_GAP_SECS,
-        }
+        next_at.checked_sub(now).unwrap_or(RETRY_GAP_SECS)
     };
     Some(wait.clamp(0, RETRY_GAP_SECS))
 }
@@ -607,7 +588,7 @@ fn apply(cx: &mut Shared, ctx: &Context, held: &Handle, answer: Answer) {
         Outcome::Rows(rows) => save_day(cx, ctx, held, answer.day, rows, now),
         Outcome::Missing => {
             if not_published_yet(held, answer.day, yesterday) {
-                skip_day(ctx, held, now);
+                skip_day(ctx, held, answer.day, now);
             } else {
                 record_day(cx, ctx, held, answer.day, 0, now);
             }
@@ -632,11 +613,21 @@ fn not_published_yet(held: &Handle, day: i64, yesterday: i64) -> bool {
 }
 
 /// Counts a day EVE Ref has not published yet as done: nothing is saved and the held range does
-/// not move, so the next run asks for it again.
-fn skip_day(ctx: &Context, held: &Handle, now: i64) {
+/// not move, so the next run asks for it again. Every newer day still waiting is dropped with it,
+/// because one of them saving later would widen the held range over the missing day and it would
+/// never be asked again.
+fn skip_day(ctx: &Context, held: &Handle, day: i64, now: i64) {
     let finished = {
         let mut inner = lock(&held.inner);
         inner.busy = false;
+        let dropped = inner
+            .remaining
+            .iter()
+            .filter(|queued| **queued > day)
+            .count();
+        inner.remaining.retain(|queued| *queued <= day);
+        // Every dropped day was still waiting, so the count cannot exceed the total.
+        inner.total = inner.total.checked_sub(dropped).unwrap_or(inner.total);
         inner.done = inner.done.checked_add(1).unwrap_or(inner.total);
         inner.remaining.is_empty()
     };
@@ -780,55 +771,36 @@ mod tests {
     const NOW: i64 = 1_000_000;
 
     #[test]
-    fn the_wake_covers_the_gap_the_hour_and_the_cap() {
+    fn the_wake_covers_the_gap_the_idle_check_and_the_cap() {
         // The import is off: nothing is asked for.
-        assert_eq!(
-            wake_after(false, true, false, NOW + 1, Some(NOW), NOW),
-            None
-        );
+        assert_eq!(wake_after(false, true, false, NOW + 1, NOW), None);
+        assert_eq!(wake_after(false, false, false, NOW, NOW), None);
         // A run is going and no request is on the worker: the rest of the gap.
-        assert_eq!(
-            wake_after(true, true, false, NOW + 1, Some(NOW), NOW),
-            Some(1)
-        );
+        assert_eq!(wake_after(true, true, false, NOW + 1, NOW), Some(1));
         // A rate limit waits its seconds.
-        assert_eq!(
-            wake_after(true, true, false, NOW + 120, Some(NOW), NOW),
-            Some(120)
-        );
+        assert_eq!(wake_after(true, true, false, NOW + 120, NOW), Some(120));
         // A gap already passed wakes at once.
-        assert_eq!(
-            wake_after(true, true, false, NOW - 5, Some(NOW), NOW),
-            Some(0)
-        );
+        assert_eq!(wake_after(true, true, false, NOW - 5, NOW), Some(0));
         // A wait longer than an hour still wakes at most an hour later.
         assert_eq!(
-            wake_after(true, true, false, NOW + 7_200, Some(NOW), NOW),
+            wake_after(true, true, false, NOW + 7_200, NOW),
             Some(RETRY_GAP_SECS)
         );
         // A request is on the worker, which asks for a frame itself.
         assert_eq!(
-            wake_after(true, true, true, NOW + 1, Some(NOW), NOW),
+            wake_after(true, true, true, NOW + 1, NOW),
             Some(RETRY_GAP_SECS)
         );
-        // A run just ended: the rest of the hour before another may start.
+        // No run going: an idle check once a minute, whether a run just ended, the hour is long
+        // past or nothing has run yet. `due` keeps the hour between two runs.
         assert_eq!(
-            wake_after(true, false, false, NOW, Some(NOW), NOW),
-            Some(RETRY_GAP_SECS)
+            wake_after(true, false, false, NOW, NOW),
+            Some(IDLE_GAP_SECS)
         );
         assert_eq!(
-            wake_after(true, false, false, NOW, Some(NOW - 1_000), NOW),
-            Some(RETRY_GAP_SECS - 1_000)
+            wake_after(true, false, false, NOW, NOW - 7_200),
+            Some(IDLE_GAP_SECS)
         );
-        // An hour long past: at once.
-        assert_eq!(
-            wake_after(true, false, false, NOW, Some(NOW - 7_200), NOW),
-            Some(0)
-        );
-        // Nothing has run yet: the hour, so the first day is not missed.
-        assert_eq!(
-            wake_after(true, false, false, NOW, None, NOW),
-            Some(RETRY_GAP_SECS)
-        );
+        assert_eq!(wake_after(true, false, false, NOW, NOW), Some(60));
     }
 }

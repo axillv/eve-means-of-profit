@@ -670,6 +670,73 @@ fn a_missing_yesterday_is_skipped_quietly_and_asked_again() {
 }
 
 #[test]
+fn a_missing_day_before_yesterday_drops_the_newer_days_with_it() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    save(&folders, KEY_KEEP_DAYS, "90");
+    save(&folders, KEY_HAVE_FROM, "-79");
+    save(&folders, KEY_HAVE_TO, "8");
+    save(&folders, KEY_HAVE_REGIONS, "10000002,10000043");
+    let fake = Everef::new();
+    fake.put(DAY_9, missing_reply());
+    fake.put(DAY_10, day_reply(DAY_10, &[10_000_002, 10_000_043]));
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let mut harness = import_harness(&folders, &clock);
+    let requests = fake.clone();
+    harness
+        .state_mut()
+        .import_sales_history_at_start(Arc::new(fake.clone()));
+
+    settle_until(&mut harness, &clock, "the missing day", |h| {
+        !requests.calls().is_empty() && !history_import::running(&h.ctx)
+    });
+
+    let calls = requests.calls();
+    assert_eq!(
+        calls,
+        vec![DAY_9.to_owned()],
+        "the newer day is dropped with the missing one"
+    );
+    assert_eq!(
+        saved(&folders, KEY_HAVE_TO).as_deref(),
+        Some("8"),
+        "the held range does not move"
+    );
+    assert!(
+        folders
+            .store()
+            .day_history(34, 10_000_002)
+            .expect("the rows")
+            .is_empty(),
+        "the newer day is not saved"
+    );
+    assert_eq!(history_import::failure(&harness.ctx), None);
+    assert!(
+        !sales_failure_notice(&mut harness),
+        "a missing day is not a failure"
+    );
+
+    let ended = clock.load(Ordering::SeqCst);
+    fake.put(DAY_9, day_reply(DAY_9, &[10_000_002, 10_000_043]));
+    clock.store(ended + 3_601, Ordering::SeqCst);
+    settle_until(&mut harness, &clock, "the next ask", |h| {
+        requests.calls().len() >= 3 && !history_import::running(&h.ctx)
+    });
+
+    let calls = requests.calls();
+    assert_eq!(
+        &calls[1..],
+        &[DAY_9, DAY_10],
+        "both days are asked again an hour later"
+    );
+    assert_eq!(
+        saved(&folders, KEY_HAVE_TO).as_deref(),
+        Some("10"),
+        "the range moves only once both days are saved"
+    );
+}
+
+#[test]
 fn a_failed_fetch_shows_in_the_section_and_the_next_try_clears_it() {
     let folders = Folders::new();
     with_amarr(&folders);
