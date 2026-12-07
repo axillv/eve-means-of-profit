@@ -579,24 +579,15 @@ fn item_cell(
         },
     );
 
-    ui.scope_builder(
-        UiBuilder::new()
-            .max_rect(Rect::from_min_max(
-                pos2(name_left, full.min.y),
-                pos2(name_right, full.max.y),
-            ))
-            .layout(Layout::left_to_right(Align::Center)),
-        |ui| {
-            ui.add(Label::new(RichText::new(name).size(14.0).color(color)).truncate());
-        },
-    );
+    let name_box = Rect::from_min_max(pos2(name_left, full.min.y), pos2(name_right, full.max.y));
+    let name_end = name_label(ui, name, color, name_box);
 
     if extra.pinned {
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(Rect::from_min_max(
-                    pos2(name_right + 8.0, full.min.y),
-                    pos2(name_right + 8.0 + 13.0, full.max.y),
+                    pos2(name_end + 8.0, full.min.y),
+                    pos2(name_end + 8.0 + 13.0, full.max.y),
                 ))
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| pin_mark(ui, style),
@@ -660,6 +651,22 @@ fn item_cell(
             },
         );
     }
+}
+
+/// The item name inside `box`, cut with "…", returning the right edge of the name as drawn.
+fn name_label(ui: &mut Ui, name: &str, color: Color32, name_box: Rect) -> f32 {
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(name_box)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.add(Label::new(RichText::new(name).size(14.0).color(color)).truncate())
+                .rect
+                .max
+                .x
+        },
+    )
+    .inner
 }
 
 /// The Sell cell: the table's own value, with the copy button 6 px to its left on a hovered row.
