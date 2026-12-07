@@ -8,6 +8,7 @@ mod fields;
 pub(crate) mod freight;
 pub mod history;
 mod invention;
+pub(crate) mod market_data;
 mod price_rule;
 mod structures;
 pub mod value_prices;
@@ -62,9 +63,10 @@ pub struct SetupPage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SetupPanel {
+    #[default]
+    MarketData,
     Facilities,
     FreightServices,
-    #[default]
     PriceHistory,
     PriceRule,
     Structures,
@@ -77,6 +79,7 @@ pub enum SetupPanel {
 impl SetupPanel {
     pub fn title(self) -> &'static str {
         match self {
+            Self::MarketData => "Market data",
             Self::Facilities => "Facilities",
             Self::FreightServices => "Freight services",
             Self::PriceHistory => "Price history",
@@ -95,6 +98,7 @@ pub const SECTIONS: &[(&str, &[SetupPanel])] = &[
     (
         "PRICES",
         &[
+            SetupPanel::MarketData,
             SetupPanel::PriceHistory,
             SetupPanel::PriceRule,
             SetupPanel::ValuePrices,
@@ -376,6 +380,7 @@ pub(super) fn take_read(reading: &mut Option<Reading>, cx: &mut Shared) -> Optio
 /// Draws the body of one Setup panel.
 pub fn show(_page: &mut SetupPage, panel: SetupPanel, ui: &mut Ui, cx: &mut Shared) {
     match panel {
+        SetupPanel::MarketData => market_data::show(ui, cx),
         SetupPanel::Facilities => facilities::show(ui, cx),
         SetupPanel::FreightServices => freight::show(ui, cx),
         SetupPanel::PriceHistory => history::show(ui, cx),
@@ -581,7 +586,8 @@ mod tests {
     }
 
     /// Every section, in the order the list shows them.
-    const ALL_PANELS: [SetupPanel; 9] = [
+    const ALL_PANELS: [SetupPanel; 10] = [
+        SetupPanel::MarketData,
         SetupPanel::PriceHistory,
         SetupPanel::PriceRule,
         SetupPanel::ValuePrices,
@@ -615,6 +621,7 @@ mod tests {
 
     #[test]
     fn the_setup_panel_titles_are_unchanged_and_display_has_its_own() {
+        assert_eq!(SetupPanel::MarketData.title(), "Market data");
         assert_eq!(SetupPanel::Facilities.title(), "Facilities");
         assert_eq!(SetupPanel::FreightServices.title(), "Freight services");
         assert_eq!(SetupPanel::PriceHistory.title(), "Price history");

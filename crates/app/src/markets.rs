@@ -22,6 +22,7 @@ use crate::build::state::type_name;
 use crate::characters;
 use crate::kit::{self, ButtonKind, Header, SheetHeader};
 use crate::orders::rows::grouped;
+use crate::setup::market_data;
 use crate::status::Notice;
 use crate::table::model::{Column as TableColumn, ColumnKind, Direction, Row};
 use crate::table::{self, Table};
@@ -33,10 +34,11 @@ pub mod update;
 
 use books::{Book, Resolved};
 
-/// Past this age the prices in the header turn amber.
-pub const PRICE_LIMIT_SECS: i64 = 1_800;
-/// Past this age the order books in the header turn amber.
-pub const BOOK_LIMIT_SECS: i64 = 900;
+/// The seconds an age limit saved in minutes means. The page keeps minutes from 1 to 1,440, so this
+/// cannot overflow.
+fn limit_seconds(minutes: i64) -> i64 {
+    minutes.checked_mul(60).unwrap_or(i64::MAX)
+}
 
 /// The words for an age and whether it is past its limit.
 pub fn header_age(age: i64, limit: i64) -> (String, bool) {
@@ -52,7 +54,14 @@ pub fn header_age(age: i64, limit: i64) -> (String, bool) {
 }
 
 /// The age line beside the title. Before the first update only the prices' absence is said.
-fn header_sub(ctx: &Context, books: &[Book], style: Style, now: i64) -> WidgetText {
+fn header_sub(
+    ctx: &Context,
+    books: &[Book],
+    style: Style,
+    now: i64,
+    price_limit: i64,
+    book_limit: i64,
+) -> WidgetText {
     let Some(at) = update::prices_at(ctx) else {
         return RichText::new("Prices not loaded yet")
             .color(style.mute)
@@ -60,7 +69,7 @@ fn header_sub(ctx: &Context, books: &[Book], style: Style, now: i64) -> WidgetTe
     };
     // Saturating is meant: a publish time after `now` (clock skew) floors to "just now" below,
     // and a clock before 1970 is not a case the app runs in.
-    let (prices, stale_prices) = header_age(now.saturating_sub(at), PRICE_LIMIT_SECS);
+    let (prices, stale_prices) = header_age(now.saturating_sub(at), price_limit);
     let mut job = LayoutJob::default();
     let format = |stale: bool| TextFormat {
         font_id: FontId::proportional(14.0),
@@ -71,7 +80,7 @@ fn header_sub(ctx: &Context, books: &[Book], style: Style, now: i64) -> WidgetTe
     job.append(&prices, 0.0, format(stale_prices));
     if let Some(fetched) = books.iter().map(|book| book.fetched_at).min() {
         // Saturating is meant, as for the prices above.
-        let (order_books, stale_books) = header_age(now.saturating_sub(fetched), BOOK_LIMIT_SECS);
+        let (order_books, stale_books) = header_age(now.saturating_sub(fetched), book_limit);
         job.append(" · order books ", 0.0, format(false));
         job.append(&order_books, 0.0, format(stale_books));
     }
@@ -110,7 +119,10 @@ pub fn show(ui: &mut Ui, cx: &mut Shared) {
     };
     // The app's central panel already lays the page out and pads it.
     let ctx = ui.ctx().clone();
-    let sub = header_sub(&ctx, &books, style, (cx.clock)());
+    let saved = market_data::load(&mut cx.store, &mut cx.notices);
+    let price_limit = limit_seconds(saved.price_limit_min);
+    let book_limit = limit_seconds(saved.book_limit_min);
+    let sub = header_sub(&ctx, &books, style, (cx.clock)(), price_limit, book_limit);
     let mut header_style = style;
     header_style.sizes.page_header = 28.0;
     header_style.sizes.page_header_gap = 8.0;

@@ -28,6 +28,7 @@ use tempfile::TempDir;
 mod facilities;
 mod freight;
 mod history;
+mod market_data;
 mod rules;
 mod shots;
 
@@ -100,8 +101,10 @@ impl Folders {
     }
 }
 
+/// The words the Market data section opens with, as the section list shows it first.
+const MARKET_DATA_OPENS: &str = "Sales history";
 /// The words the Price history section opens with.
-const HISTORY_OPENS: &str = "One reading a day is kept for each market, for as long as its rule says. Sizes are estimates; the footer shows the real file size.";
+const PRICE_HISTORY_OPENS: &str = "One reading a day is kept for each market, for as long as its rule says. Sizes are estimates; the footer shows the real file size.";
 
 /// The window the checks run in: tall, so that a drop-down's list fits below its box. The
 /// pictures are taken at the size the owner asked for, see [`start_at`].
@@ -125,7 +128,10 @@ fn start_at(folders: &Folders, size: egui::Vec2) -> Harness<'static, App> {
     harness.run_steps(2);
     click(&mut harness, Page::Setup.label());
     assert!(shown(&harness, "PRICES"), "the section list shows");
-    assert!(shown(&harness, HISTORY_OPENS), "Price history opens first");
+    assert!(
+        shown(&harness, MARKET_DATA_OPENS),
+        "Market data opens first"
+    );
     harness
 }
 
@@ -388,7 +394,8 @@ fn every_section_opens_its_body() {
     let folders = Folders::new();
     let mut harness = start(&folders);
     let sections = [
-        ("Price history", HISTORY_OPENS),
+        ("Market data", MARKET_DATA_OPENS),
+        ("Price history", PRICE_HISTORY_OPENS),
         ("Price rule", "Forge sell, 5% price"),
         ("Value prices", "Value items at"),
         ("Fees and skills", "Sales tax"),
@@ -433,7 +440,10 @@ fn an_old_saved_setup_panel_list_opens_the_list() {
         .expect("the old panel list saves");
     let mut harness = start(&folders);
     assert!(shown(&harness, "PRICES"), "the list opens");
-    assert!(shown(&harness, HISTORY_OPENS), "Price history opens first");
+    assert!(
+        shown(&harness, MARKET_DATA_OPENS),
+        "Market data opens first"
+    );
     assert!(
         harness.state_mut().shared_mut().notices.is_empty(),
         "the old panel list is no error"

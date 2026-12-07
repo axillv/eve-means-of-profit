@@ -663,9 +663,8 @@ impl Store {
         Ok(())
     }
 
-    /// Saves an item's ESI sales history in one region: the type's earlier rows there go, then the
-    /// newest 30 days are written, all in one transaction. An empty list deletes the type's rows and
-    /// writes nothing.
+    /// Saves the newest 30 of an item's ESI sales days in one region, all in one transaction. A day
+    /// already stored is replaced; every older day stays. An empty list writes nothing.
     pub fn save_day_history(
         &mut self,
         type_id: TypeId,
@@ -673,10 +672,6 @@ impl Store {
         days: &[HistoryDay],
     ) -> Result<u64> {
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM market_history WHERE type_id = ?1 AND region = ?2",
-            params![i64::from(type_id), i64::from(region)],
-        )?;
         let keep = usize::try_from(HISTORY_DAYS)
             .ok()
             .ok_or(StoreError::TooLarge)?;
@@ -716,6 +711,14 @@ impl Store {
         )?;
         tx.commit()?;
         u64::try_from(removed).ok().ok_or(StoreError::TooLarge)
+    }
+
+    /// How many sales history rows are stored, across every type and region.
+    pub fn day_history_rows(&self) -> Result<u64> {
+        let rows: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM market_history", [], |row| row.get(0))?;
+        u64::try_from(rows).ok().ok_or(StoreError::TooLarge)
     }
 
     /// One type's saved sales history in one region, oldest day first.
@@ -1376,9 +1379,12 @@ mod tests {
     }
 
     #[test]
-    fn saving_day_history_keeps_the_newest_30_days() {
+    fn saving_day_history_keeps_older_days_too() {
         let (_dir, _path, mut store) = open_temp();
-        let days = (20_455..=20_485)
+        store
+            .save_day_history(34, FORGE_REGION, &[history_day(20_455, 100_000, 100)])
+            .expect("an older day");
+        let days = (20_456..=20_486)
             .map(|day| history_day(day, 100_000, 100))
             .collect::<Vec<_>>();
 
@@ -1389,13 +1395,13 @@ mod tests {
             30
         );
         let saved = store.day_history(34, FORGE_REGION).expect("days");
-        assert_eq!(saved.len(), 30);
-        assert_eq!(saved.first().map(|day| day.day), Some(20_456));
-        assert_eq!(saved.last().map(|day| day.day), Some(20_485));
+        assert_eq!(saved.len(), 31, "the older day stays");
+        assert_eq!(saved.first().map(|day| day.day), Some(20_455));
+        assert_eq!(saved.last().map(|day| day.day), Some(20_486));
         assert_eq!(
             store.day_stat(34, FORGE_REGION).expect("stat"),
             Some(DayStat {
-                last_day: 20_485,
+                last_day: 20_486,
                 units_day: 100,
                 middle: Money::from_ten_thousandths(100_000),
                 days: 30,
@@ -1404,7 +1410,7 @@ mod tests {
     }
 
     #[test]
-    fn saving_day_history_replaces_the_type_and_keeps_one_row_a_day() {
+    fn saving_day_history_replaces_one_day_and_keeps_older_days() {
         let (_dir, _path, mut store) = open_temp();
         let first = (20_455..=20_485)
             .map(|day| history_day(day, 100_000, 100))
@@ -1424,22 +1430,27 @@ mod tests {
             2
         );
         let saved = store.day_history(34, FORGE_REGION).expect("days");
-        assert_eq!(saved.len(), 2);
-        assert_eq!(saved[0].day, 20_485);
-        assert_eq!(saved[0].average, Money::from_ten_thousandths(200_000));
+        assert_eq!(saved.len(), 31, "the earlier days stay");
+        assert_eq!(saved[0].day, 20_456);
+        let replaced = saved
+            .iter()
+            .find(|day| day.day == 20_485)
+            .expect("the replaced day");
+        assert_eq!(replaced.average, Money::from_ten_thousandths(200_000));
+        assert_eq!(saved.last().map(|day| day.day), Some(20_486));
         assert_eq!(
             store.day_stat(34, FORGE_REGION).expect("stat"),
             Some(DayStat {
                 last_day: 20_486,
-                units_day: 3,
-                middle: Money::from_ten_thousandths(300_000),
-                days: 2,
+                units_day: 96,
+                middle: Money::from_ten_thousandths(100_000),
+                days: 30,
             })
         );
     }
 
     #[test]
-    fn an_empty_day_history_deletes_the_type() {
+    fn an_empty_day_history_writes_nothing() {
         let (_dir, _path, mut store) = open_temp();
         store
             .save_day_history(34, FORGE_REGION, &[history_day(20_484, 100_000, 30)])
@@ -1448,16 +1459,77 @@ mod tests {
         assert_eq!(
             store
                 .save_day_history(34, FORGE_REGION, &[])
-                .expect("clear"),
+                .expect("empty"),
             0
         );
-        assert!(
-            store
-                .day_history(34, FORGE_REGION)
-                .expect("days")
-                .is_empty()
+        let saved = store.day_history(34, FORGE_REGION).expect("days");
+        assert_eq!(saved.len(), 1, "the earlier day stays");
+        assert_eq!(saved[0].day, 20_484);
+        assert_eq!(
+            store.day_stat(34, FORGE_REGION).expect("stat"),
+            Some(DayStat {
+                last_day: 20_484,
+                units_day: 1,
+                middle: Money::from_ten_thousandths(100_000),
+                days: 1,
+            })
         );
-        assert_eq!(store.day_stat(34, FORGE_REGION).expect("stat"), None);
+    }
+
+    #[test]
+    fn day_history_rows_counts_every_stored_row() {
+        let (_dir, _path, mut store) = open_temp();
+        assert_eq!(store.day_history_rows().expect("count"), 0);
+
+        store
+            .save_day_history(34, FORGE_REGION, &[history_day(20_484, 100_000, 30)])
+            .expect("the Forge");
+        store
+            .save_day_history(
+                35,
+                FORGE_REGION,
+                &[
+                    history_day(20_484, 100_000, 30),
+                    history_day(20_485, 100_000, 30),
+                ],
+            )
+            .expect("two days");
+        store
+            .save_day_history(34, DOMAIN_REGION, &[history_day(20_484, 100_000, 30)])
+            .expect("Domain");
+
+        assert_eq!(store.day_history_rows().expect("count"), 4);
+    }
+
+    #[test]
+    fn an_update_keeps_all_earlier_days_and_takes_the_newer_value() {
+        let (_dir, _path, mut store) = open_temp();
+        let earlier = (20_000..20_365)
+            .map(|day| (TRITANIUM, history_day(day, 100_000, 100)))
+            .collect::<Vec<_>>();
+        store
+            .add_day_history(DOMAIN_REGION, &earlier)
+            .expect("the earlier days");
+        assert_eq!(store.day_history_rows().expect("rows"), 365);
+
+        let mut newer = (20_365..20_395)
+            .map(|day| history_day(day, 200_000, 50))
+            .collect::<Vec<_>>();
+        newer.push(history_day(20_394, 400_000, 60));
+
+        assert_eq!(
+            store
+                .save_day_history(TRITANIUM, DOMAIN_REGION, &newer)
+                .expect("the newer days"),
+            30
+        );
+        assert_eq!(store.day_history_rows().expect("rows"), 395);
+        let saved = store.day_history(TRITANIUM, DOMAIN_REGION).expect("days");
+        assert_eq!(saved.len(), 395);
+        assert_eq!(saved.first().map(|day| day.day), Some(20_000));
+        let last = saved.last().expect("the newest day");
+        assert_eq!(last.day, 20_394);
+        assert_eq!(last.average, Money::from_ten_thousandths(400_000));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 use egui::Key;
 use eve_means_of_profit::markets::books::Book;
 use eve_means_of_profit::markets::menu;
-use eve_means_of_profit::markets::{BOOK_LIMIT_SECS, PRICE_LIMIT_SECS, books, header_age, update};
+use eve_means_of_profit::markets::{books, header_age, update};
 use flate2::{Compression, write::GzEncoder};
 use mop_core::freight::RateCard;
 use mop_core::money::{Money, Rate};
@@ -18,6 +18,7 @@ use mop_esi::http::{Http, HttpRequest, HttpResponse};
 use mop_market::fuzzwork::{BytesHttp, BytesResponse};
 use mop_sde::RouteKind;
 use mop_store::FeeSettings;
+use mop_store::Store;
 use mop_store::plans::SellMode;
 use mop_store::trade_routes::TradeRouteSetup;
 use rusqlite::{Connection, params};
@@ -773,12 +774,12 @@ fn the_header_colours_the_prices_age_and_not_the_books_age() {
         "the ages share the header line"
     );
     assert_eq!(
-        header_age(1_860, PRICE_LIMIT_SECS),
+        header_age(1_860, 1_800),
         ("31 min old".to_owned(), true),
         "the prices age is amber"
     );
     assert_eq!(
-        header_age(120, BOOK_LIMIT_SECS),
+        header_age(120, 900),
         ("2 min old".to_owned(), false),
         "the books age stays muted"
     );
@@ -791,6 +792,42 @@ fn an_age_reads_just_now_and_turns_amber_past_its_limit() {
     assert_eq!(header_age(60, 900), ("1 min old".to_owned(), false));
     assert_eq!(header_age(901, 900), ("15 min old".to_owned(), true));
     assert_eq!(header_age(7_200, 900), ("2 h old".to_owned(), true));
+}
+
+#[test]
+fn a_saved_price_limit_moves_the_amber_line() {
+    let env = env_with_amarr();
+    Store::open(&env.data.join("user.sqlite"), NOW)
+        .expect("the store opens")
+        .store
+        .set_setting("market_data.price_limit_min", "45")
+        .expect("the limit saves");
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let mut harness = update_harness_at(&env, 2, Feed::new(AT_NOW), EsiFeed::default(), &clock);
+    press_update(&mut harness);
+
+    let at = |harness: &mut Harness<'_, App>, minutes: i64| {
+        clock.store(NOW + minutes * 60, Ordering::SeqCst);
+        let mut held = books::held(&harness.ctx);
+        for book in &mut held {
+            book.fetched_at = NOW + minutes * 60;
+        }
+        books::seed(&harness.ctx, &held);
+        harness.run_steps(2);
+        let text = format!("Prices {minutes} min old · order books just now");
+        assert!(shown(harness, &text), "{text:?} is the header line");
+        let area = harness.get_by_label(&text).rect();
+        crate::ui::coloured(harness, area)
+    };
+
+    assert!(
+        !at(&mut harness, 40),
+        "40 minutes is under the saved 45-minute limit, so the header stays mute"
+    );
+    assert!(
+        at(&mut harness, 50),
+        "50 minutes is past the saved 45-minute limit, so the header turns amber"
+    );
 }
 
 #[test]
