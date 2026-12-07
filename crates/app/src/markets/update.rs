@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use egui::Context;
 use mop_core::industry::TypeId;
-use mop_core::trade_route::{self, Order, RouteInput, RouteRow};
+use mop_core::money::Money;
+use mop_core::trade_route::{self, Order, RouteInput};
 use mop_core::volume::Volume;
 use mop_esi::http::Http;
 use mop_esi::layer::Layer;
@@ -157,6 +158,11 @@ pub fn set_cap(ctx: &Context, cap: usize) {
     lock(&handle(ctx).inner).cap = cap;
 }
 
+/// How many items a first pass takes. 50 in the app.
+pub fn cap(ctx: &Context) -> usize {
+    lock(&handle(ctx).inner).cap
+}
+
 /// Whether an update is queued or running.
 pub fn running(ctx: &Context) -> bool {
     lock(&handle(ctx).inner).running
@@ -174,6 +180,9 @@ pub(crate) fn restore_prices_at(ctx: &Context, at: Option<i64>) {
 
 /// Starts one job for the route on screen. A press while one runs does nothing.
 pub(crate) fn start(cx: &mut Shared, ctx: &Context, resolved: &Resolved) {
+    // A press reads the pins and hides again, so a change saved elsewhere is taken in.
+    crate::markets::picks::reload(ctx);
+    let picks = crate::markets::picks::load(cx, ctx);
     let held = handle(ctx);
     let (tx, bytes, http, cap) = {
         let mut inner = lock(&held.inner);
@@ -213,6 +222,8 @@ pub(crate) fn start(cx: &mut Shared, ctx: &Context, resolved: &Resolved) {
         data_dir: cx.data_dir.clone(),
         http,
         cap,
+        pinned: picks.pinned,
+        hidden: picks.hidden,
         tx,
         ctx: ctx.clone(),
     };
@@ -294,6 +305,8 @@ struct Job {
     data_dir: PathBuf,
     http: Arc<dyn Http + Send + Sync>,
     cap: usize,
+    pinned: Vec<TypeId>,
+    hidden: Vec<TypeId>,
     tx: Sender<Answer>,
     ctx: Context,
 }
@@ -353,14 +366,15 @@ impl Job {
         Ok((sell, buy, published, note))
     }
 
-    /// Ranks the items held on both sides by profit per m³, keeping the best `cap`.
-    fn rank(&self, sde: &Sde, sell: Rows, buy: &Rows) -> Vec<(TypeId, RouteRow, Volume)> {
+    /// Ranks the items held on both sides by profit per m³, drops the hidden ones, keeps the best
+    /// `cap`, then appends every pinned id the game data gives a volume, profit or not.
+    fn rank(&self, sde: &Sde, sell: Rows, buy: &Rows) -> Vec<(TypeId, Volume)> {
         let freight = self.resolved.freight.as_ref();
         let jumps = freight.map_or(0, |freight| freight.jumps);
         let card = freight.map(|freight| &freight.card);
         let tax = books::sales_rate(&self.resolved.fees);
         let mode = books::sell_mode(self.resolved.setup.sell_mode, &self.resolved.fees);
-        let mut found = Vec::new();
+        let mut found: Vec<(TypeId, Money, Volume)> = Vec::new();
         for (type_id, source) in sell {
             let Some(destination) = buy.get(&type_id) else {
                 continue;
@@ -398,17 +412,28 @@ impl Job {
             if row.units == 0 {
                 continue;
             }
-            found.push((type_id, row, volume));
+            found.push((type_id, row.profit_per_m3, volume));
         }
-        found.sort_by(|left, right| {
-            right
-                .1
-                .profit_per_m3
-                .cmp(&left.1.profit_per_m3)
-                .then_with(|| left.0.cmp(&right.0))
-        });
+        found.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        found.retain(|(type_id, _, _)| !self.hidden.contains(type_id));
         found.truncate(self.cap);
-        found
+        let mut ranked: Vec<(TypeId, Volume)> = found
+            .into_iter()
+            .map(|(type_id, _, volume)| (type_id, volume))
+            .collect();
+        for &type_id in &self.pinned {
+            if ranked.iter().any(|(ranked, _)| *ranked == type_id) {
+                continue;
+            }
+            let Ok(Some(item)) = sde.item(type_id) else {
+                continue;
+            };
+            let Some(volume) = item.haul_volume() else {
+                continue;
+            };
+            ranked.push((type_id, volume));
+        }
+        ranked
     }
 
     /// Reads the books and history of the ranked items through the shared ESI layer.
@@ -417,7 +442,7 @@ impl Job {
         star: &StarMap,
         from: &StationRef,
         to: &StationRef,
-        ranked: Vec<(TypeId, RouteRow, Volume)>,
+        ranked: Vec<(TypeId, Volume)>,
         prices_at: Option<i64>,
         note: Option<Notice>,
     ) -> Answer {
@@ -427,7 +452,7 @@ impl Job {
         };
         let mut books = Vec::with_capacity(ranked.len());
         let mut items = Vec::with_capacity(ranked.len());
-        for (type_id, _, volume) in ranked {
+        for (type_id, volume) in ranked {
             let source = match book::fetch_orders(&mut layer, self.now, from.region, type_id) {
                 Ok(orders) => orders,
                 Err(error) => {

@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use egui::epaint::PathStroke;
 use egui::{
-    Align, Color32, CornerRadius, FontId, Frame, Galley, Layout, Pos2, Rect, Response, RichText,
-    Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2, WidgetInfo,
-    WidgetText, WidgetType, pos2, vec2,
+    Align, Color32, CornerRadius, FontId, Frame, Galley, Label, Layout, Pos2, Rect, Response,
+    RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2,
+    WidgetInfo, WidgetText, WidgetType, pos2, vec2,
 };
 
 use crate::theme::Style;
@@ -355,10 +355,22 @@ pub fn sheet_header(
     header: SheetHeader<'_>,
     right: impl FnOnce(&mut Ui),
 ) {
+    sheet_header_with_link(ui, style, header, None, right);
+}
+
+/// Like [`sheet_header`], with a link drawn 10 px after the grey count text. Returns whether the
+/// link was clicked.
+fn sheet_header_with_link(
+    ui: &mut Ui,
+    style: &Style,
+    header: SheetHeader<'_>,
+    link: Option<&str>,
+    right: impl FnOnce(&mut Ui),
+) -> bool {
     // The row and the line are exact: neither inserts the layout's item spacing.
     let spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing.y = 0.0;
-    sheet_title_row(ui, style, header, right);
+    let clicked = sheet_title_row(ui, style, header, link, right);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().hline(
         rect.left()..=rect.right(),
@@ -366,6 +378,7 @@ pub fn sheet_header(
         Stroke::new(1.0, style.line),
     );
     ui.spacing_mut().item_spacing.y = spacing.y;
+    clicked
 }
 
 /// A card: the sheet frame with its title row and `body` under it.
@@ -387,6 +400,29 @@ pub fn sheet<R>(
         .inner
 }
 
+/// A card like [`sheet`], whose title row draws `link` 10 px after the grey count text. Returns
+/// the body's result and whether the link was clicked.
+pub fn sheet_with_link<R>(
+    ui: &mut Ui,
+    style: &Style,
+    header: SheetHeader<'_>,
+    link: Option<&str>,
+    right: impl FnOnce(&mut Ui),
+    body: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
+    let mut clicked = false;
+    let result = sheet_frame(style)
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                clicked = sheet_header_with_link(ui, style, header, link, right);
+                body(ui)
+            })
+            .inner
+        })
+        .inner;
+    (result, clicked)
+}
+
 /// A full-width sheet with no title row: the frame and `pad` around its body.
 /// The Markets setup strip uses it, so no other sheet loses its title row.
 pub fn sheet_body<R>(ui: &mut Ui, style: &Style, pad: Vec2, body: impl FnOnce(&mut Ui) -> R) -> R {
@@ -405,7 +441,7 @@ pub fn folded_sheet(
 ) {
     sheet_frame(style).show(ui, |ui| {
         ui.vertical(|ui| {
-            sheet_title_row(ui, style, header, right);
+            sheet_title_row(ui, style, header, None, right);
         });
     });
 }
@@ -418,13 +454,15 @@ fn sheet_frame(style: &Style) -> Frame {
         .corner_radius(CornerRadius::same(style.radius))
 }
 
-/// The 38 px title row of a sheet, inset by the sheet padding, without a line under it.
+/// The 38 px title row of a sheet, inset by the sheet padding, without a line under it. Returns
+/// whether `link` was clicked.
 fn sheet_title_row(
     ui: &mut Ui,
     style: &Style,
     header: SheetHeader<'_>,
+    link: Option<&str>,
     right: impl FnOnce(&mut Ui),
-) {
+) -> bool {
     let (rect, _) = ui.allocate_exact_size(
         vec2(ui.available_width(), style.sizes.sheet_header),
         Sense::hover(),
@@ -440,7 +478,22 @@ fn sheet_title_row(
     if let Some(count) = header.count {
         row.label(RichText::new(count).color(style.mute));
     }
+    let mut clicked = false;
+    if let Some(text) = link {
+        let response = row.add(
+            Label::new(
+                RichText::new(text)
+                    .size(13.0)
+                    .color(style.accent)
+                    .underline(),
+            )
+            .sense(Sense::click()),
+        );
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Link, ui.is_enabled(), text));
+        clicked = response.clicked();
+    }
     row.with_layout(Layout::right_to_left(Align::Center), |ui| right(ui));
+    clicked
 }
 
 /// Lays `text` out on one line, strong for the main button.

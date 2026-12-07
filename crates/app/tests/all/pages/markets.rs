@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 use egui::Key;
 use eve_means_of_profit::markets::books::Book;
 use eve_means_of_profit::markets::menu;
-use eve_means_of_profit::markets::{books, header_age, update};
+use eve_means_of_profit::markets::{books, header_age, picks, update};
 use flate2::{Compression, write::GzEncoder};
 use mop_core::freight::RateCard;
 use mop_core::money::{Money, Rate};
@@ -137,6 +137,7 @@ fn book(type_id: u32, sell: Vec<Order>, buy: Vec<Order>) -> Book {
         history_at: None,
         sell,
         buy,
+        best_ask: None,
     }
 }
 
@@ -297,7 +298,7 @@ fn the_owner_example_and_a_second_item_are_sorted() {
         "ISK/m³",
         "Run: units · ISK",
         "Risk",
-        "sorted by profit per m³",
+        "sorted by profit per m³ · the 50 best items checked against live order books",
     ] {
         assert!(shown(&harness, text), "{text:?} is shown");
     }
@@ -1487,4 +1488,293 @@ fn a_station_search_menu_matches_its_picture() {
     click_chip(&mut harness, "To");
     type_field(&mut harness, "Station name", "Dodixie");
     menu_picture(&mut harness, "markets-station-search");
+}
+
+/// Points the pointer at a row's item name, so its pin, hide and copy buttons show.
+fn hover_row(harness: &mut Harness<'_, App>, name: &str) {
+    crate::ui::hover(harness, name);
+    harness.run_steps(2);
+}
+
+/// Clicks a button on the hovered row.
+fn click_row_button(harness: &mut Harness<'_, App>, label: &str) {
+    crate::ui::click(harness, label);
+    harness.run_steps(2);
+}
+
+/// The saved pick text.
+fn saved_picks(harness: &mut Harness<'_, App>) -> Option<String> {
+    harness
+        .state_mut()
+        .shared_mut()
+        .store
+        .setting(picks::KEY)
+        .expect("the pick setting reads")
+}
+
+/// Saves the sell mode and the picks before the page reads them.
+fn save_market_setup(harness: &mut Harness<'_, App>, sell: SellMode, picks_text: &str) {
+    let store = &mut harness.state_mut().shared_mut().store;
+    store
+        .save_trade_route_setup(
+            "Main run",
+            &TradeRouteSetup {
+                sell_mode: sell,
+                ..TradeRouteSetup::default()
+            },
+        )
+        .expect("the setup is saved");
+    store
+        .set_setting(picks::KEY, picks_text)
+        .expect("the picks are saved");
+}
+
+#[test]
+fn hiding_a_row_removes_it_at_once_and_the_next_update_skips_it() {
+    let env = env_with_amarr();
+    let mut harness = update_harness(&env, 2, Feed::new(AT_NOW), EsiFeed::default());
+    press_update(&mut harness);
+    assert!(shown(&harness, "Tritanium"), "the row is there first");
+
+    hover_row(&mut harness, "Tritanium");
+    click_row_button(&mut harness, "Hide this item");
+    assert!(!shown(&harness, "Tritanium"), "the row leaves at once");
+    assert!(label_has(&harness, " · 1 hidden"), "the header counts it");
+
+    // A fresh context reads the hidden item from the store and leaves it out.
+    drop(harness);
+    let esi = EsiFeed::default();
+    let requests = esi.clone();
+    let mut fresh = update_harness(&env, 2, Feed::new(AT_NOW), esi);
+    assert!(
+        !shown(&fresh, "Tritanium"),
+        "a fresh context still hides it"
+    );
+    assert!(shown(&fresh, "Pyerite"), "the other row stays");
+
+    press_update(&mut fresh);
+    let urls = requests.urls();
+    assert!(
+        urls.iter().all(|url| !url.contains("type_id=34")),
+        "the next update asks for no hidden item: {urls:?}"
+    );
+}
+
+#[test]
+fn show_hidden_brings_the_row_back_and_its_hide_button_unhides_it() {
+    let env = env_with_amarr();
+    let mut harness = page_with_books(&env);
+
+    hover_row(&mut harness, "Pyerite");
+    click_row_button(&mut harness, "Hide this item");
+    assert!(!shown(&harness, "Pyerite"), "the row is hidden");
+    assert_eq!(
+        saved_picks(&mut harness).as_deref(),
+        Some("pinned:;hidden:35")
+    );
+
+    crate::ui::click(&mut harness, "Show hidden");
+    harness.run_steps(2);
+    assert!(shown(&harness, "Pyerite"), "the hidden row comes back");
+    assert!(label_has(&harness, " · 1 hidden"), "it is still counted");
+
+    hover_row(&mut harness, "Pyerite");
+    click_row_button(&mut harness, "Show this item again");
+    assert!(
+        saved_picks(&mut harness).as_deref() == Some("pinned:;hidden:"),
+        "the hide is cleared"
+    );
+    assert!(!label_has(&harness, " · 1 hidden"), "the header forgets it");
+}
+
+#[test]
+fn a_pinned_item_outside_the_cap_is_fetched_and_drawn_with_the_pin() {
+    let env = env_with_amarr();
+    let esi = EsiFeed::default();
+    let requests = esi.clone();
+    let mut harness = update_harness(&env, 1, Feed::new(AT_NOW), esi);
+    harness
+        .state_mut()
+        .shared_mut()
+        .store
+        .set_setting(picks::KEY, "pinned:36;hidden:")
+        .expect("the pin is saved");
+    press_update(&mut harness);
+
+    assert!(
+        requests.urls().iter().any(|url| url.contains("type_id=36")),
+        "the pinned item was fetched: {:?}",
+        requests.urls()
+    );
+    assert!(shown(&harness, "Mexallon"), "the pinned row is drawn");
+    assert!(shown(&harness, "Pinned: always checked"), "its pin shows");
+    assert!(label_has(&harness, " and 1 pinned"), "the header counts it");
+}
+
+#[test]
+fn a_pinned_row_without_profit_keeps_its_row_and_leaves_the_footer() {
+    let env = env_with_amarr();
+    let mut harness = page_with_books(&env);
+    let footer = footer_text(&harness);
+    assert!(!footer.is_empty(), "the footer is drawn");
+
+    harness
+        .state_mut()
+        .shared_mut()
+        .store
+        .set_setting(picks::KEY, "pinned:36;hidden:")
+        .expect("the pin is saved");
+    picks::reload(&harness.ctx);
+    books::seed(
+        &harness.ctx,
+        &[
+            book(
+                TRITANIUM,
+                vec![order("4.60", 100_000), order("4.50", 40_000)],
+                vec![order("5.05", 200_000)],
+            ),
+            book(
+                PYERITE,
+                vec![order("4.00", 100_000)],
+                vec![order("4.35", 100_000)],
+            ),
+            book(36, vec![order("5.00", 10_000)], vec![order("4.00", 10_000)]),
+        ],
+    );
+    harness.run_steps(2);
+
+    assert!(shown(&harness, "Mexallon"), "the pinned row stays");
+    assert!(shown(&harness, "Pinned: always checked"), "its pin shows");
+    assert_eq!(footer_text(&harness), footer, "the footer is unchanged");
+    assert!(
+        shown(&harness, "2 items make a profit"),
+        "a pinned row without profit does not count"
+    );
+}
+
+#[test]
+fn pinning_a_hidden_item_unhides_it() {
+    let env = env_with_amarr();
+    let mut harness = page_with_books(&env);
+
+    hover_row(&mut harness, "Pyerite");
+    click_row_button(&mut harness, "Hide this item");
+    crate::ui::click(&mut harness, "Show hidden");
+    harness.run_steps(2);
+
+    hover_row(&mut harness, "Pyerite");
+    click_row_button(&mut harness, "Pin: always check this item");
+
+    assert_eq!(
+        saved_picks(&mut harness).as_deref(),
+        Some("pinned:35;hidden:"),
+        "the pin replaces the hide"
+    );
+    assert!(shown(&harness, "Pinned: always checked"), "the pin shows");
+    assert!(!label_has(&harness, " · 1 hidden"), "nothing is hidden now");
+}
+
+#[test]
+fn a_broken_saved_pick_list_notices_once_and_counts_as_empty() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    harness
+        .state_mut()
+        .shared_mut()
+        .store
+        .set_setting(picks::KEY, "pinned:oops;hidden:")
+        .expect("the broken text is saved");
+    books::seed(&harness.ctx, &example_books());
+    rail(&mut harness, "Markets");
+    harness.run_steps(2);
+
+    let texts = notices(&mut harness);
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.contains("pins and hides"))
+            .count(),
+        1,
+        "one notice: {texts:?}"
+    );
+    assert_eq!(
+        harness
+            .state_mut()
+            .shared_mut()
+            .store
+            .setting(picks::KEY)
+            .expect("the setting reads"),
+        None,
+        "the broken key is cleared"
+    );
+    assert!(shown(&harness, "Tritanium"), "both rows count as visible");
+    assert!(shown(&harness, "Pyerite"));
+}
+
+#[test]
+fn the_copy_button_copies_one_step_under_the_best_sell_order() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    save_market_setup(&mut harness, SellMode::SellOrder, "pinned:;hidden:");
+    rail(&mut harness, "Markets");
+    let mut tritanium = book(
+        TRITANIUM,
+        vec![order("4.00", 100_000)],
+        vec![order("5.05", 200_000)],
+    );
+    tritanium.best_ask = Some(Money::parse_isk("63,000.00").expect("a sell order"));
+    books::seed(&harness.ctx, &[tritanium]);
+    harness.run_steps(2);
+
+    hover_row(&mut harness, "Tritanium");
+    let tip = crate::ui::hover(&mut harness, "Copy price");
+    assert!(
+        tip.iter().any(|text| text.contains("Copy 62,990.00")),
+        "the hover quotes the stepped price: {tip:?}"
+    );
+    harness.get_by_label("Copy price").click();
+    harness.step();
+    assert_eq!(copied_text(&harness).as_deref(), Some("62990"));
+    let mut buy_orders = page_with_books(&env_with_amarr());
+    hover_row(&mut buy_orders, "Tritanium");
+    assert!(
+        !shown(&buy_orders, "Copy price"),
+        "selling into buy orders has no copy button"
+    );
+}
+
+#[test]
+fn a_pinned_row_and_hidden_link_match_their_picture() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    save_market_setup(&mut harness, SellMode::SellOrder, "pinned:36;hidden:35");
+    rail(&mut harness, "Markets");
+    let mut tritanium = book(
+        TRITANIUM,
+        vec![order("4.00", 100_000)],
+        vec![order("5.05", 200_000)],
+    );
+    tritanium.best_ask = Some(Money::parse_isk("4.70").expect("a sell order"));
+    books::seed(
+        &harness.ctx,
+        &[
+            tritanium,
+            book(
+                PYERITE,
+                vec![order("4.00", 100_000)],
+                vec![order("4.35", 100_000)],
+            ),
+            book(
+                36,
+                vec![order("10.00", 100_000)],
+                vec![order("12.00", 200_000)],
+            ),
+        ],
+    );
+    harness.run_steps(2);
+    hover_row(&mut harness, "Tritanium");
+    crate::ui::picture(&mut harness, "markets-pins");
 }

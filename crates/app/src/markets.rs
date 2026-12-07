@@ -6,9 +6,11 @@ use std::collections::BTreeSet;
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align, Context, FontFamily, FontId, Id, Label, Layout, Rect, RichText, Sense, Stroke, Ui,
-    UiBuilder, WidgetText, vec2,
+    Align, Color32, Context, CornerRadius, FontFamily, FontId, Id, Label, Layout, Rect, RichText,
+    Sense, Stroke, StrokeKind, TextStyle, Ui, UiBuilder, WidgetInfo, WidgetText, WidgetType, pos2,
+    vec2,
 };
+use egui_phosphor::regular::{COPY, EYE_SLASH, PUSH_PIN};
 use mop_core::freight::RateCard;
 use mop_core::money::{Money, Rate};
 use mop_core::trade_route::{HoldFill, RouteError, RouteInput, fill_hold};
@@ -24,15 +26,17 @@ use crate::kit::{self, ButtonKind, Header, SheetHeader};
 use crate::orders::rows::grouped;
 use crate::setup::market_data;
 use crate::status::Notice;
-use crate::table::model::{Column as TableColumn, ColumnKind, Direction, Row};
+use crate::table::model::{Cell, Column as TableColumn, ColumnKind, Direction, Row};
 use crate::table::{self, Table};
 use crate::theme::{SEMIBOLD, Style};
 
 pub mod books;
 pub mod menu;
+pub mod picks;
 pub mod update;
 
-use books::{Book, Resolved};
+use books::{Book, DrawnRow, Resolved};
+use picks::{Pick, Picks};
 
 /// The seconds an age limit saved in minutes means. The page keeps minutes from 1 to 1,440, so this
 /// cannot overflow.
@@ -105,7 +109,10 @@ pub fn show(ui: &mut Ui, cx: &mut Shared) {
     books::load_saved(ui, cx, &resolved.setup);
     let books = books::books(ui);
     let tax = books::sales_rate(&resolved.fees);
-    let (rows, icons, inputs) = books::rows(cx, &books, &resolved, tax);
+    let picks = picks::load(cx, ui.ctx());
+    let show_hidden = picks::show_hidden(ui.ctx());
+    let (rows, drawn, inputs) = books::rows(cx, &books, &resolved, tax, &picks, show_hidden);
+    let profitable = inputs.iter().filter(|input| input.is_some()).count();
     let setup = &resolved.setup;
     let from_full = cx.session.place_label(setup.from_station, cx.sde.as_ref());
     let to_full = cx.session.place_label(setup.to_station, cx.sde.as_ref());
@@ -155,8 +162,9 @@ pub fn show(ui: &mut Ui, cx: &mut Shared) {
             }
         },
     );
-    let chips = setup_strip(ui, cx, &books, &resolved, rows.len(), &names);
-    menu::show(ui, cx, &books, &inputs, &chips);
+    let chips = setup_strip(ui, cx, &books, &resolved, profitable, &names);
+    let route_inputs: Vec<RouteInput<'_>> = inputs.iter().copied().flatten().collect();
+    menu::show(ui, cx, &books, &route_inputs, &chips);
     ui.add_space(style.sizes.sheet_gap - 8.0);
     routes(
         ui,
@@ -165,8 +173,10 @@ pub fn show(ui: &mut Ui, cx: &mut Shared) {
         cx,
         !books.is_empty(),
         &rows,
-        &icons,
+        &drawn,
         &inputs,
+        &picks,
+        show_hidden,
         &resolved,
         &names,
     );
@@ -351,7 +361,7 @@ fn setting_chips(
 /// The results table above a footer that fills one hold, or the one line that says what will fill it.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the page hands the sheet its style, density, state, books, routes and names"
+    reason = "the page hands the sheet its style, density, state, books, rows, picks and names"
 )]
 fn routes(
     ui: &mut Ui,
@@ -360,18 +370,29 @@ fn routes(
     cx: &mut Shared,
     has_books: bool,
     rows: &[Row],
-    icons: &[u32],
-    inputs: &[RouteInput<'_>],
+    drawn: &[DrawnRow],
+    inputs: &[Option<RouteInput<'_>>],
+    picks: &Picks,
+    show_hidden: bool,
     resolved: &Resolved,
     names: &Names<'_>,
 ) {
-    kit::sheet(
+    let count = sheet_count(has_books, update::cap(ui.ctx()), picks);
+    let link = if picks.hidden.is_empty() && !show_hidden {
+        None
+    } else if show_hidden {
+        Some("Hide hidden")
+    } else {
+        Some("Show hidden")
+    };
+    let ((), link_clicked) = kit::sheet_with_link(
         ui,
         style,
         SheetHeader {
             title: "Trade routes",
-            count: Some("sorted by profit per m³"),
+            count: Some(count.as_str()),
         },
+        link,
         |_ui| {},
         |ui| {
             if !has_books {
@@ -389,17 +410,20 @@ fn routes(
                     .max_rect(table_rect)
                     .layout(Layout::top_down(Align::Min)),
                 |ui| {
+                    let mut draw = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
+                        draw_cell(ui, style, cx, rows, drawn, key, column, names)
+                    };
                     Table::new(routes_id(), &columns(names.from, names.to))
                         .no_arrows()
                         .icons("item", &|key| {
                             // The key is this table's own row index, so it fits a usize.
                             usize::try_from(key)
                                 .ok()
-                                .and_then(|index| icons.get(index))
-                                .copied()
+                                .and_then(|index| drawn.get(index))
+                                .map(|drawn| drawn.type_id)
                         })
                         .start(BTreeSet::new(), Some((4, Direction::Descending)))
-                        .show(ui, style, density, rows, None);
+                        .show_with(ui, style, density, rows, None, &mut draw);
                 },
             );
             let (footer_rect, _) =
@@ -407,7 +431,7 @@ fn routes(
             ui.spacing_mut().item_spacing.y = spacing;
 
             // The table has drawn, so its last order is this frame's. The row key is the row index.
-            let ordered = match table::shown_order(ui.ctx(), routes_id()) {
+            let ordered: Vec<RouteInput<'_>> = match table::shown_order(ui.ctx(), routes_id()) {
                 Some(order) => order
                     .iter()
                     .filter_map(|&key| {
@@ -415,9 +439,10 @@ fn routes(
                             .ok()
                             .and_then(|index| inputs.get(index))
                             .copied()
+                            .flatten()
                     })
                     .collect(),
-                None => inputs.to_vec(),
+                None => inputs.iter().copied().flatten().collect(),
             };
             let freight = resolved.freight.as_ref();
             let fill = fill_hold(
@@ -431,6 +456,406 @@ fn routes(
             routes_footer(ui, footer_rect, style, cx, fill, chargeable);
         },
     );
+    if link_clicked {
+        picks::toggle_show_hidden(ui.ctx());
+    }
+}
+
+/// The sheet's grey count line: the sort, the cap, the pins and hides.
+fn sheet_count(has_books: bool, cap: usize, picks: &Picks) -> String {
+    let mut text = "sorted by profit per m³".to_owned();
+    if !has_books {
+        return text;
+    }
+    text.push_str(&format!(" · the {cap} best items"));
+    if picks.pinned.is_empty() {
+        text.push_str(" checked against live order books");
+    } else {
+        text.push_str(&format!(
+            " and {} pinned, checked against live order books",
+            picks.pinned.len()
+        ));
+    }
+    if !picks.hidden.is_empty() {
+        text.push_str(&format!(" · {} hidden", picks.hidden.len()));
+    }
+    text
+}
+
+/// Draws one cell of the routes table through the table's custom-draw hook. Returns true for the
+/// cells this page drew itself.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the hook hands the style, the page's state, both parallel row lists and the names"
+)]
+fn draw_cell(
+    ui: &mut Ui,
+    style: &Style,
+    cx: &mut Shared,
+    rows: &[Row],
+    drawn: &[DrawnRow],
+    key: u64,
+    column: &'static str,
+    names: &Names<'_>,
+) -> bool {
+    let Some(position) = usize::try_from(key).ok() else {
+        return false;
+    };
+    let (Some(extra), Some(row)) = (drawn.get(position), rows.get(position)) else {
+        return false;
+    };
+    let hovered = row_hovered(ui);
+    let cell = row.cells.get(column_position(column));
+    match column {
+        "item" => {
+            let name = row.cells.first().map_or("", |cell| cell.text.as_str());
+            item_cell(ui, style, cx, extra, name, hovered);
+            true
+        }
+        "sell" => {
+            cell.is_some_and(|cell| sell_cell(ui, style, cx, extra, cell, hovered, names.to_full))
+        }
+        _ if extra.hidden => {
+            if let Some(cell) = cell {
+                mute_cell(ui, cell, style);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A column's place in the row cells.
+fn column_position(column: &str) -> usize {
+    match column {
+        "item" => 0,
+        "buy" => 1,
+        "sell" => 2,
+        "net" => 3,
+        "m3" => 4,
+        "run" => 5,
+        _ => 6,
+    }
+}
+
+/// Whether the pointer is on this row's band inside the table's viewport.
+fn row_hovered(ui: &Ui) -> bool {
+    let band = ui.max_rect();
+    ui.ctx().pointer_hover_pos().is_some_and(|pointer| {
+        pointer.y >= band.min.y && pointer.y < band.max.y && ui.clip_rect().contains(pointer)
+    })
+}
+
+/// The Item cell: the icon, the name cut with "…", the gold pin of a pinned row, and, on a hovered
+/// row, the pin and hide buttons at its right end.
+fn item_cell(
+    ui: &mut Ui,
+    style: &Style,
+    cx: &mut Shared,
+    extra: &DrawnRow,
+    name: &str,
+    hovered: bool,
+) {
+    let full = ui.max_rect();
+    let color = if extra.hidden { style.mute } else { style.text };
+    let icon = (full.height() - 4.0).max(8.0);
+    let buttons = if hovered { 50.0 } else { 0.0 };
+    let gap = if hovered { 8.0 } else { 0.0 };
+    let right = full.max.x - buttons - gap;
+    let pin_room = if extra.pinned { 8.0 + 13.0 } else { 0.0 };
+    let name_left = full.min.x + icon + 4.0;
+    let name_right = (right - pin_room).max(name_left);
+
+    let icon_rect = Rect::from_min_size(
+        pos2(full.min.x, full.center().y - icon / 2.0),
+        vec2(icon, icon),
+    );
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(icon_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            crate::images::show(ui, crate::images::Picture::Type(extra.type_id), icon);
+        },
+    );
+
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(Rect::from_min_max(
+                pos2(name_left, full.min.y),
+                pos2(name_right, full.max.y),
+            ))
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.add(Label::new(RichText::new(name).size(14.0).color(color)).truncate());
+        },
+    );
+
+    if extra.pinned {
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(Rect::from_min_max(
+                    pos2(name_right + 8.0, full.min.y),
+                    pos2(name_right + 8.0 + 13.0, full.max.y),
+                ))
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| pin_mark(ui, style),
+        );
+    }
+
+    if hovered {
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(Rect::from_min_max(
+                    pos2(full.max.x - 50.0, full.min.y),
+                    full.max,
+                ))
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let pin_color = if extra.pinned {
+                    style.accent
+                } else {
+                    style.mute
+                };
+                let pin_hover = if extra.pinned {
+                    "Unpin this item"
+                } else {
+                    "Pin: always check this item"
+                };
+                if icon_button(
+                    ui,
+                    style,
+                    ui.id().with(("pin", extra.type_id)),
+                    PUSH_PIN,
+                    pin_color,
+                    pin_hover,
+                )
+                .clicked()
+                {
+                    picks::change(cx, ui.ctx(), Pick::Pin, extra.type_id, !extra.pinned);
+                }
+                let hide_color = if extra.hidden {
+                    style.accent
+                } else {
+                    style.mute
+                };
+                let hide_hover = if extra.hidden {
+                    "Show this item again"
+                } else {
+                    "Hide this item"
+                };
+                if icon_button(
+                    ui,
+                    style,
+                    ui.id().with(("hide", extra.type_id)),
+                    EYE_SLASH,
+                    hide_color,
+                    hide_hover,
+                )
+                .clicked()
+                {
+                    picks::change(cx, ui.ctx(), Pick::Hide, extra.type_id, !extra.hidden);
+                }
+            },
+        );
+    }
+}
+
+/// The Sell cell: the table's own value, with the copy button 6 px to its left on a hovered row.
+/// Returns true when this drew the cell, which only a shown hidden row's muted text needs.
+fn sell_cell(
+    ui: &mut Ui,
+    style: &Style,
+    cx: &mut Shared,
+    extra: &DrawnRow,
+    cell: &Cell,
+    hovered: bool,
+    station: &str,
+) -> bool {
+    let Some(copy) = extra.copy else {
+        if extra.hidden {
+            mute_cell(ui, cell, style);
+            return true;
+        }
+        return false;
+    };
+    let full = ui.max_rect();
+    let text = cell_widget(ui, cell, style);
+    let width = text
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            TextStyle::Body,
+        )
+        .size()
+        .x;
+    if extra.hidden {
+        mute_cell(ui, cell, style);
+    }
+    if hovered {
+        let left = (full.max.x - width - 6.0 - 24.0).max(full.min.x);
+        let rect = Rect::from_min_size(pos2(left, full.center().y - 11.0), vec2(24.0, 22.0));
+        let hover = format!(
+            "Copy {}: one price step under the best sell order at {station} (prices keep 4 digits), ready to paste into the sell window.",
+            copy.format_isk()
+        );
+        let response = icon_button_at(
+            ui,
+            style,
+            ui.id().with(("copy", extra.type_id)),
+            rect,
+            COPY,
+            style.mute,
+            "Copy price",
+            &hover,
+        );
+        if response.clicked() {
+            ui.ctx().copy_text(copy.to_plain());
+            cx.notices.push(Notice::info(format!(
+                "Copied {} for the sell window.",
+                copy.format_isk()
+            )));
+        }
+    }
+    extra.hidden
+}
+
+/// A 24 x 22 icon button in the cell's layout, reporting `label` to a screen reader.
+fn icon_button(
+    ui: &mut Ui,
+    style: &Style,
+    id: Id,
+    icon: &str,
+    color: Color32,
+    label: &str,
+) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::hover());
+    icon_button_at(ui, style, id, rect, icon, color, label, label)
+}
+
+/// The same button drawn at `rect`, with `label` for a screen reader and `hover` for the pointer.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the button needs its place, colours, glyph, screen-reader label and hover text"
+)]
+fn icon_button_at(
+    ui: &mut Ui,
+    style: &Style,
+    id: Id,
+    rect: Rect,
+    icon: &str,
+    color: Color32,
+    label: &str,
+    hover: &str,
+) -> egui::Response {
+    let response = ui.interact(rect, id, Sense::click());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(2),
+        style.bg,
+        Stroke::new(1.0, style.line),
+        StrokeKind::Inside,
+    );
+    let galley = ui.painter().layout_no_wrap(
+        icon.to_owned(),
+        FontId::new(14.0, FontFamily::Proportional),
+        color,
+    );
+    let at = rect.center() - galley.size() / 2.0;
+    ui.painter().galley(at, galley, color);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    response.on_hover_text(hover.to_owned())
+}
+
+/// The gold pin 8 px after a pinned item's name.
+fn pin_mark(ui: &mut Ui, style: &Style) {
+    let response = ui.add(Label::new(
+        RichText::new(PUSH_PIN).size(13.0).color(style.accent),
+    ));
+    response.widget_info(|| {
+        WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), "Pinned: always checked")
+    });
+    response.on_hover_text("Pinned: always checked");
+}
+
+/// A shown hidden row's cell, every part in the mute colour.
+fn mute_cell(ui: &mut Ui, cell: &Cell, style: &Style) {
+    let font = TextStyle::Body.resolve(ui.style());
+    let mut job = LayoutJob::default();
+    let mut part = |text: &str| {
+        if text.is_empty() {
+            return;
+        }
+        if !job.is_empty() {
+            job.append(
+                " · ",
+                0.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    color: style.mute,
+                    ..TextFormat::default()
+                },
+            );
+        }
+        job.append(
+            text,
+            0.0,
+            TextFormat {
+                font_id: font.clone(),
+                color: style.mute,
+                ..TextFormat::default()
+            },
+        );
+    };
+    if let Some(lead) = &cell.lead {
+        part(lead);
+    }
+    part(&cell.text);
+    if let Some(note) = &cell.note {
+        part(note);
+    }
+    ui.add(Label::new(WidgetText::from(job)).selectable(false));
+}
+
+/// A cell's text as the table draws it, for measuring the copy button's place.
+fn cell_widget(ui: &Ui, cell: &Cell, style: &Style) -> WidgetText {
+    let font = TextStyle::Body.resolve(ui.style());
+    let mut job = LayoutJob::default();
+    let mut part = |text: &str, color: Color32| {
+        if text.is_empty() {
+            return;
+        }
+        if !job.is_empty() {
+            job.append(
+                " · ",
+                0.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    color: style.mute,
+                    ..TextFormat::default()
+                },
+            );
+        }
+        job.append(
+            text,
+            0.0,
+            TextFormat {
+                font_id: font.clone(),
+                color,
+                ..TextFormat::default()
+            },
+        );
+    };
+    if let Some(lead) = &cell.lead {
+        part(lead, style.mute);
+    }
+    part(&cell.text, style.text);
+    if let Some(note) = &cell.note {
+        part(note, style.mute);
+    }
+    WidgetText::from(job)
 }
 
 /// Whether the service charges anything: a card that only caps contracts still has no price.
