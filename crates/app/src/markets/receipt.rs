@@ -10,7 +10,7 @@ use egui::{
 };
 use mop_core::money::Money;
 use mop_core::profit::SellMode;
-use mop_core::trade_route::{Order as RouteOrder, Receipt, RouteInput, Stop};
+use mop_core::trade_route::{Order as RouteOrder, Receipt, RouteError, RouteInput, Stop};
 use mop_store::FeeSettings;
 
 use super::books::{self, Book};
@@ -40,7 +40,7 @@ struct OrderLine {
 }
 
 /// The lines a side shows: four at most; past four, the first three and the rest summed.
-fn order_lines(orders: &[RouteOrder]) -> Vec<OrderLine> {
+fn order_lines(orders: &[RouteOrder]) -> Result<Vec<OrderLine>, RouteError> {
     let shown = if orders.len() > 4 { 3 } else { orders.len() };
     let mut lines = Vec::with_capacity(shown.min(4).saturating_add(1));
     for order in orders.iter().take(shown) {
@@ -50,7 +50,7 @@ fn order_lines(orders: &[RouteOrder]) -> Vec<OrderLine> {
             total: order
                 .price
                 .checked_mul_qty(order.units)
-                .unwrap_or(Money::ZERO),
+                .ok_or(RouteError::OutOfRange)?,
             more: None,
         });
     }
@@ -60,12 +60,14 @@ fn order_lines(orders: &[RouteOrder]) -> Vec<OrderLine> {
         let mut units = 0_u64;
         let mut total = Money::ZERO;
         for order in rest {
-            units = units.checked_add(order.units).unwrap_or(units);
+            units = units
+                .checked_add(order.units)
+                .ok_or(RouteError::OutOfRange)?;
             let line = order
                 .price
                 .checked_mul_qty(order.units)
-                .unwrap_or(Money::ZERO);
-            total = total.checked_add(line).unwrap_or(total);
+                .ok_or(RouteError::OutOfRange)?;
+            total = total.checked_add(line).ok_or(RouteError::OutOfRange)?;
         }
         lines.push(OrderLine {
             units,
@@ -74,7 +76,7 @@ fn order_lines(orders: &[RouteOrder]) -> Vec<OrderLine> {
             more: Some(rest.len()),
         });
     }
-    lines
+    Ok(lines)
 }
 
 /// A day count as the sales history writes it, such as `6 Dec`.
@@ -116,67 +118,76 @@ pub(crate) fn show(
         .stroke(Stroke::new(1.0, style.tick))
         .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::symmetric(12, 10));
-    Area::new(ui.id().with("receipt"))
+    let drawn: Result<(), RouteError> = Area::new(ui.id().with("receipt"))
         .order(Order::Foreground)
         .interactable(false)
         .pivot(Align2::RIGHT_TOP)
+        .constrain_to(ui.ctx().content_rect())
         .fixed_pos(at)
         .show(ui.ctx(), |ui| {
-            frame.show(ui, |ui| {
-                ui.set_width(WIDTH - 24.0);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                header(ui, style, receipt, name);
-                ui.add_space(6.0);
-                columns(ui, style, receipt, from, to);
-                ui.add_space(8.0);
-                fee_line(
-                    ui,
-                    style,
-                    &format!("Sales tax {}%", books::sales_rate(fees).to_percent_string()),
-                    &deduction(receipt.sales_tax),
-                );
-                fee_line(
-                    ui,
-                    style,
-                    &broker_label(input, fees),
-                    &deduction(receipt.broker),
-                );
-                fee_line(
-                    ui,
-                    style,
-                    &freight_label(freight_name),
-                    &deduction(receipt.freight),
-                );
-                ui.add_space(6.0);
-                rule(ui, style.tick);
-                ui.add_space(6.0);
-                profit(ui, style, receipt.row.run_profit);
-                muted(
-                    ui,
-                    style,
-                    &format!(
-                        "{} a unit · {} a m³ ({} m³ a unit)",
-                        receipt.row.net_per_unit.format_isk(),
-                        receipt.row.profit_per_m3.format_isk(),
-                        input.unit_volume.to_plain()
-                    ),
-                );
-                ui.add_space(6.0);
-                rule(ui, style.line);
-                ui.add_space(6.0);
-                muted(
-                    ui,
-                    style,
-                    &format!(
-                        "Stops at {} units: {}",
-                        grouped(receipt.row.units),
-                        stop_text(&receipt.stop, from, to)
-                    ),
-                );
-                ui.add_space(2.0);
-                muted(ui, style, &age_line(book, now));
-            });
-        });
+            frame
+                .show(ui, |ui| {
+                    ui.set_width(WIDTH - 24.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    header(ui, style, receipt, name);
+                    ui.add_space(6.0);
+                    columns(ui, style, receipt, from, to)?;
+                    ui.add_space(8.0);
+                    fee_line(
+                        ui,
+                        style,
+                        &format!("Sales tax {}%", books::sales_rate(fees).to_percent_string()),
+                        &deduction(receipt.sales_tax),
+                    );
+                    fee_line(
+                        ui,
+                        style,
+                        &broker_label(input, fees),
+                        &deduction(receipt.broker),
+                    );
+                    fee_line(
+                        ui,
+                        style,
+                        &freight_label(freight_name),
+                        &deduction(receipt.freight),
+                    );
+                    ui.add_space(6.0);
+                    rule(ui, style.tick);
+                    ui.add_space(6.0);
+                    profit(ui, style, receipt.row.run_profit);
+                    muted(
+                        ui,
+                        style,
+                        &format!(
+                            "{} a unit · {} a m³ ({} m³ a unit)",
+                            receipt.row.net_per_unit.format_isk(),
+                            receipt.row.profit_per_m3.format_isk(),
+                            input.unit_volume.to_plain()
+                        ),
+                    );
+                    ui.add_space(6.0);
+                    rule(ui, style.line);
+                    ui.add_space(6.0);
+                    muted(
+                        ui,
+                        style,
+                        &format!(
+                            "Stops at {} units: {}",
+                            grouped(receipt.row.units),
+                            stop_text(&receipt.stop, from, to)
+                        ),
+                    );
+                    ui.add_space(2.0);
+                    muted(ui, style, &age_line(book, now));
+                    Ok(())
+                })
+                .inner
+        })
+        .inner;
+    // The receipt the walk accepted cannot overflow its own lines; if it somehow did, show none.
+    let Ok(()) = drawn else {
+        return;
+    };
 }
 
 /// The item and the units of the run.
@@ -204,45 +215,65 @@ fn header(ui: &mut Ui, style: &Style, receipt: &Receipt, name: &str) {
 }
 
 /// The two order columns and their sums.
-fn columns(ui: &mut Ui, style: &Style, receipt: &Receipt, from: &str, to: &str) {
+fn columns(
+    ui: &mut Ui,
+    style: &Style,
+    receipt: &Receipt,
+    from: &str,
+    to: &str,
+) -> Result<(), RouteError> {
     let width = ui.available_width();
     let column = (width - COLUMN_GAP) / 2.0;
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width(column);
-            side(
-                ui,
-                style,
-                &format!("Buy at {from} · cheapest first"),
-                &receipt.bought,
-                "Paid",
-                receipt.paid,
-            );
-        });
-        ui.add_space(COLUMN_GAP);
-        ui.vertical(|ui| {
-            ui.set_width(column);
-            side(
-                ui,
-                style,
-                &format!("Sell at {to} · highest bid first"),
-                &receipt.sold,
-                "Received",
-                receipt.received,
-            );
-        });
-    });
+    let (buy, sell) = ui
+        .horizontal_top(|ui| {
+            let buy = ui.vertical(|ui| {
+                ui.set_width(column);
+                side(
+                    ui,
+                    style,
+                    &format!("Buy at {from} · cheapest first"),
+                    &receipt.bought,
+                    "Paid",
+                    receipt.paid,
+                )
+            });
+            ui.add_space(COLUMN_GAP);
+            let sell = ui.vertical(|ui| {
+                ui.set_width(column);
+                side(
+                    ui,
+                    style,
+                    &format!("Sell at {to} · highest bid first"),
+                    &receipt.sold,
+                    "Received",
+                    receipt.received,
+                )
+            });
+            (buy.inner, sell.inner)
+        })
+        .inner;
+    buy?;
+    sell?;
+    Ok(())
 }
 
 /// One order column: its title, lines and sum.
-fn side(ui: &mut Ui, style: &Style, title: &str, orders: &[RouteOrder], sum: &str, total: Money) {
+fn side(
+    ui: &mut Ui,
+    style: &Style,
+    title: &str,
+    orders: &[RouteOrder],
+    sum: &str,
+    total: Money,
+) -> Result<(), RouteError> {
     muted(ui, style, title);
-    for line in order_lines(orders) {
+    for line in order_lines(orders)? {
         order_line(ui, style, line);
     }
     ui.add_space(4.0);
     rule(ui, style.line);
     sum_line(ui, style, sum, total);
+    Ok(())
 }
 
 /// One order line: its units, its price (or the count of the rest), and its total.
@@ -451,7 +482,7 @@ mod tests {
             order("18.00", 500),
             order("20.00", 600),
         ];
-        let lines = order_lines(&orders);
+        let lines = order_lines(&orders).expect("the six orders fit");
         assert_eq!(lines.len(), 4, "three orders and one more line");
         assert_eq!(lines.iter().filter(|line| line.more.is_none()).count(), 3);
         assert_eq!(lines[3].more, Some(3));

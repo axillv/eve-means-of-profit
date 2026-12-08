@@ -209,6 +209,9 @@ struct Walk {
     budget_left: Money,
     bought: Vec<Order>,
     sold: Vec<Order>,
+    /// The book index of the order each line belongs to, so a second slice of one order joins it.
+    bought_id: Option<usize>,
+    sold_id: Option<usize>,
     stop: Stop,
 }
 
@@ -219,9 +222,15 @@ enum Slice {
 }
 
 /// Records one order line, joining a second slice of the same order into its line.
-fn add_line(lines: &mut Vec<Order>, price: Money, units: u64) -> Result<(), RouteError> {
-    if let Some(last) = lines.last_mut()
-        && last.price == price
+fn add_line(
+    lines: &mut Vec<Order>,
+    last_id: &mut Option<usize>,
+    id: usize,
+    price: Money,
+    units: u64,
+) -> Result<(), RouteError> {
+    if *last_id == Some(id)
+        && let Some(last) = lines.last_mut()
     {
         last.units = last
             .units
@@ -230,6 +239,7 @@ fn add_line(lines: &mut Vec<Order>, price: Money, units: u64) -> Result<(), Rout
         return Ok(());
     }
     lines.push(Order { price, units });
+    *last_id = Some(id);
     Ok(())
 }
 
@@ -340,18 +350,20 @@ fn walk(
     )
     .map_err(|_error| RouteError::OutOfRange)?;
 
-    let mut sell: Vec<(Money, u64)> = input
+    let mut sell: Vec<(usize, Money, u64)> = input
         .sell_orders
         .iter()
-        .map(|order| (order.price, order.units))
+        .enumerate()
+        .map(|(id, order)| (id, order.price, order.units))
         .collect();
-    sell.sort_by_key(|(price, _)| *price);
-    let mut buy: Vec<(Money, u64)> = input
+    sell.sort_by_key(|(_, price, _)| *price);
+    let mut buy: Vec<(usize, Money, u64)> = input
         .buy_orders
         .iter()
-        .map(|order| (order.price, order.units))
+        .enumerate()
+        .map(|(id, order)| (id, order.price, order.units))
         .collect();
-    buy.sort_by(|(left, _), (right, _)| right.cmp(left));
+    buy.sort_by(|(_, left, _), (_, right, _)| right.cmp(left));
 
     let mut result = Walk {
         budget_left: input.budget.unwrap_or(Money::ZERO),
@@ -360,7 +372,7 @@ fn walk(
     let mut next_buy = 0_usize;
     let mut stop = Stop::SourceEmpty;
 
-    'walk: for (sell_price, sell_left) in &mut sell {
+    'walk: for (sell_id, sell_price, sell_left) in &mut sell {
         while *sell_left > 0 {
             let room = cap
                 .checked_sub(result.units)
@@ -386,13 +398,13 @@ fn walk(
             }
             let take = room.min(*sell_left).min(by_budget);
 
-            while let Some((_, buy_left)) = buy.get(next_buy) {
+            while let Some((_, _, buy_left)) = buy.get(next_buy) {
                 if *buy_left > 0 {
                     break;
                 }
                 next_buy = next_buy.checked_add(1).ok_or(RouteError::OutOfRange)?;
             }
-            let Some((buy_price, buy_left)) = buy.get_mut(next_buy) else {
+            let Some((buy_id, buy_price, buy_left)) = buy.get_mut(next_buy) else {
                 stop = Stop::DestinationEmpty;
                 break 'walk;
             };
@@ -414,8 +426,20 @@ fn walk(
                 }
             }
 
-            add_line(&mut result.bought, *sell_price, take)?;
-            add_line(&mut result.sold, *buy_price, take)?;
+            add_line(
+                &mut result.bought,
+                &mut result.bought_id,
+                *sell_id,
+                *sell_price,
+                take,
+            )?;
+            add_line(
+                &mut result.sold,
+                &mut result.sold_id,
+                *buy_id,
+                *buy_price,
+                take,
+            )?;
             *sell_left = sell_left.checked_sub(take).ok_or(RouteError::OutOfRange)?;
             *buy_left = buy_left.checked_sub(take).ok_or(RouteError::OutOfRange)?;
         }
