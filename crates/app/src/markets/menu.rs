@@ -902,15 +902,22 @@ fn buy(ui: &mut Ui, style: &Style, cx: &mut Shared, state: &mut State) {
         Stroke::new(1.0, style.line),
     );
     let region = source_region(cx, state.setup.from_station);
-    number_field(
-        ui,
-        cx,
-        state,
-        Field::BuyFillDays,
-        "Fill within",
-        &format!("days of sales in {region}"),
-        64.0,
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
     );
+    row.spacing_mut().item_spacing.x = 8.0;
+    row.add_sized(
+        vec2(120.0, 32.0),
+        Label::new(RichText::new("Fill within").color(style.mute)),
+    );
+    inline(&mut row, style, cx, state, Field::BuyFillDays, 64.0);
+    row.label(RichText::new(format!("days of sales in {region}")).color(style.mute));
+    if let Some(error) = state.errors.get(&Field::BuyFillDays) {
+        row.label(RichText::new(error.as_str()).color(style.neg));
+    }
     placed_in(ui, style, cx, state);
     let from = station_name(state.setup.from_station, cx);
     hint_wrapped(

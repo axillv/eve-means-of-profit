@@ -257,6 +257,7 @@ fn buy_order_book(best_bid: &str, sold_a_day: u64, destination_units: u64) -> Bo
         vec![order("4.50", 100_000)],
         vec![order("63,000.00", destination_units)],
     );
+    book.unit_volume = Volume::parse_decimal("0.1").expect("a volume");
     book.best_bid = Some(Money::parse_isk(best_bid).expect("a bid"));
     book.source_sold_a_day = Some(sold_a_day);
     book
@@ -392,7 +393,8 @@ fn a_buy_order_table_matches_its_picture() {
     rail(&mut harness, "Markets");
     books::seed(&harness.ctx, &[buy_order_book("51,010.00", 1_840, 1_995)]);
     harness.run_steps(2);
-    crate::ui::snapshot(&mut harness, "markets-bid");
+    hover_row(&mut harness, "Tritanium");
+    crate::ui::picture(&mut harness, "markets-bid");
 }
 
 /// A page listing one item, with the saved broker fee when one was given.
