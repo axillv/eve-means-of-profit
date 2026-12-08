@@ -724,7 +724,7 @@ pub fn show(
         store(&ctx, state);
         return;
     };
-    let pos = position(&ctx, anchor, chip);
+    let pos = position(ui.max_rect(), anchor, chip);
     let style = cx.style;
     let frame = menu_frame(&style);
     let width = frame_width(chip) - 12.0;
@@ -756,9 +756,10 @@ fn frame_width(chip: Chip) -> f32 {
     }
 }
 
-fn position(ctx: &Context, anchor: Rect, chip: Chip) -> Pos2 {
+/// The menu's top-left: under the chip, kept inside the page's own bounds rather than the
+/// window's, so it never hangs over the margin around the page.
+fn position(page: Rect, anchor: Rect, chip: Chip) -> Pos2 {
     let width = frame_width(chip);
-    let window = ctx.content_rect();
     let wanted = match chip {
         // The buy menu's right edge sits on the chip's right edge.
         Chip::Buy => anchor.right() - width,
@@ -772,8 +773,8 @@ fn position(ctx: &Context, anchor: Rect, chip: Chip) -> Pos2 {
         | Chip::Freight => anchor.left(),
     };
     let x = wanted
-        .min(window.right() - width - 8.0)
-        .max(window.left() + 8.0);
+        .min(page.right() - width - 8.0)
+        .max(page.left() + 8.0);
     pos2(x, anchor.bottom() + 4.0)
 }
 
