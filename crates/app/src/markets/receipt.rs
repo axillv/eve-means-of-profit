@@ -8,8 +8,10 @@ use egui::{
     Align, Align2, Area, Color32, CornerRadius, FontFamily, FontId, Frame, Label, Layout, Margin,
     Order, Pos2, RichText, Sense, Stroke, Ui, UiBuilder, vec2,
 };
-use mop_core::money::Money;
+use mop_core::fees::BrokerFee;
+use mop_core::money::{Money, Rate};
 use mop_core::profit::SellMode;
+use mop_core::route_warnings::{Better, OrderSide, Warning};
 use mop_core::trade_route::{Order as RouteOrder, Receipt, RouteError, RouteInput, Stop};
 use mop_store::FeeSettings;
 
@@ -111,6 +113,8 @@ pub(crate) fn show(
     now: i64,
     from: &str,
     to: &str,
+    to_region: &str,
+    warnings: &[Warning],
     at: Pos2,
 ) {
     let frame = Frame::new()
@@ -130,8 +134,11 @@ pub(crate) fn show(
                     ui.set_width(WIDTH - 24.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     header(ui, style, receipt, name);
+                    for warning in warnings {
+                        stale(ui, style, &warning_text(warning, to, to_region));
+                    }
                     ui.add_space(6.0);
-                    columns(ui, style, receipt, from, to)?;
+                    columns(ui, style, receipt, input, book, from, to)?;
                     ui.add_space(8.0);
                     fee_line(
                         ui,
@@ -139,6 +146,14 @@ pub(crate) fn show(
                         &format!("Sales tax {}%", books::sales_rate(fees).to_percent_string()),
                         &deduction(receipt.sales_tax),
                     );
+                    if let Some(rate) = buy_fee_rate(input) {
+                        fee_line(
+                            ui,
+                            style,
+                            &format!("Broker fee {}% on your buy order", rate.to_percent_string()),
+                            &deduction(receipt.row.buy_fees),
+                        );
+                    }
                     fee_line(
                         ui,
                         style,
@@ -177,6 +192,9 @@ pub(crate) fn show(
                             stop_text(&receipt.stop, from, to)
                         ),
                     );
+                    if let Some((orders, best)) = book.out_of_reach {
+                        muted(ui, style, &left_out_text(orders, best, to, to_region));
+                    }
                     ui.add_space(2.0);
                     muted(ui, style, &age_line(book, now));
                     Ok(())
@@ -219,11 +237,23 @@ fn columns(
     ui: &mut Ui,
     style: &Style,
     receipt: &Receipt,
+    input: &RouteInput<'_>,
+    book: &Book,
     from: &str,
     to: &str,
 ) -> Result<(), RouteError> {
     let width = ui.available_width();
     let column = (width - COLUMN_GAP) / 2.0;
+    let buy_title = if input.buy_fee.is_some() {
+        format!("Your buy order at {from}")
+    } else {
+        format!("Buy at {from} · cheapest first")
+    };
+    let note = input
+        .buy_fee
+        .is_some()
+        .then(|| buy_note(receipt, book))
+        .flatten();
     let (buy, sell) = ui
         .horizontal_top(|ui| {
             let buy = ui.vertical(|ui| {
@@ -231,8 +261,9 @@ fn columns(
                 side(
                     ui,
                     style,
-                    &format!("Buy at {from} · cheapest first"),
+                    &buy_title,
                     &receipt.bought,
+                    note.as_deref(),
                     "Paid",
                     receipt.paid,
                 )
@@ -245,6 +276,7 @@ fn columns(
                     style,
                     &format!("Sell at {to} · highest bid first"),
                     &receipt.sold,
+                    None,
                     "Received",
                     receipt.received,
                 )
@@ -257,18 +289,37 @@ fn columns(
     Ok(())
 }
 
+/// The line under a buy order's one order: how many days of source sales its units are.
+fn buy_note(receipt: &Receipt, book: &Book) -> Option<String> {
+    let sold = book.source_sold_a_day.filter(|sold| *sold > 0)?;
+    let days = receipt
+        .row
+        .units
+        .checked_add(sold.checked_sub(1)?)?
+        .checked_div(sold)?;
+    let day = if days == 1 { "day" } else { "days" };
+    Some(format!(
+        "that is {days} {day} of sales at {} a day.",
+        grouped(sold)
+    ))
+}
+
 /// One order column: its title, lines and sum.
 fn side(
     ui: &mut Ui,
     style: &Style,
     title: &str,
     orders: &[RouteOrder],
+    note: Option<&str>,
     sum: &str,
     total: Money,
 ) -> Result<(), RouteError> {
     muted(ui, style, title);
     for line in order_lines(orders)? {
         order_line(ui, style, line);
+    }
+    if let Some(note) = note {
+        muted(ui, style, note);
     }
     ui.add_space(4.0);
     rule(ui, style.line);
@@ -417,7 +468,156 @@ fn stop_text(stop: &Stop, from: &str, to: &str) -> String {
         Stop::Cargo => "the hold is full.".to_owned(),
         Stop::Budget => "the budget is spent.".to_owned(),
         Stop::SourceEmpty => format!("{from} has no more for sale."),
+        Stop::FillLimit => "your buy order's days of sales are used up.".to_owned(),
         Stop::DestinationEmpty => format!("{to} has no more buy orders."),
+    }
+}
+
+/// The full sentence a warning shows under the receipt's header.
+fn warning_text(warning: &Warning, to: &str, region: &str) -> String {
+    match warning {
+        Warning::OutOfReach { orders, best } => format!(
+            "Better bid out of reach: {} {} in {region} bid more but do not reach {to} (best {}).",
+            orders,
+            orders_word(*orders),
+            best.format_isk()
+        ),
+        Warning::DaysOfTrade {
+            days,
+            units,
+            sold_a_day,
+        } => format!(
+            "{days} days of trade: {} units is {days} days of sales at {} a day.",
+            grouped(*units),
+            grouped(*sold_a_day)
+        ),
+        Warning::RestsOnOrder {
+            side,
+            units,
+            price,
+            other_profit,
+            profit,
+        } => {
+            let (other, this) = money_pair(*other_profit, *profit);
+            format!(
+                "Rests on one order: without the {} ({} units at {}) this run makes {other}, not {this}.",
+                match side {
+                    OrderSide::Buy => "best buy order",
+                    OrderSide::Sell => "cheapest sell order",
+                },
+                grouped(*units),
+                price.format_isk()
+            )
+        }
+        Warning::FarFromMiddle {
+            percent,
+            sell,
+            middle,
+        } => format!(
+            "{percent}% over 30-day price: you sell at {}; the middle of the last 30 days is {}.",
+            sell.format_isk(),
+            middle.format_isk()
+        ),
+        Warning::OtherPays {
+            better,
+            other_profit,
+            profit,
+        } => {
+            let (other, this) = money_pair(*other_profit, *profit);
+            match better {
+                Better::SellNow => format!(
+                    "Selling now pays more: into buy orders this run makes {other}, listed {this}."
+                ),
+                Better::BuyNow => format!(
+                    "Buying now pays more: from sell orders this run makes {other}, your buy order {this}."
+                ),
+            }
+        }
+        Warning::CourierContracts {
+            contracts,
+            spend,
+            max_collateral,
+        } => {
+            let (cost, limit) = money_pair(*spend, *max_collateral);
+            format!(
+                "{contracts} courier contracts: the cargo costs {cost} and the courier takes at most {limit} a contract."
+            )
+        }
+    }
+}
+
+/// Two amounts in the same unit: the larger one picks it, so `0.31 M` sits beside `3.14 M` and
+/// `4.20 B` beside `3.00 B`. Amounts under 1,000.00 keep the full form.
+fn money_pair(first: Money, second: Money) -> (String, String) {
+    let a = i128::from(first.ten_thousandths());
+    let b = i128::from(second.ten_thousandths());
+    let largest = a.abs().max(b.abs());
+    let (letter, size) = if largest >= 10_000_000_000_000 {
+        ("B", 10_000_000_000_000_i128)
+    } else if largest >= 10_000_000_000 {
+        ("M", 10_000_000_000_i128)
+    } else if largest >= 10_000_000 {
+        ("K", 10_000_000_i128)
+    } else {
+        return (first.format_isk(), second.format_isk());
+    };
+    (fixed_unit(a, size, letter), fixed_unit(b, size, letter))
+}
+
+/// A count of ten-thousandths of ISK over a unit size, as two decimals and a letter.
+fn fixed_unit(amount: i128, size: i128, letter: &str) -> String {
+    let hundredths = round_half_away(amount.checked_mul(100).unwrap_or(i128::MAX), size);
+    let sign = if hundredths < 0 { "-" } else { "" };
+    let hundredths = hundredths.checked_abs().unwrap_or(i128::MAX);
+    let whole = hundredths / 100;
+    let part = hundredths % 100;
+    format!("{sign}{whole}.{part:02} {letter}")
+}
+
+/// Rounds a ratio half away from zero.
+fn round_half_away(numerator: i128, denominator: i128) -> i128 {
+    if denominator == 0 {
+        return 0;
+    }
+    let quotient = numerator / denominator;
+    let remainder = numerator % denominator;
+    if remainder
+        .checked_abs()
+        .and_then(|rest| rest.checked_mul(2))
+        .is_some_and(|twice| twice >= denominator.abs())
+    {
+        quotient + numerator.signum() * denominator.signum()
+    } else {
+        quotient
+    }
+}
+
+/// The line the receipt shows past its stop when the destination holds bids that miss the station.
+fn left_out_text(orders: u32, best: Money, to: &str, region: &str) -> String {
+    format!(
+        "Left out: {orders} {} in {region} that do not reach {to} (best {}).",
+        orders_word(orders),
+        best.format_isk()
+    )
+}
+
+/// `1 order` or `2 orders`.
+fn orders_word(orders: u32) -> &'static str {
+    if orders == 1 {
+        "buy order"
+    } else {
+        "buy orders"
+    }
+}
+
+/// The rate written on the buy order's broker line: the NPC rate, or a structure's owner and SCC.
+fn buy_fee_rate(input: &RouteInput<'_>) -> Option<Rate> {
+    match input.buy_fee? {
+        BrokerFee::Npc(rate) => Some(rate),
+        BrokerFee::Structure { owner, scc } => owner
+            .ppm()
+            .checked_add(scc.ppm())
+            .map_or(Some(owner), |ppm| Some(Rate::from_ppm(ppm))),
     }
 }
 
@@ -438,6 +638,19 @@ fn text(ui: &mut Ui, style: &Style, value: &str) {
 /// A body-sized label in the mute colour.
 fn muted(ui: &mut Ui, style: &Style, value: &str) {
     label(ui, value, TEXT, style.mute);
+}
+
+/// A body-sized warning line in the stale colour, wrapped to the panel.
+fn stale(ui: &mut Ui, style: &Style, value: &str) {
+    ui.add(
+        Label::new(
+            RichText::new(value)
+                .font(FontId::proportional(TEXT))
+                .color(style.stale),
+        )
+        .wrap()
+        .selectable(false),
+    );
 }
 
 /// A regular label at `size`.

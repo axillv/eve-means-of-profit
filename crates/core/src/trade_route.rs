@@ -102,6 +102,8 @@ pub enum Stop {
     /// The source has no more units for sale.
     #[default]
     SourceEmpty,
+    /// A buy order of the player's own has used up the days of sales it may wait for.
+    FillLimit,
     /// The destination has no more buy orders.
     DestinationEmpty,
 }
@@ -865,6 +867,7 @@ mod tests {
             .and_then(|net| net.checked_sub(receipt.broker))
             .and_then(|net| net.checked_sub(receipt.freight))
             .and_then(|net| net.checked_sub(receipt.paid))
+            .and_then(|net| net.checked_sub(receipt.row.buy_fees))
             .expect("the receipt's lines add up");
         assert_eq!(net, receipt.row.run_profit);
         receipt
@@ -1048,6 +1051,23 @@ mod tests {
                     64_897_000,
                 )
             }
+        );
+    }
+
+    #[test]
+    fn buy_order_receipt_adds_up() {
+        let sell = [order("51020.00", 10)];
+        let buy = [order("63000.00", 10)];
+        let run = RouteInput {
+            unit_volume: m3("1"),
+            buy_fee: Some(BrokerFee::Npc(rate("3"))),
+            ..input(&sell, &buy)
+        };
+        let receipt = receipt_agrees(&run);
+        assert_eq!(receipt.row.buy_fees, isk("15306.00"));
+        assert!(
+            receipt.paid < receipt.row.buy_spend,
+            "the paid materials leave out the buy order's fee"
         );
     }
 

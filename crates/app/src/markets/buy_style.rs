@@ -283,6 +283,8 @@ mod tests {
             source_sold_a_day: sold,
             best_bid: best_bid.map(|price| Money::parse_isk(price).expect("a bid")),
             history_at: None,
+            middle: None,
+            out_of_reach: None,
             sell: Vec::new(),
             buy: Vec::new(),
             best_ask: None,

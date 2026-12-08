@@ -137,6 +137,8 @@ fn book(type_id: u32, sell: Vec<Order>, buy: Vec<Order>) -> Book {
         source_sold_a_day: Some(12_000),
         best_bid: None,
         history_at: None,
+        middle: None,
+        out_of_reach: None,
         sell,
         buy,
         best_ask: None,
@@ -1917,6 +1919,8 @@ fn picture_books() -> Vec<Book> {
         unit_volume: Volume::parse_decimal("0.1").expect("a volume"),
         sold_a_day: Some(12_000),
         history_at: Some(-26),
+        middle: None,
+        out_of_reach: None,
         sell: vec![
             order("56,900.00", 1_200),
             order("57,070.00", 795),
@@ -1970,6 +1974,139 @@ fn hovering_a_number_cell_shows_the_receipt_and_the_item_cell_does_not() {
         );
     }
     crate::ui::picture(&mut harness, "markets-receipt");
+}
+
+/// The warning picture's books: a row with two warnings, then one with a single warning. Both sell
+/// 918 units at 32 a day; the first rests on its one large buy order, the second is spread across
+/// ten orders on each side.
+fn warning_books() -> Vec<Book> {
+    let mut two = book(
+        TRITANIUM,
+        vec![order("662.00", 918)],
+        vec![order("4,414.00", 1_000), order("1,085.00", 1_085)],
+    );
+    two.sold_a_day = Some(32);
+    let mut one_sell: Vec<Order> = (0..9).map(|_| order("662.00", 100)).collect();
+    one_sell.push(order("662.00", 18));
+    let mut one_buy: Vec<Order> = (0..9).map(|_| order("4,414.00", 100)).collect();
+    one_buy.push(order("4,414.00", 18));
+    let mut one = book(PYERITE, one_sell, one_buy);
+    one.sold_a_day = Some(32);
+    vec![two, one]
+}
+
+#[test]
+fn warning_picture() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    rail(&mut harness, "Markets");
+    books::seed(&harness.ctx, &warning_books());
+    harness.run_steps(2);
+
+    assert!(
+        label_has(&harness, "29 days of trade"),
+        "both slow rows carry the first tag"
+    );
+    assert!(
+        label_has(&harness, "+1"),
+        "the two-warning row counts the other"
+    );
+    let run = harness
+        .query_all_by_label_contains("918 ·")
+        .next()
+        .expect("the two-warning row's run cell")
+        .rect();
+    // The first hover shows the row's pin and hide buttons; the next rests on the receipt.
+    crate::ui::hover_at(&mut harness, run.center());
+    let tip = crate::ui::hover_at(&mut harness, run.center());
+    for text in [
+        "29 days of trade: 918 units is 29 days of sales at 32 a day.",
+        "Rests on one order: without the best buy order (1,000 units at 4,414.00) this run makes 0.31 M, not 3.14 M.",
+    ] {
+        assert!(
+            tip.iter().any(|line| line.contains(text)),
+            "{text:?} is in the receipt: {tip:?}"
+        );
+    }
+    crate::ui::picture(&mut harness, "markets-warnings");
+}
+
+#[test]
+fn no_warning_row() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    rail(&mut harness, "Markets");
+    let spread = book(
+        TRITANIUM,
+        (0..5).map(|_| order("4.00", 100)).collect(),
+        (0..5).map(|_| order("5.00", 100)).collect(),
+    );
+    books::seed(&harness.ctx, &[spread]);
+    harness.run_steps(2);
+
+    for tag in [
+        "better bid out of reach",
+        "days of trade",
+        "rests on one order",
+        "over 30-day price",
+        "pays more",
+        "courier contracts",
+    ] {
+        assert!(!label_has(&harness, tag), "no {tag:?} tag is drawn");
+    }
+    let run = harness
+        .query_all_by_label_contains("500 ·")
+        .next()
+        .expect("the run cell")
+        .rect();
+    crate::ui::hover_at(&mut harness, run.center());
+    let tip = crate::ui::hover_at(&mut harness, run.center());
+    assert!(
+        tip.iter().any(|line| line.contains("Stops at 500 units:")),
+        "the receipt still shows: {tip:?}"
+    );
+    for text in [
+        "days of trade:",
+        "Rests on one order:",
+        "over 30-day price:",
+    ] {
+        assert!(
+            !tip.iter().any(|line| line.contains(text)),
+            "no warning sentence: {tip:?}"
+        );
+    }
+}
+
+#[test]
+fn buy_order_receipt_adds_up() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    save_buy_style(&mut harness, "buy_order", "1");
+    rail(&mut harness, "Markets");
+    books::seed(&harness.ctx, &[buy_order_book("51,010.00", 1_840, 1_995)]);
+    harness.run_steps(2);
+
+    let run = harness
+        .query_all_by_label_contains("1,840 ·")
+        .next()
+        .expect("the run cell")
+        .rect();
+    crate::ui::hover_at(&mut harness, run.center());
+    let tip = crate::ui::hover_at(&mut harness, run.center());
+    for text in [
+        "Your buy order at Jita 4-4",
+        "that is 1 day of sales at 1,840 a day.",
+        "Broker fee 3% on your buy order",
+        "Stops at 1,840 units: your buy order's days of sales are used up.",
+    ] {
+        assert!(
+            tip.iter().any(|line| line.contains(text)),
+            "{text:?} is in the receipt: {tip:?}"
+        );
+    }
 }
 
 #[test]

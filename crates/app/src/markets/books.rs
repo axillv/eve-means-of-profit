@@ -3,7 +3,7 @@
 //! No book is fetched here: a caller hands the page the books it has, or the page loads the books
 //! the last run saved. Until then the table is empty.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{Context, Id, Ui};
 use mop_core::fees::{BrokerFee, npc_broker_rate, sales_tax_rate};
@@ -12,6 +12,7 @@ use mop_core::industry::TypeId;
 use mop_core::money::{Money, Rate};
 use mop_core::price_step::one_step_under;
 use mop_core::profit::SellMode;
+use mop_core::route_warnings::{self, BookFacts, Warning, WarningInput};
 use mop_core::trade_route::{self, RouteInput};
 use mop_core::volume::Volume;
 use mop_market::book::{self, StationRef};
@@ -45,6 +46,10 @@ pub struct Book {
     pub best_bid: Option<Money>,
     /// The newest day of the sales history, kept but not shown on the page yet.
     pub history_at: Option<i64>,
+    /// The middle of the destination's last 30 days, when the history is held.
+    pub middle: Option<Money>,
+    /// Destination buy orders that miss the station and outbid the best one that serves it.
+    pub out_of_reach: Option<(u32, Money)>,
     /// What the source sells: walked cheapest first.
     pub sell: Vec<trade_route::Order>,
     /// What the destination buys: walked highest bid first.
@@ -128,12 +133,33 @@ pub(super) fn book_of(
         .filter(|order| order.is_buy)
         .map(|order| order.price)
         .max();
-    let best_ask = book::serving_orders(buy, to, to.region, |a, b| jumps_between(star, a, b))
-        .into_iter()
+    let serving_to: Vec<_> =
+        book::serving_orders(buy, to, to.region, |a, b| jumps_between(star, a, b));
+    let best_ask = serving_to
+        .iter()
         .filter(|order| !order.is_buy)
         .map(|order| order.price)
         .min();
-    let buy = book::serving_orders(buy, to, to.region, |a, b| jumps_between(star, a, b))
+    let best_serving = serving_to
+        .iter()
+        .filter(|order| order.is_buy)
+        .map(|order| order.price)
+        .max();
+    let serving_ids: BTreeSet<u64> = serving_to.iter().map(|order| order.order_id).collect();
+    let out_of_reach = best_serving.and_then(|best| {
+        let missing: Vec<_> = buy
+            .iter()
+            .filter(|order| {
+                order.is_buy && !serving_ids.contains(&order.order_id) && order.price > best
+            })
+            .collect();
+        missing
+            .iter()
+            .map(|order| order.price)
+            .max()
+            .map(|highest| (u32::try_from(missing.len()).unwrap_or(u32::MAX), highest))
+    });
+    let buy = serving_to
         .into_iter()
         .filter(|order| order.is_buy)
         .map(|order| trade_route::Order {
@@ -143,6 +169,8 @@ pub(super) fn book_of(
         .collect();
     let sold = history::summarise(days);
     let source_sold = history::summarise(source_days);
+    let history_at = sold.as_ref().map(|day| day.last_day);
+    let middle = sold.as_ref().map(|day| day.middle);
     Book {
         type_id,
         fetched_at,
@@ -153,7 +181,9 @@ pub(super) fn book_of(
         sell,
         buy,
         best_ask,
-        history_at: sold.map(|day| day.last_day),
+        history_at,
+        middle,
+        out_of_reach,
     }
 }
 
@@ -559,9 +589,9 @@ pub(super) fn sell_mode(stored: StoredSellMode, fees: &FeeSettings) -> SellMode 
     }
 }
 
-/// One drawn row's extra data: the item, whether it is pinned or hidden, and the price its copy
-/// button offers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One drawn row's extra data: the item, whether it is pinned or hidden, the price its copy button
+/// offers, and the warnings its run earned.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DrawnRow {
     pub type_id: TypeId,
     pub pinned: bool,
@@ -569,6 +599,7 @@ pub(super) struct DrawnRow {
     pub copy: Option<Money>,
     /// The bid a buy-order row's copy button offers.
     pub bid_copy: Option<Money>,
+    pub warnings: Vec<Warning>,
 }
 
 /// One table row per book worth drawing, ordered by profit per m³, with each row's item, pin,
@@ -625,13 +656,19 @@ pub(super) fn rows<'a>(
             None
         };
         let bid_copy = buy_order.then(|| buy_style::bid(book)).flatten();
-        let (cells, profit, routed) = match result {
+        let (cells, profit, routed, warnings) = match result {
             Some(result) => (
                 normal_cells(cx, book, &result, now, buy_order),
                 Some(result.profit_per_m3),
                 !hidden,
+                row_warnings(&input, &result, book, resolved, buy_order),
             ),
-            None if pinned || hidden => (held_cells(cx, book, now, buy_order), None, false),
+            None if pinned || hidden => (
+                held_cells(cx, book, now, buy_order),
+                None,
+                false,
+                Vec::new(),
+            ),
             None => continue,
         };
         found.push((
@@ -648,6 +685,7 @@ pub(super) fn rows<'a>(
                 hidden,
                 copy,
                 bid_copy,
+                warnings,
             },
         ));
     }
@@ -671,6 +709,7 @@ pub(super) fn rows<'a>(
                     hidden: true,
                     copy: None,
                     bid_copy: None,
+                    warnings: Vec::new(),
                 },
             ));
         }
@@ -691,6 +730,51 @@ pub(super) fn rows<'a>(
         inputs.push(input);
     }
     (rows, drawn, inputs)
+}
+
+/// The warnings one profitable run earns. The other style is rerun only when the row uses a
+/// non-default setting: selling now for a listed run, or buying from the sell orders for a run
+/// that places its own buy order.
+fn row_warnings(
+    input: &RouteInput<'_>,
+    row: &trade_route::RouteRow,
+    book: &Book,
+    resolved: &Resolved,
+    buy_order: bool,
+) -> Vec<Warning> {
+    let sell_now = if resolved.setup.sell_mode == StoredSellMode::SellOrder {
+        trade_route::route(&RouteInput {
+            mode: SellMode::BuyOrders,
+            ..*input
+        })
+        .ok()
+        .filter(|other| other.units > 0)
+    } else {
+        None
+    };
+    let from_sell_orders = if buy_order {
+        trade_route::route(&RouteInput {
+            sell_orders: &book.sell,
+            buy_fee: None,
+            ..*input
+        })
+        .ok()
+        .filter(|other| other.units > 0)
+    } else {
+        None
+    };
+    let facts = BookFacts {
+        sold_a_day: book.sold_a_day,
+        middle: book.middle,
+        out_of_reach: book.out_of_reach,
+    };
+    route_warnings::warnings(&WarningInput {
+        row,
+        input,
+        sell_now: sell_now.as_ref(),
+        from_sell_orders: from_sell_orders.as_ref(),
+        book: facts,
+    })
 }
 
 /// The source orders each row walks. A buy-order style replaces every book's asks with the single
@@ -845,6 +929,8 @@ mod tests {
             source_sold_a_day: Some(12_000),
             best_bid: None,
             history_at: None,
+            middle: None,
+            out_of_reach: None,
             sell: vec![
                 order("4.60", 100_000),
                 order("4.50", 40_000),

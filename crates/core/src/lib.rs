@@ -20,6 +20,7 @@ pub mod price_history;
 pub mod price_step;
 pub mod profit;
 pub mod reserve;
+pub mod route_warnings;
 pub mod stock;
 pub mod stockpile;
 pub mod trade_route;

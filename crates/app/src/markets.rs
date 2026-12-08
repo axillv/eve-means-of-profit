@@ -13,7 +13,7 @@ use egui::{
 use egui_phosphor::regular::{COPY, EYE_SLASH, PUSH_PIN};
 use mop_core::freight::RateCard;
 use mop_core::money::{Money, Rate};
-use mop_core::trade_route::{HoldFill, RouteError, RouteInput, fill_hold};
+use mop_core::trade_route::{HoldFill, RouteError, RouteInput, Stop, fill_hold};
 use mop_store::Density;
 use mop_store::FeeSettings;
 use mop_store::plans::SellMode;
@@ -124,11 +124,13 @@ pub fn show(ui: &mut Ui, cx: &mut Shared) {
     let to_full = cx.session.place_label(setup.to_station, cx.sde.as_ref());
     let from = short_station(&from_full);
     let to = short_station(&to_full);
+    let to_region = region_name(cx, setup.to_station);
     let names = Names {
         from: &from,
         to: &to,
         from_full: &from_full,
         to_full: &to_full,
+        to_region: &to_region,
     };
     // The app's central panel already lays the page out and pads it.
     let ctx = ui.ctx().clone();
@@ -195,6 +197,19 @@ struct Names<'a> {
     to: &'a str,
     from_full: &'a str,
     to_full: &'a str,
+    to_region: &'a str,
+}
+
+/// The region the destination station sits in, when the game data holds it.
+fn region_name(cx: &Shared, station_id: i64) -> String {
+    let Some(sde) = cx.sde.as_ref() else {
+        return String::new();
+    };
+    sde.station(station_id)
+        .ok()
+        .flatten()
+        .and_then(|station| sde.system(station.system_id).ok().flatten())
+        .map_or_else(String::new, |system| system.region_name)
 }
 
 /// The route, its result and the nine settings in one full-width strip.
@@ -594,6 +609,7 @@ fn draw_cell(
                         key,
                         row,
                         names,
+                        &extra.warnings,
                     );
                 }
             }
@@ -648,6 +664,7 @@ fn receipt_cell(
     key: u64,
     row: &Row,
     names: &Names<'_>,
+    warnings: &[mop_core::route_warnings::Warning],
 ) {
     let full = ui.max_rect();
     let band = Rect::from_min_max(pos2(full.min.x, full.min.y), pos2(table_right, full.max.y));
@@ -683,9 +700,12 @@ fn receipt_cell(
             .request_repaint_after(std::time::Duration::from_secs_f64(delay - waited));
         return;
     }
-    let Ok(receipt) = mop_core::trade_route::receipt(input) else {
+    let Ok(mut receipt) = mop_core::trade_route::receipt(input) else {
         return;
     };
+    if reached_fill_limit(input, book, resolved, &receipt) {
+        receipt.stop = Stop::FillLimit;
+    }
     let name = row.cells.first().map_or("", |cell| cell.text.as_str());
     receipt::show(
         ui,
@@ -699,8 +719,28 @@ fn receipt_cell(
         now,
         names.from,
         names.to,
+        names.to_region,
+        warnings,
         pos2(table_right - 10.0, full.max.y + 2.0),
     );
+}
+
+/// Whether a buy order of the player's own stopped because its fill limit's days of source sales
+/// ran out, rather than because the source had nothing left.
+fn reached_fill_limit(
+    input: &RouteInput<'_>,
+    book: &Book,
+    resolved: &Resolved,
+    receipt: &mop_core::trade_route::Receipt,
+) -> bool {
+    input.buy_fee.is_some()
+        && resolved.buy.fill_days.is_some()
+        && receipt.stop == Stop::SourceEmpty
+        && book
+            .source_sold_a_day
+            .zip(resolved.buy.fill_days)
+            .and_then(|(sold, days)| sold.checked_mul(u64::from(days)))
+            .is_some_and(|cap| receipt.row.units == cap)
 }
 
 /// A column's place in the row cells.
@@ -724,8 +764,8 @@ fn row_hovered(ui: &Ui) -> bool {
     })
 }
 
-/// The Item cell: the icon, the name cut with "…", the gold pin of a pinned row, and, on a hovered
-/// row, the pin and hide buttons at its right end.
+/// The Item cell: the icon, the name cut with "…", the gold pin of a pinned row, the warnings'
+/// tags after them, and, on a hovered row, the pin and hide buttons at its right end.
 fn item_cell(
     ui: &mut Ui,
     style: &Style,
@@ -742,7 +782,17 @@ fn item_cell(
     let right = full.max.x - buttons - gap;
     let pin_room = if extra.pinned { 8.0 + 13.0 } else { 0.0 };
     let name_left = full.min.x + icon + 4.0;
-    let name_right = (right - pin_room).max(name_left);
+    let tags = warning_tags(extra);
+    let tag_gap = 8.0;
+    let tags_width = tags.iter().fold(0.0, |sum, (text, padding)| {
+        sum + tag_width(ui, text, *padding)
+    });
+    let tags_room = if tags.is_empty() {
+        0.0
+    } else {
+        tags_width + tag_gap
+    };
+    let name_right = (right - pin_room - tags_room).max(name_left);
 
     let icon_rect = Rect::from_min_size(
         pos2(full.min.x, full.center().y - icon / 2.0),
@@ -759,76 +809,151 @@ fn item_cell(
 
     let name_box = Rect::from_min_max(pos2(name_left, full.min.y), pos2(name_right, full.max.y));
     let name_end = name_label(ui, name, color, name_box);
+    let mut cursor = name_end;
 
     if extra.pinned {
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(Rect::from_min_max(
-                    pos2(name_end + 8.0, full.min.y),
-                    pos2(name_end + 8.0 + 13.0, full.max.y),
+                    pos2(cursor + 8.0, full.min.y),
+                    pos2(cursor + 8.0 + 13.0, full.max.y),
                 ))
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| pin_mark(ui, style),
         );
+        cursor = cursor + 8.0 + 13.0;
+    }
+
+    for (text, padding) in tags {
+        let left = cursor + tag_gap;
+        let width = tag_pill(ui, style, left, full.center().y, text, padding);
+        cursor = left + width;
     }
 
     if hovered {
-        ui.scope_builder(
-            UiBuilder::new()
-                .max_rect(Rect::from_min_max(
-                    pos2(full.max.x - 50.0, full.min.y),
-                    full.max,
-                ))
-                .layout(Layout::left_to_right(Align::Center)),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let pin_color = if extra.pinned {
-                    style.accent
-                } else {
-                    style.mute
-                };
-                let pin_hover = if extra.pinned {
-                    "Unpin this item"
-                } else {
-                    "Pin: always check this item"
-                };
-                if icon_button(
-                    ui,
-                    style,
-                    ui.id().with(("pin", extra.type_id)),
-                    PUSH_PIN,
-                    pin_color,
-                    pin_hover,
-                )
-                .clicked()
-                {
-                    picks::change(cx, ui.ctx(), Pick::Pin, extra.type_id, !extra.pinned);
-                }
-                let hide_color = if extra.hidden {
-                    style.accent
-                } else {
-                    style.mute
-                };
-                let hide_hover = if extra.hidden {
-                    "Show this item again"
-                } else {
-                    "Hide this item"
-                };
-                if icon_button(
-                    ui,
-                    style,
-                    ui.id().with(("hide", extra.type_id)),
-                    EYE_SLASH,
-                    hide_color,
-                    hide_hover,
-                )
-                .clicked()
-                {
-                    picks::change(cx, ui.ctx(), Pick::Hide, extra.type_id, !extra.hidden);
-                }
-            },
-        );
+        row_buttons(ui, style, cx, extra);
     }
+}
+
+/// The pin and hide buttons at the right end of a hovered row's Item cell.
+fn row_buttons(ui: &mut Ui, style: &Style, cx: &mut Shared, extra: &DrawnRow) {
+    let full = ui.max_rect();
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(Rect::from_min_max(
+                pos2(full.max.x - 50.0, full.min.y),
+                full.max,
+            ))
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let pin_color = if extra.pinned {
+                style.accent
+            } else {
+                style.mute
+            };
+            let pin_hover = if extra.pinned {
+                "Unpin this item"
+            } else {
+                "Pin: always check this item"
+            };
+            if icon_button(
+                ui,
+                style,
+                ui.id().with(("pin", extra.type_id)),
+                PUSH_PIN,
+                pin_color,
+                pin_hover,
+            )
+            .clicked()
+            {
+                picks::change(cx, ui.ctx(), Pick::Pin, extra.type_id, !extra.pinned);
+            }
+            let hide_color = if extra.hidden {
+                style.accent
+            } else {
+                style.mute
+            };
+            let hide_hover = if extra.hidden {
+                "Show this item again"
+            } else {
+                "Hide this item"
+            };
+            if icon_button(
+                ui,
+                style,
+                ui.id().with(("hide", extra.type_id)),
+                EYE_SLASH,
+                hide_color,
+                hide_hover,
+            )
+            .clicked()
+            {
+                picks::change(cx, ui.ctx(), Pick::Hide, extra.type_id, !extra.hidden);
+            }
+        },
+    );
+}
+
+/// The pills the Item cell shows: the first warning's tag, then the count of the others.
+fn warning_tags(extra: &DrawnRow) -> Vec<(String, f32)> {
+    let Some(first) = extra.warnings.first() else {
+        return Vec::new();
+    };
+    let mut tags = vec![(first.tag(), 7.0)];
+    let others = extra.warnings.len().saturating_sub(1);
+    if others > 0 {
+        tags.push((format!("+{others}"), 5.0));
+    }
+    tags
+}
+
+/// The width of a tag's pill: its text, 12 points, plus its side padding.
+fn tag_width(ui: &Ui, text: &str, padding: f32) -> f32 {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        FontId::proportional(12.0),
+        Color32::PLACEHOLDER,
+    );
+    galley.size().x + padding * 2.0
+}
+
+/// Draws one warning tag as an 18 point pill with a stale border and no fill. Returns its width.
+fn tag_pill(
+    ui: &mut Ui,
+    style: &Style,
+    left: f32,
+    center_y: f32,
+    text: String,
+    padding: f32,
+) -> f32 {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.clone(), FontId::proportional(12.0), style.stale);
+    let width = galley.size().x + padding * 2.0;
+    let rect = Rect::from_min_size(pos2(left, center_y - 9.0), vec2(width, 18.0));
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(1.0, style.stale),
+        StrokeKind::Inside,
+    );
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+        |ui| {
+            ui.add(
+                Label::new(
+                    RichText::new(text)
+                        .font(FontId::proportional(12.0))
+                        .color(style.stale),
+                )
+                .selectable(false),
+            );
+        },
+    );
+    width
 }
 
 /// The item name inside `box`, cut with "…", returning the right edge of the name as drawn.
