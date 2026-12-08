@@ -1272,7 +1272,9 @@ fn columns(from: &str, to: &str, buy_order: bool) -> [TableColumn; 7] {
             id: "item",
             label: "Item".to_owned(),
             kind: ColumnKind::Text,
-            width: 315.0,
+            // A bid cell holds the bid, the units sold a day and the copy button, so it takes
+            // 70 px from the item's name; the table keeps its width.
+            width: if buy_order { 245.0 } else { 315.0 },
         },
         TableColumn {
             id: "buy",
@@ -1282,7 +1284,7 @@ fn columns(from: &str, to: &str, buy_order: bool) -> [TableColumn; 7] {
                 format!("Buy at {from}")
             },
             kind: ColumnKind::Money,
-            width: 134.0,
+            width: if buy_order { 204.0 } else { 134.0 },
         },
         TableColumn {
             id: "sell",
