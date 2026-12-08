@@ -13,6 +13,7 @@
 use std::fmt;
 
 use crate::decimal::{UNIT, div_round};
+use crate::fees::{instant_sell, sell_order};
 use crate::freight::{CargoLine, FreightError, Packing, RateCard, quote};
 use crate::industry::TypeId;
 use crate::money::{Money, Rate};
@@ -78,6 +79,47 @@ pub struct RouteRow {
     pub run_profit: Money,
     pub net_per_unit: Money,
     pub profit_per_m3: Money,
+}
+
+/// Why the walk stopped before it filled the hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Stop {
+    /// The next slice would miss the margin: its units, its source price, and its profit a unit.
+    Margin {
+        units: u64,
+        price: Money,
+        per_unit: Money,
+    },
+    /// The hold is full.
+    Cargo,
+    /// The budget is spent.
+    Budget,
+    /// The source has no more units for sale.
+    #[default]
+    SourceEmpty,
+    /// The destination has no more buy orders.
+    DestinationEmpty,
+}
+
+/// One run's orders, costs and the reason the walk stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receipt {
+    pub row: RouteRow,
+    /// The source orders touched, in walk order, with the units taken.
+    pub bought: Vec<Order>,
+    /// The destination orders touched, in walk order, with the units taken.
+    pub sold: Vec<Order>,
+    /// The source orders' totals summed.
+    pub paid: Money,
+    /// The destination orders' totals summed.
+    pub received: Money,
+    /// Sales tax on `received`.
+    pub sales_tax: Money,
+    /// Broker and structure SCC on the sale.
+    pub broker: Money,
+    /// The full freight quote.
+    pub freight: Money,
+    pub stop: Stop,
 }
 
 /// Why a route could not be worked out.
@@ -165,6 +207,30 @@ struct Walk {
     gross: Money,
     threshold: Money,
     budget_left: Money,
+    bought: Vec<Order>,
+    sold: Vec<Order>,
+    stop: Stop,
+}
+
+/// What one slice did: taken, or refused with the profit a unit it would have made.
+enum Slice {
+    Taken,
+    Refused(Money),
+}
+
+/// Records one order line, joining a second slice of the same order into its line.
+fn add_line(lines: &mut Vec<Order>, price: Money, units: u64) -> Result<(), RouteError> {
+    if let Some(last) = lines.last_mut()
+        && last.price == price
+    {
+        last.units = last
+            .units
+            .checked_add(units)
+            .ok_or(RouteError::OutOfRange)?;
+        return Ok(());
+    }
+    lines.push(Order { price, units });
+    Ok(())
 }
 
 impl Walk {
@@ -199,7 +265,7 @@ impl Walk {
         sell_price: Money,
         buy_price: Money,
         take: u64,
-    ) -> Result<bool, RouteError> {
+    ) -> Result<Slice, RouteError> {
         let materials = sell_price
             .checked_mul_qty(take)
             .ok_or(RouteError::OutOfRange)?;
@@ -226,34 +292,35 @@ impl Walk {
                 .checked_mul_rate(input.min_margin)
                 .ok_or(RouteError::OutOfRange)?
         };
+        let per_unit = slice
+            .profit
+            .checked_div_qty(take)
+            .ok_or(RouteError::OutOfRange)?;
         let accepted = if input.min_margin == Rate::from_ppm(0) {
             slice.profit > Money::ZERO
         } else {
-            slice
-                .profit
-                .checked_div_qty(take)
-                .ok_or(RouteError::OutOfRange)?
-                >= threshold
+            per_unit >= threshold
         };
-        if accepted {
-            self.threshold = threshold;
-            self.units = self.units.checked_add(take).ok_or(RouteError::OutOfRange)?;
-            self.materials = self
-                .materials
-                .checked_add(materials)
-                .ok_or(RouteError::OutOfRange)?;
-            self.gross = self
-                .gross
-                .checked_add(gross)
-                .ok_or(RouteError::OutOfRange)?;
-            if input.budget.is_some() {
-                self.budget_left = self
-                    .budget_left
-                    .checked_sub(materials)
-                    .ok_or(RouteError::OutOfRange)?;
-            }
+        if !accepted {
+            return Ok(Slice::Refused(per_unit));
         }
-        Ok(accepted)
+        self.threshold = threshold;
+        self.units = self.units.checked_add(take).ok_or(RouteError::OutOfRange)?;
+        self.materials = self
+            .materials
+            .checked_add(materials)
+            .ok_or(RouteError::OutOfRange)?;
+        self.gross = self
+            .gross
+            .checked_add(gross)
+            .ok_or(RouteError::OutOfRange)?;
+        if input.budget.is_some() {
+            self.budget_left = self
+                .budget_left
+                .checked_sub(materials)
+                .ok_or(RouteError::OutOfRange)?;
+        }
+        Ok(Slice::Taken)
     }
 }
 
@@ -291,6 +358,7 @@ fn walk(
         ..Walk::default()
     };
     let mut next_buy = 0_usize;
+    let mut stop = Stop::SourceEmpty;
 
     'walk: for (sell_price, sell_left) in &mut sell {
         while *sell_left > 0 {
@@ -298,6 +366,7 @@ fn walk(
                 .checked_sub(result.units)
                 .ok_or(RouteError::OutOfRange)?;
             if room == 0 {
+                stop = Stop::Cargo;
                 break 'walk;
             }
             let by_budget = match input.budget {
@@ -312,6 +381,7 @@ fn walk(
                 None => u64::MAX,
             };
             if by_budget == 0 {
+                stop = Stop::Budget;
                 break 'walk;
             }
             let take = room.min(*sell_left).min(by_budget);
@@ -323,23 +393,34 @@ fn walk(
                 next_buy = next_buy.checked_add(1).ok_or(RouteError::OutOfRange)?;
             }
             let Some((buy_price, buy_left)) = buy.get_mut(next_buy) else {
+                stop = Stop::DestinationEmpty;
                 break 'walk;
             };
             let take = take.min(*buy_left);
             if take == 0 {
+                stop = Stop::DestinationEmpty;
                 break 'walk;
             }
 
-            let accepted =
-                result.take_slice(input, variable_card, value, *sell_price, *buy_price, take)?;
-            if !accepted {
-                break 'walk;
+            match result.take_slice(input, variable_card, value, *sell_price, *buy_price, take)? {
+                Slice::Taken => {}
+                Slice::Refused(per_unit) => {
+                    stop = Stop::Margin {
+                        units: take,
+                        price: *sell_price,
+                        per_unit,
+                    };
+                    break 'walk;
+                }
             }
 
+            add_line(&mut result.bought, *sell_price, take)?;
+            add_line(&mut result.sold, *buy_price, take)?;
             *sell_left = sell_left.checked_sub(take).ok_or(RouteError::OutOfRange)?;
             *buy_left = buy_left.checked_sub(take).ok_or(RouteError::OutOfRange)?;
         }
     }
+    result.stop = stop;
     Ok(result)
 }
 
@@ -357,8 +438,17 @@ fn variable_card(card: &RateCard) -> RateCard {
     }
 }
 
-/// Walk both books and work out the row of the run that still clears the margin.
-pub fn route(input: &RouteInput) -> Result<RouteRow, RouteError> {
+/// One worked run: the walk, its row, and the fees and freight that make up the row's profit.
+struct Worked {
+    walk: Walk,
+    row: RouteRow,
+    freight: Money,
+    tax: Money,
+    broker: Money,
+}
+
+/// Walk both books and work out the row and every line of the run that still clears the margin.
+fn work(input: &RouteInput) -> Result<Worked, RouteError> {
     check_input(input)?;
 
     let value = input
@@ -368,18 +458,18 @@ pub fn route(input: &RouteInput) -> Result<RouteRow, RouteError> {
         .min()
         .unwrap_or(Money::ZERO);
     let variable_card = input.freight.map(variable_card);
-    let result = walk(input, variable_card.as_ref(), value)?;
+    let walk = walk(input, variable_card.as_ref(), value)?;
 
     let full_freight = match input.freight {
-        Some(card) => quote_total(card, input, result.units, value)?,
+        Some(card) => quote_total(card, input, walk.units, value)?,
         None => Money::ZERO,
     };
     let run_profit = profit(
-        result.gross,
+        walk.gross,
         input.mode,
         input.tax,
         &Costs {
-            materials: result.materials,
+            materials: walk.materials,
             freight: full_freight,
             ..Costs::default()
         },
@@ -387,49 +477,118 @@ pub fn route(input: &RouteInput) -> Result<RouteRow, RouteError> {
     .map_err(RouteError::Profit)?
     .profit;
 
-    if result.units == 0 {
-        return Ok(empty_row());
+    if walk.units == 0 {
+        return Ok(Worked {
+            walk,
+            row: empty_row(),
+            freight: Money::ZERO,
+            tax: Money::ZERO,
+            broker: Money::ZERO,
+        });
     }
     let misses_margin = if input.min_margin == Rate::from_ppm(0) {
         run_profit <= Money::ZERO
     } else {
         run_profit
-            .checked_div_qty(result.units)
+            .checked_div_qty(walk.units)
             .ok_or(RouteError::OutOfRange)?
-            < result.threshold
+            < walk.threshold
     };
     if misses_margin {
-        return Ok(empty_row());
+        return Ok(Worked {
+            walk,
+            row: empty_row(),
+            freight: Money::ZERO,
+            tax: Money::ZERO,
+            broker: Money::ZERO,
+        });
     }
 
     let per_m3 = div_round(
         i128::from(run_profit.ten_thousandths())
             .checked_mul(i128::from(UNIT))
             .ok_or(RouteError::OutOfRange)?,
-        i128::from(result.units)
+        i128::from(walk.units)
             .checked_mul(i128::from(input.unit_volume.ten_thousandths()))
             .ok_or(RouteError::OutOfRange)?,
     )
     .ok_or(RouteError::OutOfRange)?;
 
-    Ok(RouteRow {
-        units: result.units,
-        avg_buy: result
+    let row = RouteRow {
+        units: walk.units,
+        avg_buy: walk
             .materials
-            .checked_div_qty(result.units)
+            .checked_div_qty(walk.units)
             .ok_or(RouteError::OutOfRange)?,
-        avg_sell: result
+        avg_sell: walk
             .gross
-            .checked_div_qty(result.units)
+            .checked_div_qty(walk.units)
             .ok_or(RouteError::OutOfRange)?,
-        buy_spend: result.materials,
+        buy_spend: walk.materials,
         run_profit,
         net_per_unit: run_profit
-            .checked_div_qty(result.units)
+            .checked_div_qty(walk.units)
             .ok_or(RouteError::OutOfRange)?,
         profit_per_m3: Money::from_ten_thousandths(
             i64::try_from(per_m3).map_err(|_error| RouteError::OutOfRange)?,
         ),
+    };
+    let sale = match input.mode {
+        SellMode::SellOrder(fee) => sell_order(walk.gross, fee, input.tax),
+        SellMode::BuyOrders => instant_sell(walk.gross, input.tax),
+    }
+    .map_err(|error| RouteError::Profit(ProfitError::Fee(error)))?;
+    let broker = sale
+        .broker
+        .checked_add(sale.scc)
+        .ok_or(RouteError::OutOfRange)?;
+
+    Ok(Worked {
+        walk,
+        row,
+        freight: full_freight,
+        tax: sale.tax,
+        broker,
+    })
+}
+
+/// Walk both books and work out the row of the run that still clears the margin.
+pub fn route(input: &RouteInput) -> Result<RouteRow, RouteError> {
+    Ok(work(input)?.row)
+}
+
+/// Walk both books and give every order line, fee and the stop of the run.
+pub fn receipt(input: &RouteInput) -> Result<Receipt, RouteError> {
+    let Worked {
+        walk,
+        row,
+        freight,
+        tax,
+        broker,
+    } = work(input)?;
+    if row.units == 0 {
+        return Ok(Receipt {
+            row,
+            bought: Vec::new(),
+            sold: Vec::new(),
+            paid: Money::ZERO,
+            received: Money::ZERO,
+            sales_tax: Money::ZERO,
+            broker: Money::ZERO,
+            freight: Money::ZERO,
+            stop: walk.stop,
+        });
+    }
+    Ok(Receipt {
+        row,
+        bought: walk.bought,
+        sold: walk.sold,
+        paid: walk.materials,
+        received: walk.gross,
+        sales_tax: tax,
+        broker,
+        freight,
+        stop: walk.stop,
     })
 }
 
@@ -538,8 +697,8 @@ pub fn fill_hold(
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_CARGO, FilledItem, HoldFill, Order, RouteError, RouteInput, RouteRow, fill_hold,
-        route,
+        DEFAULT_CARGO, FilledItem, HoldFill, Order, Receipt, RouteError, RouteInput, RouteRow,
+        Stop, fill_hold, receipt, route,
     };
     use crate::fees::BrokerFee;
     use crate::freight::RateCard;
@@ -586,6 +745,21 @@ mod tests {
         }
     }
 
+    /// Checks that a receipt's row, lines and fees agree with the route and add up.
+    fn receipt_agrees(input: &RouteInput) -> Receipt {
+        let receipt = receipt(input).expect("a receipt");
+        assert_eq!(receipt.row, route(input).expect("a route"));
+        let net = receipt
+            .received
+            .checked_sub(receipt.sales_tax)
+            .and_then(|net| net.checked_sub(receipt.broker))
+            .and_then(|net| net.checked_sub(receipt.freight))
+            .and_then(|net| net.checked_sub(receipt.paid))
+            .expect("the receipt's lines add up");
+        assert_eq!(net, receipt.row.run_profit);
+        receipt
+    }
+
     /// The defaults of a route: instant sell at 7.5% tax, no margin, no budget and self-fly.
     fn input<'a>(sell: &'a [Order], buy: &'a [Order]) -> RouteInput<'a> {
         RouteInput {
@@ -611,7 +785,9 @@ mod tests {
             order("4.80", 300_000),
         ];
         let buy = [order("5.05", 200_000)];
-        let result = route(&input(&sell, &buy)).unwrap();
+        let run = input(&sell, &buy);
+        let result = route(&run).unwrap();
+        receipt_agrees(&run);
         assert_eq!(
             result,
             row(
@@ -637,11 +813,12 @@ mod tests {
             order("4.80", 300_000),
         ];
         let buy = [order("5.05", 200_000)];
-        let result = route(&RouteInput {
+        let run = RouteInput {
             min_margin: rate("3"),
             ..input(&sell, &buy)
-        })
-        .unwrap();
+        };
+        let result = route(&run).unwrap();
+        receipt_agrees(&run);
         assert_eq!(
             result,
             row(40_000, "4.50", "5.05", "180000", "6850", "0.1713", 171_250)
@@ -652,11 +829,12 @@ mod tests {
     fn a_margin_uses_the_sell_price() {
         let sell = [order("4.6232", 1)];
         let buy = [order("5.05", 1)];
-        let result = route(&RouteInput {
+        let run = RouteInput {
             min_margin: rate("1"),
             ..input(&sell, &buy)
-        })
-        .unwrap();
+        };
+        let result = route(&run).unwrap();
+        receipt_agrees(&run);
         assert_eq!(result, row(0, "0", "0", "0", "0", "0", 0));
     }
 
@@ -668,12 +846,13 @@ mod tests {
             minimum: Some(isk("1000000")),
             ..RateCard::default()
         };
-        let result = route(&RouteInput {
+        let run = RouteInput {
             min_margin: rate("1"),
             freight: Some(&card),
             ..input(&sell, &buy)
-        })
-        .unwrap();
+        };
+        let result = route(&run).unwrap();
+        receipt_agrees(&run);
         assert_eq!(result, row(0, "0", "0", "0", "0", "0", 0));
     }
 
@@ -686,15 +865,16 @@ mod tests {
             per_contract: Some(isk("100000")),
             ..RateCard::default()
         };
-        let result = route(&RouteInput {
+        let run = RouteInput {
             type_id: 44_992,
             unit_volume: m3("0.02"),
             mode: SellMode::SellOrder(BrokerFee::Npc(rate("3"))),
             jumps: 5,
             freight: Some(&card),
             ..input(&sell, &buy)
-        })
-        .unwrap();
+        };
+        let result = route(&run).unwrap();
+        receipt_agrees(&run);
         assert_eq!(
             result,
             row(
@@ -717,11 +897,12 @@ mod tests {
             minimum: Some(isk("1000000")),
             ..RateCard::default()
         };
-        let result = route(&RouteInput {
+        let run = RouteInput {
             freight: Some(&card),
             ..input(&sell, &buy)
-        })
-        .unwrap();
+        };
+        let result = route(&run).unwrap();
+        receipt_agrees(&run);
         assert_eq!(
             result,
             row(
@@ -734,11 +915,12 @@ mod tests {
     fn a_budget_caps_the_walk() {
         let sell = [order("2.50", 1_000_000)];
         let buy = [order("3.00", 1_000_000)];
-        let result = route(&RouteInput {
+        let run = RouteInput {
             budget: Some(isk("1000000")),
             ..input(&sell, &buy)
-        })
-        .unwrap();
+        };
+        let result = route(&run).unwrap();
+        receipt_agrees(&run);
         assert_eq!(
             result,
             row(
@@ -751,11 +933,12 @@ mod tests {
     fn a_destination_depth_caps_the_walk() {
         let sell = [order("100", 20_000)];
         let buy = [order("110", 12_000)];
-        let result = route(&RouteInput {
+        let run = RouteInput {
             unit_volume: m3("5"),
             ..input(&sell, &buy)
-        })
-        .unwrap();
+        };
+        let result = route(&run).unwrap();
+        receipt_agrees(&run);
         assert_eq!(
             result,
             row(12_000, "100", "110", "1200000", "21000", "1.75", 3_500)
@@ -766,13 +949,14 @@ mod tests {
     fn a_cargo_cap_floors() {
         let sell = [order("1.00", 10_000)];
         let buy = [order("2.00", 10_000)];
-        let result = route(&RouteInput {
+        let run = RouteInput {
             unit_volume: m3("0.0002"),
             cargo: m3("1.0001"),
             tax: Rate::from_ppm(0),
             ..input(&sell, &buy)
-        })
-        .unwrap();
+        };
+        let result = route(&run).unwrap();
+        receipt_agrees(&run);
         assert_eq!(
             result,
             row(5_000, "1", "2", "5000", "5000", "1", 50_000_000)
@@ -783,27 +967,29 @@ mod tests {
     fn a_negative_price_is_an_error() {
         let negative = [order("-0.0001", 10)];
         let buy = [order("5", 10)];
-        assert_eq!(route(&input(&negative, &buy)), Err(RouteError::OutOfRange));
+        let bad_price = input(&negative, &buy);
+        assert_eq!(route(&bad_price), Err(RouteError::OutOfRange));
+        assert_eq!(receipt(&bad_price), Err(RouteError::OutOfRange));
 
         let sell = [order("4", 10)];
-        assert_eq!(
-            route(&RouteInput {
-                unit_volume: m3("0"),
-                ..input(&sell, &buy)
-            }),
-            Err(RouteError::OutOfRange)
-        );
+        let bad_volume = RouteInput {
+            unit_volume: m3("0"),
+            ..input(&sell, &buy)
+        };
+        assert_eq!(route(&bad_volume), Err(RouteError::OutOfRange));
+        assert_eq!(receipt(&bad_volume), Err(RouteError::OutOfRange));
     }
 
     #[test]
     fn a_loss_makes_an_empty_row() {
         let sell = [order("4.50", 95_000_000)];
         let buy = [order("4.00", 95_000_000)];
-        let result = route(&RouteInput {
+        let run = RouteInput {
             cargo: m3("950000"),
             ..input(&sell, &buy)
-        })
-        .unwrap();
+        };
+        let result = route(&run).unwrap();
+        receipt_agrees(&run);
         assert_eq!(result, row(0, "0", "0", "0", "0", "0", 0));
     }
 
@@ -981,5 +1167,108 @@ mod tests {
             as_error.to_string(),
             "the route is outside the supported range"
         );
+    }
+
+    #[test]
+    fn the_receipt_matches_the_picture_example() {
+        let sell = [
+            order("56,900.00", 1_200),
+            order("57,070.00", 795),
+            order("58,250.00", 1_008),
+        ];
+        let buy = [order("63,010.00", 1_500), order("62,970.00", 1_503)];
+        let run = RouteInput {
+            unit_volume: m3("0.1"),
+            ..input(&sell, &buy)
+        };
+        let receipt = receipt_agrees(&run);
+        assert_eq!(receipt.row.units, 1_995);
+        assert_eq!(receipt.paid, isk("113,650,650.00"));
+        assert_eq!(receipt.received, isk("125,685,150.00"));
+        assert_eq!(receipt.sales_tax, isk("9,426,386.25"));
+        assert_eq!(receipt.broker, Money::ZERO);
+        assert_eq!(receipt.freight, Money::ZERO);
+        assert_eq!(receipt.row.run_profit, isk("2,608,113.75"));
+        assert_eq!(
+            receipt.bought,
+            vec![order("56,900.00", 1_200), order("57,070.00", 795)]
+        );
+        assert_eq!(
+            receipt.sold,
+            vec![order("63,010.00", 1_500), order("62,970.00", 495)]
+        );
+        assert_eq!(
+            receipt.stop,
+            Stop::Margin {
+                units: 1_008,
+                price: isk("58,250.00"),
+                per_unit: isk("-2.75"),
+            }
+        );
+    }
+
+    #[test]
+    fn the_receipt_stops_for_the_margin() {
+        let sell = [
+            order("56,900.00", 1_200),
+            order("57,070.00", 795),
+            order("58,250.00", 1_008),
+        ];
+        let buy = [order("63,010.00", 1_500), order("62,970.00", 1_503)];
+        let run = RouteInput {
+            unit_volume: m3("0.1"),
+            ..input(&sell, &buy)
+        };
+        assert!(matches!(
+            receipt(&run).expect("a receipt").stop,
+            Stop::Margin { .. }
+        ));
+    }
+
+    #[test]
+    fn the_receipt_stops_at_the_hold() {
+        let sell = [order("1.00", 100)];
+        let buy = [order("2.00", 100)];
+        let run = RouteInput {
+            unit_volume: m3("1"),
+            cargo: m3("50"),
+            ..input(&sell, &buy)
+        };
+        let receipt = receipt_agrees(&run);
+        assert_eq!(receipt.row.units, 50);
+        assert_eq!(receipt.stop, Stop::Cargo);
+    }
+
+    #[test]
+    fn the_receipt_stops_at_the_budget() {
+        let sell = [order("1.00", 1_000)];
+        let buy = [order("2.00", 1_000)];
+        let run = RouteInput {
+            budget: Some(isk("100.00")),
+            ..input(&sell, &buy)
+        };
+        let receipt = receipt_agrees(&run);
+        assert_eq!(receipt.row.units, 100);
+        assert_eq!(receipt.stop, Stop::Budget);
+    }
+
+    #[test]
+    fn the_receipt_stops_at_the_source_book() {
+        let sell = [order("1.00", 100)];
+        let buy = [order("2.00", 1_000)];
+        let run = input(&sell, &buy);
+        let receipt = receipt_agrees(&run);
+        assert_eq!(receipt.row.units, 100);
+        assert_eq!(receipt.stop, Stop::SourceEmpty);
+    }
+
+    #[test]
+    fn the_receipt_stops_at_the_destination_book() {
+        let sell = [order("1.00", 1_000)];
+        let buy = [order("2.00", 100)];
+        let run = input(&sell, &buy);
+        let receipt = receipt_agrees(&run);
+        assert_eq!(receipt.row.units, 100);
+        assert_eq!(receipt.stop, Stop::DestinationEmpty);
     }
 }

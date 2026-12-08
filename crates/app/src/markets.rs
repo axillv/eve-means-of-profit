@@ -34,6 +34,7 @@ pub mod books;
 pub mod history_import;
 pub mod menu;
 pub mod picks;
+pub mod receipt;
 pub mod update;
 
 use books::{Book, DrawnRow, Resolved};
@@ -173,6 +174,7 @@ pub fn show(ui: &mut Ui, cx: &mut Shared) {
         cx.density,
         cx,
         !books.is_empty(),
+        &books,
         &rows,
         &drawn,
         &inputs,
@@ -370,6 +372,7 @@ fn routes(
     density: Density,
     cx: &mut Shared,
     has_books: bool,
+    books: &[Book],
     rows: &[Row],
     drawn: &[DrawnRow],
     inputs: &[Option<RouteInput<'_>>],
@@ -378,6 +381,7 @@ fn routes(
     resolved: &Resolved,
     names: &Names<'_>,
 ) {
+    let now = (cx.clock)();
     let count = sheet_count(has_books, update::cap(ui.ctx()), picks);
     let link = if picks.hidden.is_empty() && !show_hidden {
         None
@@ -412,7 +416,21 @@ fn routes(
                     .layout(Layout::top_down(Align::Min)),
                 |ui| {
                     let mut draw = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
-                        draw_cell(ui, style, cx, rows, drawn, key, column, names)
+                        draw_cell(
+                            ui,
+                            style,
+                            cx,
+                            books,
+                            rows,
+                            drawn,
+                            inputs,
+                            resolved,
+                            now,
+                            table_rect.max.x,
+                            key,
+                            column,
+                            names,
+                        )
                     };
                     Table::new(routes_id(), &columns(names.from, names.to))
                         .no_arrows()
@@ -493,8 +511,13 @@ fn draw_cell(
     ui: &mut Ui,
     style: &Style,
     cx: &mut Shared,
+    books: &[Book],
     rows: &[Row],
     drawn: &[DrawnRow],
+    inputs: &[Option<RouteInput<'_>>],
+    resolved: &Resolved,
+    now: i64,
+    table_right: f32,
     key: u64,
     column: &'static str,
     names: &Names<'_>,
@@ -516,6 +539,31 @@ fn draw_cell(
         "sell" => {
             cell.is_some_and(|cell| sell_cell(ui, style, cx, extra, cell, hovered, names.to_full))
         }
+        "buy" => {
+            if extra.hidden {
+                if let Some(cell) = cell {
+                    mute_cell(ui, cell, style);
+                }
+                return true;
+            }
+            let input = inputs.get(position).copied().flatten();
+            let book = books.iter().find(|book| book.type_id == extra.type_id);
+            if let (Some(input), Some(book)) = (input, book) {
+                receipt_cell(
+                    ui,
+                    style,
+                    &input,
+                    book,
+                    resolved,
+                    now,
+                    table_right,
+                    key,
+                    row,
+                    names,
+                );
+            }
+            false
+        }
         _ if extra.hidden => {
             if let Some(cell) = cell {
                 mute_cell(ui, cell, style);
@@ -524,6 +572,90 @@ fn draw_cell(
         }
         _ => false,
     }
+}
+
+/// Where a row's receipt timer keeps its last resting point.
+fn receipt_rest_id(key: u64) -> Id {
+    Id::new(("markets receipt rest", key))
+}
+
+/// How long the pointer must rest on a row's numbers before the receipt shows.
+#[derive(Clone, Copy, Default)]
+struct Resting {
+    at: f64,
+    pos: egui::Pos2,
+}
+
+/// Draws the receipt when the pointer rests on the row's number cells. The band starts at the Buy
+/// cell and runs to the table's right edge, so the Item cell never shows it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the cell knows its row, book, fees and place, and the receipt needs them all"
+)]
+fn receipt_cell(
+    ui: &mut Ui,
+    style: &Style,
+    input: &RouteInput<'_>,
+    book: &Book,
+    resolved: &Resolved,
+    now: i64,
+    table_right: f32,
+    key: u64,
+    row: &Row,
+    names: &Names<'_>,
+) {
+    let full = ui.max_rect();
+    let band = Rect::from_min_max(pos2(full.min.x, full.min.y), pos2(table_right, full.max.y));
+    let Some(pointer) = ui.ctx().pointer_hover_pos() else {
+        ui.data_mut(|data| data.remove_temp::<Resting>(receipt_rest_id(key)));
+        return;
+    };
+    if !band.contains(pointer) || !ui.clip_rect().contains(pointer) {
+        ui.data_mut(|data| data.remove_temp::<Resting>(receipt_rest_id(key)));
+        return;
+    }
+    let clock = ui.input(|input| input.time);
+    let delay = f64::from(ui.style().interaction.tooltip_delay);
+    let started = ui.data_mut(
+        |data| match data.get_temp::<Resting>(receipt_rest_id(key)) {
+            Some(rest) if (rest.pos - pointer).length() < 0.5 => rest.at,
+            _ => {
+                data.insert_temp(
+                    receipt_rest_id(key),
+                    Resting {
+                        at: clock,
+                        pos: pointer,
+                    },
+                );
+                clock
+            }
+        },
+    );
+    let waited = clock - started;
+    if waited < delay {
+        // Egui's own tooltips ask for a frame once the delay has passed; do the same.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(delay - waited));
+        return;
+    }
+    let Ok(receipt) = mop_core::trade_route::receipt(input) else {
+        return;
+    };
+    let name = row.cells.first().map_or("", |cell| cell.text.as_str());
+    receipt::show(
+        ui,
+        style,
+        &receipt,
+        input,
+        book,
+        name,
+        &resolved.fees,
+        resolved.freight_name(),
+        now,
+        names.from,
+        names.to,
+        pos2(table_right - 10.0, full.max.y + 2.0),
+    );
 }
 
 /// A column's place in the row cells.

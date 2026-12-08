@@ -1745,6 +1745,67 @@ fn the_copy_button_copies_one_step_under_the_best_sell_order() {
     );
 }
 
+/// The picture's books: a run that sells 1,995 units and stops at the margin on the next slice.
+fn picture_books() -> Vec<Book> {
+    vec![Book {
+        type_id: TRITANIUM,
+        fetched_at: NOW - 120,
+        unit_volume: Volume::parse_decimal("0.1").expect("a volume"),
+        sold_a_day: Some(12_000),
+        history_at: Some(-26),
+        sell: vec![
+            order("56,900.00", 1_200),
+            order("57,070.00", 795),
+            order("58,250.00", 1_008),
+        ],
+        buy: vec![order("63,010.00", 1_500), order("62,970.00", 1_503)],
+        best_ask: None,
+    }]
+}
+
+#[test]
+fn hovering_a_number_cell_shows_the_receipt_and_the_item_cell_does_not() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    rail(&mut harness, "Markets");
+    books::seed(&harness.ctx, &picture_books());
+    harness.run_steps(2);
+
+    let item = harness.get_by_label("Tritanium").rect();
+    let tip = crate::ui::hover_at(&mut harness, item.center());
+    assert!(
+        !tip.iter().any(|text| text.contains("Stops at")),
+        "the Item cell shows no receipt: {tip:?}"
+    );
+
+    let run = harness.get_by_label("1,995 · 2,608,113.75").rect();
+    let tip = crate::ui::hover_at(&mut harness, run.center());
+    assert!(
+        tip.iter()
+            .any(|text| text.contains("Stops at 1,995 units:")),
+        "the Run cell shows the receipt: {tip:?}"
+    );
+    for text in [
+        "Tritanium · 1,995 units",
+        "Buy at Jita 4-4 · cheapest first",
+        "Sell at Amarr VIII · highest bid first",
+        "Paid",
+        "Received",
+        "Sales tax 7.5%",
+        "Broker fee · none when you sell into buy orders",
+        "Freight · I fly it myself",
+        "Profit",
+        "Order books 2 min old · sales history to 6 Dec.",
+    ] {
+        assert!(
+            crate::ui::shown(&harness, text),
+            "{text:?} is in the receipt"
+        );
+    }
+    crate::ui::picture(&mut harness, "markets-receipt");
+}
+
 #[test]
 fn a_pinned_row_and_hidden_link_match_their_picture() {
     let env = env_with_amarr();
