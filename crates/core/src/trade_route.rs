@@ -394,6 +394,27 @@ impl Walk {
     }
 }
 
+/// How many units at `price` the budget left still pays for; `u64::MAX` without a budget.
+fn budget_units(
+    input: &RouteInput,
+    price: Money,
+    budget_left: Money,
+    cap: u64,
+) -> Result<u64, RouteError> {
+    match input.budget {
+        // A buy order's broker fee grows with the units, so the count is found by spend.
+        Some(_) if input.buy_fee.is_some() => max_affordable(input, price, budget_left, cap),
+        Some(_) => u64::try_from(
+            budget_left
+                .ten_thousandths()
+                .checked_div(price.ten_thousandths())
+                .ok_or(RouteError::OutOfRange)?,
+        )
+        .map_err(|_error| RouteError::OutOfRange),
+        None => Ok(u64::MAX),
+    }
+}
+
 /// Walk the source orders cheapest first and the destination orders highest bid first, stopping as
 /// soon as a slice misses the margin.
 fn walk(
@@ -441,22 +462,8 @@ fn walk(
                 stop = Stop::Cargo;
                 break 'walk;
             }
-            let by_budget = match input.budget {
-                // A buy order's broker fee grows with the units, so the count is found by spend.
-                Some(_) if input.buy_fee.is_some() => {
-                    let cap = room.min(*sell_left);
-                    max_affordable(input, *sell_price, result.budget_left, cap)?
-                }
-                Some(_) => u64::try_from(
-                    result
-                        .budget_left
-                        .ten_thousandths()
-                        .checked_div(sell_price.ten_thousandths())
-                        .ok_or(RouteError::OutOfRange)?,
-                )
-                .map_err(|_error| RouteError::OutOfRange)?,
-                None => u64::MAX,
-            };
+            let by_budget =
+                budget_units(input, *sell_price, result.budget_left, room.min(*sell_left))?;
             if by_budget == 0 {
                 stop = Stop::Budget;
                 break 'walk;
@@ -525,6 +532,22 @@ fn variable_card(card: &RateCard) -> RateCard {
         max_m3: card.max_m3,
         max_collateral: card.max_collateral,
     }
+}
+
+/// A run's profit for each cubic metre it fills.
+fn per_m3(run_profit: Money, units: u64, input: &RouteInput) -> Result<Money, RouteError> {
+    let value = div_round(
+        i128::from(run_profit.ten_thousandths())
+            .checked_mul(i128::from(UNIT))
+            .ok_or(RouteError::OutOfRange)?,
+        i128::from(units)
+            .checked_mul(i128::from(input.unit_volume.ten_thousandths()))
+            .ok_or(RouteError::OutOfRange)?,
+    )
+    .ok_or(RouteError::OutOfRange)?;
+    Ok(Money::from_ten_thousandths(
+        i64::try_from(value).map_err(|_error| RouteError::OutOfRange)?,
+    ))
 }
 
 /// One worked run: the walk, its row, and the fees and freight that make up the row's profit.
@@ -599,15 +622,7 @@ fn work(input: &RouteInput) -> Result<Worked, RouteError> {
         });
     }
 
-    let per_m3 = div_round(
-        i128::from(run_profit.ten_thousandths())
-            .checked_mul(i128::from(UNIT))
-            .ok_or(RouteError::OutOfRange)?,
-        i128::from(walk.units)
-            .checked_mul(i128::from(input.unit_volume.ten_thousandths()))
-            .ok_or(RouteError::OutOfRange)?,
-    )
-    .ok_or(RouteError::OutOfRange)?;
+    let profit_per_m3 = per_m3(run_profit, walk.units, input)?;
 
     let row = RouteRow {
         units: walk.units,
@@ -625,9 +640,7 @@ fn work(input: &RouteInput) -> Result<Worked, RouteError> {
         net_per_unit: run_profit
             .checked_div_qty(walk.units)
             .ok_or(RouteError::OutOfRange)?,
-        profit_per_m3: Money::from_ten_thousandths(
-            i64::try_from(per_m3).map_err(|_error| RouteError::OutOfRange)?,
-        ),
+        profit_per_m3,
     };
     let sale = match input.mode {
         SellMode::SellOrder(fee) => sell_order(walk.gross, fee, input.tax),
