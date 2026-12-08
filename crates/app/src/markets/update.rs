@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use egui::Context;
 use mop_core::industry::TypeId;
 use mop_core::money::Money;
+use mop_core::price_step::one_step_over;
 use mop_core::trade_route::{self, Order, RouteInput};
 use mop_core::volume::Volume;
 use mop_esi::http::Http;
@@ -24,6 +25,7 @@ use mop_sde::map::StarMap;
 use crate::Shared;
 use crate::build::buy_list::too_soon_notice;
 use crate::markets::books::{self, Book, Resolved, station_ref};
+use crate::markets::buy_style::{self, Style};
 use crate::status::{Level, Notice};
 
 /// The client the two Fuzzwork markets read through. A local wrapper lets an `Arc` implement the
@@ -92,6 +94,7 @@ struct Fetched {
     sell: Vec<book::Order>,
     buy: Vec<book::Order>,
     days: Vec<HistoryDay>,
+    source_days: Vec<HistoryDay>,
 }
 
 struct Inner {
@@ -218,6 +221,7 @@ pub(crate) fn start(cx: &mut Shared, ctx: &Context, resolved: &Resolved) {
         from,
         to,
         resolved: resolved.clone(),
+        buy: resolved.buy,
         now: (cx.clock)(),
         data_dir: cx.data_dir.clone(),
         http,
@@ -288,6 +292,8 @@ fn save(cx: &mut Shared, answer: &Answer) -> Result<(), mop_store::StoreError> {
             .save_order_book(answer.to_region, item.type_id, item.fetched_at, &item.buy)?;
         cx.store
             .save_day_history(item.type_id, answer.to_region, &item.days)?;
+        cx.store
+            .save_day_history(item.type_id, answer.from_region, &item.source_days)?;
     }
     if let Some(at) = answer.prices_at {
         cx.store.set_setting("markets.prices_at", &at.to_string())?;
@@ -301,6 +307,8 @@ struct Job {
     from: Result<StationRef, String>,
     to: Result<StationRef, String>,
     resolved: Resolved,
+    /// The buy style the job was started with, so a later change cannot mix the ranking.
+    buy: buy_style::Buy,
     now: i64,
     data_dir: PathBuf,
     http: Arc<dyn Http + Send + Sync>,
@@ -310,6 +318,10 @@ struct Job {
     tx: Sender<Answer>,
     ctx: Context,
 }
+
+/// One refresh: the source's sell rows, the destination's buy rows, the source's buy rows, the
+/// price time and an optional note.
+type Refreshed = (Rows, Rows, Rows, Option<i64>, Option<Notice>);
 
 impl Job {
     fn run(self) {
@@ -330,16 +342,16 @@ impl Job {
             Ok(star) => star,
             Err(error) => return failure(format!("Could not read the map: {error}")),
         };
-        let (sell, buy, prices_at, note) = match self.refresh() {
+        let (sell, buy, source_buy, prices_at, note) = match self.refresh() {
             Ok(held) => held,
             Err(text) => return failure(text),
         };
-        let ranked = self.rank(&sde, sell, &buy);
+        let ranked = self.rank(&sde, &sell, &buy, &source_buy);
         self.books(&star, from, to, ranked, prices_at, note)
     }
 
     /// Refreshes both summaries and takes a copy of the held rows for the ranking.
-    fn refresh(&self) -> Result<(Rows, Rows, Option<i64>, Option<Notice>), String> {
+    fn refresh(&self) -> Result<Refreshed, String> {
         let mut markets = lock(&self.markets);
         let held = markets
             .as_mut()
@@ -363,19 +375,32 @@ impl Job {
             .map(Notice::info);
         let sell = rows_of(held.from.rows(), Side::Sell);
         let buy = rows_of(held.to.rows(), Side::Buy);
-        Ok((sell, buy, published, note))
+        let source_buy = rows_of(held.from.rows(), Side::Buy);
+        Ok((sell, buy, source_buy, published, note))
     }
 
     /// Ranks the items held on both sides by profit per m³, drops the hidden ones, keeps the best
     /// `cap`, then appends every pinned id the game data gives a volume, profit or not.
-    fn rank(&self, sde: &Sde, sell: Rows, buy: &Rows) -> Vec<(TypeId, Volume)> {
+    fn rank(&self, sde: &Sde, sell: &Rows, buy: &Rows, source_buy: &Rows) -> Vec<(TypeId, Volume)> {
         let freight = self.resolved.freight.as_ref();
         let jumps = freight.map_or(0, |freight| freight.jumps);
         let card = freight.map(|freight| &freight.card);
         let tax = books::sales_rate(&self.resolved.fees);
         let mode = books::sell_mode(self.resolved.setup.sell_mode, &self.resolved.fees);
+        let buy_order = self.buy.style == Style::BuyOrder;
+        let buy_fee = self.buy.fee(&self.resolved.fees);
+        let candidates: Vec<(TypeId, Option<&SummaryRow>, Option<&SummaryRow>)> = if buy_order {
+            source_buy
+                .iter()
+                .map(|(type_id, row)| (*type_id, None, Some(row)))
+                .collect()
+        } else {
+            sell.iter()
+                .map(|(type_id, row)| (*type_id, Some(row), None))
+                .collect()
+        };
         let mut found: Vec<(TypeId, Money, Volume)> = Vec::new();
-        for (type_id, source) in sell {
+        for (type_id, source, source_bid) in candidates {
             let Some(destination) = buy.get(&type_id) else {
                 continue;
             };
@@ -385,10 +410,26 @@ impl Job {
             let Some(volume) = item.haul_volume() else {
                 continue;
             };
-            let sell_orders = [Order {
-                price: source.price(Side::Sell, Stat::FivePercent),
-                units: source.volume,
-            }];
+            let sell_orders = if buy_order {
+                let Some(source_bid) = source_bid else {
+                    continue;
+                };
+                let Some(bid) = one_step_over(source_bid.price(Side::Buy, Stat::Best)) else {
+                    continue;
+                };
+                [Order {
+                    price: bid,
+                    units: source_bid.volume,
+                }]
+            } else {
+                let Some(source) = source else {
+                    continue;
+                };
+                [Order {
+                    price: source.price(Side::Sell, Stat::FivePercent),
+                    units: source.volume,
+                }]
+            };
             let buy_orders = [Order {
                 price: destination.price(Side::Buy, Stat::FivePercent),
                 units: destination.volume,
@@ -402,6 +443,7 @@ impl Job {
                 budget: self.resolved.setup.budget,
                 mode,
                 tax,
+                buy_fee,
                 min_margin: self.resolved.setup.min_margin,
                 jumps,
                 freight: card,
@@ -473,6 +515,12 @@ impl Job {
                     return failure(format!("Could not read the sales history: {error}"));
                 }
             };
+            let source_days = match History::new(from.region).fetch(&mut layer, self.now, type_id) {
+                Ok(days) => days,
+                Err(error) => {
+                    return failure(format!("Could not read the sales history: {error}"));
+                }
+            };
             books.push(books::book_of(
                 type_id,
                 self.now,
@@ -483,6 +531,7 @@ impl Job {
                 *to,
                 star,
                 &days,
+                &source_days,
             ));
             items.push(Fetched {
                 type_id,
@@ -490,6 +539,7 @@ impl Job {
                 sell: source.orders,
                 buy: destination.orders,
                 days,
+                source_days,
             });
         }
         Answer {

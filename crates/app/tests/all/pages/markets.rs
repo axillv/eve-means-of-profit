@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 use egui::Key;
 use eve_means_of_profit::markets::books::Book;
 use eve_means_of_profit::markets::menu;
-use eve_means_of_profit::markets::{books, header_age, picks, update};
+use eve_means_of_profit::markets::{books, buy_style, header_age, picks, update};
 use flate2::{Compression, write::GzEncoder};
 use mop_core::freight::RateCard;
 use mop_core::money::{Money, Rate};
@@ -134,6 +134,8 @@ fn book(type_id: u32, sell: Vec<Order>, buy: Vec<Order>) -> Book {
         fetched_at: NOW,
         unit_volume: Volume::parse_decimal("0.01").expect("a volume"),
         sold_a_day: Some(12_000),
+        source_sold_a_day: Some(12_000),
+        best_bid: None,
         history_at: None,
         sell,
         buy,
@@ -235,6 +237,162 @@ fn menu_picture(harness: &mut Harness<'_, App>, name: &str) {
     let mut frame = harness.render().expect("a rendered frame");
     let cropped = image::imageops::crop(&mut frame, x, y, width, height).to_image();
     egui_kittest::image_snapshot(&cropped, name);
+}
+
+/// Saves the buy style before the page reads it.
+fn save_buy_style(harness: &mut Harness<'_, App>, style: &str, days: &str) {
+    let store = &mut harness.state_mut().shared_mut().store;
+    store
+        .set_setting(buy_style::STYLE_KEY, style)
+        .expect("the buy style is saved");
+    store
+        .set_setting(buy_style::FILL_DAYS_KEY, days)
+        .expect("the fill limit is saved");
+}
+
+/// A book whose source has a best bid and a day of sales, as a buy-order route sees it.
+fn buy_order_book(best_bid: &str, sold_a_day: u64, destination_units: u64) -> Book {
+    let mut book = book(
+        TRITANIUM,
+        vec![order("4.50", 100_000)],
+        vec![order("63,000.00", destination_units)],
+    );
+    book.best_bid = Some(Money::parse_isk(best_bid).expect("a bid"));
+    book.source_sold_a_day = Some(sold_a_day);
+    book
+}
+
+#[test]
+fn a_one_day_fill_limit_caps_the_run_at_the_source_sales() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    save_buy_style(&mut harness, "buy_order", "1");
+    rail(&mut harness, "Markets");
+    books::seed(&harness.ctx, &[buy_order_book("51,010.00", 1_840, 1_995)]);
+    harness.run_steps(2);
+
+    assert!(
+        shown(&harness, "Bid at Jita 4-4"),
+        "the column names the bid"
+    );
+    assert!(
+        shown(&harness, "buy order · within 1 day"),
+        "the chip reads the saved limit"
+    );
+    assert!(
+        label_has(&harness, "1,840 ·"),
+        "the run is capped at a day of source sales"
+    );
+    assert!(
+        !label_has(&harness, "1,995 ·"),
+        "the destination's depth alone is not the run"
+    );
+
+    drop(harness);
+    Store::open(&env.data.join("user.sqlite"), NOW)
+        .expect("the store opens")
+        .store
+        .set_setting(buy_style::FILL_DAYS_KEY, "")
+        .expect("the empty limit is saved");
+    let mut fresh = rail::markets_harness(&env);
+    loaded(&mut fresh);
+    rail(&mut fresh, "Markets");
+    books::seed(&fresh.ctx, &[buy_order_book("51,010.00", 1_840, 1_995)]);
+    fresh.run_steps(2);
+    assert!(
+        shown(&fresh, "buy order · no limit"),
+        "an empty limit reads as no limit"
+    );
+    assert!(
+        shown(&fresh, "Bid at Jita 4-4"),
+        "the fresh column is the bid"
+    );
+    assert!(
+        label_has(&fresh, "1,995 ·"),
+        "no limit lets the destination take the run"
+    );
+}
+
+#[test]
+fn the_bid_copy_button_copies_the_bid() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    save_buy_style(&mut harness, "buy_order", "1");
+    rail(&mut harness, "Markets");
+    books::seed(&harness.ctx, &[buy_order_book("51,010.00", 1_840, 1_995)]);
+    harness.run_steps(2);
+
+    hover_row(&mut harness, "Tritanium");
+    let tip = crate::ui::hover(&mut harness, "Copy bid");
+    assert!(
+        tip.iter().any(|text| text.contains("Copy 51,020.00")),
+        "the hover quotes the placed bid: {tip:?}"
+    );
+    harness.get_by_label("Copy bid").click();
+    harness.step();
+    assert_eq!(copied_text(&harness).as_deref(), Some("51020.00"));
+    assert!(
+        notices(&mut harness)
+            .iter()
+            .any(|text| text == "Copied 51,020.00 for the buy window.")
+    );
+}
+
+#[test]
+fn a_buy_menu_matches_its_picture() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    save_buy_style(&mut harness, "buy_order", "1");
+    rail(&mut harness, "Markets");
+    click_chip(&mut harness, "Buy");
+    harness.run_steps(2);
+    menu_picture(&mut harness, "markets-buy-menu");
+}
+
+#[test]
+fn a_structure_buy_order_saves_its_own_broker_rate() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    save_buy_style(&mut harness, "buy_order", "1");
+    rail(&mut harness, "Markets");
+
+    click_chip(&mut harness, "Buy");
+    crate::ui::click(&mut harness, "A player structure");
+    harness.run_steps(2);
+    clear_field(&mut harness, "Broker %");
+    type_field(&mut harness, "Broker %", "1.00");
+    press_enter(&mut harness);
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+
+    let store = &mut harness.state_mut().shared_mut().store;
+    assert_eq!(
+        store
+            .setting(buy_style::STRUCTURE_FEE_KEY)
+            .expect("the setting reads"),
+        Some("10000".to_owned()),
+        "the structure's 1.00% is saved"
+    );
+    assert!(
+        shown(&harness, "buy order · within 1 day · structure 1.00%"),
+        "the chip names the structure rate"
+    );
+}
+
+#[test]
+fn a_buy_order_table_matches_its_picture() {
+    let env = env_with_amarr();
+    let mut harness = rail::markets_harness(&env);
+    loaded(&mut harness);
+    save_buy_style(&mut harness, "buy_order", "1");
+    rail(&mut harness, "Markets");
+    books::seed(&harness.ctx, &[buy_order_book("51,010.00", 1_840, 1_995)]);
+    harness.run_steps(2);
+    crate::ui::snapshot(&mut harness, "markets-bid");
 }
 
 /// A page listing one item, with the saved broker fee when one was given.
@@ -345,7 +503,7 @@ fn default_chips_are_dashed() {
     assert!(!shown(&harness, "assumed, click to set"));
     assert_eq!(
         harness.query_all_by_label("assumed").count(),
-        8,
+        9,
         "every chip still on its default says so"
     );
     let tip = crate::ui::hover(&mut harness, "Jita 4-4");
@@ -362,6 +520,8 @@ fn default_chips_are_dashed() {
         "62,500 m³",
         "Budget",
         "no limit",
+        "Buy",
+        "from sell orders",
         "Sell",
         "into buy orders",
         "Margin",
@@ -727,9 +887,11 @@ fn a_first_pass_keeps_the_top_two_by_profit_per_m3() {
     assert_eq!(held[0].type_id, TRITANIUM);
     assert_eq!(held[1].type_id, PYERITE);
     assert_eq!(held[0].sold_a_day, Some(400));
+    assert_eq!(held[0].source_sold_a_day, Some(400));
+    assert_eq!(held[0].best_bid, None);
     assert_eq!(held[0].history_at, Some(20_454));
     let urls = requests.urls();
-    assert_eq!(urls.len(), 6, "two books and a history for each item");
+    assert_eq!(urls.len(), 8, "two books and two histories for each item");
     assert!(
         urls.iter().all(|url| !url.contains("type_id=36")),
         "the third item was never asked of ESI: {urls:?}"
@@ -1131,7 +1293,7 @@ fn a_cargo_preset_saves_and_reads_back() {
     harness.run_steps(2);
     assert_eq!(
         harness.query_all_by_label("assumed").count(),
-        7,
+        8,
         "the cargo chip is no longer assumed"
     );
     assert!(
@@ -1151,7 +1313,7 @@ fn a_cargo_preset_saves_and_reads_back() {
     loaded(&mut fresh);
     rail(&mut fresh, "Markets");
     assert!(shown(&fresh, "12,500 m³"), "a fresh context reads it back");
-    assert_eq!(fresh.query_all_by_label("assumed").count(), 7);
+    assert_eq!(fresh.query_all_by_label("assumed").count(), 8);
 }
 
 #[test]
@@ -1760,6 +1922,8 @@ fn picture_books() -> Vec<Book> {
         ],
         buy: vec![order("63,010.00", 1_500), order("62,970.00", 1_503)],
         best_ask: None,
+        source_sold_a_day: None,
+        best_bid: None,
     }]
 }
 

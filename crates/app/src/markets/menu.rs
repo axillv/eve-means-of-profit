@@ -7,18 +7,21 @@
 use std::collections::BTreeMap;
 
 use egui::{
-    Align, Align2, Area, Color32, Context, CornerRadius, FontId, Frame, Id, Key, Layout, Order,
-    Pos2, Rect, RichText, Sense, Shadow, Stroke, TextEdit, Ui, WidgetInfo, WidgetType, pos2, vec2,
+    Align, Align2, Area, Color32, Context, CornerRadius, FontId, Frame, Id, Key, Label, Layout,
+    Order, Pos2, Rect, RichText, Sense, Shadow, Stroke, TextEdit, Ui, WidgetInfo, WidgetType, pos2,
+    vec2,
 };
 use mop_core::freight::RateCard;
 use mop_core::money::{Money, Rate};
 use mop_core::trade_route::{self, RouteInput};
 use mop_core::volume::Volume;
 use mop_sde::RouteKind;
+use mop_store::FeeSettings;
 use mop_store::freight::{RouteRow, ServiceRow};
 use mop_store::trade_routes::TradeRouteSetup;
 
 use super::books::{self, Book};
+use super::buy_style::{self, Style as BuyStyle};
 use super::{millions, short_station};
 use crate::Shared;
 use crate::empty;
@@ -30,6 +33,7 @@ use crate::theme::Style;
 const NAME: &str = "Main run";
 const CARGO_WIDTH: f32 = 330.0;
 const WIDE_WIDTH: f32 = 470.0;
+const BUY_WIDTH: f32 = 452.0;
 
 /// The setup chip that owns the open menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +42,7 @@ pub enum Chip {
     To,
     Cargo,
     Budget,
+    Buy,
     Sell,
     Margin,
     Taxes,
@@ -51,6 +56,7 @@ impl Chip {
             Self::To => "To",
             Self::Cargo => "Cargo",
             Self::Budget => "Budget",
+            Self::Buy => "Buy",
             Self::Sell => "Sell",
             Self::Margin => "Margin",
             Self::Taxes => "Taxes",
@@ -64,6 +70,8 @@ impl Chip {
 enum Field {
     Cargo,
     Budget,
+    BuyFillDays,
+    StructureFee,
     Margin,
     PerContract,
     PerM3,
@@ -80,6 +88,8 @@ impl Field {
         match self {
             Self::Cargo => "cargo",
             Self::Budget => "budget",
+            Self::BuyFillDays => "buy fill days",
+            Self::StructureFee => "structure fee",
             Self::Margin => "margin",
             Self::PerContract => "per contract",
             Self::PerM3 => "per m3",
@@ -98,6 +108,8 @@ impl Field {
 struct Texts {
     cargo: String,
     budget: String,
+    buy_fill_days: String,
+    structure_fee: String,
     margin: String,
     per_contract: String,
     per_m3: String,
@@ -109,7 +121,7 @@ struct Texts {
 }
 
 impl Texts {
-    fn new(setup: &TradeRouteSetup, card: &RateCard) -> Self {
+    fn new(setup: &TradeRouteSetup, card: &RateCard, buy: &buy_style::Buy) -> Self {
         let money =
             |amount: Option<Money>| amount.map_or_else(String::new, |amount| amount.format_isk());
         Self {
@@ -117,6 +129,12 @@ impl Texts {
             budget: setup
                 .budget
                 .map_or_else(String::new, |amount| amount.format_isk()),
+            buy_fill_days: buy
+                .fill_days
+                .map_or_else(String::new, |days| days.to_string()),
+            structure_fee: buy
+                .structure_fee
+                .map_or_else(String::new, buy_style::percent_two),
             margin: if setup.min_margin == Rate::from_ppm(0) {
                 String::new()
             } else {
@@ -140,6 +158,8 @@ impl Texts {
         match field {
             Field::Cargo => Some(&mut self.cargo),
             Field::Budget => Some(&mut self.budget),
+            Field::BuyFillDays => Some(&mut self.buy_fill_days),
+            Field::StructureFee => Some(&mut self.structure_fee),
             Field::Margin => Some(&mut self.margin),
             Field::PerContract => Some(&mut self.per_contract),
             Field::PerM3 => Some(&mut self.per_m3),
@@ -163,6 +183,8 @@ struct State {
     focus: Option<Field>,
     errors: BTreeMap<Field, String>,
     setup: TradeRouteSetup,
+    fees: FeeSettings,
+    buy: buy_style::Buy,
     service: Option<ServiceRow>,
     card: RateCard,
     saved_card: RateCard,
@@ -179,6 +201,8 @@ impl Default for State {
             focus: None,
             errors: BTreeMap::new(),
             setup: TradeRouteSetup::default(),
+            fees: FeeSettings::default(),
+            buy: buy_style::Buy::default(),
             service: None,
             card: RateCard::default(),
             saved_card: RateCard::default(),
@@ -244,14 +268,14 @@ pub fn toggle(ctx: &Context, cx: &mut Shared, chip: Chip) {
     let mut state = load(ctx);
     close(&mut state, ctx, cx);
     if state.chip != Some(chip) {
-        state = fresh(cx, chip);
+        state = fresh(ctx, cx, chip);
         state.focus = matches!(chip, Chip::From | Chip::To).then_some(Field::Station);
     }
     store(ctx, state);
     ctx.request_repaint();
 }
 
-fn fresh(cx: &mut Shared, chip: Chip) -> State {
+fn fresh(ctx: &Context, cx: &mut Shared, chip: Chip) -> State {
     let setup = match cx.store.trade_route_setup(NAME) {
         Ok(setup) => setup,
         Err(error) => {
@@ -259,6 +283,14 @@ fn fresh(cx: &mut Shared, chip: Chip) -> State {
             TradeRouteSetup::default()
         }
     };
+    let fees = match cx.store.fee_settings() {
+        Ok(fees) => fees,
+        Err(error) => {
+            report(cx, format!("Could not read the fees: {error}"));
+            FeeSettings::default()
+        }
+    };
+    let buy = buy_style::load(cx, ctx);
     let service = service_for(cx, &setup);
     let card = service
         .as_ref()
@@ -266,8 +298,10 @@ fn fresh(cx: &mut Shared, chip: Chip) -> State {
     State {
         chip: Some(chip),
         setup,
+        fees,
+        buy,
         service,
-        texts: Texts::new(&setup, &card),
+        texts: Texts::new(&setup, &card, &buy),
         card: card.clone(),
         saved_card: card,
         ..State::default()
@@ -424,9 +458,18 @@ fn commit(state: &mut State, ctx: &Context, cx: &mut Shared, field: Field) {
         return;
     };
     let text = text.trim().to_owned();
+    if field == Field::BuyFillDays {
+        commit_fill_days(state, ctx, cx, &text);
+        return;
+    }
+    if field == Field::StructureFee {
+        commit_structure_fee(state, ctx, cx, &text);
+        return;
+    }
     let (label, kind) = match field {
         Field::Cargo => ("m³", FieldKind::M3),
         Field::Budget => ("Budget", FieldKind::Isk),
+        Field::BuyFillDays | Field::StructureFee | Field::Station => return,
         Field::Margin => ("Margin", FieldKind::Percent),
         Field::PerContract => ("ISK/contract", FieldKind::Isk),
         Field::PerM3 => ("ISK/m³", FieldKind::Isk),
@@ -435,7 +478,6 @@ fn commit(state: &mut State, ctx: &Context, cx: &mut Shared, field: Field) {
         Field::Minimum => ("Minimum", FieldKind::Isk),
         Field::MaxM3 => ("Largest contract", FieldKind::M3),
         Field::MaxCollateral => ("Max collateral", FieldKind::Isk),
-        Field::Station => return,
     };
     let parsed = match parse_field(label, &text, kind) {
         Ok(parsed) => parsed,
@@ -509,6 +551,65 @@ fn commit(state: &mut State, ctx: &Context, cx: &mut Shared, field: Field) {
     }
 }
 
+/// A whole number of days from 1 to 365, or empty for no limit.
+fn commit_fill_days(state: &mut State, ctx: &Context, cx: &mut Shared, text: &str) {
+    const MESSAGE: &str = "Fill days must be a whole number from 1 to 365.";
+    let days = if text.is_empty() {
+        None
+    } else {
+        match text.parse::<u32>() {
+            Ok(days) if (1..=365).contains(&days) => Some(days),
+            Ok(_) | Err(_) => {
+                error(state, cx, Field::BuyFillDays, MESSAGE);
+                return;
+            }
+        }
+    };
+    if days == state.buy.fill_days {
+        clear_error(state, Field::BuyFillDays);
+        return;
+    }
+    if buy_style::set_fill_days(cx, ctx, days) {
+        state.buy.fill_days = days;
+        clear_error(state, Field::BuyFillDays);
+    }
+}
+
+/// The structure's broker rate, 0.00 to 50.00 with two decimals. An empty field on a chosen
+/// structure saves 0.00%; a station keeps no structure fee.
+fn commit_structure_fee(state: &mut State, ctx: &Context, cx: &mut Shared, text: &str) {
+    const MESSAGE: &str = "The broker % must be between 0.00 and 50.00.";
+    if state.buy.structure_fee.is_none() {
+        clear_error(state, Field::StructureFee);
+        return;
+    }
+    let rate = if text.is_empty() {
+        Rate::from_ppm(0)
+    } else {
+        match parse_field("Broker", text, FieldKind::Percent) {
+            Ok(Some(FieldValue::Percent(rate))) => rate,
+            Ok(None) => Rate::from_ppm(0),
+            Ok(Some(FieldValue::Isk(_) | FieldValue::M3(_))) | Err(_) => {
+                error(state, cx, Field::StructureFee, MESSAGE);
+                return;
+            }
+        }
+    };
+    if rate.ppm() > 500_000 {
+        error(state, cx, Field::StructureFee, MESSAGE);
+        return;
+    }
+    if Some(rate) == state.buy.structure_fee {
+        clear_error(state, Field::StructureFee);
+        return;
+    }
+    if buy_style::set_structure_fee(cx, ctx, Some(rate)) {
+        state.buy.structure_fee = Some(rate);
+        state.texts.structure_fee = buy_style::percent_two(rate);
+        clear_error(state, Field::StructureFee);
+    }
+}
+
 fn assign_card(state: &mut State, field: Field, value: Option<FieldValue>) -> bool {
     let isk = |value: Option<FieldValue>| match value {
         Some(FieldValue::Isk(amount)) => Some(Some(amount)),
@@ -546,7 +647,12 @@ fn assign_card(state: &mut State, field: Field, value: Option<FieldValue>) -> bo
             None => state.card.max_m3 = None,
             Some(FieldValue::Isk(_) | FieldValue::Percent(_)) => return false,
         },
-        Field::Cargo | Field::Budget | Field::Margin | Field::Station => return false,
+        Field::Cargo
+        | Field::Budget
+        | Field::BuyFillDays
+        | Field::StructureFee
+        | Field::Margin
+        | Field::Station => return false,
     }
     true
 }
@@ -558,6 +664,7 @@ fn close(state: &mut State, ctx: &Context, cx: &mut Shared) {
     let fields: &[Field] = match chip {
         Chip::Cargo => &[Field::Cargo],
         Chip::Budget => &[Field::Budget],
+        Chip::Buy => &[Field::BuyFillDays, Field::StructureFee],
         Chip::Margin => &[Field::Margin],
         Chip::Freight => &[
             Field::PerContract,
@@ -643,6 +750,7 @@ pub fn show(
 
 fn frame_width(chip: Chip) -> f32 {
     match chip {
+        Chip::Buy => BUY_WIDTH,
         Chip::Freight | Chip::From | Chip::To => WIDE_WIDTH,
         Chip::Cargo | Chip::Budget | Chip::Sell | Chip::Margin | Chip::Taxes => CARGO_WIDTH,
     }
@@ -651,8 +759,19 @@ fn frame_width(chip: Chip) -> f32 {
 fn position(ctx: &Context, anchor: Rect, chip: Chip) -> Pos2 {
     let width = frame_width(chip);
     let window = ctx.content_rect();
-    let x = anchor
-        .left()
+    let wanted = match chip {
+        // The buy menu's right edge sits on the chip's right edge.
+        Chip::Buy => anchor.right() - width,
+        Chip::From
+        | Chip::To
+        | Chip::Cargo
+        | Chip::Budget
+        | Chip::Sell
+        | Chip::Margin
+        | Chip::Taxes
+        | Chip::Freight => anchor.left(),
+    };
+    let x = wanted
         .min(window.right() - width - 8.0)
         .max(window.left() + 8.0);
     pos2(x, anchor.bottom() + 4.0)
@@ -687,6 +806,7 @@ fn draw(
             number_field(ui, cx, state, Field::Budget, "Budget", "ISK", 110.0);
             hint(ui, &style, "ISK you will spend; empty means no limit.");
         }
+        Chip::Buy => buy(ui, &style, cx, state),
         Chip::Sell => sell(ui, &style, cx, state),
         Chip::Margin => {
             number_field(ui, cx, state, Field::Margin, "Least margin", "%", 110.0);
@@ -743,6 +863,184 @@ fn sell(ui: &mut Ui, style: &Style, cx: &mut Shared, state: &mut State) {
         }
     }
     hint(ui, style, "Where the cargo is sold. Saved with your setup.");
+}
+
+fn buy(ui: &mut Ui, style: &Style, cx: &mut Shared, state: &mut State) {
+    if option(
+        ui,
+        style,
+        state.buy.style == BuyStyle::SellOrders,
+        "From sell orders now",
+        "pay the asking price, no broker fee",
+    ) && state.buy.style != BuyStyle::SellOrders
+        && buy_style::set_style(cx, ui.ctx(), BuyStyle::SellOrders)
+    {
+        state.buy.style = BuyStyle::SellOrders;
+    }
+    if option(
+        ui,
+        style,
+        state.buy.style == BuyStyle::BuyOrder,
+        "Place a buy order",
+        "bid lower and wait, broker fee",
+    ) && state.buy.style != BuyStyle::BuyOrder
+        && buy_style::set_style(cx, ui.ctx(), BuyStyle::BuyOrder)
+    {
+        state.buy.style = BuyStyle::BuyOrder;
+        state.texts.buy_fill_days = state
+            .buy
+            .fill_days
+            .map_or_else(String::new, |days| days.to_string());
+    }
+    if state.buy.style != BuyStyle::BuyOrder {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.painter().hline(
+        ui.available_rect_before_wrap().x_range(),
+        ui.cursor().top() + 0.5,
+        Stroke::new(1.0, style.line),
+    );
+    let region = source_region(cx, state.setup.from_station);
+    number_field(
+        ui,
+        cx,
+        state,
+        Field::BuyFillDays,
+        "Fill within",
+        &format!("days of sales in {region}"),
+        64.0,
+    );
+    placed_in(ui, style, cx, state);
+    let from = station_name(state.setup.from_station, cx);
+    hint_wrapped(
+        ui,
+        style,
+        &format!(
+            "Your bid is one price step over the best buy order that reaches {from}. A run never counts on more units than sell in the days above; leave it empty for no limit."
+        ),
+    );
+}
+
+/// The source region of the From station, as the fill-days label names it.
+fn source_region(cx: &Shared, station: i64) -> String {
+    let Some(sde) = cx.sde.as_ref() else {
+        return "the source region".to_owned();
+    };
+    let Some(station) = sde.station(station).ok().flatten() else {
+        return "the source region".to_owned();
+    };
+    let Some(system) = sde.system(station.system_id).ok().flatten() else {
+        return "the source region".to_owned();
+    };
+    system.region_name
+}
+
+/// The two places a buy order can wait: the NPC station of the From chip, with the broker fee the
+/// Taxes chip holds, or a player structure with its own rate.
+fn placed_in(ui: &mut Ui, style: &Style, cx: &mut Shared, state: &mut State) {
+    let from = station_name(state.setup.from_station, cx);
+    let broker = books::broker_rate(&state.fees);
+    let note = format!("· {}% broker, from Taxes", broker.to_percent_string());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = 8.0;
+    row.add_sized(
+        vec2(120.0, 32.0),
+        Label::new(RichText::new("Order placed in").color(style.mute)),
+    );
+    let station_chosen = state.buy.structure_fee.is_none();
+    let radio_width = row.available_width();
+    let at_station = radio(
+        &mut row,
+        style,
+        radio_width,
+        station_chosen,
+        &from,
+        Some(&note),
+    );
+    if at_station && state.buy.structure_fee.is_some() {
+        let ctx = ui.ctx().clone();
+        if buy_style::set_structure_fee(cx, &ctx, None) {
+            state.buy.structure_fee = None;
+            state.texts.structure_fee.clear();
+            clear_error(state, Field::StructureFee);
+        }
+    }
+
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = 8.0;
+    row.add_sized(vec2(120.0, 32.0), Label::new(""));
+    let structure_chosen = state.buy.structure_fee.is_some();
+    if radio(
+        &mut row,
+        style,
+        170.0,
+        structure_chosen,
+        "A player structure",
+        None,
+    ) && !structure_chosen
+    {
+        let ctx = row.ctx().clone();
+        let free = Rate::from_ppm(0);
+        if buy_style::set_structure_fee(cx, &ctx, Some(free)) {
+            state.buy.structure_fee = Some(free);
+            state.texts.structure_fee = buy_style::percent_two(free);
+            state.focus = Some(Field::StructureFee);
+            clear_error(state, Field::StructureFee);
+        }
+    }
+    inline(&mut row, style, cx, state, Field::StructureFee, 64.0);
+    row.label(RichText::new("% broker").color(style.mute));
+    if let Some(error) = state.errors.get(&Field::StructureFee) {
+        row.label(RichText::new(error.as_str()).color(style.neg));
+    }
+}
+
+/// A radio row of `width` points, with an optional muted note at its right edge.
+fn radio(
+    ui: &mut Ui,
+    style: &Style,
+    width: f32,
+    chosen: bool,
+    label: &str,
+    note: Option<&str>,
+) -> bool {
+    let width = width.min(ui.available_width()).max(0.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+    let centre = pos2(rect.left() + 17.0, rect.center().y);
+    ui.painter()
+        .circle_stroke(centre, 7.0, Stroke::new(1.0, style.tick));
+    if chosen {
+        ui.painter().circle_filled(centre, 3.0, style.accent);
+    }
+    ui.painter().text(
+        pos2(rect.left() + 34.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        style.text,
+    );
+    if let Some(note) = note {
+        ui.painter().text(
+            pos2(rect.right() - 10.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            note,
+            FontId::proportional(12.0),
+            style.mute,
+        );
+    }
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::RadioButton, ui.is_enabled(), label));
+    response.clicked()
 }
 
 fn taxes(ui: &mut Ui, style: &Style) {
@@ -818,9 +1116,13 @@ fn pick_station(
     match chip {
         Chip::From => state.setup.from_station = id,
         Chip::To => state.setup.to_station = id,
-        Chip::Cargo | Chip::Budget | Chip::Sell | Chip::Margin | Chip::Taxes | Chip::Freight => {
-            return;
-        }
+        Chip::Cargo
+        | Chip::Budget
+        | Chip::Buy
+        | Chip::Sell
+        | Chip::Margin
+        | Chip::Taxes
+        | Chip::Freight => return,
     }
     state.setup.service = None;
     state.card = RateCard::default();
@@ -946,6 +1248,10 @@ fn inline(
             save_card(&ctx, cx, state);
         }
     }
+    if field == Field::StructureFee {
+        response
+            .widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, ui.is_enabled(), "Broker %"));
+    }
 }
 
 fn number_field(
@@ -1057,6 +1363,18 @@ fn hint(ui: &mut Ui, style: &Style, text: &str) {
         RichText::new(text)
             .color(style.mute)
             .font(FontId::proportional(12.0)),
+    );
+}
+
+fn hint_wrapped(ui: &mut Ui, style: &Style, text: &str) {
+    ui.add_space(2.0);
+    ui.add(
+        Label::new(
+            RichText::new(text)
+                .color(style.mute)
+                .font(FontId::proportional(12.0)),
+        )
+        .wrap(),
     );
 }
 

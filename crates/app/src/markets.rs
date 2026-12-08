@@ -31,6 +31,7 @@ use crate::table::{self, Table};
 use crate::theme::{SEMIBOLD, Style};
 
 pub mod books;
+pub mod buy_style;
 pub mod history_import;
 pub mod menu;
 pub mod picks;
@@ -38,6 +39,7 @@ pub mod receipt;
 pub mod update;
 
 use books::{Book, DrawnRow, Resolved};
+use buy_style::Style as BuyStyle;
 use picks::{Pick, Picks};
 
 /// The seconds an age limit saved in minutes means. The page keeps minutes from 1 to 1,440, so this
@@ -113,7 +115,9 @@ pub fn show(ui: &mut Ui, cx: &mut Shared) {
     let tax = books::sales_rate(&resolved.fees);
     let picks = picks::load(cx, ui.ctx());
     let show_hidden = picks::show_hidden(ui.ctx());
-    let (rows, drawn, inputs) = books::rows(cx, &books, &resolved, tax, &picks, show_hidden);
+    let prepared = books::prepared_orders(&books, &resolved.buy);
+    let (rows, drawn, inputs) =
+        books::rows(cx, &books, &prepared, &resolved, tax, &picks, show_hidden);
     let profitable = inputs.iter().filter(|input| input.is_some()).count();
     let setup = &resolved.setup;
     let from_full = cx.session.place_label(setup.from_station, cx.sde.as_ref());
@@ -193,7 +197,7 @@ struct Names<'a> {
     to_full: &'a str,
 }
 
-/// The route, its result and the eight settings in one full-width strip.
+/// The route, its result and the nine settings in one full-width strip.
 fn setup_strip(
     ui: &mut Ui,
     cx: &mut Shared,
@@ -253,8 +257,12 @@ fn route_title(
     });
 }
 
-/// The eight settings, wrapped with six point gaps. A chip still holding its default says `assumed`.
+/// The nine settings, wrapped with six point gaps. A chip still holding its default says `assumed`.
 /// The returned rects place the one popup under the chip that opened it.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one chip per setting, each with its value, default and hover text"
+)]
 fn setting_chips(
     ui: &mut Ui,
     style: &Style,
@@ -288,6 +296,7 @@ fn setting_chips(
         } else {
             format!("{}%", setup.min_margin.to_percent_string())
         };
+        let buy = buy_chip_value(&resolved.buy);
         let chips = [
             (
                 Chip::From,
@@ -311,6 +320,12 @@ fn setting_chips(
                 Chip::Budget,
                 budget.as_str(),
                 setup.budget == defaults.budget,
+                None,
+            ),
+            (
+                Chip::Buy,
+                buy.as_str(),
+                resolved.buy.style == BuyStyle::SellOrders,
                 None,
             ),
             (
@@ -359,6 +374,23 @@ fn setting_chips(
         rects
     })
     .inner
+}
+
+/// The Buy chip's value: the sell orders, or the wait and the structure fee of a buy order.
+fn buy_chip_value(buy: &buy_style::Buy) -> String {
+    if buy.style == BuyStyle::SellOrders {
+        return "from sell orders".to_owned();
+    }
+    let wait = match buy.fill_days {
+        Some(1) => "within 1 day".to_owned(),
+        Some(days) => format!("within {days} days"),
+        None => "no limit".to_owned(),
+    };
+    let mut text = format!("buy order · {wait}");
+    if let Some(rate) = buy.structure_fee {
+        text.push_str(&format!(" · structure {}%", buy_style::percent_two(rate)));
+    }
+    text
 }
 
 /// The results table above a footer that fills one hold, or the one line that says what will fill it.
@@ -432,17 +464,24 @@ fn routes(
                             names,
                         )
                     };
-                    Table::new(routes_id(), &columns(names.from, names.to))
-                        .no_arrows()
-                        .icons("item", &|key| {
-                            // The key is this table's own row index, so it fits a usize.
-                            usize::try_from(key)
-                                .ok()
-                                .and_then(|index| drawn.get(index))
-                                .map(|drawn| drawn.type_id)
-                        })
-                        .start(BTreeSet::new(), Some((4, Direction::Descending)))
-                        .show_with(ui, style, density, rows, None, &mut draw);
+                    Table::new(
+                        routes_id(),
+                        &columns(
+                            names.from,
+                            names.to,
+                            resolved.buy.style == BuyStyle::BuyOrder,
+                        ),
+                    )
+                    .no_arrows()
+                    .icons("item", &|key| {
+                        // The key is this table's own row index, so it fits a usize.
+                        usize::try_from(key)
+                            .ok()
+                            .and_then(|index| drawn.get(index))
+                            .map(|drawn| drawn.type_id)
+                    })
+                    .start(BTreeSet::new(), Some((4, Direction::Descending)))
+                    .show_with(ui, style, density, rows, None, &mut draw);
                 },
             );
             let (footer_rect, _) =
@@ -540,27 +579,33 @@ fn draw_cell(
             cell.is_some_and(|cell| sell_cell(ui, style, cx, extra, cell, hovered, names.to_full))
         }
         "buy" => {
+            if !extra.hidden {
+                let input = inputs.get(position).copied().flatten();
+                let book = books.iter().find(|book| book.type_id == extra.type_id);
+                if let (Some(input), Some(book)) = (input, book) {
+                    receipt_cell(
+                        ui,
+                        style,
+                        &input,
+                        book,
+                        resolved,
+                        now,
+                        table_right,
+                        key,
+                        row,
+                        names,
+                    );
+                }
+            }
+            if extra.bid_copy.is_some() {
+                return cell
+                    .is_some_and(|cell| bid_cell(ui, style, cx, extra, cell, hovered, names.from));
+            }
             if extra.hidden {
                 if let Some(cell) = cell {
                     mute_cell(ui, cell, style);
                 }
                 return true;
-            }
-            let input = inputs.get(position).copied().flatten();
-            let book = books.iter().find(|book| book.type_id == extra.type_id);
-            if let (Some(input), Some(book)) = (input, book) {
-                receipt_cell(
-                    ui,
-                    style,
-                    &input,
-                    book,
-                    resolved,
-                    now,
-                    table_right,
-                    key,
-                    row,
-                    names,
-                );
             }
             false
         }
@@ -855,6 +900,62 @@ fn sell_cell(
             ui.ctx().copy_text(copy.to_plain());
             cx.notices.push(Notice::info(format!(
                 "Copied {} for the sell window.",
+                copy.format_isk()
+            )));
+        }
+    }
+    extra.hidden
+}
+
+/// The Bid cell of a buy-order row: the table's own value, with the "Copy bid" button 6 px to its
+/// left on a hovered row. The bid is copied as plain digits with two decimals.
+fn bid_cell(
+    ui: &mut Ui,
+    style: &Style,
+    cx: &mut Shared,
+    extra: &DrawnRow,
+    cell: &Cell,
+    hovered: bool,
+    station: &str,
+) -> bool {
+    let Some(copy) = extra.bid_copy else {
+        return false;
+    };
+    let full = ui.max_rect();
+    let text = cell_widget(ui, cell, style);
+    let width = text
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            TextStyle::Body,
+        )
+        .size()
+        .x;
+    if extra.hidden {
+        mute_cell(ui, cell, style);
+    }
+    if hovered {
+        let left = (full.max.x - width - 6.0 - 24.0).max(full.min.x);
+        let rect = Rect::from_min_size(pos2(left, full.center().y - 11.0), vec2(24.0, 22.0));
+        let hover = format!(
+            "Copy {}: one price step over the best buy order at {station} (prices keep 4 digits), ready to paste into the buy window.",
+            copy.format_isk()
+        );
+        let response = icon_button_at(
+            ui,
+            style,
+            ui.id().with(("bid", extra.type_id)),
+            rect,
+            COPY,
+            style.mute,
+            "Copy bid",
+            &hover,
+        );
+        if response.clicked() {
+            ui.ctx().copy_text(copy.format_isk().replace(',', ""));
+            cx.notices.push(Notice::info(format!(
+                "Copied {} for the buy window.",
                 copy.format_isk()
             )));
         }
@@ -1165,7 +1266,7 @@ pub(super) fn millions(amount: Money) -> String {
     }
 }
 
-fn columns(from: &str, to: &str) -> [TableColumn; 7] {
+fn columns(from: &str, to: &str, buy_order: bool) -> [TableColumn; 7] {
     [
         TableColumn {
             id: "item",
@@ -1175,7 +1276,11 @@ fn columns(from: &str, to: &str) -> [TableColumn; 7] {
         },
         TableColumn {
             id: "buy",
-            label: format!("Buy at {from}"),
+            label: if buy_order {
+                format!("Bid at {from}")
+            } else {
+                format!("Buy at {from}")
+            },
             kind: ColumnKind::Money,
             width: 134.0,
         },

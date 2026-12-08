@@ -9,7 +9,7 @@ use egui::{Context, Id, Ui};
 use mop_core::fees::{BrokerFee, npc_broker_rate, sales_tax_rate};
 use mop_core::freight::RateCard;
 use mop_core::industry::TypeId;
-use mop_core::money::Rate;
+use mop_core::money::{Money, Rate};
 use mop_core::price_step::one_step_under;
 use mop_core::profit::SellMode;
 use mop_core::trade_route::{self, RouteInput};
@@ -29,6 +29,7 @@ use crate::build::state::type_name;
 use crate::orders::rows::{age_label, grouped};
 use crate::table::model::{Cell, Row};
 
+use super::buy_style::{self, Style};
 use super::picks::Picks;
 
 /// One item's two books: what the source sells and what the destination bids.
@@ -38,6 +39,10 @@ pub struct Book {
     pub fetched_at: i64,
     pub unit_volume: Volume,
     pub sold_a_day: Option<u64>,
+    /// The source region's units sold a day, which caps a run that waits on a buy order.
+    pub source_sold_a_day: Option<u64>,
+    /// The highest buy order at the source station: the bid is placed one step over it.
+    pub best_bid: Option<Money>,
     /// The newest day of the sales history, kept but not shown on the page yet.
     pub history_at: Option<i64>,
     /// What the source sells: walked cheapest first.
@@ -45,7 +50,7 @@ pub struct Book {
     /// What the destination buys: walked highest bid first.
     pub buy: Vec<trade_route::Order>,
     /// The lowest sell order at the destination station, for the copy-price button.
-    pub best_ask: Option<mop_core::money::Money>,
+    pub best_ask: Option<Money>,
 }
 
 fn books_key() -> Id {
@@ -106,15 +111,23 @@ pub(super) fn book_of(
     to: StationRef,
     star: &StarMap,
     days: &[HistoryDay],
+    source_days: &[HistoryDay],
 ) -> Book {
-    let sell = book::serving_orders(sell, from, from.region, |a, b| jumps_between(star, a, b))
-        .into_iter()
+    let serving_from =
+        book::serving_orders(sell, from, from.region, |a, b| jumps_between(star, a, b));
+    let sell = serving_from
+        .iter()
         .filter(|order| !order.is_buy)
         .map(|order| trade_route::Order {
             price: order.price,
             units: order.volume_remain,
         })
         .collect();
+    let best_bid = serving_from
+        .iter()
+        .filter(|order| order.is_buy)
+        .map(|order| order.price)
+        .max();
     let best_ask = book::serving_orders(buy, to, to.region, |a, b| jumps_between(star, a, b))
         .into_iter()
         .filter(|order| !order.is_buy)
@@ -129,11 +142,14 @@ pub(super) fn book_of(
         })
         .collect();
     let sold = history::summarise(days);
+    let source_sold = history::summarise(source_days);
     Book {
         type_id,
         fetched_at,
         unit_volume,
         sold_a_day: sold.as_ref().map(|day| day.units_day),
+        source_sold_a_day: source_sold.as_ref().map(|day| day.units_day),
+        best_bid,
         sell,
         buy,
         best_ask,
@@ -266,6 +282,14 @@ pub(super) fn load_saved(ui: &Ui, cx: &mut Shared, setup: &TradeRouteSetup) {
                 return;
             }
         };
+        let source_days = match cx.store.day_history(to_book.type_id, from.region) {
+            Ok(days) => days,
+            Err(error) => {
+                report_error(cx, format!("Could not load the saved market data: {error}"));
+                mark_loaded(ui);
+                return;
+            }
+        };
         books.push(book_of(
             to_book.type_id,
             to_book.fetched_at,
@@ -276,6 +300,7 @@ pub(super) fn load_saved(ui: &Ui, cx: &mut Shared, setup: &TradeRouteSetup) {
             to,
             &star,
             &days,
+            &source_days,
         ));
     }
     seed(ui.ctx(), &books);
@@ -295,6 +320,7 @@ pub(super) struct Freight {
 pub(crate) struct Resolved {
     pub setup: TradeRouteSetup,
     pub fees: FeeSettings,
+    pub buy: buy_style::Buy,
     pub(super) freight: Option<Freight>,
     /// The chosen service's name when its jumps could not be worked out.
     unusable_service: Option<String>,
@@ -360,9 +386,11 @@ pub(super) fn resolve(ui: &Ui, cx: &mut Shared) -> Resolved {
     };
     let (freight, unusable_service) = freight(&setup, cx);
     failed |= unusable_service.is_some();
+    let buy = buy_style::load(cx, ui.ctx());
     let value = Resolved {
         setup,
         fees,
+        buy,
         freight,
         unusable_service,
     };
@@ -538,15 +566,22 @@ pub(super) struct DrawnRow {
     pub type_id: TypeId,
     pub pinned: bool,
     pub hidden: bool,
-    pub copy: Option<mop_core::money::Money>,
+    pub copy: Option<Money>,
+    /// The bid a buy-order row's copy button offers.
+    pub bid_copy: Option<Money>,
 }
 
 /// One table row per book worth drawing, ordered by profit per m³, with each row's item, pin,
 /// hide and copy data and its route (none for a pinned row without a profit and for a shown hidden
 /// row) in the same order.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the whole table's rows, their extra data and routes are built in one pass"
+)]
 pub(super) fn rows<'a>(
     cx: &mut Shared,
     books: &'a [Book],
+    prepared: &'a [Option<Vec<trade_route::Order>>],
     resolved: &'a Resolved,
     tax: Rate,
     picks: &Picks,
@@ -556,28 +591,29 @@ pub(super) fn rows<'a>(
     let card = resolved.freight.as_ref().map(|freight| &freight.card);
     let jumps = resolved.freight.as_ref().map_or(0, |freight| freight.jumps);
     let listing = matches!(resolved.setup.sell_mode, StoredSellMode::SellOrder);
-    let mut found: Vec<(
-        Option<mop_core::money::Money>,
-        Row,
-        Option<RouteInput>,
-        DrawnRow,
-    )> = Vec::new();
-    for book in books {
+    let buy_order = resolved.buy.style == Style::BuyOrder;
+    let buy_fee = resolved.buy.fee(&resolved.fees);
+    let mut found: Vec<(Option<Money>, Row, Option<RouteInput>, DrawnRow)> = Vec::new();
+    for (index, book) in books.iter().enumerate() {
         let pinned = picks.pinned.contains(&book.type_id);
         let hidden = picks.hidden.contains(&book.type_id);
-        // A hidden row leaves the table unless the player asked to see hidden ones.
         if hidden && !show_hidden {
             continue;
         }
+        let sell_orders = prepared
+            .get(index)
+            .and_then(|orders| orders.as_deref())
+            .unwrap_or(&book.sell);
         let input = RouteInput {
             type_id: book.type_id,
-            sell_orders: &book.sell,
+            sell_orders,
             buy_orders: &book.buy,
             unit_volume: book.unit_volume,
             cargo: resolved.setup.cargo,
             budget: resolved.setup.budget,
             mode: sell_mode(resolved.setup.sell_mode, &resolved.fees),
             tax,
+            buy_fee,
             min_margin: resolved.setup.min_margin,
             jumps,
             freight: card,
@@ -588,13 +624,14 @@ pub(super) fn rows<'a>(
         } else {
             None
         };
+        let bid_copy = buy_order.then(|| buy_style::bid(book)).flatten();
         let (cells, profit, routed) = match result {
             Some(result) => (
-                normal_cells(cx, book, &result, now),
+                normal_cells(cx, book, &result, now, buy_order),
                 Some(result.profit_per_m3),
                 !hidden,
             ),
-            None if pinned || hidden => (held_cells(cx, book, now), None, false),
+            None if pinned || hidden => (held_cells(cx, book, now, buy_order), None, false),
             None => continue,
         };
         found.push((
@@ -610,6 +647,7 @@ pub(super) fn rows<'a>(
                 pinned,
                 hidden,
                 copy,
+                bid_copy,
             },
         ));
     }
@@ -632,6 +670,7 @@ pub(super) fn rows<'a>(
                     pinned: false,
                     hidden: true,
                     copy: None,
+                    bid_copy: None,
                 },
             ));
         }
@@ -646,8 +685,6 @@ pub(super) fn rows<'a>(
     let mut drawn = Vec::with_capacity(found.len());
     let mut inputs = Vec::with_capacity(found.len());
     for (key, (_, mut row, input, extra)) in found.into_iter().enumerate() {
-        // The key is this run's own row index: on the platforms the app builds for it always
-        // fits a u64, so the fallback can never be reached.
         row.key = u64::try_from(key).unwrap_or(u64::MAX);
         rows.push(row);
         drawn.push(extra);
@@ -656,19 +693,43 @@ pub(super) fn rows<'a>(
     (rows, drawn, inputs)
 }
 
+/// The source orders each row walks. A buy-order style replaces every book's asks with the single
+/// bid it will place; an empty list means the book gives no run, leaving only a pinned held row.
+pub(super) fn prepared_orders(
+    books: &[Book],
+    buy: &buy_style::Buy,
+) -> Vec<Option<Vec<trade_route::Order>>> {
+    books
+        .iter()
+        .map(|book| match buy.style {
+            Style::SellOrders => None,
+            Style::BuyOrder => Some(buy_style::prepared_sell(book, buy).unwrap_or_default()),
+        })
+        .collect()
+}
+
 /// The cells of a row whose route makes a profit.
 fn normal_cells(
     cx: &mut Shared,
     book: &Book,
     result: &trade_route::RouteRow,
     now: i64,
+    buy_order: bool,
 ) -> Vec<Cell> {
-    vec![
-        Cell::text(type_name(book.type_id, cx.sde.as_ref(), &mut cx.notices)),
+    let buy = if buy_order {
+        Cell {
+            note: Some(sold_a_day_note(book.source_sold_a_day)),
+            ..Cell::money(result.avg_buy)
+        }
+    } else {
         Cell {
             note: listed(&book.sell).map(short_count),
             ..Cell::money(result.avg_buy)
-        },
+        }
+    };
+    vec![
+        Cell::text(type_name(book.type_id, cx.sde.as_ref(), &mut cx.notices)),
+        buy,
         Cell {
             note: Some(sold_a_day_note(book.sold_a_day)),
             ..Cell::money(result.avg_sell)
@@ -685,16 +746,22 @@ fn normal_cells(
 
 /// The cells of a pinned row without a profit, or a shown hidden one: the prices the books hold,
 /// and dashes for everything the route would have worked out.
-fn held_cells(cx: &mut Shared, book: &Book, now: i64) -> Vec<Cell> {
-    let buy = book
-        .sell
-        .iter()
-        .map(|order| order.price)
-        .min()
-        .map_or_else(Cell::missing, |price| Cell {
-            note: listed(&book.sell).map(short_count),
-            ..Cell::money(price)
-        });
+fn held_cells(cx: &mut Shared, book: &Book, now: i64, buy_order: bool) -> Vec<Cell> {
+    let buy = if buy_order {
+        buy_style::bid(book).map_or_else(Cell::missing, |bid| Cell {
+            note: Some(sold_a_day_note(book.source_sold_a_day)),
+            ..Cell::money(bid)
+        })
+    } else {
+        book.sell
+            .iter()
+            .map(|order| order.price)
+            .min()
+            .map_or_else(Cell::missing, |price| Cell {
+                note: listed(&book.sell).map(short_count),
+                ..Cell::money(price)
+            })
+    };
     let sell = book
         .buy
         .iter()
@@ -758,7 +825,6 @@ fn risk(book: &Book, now: i64) -> Cell {
 
 #[cfg(test)]
 mod tests {
-    use mop_core::money::Money;
     use mop_core::trade_route::Order;
 
     use super::*;
@@ -776,6 +842,8 @@ mod tests {
             fetched_at: 1_000_000,
             unit_volume: Volume::parse_decimal("0.01").expect("a volume"),
             sold_a_day: Some(12_000),
+            source_sold_a_day: Some(12_000),
+            best_bid: None,
             history_at: None,
             sell: vec![
                 order("4.60", 100_000),
@@ -835,6 +903,7 @@ mod tests {
                 budget: None,
                 mode: sell_mode(StoredSellMode::SellOrder, fees),
                 tax: sales_rate(fees),
+                buy_fee: None,
                 min_margin: Rate::from_ppm(0),
                 jumps: 0,
                 freight: None,

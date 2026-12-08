@@ -13,7 +13,7 @@
 use std::fmt;
 
 use crate::decimal::{UNIT, div_round};
-use crate::fees::{instant_sell, sell_order};
+use crate::fees::{BrokerFee, buy_order, instant_sell, sell_order};
 use crate::freight::{CargoLine, FreightError, Packing, RateCard, quote};
 use crate::industry::TypeId;
 use crate::money::{Money, Rate};
@@ -44,6 +44,9 @@ pub struct RouteInput<'a> {
     pub budget: Option<Money>,
     pub mode: SellMode,
     pub tax: Rate,
+    /// The broker fee of a buy order placed at the source, charged on the bid. `None` buys from
+    /// the sell orders, with no broker fee.
+    pub buy_fee: Option<BrokerFee>,
     /// Zero accepts any profit; otherwise the margin is a share of the sale price.
     pub min_margin: Rate,
     pub jumps: u32,
@@ -76,6 +79,8 @@ pub struct RouteRow {
     pub avg_buy: Money,
     pub avg_sell: Money,
     pub buy_spend: Money,
+    /// The broker fee of the buy order, zero when buying from the sell orders.
+    pub buy_fees: Money,
     pub run_profit: Money,
     pub net_per_unit: Money,
     pub profit_per_m3: Money,
@@ -148,6 +153,7 @@ fn empty_row() -> RouteRow {
         avg_buy: Money::ZERO,
         avg_sell: Money::ZERO,
         buy_spend: Money::ZERO,
+        buy_fees: Money::ZERO,
         run_profit: Money::ZERO,
         net_per_unit: Money::ZERO,
         profit_per_m3: Money::ZERO,
@@ -197,6 +203,56 @@ fn quote_total(
     )
     .map(|quoted| quoted.total)
     .map_err(RouteError::Freight)
+}
+
+/// The broker fee charged on a buy order worth `materials`. No buy order means no fee.
+fn buy_order_fee(input: &RouteInput, materials: Money) -> Result<Money, RouteError> {
+    let Some(fee) = input.buy_fee else {
+        return Ok(Money::ZERO);
+    };
+    match buy_order(materials, fee) {
+        Ok(charge) => charge.total().ok_or(RouteError::OutOfRange),
+        // A fee is only refused for an amount that does not fit, or a bad rate; both leave the
+        // route outside the range it can price.
+        Err(_error) => Err(RouteError::OutOfRange),
+    }
+}
+
+/// What a slice of `units` at `price` spends: the bid plus the broker fee on that bid.
+fn slice_spend(input: &RouteInput, price: Money, units: u64) -> Result<Money, RouteError> {
+    let materials = price.checked_mul_qty(units).ok_or(RouteError::OutOfRange)?;
+    materials
+        .checked_add(buy_order_fee(input, materials)?)
+        .ok_or(RouteError::OutOfRange)
+}
+
+/// The largest count up to `cap` whose bid and broker fee fit `budget_left`. Spending only grows
+/// with units, so a binary search finds it exactly.
+fn max_affordable(
+    input: &RouteInput,
+    price: Money,
+    budget_left: Money,
+    cap: u64,
+) -> Result<u64, RouteError> {
+    let mut low = 0_u64;
+    let mut high = cap;
+    while low < high {
+        let span = high.checked_sub(low).ok_or(RouteError::OutOfRange)?;
+        let mid = low
+            .checked_add(
+                span.checked_add(1)
+                    .ok_or(RouteError::OutOfRange)?
+                    .checked_div(2)
+                    .ok_or(RouteError::OutOfRange)?,
+            )
+            .ok_or(RouteError::OutOfRange)?;
+        if slice_spend(input, price, mid)? <= budget_left {
+            low = mid;
+        } else {
+            high = mid.checked_sub(1).ok_or(RouteError::OutOfRange)?;
+        }
+    }
+    Ok(low)
 }
 
 /// What the walk has bought and sold so far, and the sale-price margin to clear.
@@ -282,13 +338,17 @@ impl Walk {
         let gross = buy_price
             .checked_mul_qty(take)
             .ok_or(RouteError::OutOfRange)?;
+        let buy_fee = buy_order_fee(input, materials)?;
+        let spend = materials
+            .checked_add(buy_fee)
+            .ok_or(RouteError::OutOfRange)?;
         let freight = self.slice_freight(variable_card, input, value, take)?;
         let slice = profit(
             gross,
             input.mode,
             input.tax,
             &Costs {
-                materials,
+                materials: spend,
                 freight,
                 ..Costs::default()
             },
@@ -327,7 +387,7 @@ impl Walk {
         if input.budget.is_some() {
             self.budget_left = self
                 .budget_left
-                .checked_sub(materials)
+                .checked_sub(spend)
                 .ok_or(RouteError::OutOfRange)?;
         }
         Ok(Slice::Taken)
@@ -382,6 +442,11 @@ fn walk(
                 break 'walk;
             }
             let by_budget = match input.budget {
+                // A buy order's broker fee grows with the units, so the count is found by spend.
+                Some(_) if input.buy_fee.is_some() => {
+                    let cap = room.min(*sell_left);
+                    max_affordable(input, *sell_price, result.budget_left, cap)?
+                }
                 Some(_) => u64::try_from(
                     result
                         .budget_left
@@ -488,19 +553,6 @@ fn work(input: &RouteInput) -> Result<Worked, RouteError> {
         Some(card) => quote_total(card, input, walk.units, value)?,
         None => Money::ZERO,
     };
-    let run_profit = profit(
-        walk.gross,
-        input.mode,
-        input.tax,
-        &Costs {
-            materials: walk.materials,
-            freight: full_freight,
-            ..Costs::default()
-        },
-    )
-    .map_err(RouteError::Profit)?
-    .profit;
-
     if walk.units == 0 {
         return Ok(Worked {
             walk,
@@ -510,6 +562,25 @@ fn work(input: &RouteInput) -> Result<Worked, RouteError> {
             broker: Money::ZERO,
         });
     }
+    // The broker fee is charged once on the finished buy order, not slice by slice.
+    let buy_fees = buy_order_fee(input, walk.materials)?;
+    let spend = walk
+        .materials
+        .checked_add(buy_fees)
+        .ok_or(RouteError::OutOfRange)?;
+    let run_profit = profit(
+        walk.gross,
+        input.mode,
+        input.tax,
+        &Costs {
+            materials: spend,
+            freight: full_freight,
+            ..Costs::default()
+        },
+    )
+    .map_err(RouteError::Profit)?
+    .profit;
+
     let misses_margin = if input.min_margin == Rate::from_ppm(0) {
         run_profit <= Money::ZERO
     } else {
@@ -548,7 +619,8 @@ fn work(input: &RouteInput) -> Result<Worked, RouteError> {
             .gross
             .checked_div_qty(walk.units)
             .ok_or(RouteError::OutOfRange)?,
-        buy_spend: walk.materials,
+        buy_spend: spend,
+        buy_fees,
         run_profit,
         net_per_unit: run_profit
             .checked_div_qty(walk.units)
@@ -763,6 +835,7 @@ mod tests {
             avg_buy: isk(avg_buy),
             avg_sell: isk(avg_sell),
             buy_spend: isk(buy_spend),
+            buy_fees: Money::ZERO,
             run_profit: isk(run_profit),
             net_per_unit: isk(net_per_unit),
             profit_per_m3: Money::from_ten_thousandths(profit_per_m3),
@@ -795,6 +868,7 @@ mod tests {
             budget: None,
             mode: SellMode::BuyOrders,
             tax: rate("7.5"),
+            buy_fee: None,
             min_margin: Rate::from_ppm(0),
             jumps: 0,
             freight: None,
@@ -911,6 +985,82 @@ mod tests {
                 63_740_000_000,
             )
         );
+    }
+
+    #[test]
+    fn a_buy_order_charges_the_broker_fee_on_the_bid() {
+        let sell = [order("51020.00", 10)];
+        let buy = [order("63000.00", 10)];
+        let station = route(&RouteInput {
+            unit_volume: m3("1"),
+            buy_fee: Some(BrokerFee::Npc(rate("3"))),
+            ..input(&sell, &buy)
+        })
+        .unwrap();
+        assert_eq!(
+            station,
+            RouteRow {
+                buy_spend: isk("525506.00"),
+                buy_fees: isk("15306.00"),
+                ..row(
+                    10,
+                    "51020.00",
+                    "63000.00",
+                    "525506.00",
+                    "57244.00",
+                    "5724.40",
+                    57_244_000,
+                )
+            }
+        );
+
+        let structure = route(&RouteInput {
+            unit_volume: m3("1"),
+            buy_fee: Some(BrokerFee::structure(rate("1"))),
+            ..input(&sell, &buy)
+        })
+        .unwrap();
+        assert_eq!(
+            structure,
+            RouteRow {
+                buy_spend: isk("517853.00"),
+                buy_fees: isk("7653.00"),
+                ..row(
+                    10,
+                    "51020.00",
+                    "63000.00",
+                    "517853.00",
+                    "64897.00",
+                    "6489.70",
+                    64_897_000,
+                )
+            }
+        );
+    }
+
+    #[test]
+    fn a_budget_counts_the_buy_order_fee() {
+        let sell = [order("51020.00", 1_000_000)];
+        let buy = [order("63000.00", 1_000_000)];
+        let with_fee = route(&RouteInput {
+            unit_volume: m3("1"),
+            budget: Some(isk("1,020,400.00")),
+            buy_fee: Some(BrokerFee::Npc(rate("3"))),
+            ..input(&sell, &buy)
+        })
+        .unwrap();
+        assert_eq!(with_fee.units, 19);
+        assert_eq!(with_fee.buy_spend, isk("998,461.40"));
+        assert_eq!(with_fee.buy_fees, isk("29,081.40"));
+        assert_eq!(with_fee.net_per_unit, isk("5,724.40"));
+
+        let without_fee = route(&RouteInput {
+            unit_volume: m3("1"),
+            budget: Some(isk("1,020,400.00")),
+            ..input(&sell, &buy)
+        })
+        .unwrap();
+        assert_eq!(without_fee.units, 20);
     }
 
     #[test]
