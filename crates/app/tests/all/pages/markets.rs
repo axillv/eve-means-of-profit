@@ -1986,12 +1986,15 @@ fn warning_books() -> Vec<Book> {
         vec![order("4,414.00", 1_000), order("1,085.00", 1_085)],
     );
     two.sold_a_day = Some(32);
+    // One m³ a unit, as in the picture, so the ISK/m³ cell holds a four-digit value.
+    two.unit_volume = Volume::parse_decimal("1").expect("a volume");
     let mut one_sell: Vec<Order> = (0..9).map(|_| order("662.00", 100)).collect();
     one_sell.push(order("662.00", 18));
     let mut one_buy: Vec<Order> = (0..9).map(|_| order("4,414.00", 100)).collect();
     one_buy.push(order("4,414.00", 18));
     let mut one = book(PYERITE, one_sell, one_buy);
     one.sold_a_day = Some(32);
+    one.unit_volume = Volume::parse_decimal("1").expect("a volume");
     vec![two, one]
 }
 
