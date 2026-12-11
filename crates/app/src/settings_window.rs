@@ -1,12 +1,12 @@
 //! The Settings page's Display panel: the interface size, the market density and the rail's look
 //! (all saved at once), whether to keep refreshing while open, the data folder, the app's version,
-//! and whether to check for a new version at start.
+//! whether to check for a new version at start, and the About block.
 
 use std::io;
 use std::path::Path;
 use std::process::Command;
 
-use egui::{RichText, Ui};
+use egui::{Label, RichText, Ui};
 use mop_store::{Density, InterfaceSize, Store};
 
 use crate::Shared;
@@ -16,6 +16,22 @@ use crate::status::logfile;
 
 /// The version of the running app.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The owner's codes for buying game time or PLEX at Markee Dragon.
+pub const MARKEE_CODES: [&str; 2] = ["MOP", "TYRON"];
+
+/// The owner's Markee Dragon page.
+pub const MARKEE_URL: &str = "https://markeedragon.com/MOP";
+
+/// The owner's EVE sign-up link, whose bonus is 1,000,000 skill points.
+pub const REFERRAL_URL: &str =
+    "https://www.eveonline.com/signup?invc=3862ab66-7627-401c-8ccc-2b463ab6c7ef";
+
+/// The notice CCP's Developer License Agreement, section 7.1, asks the app to show.
+pub const CCP_NOTICE: &str = "© 2014 CCP hf. All rights reserved. \"EVE\", \"EVE Online\", \"CCP\", and all related logos and images are trademarks or registered trademarks of CCP hf.";
+
+/// The line saying the app is not CCP's.
+pub const NOT_CCP: &str = "EVE Means of Profit is not made or endorsed by CCP hf.";
 
 /// Draws every Settings control. Choosing an interface size, a density or a rail look saves it at
 /// once; the keep-refreshing and new-version-check choices save as soon as they are ticked or
@@ -92,6 +108,37 @@ pub fn show(ui: &mut Ui, shared: &mut Shared, data_dir: &Path) {
             request_new_version_check(ui.ctx());
         }
     });
+    ui.add_space(8.0);
+    ui.label("About");
+    about_rows(ui, shared);
+}
+
+/// The owner's Markee Dragon codes with their Copy buttons, the EVE sign-up link, and the notices
+/// CCP's developer licence asks for.
+fn about_rows(ui: &mut Ui, shared: &Shared) {
+    ui.horizontal(|ui| {
+        ui.label("Buying game time or PLEX at Markee Dragon? Use code");
+        for (index, code) in MARKEE_CODES.iter().enumerate() {
+            if index > 0 {
+                ui.label("or");
+            }
+            ui.label(RichText::new(*code).strong());
+            if ui.small_button("Copy").clicked() {
+                ui.ctx().copy_text((*code).to_owned());
+            }
+        }
+    });
+    ui.hyperlink_to("Open Markee Dragon", MARKEE_URL);
+    ui.horizontal(|ui| {
+        ui.label(
+            "New to EVE? Sign up with this link and get 1,000,000 bonus skill points to use once \
+             your account is made.",
+        );
+        ui.hyperlink_to("Sign up for EVE Online", REFERRAL_URL);
+    });
+    for text in [CCP_NOTICE, NOT_CCP] {
+        ui.add(Label::new(RichText::new(text).color(shared.style.mute).small()).wrap());
+    }
 }
 
 /// The data folder's buttons: open it, save a backup of the database, copy the kept log's text
@@ -246,7 +293,10 @@ mod tests {
     use mop_store::{Density, Store};
     use tempfile::TempDir;
 
-    use super::{backup_name, copy_log_notice, save_backup_to, save_log_to, show};
+    use super::{
+        CCP_NOTICE, MARKEE_CODES, MARKEE_URL, NOT_CCP, REFERRAL_URL, backup_name, copy_log_notice,
+        save_backup_to, save_log_to, show,
+    };
     use crate::Shared;
     use crate::build::prices::Prices;
     use crate::claims::ClaimsState;
@@ -455,5 +505,89 @@ mod tests {
             "{:?}",
             harness.state().notices
         );
+    }
+
+    /// The text the clipboard was last given, if any.
+    fn copied_text(harness: &Harness<'_, Shared>) -> Option<String> {
+        harness
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .rev()
+            .find_map(|command| {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    Some(text.clone())
+                } else {
+                    None
+                }
+            })
+    }
+
+    #[test]
+    fn the_about_texts_are_the_owner_s_codes_and_ccp_s_wording() {
+        assert_eq!(MARKEE_CODES, ["MOP", "TYRON"]);
+        assert_eq!(MARKEE_URL, "https://markeedragon.com/MOP");
+        assert_eq!(
+            REFERRAL_URL,
+            "https://www.eveonline.com/signup?invc=3862ab66-7627-401c-8ccc-2b463ab6c7ef"
+        );
+        assert_eq!(
+            CCP_NOTICE,
+            "© 2014 CCP hf. All rights reserved. \"EVE\", \"EVE Online\", \"CCP\", and all \
+             related logos and images are trademarks or registered trademarks of CCP hf."
+        );
+        assert_eq!(
+            NOT_CCP,
+            "EVE Means of Profit is not made or endorsed by CCP hf."
+        );
+    }
+
+    #[test]
+    fn the_about_block_shows_the_codes_the_links_and_ccp_s_notice() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut harness = panel(&dir);
+        harness.run_steps(2);
+
+        for label in [
+            "About",
+            "MOP",
+            "TYRON",
+            "Open Markee Dragon",
+            "Sign up for EVE Online",
+            "New to EVE? Sign up with this link and get 1,000,000 bonus skill points to use once \
+             your account is made.",
+        ] {
+            assert!(
+                harness.query_by_label(label).is_some(),
+                "{label} is missing"
+            );
+        }
+        for text in [CCP_NOTICE, NOT_CCP] {
+            assert!(
+                harness.query_all_by_label_contains(text).next().is_some(),
+                "{text} is missing"
+            );
+        }
+
+        assert_eq!(
+            harness.query_all_by_label("Copy").count(),
+            2,
+            "each code has a Copy button"
+        );
+        harness
+            .get_all_by_label("Copy")
+            .next()
+            .expect("the first Copy button")
+            .click();
+        harness.run_steps(1);
+        assert_eq!(copied_text(&harness).as_deref(), Some("MOP"));
+        harness
+            .get_all_by_label("Copy")
+            .nth(1)
+            .expect("the second Copy button")
+            .click();
+        harness.run_steps(1);
+        assert_eq!(copied_text(&harness).as_deref(), Some("TYRON"));
     }
 }
