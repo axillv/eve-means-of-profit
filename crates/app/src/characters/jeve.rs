@@ -1,9 +1,14 @@
 //! The jEve data panel: which characters jEve's file holds and whether the app uses them.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::{ComboBox, Context, Id, RichText, Ui};
-use mop_jeve::{ReadOptions, list_profiles, read_profile};
+use mop_core::format::group_thousands;
+use mop_jeve::{ReadOptions, WalletLine, WalletTrade, list_profiles, read_profile, read_wallet};
+use mop_store::Store;
+use mop_store::wallet::{JournalRow, TransactionRow};
 
 use super::{Inner, Msg, queue, send, short_names};
 use crate::Shared;
@@ -33,6 +38,8 @@ pub(super) struct Listing {
 pub(super) struct State {
     asked: bool,
     listing: Option<Listing>,
+    /// Set while the wallet import runs on the worker.
+    importing: Arc<AtomicBool>,
 }
 
 impl State {
@@ -161,6 +168,120 @@ fn read_file(path: &Path) -> Result<Option<mop_jeve::JeveData>, String> {
         .map_err(|error| error.to_string())
 }
 
+/// What one import added, and how many rows it found already kept.
+struct Imported {
+    lines: i64,
+    trades: i64,
+    kept: i64,
+}
+
+/// Imports jEve's wallet history in the background, then says what it did.
+fn start_import(inner: &mut Inner, cx: &mut Shared, ctx: &Context, file: PathBuf) {
+    let user_db = cx.data_dir.join(crate::USER_DB);
+    let now = (cx.clock)();
+    let running = Arc::clone(&inner.jeve.importing);
+    running.store(true, Ordering::Relaxed);
+    let tx = inner.tx.clone();
+    let ctx = ctx.clone();
+    queue(inner, cx, move || {
+        let notice = match import_wallet(&file, &user_db, now) {
+            Ok(imported) => Notice::info(format!(
+                "Imported jEve's wallet history: {} journal lines and {} transactions added, {} already in the app.",
+                group_thousands(imported.lines),
+                group_thousands(imported.trades),
+                group_thousands(imported.kept),
+            )),
+            Err(error) => Notice::error(format!("Could not import jEve's wallet history: {error}")),
+        };
+        running.store(false, Ordering::Relaxed);
+        send(&tx, &ctx, Msg::Notice(notice));
+    });
+}
+
+/// Reads the wallet file and adds its rows to the user database. Runs on the worker.
+fn import_wallet(file: &Path, user_db: &Path, now: i64) -> Result<Imported, String> {
+    let wallet = read_wallet(file, &ReadOptions::default()).map_err(|error| error.to_string())?;
+    let mut store = Store::open(user_db, now)
+        .map_err(|error| format!("Could not open the store: {error}"))?
+        .store;
+    let mut read = 0usize;
+    let mut added_lines = 0usize;
+    let mut added_trades = 0usize;
+    // A character that fails stops the import; the rows added before it stay.
+    for character in &wallet.characters {
+        let lines: Vec<JournalRow> = character.lines.iter().map(journal_row).collect();
+        let trades: Vec<TransactionRow> = character.trades.iter().map(transaction_row).collect();
+        read = read
+            .checked_add(lines.len())
+            .and_then(|total| total.checked_add(trades.len()))
+            .ok_or_else(|| "too many rows to count".to_owned())?;
+        added_lines = added_lines
+            .checked_add(
+                store
+                    .import_journal(character.character_id, &lines)
+                    .map_err(|error| error.to_string())?,
+            )
+            .ok_or_else(|| "too many rows to count".to_owned())?;
+        added_trades = added_trades
+            .checked_add(
+                store
+                    .import_transactions(character.character_id, &trades)
+                    .map_err(|error| error.to_string())?,
+            )
+            .ok_or_else(|| "too many rows to count".to_owned())?;
+    }
+    let added = added_lines
+        .checked_add(added_trades)
+        .ok_or_else(|| "too many rows to count".to_owned())?;
+    let kept = read
+        .checked_sub(added)
+        .ok_or_else(|| "the store added more rows than were read".to_owned())?;
+    let count = |rows: usize| {
+        i64::try_from(rows).map_err(|error| format!("too many rows to count: {error}"))
+    };
+    Ok(Imported {
+        lines: count(added_lines)?,
+        trades: count(added_trades)?,
+        kept: count(kept)?,
+    })
+}
+
+/// One journal line as the store keeps it; jEve has no reference id for a line.
+fn journal_row(line: &WalletLine) -> JournalRow {
+    JournalRow {
+        id: line.id,
+        at: line.at,
+        ref_type: line.ref_type.clone(),
+        ref_id: None,
+        first_party_id: line.first_party_id,
+        second_party_id: line.second_party_id,
+        amount: line.amount,
+        balance: line.balance,
+        reason: line.reason.clone(),
+        tax: line.tax,
+        tax_receiver_id: line.tax_receiver_id,
+        context_id: line.context_id,
+        context_id_type: line.context_id_type.clone(),
+        description: line.description.clone(),
+    }
+}
+
+/// One trade as the store keeps it.
+fn transaction_row(trade: &WalletTrade) -> TransactionRow {
+    TransactionRow {
+        transaction_id: trade.transaction_id,
+        at: trade.at,
+        client_id: trade.client_id,
+        is_buy: trade.is_buy,
+        is_personal: trade.is_personal,
+        journal_ref_id: trade.journal_ref_id,
+        location_id: trade.location_id,
+        quantity: trade.quantity,
+        type_id: trade.type_id,
+        unit_price: trade.unit_price,
+    }
+}
+
 pub(super) fn show(ui: &mut Ui, cx: &mut Shared, inner: &mut Inner, ctx: &Context) {
     if !inner.jeve.asked {
         inner.jeve.asked = true;
@@ -170,7 +291,7 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Shared, inner: &mut Inner, ctx: &Contex
     let Some(listing) = inner.jeve.listing.clone() else {
         return;
     };
-    let (picked, again) = controls(ui, cx, &listing);
+    let (picked, again, import) = controls(ui, cx, &listing, &inner.jeve);
     let choice = picked.clone().or_else(|| listing.chosen.clone());
     if let Some(name) = picked {
         if let Err(error) = cx.store.set_setting(SETTING, &name) {
@@ -181,6 +302,9 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Shared, inner: &mut Inner, ctx: &Contex
         start(inner, cx, ctx, choice, Read::Always);
     } else if again {
         read_again(inner, cx, ctx);
+    }
+    if import && let Some(file) = listing.file.clone() {
+        start_import(inner, cx, ctx, file);
     }
     if cx.session.jeve().is_none() {
         let text = match &listing.folder {
@@ -193,11 +317,17 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Shared, inner: &mut Inner, ctx: &Contex
     table(ui, cx);
 }
 
-/// The file, the profile dropdown and `Read again`. Returns the profile picked and whether
-/// `Read again` was pressed.
-fn controls(ui: &mut Ui, cx: &Shared, listing: &Listing) -> (Option<String>, bool) {
+/// The file, the profile dropdown, `Read again` and `Import wallet history`. Returns the profile
+/// picked, whether `Read again` was pressed and whether the import was asked for.
+fn controls(
+    ui: &mut Ui,
+    cx: &Shared,
+    listing: &Listing,
+    state: &State,
+) -> (Option<String>, bool, bool) {
     let mut picked: Option<String> = None;
     let mut again = false;
+    let mut import = false;
     ui.horizontal(|ui| {
         if cx.session.jeve().is_some()
             && let Some(file) = &listing.file
@@ -217,8 +347,19 @@ fn controls(ui: &mut Ui, cx: &Shared, listing: &Listing) -> (Option<String>, boo
                 });
         }
         again = ui.button("Read again").clicked();
+        if cx.session.jeve().is_some() && listing.file.is_some() {
+            let importing = state.importing.load(Ordering::Relaxed);
+            let label = if importing {
+                "Importing…"
+            } else {
+                "Import wallet history"
+            };
+            import = ui
+                .add_enabled(!importing, egui::Button::new(label))
+                .clicked();
+        }
     });
-    (picked, again)
+    (picked, again, import)
 }
 
 fn table(ui: &mut Ui, cx: &mut Shared) {

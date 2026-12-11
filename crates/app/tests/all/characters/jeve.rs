@@ -50,6 +50,18 @@ fn until_notice_text(harness: &mut Harness<'_, App>, text: &str) {
     panic!("the notice {text:?} did not come");
 }
 
+/// Runs frames until a notice starts with `prefix`.
+fn until_notice_starts(harness: &mut Harness<'_, App>, prefix: &str) {
+    for _ in 0..WAIT_STEPS {
+        harness.step();
+        if notices(harness).iter().any(|text| text.starts_with(prefix)) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("a notice starting {prefix:?} did not come");
+}
+
 #[test]
 fn the_jeve_panel_lists_its_characters_and_whether_the_app_uses_them() {
     let env = env();
@@ -411,4 +423,120 @@ fn a_login_that_panics_ends_the_wait_with_an_error() {
     assert!(!shown(&harness, "Cancel"));
     assert!(!disabled(&harness, "Add character"));
     assert!(!disabled(&harness, "Refresh all"));
+}
+
+/// Adds jEve's wallet tables, holding Alt's two journal lines and one sell trade, then `extra`.
+fn fill_wallet(folder: &Path, extra: &str) {
+    let connection = Connection::open(folder.join("#Default.db")).expect("database");
+    connection
+        .execute_batch(&format!(
+            "CREATE TABLE journals (accountid TEXT, amount REAL, balance REAL, contextid INTEGER, \
+             contexttype TEXT, contexttypestring TEXT, date INTEGER, description TEXT, \
+             ownerid1 INTEGER, ownerid2 INTEGER, reason TEXT, refid INTEGER, reftypeid INTEGER, \
+             reftypestring TEXT, taxamount REAL, taxreceiverid INTEGER, accountkey INTEGER);
+             CREATE TABLE transactions (accountid TEXT, transactiondatetime INTEGER, \
+             transactionid INTEGER, quantity INTEGER, typeid INTEGER, price REAL, clientid INTEGER, \
+             stationid INTEGER, transactiontype TEXT, transactionfor TEXT, \
+             journaltransactionid INTEGER, clienttypeid INTEGER, accountkey INTEGER);
+             INSERT INTO journals (accountid, refid, date, reftypestring, amount, balance, \
+             ownerid1, ownerid2, reason, taxamount, taxreceiverid, contextid, contexttypestring, \
+             description) VALUES
+              ('j2', 9001, 1700000000000, 'bounty_prizes', 2500000.0, 50000000.0, 98000001, \
+               2112000002, 'a bounty', NULL, NULL, 0, 'character_id', 'A bounty'),
+              ('j2', 9002, 1700000100000, 'market_transaction', 1250000.0, 51250000.0, \
+               98000002, 2112000002, NULL, 12500.0, 1000125, 7001, 'market_transaction_id', \
+               'Sold Tritanium');
+             INSERT INTO transactions (accountid, transactiondatetime, transactionid, quantity, \
+             typeid, price, clientid, stationid, transactiontype, transactionfor, \
+             journaltransactionid, clienttypeid, accountkey) VALUES
+              ('j2', 1700000100000, 7001, 100, 34, 12500.0, 98000002, 60003760, 'sell', \
+               'personal', 9002, 2, 0);
+             {extra}"
+        ))
+        .expect("wallet fixture builds");
+    drop(connection);
+}
+
+#[test]
+fn importing_jeve_wallet_history_adds_its_rows_once() {
+    let env = env();
+    let jeve = jeve_profile();
+    fill_wallet(jeve.path(), "");
+    let mut eve = FakeEve::new(&env, all_not_yet);
+    eve.jeve = Some(jeve.path().to_path_buf());
+    let mut harness = open(&env, &eve);
+    until(&mut harness, "the import button", |h| {
+        shown(h, "Import wallet history")
+    });
+    harness.get_by_label("Import wallet history").click();
+    until_notice_text(
+        &mut harness,
+        "Imported jEve's wallet history: 2 journal lines and 1 transactions added, 0 already in the app.",
+    );
+
+    let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+        .expect("the store opens")
+        .store;
+    let lines = store.kept_journal(ALT).expect("the journal rows");
+    assert_eq!(
+        lines.iter().map(|line| line.id).collect::<Vec<_>>(),
+        vec![9001, 9002]
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.id == 9002 && line.context_id == Some(7001))
+    );
+    let trades = store.kept_transactions(ALT).expect("the trades");
+    assert_eq!(trades.len(), 1);
+    assert_eq!(trades[0].transaction_id, 7001);
+    assert_eq!(trades[0].journal_ref_id, 9002);
+
+    harness.get_by_label("Import wallet history").click();
+    until_notice_text(
+        &mut harness,
+        "Imported jEve's wallet history: 0 journal lines and 0 transactions added, 3 already in the app.",
+    );
+    assert_eq!(store.kept_journal(ALT).expect("the journal rows").len(), 2);
+    assert_eq!(store.kept_transactions(ALT).expect("the trades").len(), 1);
+}
+
+#[test]
+fn an_out_of_range_journal_amount_stops_the_import_with_an_error() {
+    let env = env();
+    let jeve = jeve_profile();
+    fill_wallet(
+        jeve.path(),
+        "INSERT INTO journals (accountid, refid, date, reftypestring, amount) \
+         VALUES ('j2', 9003, 1700000200000, 'market_transaction', 1e300);",
+    );
+    let mut eve = FakeEve::new(&env, all_not_yet);
+    eve.jeve = Some(jeve.path().to_path_buf());
+    let mut harness = open(&env, &eve);
+    until(&mut harness, "the import button", |h| {
+        shown(h, "Import wallet history")
+    });
+    harness.get_by_label("Import wallet history").click();
+    until_notice_starts(&mut harness, "Could not import jEve's wallet history: ");
+    let held = &harness.state_mut().shared_mut().notices;
+    let failed = held
+        .iter()
+        .find(|notice| {
+            notice
+                .text
+                .starts_with("Could not import jEve's wallet history: ")
+        })
+        .expect("the import error");
+    assert_eq!(failed.level, Level::Error);
+
+    let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+        .expect("the store opens")
+        .store;
+    assert!(
+        store
+            .kept_journal(ALT)
+            .expect("the journal rows")
+            .is_empty()
+    );
+    assert!(store.kept_transactions(ALT).expect("the trades").is_empty());
 }
