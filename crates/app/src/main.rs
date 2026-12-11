@@ -1,40 +1,66 @@
 use std::env;
 use std::error::Error;
+use std::panic;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eve_means_of_profit::session::LiveEve;
+use eve_means_of_profit::settings_window::VERSION;
+use eve_means_of_profit::status::logfile;
 use eve_means_of_profit::{App, AppConfig, BeforeWindow, after_window, before_window};
 use mop_sde::HttpFetch;
 use mop_update::Version;
 use mop_update::install::Target;
 
+const NO_HOME: &str = "no home folder to keep the data in";
+
 fn main() -> Result<(), Box<dyn Error>> {
-    let dirs = directories::ProjectDirs::from("", "", "eve-means-of-profit")
-        .ok_or("no home folder to keep the data in")?;
-    let data_dir = dirs.data_dir().to_path_buf();
-    let (notices, first_start) = match before_window(
-        &data_dir,
-        Version::parse(eve_means_of_profit::settings_window::VERSION)?,
-        Target::running(),
-    ) {
-        BeforeWindow::Run {
-            notices,
-            first_start,
-        } => (notices, first_start),
-        BeforeWindow::Exit { start } => {
-            start_program(&start)?;
-            return Ok(());
-        }
+    let Some(dirs) = directories::ProjectDirs::from("", "", "eve-means-of-profit") else {
+        show_failure(&format!("The app could not start: {NO_HOME}"));
+        return Err(NO_HOME.into());
     };
+    let data_dir = dirs.data_dir().to_path_buf();
+    if let Ok((log, _)) = logfile::Log::open(&data_dir, system_clock()) {
+        logfile::install(log);
+    }
+    logfile::write(
+        "start",
+        &start_line(VERSION, env::consts::OS, env::consts::ARCH),
+    );
+    let previous_hook = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        logfile::write("panic", &info.to_string());
+        previous_hook(info);
+    }));
+    if let Err(error) = run(&data_dir, dirs.cache_dir()) {
+        let text = failure_text(&*error);
+        logfile::write("error", &text);
+        show_failure(&text);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
+    let (notices, first_start) =
+        match before_window(data_dir, Version::parse(VERSION)?, Target::running()) {
+            BeforeWindow::Run {
+                notices,
+                first_start,
+            } => (notices, first_start),
+            BeforeWindow::Exit { start } => {
+                start_program(&start)?;
+                return Ok(());
+            }
+        };
     let config = AppConfig {
-        data_dir: data_dir.clone(),
-        cache_dir: dirs.cache_dir().to_path_buf(),
+        data_dir: data_dir.to_path_buf(),
+        cache_dir: cache_dir.to_path_buf(),
         fetch: Box::new(HttpFetch::new()),
         clock: Box::new(system_clock),
-        eve: Box::new(LiveEve::open(&data_dir)?),
+        eve: Box::new(LiveEve::open(data_dir)?),
         market: Box::new(mop_market::http::UreqHttp::new()),
     };
     let options = eframe::NativeOptions {
@@ -58,10 +84,35 @@ fn main() -> Result<(), Box<dyn Error>> {
             Ok(Box::new(app))
         }),
     )?;
-    if let Some(start) = after_window(&data_dir) {
+    if let Some(start) = after_window(data_dir) {
         start_program(&start)?;
     }
     Ok(())
+}
+
+/// The line every start writes into its log: the app, its version, then the system it runs on.
+fn start_line(version: &str, os: &str, arch: &str) -> String {
+    format!("EVE Means of Profit {version} started on {os} {arch}")
+}
+
+/// The reason a start failed, as the player reads it in the message box: eframe's
+/// `app creation error:` prefix is dropped so the error from the app itself shows through.
+fn failure_text(error: &(dyn Error + 'static)) -> String {
+    let reason = match error.downcast_ref::<eframe::Error>() {
+        Some(eframe::Error::AppCreation(inner)) => inner.to_string(),
+        _ => error.to_string(),
+    };
+    format!("The app could not start: {reason}")
+}
+
+/// Shows the reason a start failed, so the player sees it instead of nothing.
+fn show_failure(text: &str) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("EVE Means of Profit")
+        .set_description(text)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
 }
 
 /// Starts `program` with this program's own arguments, without waiting for it.
@@ -76,4 +127,32 @@ fn system_clock() -> i64 {
         .map_or(0, |elapsed| {
             i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{failure_text, start_line};
+
+    #[test]
+    fn start_line_names_the_version_the_os_and_the_arch() {
+        assert_eq!(
+            start_line("0.1.0", "linux", "x86_64"),
+            "EVE Means of Profit 0.1.0 started on linux x86_64"
+        );
+    }
+
+    #[test]
+    fn failure_text_drops_eframe_prefix_and_keeps_a_plain_reason() {
+        let newer = eframe::Error::AppCreation(Box::new(std::io::Error::other(
+            "Made by a newer version. Update the app.",
+        )));
+        assert_eq!(
+            failure_text(&newer),
+            "The app could not start: Made by a newer version. Update the app."
+        );
+        assert_eq!(
+            failure_text(&std::io::Error::other("disk full")),
+            "The app could not start: disk full"
+        );
+    }
 }
