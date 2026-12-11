@@ -6,6 +6,7 @@ mod profiles;
 mod read;
 mod stockpiles;
 mod tracker;
+mod wallet;
 
 pub use error::JeveError;
 pub use profiles::{ProfileFile, list_profiles, profiles_dir, profiles_dir_in};
@@ -14,3 +15,4 @@ pub use stockpiles::{
     ImportedStockpile, LeftOut, StockpileImport, read_stockpiles, read_stockpiles_file,
 };
 pub use tracker::{read_tracker, tracker_path};
+pub use wallet::{CharacterWallet, JeveWallet, WalletLine, WalletTrade, read_wallet};
