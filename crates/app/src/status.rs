@@ -4,6 +4,8 @@
 //! ` (1 of <n>)` when there are several. With no notice, the idle text shows, followed by each
 //! login character's login state or data age.
 
+pub mod logfile;
+
 use egui::{
     Align, Color32, CornerRadius, FontId, Layout, Response, RichText, Sense, Stroke, StrokeKind,
     Ui, WidgetInfo, WidgetType, vec2,
@@ -48,17 +50,21 @@ pub struct Notice {
 
 impl Notice {
     pub fn info(text: impl Into<String>) -> Self {
+        let text = text.into();
+        logfile::write("notice", &text);
         Self {
             level: Level::Notice,
-            text: text.into(),
+            text,
             action: None,
         }
     }
 
     pub fn error(text: impl Into<String>) -> Self {
+        let text = text.into();
+        logfile::write("error", &text);
         Self {
             level: Level::Error,
-            text: text.into(),
+            text,
             action: None,
         }
     }
