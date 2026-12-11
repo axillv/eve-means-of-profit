@@ -4,8 +4,9 @@ use minisign_verify::{PublicKey, Signature};
 
 use crate::{UpdateError, Version};
 
-/// The release public key built into the app; `None` until the owner's key is built in.
-pub const RELEASE_PUBLIC_KEY: Option<&str> = None;
+/// The release public key built into the app: the minisign public key the releases are signed with (key id 674336C40E2C9504).
+pub const RELEASE_PUBLIC_KEY: Option<&str> =
+    Some("RWQElSwOxDZDZ8PkyEdnhLEfWgejPJnoMvUKY3Hy/i0TgR7algJueIea");
 
 /// The release public key, or `NoReleaseKey` when this copy has none built in.
 pub fn release_key() -> Result<&'static str, UpdateError> {
@@ -55,7 +56,7 @@ pub fn check_file(
 
 #[cfg(test)]
 mod tests {
-    use super::{Expected, RELEASE_PUBLIC_KEY, check_file, release_key, trusted_comment};
+    use super::{Expected, check_file, release_key, trusted_comment};
     use crate::{UpdateError, Version};
 
     const FILE: &str = "eve-means-of-profit-0.2.0-linux-x86_64.AppImage";
@@ -94,9 +95,22 @@ mod tests {
     }
 
     #[test]
-    fn no_release_key_is_refused() {
-        assert_eq!(RELEASE_PUBLIC_KEY, None);
-        assert_eq!(release_key(), Err(UpdateError::NoReleaseKey));
+    fn the_owners_release_key_is_built_in() {
+        assert_eq!(
+            release_key(),
+            Ok("RWQElSwOxDZDZ8PkyEdnhLEfWgejPJnoMvUKY3Hy/i0TgR7algJueIea")
+        );
+        minisign_verify::PublicKey::from_base64(release_key().unwrap())
+            .expect("the built-in release key decodes");
+    }
+
+    #[test]
+    fn the_built_in_key_refuses_a_file_signed_by_another_key() {
+        let (_, signature) = signed(BYTES, &release_comment());
+        assert_eq!(
+            check_file(BYTES, &signature, release_key().unwrap(), &expected(11)),
+            Err(UpdateError::BadSignature)
+        );
     }
 
     #[test]
