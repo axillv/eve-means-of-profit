@@ -520,6 +520,75 @@ impl Store {
     pub fn revision(&self) -> u64 {
         self.conn.total_changes()
     }
+
+    /// Writes a complete copy of this database to `to`, which is removed first when it is there
+    /// already: the save dialog has asked the player. The copy is consistent with the open file.
+    pub fn save_copy(&self, to: &Path) -> Result<()> {
+        match std::fs::remove_file(to) {
+            Ok(()) => {}
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(io_error(to, source)),
+        }
+        let destination = to.to_string_lossy();
+        self.conn
+            .execute("VACUUM INTO ?1", params![destination.as_ref()])?;
+        Ok(())
+    }
+}
+
+/// How many kept backups of the user database stay in `backups/`.
+pub const KEPT_BACKUPS: usize = 3;
+
+/// Copies the closed database file to `backups/user-step-<step>-<now>.sqlite` beside it, then
+/// removes the oldest kept backups so that at most [`KEPT_BACKUPS`] remain, the new one included.
+/// `step` is the upgrade step the file was at before the upgrade. Returns the new file's path.
+pub fn keep_backup(database: &Path, step: u32, now: i64) -> Result<PathBuf> {
+    let folder = match database.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let backups = folder.join("backups");
+    std::fs::create_dir_all(&backups).map_err(|source| io_error(&backups, source))?;
+    let target = backups.join(format!("user-step-{step}-{now}.sqlite"));
+    std::fs::copy(database, &target).map_err(|source| io_error(database, source))?;
+    prune_backups(&backups)?;
+    Ok(target)
+}
+
+/// Removes the oldest kept backups in `backups/` until at most [`KEPT_BACKUPS`] are left. A file
+/// with any other name is never touched.
+fn prune_backups(backups: &Path) -> Result<()> {
+    let entries = std::fs::read_dir(backups).map_err(|source| io_error(backups, source))?;
+    let mut kept: Vec<(i64, String, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| io_error(backups, source))?;
+        let path = entry.path();
+        let Some(now) = backup_now(&path) else {
+            continue;
+        };
+        kept.push((now, entry.file_name().to_string_lossy().into_owned(), path));
+    }
+    if kept.len() <= KEPT_BACKUPS {
+        return Ok(());
+    }
+    kept.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    let excess = kept.len() - KEPT_BACKUPS;
+    for (_, _, path) in kept.drain(..excess) {
+        std::fs::remove_file(&path).map_err(|source| io_error(&path, source))?;
+    }
+    Ok(())
+}
+
+/// The `<now>` part of a `user-step-<step>-<now>.sqlite` name, or `None` for another file.
+fn backup_now(path: &Path) -> Option<i64> {
+    let name = path.file_name()?.to_str()?;
+    let rest = name.strip_prefix("user-step-")?.strip_suffix(".sqlite")?;
+    let (step, now) = rest.split_once('-')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits(step) || !digits(now) {
+        return None;
+    }
+    now.parse().ok()
 }
 
 /// False for a missing file and for an empty one; any other file has content.
@@ -749,5 +818,81 @@ mod tests {
             Some("one".to_owned())
         );
         assert_eq!(store.revision(), before + 1);
+    }
+
+    #[test]
+    fn a_saved_copy_opens_with_the_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eve.db");
+        let mut store = Store::open(&path, 1).unwrap().store;
+        store.set_setting("a", "1").unwrap();
+        let copy = dir.path().join("copy.sqlite");
+
+        store.save_copy(&copy).unwrap();
+        let copied = Store::open(&copy, 1).unwrap().store;
+        assert_eq!(copied.setting("a").unwrap(), Some("1".to_owned()));
+        drop(copied);
+
+        store.save_copy(&copy).unwrap();
+        let again = Store::open(&copy, 1).unwrap().store;
+        assert_eq!(again.setting("a").unwrap(), Some("1".to_owned()));
+    }
+
+    #[test]
+    fn a_kept_backup_holds_the_same_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eve.db");
+        drop(Store::open(&path, 1).unwrap());
+
+        let kept = keep_backup(&path, 1, 1_000).unwrap();
+
+        assert_eq!(kept, dir.path().join("backups/user-step-1-1000.sqlite"));
+        assert_eq!(std::fs::read(&kept).unwrap(), std::fs::read(&path).unwrap());
+    }
+
+    #[test]
+    fn only_the_newest_three_backups_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eve.db");
+        drop(Store::open(&path, 1).unwrap());
+        let backups = dir.path().join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::write(backups.join("notes.txt"), b"keep me").unwrap();
+        std::fs::write(backups.join("user-step-2-900.sqlite"), b"old").unwrap();
+
+        for now in [1_000, 2_000, 3_000, 4_000] {
+            keep_backup(&path, 1, now).unwrap();
+        }
+
+        let mut names: Vec<String> = std::fs::read_dir(&backups)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "notes.txt",
+                "user-step-1-2000.sqlite",
+                "user-step-1-3000.sqlite",
+                "user-step-1-4000.sqlite",
+            ]
+            .map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn a_newer_version_says_to_update_and_a_missing_database_names_its_path() {
+        assert_eq!(
+            StoreError::NewerVersion.to_string(),
+            "Made by a newer version. Update the app."
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.sqlite");
+        match keep_backup(&missing, 1, 1_000) {
+            Err(StoreError::Io { path, .. }) => assert_eq!(path, missing),
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
     }
 }

@@ -41,6 +41,8 @@ pub enum StoreError {
     BadData(String),
     /// A price that is not above zero.
     BadPrice,
+    /// The file was made by a later version of the app, which this one cannot read.
+    NewerVersion,
 }
 
 impl fmt::Display for StoreError {
@@ -68,6 +70,7 @@ impl fmt::Display for StoreError {
             }
             Self::BadData(what) => write!(f, "stored data cannot be read: {what}"),
             Self::BadPrice => write!(f, "the price must be more than zero"),
+            Self::NewerVersion => write!(f, "Made by a newer version. Update the app."),
         }
     }
 }
@@ -92,7 +95,8 @@ impl std::error::Error for StoreError {
             | Self::Duplicate
             | Self::StockpileLoop(_)
             | Self::BadData(_)
-            | Self::BadPrice => None,
+            | Self::BadPrice
+            | Self::NewerVersion => None,
         }
     }
 }
