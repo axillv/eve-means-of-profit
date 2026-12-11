@@ -1,5 +1,6 @@
-//! Each character's wallet journal and market transactions, kept by EVE's id. Saves only add:
-//! a row already kept is never changed or removed, so the history stays as it was first seen.
+//! Each character's wallet journal and market transactions, kept by EVE's id. Rows come from EVE's
+//! fetch and from imports; both only add: a row already kept is never changed or removed, so the
+//! history stays as it was first seen.
 
 use std::collections::BTreeSet;
 
@@ -75,43 +76,14 @@ impl Store {
         rows: &[JournalRow],
     ) -> Result<()> {
         let character = to_stored_u64(character_id)?;
-        for row in rows {
-            ensure_journal(row)?;
-        }
-        ensure_journal_ids_once(rows)?;
+        check_journal_rows(rows)?;
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO wallet_journal_fetches (character_id, fetched_at) VALUES (?1, ?2) \
              ON CONFLICT (character_id) DO UPDATE SET fetched_at = ?2",
             params![character, fetched_at],
         )?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR IGNORE INTO wallet_journal (character_id, id, at, ref_type, ref_id, \
-                 first_party_id, second_party_id, amount, balance, reason, tax, tax_receiver_id, \
-                 context_id, context_id_type, description) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-            )?;
-            for row in rows {
-                stmt.execute(params![
-                    character,
-                    row.id,
-                    row.at,
-                    row.ref_type,
-                    row.ref_id,
-                    row.first_party_id,
-                    row.second_party_id,
-                    row.amount.map(Money::ten_thousandths),
-                    row.balance.map(Money::ten_thousandths),
-                    row.reason,
-                    row.tax.map(Money::ten_thousandths),
-                    row.tax_receiver_id,
-                    row.context_id,
-                    row.context_id_type,
-                    row.description,
-                ])?;
-            }
-        }
+        insert_journal_rows(&tx, character, rows)?;
         tx.commit()?;
         Ok(())
     }
@@ -126,40 +98,46 @@ impl Store {
         rows: &[TransactionRow],
     ) -> Result<()> {
         let character = to_stored_u64(character_id)?;
-        for row in rows {
-            ensure_transaction(row)?;
-        }
-        ensure_transaction_ids_once(rows)?;
+        check_transaction_rows(rows)?;
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO wallet_transactions_fetches (character_id, fetched_at) VALUES (?1, ?2) \
              ON CONFLICT (character_id) DO UPDATE SET fetched_at = ?2",
             params![character, fetched_at],
         )?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR IGNORE INTO wallet_transactions (character_id, transaction_id, at, \
-                 client_id, is_buy, is_personal, journal_ref_id, location_id, quantity, type_id, \
-                 unit_price) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            )?;
-            for row in rows {
-                stmt.execute(params![
-                    character,
-                    row.transaction_id,
-                    row.at,
-                    row.client_id,
-                    flag_value(row.is_buy),
-                    flag_value(row.is_personal),
-                    row.journal_ref_id,
-                    row.location_id,
-                    i64::from(row.quantity),
-                    i64::from(row.type_id),
-                    row.unit_price.ten_thousandths(),
-                ])?;
-            }
-        }
+        insert_transaction_rows(&tx, character, rows)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Adds journal rows from a source other than EVE's fetch, adding only the ids not kept
+    /// before, and returns how many rows were added. Every row is checked first: a row the store
+    /// will not keep refuses the whole import and nothing is written. The fetch time is left as it
+    /// was, since an import is not a fetch.
+    pub fn import_journal(&mut self, character_id: u64, rows: &[JournalRow]) -> Result<usize> {
+        let character = to_stored_u64(character_id)?;
+        check_journal_rows(rows)?;
+        let tx = self.conn.transaction()?;
+        let added = insert_journal_rows(&tx, character, rows)?;
+        tx.commit()?;
+        Ok(added)
+    }
+
+    /// Adds transactions from a source other than EVE's fetch, adding only the ids not kept
+    /// before, and returns how many rows were added. Every row is checked first: a row the store
+    /// will not keep refuses the whole import and nothing is written. The fetch time is left as it
+    /// was, since an import is not a fetch.
+    pub fn import_transactions(
+        &mut self,
+        character_id: u64,
+        rows: &[TransactionRow],
+    ) -> Result<usize> {
+        let character = to_stored_u64(character_id)?;
+        check_transaction_rows(rows)?;
+        let tx = self.conn.transaction()?;
+        let added = insert_transaction_rows(&tx, character, rows)?;
+        tx.commit()?;
+        Ok(added)
     }
 
     /// The character's wallet journal and the time it was last fetched; `None` when no fetch was
@@ -209,6 +187,106 @@ impl Store {
             rows,
         }))
     }
+
+    /// The character's kept journal rows, by id, whether or not a fetch was saved; imported rows
+    /// are readable even when `journal` returns `None`. Empty when there are none.
+    pub fn kept_journal(&mut self, character_id: u64) -> Result<Vec<JournalRow>> {
+        let character = to_stored_u64(character_id)?;
+        let tx = self.conn.transaction()?;
+        let rows = journal_rows(&tx, character)?;
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    /// The character's kept transactions, by transaction id, whether or not a fetch was saved;
+    /// imported rows are readable even when `transactions` returns `None`. Empty when there are
+    /// none.
+    pub fn kept_transactions(&mut self, character_id: u64) -> Result<Vec<TransactionRow>> {
+        let character = to_stored_u64(character_id)?;
+        let tx = self.conn.transaction()?;
+        let rows = transaction_rows(&tx, character)?;
+        tx.commit()?;
+        Ok(rows)
+    }
+}
+
+/// Checks every journal row the way a save does; one bad row refuses the whole call.
+fn check_journal_rows(rows: &[JournalRow]) -> Result<()> {
+    for row in rows {
+        ensure_journal(row)?;
+    }
+    ensure_journal_ids_once(rows)
+}
+
+/// Checks every transaction row the way a save does; one bad row refuses the whole call.
+fn check_transaction_rows(rows: &[TransactionRow]) -> Result<()> {
+    for row in rows {
+        ensure_transaction(row)?;
+    }
+    ensure_transaction_ids_once(rows)
+}
+
+/// Inserts the journal rows in the caller's transaction, keeping the rows already there, and
+/// returns how many were added.
+fn insert_journal_rows(tx: &Transaction<'_>, character: i64, rows: &[JournalRow]) -> Result<usize> {
+    let mut stmt = tx.prepare(
+        "INSERT OR IGNORE INTO wallet_journal (character_id, id, at, ref_type, ref_id, \
+         first_party_id, second_party_id, amount, balance, reason, tax, tax_receiver_id, \
+         context_id, context_id_type, description) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+    )?;
+    let mut added = 0;
+    for row in rows {
+        added += stmt.execute(params![
+            character,
+            row.id,
+            row.at,
+            row.ref_type,
+            row.ref_id,
+            row.first_party_id,
+            row.second_party_id,
+            row.amount.map(Money::ten_thousandths),
+            row.balance.map(Money::ten_thousandths),
+            row.reason,
+            row.tax.map(Money::ten_thousandths),
+            row.tax_receiver_id,
+            row.context_id,
+            row.context_id_type,
+            row.description,
+        ])?;
+    }
+    Ok(added)
+}
+
+/// Inserts the transactions in the caller's transaction, keeping the rows already there, and
+/// returns how many were added.
+fn insert_transaction_rows(
+    tx: &Transaction<'_>,
+    character: i64,
+    rows: &[TransactionRow],
+) -> Result<usize> {
+    let mut stmt = tx.prepare(
+        "INSERT OR IGNORE INTO wallet_transactions (character_id, transaction_id, at, \
+         client_id, is_buy, is_personal, journal_ref_id, location_id, quantity, type_id, \
+         unit_price) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )?;
+    let mut added = 0;
+    for row in rows {
+        added += stmt.execute(params![
+            character,
+            row.transaction_id,
+            row.at,
+            row.client_id,
+            flag_value(row.is_buy),
+            flag_value(row.is_personal),
+            row.journal_ref_id,
+            row.location_id,
+            i64::from(row.quantity),
+            i64::from(row.type_id),
+            row.unit_price.ten_thousandths(),
+        ])?;
+    }
+    Ok(added)
 }
 
 /// A row the journal table will keep, or `BadData` naming the row and the reason.
@@ -829,5 +907,125 @@ mod tests {
             .expect("save");
         let stored = store.transactions(CHARACTER).expect("read").expect("some");
         assert_eq!(stored.rows, vec![free]);
+    }
+
+    #[test]
+    fn a_journal_import_adds_only_new_ids() {
+        let (_dir, _path, mut store) = open_temp();
+        let rows = [
+            journal(9_000_000_002),
+            journal(9_000_000_001),
+            journal(9_000_000_003),
+        ];
+        assert_eq!(store.import_journal(CHARACTER, &rows).expect("import"), 3);
+        assert_eq!(
+            store
+                .import_journal(CHARACTER, &rows)
+                .expect("import again"),
+            0
+        );
+        let kept = store.kept_journal(CHARACTER).expect("read");
+        assert_eq!(
+            kept,
+            vec![
+                journal(9_000_000_001),
+                journal(9_000_000_002),
+                journal(9_000_000_003)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_journal_import_keeps_a_saved_row_as_it_was() {
+        let (_dir, _path, mut store) = open_temp();
+        let mut saved = journal(9_000_000_001);
+        saved.amount = Some(Money::from_ten_thousandths(1_000_000));
+        store
+            .save_journal(CHARACTER, 1_000, &[saved])
+            .expect("save");
+        let mut imported = journal(9_000_000_001);
+        imported.amount = Some(Money::from_ten_thousandths(9_990_000));
+        assert_eq!(
+            store
+                .import_journal(CHARACTER, &[imported])
+                .expect("import"),
+            0
+        );
+        let kept = store.kept_journal(CHARACTER).expect("read");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].amount, Some(Money::from_ten_thousandths(1_000_000)));
+    }
+
+    #[test]
+    fn an_import_leaves_the_fetch_time_alone() {
+        let (_dir, _path, mut store) = open_temp();
+        store
+            .save_journal(CHARACTER, 1_000, &[journal(9_000_000_001)])
+            .expect("save");
+        assert_eq!(
+            store
+                .import_journal(CHARACTER, &[journal(9_000_000_002)])
+                .expect("import"),
+            1
+        );
+        let stored = store.journal(CHARACTER).expect("read").expect("some");
+        assert_eq!(stored.fetched_at, 1_000);
+        assert_eq!(
+            stored.rows,
+            vec![journal(9_000_000_001), journal(9_000_000_002)]
+        );
+
+        let never_fetched = [journal(9_000_000_009), journal(9_000_000_008)];
+        assert_eq!(
+            store
+                .import_journal(OTHER, &never_fetched)
+                .expect("import other"),
+            2
+        );
+        assert!(store.journal(OTHER).expect("read").is_none());
+        let kept = store.kept_journal(OTHER).expect("read");
+        let ids: Vec<i64> = kept.iter().map(|row| row.id).collect();
+        assert_eq!(ids, [9_000_000_008, 9_000_000_009]);
+    }
+
+    #[test]
+    fn a_transaction_import_adds_only_new_ids_and_checks_rows() {
+        let (_dir, _path, mut store) = open_temp();
+        assert_eq!(
+            store
+                .import_transactions(OTHER, &[transaction(7_000_000_001)])
+                .expect("import"),
+            1
+        );
+        assert_eq!(
+            store
+                .import_transactions(
+                    OTHER,
+                    &[transaction(7_000_000_001), transaction(7_000_000_002)],
+                )
+                .expect("import again"),
+            1
+        );
+        assert!(store.transactions(OTHER).expect("read").is_none());
+        let kept = store.kept_transactions(OTHER).expect("read");
+        assert_eq!(
+            kept,
+            vec![transaction(7_000_000_001), transaction(7_000_000_002)]
+        );
+
+        let mut no_quantity = transaction(7_000_000_003);
+        no_quantity.quantity = 0;
+        let refused = store.import_transactions(OTHER, &[no_quantity]);
+        assert!(
+            matches!(refused, Err(StoreError::BadData(_))),
+            "{refused:?}"
+        );
+        let refused = store.import_journal(OTHER, &[journal(-1)]);
+        assert!(
+            matches!(refused, Err(StoreError::BadData(_))),
+            "{refused:?}"
+        );
+        assert_eq!(store.kept_transactions(OTHER).expect("read").len(), 2);
+        assert!(store.kept_journal(OTHER).expect("read").is_empty());
     }
 }
