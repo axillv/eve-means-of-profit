@@ -6,7 +6,9 @@ use std::sync::Mutex;
 use mop_esi::character_data::{CharacterData, JobStatus, Kind, Refreshed};
 use mop_esi::error::EsiError;
 use mop_esi::places::{FIRST_STRUCTURE_ID, StructureNames};
+use mop_esi::wallet::{JournalEntry, WalletTransaction};
 use mop_store::changes::{AssetRow, JobRow, OrderRow};
+use mop_store::wallet::{JournalRow, TransactionRow};
 use mop_store::{Store, StoreError};
 
 use super::Msg;
@@ -202,13 +204,20 @@ fn refresh_one(
         match result {
             Ok(Refreshed::Fetched) => {
                 fetched = true;
-                if let Some(store) = store.as_mut()
-                    && let Err(error) = record_fetched(store, &data, kind)
-                {
-                    notices.push(Notice::error(format!(
-                        "Could not record the {} of {name}: {error}",
-                        kind_name(kind)
-                    )));
+                if let Some(store) = store.as_mut() {
+                    if let Err(error) = record_fetched(store, &data, kind) {
+                        notices.push(Notice::error(format!(
+                            "Could not record the {} of {name}: {error}",
+                            kind_name(kind)
+                        )));
+                    }
+                    if kind == Kind::Wallet
+                        && let Err(text) = save_wallet_history(eve, store, id, now)
+                    {
+                        notices.push(Notice::error(format!(
+                            "Could not save the wallet history of {name}: {text}"
+                        )));
+                    }
                 }
             }
             Ok(Refreshed::NotYet { until }) => {
@@ -250,6 +259,63 @@ fn refresh_one(
         expired,
     };
     (outcome, tally)
+}
+
+/// Reads a character's wallet journal and market transactions from EVE and keeps them. Only new
+/// ids are added, so the kept history grows from the first refresh on.
+fn save_wallet_history(
+    eve: &mut dyn EveAccess,
+    store: &mut Store,
+    character_id: u64,
+    now: i64,
+) -> Result<(), String> {
+    let (journal, transactions) = eve
+        .read_wallet_history(character_id, now)
+        .map_err(|error| error.to_string())?;
+    let journal_rows: Vec<JournalRow> = journal.into_iter().map(journal_row).collect();
+    let transaction_rows: Vec<TransactionRow> = transactions.iter().map(transaction_row).collect();
+    store
+        .save_journal(character_id, now, &journal_rows)
+        .map_err(|error| error.to_string())?;
+    store
+        .save_transactions(character_id, now, &transaction_rows)
+        .map_err(|error| error.to_string())
+}
+
+/// One wallet journal entry from EVE as the store keeps it.
+fn journal_row(entry: JournalEntry) -> JournalRow {
+    JournalRow {
+        id: entry.id,
+        at: entry.at,
+        ref_type: entry.ref_type,
+        ref_id: entry.ref_id,
+        first_party_id: entry.first_party_id,
+        second_party_id: entry.second_party_id,
+        amount: entry.amount,
+        balance: entry.balance,
+        reason: entry.reason,
+        tax: entry.tax,
+        tax_receiver_id: entry.tax_receiver_id,
+        context_id: entry.context_id,
+        context_id_type: entry.context_id_type,
+        description: entry.description,
+    }
+}
+
+/// One market transaction from EVE as the store keeps it.
+fn transaction_row(transaction: &WalletTransaction) -> TransactionRow {
+    TransactionRow {
+        transaction_id: transaction.transaction_id,
+        at: transaction.at,
+        client_id: transaction.client_id,
+        is_buy: transaction.is_buy,
+        is_personal: transaction.is_personal,
+        journal_ref_id: transaction.journal_ref_id,
+        location_id: transaction.location_id,
+        quantity: transaction.quantity,
+        type_id: transaction.type_id,
+        unit_price: transaction.unit_price,
+    }
 }
 
 /// Names the structures the data mentions. Failures become one notice; the names that did arrive
@@ -306,6 +372,8 @@ fn structure_ids(data: &CharacterData) -> Vec<i64> {
 mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use mop_core::money::Money;
     use mop_core::stock::{Asset, CharacterAssets};
@@ -532,9 +600,27 @@ mod tests {
     }
 
     type Results = Vec<(Kind, Result<Refreshed, EsiError>)>;
+    type History = Result<(Vec<JournalEntry>, Vec<WalletTransaction>), EsiError>;
 
     struct FakeEve {
         script: fn(&mut CharacterData) -> Results,
+        history: Option<History>,
+        history_calls: Arc<AtomicUsize>,
+    }
+
+    impl FakeEve {
+        fn new(script: fn(&mut CharacterData) -> Results) -> Self {
+            Self {
+                script,
+                history: None,
+                history_calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn with_history(mut self, history: History) -> Self {
+            self.history = Some(history);
+            self
+        }
     }
 
     impl EveAccess for FakeEve {
@@ -552,6 +638,15 @@ mod tests {
 
         fn refresh_all(&mut self, data: &mut CharacterData, _now: i64) -> Results {
             (self.script)(data)
+        }
+
+        fn read_wallet_history(
+            &mut self,
+            _character_id: u64,
+            _now: i64,
+        ) -> Result<(Vec<JournalEntry>, Vec<WalletTransaction>), EsiError> {
+            self.history_calls.fetch_add(1, Ordering::SeqCst);
+            self.history.take().unwrap_or(Ok((Vec::new(), Vec::new())))
         }
 
         fn name_structures(
@@ -588,6 +683,88 @@ mod tests {
         vec![(Kind::Assets, Ok(Refreshed::Fetched))]
     }
 
+    fn wallet_fetched(data: &mut CharacterData) -> Results {
+        data.wallet = Some(held(Money::from_ten_thousandths(5_000), 1_000));
+        vec![(Kind::Wallet, Ok(Refreshed::Fetched))]
+    }
+
+    fn wallet_not_yet(_data: &mut CharacterData) -> Results {
+        vec![(Kind::Wallet, Ok(Refreshed::NotYet { until: 2_000 }))]
+    }
+
+    fn assets_and_wallet_fetched(data: &mut CharacterData) -> Results {
+        data.assets = assets_data().assets;
+        data.wallet = Some(held(Money::from_ten_thousandths(5_000), 1_000));
+        vec![
+            (Kind::Assets, Ok(Refreshed::Fetched)),
+            (Kind::Wallet, Ok(Refreshed::Fetched)),
+        ]
+    }
+
+    fn journal_pair(id: i64) -> (JournalEntry, JournalRow) {
+        let entry = JournalEntry {
+            id,
+            at: 1_793_200_000,
+            ref_type: "player_trading".to_owned(),
+            ref_id: Some(9_000_000_000),
+            first_party_id: Some(1_000_000),
+            second_party_id: Some(1_000_001),
+            amount: Some(Money::from_ten_thousandths(-12_345_678_900)),
+            balance: Some(Money::from_ten_thousandths(123_456_789_000)),
+            reason: Some("fees".to_owned()),
+            tax: Some(Money::from_ten_thousandths(12_500)),
+            tax_receiver_id: Some(1_000_002),
+            context_id: Some(STATION),
+            context_id_type: Some("station_id".to_owned()),
+            description: "sold".to_owned(),
+        };
+        let row = JournalRow {
+            id,
+            at: 1_793_200_000,
+            ref_type: "player_trading".to_owned(),
+            ref_id: Some(9_000_000_000),
+            first_party_id: Some(1_000_000),
+            second_party_id: Some(1_000_001),
+            amount: Some(Money::from_ten_thousandths(-12_345_678_900)),
+            balance: Some(Money::from_ten_thousandths(123_456_789_000)),
+            reason: Some("fees".to_owned()),
+            tax: Some(Money::from_ten_thousandths(12_500)),
+            tax_receiver_id: Some(1_000_002),
+            context_id: Some(STATION),
+            context_id_type: Some("station_id".to_owned()),
+            description: "sold".to_owned(),
+        };
+        (entry, row)
+    }
+
+    fn transaction_pair(id: i64) -> (WalletTransaction, TransactionRow) {
+        let transaction = WalletTransaction {
+            transaction_id: id,
+            at: 1_793_100_000,
+            client_id: 1_000_001,
+            is_buy: true,
+            is_personal: false,
+            journal_ref_id: 9_000_000_002,
+            location_id: STATION,
+            quantity: 10,
+            type_id: 34,
+            unit_price: Money::from_ten_thousandths(57_500),
+        };
+        let row = TransactionRow {
+            transaction_id: id,
+            at: 1_793_100_000,
+            client_id: 1_000_001,
+            is_buy: true,
+            is_personal: false,
+            journal_ref_id: 9_000_000_002,
+            location_id: STATION,
+            quantity: 10,
+            type_id: 34,
+            unit_price: Money::from_ten_thousandths(57_500),
+        };
+        (transaction, row)
+    }
+
     fn target() -> Target {
         Target {
             id: CHARACTER,
@@ -597,11 +774,127 @@ mod tests {
     }
 
     #[test]
+    fn a_fetched_wallet_keeps_its_journal_and_transactions() {
+        let (_dir, store) = open_temp();
+        let (first, first_row) = journal_pair(9_000_000_001);
+        let (second, second_row) = journal_pair(9_000_000_002);
+        let (trade, trade_row) = transaction_pair(7_000_000_001);
+        let mut eve =
+            FakeEve::new(wallet_fetched).with_history(Ok((vec![first, second], vec![trade])));
+        let mut slot = Some(store);
+        refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        let mut store = slot.expect("the store stayed open");
+        let kept = store
+            .journal(CHARACTER)
+            .expect("read the journal")
+            .expect("a journal was saved");
+        assert_eq!(kept.fetched_at, 1_000);
+        assert_eq!(kept.rows, vec![first_row, second_row]);
+        let trades = store
+            .transactions(CHARACTER)
+            .expect("read the transactions")
+            .expect("transactions were saved");
+        assert_eq!(trades.fetched_at, 1_000);
+        assert_eq!(trades.rows, vec![trade_row]);
+    }
+
+    #[test]
+    fn a_second_wallet_refresh_adds_only_new_journal_ids() {
+        let (_dir, store) = open_temp();
+        let mut slot = Some(store);
+        let (first, _) = journal_pair(9_000_000_001);
+        let (second, _) = journal_pair(9_000_000_002);
+        let mut first_eve =
+            FakeEve::new(wallet_fetched).with_history(Ok((vec![first, second], Vec::new())));
+        refresh_one(
+            &mut first_eve,
+            target(),
+            &StructureNames::new(),
+            1_000,
+            &mut slot,
+        );
+        let (first_again, _) = journal_pair(9_000_000_001);
+        let (second_again, _) = journal_pair(9_000_000_002);
+        let (new, new_row) = journal_pair(9_000_000_003);
+        let mut second_eve = FakeEve::new(wallet_fetched)
+            .with_history(Ok((vec![first_again, second_again, new], Vec::new())));
+        refresh_one(
+            &mut second_eve,
+            target(),
+            &StructureNames::new(),
+            2_000,
+            &mut slot,
+        );
+        let mut store = slot.expect("the store stayed open");
+        let kept = store
+            .journal(CHARACTER)
+            .expect("read the journal")
+            .expect("a journal was saved");
+        assert_eq!(kept.fetched_at, 2_000);
+        assert_eq!(kept.rows.len(), 3);
+        assert_eq!(kept.rows.last(), Some(&new_row));
+    }
+
+    #[test]
+    fn a_wallet_not_yet_due_asks_for_no_history() {
+        let (_dir, store) = open_temp();
+        let (entry, _) = journal_pair(9_000_000_001);
+        let mut eve = FakeEve::new(wallet_not_yet).with_history(Ok((vec![entry], Vec::new())));
+        let calls = Arc::clone(&eve.history_calls);
+        let mut slot = Some(store);
+        refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a wallet not yet due fetched history"
+        );
+        let mut store = slot.expect("the store stayed open");
+        assert!(
+            store
+                .journal(CHARACTER)
+                .expect("read the journal")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_wallet_history_that_fails_is_one_notice_and_other_kinds_are_recorded() {
+        let (_dir, store) = open_temp();
+        let mut eve =
+            FakeEve::new(assets_and_wallet_fetched).with_history(Err(EsiError::LoginExpired));
+        let mut slot = Some(store);
+        let (outcome, _) =
+            refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        let history_notices = outcome
+            .notices
+            .iter()
+            .filter(|notice| {
+                notice
+                    .text
+                    .starts_with("Could not save the wallet history of ")
+            })
+            .count();
+        assert_eq!(history_notices, 1);
+        let mut store = slot.expect("the store stayed open");
+        assert_eq!(
+            store
+                .changes(CHARACTER, ChangeKind::Asset)
+                .expect("read the changes")
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .journal(CHARACTER)
+                .expect("read the journal")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn run_opens_the_user_database_once_and_records_each_refresh() {
         let dir = TempDir::new().expect("a temp folder");
-        let eve: Mutex<Box<dyn EveAccess>> = Mutex::new(Box::new(FakeEve {
-            script: assets_fetched,
-        }));
+        let eve: Mutex<Box<dyn EveAccess>> = Mutex::new(Box::new(FakeEve::new(assets_fetched)));
         let seen = RefCell::new(Vec::new());
         run(
             &eve,
@@ -632,9 +925,7 @@ mod tests {
         let dir = TempDir::new().expect("a temp folder");
         std::fs::create_dir(dir.path().join(crate::USER_DB))
             .expect("a folder in place of the database");
-        let eve: Mutex<Box<dyn EveAccess>> = Mutex::new(Box::new(FakeEve {
-            script: assets_fetched,
-        }));
+        let eve: Mutex<Box<dyn EveAccess>> = Mutex::new(Box::new(FakeEve::new(assets_fetched)));
         let seen = RefCell::new(Vec::new());
         run(
             &eve,

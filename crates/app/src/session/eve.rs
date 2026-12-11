@@ -20,6 +20,7 @@ use mop_esi::places::{self, NamingReport, StructureNames};
 use mop_esi::saved;
 use mop_esi::secrets::{fallback_warning, open_secrets};
 use mop_esi::skills::{self, CharacterSkills, NpcStanding};
+use mop_esi::wallet::{self, JournalEntry, WalletTransaction};
 use mop_jeve::profiles_dir;
 
 /// How long the browser has to answer a login.
@@ -100,6 +101,15 @@ pub trait EveAccess: Send {
         _now: i64,
     ) -> Result<(CharacterSkills, Vec<NpcStanding>), EsiError> {
         Err(EsiError::UnknownCharacter(character_id))
+    }
+    /// Reads one character's wallet journal and market transactions. Quick; call it on the
+    /// worker. The default holds no login, so it reads nothing.
+    fn read_wallet_history(
+        &mut self,
+        _character_id: u64,
+        _now: i64,
+    ) -> Result<(Vec<JournalEntry>, Vec<WalletTransaction>), EsiError> {
+        Ok((Vec::new(), Vec::new()))
     }
     /// Names the structures in `ids` that are due for a check, with the login characters.
     fn name_structures(
@@ -227,6 +237,21 @@ impl EveAccess for LiveEve {
         let skills = skills::read_skills(&mut layer, now, &token, character)?;
         let standings = skills::read_standings(&mut layer, now, &token, character)?;
         Ok((skills, standings))
+    }
+
+    fn read_wallet_history(
+        &mut self,
+        character_id: u64,
+        now: i64,
+    ) -> Result<(Vec<JournalEntry>, Vec<WalletTransaction>), EsiError> {
+        let Ok(character) = u32::try_from(character_id) else {
+            return Err(EsiError::UnknownCharacter(character_id));
+        };
+        let token = self.auth.access_token(character_id, now)?;
+        let mut layer = Layer::open(&self.esi_dir, &self.http)?;
+        let journal = wallet::read_journal(&mut layer, &token, character, now)?;
+        let transactions = wallet::read_transactions(&mut layer, &token, character, now)?;
+        Ok((journal.data, transactions.data))
     }
 
     fn name_structures(
