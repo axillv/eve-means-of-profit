@@ -2,14 +2,17 @@
 //! (all saved at once), whether to keep refreshing while open, the data folder, the app's version,
 //! and whether to check for a new version at start.
 
+use std::io;
 use std::path::Path;
+use std::process::Command;
 
-use egui::Ui;
-use mop_store::{Density, InterfaceSize};
+use egui::{RichText, Ui};
+use mop_store::{Density, InterfaceSize, Store};
 
 use crate::Shared;
 use crate::request_new_version_check;
 use crate::status::Notice;
+use crate::status::logfile;
 
 /// The version of the running app.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -69,6 +72,7 @@ pub fn show(ui: &mut Ui, shared: &mut Shared, data_dir: &Path) {
             ui.ctx().copy_text(data_dir.display().to_string());
         }
     });
+    data_rows(ui, shared, data_dir);
     ui.add_space(8.0);
     ui.label(format!("Version {VERSION}"));
     ui.horizontal(|ui| {
@@ -88,6 +92,55 @@ pub fn show(ui: &mut Ui, shared: &mut Shared, data_dir: &Path) {
             request_new_version_check(ui.ctx());
         }
     });
+}
+
+/// The data folder's buttons: open it, save a backup of the database, copy the kept log's text
+/// and save it to a file, then the line saying what the log holds.
+fn data_rows(ui: &mut Ui, shared: &mut Shared, data_dir: &Path) {
+    ui.horizontal(|ui| {
+        if ui.button("Open data folder").clicked()
+            && let Err(error) = open_data_folder(data_dir)
+        {
+            shared.notices.push(Notice::error(format!(
+                "Could not open the data folder: {error}"
+            )));
+        }
+        if ui.button("Save backup…").clicked() {
+            let name = backup_name((shared.clock)());
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name(name)
+                .add_filter("Database", &["sqlite"])
+                .save_file()
+            {
+                let notice = save_backup_to(&shared.store, &path);
+                shared.notices.push(notice);
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        if ui.button("Copy log").clicked() {
+            let text = logfile::kept_text(data_dir);
+            if let Ok(text) = &text
+                && !text.is_empty()
+            {
+                ui.ctx().copy_text(text.clone());
+            }
+            let notice = copy_log_notice(&text);
+            shared.notices.push(notice);
+        }
+        if ui.button("Save log file…").clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .set_file_name("eve-means-of-profit-log.txt")
+                .save_file()
+        {
+            let notice = save_log_to(data_dir, &path);
+            shared.notices.push(notice);
+        }
+    });
+    ui.label(
+        RichText::new("The log never holds your login. Send it when you report a problem.")
+            .color(shared.style.mute),
+    );
 }
 
 /// Whether the app checks for a new version at start: on unless the saved value is `"0"`. A failed
@@ -118,5 +171,289 @@ fn density_label(density: Density) -> &'static str {
         Density::Sparse => "Roomy",
         Density::Normal => "Normal",
         Density::Dense => "Dense",
+    }
+}
+
+/// Starts the platform's file manager on `data_dir` without waiting for it: `explorer` reports
+/// failure even when it opened the folder, so its exit is never read.
+fn open_data_folder(data_dir: &Path) -> Result<(), String> {
+    let mut command = if cfg!(target_os = "macos") {
+        Command::new("open")
+    } else if cfg!(target_os = "windows") {
+        Command::new("explorer")
+    } else {
+        Command::new("xdg-open")
+    };
+    command
+        .arg(data_dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// The name a backup saved now is offered with: the database's name and today's date.
+fn backup_name(now: i64) -> String {
+    let stamp = logfile::utc(now);
+    let date = stamp.split(' ').next().unwrap_or(&stamp);
+    format!("eve-means-of-profit-backup-{date}.sqlite")
+}
+
+/// The notice the `Copy log` button shows: the text was copied, there was nothing to copy, or
+/// the log could not be read.
+fn copy_log_notice(text: &io::Result<String>) -> Notice {
+    match text {
+        Ok(text) if !text.is_empty() => {
+            Notice::info("Copied the log of the last starts. Paste it into your message.")
+        }
+        Ok(_) => Notice::info("The log is empty."),
+        Err(error) => Notice::error(format!("Could not read the log: {error}")),
+    }
+}
+
+/// Writes the kept starts' text to `to`, as the `Save log file…` button does.
+fn save_log_to(data_dir: &Path, to: &Path) -> Notice {
+    let text = match logfile::kept_text(data_dir) {
+        Ok(text) => text,
+        Err(error) => return Notice::error(format!("Could not save the log: {error}")),
+    };
+    match std::fs::write(to, text) {
+        Ok(()) => Notice::info(format!("Saved the log to {}.", to.display())),
+        Err(error) => Notice::error(format!("Could not save the log: {error}")),
+    }
+}
+
+/// Writes a complete copy of the database to `to`, as the `Save backup…` button does.
+fn save_backup_to(store: &Store, to: &Path) -> Notice {
+    match store.save_copy(to) {
+        Ok(()) => Notice::info(format!("Saved a backup to {}.", to.display())),
+        Err(error) => Notice::error(format!("Could not save the backup: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::ops::ControlFlow;
+    use std::sync::{Arc, Mutex};
+
+    use egui::vec2;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use mop_esi::industry::IndustryData;
+    use mop_market::error::MarketError;
+    use mop_market::fuzzwork::{BytesHttp, BytesResponse};
+    use mop_sde::{Fetch, FetchError};
+    use mop_store::{Density, Store};
+    use tempfile::TempDir;
+
+    use super::{backup_name, copy_log_notice, save_backup_to, save_log_to, show};
+    use crate::Shared;
+    use crate::build::prices::Prices;
+    use crate::claims::ClaimsState;
+    use crate::selection::Selection;
+    use crate::session::{NoEve, Session};
+    use crate::status::Level;
+    use crate::theme::Style;
+    use crate::worker::Worker;
+
+    const NOW: i64 = 1_765_450_923;
+
+    /// The network, never reached: these tests never start a read.
+    struct NoFetch;
+
+    impl Fetch for NoFetch {
+        fn get_text(&self, _url: &str) -> Result<String, FetchError> {
+            Err(FetchError::Http { status: 503 })
+        }
+
+        fn download(
+            &self,
+            _url: &str,
+            _dest: &mut dyn Write,
+            _progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
+        ) -> Result<u64, FetchError> {
+            Err(FetchError::Http { status: 503 })
+        }
+    }
+
+    /// A market that never answers: no price is read in these tests.
+    struct NoHttp;
+
+    impl BytesHttp for NoHttp {
+        fn get_bytes(
+            &self,
+            _url: &str,
+            _if_none_match: Option<&str>,
+        ) -> Result<BytesResponse, MarketError> {
+            Err(MarketError::Network("not in these tests".to_owned()))
+        }
+    }
+
+    /// An empty user store with everything a panel reads around it. The clock is fixed at [`NOW`].
+    fn shared(dir: &TempDir) -> Shared {
+        Shared {
+            sde: None,
+            store: Store::open(&dir.path().join("user.sqlite"), NOW)
+                .expect("the store opens")
+                .store,
+            worker: Worker::spawn(egui::Context::default(), Box::new(NoFetch)),
+            market: Arc::new(Prices::new(Box::new(NoHttp))),
+            plex_http: Arc::new(mop_esi::http::UreqHttp::new()),
+            copy_notices: Arc::new(Mutex::new(Vec::new())),
+            style: Style::eve_dense(),
+            density: Density::Normal,
+            rail_icons_only: false,
+            refresh_while_open: false,
+            data_dir: dir.path().to_path_buf(),
+            notices: Vec::new(),
+            clock: Box::new(|| NOW),
+            session: Session::new(Box::new(NoEve)),
+            selection: Selection::default(),
+            industry: IndustryData::default(),
+            claims: ClaimsState::default(),
+        }
+    }
+
+    fn panel(dir: &TempDir) -> Harness<'static, Shared> {
+        let shared = shared(dir);
+        let style = shared.style;
+        let data_dir = dir.path().to_path_buf();
+        Harness::builder()
+            .with_size(vec2(700.0, 700.0))
+            .build_ui_state(
+                move |ui, shared: &mut Shared| {
+                    style.apply(ui.ctx());
+                    show(ui, shared, &data_dir);
+                },
+                shared,
+            )
+    }
+
+    #[test]
+    fn a_backup_is_named_for_today() {
+        assert_eq!(
+            backup_name(NOW),
+            "eve-means-of-profit-backup-2025-12-11.sqlite"
+        );
+    }
+
+    #[test]
+    fn a_saved_backup_opens_with_the_setting_it_held() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut store = Store::open(&dir.path().join("user.sqlite"), NOW)
+            .expect("the store opens")
+            .store;
+        store.set_setting("a", "1").expect("the setting saves");
+        let to = dir.path().join("backup.sqlite");
+
+        let notice = save_backup_to(&store, &to);
+
+        assert_eq!(notice.level, Level::Notice);
+        assert!(
+            notice.text.starts_with("Saved a backup to "),
+            "{}",
+            notice.text
+        );
+        let reopened = Store::open(&to, NOW).expect("the backup opens").store;
+        assert_eq!(
+            reopened.setting("a").expect("the setting reads"),
+            Some("1".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_backup_into_a_missing_folder_is_reported() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let store = Store::open(&dir.path().join("user.sqlite"), NOW)
+            .expect("the store opens")
+            .store;
+        let to = dir.path().join("missing").join("backup.sqlite");
+
+        let notice = save_backup_to(&store, &to);
+
+        assert_eq!(notice.level, Level::Error);
+        assert!(
+            notice.text.starts_with("Could not save the backup: "),
+            "{}",
+            notice.text
+        );
+    }
+
+    #[test]
+    fn the_log_is_written_out() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let folder = dir.path().join("logs");
+        std::fs::create_dir_all(&folder).expect("the logs folder");
+        std::fs::write(folder.join("start-100.log"), "hello").expect("the log");
+        let to = dir.path().join("log.txt");
+
+        let notice = save_log_to(dir.path(), &to);
+
+        assert_eq!(notice.level, Level::Notice);
+        assert_eq!(notice.text, format!("Saved the log to {}.", to.display()));
+        let text = std::fs::read_to_string(&to).expect("the saved log");
+        assert!(text.contains("=== start-100.log ==="), "{text}");
+        assert!(text.contains("hello"), "{text}");
+    }
+
+    #[test]
+    fn a_copied_log_is_announced() {
+        assert_eq!(
+            copy_log_notice(&Ok(String::new())).text,
+            "The log is empty."
+        );
+        assert!(
+            copy_log_notice(&Ok("hello".to_owned()))
+                .text
+                .starts_with("Copied the log"),
+            "a non-empty log is copied"
+        );
+        let failed: std::io::Result<String> = Err(std::io::Error::other("no"));
+        let notice = copy_log_notice(&failed);
+        assert_eq!(notice.level, Level::Error);
+        assert!(
+            notice.text.starts_with("Could not read the log: "),
+            "{}",
+            notice.text
+        );
+    }
+
+    #[test]
+    fn the_panel_offers_the_data_buttons_and_an_empty_log_says_so() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut harness = panel(&dir);
+        harness.run_steps(2);
+        for label in [
+            "Open data folder",
+            "Save backup…",
+            "Copy log",
+            "Save log file…",
+        ] {
+            assert!(
+                harness.query_by_label(label).is_some(),
+                "{label} is missing"
+            );
+        }
+        assert!(
+            harness
+                .query_by_label(
+                    "The log never holds your login. Send it when you report a problem."
+                )
+                .is_some(),
+            "the log line is missing"
+        );
+
+        harness.get_by_label("Copy log").click();
+        harness.run_steps(2);
+
+        assert!(
+            harness
+                .state()
+                .notices
+                .iter()
+                .any(|notice| notice.text.contains("The log is empty.")),
+            "{:?}",
+            harness.state().notices
+        );
     }
 }
