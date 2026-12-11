@@ -1,5 +1,7 @@
-//! Opens the database file and creates its layout. Until the first release there are no numbered
-//! steps: a file whose stored layout differs from [`LAYOUT`] is set aside, not upgraded.
+//! Opens the database file and brings its layout up to date. The layout is numbered in steps: a
+//! file made by an older step is upgraded in place after a backup, and a file made by a newer step
+//! is refused untouched. A file whose stored layout is not step 1's (an earlier test build) is set
+//! aside and a new file starts.
 
 use std::fs::OpenOptions;
 use std::io;
@@ -10,10 +12,11 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::{Result, StoreError};
 
-/// The whole layout of the user database. Before the first release it is edited freely. Every file
-/// stores the text it was made with, and [`Store::open`] sets aside any file whose text differs
-/// from this one, so an edit here means each earlier file starts fresh once. Numbered steps return
-/// at the first release, when this text becomes the first of them.
+/// Step 1 of the user database layout: the whole database as it is today. Steps are added at the
+/// end of [`STEPS`] and never edited once released; step 1 may still change until the first
+/// release, so a file made with an earlier step 1 is set aside rather than upgraded. Every file
+/// stores the text it was made with in `meta.layout`, and [`Store::open`] sets aside any file whose
+/// text differs from step 1's.
 const LAYOUT: &str = "
 CREATE TABLE meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -466,6 +469,14 @@ CREATE INDEX change_list_by_character_time ON change_list (character_id, at);
 CREATE INDEX change_list_by_kind_id_time ON change_list (kind, entity_id, at);
 ";
 
+/// The layout steps, oldest first: step n is `STEPS[n - 1]`. A file records the step it is at in
+/// `PRAGMA application_id`, as [`MARK`] plus the step number.
+const STEPS: &[&str] = &[LAYOUT];
+
+/// The high bytes of `PRAGMA application_id` for a file this app made ("MOP" and a zero byte); the
+/// low byte holds the step number, from 1 to 255.
+const MARK: i32 = 0x4D4F_5000;
+
 /// An open database. Every method on it runs in one transaction.
 #[derive(Debug)]
 pub struct Store {
@@ -482,38 +493,13 @@ pub struct OpenedStore {
 }
 
 impl Store {
-    /// Opens the file at `path`, creating it when it is missing or empty. A file made with another
-    /// layout (an earlier test build) is renamed to `<path>.old-test`, replacing an older one there,
-    /// and a new file is created. `now` is the Unix time a new file is recorded with.
+    /// Opens the file at `path`, creating it when it is missing or empty, and upgrades an older
+    /// layout in place after keeping a backup. A file made by a newer version is refused and left
+    /// as it is; a file made with another layout (an earlier test build) is renamed to
+    /// `<path>.old-test`, replacing an older one there, and a new file is created. `now` is the Unix
+    /// time a new file is recorded with and an upgrade's backup is named with.
     pub fn open(path: &Path, now: i64) -> Result<OpenedStore> {
-        if !exists_with_content(path)? {
-            return Ok(OpenedStore {
-                store: create_layout(path, now)?,
-                started_fresh: None,
-            });
-        }
-        let store = Store {
-            conn: open_connection(path)?,
-        };
-        if is_current(&store.conn)? {
-            return Ok(OpenedStore {
-                store,
-                started_fresh: None,
-            });
-        }
-        drop(store);
-        let aside = aside_path(path);
-        std::fs::rename(path, &aside).map_err(|source| io_error(path, source))?;
-        match create_layout(path, now) {
-            Ok(store) => Ok(OpenedStore {
-                store,
-                started_fresh: Some(aside),
-            }),
-            Err(err) => {
-                std::fs::rename(&aside, path).map_err(|source| io_error(path, source))?;
-                Err(err)
-            }
-        }
+        open_with(path, now, STEPS)
     }
 
     /// Rises with every insert, update or delete this connection makes, and not with reads.
@@ -610,20 +596,129 @@ fn open_connection(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Opens the file at `path` with the given layout steps, in order, oldest first. The file's step is
+/// the low byte of `PRAGMA application_id`; a file from a newer step is refused before anything is
+/// written. A file that is not marked yet but holds step 1's layout is marked as step 1 first.
+fn open_with(path: &Path, now: i64, steps: &[&str]) -> Result<OpenedStore> {
+    let first = steps.first().copied().ok_or(StoreError::TooLarge)?;
+    if !exists_with_content(path)? {
+        return Ok(OpenedStore {
+            store: create_layout(path, now, steps)?,
+            started_fresh: None,
+        });
+    }
+    let mut store = Store {
+        conn: open_connection(path)?,
+    };
+    let step = match step_of(&store.conn)? {
+        Some(step) => step,
+        None => {
+            if !is_current(&store.conn, first)? {
+                drop(store);
+                return aside_and_create(path, now, steps);
+            }
+            let tx = store.conn.transaction()?;
+            set_step(&tx, 1)?;
+            tx.commit()?;
+            1
+        }
+    };
+    if step as usize > steps.len() {
+        return Err(StoreError::NewerVersion);
+    }
+    if layout_of(&store.conn)?.as_deref() != Some(first) {
+        drop(store);
+        return aside_and_create(path, now, steps);
+    }
+    if (step as usize) < steps.len() {
+        drop(store);
+        return upgrade(path, step, now, steps);
+    }
+    Ok(OpenedStore {
+        store,
+        started_fresh: None,
+    })
+}
+
+/// Copies the closed file to `backups/`, then runs the steps after `step` in one transaction. A
+/// failing step rolls the transaction back, so the file stays at its earlier step, and the backup
+/// stays.
+fn upgrade(path: &Path, step: u32, now: i64, steps: &[&str]) -> Result<OpenedStore> {
+    let done = usize::try_from(step).map_err(|_e| StoreError::TooLarge)?;
+    keep_backup(path, step, now)?;
+    let mut conn = open_connection(path)?;
+    let tx = conn.transaction()?;
+    let later = steps.get(done..).ok_or(StoreError::TooLarge)?;
+    for step in later {
+        tx.execute_batch(step)?;
+    }
+    set_step(
+        &tx,
+        u32::try_from(steps.len()).map_err(|_e| StoreError::TooLarge)?,
+    )?;
+    tx.commit()?;
+    Ok(OpenedStore {
+        store: Store { conn },
+        started_fresh: None,
+    })
+}
+
+/// Renames the file at `path` to `<path>.old-test`, replacing an older one there, and creates a new
+/// file. The earlier file is put back when the new one cannot be made.
+fn aside_and_create(path: &Path, now: i64, steps: &[&str]) -> Result<OpenedStore> {
+    let aside = aside_path(path);
+    std::fs::rename(path, &aside).map_err(|source| io_error(path, source))?;
+    match create_layout(path, now, steps) {
+        Ok(store) => Ok(OpenedStore {
+            store,
+            started_fresh: Some(aside),
+        }),
+        Err(err) => {
+            std::fs::rename(&aside, path).map_err(|source| io_error(path, source))?;
+            Err(err)
+        }
+    }
+}
+
+/// The step a marked file is at, or `None` when the file carries no marker. A file at step n has
+/// `application_id` equal to [`MARK`] plus n.
+fn step_of(conn: &Connection) -> Result<Option<u32>> {
+    let id: i32 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    if id & !0xFF != MARK {
+        return Ok(None);
+    }
+    match (id & 0xFF).cast_unsigned() {
+        0 => Ok(None),
+        step => Ok(Some(step)),
+    }
+}
+
+/// Records that the open file is at `step`.
+fn set_step(conn: &Connection, step: u32) -> Result<()> {
+    conn.pragma_update(None, "application_id", MARK + step.cast_signed())?;
+    Ok(())
+}
+
 /// True when the file was made with this exact layout text: no version number, and a `meta` row
-/// that holds [`LAYOUT`]. A file that is not a database fails the first query and is not touched.
-fn is_current(conn: &Connection) -> Result<bool> {
+/// that holds `layout`. A file that is not a database fails the first query and is not touched.
+fn is_current(conn: &Connection, layout: &str) -> Result<bool> {
     let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version != 0 {
         return Ok(false);
     }
+    Ok(layout_of(conn)?.as_deref() == Some(layout))
+}
+
+/// The layout text stored in the `meta` row, or `None` when the table, its columns or the row are
+/// not there.
+fn layout_of(conn: &Connection) -> Result<Option<String>> {
     let meta_tables: i64 = conn.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
         [],
         |row| row.get(0),
     )?;
     if meta_tables == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     let columns: i64 = conn.query_row(
         "SELECT count(*) FROM pragma_table_info('meta') WHERE name IN ('id', 'layout')",
@@ -631,20 +726,21 @@ fn is_current(conn: &Connection) -> Result<bool> {
         |row| row.get(0),
     )?;
     if columns != 2 {
-        return Ok(false);
+        return Ok(None);
     }
-    let stored: Option<String> = conn
+    Ok(conn
         .query_row(
             "SELECT CAST(layout AS TEXT) FROM meta WHERE id = 1",
             [],
             |row| row.get(0),
         )
-        .optional()?;
-    Ok(stored.as_deref() == Some(LAYOUT))
+        .optional()?)
 }
 
-/// Creates the file (or fills an empty one) with [`LAYOUT`] and records the layout and `now`.
-fn create_layout(path: &Path, now: i64) -> Result<Store> {
+/// Creates the file (or fills an empty one) by running every step in order, and records step 1's
+/// layout text and `now`.
+fn create_layout(path: &Path, now: i64, steps: &[&str]) -> Result<Store> {
+    let first = steps.first().copied().ok_or(StoreError::TooLarge)?;
     OpenOptions::new()
         .write(true)
         .create(true)
@@ -653,10 +749,16 @@ fn create_layout(path: &Path, now: i64) -> Result<Store> {
         .map_err(|source| io_error(path, source))?;
     let mut conn = open_connection(path)?;
     let tx = conn.transaction()?;
-    tx.execute_batch(LAYOUT)?;
+    for step in steps {
+        tx.execute_batch(step)?;
+    }
     tx.execute(
         "INSERT INTO meta (id, layout, created_at) VALUES (1, ?1, ?2)",
-        params![LAYOUT, now],
+        params![first, now],
+    )?;
+    set_step(
+        &tx,
+        u32::try_from(steps.len()).map_err(|_e| StoreError::TooLarge)?,
     )?;
     tx.commit()?;
     Ok(Store { conn })
@@ -894,5 +996,75 @@ mod tests {
             Err(StoreError::Io { path, .. }) => assert_eq!(path, missing),
             other => panic!("expected an I/O error, got {other:?}"),
         }
+    }
+
+    /// The `application_id` stored in the file at `path`.
+    fn application_id(path: &Path) -> i32 {
+        open_connection(path)
+            .unwrap()
+            .pragma_query_value(None, "application_id", |row| row.get(0))
+            .unwrap()
+    }
+
+    /// The layout text stored in `meta`.
+    fn stored_layout(path: &Path) -> String {
+        open_connection(path)
+            .unwrap()
+            .query_row("SELECT layout FROM meta WHERE id = 1", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn extra_tables(path: &Path) -> i64 {
+        open_connection(path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'extra'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_later_step_upgrades_in_place_after_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eve.db");
+        let mut store = Store::open(&path, 1_000).unwrap().store;
+        store
+            .set_setting("columns.build_buy_list", "volume,share")
+            .unwrap();
+        let layout = stored_layout(&path);
+        drop(store);
+
+        let steps = [LAYOUT, "CREATE TABLE extra (x INTEGER);"];
+        let opened = open_with(&path, 2_000, &steps).unwrap();
+
+        assert_eq!(opened.started_fresh, None);
+        assert_eq!(
+            opened.store.setting("columns.build_buy_list").unwrap(),
+            Some("volume,share".to_owned())
+        );
+        drop(opened.store);
+        assert_eq!(application_id(&path), 0x4D4F_5002);
+        assert_eq!(stored_layout(&path), layout);
+        assert_eq!(extra_tables(&path), 1);
+        assert!(dir.path().join("backups/user-step-1-2000.sqlite").exists());
+    }
+
+    #[test]
+    fn a_step_that_fails_rolls_back_and_keeps_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eve.db");
+        drop(Store::open(&path, 1_000).unwrap());
+
+        let steps = [LAYOUT, "CREATE TABLE extra (x INTEGER); THIS IS NOT SQL;"];
+        let Err(err) = open_with(&path, 2_000, &steps) else {
+            panic!("expected the upgrade to fail");
+        };
+
+        assert!(matches!(err, StoreError::Sqlite(_)), "{err}");
+        assert_eq!(application_id(&path), 0x4D4F_5001);
+        assert_eq!(extra_tables(&path), 0);
+        assert!(dir.path().join("backups/user-step-1-2000.sqlite").exists());
     }
 }

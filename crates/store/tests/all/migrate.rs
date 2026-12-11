@@ -52,6 +52,25 @@ mod tests {
             .expect("earlier file");
     }
 
+    /// A file as today's code makes it but without the marker: step 1's layout text, the `meta` row,
+    /// `user_version` 0 and one plan.
+    fn unmarked_current_file(path: &Path, layout: &str) {
+        raw(path).execute_batch(layout).expect("layout");
+        let conn = raw(path);
+        conn.execute(
+            "INSERT INTO meta (id, layout, created_at) VALUES (1, ?1, 1000)",
+            [layout],
+        )
+        .expect("meta");
+        conn.execute(
+            "INSERT INTO plans (id, name, product, quantity, price_rule, packing, pasted_stock,
+                created_at, updated_at)
+             VALUES (1, 'Hobgoblin 10', 1, 10, 0, 0, '', 1000, 1000)",
+            [],
+        )
+        .expect("plan");
+    }
+
     #[test]
     fn a_new_file_gets_the_layout_and_nothing_is_set_aside() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -68,6 +87,7 @@ mod tests {
         );
         assert_eq!(scalar::<i64>(&path, "SELECT created_at FROM meta"), 1_000);
         assert_eq!(scalar::<u32>(&path, "PRAGMA user_version"), 0);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_457);
         assert!(!table_exists(&path, "migrations"));
         assert!(!aside_of(&path).exists());
         assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 1);
@@ -95,6 +115,43 @@ mod tests {
         );
         assert_eq!(scalar::<i64>(&path, "SELECT created_at FROM meta"), 1_000);
         assert!(!aside_of(&path).exists());
+    }
+
+    #[test]
+    fn a_file_from_today_without_the_marker_gets_it_and_keeps_its_data() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        let layout = layout_of_a_new_file();
+        unmarked_current_file(&path, &layout);
+
+        let opened = Store::open(&path, 2_000).expect("open");
+
+        assert_eq!(opened.started_fresh, None);
+        drop(opened);
+        assert_eq!(scalar::<i64>(&path, "SELECT count(*) FROM plans"), 1);
+        assert_eq!(scalar::<i64>(&path, "SELECT created_at FROM meta"), 1_000);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_457);
+        assert_eq!(scalar::<u32>(&path, "PRAGMA user_version"), 0);
+        assert!(!dir.path().join("backups").exists());
+        assert!(!aside_of(&path).exists());
+    }
+
+    #[test]
+    fn a_file_from_a_newer_step_is_refused_and_left_as_it_is() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        drop(Store::open(&path, 1_000).expect("open"));
+        raw(&path)
+            .pragma_update(None, "application_id", 1_297_043_458)
+            .expect("mark newer");
+        let before = std::fs::read(&path).expect("read");
+
+        let err = Store::open(&path, 2_000).expect_err("must refuse");
+
+        assert!(matches!(err, StoreError::NewerVersion), "{err}");
+        assert_eq!(std::fs::read(&path).expect("read"), before);
+        assert!(!aside_of(&path).exists());
+        assert!(!dir.path().join("backups").exists());
     }
 
     #[test]
