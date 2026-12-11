@@ -95,13 +95,19 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::redundant_pattern_matching,
+        reason = "the key decodes only if the constructor returns a key; the test lints reject is_ok"
+    )]
     fn the_owners_release_key_is_built_in() {
         assert_eq!(
             release_key(),
             Ok("RWQElSwOxDZDZ8PkyEdnhLEfWgejPJnoMvUKY3Hy/i0TgR7algJueIea")
         );
-        minisign_verify::PublicKey::from_base64(release_key().unwrap())
-            .expect("the built-in release key decodes");
+        assert!(matches!(
+            minisign_verify::PublicKey::from_base64(release_key().unwrap()),
+            Ok(_)
+        ));
     }
 
     #[test]
