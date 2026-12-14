@@ -48,14 +48,15 @@ pub fn object_tabs(
     add: Option<&str>,
 ) -> Option<TabClick> {
     let font = text::BODY.font();
+    // Every tab takes its colour when it is painted, so the galley leaves it to the paint call.
     let galleys: Vec<_> = tabs
         .iter()
-        .map(|tab| text_galley(ui, tab.label, style.mute, font.clone(), false))
+        .map(|tab| text_galley(ui, tab.label, Color32::PLACEHOLDER, font.clone(), false))
         .collect();
     let add_label = add.map(|name| format!("+ {name}"));
     let add_galley = add_label
         .as_deref()
-        .map(|label| text_galley(ui, label, style.mute, font, false));
+        .map(|label| text_galley(ui, label, Color32::PLACEHOLDER, font, false));
 
     let mut total = 0.0_f32;
     for (index, (tab, galley)) in tabs.iter().zip(&galleys).enumerate() {
@@ -127,9 +128,10 @@ pub fn object_tabs(
 /// the tab at `selected` bright and underlined and the rest muted. Returns the clicked index.
 pub fn view_tabs(ui: &mut Ui, style: &Style, labels: &[&str], selected: usize) -> Option<usize> {
     let font = text::TITLE.font();
+    // The selected tab is bright and the rest muted, so the colour is chosen when painting.
     let galleys: Vec<_> = labels
         .iter()
-        .map(|label| text_galley(ui, label, style.mute, font.clone(), false))
+        .map(|label| text_galley(ui, label, Color32::PLACEHOLDER, font.clone(), false))
         .collect();
 
     let mut total = 0.0_f32;
