@@ -9,6 +9,7 @@ mod history;
 mod invention;
 mod item_panel;
 mod jobs;
+mod kit_rules;
 mod names;
 mod net_worth;
 mod offline;
