@@ -63,3 +63,42 @@ jobs:
         with:
           name: eve-means-of-profit-linux-x86_64
           path: eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage
+
+  publish:
+    needs: [check, windows, linux]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download both builds
+        uses: actions/download-artifact@v4
+        with:
+          pattern: eve-means-of-profit-*
+          path: dist
+          merge-multiple: true
+      - name: Install minisign
+        run: sudo apt-get update && sudo apt-get install -y minisign
+      - name: Sign the release files
+        shell: bash
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/minisign.key"
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          chmod 600 "$key"
+          trap 'rm -f "$key"' EXIT
+          minisign -S -s "$key" -m "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe" -t "eve-means-of-profit ${{ needs.check.outputs.version }} eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe"
+          minisign -S -s "$key" -m "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage" -t "eve-means-of-profit ${{ needs.check.outputs.version }} eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage"
+          rm -f "$key"
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "v${{ needs.check.outputs.version }}" \
+            "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe" \
+            "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe.minisig" \
+            "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage" \
+            "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage.minisig" \
+            --notes "" --repo "$GITHUB_REPOSITORY"
