@@ -1,0 +1,65 @@
+name: Release build
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          CRATE_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml | head -n 1)
+          if [ "$VERSION" != "$CRATE_VERSION" ]; then
+            echo "The tag says $VERSION but crates/app/Cargo.toml says $CRATE_VERSION" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release -p eve-means-of-profit --locked
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cp target/release/eve-means-of-profit.exe eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eve-means-of-profit-windows-x86_64
+          path: eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe
+
+  linux:
+    needs: check
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release -p eve-means-of-profit --locked
+      - name: Build the AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p AppDir/usr/bin
+          cp target/release/eve-means-of-profit AppDir/usr/bin/eve-means-of-profit
+          cp packaging/linux/eve-means-of-profit.desktop AppDir/
+          cp packaging/linux/eve-means-of-profit.svg AppDir/
+          ln -s usr/bin/eve-means-of-profit AppDir/AppRun
+          curl -fL -o appimagetool-x86_64.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          chmod +x appimagetool-x86_64.AppImage
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 \
+            ./appimagetool-x86_64.AppImage AppDir eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eve-means-of-profit-linux-x86_64
+          path: eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage
