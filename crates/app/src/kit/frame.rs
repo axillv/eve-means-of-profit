@@ -1,0 +1,283 @@
+//! The page frame, the page header and the card footer: the parts every rebuilt page shares.
+
+use egui::{
+    Align, Color32, Frame, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2, vec2,
+};
+
+use super::{ButtonKind, add_button};
+use crate::theme::{Style, height, space, text};
+
+/// The page frame: no fill, the page margin around `add`, laid out downwards.
+pub fn page<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    Frame::new()
+        .inner_margin(space::L)
+        .show(ui, |ui| ui.vertical(add).inner)
+        .inner
+}
+
+/// The words of a page's title row.
+#[derive(Debug, Clone, Copy)]
+pub struct Header<'a> {
+    /// The page title, in the page text size.
+    pub title: &'a str,
+    /// When the page was refreshed, for example `Updated 4 min ago`; the whole text.
+    pub age: Option<&'a str>,
+    /// The one action of the page, drawn as an outlined button at the right end.
+    pub action: Option<&'a str>,
+}
+
+/// Draws the title row of a page: the title, the gap and `tabs` on the left, the age and the
+/// action on the right, then exactly one card gap under it. Returns whether the action was
+/// clicked. A page has at most one action, and it lives here.
+pub fn page_header(
+    ui: &mut Ui,
+    style: &Style,
+    header: Header<'_>,
+    tabs: impl FnOnce(&mut Ui),
+) -> bool {
+    // The row and its gap are exact: neither inserts the layout's item spacing.
+    let spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), height::PAGE_HEADER),
+        Sense::hover(),
+    );
+    let mut clicked = false;
+    {
+        let mut row = ui.new_child(
+            UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        row.spacing_mut().item_spacing = Vec2::ZERO;
+        row.label(
+            RichText::new(header.title)
+                .font(text::PAGE.font())
+                .color(style.text),
+        );
+        row.add_space(space::L);
+        tabs(&mut row);
+        row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(action) = header.action {
+                clicked = add_button(ui, style, action, ButtonKind::Act).clicked();
+            }
+            if let Some(age) = header.age {
+                if header.action.is_some() {
+                    ui.add_space(space::M);
+                }
+                ui.label(RichText::new(age).font(text::BODY.font()).color(style.mute));
+            }
+        });
+    }
+    ui.add_space(space::M);
+    ui.spacing_mut().item_spacing.y = spacing.y;
+    clicked
+}
+
+/// The tone a footer value is drawn in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueTone {
+    /// The theme's text colour.
+    Plain,
+    /// The theme's good colour, green.
+    Good,
+    /// The theme's bad colour, red.
+    Bad,
+}
+
+/// A label and its value in a footer.
+#[derive(Debug, Clone, Copy)]
+pub struct Pair<'a> {
+    /// The grey words before the value, for example `Items`.
+    pub label: &'a str,
+    /// The value itself, for example `6`.
+    pub value: &'a str,
+    /// The colour the value is drawn in.
+    pub tone: ValueTone,
+}
+
+/// The colour of a value of `tone`.
+fn tone_color(style: &Style, tone: ValueTone) -> Color32 {
+    match tone {
+        ValueTone::Plain => style.text,
+        ValueTone::Good => style.pos,
+        ValueTone::Bad => style.neg,
+    }
+}
+
+/// Draws `pairs` left to right: each label in grey, a small gap, then its value in its tone, and
+/// a large gap between pairs. Each label and value is its own label node.
+pub fn pairs(ui: &mut Ui, style: &Style, pairs: &[Pair<'_>]) {
+    for (index, pair) in pairs.iter().enumerate() {
+        if index > 0 {
+            ui.add_space(space::XL);
+        }
+        ui.label(
+            RichText::new(pair.label)
+                .font(text::BODY.font())
+                .color(style.mute),
+        );
+        ui.add_space(space::S);
+        ui.label(
+            RichText::new(pair.value)
+                .font(text::BODY.font())
+                .color(tone_color(style, pair.tone)),
+        );
+    }
+}
+
+/// Draws the footer of a card: a line along its top edge, then a row of `pairs` on the left and
+/// the one main `action` on the right. Returns whether the action was clicked. A page has at most
+/// one filled main button, and it is here.
+pub fn footer(ui: &mut Ui, style: &Style, pairs: &[Pair<'_>], action: Option<&str>) -> bool {
+    // The line and the row are exact: neither inserts the layout's item spacing.
+    let spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(
+        line.left()..=line.right(),
+        line.center().y,
+        Stroke::new(1.0, style.line),
+    );
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), height::CARD_FOOTER),
+        Sense::hover(),
+    );
+    let inner = Rect::from_min_max(
+        rect.min + vec2(space::L, 0.0),
+        rect.max - vec2(space::L, 0.0),
+    );
+    let mut clicked = false;
+    {
+        let mut row = ui.new_child(
+            UiBuilder::new()
+                .max_rect(inner)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        row.spacing_mut().item_spacing = Vec2::ZERO;
+        self::pairs(&mut row, style, pairs);
+        row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(action) = action {
+                clicked = add_button(ui, style, action, ButtonKind::Primary).clicked();
+            }
+        });
+    }
+    ui.spacing_mut().item_spacing.y = spacing.y;
+    clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use egui::Pos2;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    use super::*;
+
+    /// Builds a harness that draws `add` once the theme's fonts are in place: egui takes new
+    /// fonts one frame later, and the page title is set in the bundled semibold face.
+    fn harness(add: impl FnMut(&mut Ui) + 'static) -> Harness<'static> {
+        let style = Style::eve_dense();
+        let ready = Rc::new(Cell::new(false));
+        let mut add = add;
+        Harness::builder()
+            .with_size(vec2(400.0, 200.0))
+            .build_ui(move |ui| {
+                style.apply(ui.ctx());
+                if ready.replace(true) {
+                    add(ui);
+                }
+            })
+    }
+
+    #[test]
+    fn page_pads_its_content_by_l_on_every_side() {
+        let corner = Rc::new(Cell::new(Pos2::ZERO));
+        let label = Rc::new(Cell::new(Pos2::ZERO));
+        let corner_out = Rc::clone(&corner);
+        let label_out = Rc::clone(&label);
+        let mut harness = harness(move |ui| {
+            corner_out.set(ui.min_rect().min);
+            page(ui, |ui| {
+                label_out.set(ui.label("Content").rect.min);
+            });
+        });
+        harness.run_steps(2);
+        let offset = label.get() - corner.get();
+        assert_eq!(offset, vec2(16.0, 16.0));
+    }
+
+    #[test]
+    fn page_header_shows_its_three_parts_and_keeps_its_exact_height() {
+        let style = Style::eve_dense();
+        let clicked = Rc::new(Cell::new(false));
+        let top = Rc::new(Cell::new(0.0));
+        let below = Rc::new(Cell::new(0.0));
+        let clicked_out = Rc::clone(&clicked);
+        let top_out = Rc::clone(&top);
+        let below_out = Rc::clone(&below);
+        let mut harness = harness(move |ui| {
+            top_out.set(ui.cursor().min.y);
+            let hit = page_header(
+                ui,
+                &style,
+                Header {
+                    title: "Markets",
+                    age: Some("Updated 4 min ago"),
+                    action: Some("Update"),
+                },
+                |_| {},
+            );
+            clicked_out.set(clicked_out.get() || hit);
+            below_out.set(ui.label("Below the header").rect.top());
+        });
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Markets").is_some());
+        assert!(harness.query_by_label("Updated 4 min ago").is_some());
+        assert_eq!(harness.get_by_label("Update").rect().height(), 28.0);
+        assert_eq!(below.get() - top.get(), 46.0);
+
+        harness.get_by_label("Update").click();
+        harness.run_steps(2);
+        assert!(clicked.get());
+    }
+
+    #[test]
+    fn footer_draws_its_pairs_and_reports_the_action() {
+        let style = Style::eve_dense();
+        let clicked = Rc::new(Cell::new(false));
+        let drawn = Rc::new(Cell::new(0.0));
+        let clicked_out = Rc::clone(&clicked);
+        let drawn_out = Rc::clone(&drawn);
+        let mut harness = harness(move |ui| {
+            let top = ui.min_rect().top();
+            let items = [
+                Pair {
+                    label: "Items",
+                    value: "6",
+                    tone: ValueTone::Plain,
+                },
+                Pair {
+                    label: "Profit",
+                    value: "31.2M",
+                    tone: ValueTone::Good,
+                },
+            ];
+            let hit = footer(ui, &style, &items, Some("Copy multibuy"));
+            clicked_out.set(clicked_out.get() || hit);
+            drawn_out.set(ui.min_rect().bottom() - top);
+        });
+        harness.run_steps(2);
+        assert_eq!(drawn.get(), 49.0);
+        for label in ["Items", "6", "Profit", "31.2M"] {
+            assert!(harness.query_by_label(label).is_some(), "{label}");
+        }
+
+        harness.get_by_label("Copy multibuy").click();
+        harness.run_steps(2);
+        assert!(clicked.get());
+    }
+}

@@ -23,6 +23,7 @@ directories = "6.0.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
 rfd = "0.17.2"
+sys-locale = "0.3.2"
 
 [dev-dependencies]
 bzip2 = "0.6.1"

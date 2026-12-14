@@ -51,6 +51,149 @@ pub struct Sizes {
     pub rail_icon: f32,
 }
 
+/// Text sizes of the kit. A page names one of these, never a number.
+pub mod text {
+    use super::{FontFamily, FontId, SEMIBOLD};
+
+    /// A text height and whether it is set in the semibold face.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Text {
+        /// The text height in points.
+        pub size: f32,
+        /// Whether the text is set in the semibold face.
+        pub semibold: bool,
+    }
+
+    impl Text {
+        /// The font this text is drawn in.
+        pub fn font(self) -> FontId {
+            let family = if self.semibold {
+                FontFamily::Name(SEMIBOLD.into())
+            } else {
+                FontFamily::Proportional
+            };
+            FontId::new(self.size, family)
+        }
+    }
+
+    /// The page title.
+    pub const PAGE: Text = Text {
+        size: 20.0,
+        semibold: true,
+    };
+
+    /// A card title and a view tab.
+    pub const TITLE: Text = Text {
+        size: 16.0,
+        semibold: true,
+    };
+
+    /// Table cells, buttons and the card footer.
+    pub const BODY: Text = Text {
+        size: 14.0,
+        semibold: false,
+    };
+
+    /// Chips, segments and popovers.
+    pub const LABEL: Text = Text {
+        size: 13.0,
+        semibold: false,
+    };
+
+    /// Column headers, tags and receipts.
+    pub const SMALL: Text = Text {
+        size: 12.0,
+        semibold: false,
+    };
+
+    /// The one net worth number of a page.
+    pub const BIG: Text = Text {
+        size: 32.0,
+        semibold: true,
+    };
+}
+
+/// Spaces between the parts of the kit, in points.
+pub mod space {
+    /// The gap inside a tight row of marks.
+    pub const XS: f32 = 4.0;
+
+    /// The gap after a mark or between a label and its value.
+    pub const S: f32 = 8.0;
+
+    /// The gap between rows and columns of a card.
+    pub const M: f32 = 12.0;
+
+    /// The padding at the sides of a card.
+    pub const L: f32 = 16.0;
+
+    /// The gap between cards and under a page title.
+    pub const XL: f32 = 24.0;
+}
+
+/// Heights of the kit's parts, in points.
+pub mod height {
+    /// A full-size control, such as a button.
+    pub const CONTROL: f32 = 28.0;
+
+    /// A small control, such as a small button.
+    pub const COMPACT: f32 = 24.0;
+
+    /// A segment of a segment row.
+    pub const SEGMENT: f32 = 26.0;
+
+    /// A tag.
+    pub const TAG: f32 = 18.0;
+
+    /// The title row of a page.
+    pub const PAGE_HEADER: f32 = 34.0;
+
+    /// The title row of a card.
+    pub const CARD_HEADER: f32 = 38.0;
+
+    /// The header row of a table.
+    pub const COLUMN_HEADER: f32 = 34.0;
+
+    /// A roomy table row.
+    pub const ROW_ROOMY: f32 = 28.0;
+
+    /// A normal table row.
+    pub const ROW_NORMAL: f32 = 24.0;
+
+    /// A dense table row.
+    pub const ROW_DENSE: f32 = 20.0;
+
+    /// The footer of a card.
+    pub const CARD_FOOTER: f32 = 48.0;
+
+    /// The status line at the foot of the page.
+    pub const STATUS: f32 = 28.0;
+
+    /// A rail entry.
+    pub const RAIL_ENTRY: f32 = 34.0;
+
+    /// A row of a form.
+    pub const FORM_ROW: f32 = 36.0;
+
+    /// A row of a receipt.
+    pub const RECEIPT_ROW: f32 = 20.0;
+}
+
+/// Widths of the kit's parts, in points.
+pub mod width {
+    /// The page rail.
+    pub const RAIL: f32 = 172.0;
+
+    /// A popover.
+    pub const POPOVER: f32 = 300.0;
+
+    /// The EVE login button.
+    pub const LOGIN: f32 = 168.0;
+
+    /// The label before the field of a form row.
+    pub const FORM_LABEL: f32 = 200.0;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Style {
     pub bg: Color32,
@@ -352,5 +495,55 @@ mod tests {
         );
         assert_eq!(style.tick, Color32::from_rgb(0x6a, 0x6f, 0x78));
         assert_eq!(style.rail_width, 172.0);
+    }
+
+    #[test]
+    fn the_kit_tokens_have_the_mock_ups_values() {
+        fn assert_points(actual: f32, wanted: f32) {
+            assert!(
+                (actual - wanted).abs() < f32::EPSILON,
+                "{actual} points, wanted {wanted}"
+            );
+        }
+
+        assert_eq!(
+            text::PAGE,
+            text::Text {
+                size: 20.0,
+                semibold: true,
+            }
+        );
+        assert_eq!(
+            text::BODY,
+            text::Text {
+                size: 14.0,
+                semibold: false,
+            }
+        );
+        assert_eq!(
+            text::BIG,
+            text::Text {
+                size: 32.0,
+                semibold: true,
+            }
+        );
+        assert_points(space::M, 12.0);
+        assert_points(space::XL, 24.0);
+        assert_points(height::CONTROL, 28.0);
+        assert_points(height::SEGMENT, 26.0);
+        assert_points(height::CARD_FOOTER, 48.0);
+        assert_points(width::POPOVER, 300.0);
+    }
+
+    #[test]
+    fn a_semibold_text_uses_the_semibold_family_and_the_others_the_text_one() {
+        assert_eq!(
+            text::TITLE.font(),
+            FontId::new(16.0, FontFamily::Name(SEMIBOLD.into()))
+        );
+        assert_eq!(
+            text::LABEL.font(),
+            FontId::new(13.0, FontFamily::Proportional)
+        );
     }
 }

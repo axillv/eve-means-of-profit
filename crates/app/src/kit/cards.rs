@@ -1,0 +1,375 @@
+//! The table card, the setup card and the form card: the frames pages sit their content in, so no
+//! page builds its own.
+
+use egui::{Align, Layout, RichText, Sense, Stroke, Ui, UiBuilder, Vec2, vec2};
+
+use super::frame::{Pair, pairs};
+use super::{ButtonKind, add_button};
+use crate::theme::{Style, height, space, text, width};
+
+/// Draws a one point line across the card, exactly one point tall.
+fn line(ui: &mut Ui, style: &Style) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(
+        rect.left()..=rect.right(),
+        rect.center().y,
+        Stroke::new(1.0, style.line),
+    );
+}
+
+/// The width [`pairs`] needs for `numbers`, so the setup card can place them at the right end of
+/// its first line before drawing them there.
+fn pairs_width(ui: &Ui, style: &Style, numbers: &[Pair<'_>]) -> f32 {
+    let font = text::BODY.font();
+    numbers
+        .iter()
+        .enumerate()
+        .map(|(index, pair)| {
+            let gap = if index > 0 { space::XL } else { 0.0 };
+            let label = super::text_galley(ui, pair.label, style.mute, font.clone(), false);
+            let value = super::text_galley(ui, pair.value, style.text, font.clone(), false);
+            gap + label.size().x + space::S + value.size().x
+        })
+        .sum()
+}
+
+/// The table card: `left` content from the left and `right` content from the right of a card
+/// header, a line under it, then `body` filling the card's width. Returns what `body` returns.
+/// The body ends with [`super::frame::footer`] when the card has one.
+pub fn table_card<R>(
+    ui: &mut Ui,
+    style: &Style,
+    left: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui),
+    body: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    // The rows and the line are exact: none of them takes the layout's item spacing.
+    let spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let result = super::sheet_frame(style)
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                let (rect, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), height::CARD_HEADER),
+                    Sense::hover(),
+                );
+                {
+                    let mut row = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(rect.shrink2(vec2(space::L, 0.0)))
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    row.spacing_mut().item_spacing.x = space::S;
+                    left(&mut row);
+                    row.with_layout(Layout::right_to_left(Align::Center), |ui| right(ui));
+                }
+                line(ui, style);
+                body(ui)
+            })
+            .inner
+        })
+        .inner;
+    ui.spacing_mut().item_spacing.y = spacing.y;
+    result
+}
+
+/// The words of a setup card: the object the page works on, the numbers it works out and the one
+/// button that changes the setup.
+#[derive(Debug, Clone, Copy)]
+pub struct Setup<'a> {
+    /// The object the page is set up for, for example `Amamake Keepstar`.
+    pub name: &'a str,
+    /// The words after the name, for example `from Jita 4-4`, drawn in grey.
+    pub from: Option<&'a str>,
+    /// The numbers the setup works out, for example `Profit` `21.3M`.
+    pub numbers: &'a [Pair<'a>],
+    /// The one button that opens the setup, for example `Hub settings`.
+    pub button: Option<&'a str>,
+}
+
+/// Draws the setup card: the name and where it is from on the left, `numbers` and the one button
+/// on the right, then `chips` left to right under a card gap. Returns whether the button was
+/// clicked.
+pub fn setup_card(
+    ui: &mut Ui,
+    style: &Style,
+    setup: Setup<'_>,
+    chips: impl FnOnce(&mut Ui),
+) -> bool {
+    // The line, the gap and the chips are exact: none of them takes the layout's item spacing.
+    let spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let mut clicked = false;
+    super::sheet_frame(style)
+        .inner_margin(vec2(space::L, space::M))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                let (rect, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), height::CONTROL),
+                    Sense::hover(),
+                );
+                {
+                    let mut row = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    row.spacing_mut().item_spacing = Vec2::ZERO;
+                    row.label(
+                        RichText::new(setup.name)
+                            .font(text::TITLE.font())
+                            .color(style.text),
+                    );
+                    if let Some(from) = setup.from {
+                        row.add_space(space::S);
+                        row.label(
+                            RichText::new(from)
+                                .font(text::BODY.font())
+                                .color(style.mute),
+                        );
+                    }
+                    row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(action) = setup.button {
+                            clicked = add_button(ui, style, action, ButtonKind::Plain).clicked();
+                        }
+                        if !setup.numbers.is_empty() {
+                            if setup.button.is_some() {
+                                ui.add_space(space::M);
+                            }
+                            let width = pairs_width(ui, style, setup.numbers);
+                            ui.allocate_ui_with_layout(
+                                vec2(width, height::CONTROL),
+                                Layout::left_to_right(Align::Center),
+                                |ui| pairs(ui, style, setup.numbers),
+                            );
+                        }
+                    });
+                }
+                ui.add_space(space::M);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::S;
+                    chips(ui);
+                });
+            });
+        });
+    ui.spacing_mut().item_spacing.y = spacing.y;
+    clicked
+}
+
+/// Draws the form card: a title row, a line under it, then `rows`, each a [`form_row`].
+pub fn form_card(ui: &mut Ui, style: &Style, title: &str, rows: impl FnOnce(&mut Ui)) {
+    // The title row, the line and the rows are exact: none of them takes the layout's item spacing.
+    let spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    super::sheet_frame(style).show(ui, |ui| {
+        ui.vertical(|ui| {
+            let (rect, _) = ui.allocate_exact_size(
+                vec2(ui.available_width(), height::CARD_HEADER),
+                Sense::hover(),
+            );
+            {
+                let mut row = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(rect.shrink2(vec2(space::L, 0.0)))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                row.spacing_mut().item_spacing = Vec2::ZERO;
+                row.label(
+                    RichText::new(title)
+                        .font(text::TITLE.font())
+                        .color(style.text),
+                );
+            }
+            line(ui, style);
+            rows(ui);
+        });
+    });
+    ui.spacing_mut().item_spacing.y = spacing.y;
+}
+
+/// Draws one row of a form: `label` in grey in a column a form label wide, then `control` in the
+/// rest of the row.
+pub fn form_row(ui: &mut Ui, style: &Style, label: &str, control: impl FnOnce(&mut Ui)) {
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height::FORM_ROW), Sense::hover());
+    let mut row = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(space::L, 0.0)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = 0.0;
+    let drawn = row
+        .label(
+            RichText::new(label)
+                .font(text::BODY.font())
+                .color(style.mute),
+        )
+        .rect;
+    // A long label takes more than the column, and the control follows it rather than overlap it.
+    row.add_space((width::FORM_LABEL - drawn.width()).max(0.0));
+    control(&mut row);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    use super::*;
+    use crate::kit::frame::ValueTone;
+
+    /// Builds a harness that draws `add` once the theme's fonts are in place: egui takes new
+    /// fonts one frame later.
+    fn harness(add: impl FnMut(&mut Ui) + 'static) -> Harness<'static> {
+        let style = Style::eve_dense();
+        let ready = Rc::new(Cell::new(false));
+        let mut add = add;
+        Harness::builder()
+            .with_size(vec2(520.0, 320.0))
+            .build_ui(move |ui| {
+                style.apply(ui.ctx());
+                if ready.replace(true) {
+                    add(ui);
+                }
+            })
+    }
+
+    #[test]
+    fn table_card_puts_its_body_39_points_under_the_header_top() {
+        let style = Style::eve_dense();
+        let header = Rc::new(Cell::new(0.0));
+        let body = Rc::new(Cell::new(0.0));
+        let header_out = Rc::clone(&header);
+        let body_out = Rc::clone(&body);
+        let mut harness = harness(move |ui| {
+            table_card(
+                ui,
+                &style,
+                |ui| {
+                    header_out.set(ui.cursor().top());
+                    ui.label(
+                        RichText::new("Restock")
+                            .font(text::BODY.font())
+                            .color(style.text),
+                    );
+                },
+                |_| {},
+                |ui| {
+                    body_out.set(ui.cursor().top());
+                    ui.label(
+                        RichText::new("Hobgoblin II")
+                            .font(text::BODY.font())
+                            .color(style.text),
+                    );
+                },
+            );
+        });
+        harness.run_steps(2);
+        assert!(
+            (body.get() - header.get() - (height::CARD_HEADER + 1.0)).abs() < 0.01,
+            "the body starts at {} below the header top",
+            body.get() - header.get()
+        );
+        let restock = harness.get_by_label("Restock").rect();
+        assert!(
+            restock.top() >= header.get() && restock.bottom() <= header.get() + height::CARD_HEADER,
+            "the label sits inside the header row"
+        );
+        assert_eq!(
+            harness.get_by_label("Hobgoblin II").rect().top(),
+            body.get()
+        );
+    }
+
+    #[test]
+    fn setup_card_shows_its_line_its_numbers_and_its_chips() {
+        let style = Style::eve_dense();
+        let clicked = Rc::new(Cell::new(false));
+        let clicked_out = Rc::clone(&clicked);
+        let numbers = [Pair {
+            label: "Profit",
+            value: "21.3M",
+            tone: ValueTone::Plain,
+        }];
+        let mut harness = harness(move |ui| {
+            let hit = setup_card(
+                ui,
+                &style,
+                Setup {
+                    name: "Amamake Keepstar",
+                    from: Some("from Jita 4-4"),
+                    numbers: &numbers,
+                    button: Some("Hub settings"),
+                },
+                |ui| {
+                    ui.label(
+                        RichText::new("Budget 500M")
+                            .font(text::LABEL.font())
+                            .color(style.text),
+                    );
+                },
+            );
+            clicked_out.set(clicked_out.get() || hit);
+        });
+        harness.run_steps(2);
+        for label in [
+            "Amamake Keepstar",
+            "from Jita 4-4",
+            "Profit",
+            "21.3M",
+            "Hub settings",
+            "Budget 500M",
+        ] {
+            assert!(harness.query_by_label(label).is_some(), "{label}");
+        }
+        let button = harness.get_by_label("Hub settings").rect();
+        assert!((button.height() - height::CONTROL).abs() < 0.01);
+        let chip = harness.get_by_label("Budget 500M").rect();
+        assert!(
+            (chip.top() - button.bottom() - space::M).abs() < 0.01,
+            "the chips sit M below the name line, not {}",
+            chip.top() - button.bottom()
+        );
+
+        harness.get_by_label("Hub settings").click();
+        harness.run_steps(2);
+        assert!(clicked.get());
+    }
+
+    #[test]
+    fn form_card_draws_a_form_row_tall_row_with_its_control_a_label_width_right() {
+        let style = Style::eve_dense();
+        let row_height = Rc::new(Cell::new(0.0));
+        let row_height_out = Rc::clone(&row_height);
+        let mut harness = harness(move |ui| {
+            form_card(ui, &style, "About", |ui| {
+                let top = ui.cursor().top();
+                form_row(ui, &style, "Version", |ui| {
+                    ui.label(
+                        RichText::new("0.1.0")
+                            .font(text::BODY.font())
+                            .color(style.text),
+                    );
+                });
+                row_height_out.set(ui.cursor().top() - top);
+            });
+        });
+        harness.run_steps(2);
+        assert!(harness.query_by_label("About").is_some());
+        assert!(
+            (row_height.get() - height::FORM_ROW).abs() < 0.01,
+            "the row is {} tall",
+            row_height.get()
+        );
+        let label = harness.get_by_label("Version").rect();
+        let control = harness.get_by_label("0.1.0").rect();
+        assert!(
+            control.left() - label.left() >= width::FORM_LABEL,
+            "the control starts {} right of the label",
+            control.left() - label.left()
+        );
+    }
+}

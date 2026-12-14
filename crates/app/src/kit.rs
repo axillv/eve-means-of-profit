@@ -13,6 +13,46 @@ use egui::{
 
 use crate::theme::Style;
 
+/// Number formats: separators, full ISK, short ISK and counts.
+pub mod fmt;
+
+/// A number's style: full or short to fit, and the style the app holds.
+pub mod numbers;
+
+/// A number's style from the computer's region.
+pub mod locale;
+
+/// Chips, segments and the small controls around them.
+pub mod controls;
+
+/// Object tabs and view tabs.
+pub mod tabs;
+
+/// Tags, one-word states and the icon button.
+pub mod marks;
+
+/// The page frame, the page header and the card footer.
+pub mod frame;
+
+/// The table card, the setup card and the form card.
+pub mod cards;
+
+/// The empty card, the error line and the receipt.
+pub mod notes;
+
+/// The EVE login button.
+pub mod login;
+
+/// Presets and the preset chip.
+pub mod presets;
+
+/// The presets list for Settings.
+pub mod preset_list;
+
+/// The kit gallery picture, built only for its picture test.
+#[cfg(test)]
+mod gallery;
+
 /// The three kinds of button the mock-up draws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonKind {

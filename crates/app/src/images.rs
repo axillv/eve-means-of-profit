@@ -197,18 +197,52 @@ pub fn show_at(ui: &mut Ui, picture: Picture, size: Vec2, sense: Sense) -> Respo
         }
         return draw_texture(ui, &texture, size, sense, label);
     }
+    start_fetch(ui.ctx(), &state, picture, path);
+    blank(ui, size, sense, label)
+}
+
+/// Whether `picture` can be drawn now: its texture is loaded, or its file is kept in the folder
+/// `init` was given. When neither, starts the same one-time fetch `show_at` starts (not again while
+/// pending or after it failed) and returns false.
+pub fn ready(ctx: &Context, picture: Picture) -> bool {
+    let Some(state) = state(ctx) else {
+        return false;
+    };
+    if state
+        .lock()
+        .is_ok_and(|state| state.textures.contains_key(&picture))
+    {
+        return true;
+    }
+    let Some(path) = state
+        .lock()
+        .ok()
+        .map(|state| state.dir.join(picture.file_name()))
+    else {
+        return false;
+    };
+    if cached(&path).is_some() {
+        return true;
+    }
+    start_fetch(ctx, &state, picture, path);
+    false
+}
+
+/// Starts the one thread that fetches `picture` and keeps it at `path`, unless it is already
+/// pending or failed this run. Draws nothing.
+fn start_fetch(ctx: &Context, state: &Arc<Mutex<State>>, picture: Picture, path: PathBuf) {
     let fetch = {
         let Ok(mut state) = state.lock() else {
-            return blank(ui, size, sense, label);
+            return;
         };
         if state.pending.contains(&picture) || state.failed.contains(&picture) {
-            return blank(ui, size, sense, label);
+            return;
         }
         state.pending.insert(picture);
         Arc::clone(&state.fetch)
     };
-    let ctx = ui.ctx().clone();
-    let thread_state = Arc::clone(&state);
+    let ctx = ctx.clone();
+    let thread_state = Arc::clone(state);
     std::thread::spawn(move || {
         let result = fetch.get(&picture.url());
         if let Ok(mut state) = thread_state.lock() {
@@ -226,7 +260,6 @@ pub fn show_at(ui: &mut Ui, picture: Picture, size: Vec2, sense: Sense) -> Respo
         }
         ctx.request_repaint();
     });
-    blank(ui, size, sense, label)
 }
 
 /// Draws a loaded texture at exactly `size`.
@@ -485,6 +518,36 @@ mod tests {
                 .size();
         });
         assert_eq!(size, vec2(270.0, 45.0));
+    }
+
+    #[test]
+    fn ready_starts_one_fetch_while_the_picture_is_missing() {
+        let login = Picture::Login { dark: true };
+        let bare = Context::default();
+        assert!(!ready(&bare, login));
+
+        let dir = tempdir().expect("a temporary folder");
+        let ctx = Context::default();
+        let fetch = Arc::new(Counting(AtomicUsize::new(0)));
+        let images_fetch = Arc::clone(&fetch);
+        let images_fetch: Arc<dyn Fetch> = images_fetch;
+        init(&ctx, dir.path(), images_fetch);
+        assert!(!ready(&ctx, login));
+        // Let the fetch thread record its failure before the second call asks again.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!ready(&ctx, login));
+        assert_eq!(fetch.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn ready_is_true_when_the_picture_is_kept() {
+        let dir = tempdir().expect("a temporary folder");
+        let ctx = Context::default();
+        let login = Picture::Login { dark: true };
+        let path = cache_path(dir.path(), login);
+        assert!(keep(&path, &red_png()));
+        init(&ctx, dir.path(), Arc::new(Offline));
+        assert!(ready(&ctx, login));
     }
 
     #[test]
