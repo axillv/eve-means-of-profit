@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=EVE Means of Profit
+Exec=eve-means-of-profit
+Icon=eve-means-of-profit
+Categories=Game;Utility;
+Terminal=false
