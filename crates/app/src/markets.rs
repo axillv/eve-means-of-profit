@@ -32,10 +32,20 @@ use crate::theme::{SEMIBOLD, Style};
 
 pub mod books;
 pub mod buy_style;
+pub mod data;
+pub mod explore_view;
+pub mod flags;
+pub mod footer;
 pub mod history_import;
+pub mod hover;
+pub mod hub_card;
+pub mod hub_settings;
 pub mod menu;
+pub mod page;
 pub mod picks;
 pub mod receipt;
+pub mod restock_view;
+pub mod settings_store;
 pub mod update;
 
 use books::{Book, DrawnRow, Resolved};
