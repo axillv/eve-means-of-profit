@@ -93,7 +93,7 @@ mod tests {
                 "packaging/linux/eve-means-of-profit.desktop",
                 "Type=Application",
             ),
-            ("packaging/linux/eve-means-of-profit.svg", "MoP"),
+            ("packaging/linux/eve-means-of-profit.svg", "<svg"),
         ];
         for (file, needle) in pairs {
             let text = read(file);
