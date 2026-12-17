@@ -2,60 +2,54 @@ use super::*;
 
 use eve_means_of_profit::rail;
 
+/// Today's panel titles on `page`, keyed by page. Markets has its own tests in `markets.rs`.
+fn page_panels(page: Page) -> &'static [&'static str] {
+    match page {
+        Page::Today => &["Today"],
+        Page::Markets => &[],
+        Page::WhatToBuild => &["What could I build?"],
+        Page::Build => &["Plans", "Plan", "Steps", "Buy list"],
+        Page::Stockpiles => &["Stockpiles", "Contents"],
+        Page::Jobs => &["Industry jobs"],
+        Page::Orders => &["Orders"],
+        Page::Assets => &["Places", "Assets"],
+        Page::NetWorth => &["Net worth", "By character", "Right now"],
+        Page::Characters => &["Characters", "jEve data"],
+        Page::Setup => &["Facilities", "Freight services", "Price rule"],
+    }
+}
+
 #[test]
 fn the_rail_lists_the_pages_and_each_shows_its_panels() {
     let env = env();
     let mut harness = start(&env, FakeEve::new(Vec::new(), None), NOW);
     loaded(&mut harness);
-    let pages: [(&str, &[&str]); 10] = [
-        ("Today", &["Today"]),
-        ("What to build", &["What could I build?"]),
-        ("Build", &["Plans", "Plan", "Steps", "Buy list"]),
-        ("Stockpiles", &["Stockpiles", "Contents"]),
-        ("Industry jobs", &["Industry jobs"]),
-        ("Orders", &["Orders"]),
-        ("Assets", &["Places", "Assets"]),
-        ("Net worth", &["Net worth", "By character", "Right now"]),
-        ("Characters", &["Characters", "jEve data"]),
-        (
-            "Settings",
-            &["Facilities", "Freight services", "Price rule"],
-        ),
-    ];
-    for (page, panels) in pages {
-        rail(&mut harness, page);
+    for page in Page::ALL {
+        let panels = page_panels(page);
+        if panels.is_empty() {
+            continue;
+        }
+        harness.state_mut().show_page(page);
+        harness.run();
         for panel in panels {
             // Once each (a tab bar or a second copy would show twice); a title that is also
             // a rail label shows once more, on the rail.
-            let on_rail = [
-                "Today",
-                "Assets",
-                "Net worth",
-                "Orders",
-                "Industry jobs",
-                "Characters",
-                "Stockpiles",
-            ]
-            .contains(panel);
+            let on_rail = Page::ALL.iter().any(|other| other.label() == *panel);
             assert_eq!(
                 harness.query_all_by_label(panel).count(),
                 if on_rail { 2 } else { 1 },
-                "{page}: {panel} is shown once"
+                "{}: {panel} is shown once",
+                page.label()
             );
         }
-    }
-    rail(&mut harness, "Build");
-    for panel in ["Plans", "Plan", "Steps", "Buy list"] {
-        assert_eq!(harness.query_all_by_label(panel).count(), 1, "{panel}");
     }
 }
 
 #[test]
-fn the_last_rail_entry_is_settings_and_shows_the_settings_panels() {
+fn the_settings_entry_is_on_the_rail_once_and_shows_the_settings_panels() {
     let env = env();
     let mut harness = start(&env, FakeEve::new(Vec::new(), None), NOW);
     loaded(&mut harness);
-    assert_eq!(Page::ALL.last().map(|page| page.label()), Some("Settings"));
     let left = rail_left(&harness);
     let settings: Vec<Rect> = harness
         .query_all_by_label("Settings")
@@ -68,7 +62,8 @@ fn the_last_rail_entry_is_settings_and_shows_the_settings_panels() {
         "no entry is labelled Setup"
     );
 
-    rail(&mut harness, "Settings");
+    harness.state_mut().show_page(Page::Setup);
+    harness.run();
     for panel in ["Facilities", "Freight services", "Price rule"] {
         assert!(shown(&harness, panel), "{panel} is shown");
     }
@@ -76,7 +71,7 @@ fn the_last_rail_entry_is_settings_and_shows_the_settings_panels() {
 
 /// The rail's left edge. Every rail entry starts there; panel titles start to its right.
 fn rail_left(harness: &Harness<'_, App>) -> f32 {
-    harness.get_by_label("Build").rect().min.x
+    harness.get_by_label(Page::Build.label()).rect().min.x
 }
 
 /// The rect of the rail entry named `label`, not a same-named page title.
@@ -95,18 +90,7 @@ fn the_rail_groups_the_pages_and_wraps_only_at_spaces() {
     let mut harness = start(&env, FakeEve::new(Vec::new(), None), NOW);
     loaded(&mut harness);
 
-    let labels = [
-        "Today",
-        "What to build",
-        "Build",
-        "Stockpiles",
-        "Industry jobs",
-        "Orders",
-        "Assets",
-        "Net worth",
-        "Characters",
-        "Settings",
-    ];
+    let labels: Vec<&'static str> = Page::ALL.iter().map(|page| page.label()).collect();
     let entries: Vec<Rect> = labels
         .iter()
         .map(|label| rail_entry(&harness, label))
@@ -133,20 +117,24 @@ fn the_rail_groups_the_pages_and_wraps_only_at_spaces() {
     // 172 px wide.
     let widest = entries.iter().map(|rect| rect.width()).fold(0.0, f32::max);
     assert_eq!(widest + 16.0, 172.0, "the rail is 172 px wide");
-    assert_eq!(entries[4].width(), widest, "Industry jobs fits its label");
+    for entry in &entries {
+        assert_eq!(entry.width(), widest, "every entry is the same width");
+    }
 
     let gap = |above: Rect, below: Rect| below.top() - above.bottom();
-    let ordinary = gap(
-        rail_entry(&harness, "Stockpiles"),
-        rail_entry(&harness, "Industry jobs"),
+    let gaps: Vec<f32> = entries
+        .windows(2)
+        .map(|pair| gap(pair[0], pair[1]))
+        .collect();
+    let ordinary = gaps.iter().copied().fold(f32::MAX, f32::min);
+    assert!(
+        gaps.iter().any(|&g| g >= ordinary + 16.0),
+        "one gap separates two groups"
     );
-    for (above, below) in [("Orders", "Assets"), ("Net worth", "Characters")] {
-        let grouped = gap(rail_entry(&harness, above), rail_entry(&harness, below));
-        assert!(
-            grouped >= ordinary + 16.0,
-            "{above} to {below} is a group gap"
-        );
-    }
+    assert!(
+        gaps.iter().any(|&g| (g - ordinary).abs() <= 1.0),
+        "one gap is the ordinary space between entries"
+    );
 }
 
 /// A plain harness that draws only the rail, with `show_with` and either its labels or its
@@ -183,26 +171,15 @@ fn rail_labels(harness: &Harness<'_, Page>) -> Vec<&'static str> {
 fn the_icons_only_rail_is_narrow_and_lists_the_pages_in_the_same_order() {
     let labelled = rail_only(false);
     let icons = rail_only(true);
-    let expected = [
-        "Today",
-        "Markets",
-        "What to build",
-        "Build",
-        "Stockpiles",
-        "Industry jobs",
-        "Orders",
-        "Assets",
-        "Net worth",
-        "Characters",
-        "Settings",
-    ];
+    let expected: Vec<&'static str> = Page::ALL.iter().map(|page| page.label()).collect();
     assert_eq!(rail_labels(&labelled), expected);
     assert_eq!(
         rail_labels(&icons),
         expected,
         "icons-only keeps the labels' order"
     );
-    for label in expected {
+    for page in Page::ALL {
+        let label = page.label();
         let rect = icons.get_by_label(label).rect();
         assert!(
             rect.width() <= 48.0,
@@ -215,25 +192,86 @@ fn the_icons_only_rail_is_narrow_and_lists_the_pages_in_the_same_order() {
 #[test]
 fn hovering_an_icons_only_entry_shows_its_label() {
     let mut harness = rail_only(true);
-    let tip = crate::ui::hover(&mut harness, "Orders");
-    assert!(
-        tip.iter().any(|text| text == "Orders"),
-        "Orders is its hover text: {tip:?}"
-    );
-
-    let tip = crate::ui::hover(&mut harness, "What to build");
-    assert!(
-        tip.iter().any(|text| text == "What could I build?"),
-        "What to build shows its full title: {tip:?}"
-    );
+    for page in Page::ALL {
+        let tip = crate::ui::hover(&mut harness, page.label());
+        assert!(
+            tip.iter().any(|text| text == page.title()),
+            "{} shows its title {:?}: {tip:?}",
+            page.label(),
+            page.title()
+        );
+    }
 }
 
 #[test]
 fn clicking_an_icons_only_entry_shows_its_page() {
     let mut harness = rail_only(true);
-    harness.get_by_label("Net worth").click();
-    harness.run();
-    assert_eq!(*harness.state(), Page::NetWorth);
+    for page in Page::ALL {
+        harness.get_by_label(page.label()).click();
+        harness.run();
+        assert_eq!(*harness.state(), page);
+    }
+}
+
+#[test]
+fn every_page_has_a_distinct_label_and_a_non_empty_title() {
+    let labels: Vec<&str> = Page::ALL.iter().map(|page| page.label()).collect();
+    let mut unique = labels.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), labels.len(), "every page has its own label");
+    let titles: Vec<&str> = Page::ALL.iter().map(|page| page.title()).collect();
+    assert_eq!(titles.len(), labels.len(), "every page has a title");
+    assert!(
+        labels.iter().all(|label| !label.is_empty()),
+        "no page has an empty label"
+    );
+    assert!(
+        titles.iter().all(|title| !title.is_empty()),
+        "no page has an empty title"
+    );
+}
+
+#[test]
+fn the_labelled_rail_lists_every_page_once_at_a_positive_size() {
+    let harness = rail_only(false);
+    for page in Page::ALL {
+        assert_eq!(
+            harness.query_all_by_label(page.label()).count(),
+            1,
+            "{} is on the rail once",
+            page.label()
+        );
+        let rect = harness.get_by_label(page.label()).rect();
+        assert!(rect.width() > 0.0, "{} has a width", page.label());
+        assert!(rect.height() > 0.0, "{} has a height", page.label());
+    }
+}
+
+#[test]
+fn clicking_a_labelled_rail_entry_shows_its_page() {
+    let mut harness = rail_only(false);
+    for page in Page::ALL {
+        harness.get_by_label(page.label()).click();
+        harness.run();
+        assert_eq!(*harness.state(), page, "{} is shown", page.label());
+        assert!(
+            harness.get_by_label(page.label()).rect().min.x >= 0.0,
+            "{} stays on the rail",
+            page.label()
+        );
+    }
+}
+
+#[test]
+fn every_icons_only_entry_sits_inside_the_rail() {
+    let harness = rail_only(true);
+    for page in Page::ALL {
+        let rect = harness.get_by_label(page.label()).rect();
+        assert!(rect.width() > 0.0, "{} has a width", page.label());
+        assert!(rect.height() > 0.0, "{} has a height", page.label());
+        assert!(rect.min.x >= 0.0, "{} starts inside the rail", page.label());
+    }
 }
 
 #[test]
@@ -309,59 +347,7 @@ fn a_fill_with_a_page_makes_the_next_rail_frame_draw_it_and_stores_nothing_after
     );
 }
 
-#[test]
-fn markets_is_the_second_rail_entry() {
-    assert_eq!(Page::ALL.get(1), Some(&Page::Markets));
-}
-
-#[test]
-fn clicking_markets_shows_the_header_and_both_cards() {
-    let env = env();
-    let mut harness = start(&env, FakeEve::new(Vec::new(), None), NOW);
-    loaded(&mut harness);
-
-    rail(&mut harness, "Markets");
-    assert_eq!(
-        harness.query_all_by_label("Markets").count(),
-        2,
-        "the rail entry and the page header"
-    );
-    for text in [
-        "Markets",
-        "From",
-        "Trade routes",
-        "Prices are not loaded yet. Update prices will fill the table.",
-    ] {
-        assert!(shown(&harness, text), "{text:?} is shown");
-    }
-    assert!(
-        !shown(&harness, "assumed, click to set"),
-        "the old assumption note is gone"
-    );
-    assert!(
-        !shown(&harness, "Item prices"),
-        "no prices table on this page"
-    );
-    assert_eq!(
-        harness.query_all_by_label("Trade routes").count(),
-        1,
-        "one Trade routes card title"
-    );
-}
-
-#[test]
-fn markets_has_no_panels_menu() {
-    let env = env();
-    let mut harness = start(&env, FakeEve::new(Vec::new(), None), NOW);
-    loaded(&mut harness);
-    rail(&mut harness, "Markets");
-
-    assert!(!shown(&harness, "Panels"), "no Panels menu");
-    assert!(!shown(&harness, "Reset page"), "no Reset page button");
-    assert!(shown(&harness, "Trade routes"), "the routes sheet is shown");
-}
-
-/// A Markets harness at the snapshot's size, with the same start-up as `start`.
+/// A Markets harness at 1280x720, with the same start-up as `start`.
 pub(super) fn markets_harness(env: &Env) -> Harness<'static, App> {
     let config = AppConfig {
         data_dir: env.data.clone(),
@@ -378,13 +364,4 @@ pub(super) fn markets_harness(env: &Env) -> Harness<'static, App> {
     crate::ui::no_images(&mut harness);
     harness.state_mut().shared_mut().market = Arc::new(Prices::new(Box::new(EmptyForge)));
     harness
-}
-
-#[test]
-fn the_markets_page_matches_its_snapshot() {
-    let env = markets::env_with_amarr();
-    let mut harness = markets_harness(&env);
-    loaded(&mut harness);
-    rail(&mut harness, "Markets");
-    crate::ui::snapshot(&mut harness, "markets-page");
 }

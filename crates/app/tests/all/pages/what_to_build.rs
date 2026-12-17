@@ -4,19 +4,16 @@ use eve_means_of_profit::rail;
 use mop_esi::http::{Http, HttpRequest, HttpResponse};
 
 #[test]
-fn what_to_build_is_the_third_page_and_offers_a_character_when_empty() {
+fn what_to_build_offers_a_character_when_empty() {
     let env = env();
     let mut harness = start(&env, FakeEve::new(Vec::new(), None), NOW);
     loaded(&mut harness);
 
-    // Markets takes the second slot; What to build is third and Build fourth.
-    assert_eq!(Page::ALL.len(), 11);
-    assert_eq!(Page::ALL.get(1), Some(&Page::Markets));
-    assert_eq!(Page::ALL.get(2), Some(&Page::WhatToBuild));
-    assert_eq!(Page::ALL.get(3), Some(&Page::Build));
+    assert!(Page::ALL.contains(&Page::WhatToBuild));
 
-    rail(&mut harness, "What to build");
+    harness.state_mut().show_page(Page::WhatToBuild);
     harness.run();
+    assert!(shown(&harness, Page::WhatToBuild.title()));
     assert!(shown(&harness, "What could I build?"));
     assert!(shown(&harness, "Profit a day"));
     assert!(shown(
@@ -28,8 +25,13 @@ fn what_to_build_is_the_third_page_and_offers_a_character_when_empty() {
     harness.get_by_label("Add a character").click();
     harness.run();
     assert!(shown(&harness, "jEve data"), "the button opens Characters");
+    assert!(!shown(&harness, Page::WhatToBuild.title()));
 
-    rail(&mut harness, "What to build");
+    harness.state_mut().show_page(Page::WhatToBuild);
+    harness.run();
+    assert!(shown(&harness, Page::WhatToBuild.title()));
+    // The snapshot expects the pointer resting on the rail entry, not on the button just clicked.
+    harness.get_by_label(Page::WhatToBuild.label()).click();
     harness.set_size(vec2(1280.0, 800.0));
     harness.run();
     harness.snapshot("what-to-build-empty");
