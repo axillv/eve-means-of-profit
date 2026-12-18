@@ -63,9 +63,12 @@ fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
         eve: Box::new(LiveEve::open(data_dir)?),
         market: Box::new(mop_market::http::UreqHttp::new()),
     };
+    let icon = window_icon()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("EVE Means of Profit")
+            .with_icon(icon)
+            .with_app_id("eve-means-of-profit")
             .with_min_inner_size([1024.0, 640.0])
             .with_inner_size([1280.0, 800.0]),
         ..Default::default()
@@ -88,6 +91,21 @@ fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
         start_program(&start)?;
     }
     Ok(())
+}
+
+/// The window icon shown in the title bar and taskbar, decoded from the bundled PNG.
+fn window_icon() -> Result<egui::IconData, image::ImageError> {
+    let image = image::load_from_memory_with_format(
+        include_bytes!("../assets/icon-256.png"),
+        image::ImageFormat::Png,
+    )?
+    .to_rgba8();
+    let (width, height) = image.dimensions();
+    Ok(egui::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    })
 }
 
 /// The line every start writes into its log: the app, its version, then the system it runs on.
@@ -131,7 +149,7 @@ fn system_clock() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{failure_text, start_line};
+    use super::{failure_text, start_line, window_icon};
 
     #[test]
     fn start_line_names_the_version_the_os_and_the_arch() {
@@ -139,6 +157,20 @@ mod tests {
             start_line("0.1.0", "linux", "x86_64"),
             "EVE Means of Profit 0.1.0 started on linux x86_64"
         );
+    }
+
+    #[test]
+    fn window_icon_is_256_with_transparent_corner_and_opaque_center() {
+        let icon = match window_icon() {
+            Ok(icon) => icon,
+            Err(error) => panic!("icon did not decode: {error}"),
+        };
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        let alpha = |x: usize, y: usize| icon.rgba[(y * 256 + x) * 4 + 3];
+        assert_eq!(alpha(2, 2), 0);
+        assert_eq!(alpha(128, 128), 255);
     }
 
     #[test]
