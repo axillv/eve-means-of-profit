@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.svg" width="320" alt="EVE Means of Profit"></p>
+
 # eve-means-of-profit
 
 A desktop tool for EVE Online traders and industrialists: prices, hauling, build planning. Written in Rust with egui.
