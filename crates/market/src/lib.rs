@@ -9,3 +9,4 @@ pub mod fuzzwork;
 pub mod history;
 pub mod http;
 pub mod plex;
+pub mod structure;
