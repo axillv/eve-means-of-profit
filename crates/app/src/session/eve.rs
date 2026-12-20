@@ -7,13 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mop_core::industry::TypeId;
 use mop_core::stock::CharacterId;
 use mop_esi::auth::{Auth, CLIENT_ID, LoginStart, SCOPES};
 use mop_esi::callback;
 use mop_esi::character_data::{self, CharacterData, Kind, Refreshed};
 use mop_esi::characters::Character;
 use mop_esi::error::EsiError;
-use mop_esi::http::UreqHttp;
+use mop_esi::http::{Http, UreqHttp};
 use mop_esi::industry::{self, IndustryData, IndustryKind};
 use mop_esi::layer::Layer;
 use mop_esi::places::{self, NamingReport, StructureNames};
@@ -22,9 +23,12 @@ use mop_esi::secrets::{fallback_warning, open_secrets};
 use mop_esi::skills::{self, CharacterSkills, NpcStanding};
 use mop_esi::wallet::{self, JournalEntry, WalletTransaction};
 use mop_jeve::profiles_dir;
+use serde_json::json;
 
 /// How long the browser has to answer a login.
 const LOGIN_WAIT: Duration = Duration::from_secs(300);
+/// The ESI route that opens the market details window for an item.
+const MARKET_DETAILS_PATH: &str = "/ui/openwindow/marketdetails/";
 /// The text the login button shows when this build has no EVE client id.
 pub(crate) const NO_CLIENT_ID: &str = "This build has no EVE login yet.";
 
@@ -92,6 +96,16 @@ pub trait EveAccess: Send {
         now: i64,
     ) -> Result<Refreshed, EsiError> {
         Ok(Refreshed::NotYet { until: now })
+    }
+    /// Asks EVE to open the market details window for `type_id` as `character_id`. The default
+    /// holds no login, so no character can be asked.
+    fn open_market(
+        &mut self,
+        character_id: u64,
+        _type_id: TypeId,
+        _now: i64,
+    ) -> Result<(), EsiError> {
+        Err(EsiError::UnknownCharacter(character_id))
     }
     /// Reads one character's fee skills and standings with one token. Quick; call it on the
     /// worker. The default holds no login, so no character can be read.
@@ -200,6 +214,22 @@ impl EveAccess for LiveEve {
         self.auth.finish_login(&start, code, now)
     }
 
+    fn open_market(
+        &mut self,
+        character_id: u64,
+        type_id: TypeId,
+        now: i64,
+    ) -> Result<(), EsiError> {
+        open_market_with(
+            &mut self.auth,
+            &self.esi_dir,
+            &self.http,
+            character_id,
+            type_id,
+            now,
+        )
+    }
+
     fn refresh_all(
         &mut self,
         data: &mut CharacterData,
@@ -295,6 +325,25 @@ impl EveAccess for LiveEve {
     }
 }
 
+/// Opens the market details window as `character_id` through the shared ESI layer.
+fn open_market_with(
+    auth: &mut Auth,
+    esi_dir: &Path,
+    http: &dyn Http,
+    character_id: u64,
+    type_id: TypeId,
+    now: i64,
+) -> Result<(), EsiError> {
+    let token = auth.access_token(character_id, now)?;
+    let mut layer = Layer::open(esi_dir, http)?;
+    let group = format!("{character_id}/ui");
+    let path = format!("{MARKET_DETAILS_PATH}?type_id={type_id}");
+    match layer.post_json(now, &path, Some(&token), &group, &json!({})) {
+        Ok(_) | Err(EsiError::Unexpected { status: 204, .. }) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Saves the `kind` just fetched into `data` to the industry file in `dir`. Only that kind is
 /// merged into what is on disk, so a job that started earlier with an older copy of the other
 /// kind cannot write that copy back over a newer file. A saved file that cannot be read is
@@ -362,5 +411,191 @@ impl EveAccess for NoEve {
 
     fn jeve_folder(&self) -> Option<PathBuf> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+    use mop_esi::auth::TOKEN_URL;
+    use mop_esi::http::{Http, HttpRequest, HttpResponse, Method};
+    use mop_esi::secrets::{FileStore, Secrets};
+
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+    const ONE: u64 = 90_000_001;
+    const TWO: u64 = 90_000_002;
+
+    fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Answers token refreshes with an access token named after the refresh token's character.
+    struct AuthFake;
+
+    impl Http for AuthFake {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            if request.method != Method::Post || request.url != TOKEN_URL {
+                return Err(EsiError::Network("unexpected auth request".to_owned()));
+            }
+            let body = String::from_utf8_lossy(request.body.as_deref().unwrap_or_default());
+            let Some(refresh) = body
+                .split('&')
+                .find_map(|field| field.strip_prefix("refresh_token="))
+            else {
+                return Err(EsiError::Network("missing refresh token".to_owned()));
+            };
+            let id = refresh.strip_prefix("refresh-").unwrap_or(refresh);
+            let reply = json!({
+                "access_token": format!("access-{id}"),
+                "expires_in": 3600,
+                "refresh_token": format!("refresh-{id}"),
+            });
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&reply)
+                    .map_err(|error| EsiError::Network(error.to_string()))?,
+            })
+        }
+    }
+
+    fn open_auth(dir: &Path) -> Auth {
+        let characters = json!({
+            "version": 1,
+            "characters": [
+                {"id": ONE, "name": "One", "scopes": ["esi-ui.open_window.v1"], "added_at": 1, "login": "ok"},
+                {"id": TWO, "name": "Two", "scopes": ["esi-ui.open_window.v1"], "added_at": 1, "login": "ok"},
+            ],
+        });
+        let tokens = json!({
+            "version": 1,
+            "tokens": {
+                "90000001": "refresh-90000001",
+                "90000002": "refresh-90000002",
+            },
+        });
+        fs::write(dir.join("characters.json"), characters.to_string()).expect("characters");
+        fs::write(dir.join("tokens.json"), tokens.to_string()).expect("tokens");
+        Auth::open(
+            dir,
+            Box::new(AuthFake),
+            Secrets {
+                store: Box::new(FileStore::new(dir)),
+                fallback: None,
+            },
+            CLIENT_ID,
+        )
+        .expect("auth")
+    }
+
+    /// Records every ESI request and answers each with one canned status.
+    struct FakeHttp {
+        status: u16,
+        calls: Arc<Mutex<Vec<HttpRequest>>>,
+    }
+
+    impl FakeHttp {
+        fn replying(status: u16) -> Self {
+            Self {
+                status,
+                calls: Arc::default(),
+            }
+        }
+
+        fn calls(&self) -> Vec<HttpRequest> {
+            locked(&self.calls).clone()
+        }
+    }
+
+    impl Http for FakeHttp {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            locked(&self.calls).push(request.clone());
+            Ok(HttpResponse {
+                status: self.status,
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn no_eve_has_no_character_to_open_the_market_for() {
+        let mut eve = NoEve;
+
+        let result = eve.open_market(ONE, 34, NOW);
+
+        assert!(matches!(
+            result,
+            Err(EsiError::UnknownCharacter(id)) if id == ONE
+        ));
+    }
+
+    #[test]
+    fn opening_the_market_posts_the_type_in_the_query_with_an_empty_object() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying(204);
+
+        open_market_with(&mut auth, dir.path(), &http, ONE, 34, NOW).expect("open");
+
+        let calls = http.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].method, Method::Post);
+        assert_eq!(
+            calls[0].url,
+            "https://esi.evetech.net/ui/openwindow/marketdetails/?type_id=34"
+        );
+        assert_eq!(calls[0].body.as_deref(), Some(&b"{}"[..]));
+    }
+
+    #[test]
+    fn opening_the_market_uses_the_chosen_characters_token() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying(204);
+
+        open_market_with(&mut auth, dir.path(), &http, TWO, 34, NOW).expect("open");
+
+        let calls = http.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            calls[0]
+                .headers
+                .iter()
+                .any(|(name, value)| name == "Authorization" && value == "Bearer access-90000002")
+        );
+        assert!(
+            !calls[0]
+                .headers
+                .iter()
+                .any(|(_, value)| value == "Bearer access-90000001")
+        );
+    }
+
+    #[test]
+    fn a_forbidden_market_open_returns_the_route_without_the_query() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying(403);
+
+        let result = open_market_with(&mut auth, dir.path(), &http, ONE, 34, NOW);
+
+        assert!(matches!(
+            result,
+            Err(EsiError::Forbidden { route }) if route == "/ui/openwindow/marketdetails/"
+        ));
+        assert_eq!(http.calls().len(), 1);
+    }
+
+    #[test]
+    fn a_no_content_answer_means_the_market_window_opened() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying(204);
+
+        open_market_with(&mut auth, dir.path(), &http, ONE, 34, NOW).expect("opened");
     }
 }
