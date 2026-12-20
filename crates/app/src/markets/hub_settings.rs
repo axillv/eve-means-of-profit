@@ -1,10 +1,8 @@
 //! The `Hub settings` window: edits one saved hub or creates a new one.
 
 use std::collections::BTreeSet;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
 
-use egui::{Context, Key, Modifiers, TextEdit, Ui, WidgetInfo, WidgetType, Window};
+use egui::{Key, Modifiers, TextEdit, Ui, WidgetInfo, WidgetType, Window};
 use mop_core::money::{Money, Rate};
 use mop_core::stock::CharacterId;
 use mop_esi::places::FIRST_STRUCTURE_ID;
@@ -14,11 +12,11 @@ use mop_store::plans::SellMode;
 
 use super::books::{broker_rate, sales_rate};
 use super::buy_style;
+use super::place::PlaceSearch;
 use crate::Shared;
 use crate::kit::cards::{form_card, form_row};
 use crate::kit::tabs::view_tabs;
-use crate::kit::{ButtonKind, add_button, add_small_button};
-use crate::session::{EveAccess, lock_eve};
+use crate::kit::{ButtonKind, add_button};
 use crate::status::Notice;
 use crate::theme::{Style, space, width};
 
@@ -30,29 +28,20 @@ pub enum Outcome {
     Deleted(i64),
 }
 
-/// The hub settings window and any structure search it is waiting for.
+/// The hub settings window.
 #[derive(Default)]
 pub struct HubSettings {
     editor: Option<Editor>,
-    search: Option<Search>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Side {
-    From,
-    To,
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Place {
     id: i64,
     name: String,
-    query: String,
-    asked: String,
-    structures: Vec<(i64, String)>,
+    search: PlaceSearch,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Editor {
     base: Hub,
     name: String,
@@ -73,12 +62,6 @@ struct Editor {
     error: Option<String>,
 }
 
-struct Search {
-    receiver: Receiver<Result<Vec<(i64, String)>, String>>,
-    side: Side,
-    query: String,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ButtonAction {
     None,
@@ -97,7 +80,6 @@ impl HubSettings {
     /// `hub.id == 0` creates a new hub on save; any other id edits that hub. An empty `characters`
     /// set means all.
     pub fn open(&mut self, hub: Hub, characters: &BTreeSet<CharacterId>, cx: &Shared) {
-        self.search = None;
         let sde = cx.sde.as_ref();
         let from_name = cx.session.place_label(hub.from_station, sde);
         let to_name = cx.session.place_label(hub.to_station, sde);
@@ -106,16 +88,12 @@ impl HubSettings {
             from: Place {
                 id: hub.from_station,
                 name: from_name,
-                query: String::new(),
-                asked: String::new(),
-                structures: Vec::new(),
+                search: PlaceSearch::default(),
             },
             to: Place {
                 id: hub.to_station,
                 name: to_name,
-                query: String::new(),
-                asked: String::new(),
-                structures: Vec::new(),
+                search: PlaceSearch::default(),
             },
             buy_style: hub.buy_style,
             sell_style: hub.sell_style,
@@ -147,19 +125,15 @@ impl HubSettings {
     /// Drops the editor and any running search.
     pub fn close(&mut self) {
         self.editor = None;
-        self.search = None;
     }
 
     pub fn show(&mut self, ui: &mut Ui, cx: &mut Shared) -> Outcome {
-        let Self { editor, search } = self;
+        let editor = &mut self.editor;
         if editor.is_none() {
-            *search = None;
             return Outcome::None;
         }
-        drain_search(search, editor, cx, ui.ctx());
         if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
             *editor = None;
-            *search = None;
             return Outcome::None;
         }
         let title = if editor.as_ref().is_some_and(|ed| ed.base.id == 0) {
@@ -178,18 +152,17 @@ impl HubSettings {
                     let Some(ed) = editor.as_mut() else {
                         return;
                     };
-                    draw_cards(ui, cx, ed, search);
+                    draw_cards(ui, cx, ed);
                     action = draw_buttons(ui, cx.style, ed);
                 });
             });
         if !open || action == ButtonAction::Cancel {
             *editor = None;
-            *search = None;
             return Outcome::None;
         }
         match action {
             ButtonAction::None | ButtonAction::Cancel => Outcome::None,
-            ButtonAction::Save => save_clicked(editor, search, cx),
+            ButtonAction::Save => save_clicked(editor, cx),
             ButtonAction::StartDelete => {
                 if let Some(ed) = editor.as_mut() {
                     ed.confirm_delete = true;
@@ -202,16 +175,7 @@ impl HubSettings {
                 }
                 Outcome::None
             }
-            ButtonAction::ConfirmDelete => delete_clicked(editor, search, cx),
-        }
-    }
-}
-
-impl Editor {
-    fn place_mut(&mut self, side: Side) -> &mut Place {
-        match side {
-            Side::From => &mut self.from,
-            Side::To => &mut self.to,
+            ButtonAction::ConfirmDelete => delete_clicked(editor, cx),
         }
     }
 }
@@ -224,104 +188,8 @@ fn money_text(amount: Money) -> String {
     }
 }
 
-fn drain_search(
-    search: &mut Option<Search>,
-    editor: &mut Option<Editor>,
-    cx: &mut Shared,
-    ctx: &Context,
-) {
-    let Some(current) = search.take() else {
-        return;
-    };
-    match current.receiver.try_recv() {
-        Ok(result) => {
-            if let Some(ed) = editor.as_mut() {
-                let place = ed.place_mut(current.side);
-                if place.asked == current.query && place.query.trim() == current.query {
-                    match result {
-                        Ok(structures) => place.structures = structures,
-                        Err(error) => cx.notices.push(Notice::error(format!(
-                            "Could not search structures: {error}"
-                        ))),
-                    }
-                }
-            }
-        }
-        Err(TryRecvError::Empty) => {
-            ctx.request_repaint();
-            *search = Some(current);
-        }
-        Err(TryRecvError::Disconnected) => {
-            cx.notices.push(Notice::error(
-                "The background worker has stopped. Restart the app.",
-            ));
-        }
-    }
-}
-
-fn search_structures(
-    eve: &Arc<Mutex<Box<dyn EveAccess>>>,
-    character_id: u64,
-    query: &str,
-    now: i64,
-) -> Result<Vec<(i64, String)>, String> {
-    let mut login = lock_eve(eve);
-    let ids = login
-        .search_structures(character_id, query, now)
-        .map_err(|error| error.to_string())?;
-    let mut found = Vec::new();
-    for id in ids.into_iter().take(8) {
-        if let Ok(Some(info)) = login.structure_info(character_id, id, now) {
-            found.push((id, info.name));
-        }
-    }
-    Ok(found)
-}
-
-fn request_structures(
-    side: Side,
-    place: &mut Place,
-    search: &mut Option<Search>,
-    cx: &mut Shared,
-    ctx: &Context,
-) {
-    if search.is_some() {
-        return;
-    }
-    let query = place.query.trim().to_owned();
-    if query.chars().count() < 3 || query == place.asked {
-        return;
-    }
-    let Some(character) = cx.session.characters().first() else {
-        return;
-    };
-    let character_id = character.id;
-    place.asked = query.clone();
-    place.structures.clear();
-    let eve = cx.session.eve();
-    let now = (cx.clock)();
-    let (tx, receiver) = mpsc::channel();
-    let text = query.clone();
-    let job = Box::new(move || {
-        let result = search_structures(&eve, character_id, &text, now);
-        drop(tx.send(result));
-    });
-    if cx.worker.run(job) {
-        *search = Some(Search {
-            receiver,
-            side,
-            query,
-        });
-    } else {
-        cx.notices.push(Notice::error(
-            "The background worker has stopped. Restart the app.",
-        ));
-    }
-    ctx.request_repaint();
-}
-
-fn draw_cards(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor, search: &mut Option<Search>) {
-    hub_card(ui, cx, ed, search);
+fn draw_cards(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
+    hub_card(ui, cx, ed);
     ui.add_space(space::M);
     buying_card(ui, &cx.style, ed);
     ui.add_space(space::M);
@@ -341,65 +209,26 @@ fn text_field(ui: &mut Ui, text: &mut String, label: &str) {
     });
 }
 
-fn place_row(
-    ui: &mut Ui,
-    style: &Style,
-    cx: &mut Shared,
-    search: &mut Option<Search>,
-    place: &mut Place,
-    side: Side,
-    label: &str,
-) {
+fn place_row(ui: &mut Ui, style: &Style, cx: &mut Shared, place: &mut Place, label: &str) {
     form_row(ui, style, label, |ui| {
         ui.label(place.name.as_str());
         ui.add_space(space::S);
-        text_field(ui, &mut place.query, label);
+        place.search.field(ui, label);
     });
-    if place.query.trim().is_empty() {
-        return;
-    }
-    let query = place.query.trim();
-    let mut matches: Vec<(i64, String)> = Vec::new();
-    if let Some(sde) = cx.sde.as_ref()
-        && let Ok(stations) = sde.search_stations(query, 8)
-    {
-        matches.extend(stations);
-    }
-    let known: BTreeSet<i64> = matches.iter().map(|(id, _)| *id).collect();
-    matches.extend(
-        place
-            .structures
-            .iter()
-            .filter(|(id, _)| !known.contains(id))
-            .cloned(),
-    );
-    let mut picked = None;
-    if !matches.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            for (id, name) in &matches {
-                if add_small_button(ui, style, name.as_str(), ButtonKind::Plain).clicked() {
-                    picked = Some((*id, name.clone()));
-                }
-            }
-        });
-    }
-    if let Some((id, name)) = picked {
+    if let Some((id, name)) = place.search.results(ui, cx) {
         place.id = id;
         place.name = name;
-        place.query.clear();
-        place.structures.clear();
     }
-    request_structures(side, place, search, cx, ui.ctx());
 }
 
-fn hub_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor, search: &mut Option<Search>) {
+fn hub_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
     let style = cx.style;
     form_card(ui, &style, "Hub", |ui| {
         form_row(ui, &style, "Name", |ui| {
             text_field(ui, &mut ed.name, "Name");
         });
-        place_row(ui, &style, cx, search, &mut ed.from, Side::From, "From");
-        place_row(ui, &style, cx, search, &mut ed.to, Side::To, "To");
+        place_row(ui, &style, cx, &mut ed.from, "From");
+        place_row(ui, &style, cx, &mut ed.to, "To");
         let characters: Vec<(CharacterId, String)> = cx
             .session
             .characters()
@@ -705,11 +534,7 @@ fn keep_structure_names(cx: &mut Shared, places: &[(i64, String)], now: i64) {
     }
 }
 
-fn save_clicked(
-    editor: &mut Option<Editor>,
-    search: &mut Option<Search>,
-    cx: &mut Shared,
-) -> Outcome {
+fn save_clicked(editor: &mut Option<Editor>, cx: &mut Shared) -> Outcome {
     let Some(ed) = editor.as_mut() else {
         return Outcome::None;
     };
@@ -729,7 +554,6 @@ fn save_clicked(
             ];
             keep_structure_names(cx, &places, now);
             *editor = None;
-            *search = None;
             Outcome::Saved(id)
         }
         Err(error) => {
@@ -739,11 +563,7 @@ fn save_clicked(
     }
 }
 
-fn delete_clicked(
-    editor: &mut Option<Editor>,
-    search: &mut Option<Search>,
-    cx: &mut Shared,
-) -> Outcome {
+fn delete_clicked(editor: &mut Option<Editor>, cx: &mut Shared) -> Outcome {
     let Some(ed) = editor.as_mut() else {
         return Outcome::None;
     };
@@ -751,7 +571,6 @@ fn delete_clicked(
     match cx.store.delete_hub(id) {
         Ok(()) => {
             *editor = None;
-            *search = None;
             Outcome::Deleted(id)
         }
         Err(error) => {
@@ -768,14 +587,14 @@ mod tests {
     use std::collections::BTreeSet;
     use std::io::Write;
     use std::ops::ControlFlow;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
-    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use egui::accesskit::Role;
-    use egui::{Key, Modifiers, vec2};
+    use egui::{Key, Modifiers, pos2, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
     use mop_core::money::{Money, Rate};
@@ -787,16 +606,18 @@ mod tests {
     use mop_esi::places::{NamingReport, StructureNames};
     use mop_market::error::MarketError;
     use mop_market::fuzzwork::{BytesHttp, BytesResponse};
-    use mop_sde::{Fetch, FetchError};
+    use mop_sde::{Fetch, FetchError, Sde};
     use mop_store::hubs::{BuyStyle, Hub, PriceMode, RateMode};
     use mop_store::plans::SellMode;
     use mop_store::{Density, Store, StoreError};
+    use rusqlite::{Connection, params};
     use tempfile::TempDir;
 
     use super::{Editor, HubSettings, Outcome, build};
     use crate::Shared;
     use crate::build::prices::Prices;
     use crate::claims::ClaimsState;
+    use crate::markets::place::{PlaceSearch, place_chip};
     use crate::selection::Selection;
     use crate::session::eve::StructureInfo;
     use crate::session::{EveAccess, NoEve, PendingLogin, Session};
@@ -808,6 +629,9 @@ mod tests {
     const STRUCT_B: i64 = 1_028_858_195_913;
     const STATION: i64 = 60_003_760;
     const STRUCT_NAME: &str = "Jita Trade Fort";
+    const AMARR_STATION: i64 = 60_008_494;
+    const AMARR_NAME: &str = "Amarr VIII (FromOris) - Emperor Family Academy";
+    const JITA_STATION_NAME: &str = "Jita IV - Moon 4 - Caldari Navy Assembly Plant";
 
     struct NoFetch;
 
@@ -843,6 +667,10 @@ mod tests {
         ids: Vec<i64>,
         searches: Arc<Mutex<Vec<(u64, String)>>>,
         infos: Arc<Mutex<Vec<(u64, i64)>>>,
+        query_ids: Arc<Mutex<Vec<(String, i64)>>>,
+        names: Arc<Mutex<Vec<(i64, String)>>>,
+        hold: Arc<Mutex<Option<String>>>,
+        release: Arc<(Mutex<bool>, Condvar)>,
     }
 
     struct FakeEve {
@@ -855,6 +683,10 @@ mod tests {
                 ids,
                 searches: Arc::default(),
                 infos: Arc::default(),
+                query_ids: Arc::default(),
+                names: Arc::default(),
+                hold: Arc::default(),
+                release: Arc::new((Mutex::new(false), Condvar::new())),
             };
             (
                 Self {
@@ -897,6 +729,24 @@ mod tests {
             _now: i64,
         ) -> Result<Vec<i64>, EsiError> {
             locked(&self.state.searches).push((character_id, text.to_owned()));
+            let hold = locked(&self.state.hold).clone();
+            if hold.as_deref() == Some(text) {
+                let (open, changed) = &*self.state.release;
+                let mut released = locked(open);
+                while !*released {
+                    released = changed
+                        .wait(released)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+            let ids: Vec<i64> = locked(&self.state.query_ids)
+                .iter()
+                .filter(|(query, _)| query == text)
+                .map(|(_, id)| *id)
+                .collect();
+            if !ids.is_empty() {
+                return Ok(ids);
+            }
             Ok(self.state.ids.clone())
         }
 
@@ -907,6 +757,17 @@ mod tests {
             _now: i64,
         ) -> Result<Option<StructureInfo>, EsiError> {
             locked(&self.state.infos).push((character_id, structure_id));
+            let name = locked(&self.state.names)
+                .iter()
+                .find(|(id, _)| *id == structure_id)
+                .map(|(_, name)| name.clone());
+            if let Some(name) = name {
+                return Ok(Some(StructureInfo {
+                    name,
+                    system_id: 30_000_142,
+                    type_id: None,
+                }));
+            }
             if self.state.ids.first() == Some(&structure_id) {
                 Ok(Some(StructureInfo {
                     name: STRUCT_NAME.to_owned(),
@@ -1029,7 +890,7 @@ mod tests {
     fn valid_editor(shared: &Shared) -> Editor {
         let mut settings = HubSettings::default();
         settings.open(full_hub(), &BTreeSet::new(), shared);
-        settings.editor.clone().expect("an editor")
+        settings.editor.take().expect("an editor")
     }
 
     struct Bench {
@@ -1141,38 +1002,37 @@ mod tests {
     fn each_refused_setting_names_what_is_wrong() {
         let dir = TempDir::new().expect("a temporary directory");
         let shared = shared(&dir);
-        let base = valid_editor(&shared);
-        let mut ed = base.clone();
+        let mut ed = valid_editor(&shared);
         ed.name = "   ".to_owned();
         assert_eq!(build(&ed).unwrap_err(), "Give the hub a name.");
-        let mut ed = base.clone();
+        let mut ed = valid_editor(&shared);
         ed.to.id = ed.from.id;
         assert_eq!(build(&ed).unwrap_err(), "From and To are the same place.");
-        let mut ed = base.clone();
+        let mut ed = valid_editor(&shared);
         ed.fill_days = "0".to_owned();
         assert_eq!(build(&ed).unwrap_err(), "Days to fill must be 1 to 365.");
-        let mut ed = base.clone();
+        let mut ed = valid_editor(&shared);
         ed.buy_fee = "50.01".to_owned();
         assert_eq!(build(&ed).unwrap_err(), "The broker fee must be 0 to 50%.");
-        let mut ed = base.clone();
+        let mut ed = valid_editor(&shared);
         ed.stock_days = "0".to_owned();
         assert_eq!(build(&ed).unwrap_err(), "Stock days must be at least 1.");
-        let mut ed = base.clone();
+        let mut ed = valid_editor(&shared);
         ed.max_per_item = "0".to_owned();
         assert_eq!(
             build(&ed).unwrap_err(),
             "Max per item must be more than 0 ISK."
         );
-        let mut ed = base.clone();
+        let mut ed = valid_editor(&shared);
         ed.min_sold_per_day = "1.5".to_owned();
         assert_eq!(
             build(&ed).unwrap_err(),
             "Min sold/day must be a whole number."
         );
-        let mut ed = base.clone();
+        let mut ed = valid_editor(&shared);
         ed.top_n = "0".to_owned();
         assert_eq!(build(&ed).unwrap_err(), "Items to check must be 1 to 500.");
-        let mut ed = base;
+        let mut ed = valid_editor(&shared);
         ed.all = false;
         ed.picked.clear();
         assert_eq!(build(&ed).unwrap_err(), "Pick at least one character.");
@@ -1424,8 +1284,8 @@ mod tests {
             let ed = harness.state().settings.editor.as_ref().expect("an editor");
             assert_eq!(ed.from.id, STRUCT_A);
             assert_eq!(ed.from.name, STRUCT_NAME);
-            assert!(ed.from.query.is_empty());
-            assert!(ed.from.structures.is_empty());
+            assert!(ed.from.search.query.is_empty());
+            assert!(ed.from.search.structures.is_empty());
         }
         click(&mut harness, "Save");
         assert_eq!(harness.state().outcomes, vec![Outcome::Saved(id)]);
@@ -1450,7 +1310,6 @@ mod tests {
             let state = harness.state();
             assert!(!state.settings.is_open());
             assert!(state.settings.editor.is_none());
-            assert!(state.settings.search.is_none());
         }
         assert_eq!(harness.state_mut().cx.store.hub(id).expect("the hub"), hub);
         {
@@ -1464,9 +1323,274 @@ mod tests {
             let state = harness.state();
             assert!(!state.settings.is_open());
             assert!(state.settings.editor.is_none());
-            assert!(state.settings.search.is_none());
             assert!(state.outcomes.is_empty());
         }
         assert_eq!(harness.state_mut().cx.store.hub(id).expect("the hub"), hub);
+    }
+
+    fn amarr_sde(dir: &TempDir) -> Sde {
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../sde/tests/fixtures/sde-3607705");
+        let db = dir.path().join("sde.sqlite");
+        mop_sde::import(&source, &db).expect("the fixture imports");
+        let conn = Connection::open(&db).expect("the game data opens");
+        conn.execute(
+            "INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, ?3)",
+            params![AMARR_STATION, AMARR_NAME, 30_002_187_i64],
+        )
+        .expect("the station is named");
+        drop(conn);
+        Sde::open(&db).expect("the fixture opens")
+    }
+
+    struct PlaceBench {
+        from: PlaceSearch,
+        to: PlaceSearch,
+        cx: Shared,
+        picked_from: Vec<(i64, String)>,
+        picked_to: Vec<(i64, String)>,
+    }
+
+    fn place_harness(shared: Shared) -> Harness<'static, PlaceBench> {
+        let style = shared.style;
+        let ready = Rc::new(Cell::new(false));
+        let ready_out = Rc::clone(&ready);
+        let mut harness = Harness::builder()
+            .with_size(vec2(900.0, 700.0))
+            .build_ui_state(
+                move |ui, state: &mut PlaceBench| {
+                    style.apply(ui.ctx());
+                    if !ready_out.replace(true) {
+                        return;
+                    }
+                    ui.horizontal(|ui| {
+                        if let Some(pair) =
+                            place_chip(ui, &mut state.cx, "From", "Jita 4-4", &mut state.from)
+                        {
+                            state.picked_from.push(pair);
+                        }
+                        if let Some(pair) =
+                            place_chip(ui, &mut state.cx, "To", "Amarr VIII", &mut state.to)
+                        {
+                            state.picked_to.push(pair);
+                        }
+                    });
+                },
+                PlaceBench {
+                    from: PlaceSearch::default(),
+                    to: PlaceSearch::default(),
+                    cx: shared,
+                    picked_from: Vec::new(),
+                    picked_to: Vec::new(),
+                },
+            );
+        harness.run_steps(2);
+        harness
+    }
+
+    fn place_field<'h>(
+        harness: &'h Harness<'static, PlaceBench>,
+        label: &'h str,
+    ) -> egui_kittest::Node<'h> {
+        harness
+            .query_all_by_label(label)
+            .find(|node| node.accesskit_node().role() == Role::TextInput)
+            .unwrap_or_else(|| panic!("no place field captioned {label}"))
+    }
+
+    fn has_place_field(harness: &Harness<'static, PlaceBench>, label: &str) -> bool {
+        harness
+            .query_all_by_label(label)
+            .any(|node| node.accesskit_node().role() == Role::TextInput)
+    }
+
+    fn type_place(harness: &mut Harness<'static, PlaceBench>, label: &str, text: &str) {
+        {
+            let field = place_field(harness, label);
+            assert!(field.is_focused(), "the {label} field is focused");
+            field.type_text(text);
+        }
+        harness.run_steps(3);
+    }
+
+    fn wait_for<F>(harness: &mut Harness<'static, PlaceBench>, mut done: F, what: &str)
+    where
+        F: FnMut(&Harness<'static, PlaceBench>) -> bool,
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            harness.run_steps(1);
+            if done(harness) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_place_chip_lists_a_station_and_a_pick_clears_the_popup() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.sde = Some(amarr_sde(&dir));
+        let mut harness = place_harness(shared);
+        harness.get_by_label("From Jita 4-4").click();
+        harness.run_steps(2);
+        type_place(&mut harness, "From", "Amarr");
+        assert!(
+            harness.query_by_label(AMARR_NAME).is_some(),
+            "the Amarr station is listed"
+        );
+        harness.get_by_label(AMARR_NAME).click();
+        harness.run_steps(3);
+        assert_eq!(
+            harness.state().picked_from,
+            vec![(AMARR_STATION, AMARR_NAME.to_owned())]
+        );
+        assert!(harness.query_by_label(AMARR_NAME).is_none());
+        assert!(!has_place_field(&harness, "From"));
+        assert!(harness.state().from.query.is_empty());
+        assert!(harness.state().from.structures.is_empty());
+    }
+
+    #[test]
+    fn a_place_chip_lists_structures_after_stations_and_two_letters_ask_nothing() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let (eve, fake) = FakeEve::new(vec![STRUCT_A, STRUCT_B]);
+        let mut shared = shared_with(&dir, Box::new(eve), vec![character(9001, "Pilot")]);
+        shared.sde = Some(amarr_sde(&dir));
+        let mut harness = place_harness(shared);
+        harness.get_by_label("From Jita 4-4").click();
+        harness.run_steps(2);
+        {
+            let field = place_field(&harness, "From");
+            assert!(field.is_focused());
+            field.type_text("Ji");
+        }
+        harness.run_steps(4);
+        assert!(locked(&fake.searches).is_empty());
+        type_place(&mut harness, "From", "t");
+        wait_for(
+            &mut harness,
+            |harness| {
+                harness.query_by_label(JITA_STATION_NAME).is_some()
+                    && harness.query_by_label(STRUCT_NAME).is_some()
+            },
+            "the station and structure matches never appeared",
+        );
+        assert_eq!(
+            locked(&fake.searches).as_slice(),
+            [(9001, "Jit".to_owned())]
+        );
+        assert_eq!(locked(&fake.infos).len(), 2);
+        {
+            let station = harness.get_by_label(JITA_STATION_NAME).rect();
+            let structure = harness.get_by_label(STRUCT_NAME).rect();
+            assert!(
+                station.top() < structure.top()
+                    || ((station.top() - structure.top()).abs() < 0.5
+                        && station.left() < structure.left()),
+                "the structure is listed after the station"
+            );
+        }
+        harness.get_by_label(STRUCT_NAME).click();
+        harness.run_steps(3);
+        assert_eq!(
+            harness.state().picked_from,
+            vec![(STRUCT_A, STRUCT_NAME.to_owned())]
+        );
+        assert!(harness.state().from.query.is_empty());
+    }
+
+    #[test]
+    fn a_place_chip_closes_on_escape_outside_and_when_the_other_opens() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let shared = shared(&dir);
+        let mut harness = place_harness(shared);
+
+        harness.get_by_label("From Jita 4-4").click();
+        harness.run_steps(2);
+        type_place(&mut harness, "From", "Ama");
+        harness.key_press(Key::Escape);
+        harness.run_steps(2);
+        assert!(!has_place_field(&harness, "From"));
+        assert!(harness.state().picked_from.is_empty());
+        assert!(harness.state().from.query.is_empty());
+
+        harness.get_by_label("From Jita 4-4").click();
+        harness.run_steps(2);
+        assert!(has_place_field(&harness, "From"));
+        let outside = pos2(700.0, 500.0);
+        for pressed in [true, false] {
+            harness.input_mut().events.push(egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::default(),
+            });
+        }
+        harness.run_steps(2);
+        assert!(!has_place_field(&harness, "From"));
+        assert!(harness.state().picked_from.is_empty());
+
+        harness.get_by_label("From Jita 4-4").click();
+        harness.run_steps(2);
+        type_place(&mut harness, "From", "Ama");
+        assert!(has_place_field(&harness, "From"));
+        harness.get_by_label("To Amarr VIII").click();
+        harness.run_steps(3);
+        assert!(!has_place_field(&harness, "From"));
+        assert!(has_place_field(&harness, "To"));
+        assert!(harness.state().from.query.is_empty());
+        assert!(harness.state().picked_from.is_empty());
+        assert!(harness.state().picked_to.is_empty());
+        assert!(place_field(&harness, "To").is_focused());
+    }
+
+    #[test]
+    fn an_answer_for_an_older_query_is_not_shown() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let (eve, fake) = FakeEve::new(Vec::new());
+        locked(&fake.query_ids)
+            .extend([("Ama".to_owned(), STRUCT_A), ("Amam".to_owned(), STRUCT_B)]);
+        locked(&fake.names).extend([
+            (STRUCT_A, "Ama Fort".to_owned()),
+            (STRUCT_B, "Amam Fort".to_owned()),
+        ]);
+        *locked(&fake.hold) = Some("Ama".to_owned());
+        let shared = shared_with(&dir, Box::new(eve), vec![character(9001, "Pilot")]);
+        let mut harness = place_harness(shared);
+        harness.get_by_label("From Jita 4-4").click();
+        harness.run_steps(2);
+        type_place(&mut harness, "From", "Ama");
+        wait_for(
+            &mut harness,
+            |_| !locked(&fake.searches).is_empty(),
+            "the first structure search never started",
+        );
+        type_place(&mut harness, "From", "m");
+        assert_eq!(
+            locked(&fake.searches).as_slice(),
+            [(9001, "Ama".to_owned())]
+        );
+        {
+            let (open, changed) = &*fake.release;
+            *locked(open) = true;
+            changed.notify_all();
+        }
+        wait_for(
+            &mut harness,
+            |harness| harness.query_by_label("Amam Fort").is_some(),
+            "the newer structure search never finished",
+        );
+        assert_eq!(
+            locked(&fake.searches).as_slice(),
+            [(9001, "Ama".to_owned()), (9001, "Amam".to_owned())]
+        );
+        assert!(harness.query_by_label("Ama Fort").is_none());
+        assert_eq!(
+            harness.state().from.structures,
+            vec![(STRUCT_B, "Amam Fort".to_owned())]
+        );
     }
 }

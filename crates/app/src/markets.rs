@@ -44,6 +44,7 @@ pub mod hub_settings;
 pub mod menu;
 pub mod page;
 pub mod picks;
+pub mod place;
 pub mod receipt;
 pub mod restock_view;
 pub mod settings_store;
