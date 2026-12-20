@@ -978,6 +978,17 @@ fn cell_rects(columns: &[Column], rect: Rect) -> Vec<Rect> {
         .collect()
 }
 
+/// Draws one row's item picture before its cell text: `height` is the row's height, so the
+/// picture is 4 points shorter, and a 4 point gap follows it.
+pub(crate) fn cell_icon(ui: &mut Ui, height: f32, type_id: u32) {
+    crate::images::show(
+        ui,
+        crate::images::Picture::Type(type_id),
+        (height - 4.0).max(8.0),
+    );
+    ui.add_space(4.0);
+}
+
 /// A label that takes no clicks, so the click area under it still gets the click.
 fn plain_label(ui: &mut Ui, text: impl Into<WidgetText>) {
     ui.add(Label::new(text).selectable(false));
@@ -1294,12 +1305,7 @@ fn draw_row(
                         .filter(|(id, _)| *id == column.id)
                         .and_then(|(_, icon)| icon(row.key));
                     if let Some(id) = icon {
-                        crate::images::show(
-                            ui,
-                            crate::images::Picture::Type(id),
-                            (look.height - 4.0).max(8.0),
-                        );
-                        ui.add_space(4.0);
+                        cell_icon(ui, look.height, id);
                     }
                     if let Some(cell) = row.cells.get(position) {
                         plain_label(ui, cell_label(ui, cell, look.style));

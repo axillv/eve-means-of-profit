@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use egui::{Id, Label, Ui};
+use egui::{Align, Id, Label, Layout, RichText, Ui, UiBuilder, vec2};
 use mop_core::industry::TypeId;
 use mop_core::market_flags::{self, Limits, Quote};
 use mop_core::money::{Money, Rate};
@@ -21,6 +21,7 @@ use super::flags::{self, Tag};
 use super::footer;
 use super::hover::{self, HoverData, Restock as HoverRestock};
 use crate::Shared;
+use crate::kit::cards::table_card;
 use crate::kit::controls::{self, ChipState};
 use crate::kit::fmt::{self, Separators};
 use crate::kit::marks::{self, State};
@@ -46,6 +47,9 @@ pub struct Inputs<'a> {
     pub names: &'a BTreeMap<TypeId, String>,
     pub region_name: &'a str,
     pub fees: &'a FeeSettings,
+    pub character_id: Option<u64>,
+    pub unknown_profit: &'a BTreeSet<TypeId>,
+    pub left_out: usize,
 }
 
 /// The rows drawn, in drawn order, for the footer, and whether the Buy orders list is showing.
@@ -524,7 +528,10 @@ fn hover_row(
         .map_or(&[][..], Vec::as_slice);
     let item_sales = data.sales.items.get(&line.row.type_id);
     let sell_list = hub.sell_style == SellMode::SellOrder;
-    let (profit_sell_now, profit_list) = if sell_list {
+    let profit_known = !inputs.unknown_profit.contains(&line.row.type_id);
+    let (profit_sell_now, profit_list) = if !profit_known {
+        (None, None)
+    } else if sell_list {
         (None, Some(line.item.unit_profit))
     } else {
         (Some(line.item.unit_profit), None)
@@ -593,6 +600,7 @@ fn item_cell(
     pending_style: &mut Option<(TypeId, BuyStyle)>,
 ) {
     ui.spacing_mut().item_spacing.x = space::XS;
+    crate::table::cell_icon(ui, ui.max_rect().height(), line.row.type_id);
     let name = ui.add(Label::new(line.name.as_str()).selectable(false));
     let name = if book_of(data, line.row.type_id).is_some()
         && data.details.contains_key(&line.row.type_id)
@@ -608,63 +616,19 @@ fn item_cell(
     }
 }
 
-/// The settings chips and the filter segments, returning the filter to show this frame.
-fn controls(
+/// Draws the Restock card of the saved hub, if one is loaded: the view tabs and chips on the
+/// left, the filter segments on the right, then the table and its footer.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one card: its header controls, table body, footer and the clicks collected for after it"
+)]
+pub fn show(
     ui: &mut Ui,
-    style: &Style,
     cx: &mut Shared,
     data: &mut PageData,
-    hub: &Hub,
-    counts: [usize; 4],
-) -> Filter {
-    let sep: Separators = numbers::style(ui.ctx()).separators;
-    let rate = match hub.rate_mode {
-        RateMode::Region => "Region",
-        RateMode::Yours => "Yours",
-    };
-    let stock = format!("{} days", hub.stock_days);
-    let max = format!("{}/item", fmt::short(hub.max_per_item, sep));
-    ui.horizontal(|ui| {
-        if controls::compact_chip(ui, style, "Rate", rate, ChipState::Plain).clicked() {
-            let next = match hub.rate_mode {
-                RateMode::Region => RateMode::Yours,
-                RateMode::Yours => RateMode::Region,
-            };
-            let mut changed = hub.clone();
-            changed.rate_mode = next;
-            match cx.store.save_hub(&changed) {
-                Ok(()) => data.invalidate(),
-                Err(error) => cx
-                    .notices
-                    .push(Notice::error(format!("Could not save the hub: {error}"))),
-            }
-        }
-        controls::compact_chip(ui, style, "Stock", &stock, ChipState::Plain);
-        controls::compact_chip(ui, style, "Max", &max, ChipState::Plain);
-    });
-    let mut filter = ui
-        .data(|data| data.get_temp::<Filter>(filter_id()))
-        .unwrap_or_default();
-    let [all, buy_now, buy_orders, flagged] = counts;
-    let segments = [
-        ("All", all),
-        ("Buy now", buy_now),
-        ("Buy orders", buy_orders),
-        ("Flagged", flagged),
-    ];
-    if let Some(index) = controls::segments(ui, style, &segments, filter.index())
-        && let Some(next) = Filter::from_index(index)
-    {
-        filter = next;
-        ui.data_mut(|data| {
-            data.insert_temp(filter_id(), next);
-        });
-    }
-    filter
-}
-
-/// Draws the Restock table of the saved hub, if one is loaded.
-pub fn show(ui: &mut Ui, cx: &mut Shared, data: &mut PageData, inputs: &Inputs<'_>) -> Drawn {
+    inputs: &Inputs<'_>,
+    tabs: &mut dyn FnMut(&mut Ui),
+) -> Drawn {
     let Some(hub) = data.hub.clone() else {
         ui.data_mut(|data| {
             data.remove_temp::<String>(error_id());
@@ -672,6 +636,7 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, data: &mut PageData, inputs: &Inputs<'
         return Drawn::default();
     };
     let style = cx.style;
+    let density = cx.density;
     let settings = settings_for(&hub);
     let result = match restock(inputs.items, &settings) {
         Ok(result) => {
@@ -697,45 +662,142 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, data: &mut PageData, inputs: &Inputs<'
     };
     let lines = lines_from(data, &hub, inputs, &result.rows);
     let counts = filter_counts(&lines);
-    let filter = controls(ui, &style, cx, data, &hub, counts);
-    let kept = kept_lines(&lines, filter);
-    let buy_orders = filter == Filter::BuyOrders;
-    let rows = table_rows(&kept, data, inputs, filter);
-    let columns = columns(buy_orders);
-    let table_id = table_id(buy_orders);
-    let lines_by_key: BTreeMap<u64, &Line> = kept
-        .iter()
-        .map(|line| (u64::from(line.row.type_id), *line))
-        .collect();
+    let sep: Separators = numbers::style(ui.ctx()).separators;
+    let initial_filter = ui
+        .data(|data| data.get_temp::<Filter>(filter_id()))
+        .unwrap_or_default();
+    let active_filter = std::cell::Cell::new(initial_filter);
+    let mut rate_clicked = false;
     let mut pending_style = None;
-    {
-        let mut draw = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
-            let Some(line) = lines_by_key.get(&key).copied() else {
-                return false;
-            };
-            match column {
-                "item" => {
-                    item_cell(ui, &style, data, &hub, inputs, line, &mut pending_style);
-                    true
-                }
-                "days" => {
-                    if matches!(line.row.days_left, DaysLeft::SoldOut) {
-                        marks::state(ui, &style, State::SoldOut, false);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
+    let mut drawn_shown = Vec::new();
+    let mut drawn_buy_orders = false;
+    let rate = match hub.rate_mode {
+        RateMode::Region => "Region",
+        RateMode::Yours => "Yours",
+    };
+    let stock = format!("{} days", hub.stock_days);
+    let max = format!("{}/item", fmt::short(hub.max_per_item, sep));
+    table_card(
+        ui,
+        &style,
+        |ui| {
+            tabs(ui);
+            if controls::compact_chip(ui, &style, "Rate", rate, ChipState::Plain).clicked() {
+                rate_clicked = true;
             }
+            controls::compact_chip(ui, &style, "Stock", &stock, ChipState::Plain);
+            controls::compact_chip(ui, &style, "Max", &max, ChipState::Plain);
+            if inputs.left_out > 0 {
+                ui.add(Label::new(
+                    RichText::new(format!("{} items have no price yet", inputs.left_out))
+                        .color(style.mute),
+                ));
+            }
+        },
+        |ui| {
+            let [all, buy_now, buy_orders, flagged] = counts;
+            let segments = [
+                ("All", all),
+                ("Buy now", buy_now),
+                ("Buy orders", buy_orders),
+                ("Flagged", flagged),
+            ];
+            if let Some(index) =
+                controls::segments(ui, &style, &segments, active_filter.get().index())
+                && let Some(next) = Filter::from_index(index)
+            {
+                active_filter.set(next);
+            }
+        },
+        |ui| {
+            let filter = active_filter.get();
+            let kept = kept_lines(&lines, filter);
+            let buy_orders = filter == Filter::BuyOrders;
+            let rows = table_rows(&kept, data, inputs, filter);
+            let columns = columns(buy_orders);
+            let table_id = table_id(buy_orders);
+            let lines_by_key: BTreeMap<u64, &Line> = kept
+                .iter()
+                .map(|line| (u64::from(line.row.type_id), *line))
+                .collect();
+            let table_height = (ui.available_height() - footer::HEIGHT).max(0.0);
+            let (table_rect, _) = ui.allocate_exact_size(
+                vec2(ui.available_width(), table_height),
+                egui::Sense::hover(),
+            );
+            let shown = {
+                let mut draw = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
+                    let Some(line) = lines_by_key.get(&key).copied() else {
+                        return false;
+                    };
+                    match column {
+                        "item" => {
+                            item_cell(ui, &style, data, &hub, inputs, line, &mut pending_style);
+                            true
+                        }
+                        "days" => {
+                            if matches!(line.row.days_left, DaysLeft::SoldOut) {
+                                marks::state(ui, &style, State::SoldOut, false);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    }
+                };
+                let table = Table::new(table_id, &columns).no_arrows();
+                let table = if buy_orders {
+                    table
+                } else {
+                    table.start(BTreeSet::new(), Some((DAYS_COLUMN, Direction::Ascending)))
+                };
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(table_rect)
+                        .layout(Layout::top_down(Align::Min)),
+                    |ui| {
+                        table.show_with(ui, &style, density, &rows, None, &mut draw);
+                    },
+                );
+                drop(draw);
+                let order = crate::table::shown_order(ui.ctx(), table_id).unwrap_or_else(|| {
+                    kept.iter()
+                        .map(|line| u64::from(line.row.type_id))
+                        .collect()
+                });
+                order
+                    .iter()
+                    .filter_map(|key| {
+                        lines_by_key
+                            .get(key)
+                            .copied()
+                            .map(|line| shown_row(line, data, buy_orders))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            if buy_orders {
+                footer::buy_orders_footer(ui, cx, &shown, inputs.character_id, false);
+            } else {
+                footer::multibuy_footer(ui, cx, &shown, false);
+            }
+            drawn_shown = shown;
+            drawn_buy_orders = buy_orders;
+        },
+    );
+    if rate_clicked {
+        let next = match hub.rate_mode {
+            RateMode::Region => RateMode::Yours,
+            RateMode::Yours => RateMode::Region,
         };
-        let table = Table::new(table_id, &columns).no_arrows();
-        let table = if buy_orders {
-            table
-        } else {
-            table.start(BTreeSet::new(), Some((DAYS_COLUMN, Direction::Ascending)))
-        };
-        table.show_with(ui, &style, cx.density, &rows, None, &mut draw);
+        let mut changed = hub.clone();
+        changed.rate_mode = next;
+        match cx.store.save_hub(&changed) {
+            Ok(()) => data.invalidate(),
+            Err(error) => cx
+                .notices
+                .push(Notice::error(format!("Could not save the hub: {error}"))),
+        }
     }
     if let Some((type_id, next_style)) = pending_style {
         match cx.store.set_item_style(hub.id, type_id, Some(next_style)) {
@@ -745,21 +807,16 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, data: &mut PageData, inputs: &Inputs<'
             ))),
         }
     }
-    let order = crate::table::shown_order(ui.ctx(), table_id).unwrap_or_else(|| {
-        kept.iter()
-            .map(|line| u64::from(line.row.type_id))
-            .collect()
-    });
-    let shown = order
-        .iter()
-        .filter_map(|key| {
-            lines_by_key
-                .get(key)
-                .copied()
-                .map(|line| shown_row(line, data, buy_orders))
-        })
-        .collect();
-    Drawn { shown, buy_orders }
+    let filter = active_filter.get();
+    if filter != initial_filter {
+        ui.data_mut(|data| {
+            data.insert_temp(filter_id(), filter);
+        });
+    }
+    Drawn {
+        shown: drawn_shown,
+        buy_orders: drawn_buy_orders,
+    }
 }
 
 #[cfg(test)]
@@ -770,7 +827,7 @@ mod tests {
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
 
-    use egui::vec2;
+    use egui::{Rect, Vec2, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
     use mop_core::volume::Volume;
@@ -787,6 +844,7 @@ mod tests {
     use crate::kit::marks::Tone;
     use crate::selection::Selection;
     use crate::session::{NoEve, Session};
+    use crate::theme::height;
     use crate::worker::Worker;
 
     const NOW: i64 = 1_800_000_000;
@@ -861,11 +919,15 @@ mod tests {
             (8, "Eight".to_owned()),
         ]);
         let fees = FeeSettings::default();
+        let unknown_profit = BTreeSet::new();
         let inputs = Inputs {
             items: &items,
             names: &names,
             region_name: "The Forge",
             fees: &fees,
+            character_id: None,
+            unknown_profit: &unknown_profit,
+            left_out: 0,
         };
         let rows = vec![
             a_row(7, DaysLeft::Days(3)),
@@ -903,11 +965,15 @@ mod tests {
         let items = [an_item(34, 20)];
         let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
         let fees = FeeSettings::default();
+        let unknown_profit = BTreeSet::new();
         let inputs = Inputs {
             items: &items,
             names: &names,
             region_name: "The Forge",
             fees: &fees,
+            character_id: None,
+            unknown_profit: &unknown_profit,
+            left_out: 0,
         };
         let mut hub = Hub::default();
         let region = settings_for(&hub);
@@ -1028,7 +1094,43 @@ mod tests {
         names: BTreeMap<TypeId, String>,
         region: String,
         fees: FeeSettings,
+        character_id: Option<u64>,
+        unknown_profit: BTreeSet<TypeId>,
+        left_out: usize,
         drawn: Drawn,
+        card_rect: Rect,
+    }
+
+    fn restock_harness(size: Vec2, bench: Bench) -> Harness<'static, Bench> {
+        let style = bench.cx.style;
+        let ready = Rc::new(Flag::new(false));
+        let ready_out = Rc::clone(&ready);
+        let mut harness = Harness::builder().with_size(size).build_ui_state(
+            move |ui, state: &mut Bench| {
+                style.apply(ui.ctx());
+                if !ready_out.replace(true) {
+                    return;
+                }
+                let inputs = Inputs {
+                    items: &state.items,
+                    names: &state.names,
+                    region_name: &state.region,
+                    fees: &state.fees,
+                    character_id: state.character_id,
+                    unknown_profit: &state.unknown_profit,
+                    left_out: state.left_out,
+                };
+                let mut tabs = |ui: &mut Ui| {
+                    crate::kit::tabs::view_tabs(ui, &style, &["Restock", "Explore"], 0);
+                };
+                let drawn = show(ui, &mut state.cx, &mut state.data, &inputs, &mut tabs);
+                state.drawn = drawn;
+                state.card_rect = ui.min_rect();
+            },
+            bench,
+        );
+        harness.run_steps(2);
+        harness
     }
 
     #[test]
@@ -1052,9 +1154,6 @@ mod tests {
             unit_volume: tt_volume(1),
         }];
         let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
-        let style = cx.style;
-        let ready = Rc::new(Flag::new(false));
-        let ready_out = Rc::clone(&ready);
         let bench = Bench {
             cx,
             data,
@@ -1062,28 +1161,13 @@ mod tests {
             names,
             region: "The Forge".to_owned(),
             fees: FeeSettings::default(),
+            character_id: None,
+            unknown_profit: BTreeSet::new(),
+            left_out: 0,
             drawn: Drawn::default(),
+            card_rect: Rect::NOTHING,
         };
-        let mut harness = Harness::builder()
-            .with_size(vec2(900.0, 400.0))
-            .build_ui_state(
-                move |ui, state: &mut Bench| {
-                    style.apply(ui.ctx());
-                    if !ready_out.replace(true) {
-                        return;
-                    }
-                    let inputs = Inputs {
-                        items: &state.items,
-                        names: &state.names,
-                        region_name: &state.region,
-                        fees: &state.fees,
-                    };
-                    let drawn = show(ui, &mut state.cx, &mut state.data, &inputs);
-                    state.drawn = drawn;
-                },
-                bench,
-            );
-        harness.run_steps(2);
+        let mut harness = restock_harness(vec2(900.0, 400.0), bench);
         assert!(harness.query_by_label("Tritanium").is_some());
         assert!(harness.query_by_label_contains("Capped").is_some());
         assert_eq!(harness.state().drawn.shown.len(), 1);
@@ -1099,5 +1183,187 @@ mod tests {
                 .rate_mode,
             RateMode::Yours
         );
+    }
+
+    fn saved_bench(
+        dir: &TempDir,
+        items: Vec<RestockItem>,
+        names: BTreeMap<TypeId, String>,
+    ) -> Bench {
+        let mut cx = shared(dir);
+        let hub_id = cx.store.add_hub("Main").expect("add hub");
+        let mut data = PageData::default();
+        data.select_saved(hub_id);
+        let mut notices = Vec::new();
+        data.ensure(&mut cx.store, &[], 10_000_043, NOW, &mut notices);
+        assert!(data.hub.is_some());
+        Bench {
+            cx,
+            data,
+            items,
+            names,
+            region: "The Forge".to_owned(),
+            fees: FeeSettings::default(),
+            character_id: None,
+            unknown_profit: BTreeSet::new(),
+            left_out: 0,
+            drawn: Drawn::default(),
+            card_rect: Rect::NOTHING,
+        }
+    }
+
+    fn header_rects(harness: &Harness<'_, Bench>, labels: &[&str]) -> Vec<Rect> {
+        labels
+            .iter()
+            .map(|label| harness.get_by_label(label).rect())
+            .collect()
+    }
+
+    #[test]
+    fn restock_header_controls_fit_on_one_row_at_card_width_1076() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let bench = saved_bench(
+            &dir,
+            vec![an_item(34, 20)],
+            BTreeMap::from([(34, "Tritanium".to_owned())]),
+        );
+        let harness = restock_harness(vec2(1092.0, 500.0), bench);
+        let labels = [
+            "Restock",
+            "Explore",
+            "Rate Region",
+            "Stock 7 days",
+            "Max 200M/item",
+            "All 1",
+            "Buy now 1",
+            "Buy orders 0",
+            "Flagged 0",
+        ];
+        let rects = header_rects(&harness, &labels);
+        let card = harness.state().card_rect;
+        assert!(
+            (card.width() - 1076.0).abs() < 1.0,
+            "card is {} wide",
+            card.width()
+        );
+        let centre = rects[0].center().y;
+        for (label, rect) in labels.iter().zip(&rects) {
+            assert!(
+                (rect.center().y - centre).abs() <= 1.0,
+                "{label} centre is {} not {centre}",
+                rect.center().y
+            );
+            assert!(
+                rect.left() >= card.left()
+                    && rect.right() <= card.right()
+                    && rect.top() >= card.top()
+                    && rect.bottom() <= card.bottom(),
+                "{label} at {rect:?} is outside the card {card:?}"
+            );
+        }
+        for (index, (label, rect)) in labels.iter().zip(&rects).enumerate() {
+            for (other_label, other) in labels.iter().zip(&rects).skip(index + 1) {
+                assert!(
+                    !rect.intersects(*other),
+                    "{label} {rect:?} overlaps {other_label} {other:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restock_footer_reaches_card_bottom_and_keeps_rows_above_it_at_two_heights() {
+        let ids: Vec<TypeId> = (100..106).collect();
+        let items: Vec<RestockItem> = ids.iter().map(|&id| an_item(id, 10)).collect();
+        let names: BTreeMap<TypeId, String> =
+            ids.iter().map(|&id| (id, format!("Item {id}"))).collect();
+        for height in [320.0_f32, 520.0_f32] {
+            let dir = TempDir::new().expect("a temporary directory");
+            let bench = saved_bench(&dir, items.clone(), names.clone());
+            let harness = restock_harness(vec2(1092.0, height), bench);
+            let card = harness.state().card_rect;
+            let items_label = harness.get_by_label("Items").rect();
+            let footer_bottom = items_label.center().y + height::CARD_FOOTER / 2.0;
+            let footer_top = items_label.center().y - height::CARD_FOOTER / 2.0;
+            // The frame's one point border sits below the content the footer closes.
+            let card_inner_bottom = card.bottom() - 1.0;
+            assert!(
+                (footer_bottom - card_inner_bottom).abs() <= 0.01,
+                "at height {height}: footer bottom {footer_bottom} card inner bottom {card_inner_bottom}"
+            );
+            let mut last_row_bottom = f32::MIN;
+            for node in harness.query_all_by_label_contains("Item ") {
+                let rect = node.rect();
+                if rect.top() >= card.top() && rect.top() < footer_bottom {
+                    last_row_bottom = last_row_bottom.max(rect.bottom());
+                }
+            }
+            assert!(
+                last_row_bottom <= footer_top,
+                "at height {height}: a row reaches {last_row_bottom} past footer top {footer_top}"
+            );
+        }
+    }
+
+    #[test]
+    fn restock_footer_has_no_profit_and_left_out_text_shows_only_when_positive() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let items = vec![an_item(34, 20)];
+        let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
+        let harness = restock_harness(vec2(1092.0, 400.0), saved_bench(&dir, items, names));
+        assert!(harness.query_by_label("Profit").is_none());
+        assert!(harness.query_by_label("Items").is_some());
+        assert!(harness.query_by_label("Volume").is_some());
+        assert!(
+            harness
+                .query_by_label("2 items have no price yet")
+                .is_none()
+        );
+
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut bench = saved_bench(
+            &dir,
+            vec![an_item(34, 20)],
+            BTreeMap::from([(34, "Tritanium".to_owned())]),
+        );
+        bench.left_out = 2;
+        let harness = restock_harness(vec2(1092.0, 400.0), bench);
+        assert!(
+            harness
+                .query_by_label("2 items have no price yet")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn restock_buy_orders_filter_shows_open_next_in_game() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut bench = saved_bench(
+            &dir,
+            vec![an_item(34, 20)],
+            BTreeMap::from([(34, "Tritanium".to_owned())]),
+        );
+        if let Some(hub) = bench.data.hub.as_mut() {
+            hub.buy_style = BuyStyle::BuyOrder;
+        }
+        bench.data.books = vec![Book {
+            type_id: 34,
+            fetched_at: 0,
+            unit_volume: Volume::from_ten_thousandths(100),
+            sold_a_day: None,
+            source_sold_a_day: None,
+            best_bid: Some(isk("60.00")),
+            history_at: None,
+            middle: None,
+            out_of_reach: None,
+            sell: Vec::new(),
+            buy: Vec::new(),
+            best_ask: Some(isk("63.00")),
+        }];
+        bench.character_id = Some(9001);
+        let mut harness = restock_harness(vec2(1076.0, 400.0), bench);
+        harness.get_by_label("Buy orders 1").click();
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Open next in game").is_some());
     }
 }

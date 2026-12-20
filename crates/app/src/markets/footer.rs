@@ -15,6 +15,10 @@ use crate::kit::{self, ButtonKind};
 use crate::orders::rows::grouped;
 use crate::session::{EveAccess, lock_eve};
 use crate::status::Notice;
+use crate::theme::height;
+
+/// The height of a card footer: its one point top line and its row.
+pub(crate) const HEIGHT: f32 = height::CARD_FOOTER + 1.0;
 
 /// One row as the footer sees it, in drawn order: its name, the quantities of its units, and
 /// whether a live own buy order already sits at the destination.
@@ -110,11 +114,9 @@ fn copy_price(ui: &mut Ui, cx: &mut Shared, row: &Shown) {
     }
 }
 
-/// Draws the footer for the multibuy views: Items, Volume, Cost and Profit of the shown rows,
-/// and the Copy multibuy action when at least one row has units.
-pub fn multibuy_footer(ui: &mut Ui, cx: &mut Shared, shown: &[Shown]) {
-    let totals = totals(shown, numbers::style(ui.ctx()).separators);
-    let pairs = [
+/// The footer's number pairs: Items, Volume and Cost, and Profit only when `show_profit`.
+fn footer_pairs<'a>(totals: &'a Totals, show_profit: bool) -> Vec<Pair<'a>> {
+    let mut pairs = vec![
         Pair {
             label: "Items",
             value: &totals.items,
@@ -130,12 +132,22 @@ pub fn multibuy_footer(ui: &mut Ui, cx: &mut Shared, shown: &[Shown]) {
             value: &totals.cost,
             tone: ValueTone::Plain,
         },
-        Pair {
+    ];
+    if show_profit {
+        pairs.push(Pair {
             label: "Profit",
             value: &totals.profit,
             tone: totals.profit_tone,
-        },
-    ];
+        });
+    }
+    pairs
+}
+
+/// Draws the footer for the multibuy views: Items, Volume, Cost and, when `show_profit`, Profit
+/// of the shown rows, and the Copy multibuy action when at least one row has units.
+pub fn multibuy_footer(ui: &mut Ui, cx: &mut Shared, shown: &[Shown], show_profit: bool) {
+    let totals = totals(shown, numbers::style(ui.ctx()).separators);
+    let pairs = footer_pairs(&totals, show_profit);
     let text = multibuy_text(shown);
     let action = (!text.is_empty()).then_some("Copy multibuy");
     if frame::footer(ui, &cx.style, &pairs, action) {
@@ -148,30 +160,15 @@ pub fn multibuy_footer(ui: &mut Ui, cx: &mut Shared, shown: &[Shown]) {
 
 /// Draws the footer for the buy-order views: the same totals and the gold Open next in game action
 /// when a character is chosen and a next row exists.
-pub fn buy_orders_footer(ui: &mut Ui, cx: &mut Shared, shown: &[Shown], character_id: Option<u64>) {
+pub fn buy_orders_footer(
+    ui: &mut Ui,
+    cx: &mut Shared,
+    shown: &[Shown],
+    character_id: Option<u64>,
+    show_profit: bool,
+) {
     let totals = totals(shown, numbers::style(ui.ctx()).separators);
-    let pairs = [
-        Pair {
-            label: "Items",
-            value: &totals.items,
-            tone: ValueTone::Plain,
-        },
-        Pair {
-            label: "Volume",
-            value: &totals.volume,
-            tone: ValueTone::Plain,
-        },
-        Pair {
-            label: "Cost",
-            value: &totals.cost,
-            tone: ValueTone::Plain,
-        },
-        Pair {
-            label: "Profit",
-            value: &totals.profit,
-            tone: totals.profit_tone,
-        },
-    ];
+    let pairs = footer_pairs(&totals, show_profit);
     let next = character_id.zip(next_not_placed(shown));
     let action = next.map(|_| "Open next in game");
     if frame::footer(ui, &cx.style, &pairs, action)
@@ -473,7 +470,7 @@ mod tests {
                         return;
                     }
                     let (cx, shown) = state;
-                    multibuy_footer(ui, cx, shown);
+                    multibuy_footer(ui, cx, shown, true);
                 },
                 (shared, shown),
             );

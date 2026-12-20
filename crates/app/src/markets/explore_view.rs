@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use egui::{Context, Id, Label, RichText, Sense, Ui};
+use egui::{Align, Context, Id, Label, Layout, RichText, Sense, Ui, UiBuilder, vec2};
 use mop_core::explore::{self, ExploreInput, HubPrice, Source};
 use mop_core::fees::BrokerFee;
 use mop_core::freight::RateCard;
@@ -19,6 +19,7 @@ use mop_store::hubs::{BuyStyle, PriceMode};
 use mop_store::orders::OwnOrder;
 
 use crate::Shared;
+use crate::kit::cards::table_card;
 use crate::kit::controls::{self, ChipState};
 use crate::kit::fmt::{self, Separators};
 use crate::kit::marks;
@@ -48,11 +49,14 @@ pub struct Inputs<'a> {
     pub names: &'a BTreeMap<TypeId, String>,
     pub hub_name: &'a str,
     pub region_name: &'a str,
+    pub source_name: &'a str,
     pub fees: &'a FeeSettings,
     pub cargo: Volume,
     pub budget: Option<Money>,
     pub jumps: u32,
     pub freight: Option<&'a RateCard>,
+    pub character_id: Option<u64>,
+    pub left_out: usize,
 }
 
 /// The rows drawn, in drawn order, for the footer, and whether the Buy orders list is showing.
@@ -165,6 +169,7 @@ struct CacheKey {
     separators: Separators,
     hub_name: String,
     region_name: String,
+    source_name: String,
     fees: FeeSettings,
     cargo: Volume,
     budget: Option<Money>,
@@ -181,6 +186,7 @@ impl CacheKey {
             separators,
             hub_name: inputs.hub_name.to_owned(),
             region_name: inputs.region_name.to_owned(),
+            source_name: inputs.source_name.to_owned(),
             fees: *inputs.fees,
             cargo: inputs.cargo,
             budget: inputs.budget,
@@ -207,8 +213,19 @@ enum PriceAttempt {
     Priced(RouteRow),
 }
 
-/// Draws the Explore table and its chips for `data`, returning the rows for the card footer.
-pub fn show(ui: &mut Ui, cx: &mut Shared, data: &mut PageData, inputs: &Inputs<'_>) -> Drawn {
+/// Draws the Explore card for `data`: the view tabs, chips and filter segments in one header, then
+/// the table and its footer. Returns the rows drawn and whether the Buy orders list is showing.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one card: its header controls, table body, footer and the clicks collected for after it"
+)]
+pub fn show(
+    ui: &mut Ui,
+    cx: &mut Shared,
+    data: &mut PageData,
+    inputs: &Inputs<'_>,
+    tabs: &mut dyn FnMut(&mut Ui),
+) -> Drawn {
     let context = ui.ctx().clone();
     let mut kept = load_kept(&context);
     let config = match &data.hub {
@@ -230,49 +247,159 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, data: &mut PageData, inputs: &Inputs<'
     let sep = kit::numbers::style(&context).separators;
     let built = build_cached(&context, data, inputs, config, sep);
     let mut config = config;
-    draw_chips(ui, cx, data, &context, &mut kept, &mut config, &built);
-
     let style = cx.style;
     let density = cx.density;
     let table_id = Id::new("markets explore table");
-    let mut draw = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
-        if column != "item" {
-            return false;
-        }
-        let Some(meta) = built
-            .items
-            .iter()
-            .find(|meta| u64::from(meta.type_id) == key)
-        else {
-            return false;
-        };
-        draw_item_cell(ui, &style, cx, data, inputs, meta);
-        true
-    };
-    Table::new(table_id, &built.columns).no_arrows().show_with(
+    let mut top_clicked = false;
+    let mut price_click = None;
+    let mut filter_click = None;
+    let mut pending_actions: Vec<PendingAction> = Vec::new();
+    let mut drawn_shown = Vec::new();
+    let mut drawn_buy_orders = built.buy_orders;
+    let could_not_price = built.failed.checked_add(inputs.left_out);
+    table_card(
         ui,
         &style,
-        density,
-        &built.rows,
-        None,
-        &mut draw,
+        |ui| {
+            tabs(ui);
+            if controls::compact_chip(
+                ui,
+                &style,
+                "Top",
+                &config.top_n.to_string(),
+                ChipState::Plain,
+            )
+            .clicked()
+            {
+                top_clicked = true;
+            }
+            controls::compact_chip(
+                ui,
+                &style,
+                "Min",
+                &format!("{} sold/day", config.min_sold_per_day),
+                ChipState::Plain,
+            );
+            for (mode, label) in [(PriceMode::SellNow, "Sell now"), (PriceMode::List, "List")] {
+                let state = if config.price_mode == mode {
+                    ChipState::Open
+                } else {
+                    ChipState::Plain
+                };
+                if controls::compact_chip(ui, &style, "Price", label, state).clicked() {
+                    price_click = Some(mode);
+                }
+            }
+            if let Some(count) = could_not_price
+                && count > 0
+            {
+                ui.add(Label::new(
+                    RichText::new(format!("{count} items could not be priced")).color(style.mute),
+                ));
+            }
+        },
+        |ui| {
+            let counts = built.counts;
+            let items = [
+                ("All", counts.all),
+                ("Buy now", counts.buy_now),
+                ("Buy orders", counts.buy_orders),
+                ("Flagged", counts.flagged),
+            ];
+            let selected = match config.filter {
+                Filter::All => 0,
+                Filter::BuyNow => 1,
+                Filter::BuyOrders => 2,
+                Filter::Flagged => 3,
+            };
+            if let Some(clicked) = controls::segments(ui, &style, &items, selected) {
+                let next = match clicked {
+                    0 => Filter::All,
+                    1 => Filter::BuyNow,
+                    2 => Filter::BuyOrders,
+                    _ => Filter::Flagged,
+                };
+                filter_click = Some(next);
+            }
+        },
+        |ui| {
+            let table_height = (ui.available_height() - footer::HEIGHT).max(0.0);
+            let (table_rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), table_height), Sense::hover());
+            {
+                let mut draw = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
+                    if column != "item" {
+                        return false;
+                    }
+                    let Some(meta) = built
+                        .items
+                        .iter()
+                        .find(|meta| u64::from(meta.type_id) == key)
+                    else {
+                        return false;
+                    };
+                    draw_item_cell(ui, &style, data, inputs, meta, &mut pending_actions);
+                    true
+                };
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(table_rect)
+                        .layout(Layout::top_down(Align::Min)),
+                    |ui| {
+                        Table::new(table_id, &built.columns).no_arrows().show_with(
+                            ui,
+                            &style,
+                            density,
+                            &built.rows,
+                            None,
+                            &mut draw,
+                        );
+                    },
+                );
+                drop(draw);
+            }
+            let order = crate::table::shown_order(ui.ctx(), table_id)
+                .unwrap_or_else(|| built.rows.iter().map(|row| row.key).collect());
+            let shown_by_key: BTreeMap<u64, &footer::Shown> = built
+                .rows
+                .iter()
+                .map(|row| row.key)
+                .zip(built.shown.iter())
+                .collect();
+            let shown: Vec<footer::Shown> = order
+                .iter()
+                .filter_map(|key| shown_by_key.get(key).map(|shown| (*shown).clone()))
+                .collect();
+            if built.buy_orders {
+                footer::buy_orders_footer(ui, cx, &shown, inputs.character_id, true);
+            } else {
+                footer::multibuy_footer(ui, cx, &shown, true);
+            }
+            drawn_shown = shown;
+            drawn_buy_orders = built.buy_orders;
+        },
     );
-    drop(draw);
-    let order = crate::table::shown_order(ui.ctx(), table_id)
-        .unwrap_or_else(|| built.rows.iter().map(|row| row.key).collect());
-    let shown_by_key: BTreeMap<u64, &footer::Shown> = built
-        .rows
-        .iter()
-        .map(|row| row.key)
-        .zip(built.shown.iter())
-        .collect();
-    let shown = order
-        .iter()
-        .filter_map(|key| shown_by_key.get(key).map(|shown| (*shown).clone()))
-        .collect();
+    if top_clicked {
+        let next = match config.top_n {
+            50 => 100,
+            100 => 200,
+            _ => DEFAULT_TOP_N,
+        };
+        set_top_n(cx, data, &context, &mut kept, &mut config, next);
+    }
+    if let Some(mode) = price_click {
+        set_price_mode(cx, data, &context, &mut kept, &mut config, mode);
+    }
+    if let Some(next) = filter_click {
+        kept.filter = next;
+        keep(&context, kept);
+    }
+    for pending in pending_actions {
+        apply_action(pending.action, pending.hub_id, pending.type_id, cx, data);
+    }
     Drawn {
-        shown,
-        buy_orders: built.buy_orders,
+        shown: drawn_shown,
+        buy_orders: drawn_buy_orders,
     }
 }
 
@@ -310,84 +437,6 @@ fn build_cached(
         );
     });
     built
-}
-
-/// Draws the settings and filter chips in one row, handling their clicks.
-fn draw_chips(
-    ui: &mut Ui,
-    cx: &mut Shared,
-    data: &mut PageData,
-    context: &Context,
-    kept: &mut Kept,
-    config: &mut Config,
-    built: &Built,
-) {
-    let style = cx.style;
-    ui.horizontal(|ui| {
-        if controls::compact_chip(
-            ui,
-            &style,
-            "Top",
-            &config.top_n.to_string(),
-            ChipState::Plain,
-        )
-        .clicked()
-        {
-            let next = match config.top_n {
-                50 => 100,
-                100 => 200,
-                _ => DEFAULT_TOP_N,
-            };
-            set_top_n(cx, data, context, kept, config, next);
-        }
-        controls::compact_chip(
-            ui,
-            &style,
-            "Min",
-            &format!("{} sold/day", config.min_sold_per_day),
-            ChipState::Plain,
-        );
-        for (mode, label) in [(PriceMode::SellNow, "Sell now"), (PriceMode::List, "List")] {
-            let state = if config.price_mode == mode {
-                ChipState::Open
-            } else {
-                ChipState::Plain
-            };
-            if controls::compact_chip(ui, &style, "Price", label, state).clicked() {
-                set_price_mode(cx, data, context, kept, config, mode);
-            }
-        }
-        let counts = built.counts;
-        let items = [
-            ("All", counts.all),
-            ("Buy now", counts.buy_now),
-            ("Buy orders", counts.buy_orders),
-            ("Flagged", counts.flagged),
-        ];
-        let selected = match config.filter {
-            Filter::All => 0,
-            Filter::BuyNow => 1,
-            Filter::BuyOrders => 2,
-            Filter::Flagged => 3,
-        };
-        if let Some(clicked) = controls::segments(ui, &style, &items, selected) {
-            let next = match clicked {
-                0 => Filter::All,
-                1 => Filter::BuyNow,
-                2 => Filter::BuyOrders,
-                _ => Filter::Flagged,
-            };
-            config.filter = next;
-            kept.filter = next;
-            keep(context, *kept);
-        }
-        if built.failed > 0 {
-            ui.add(Label::new(
-                RichText::new(format!("{} items could not be priced", built.failed))
-                    .color(style.mute),
-            ));
-        }
-    });
 }
 
 /// Saves a Top click on a saved hub, or keeps it for an unsaved pair.
@@ -460,7 +509,7 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
         PriceMode::SellNow => format!("{} buy orders", inputs.hub_name),
         PriceMode::List => format!("{} list", inputs.hub_name),
     };
-    let columns = columns(&hub_label, inputs.region_name);
+    let columns = columns(&hub_label, inputs.region_name, inputs.source_name);
     let mut failed = 0usize;
     let mut counts = Counts::default();
     let mut candidates: Vec<Candidate> = Vec::new();
@@ -642,7 +691,12 @@ struct Candidate {
 }
 
 /// The Explore table's columns, with the hub's price-mode header.
-fn columns(hub_label: &str, region_name: &str) -> Vec<Column> {
+fn columns(hub_label: &str, region_name: &str, source_name: &str) -> Vec<Column> {
+    let sold_label = if region_name.is_empty() {
+        "Sold/day".to_owned()
+    } else {
+        format!("Sold/day ({region_name})")
+    };
     vec![
         Column {
             id: "item",
@@ -652,7 +706,7 @@ fn columns(hub_label: &str, region_name: &str) -> Vec<Column> {
         },
         Column {
             id: "source",
-            label: "Source sell".to_owned(),
+            label: format!("{source_name} sell"),
             kind: ColumnKind::Money,
             width: 110.0,
         },
@@ -664,7 +718,7 @@ fn columns(hub_label: &str, region_name: &str) -> Vec<Column> {
         },
         Column {
             id: "sold",
-            label: format!("Sold/day ({region_name})"),
+            label: sold_label,
             kind: ColumnKind::Number,
             width: 130.0,
         },
@@ -776,14 +830,19 @@ fn hover_style(style: BuyStyle) -> buy_style::Style {
     }
 }
 
-/// Draws the Item cell: the name with its hover receipt, tags, stock word, hover button and menu.
+/// Draws the Item cell: the picture, name with its hover receipt, tags, stock word, hover button
+/// and menu. A clicked action is collected in `pending` to run after the card is drawn.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one cell: its picture, receipt, tags, stock word, hover button and context menu"
+)]
 fn draw_item_cell(
     ui: &mut Ui,
     style: &Style,
-    cx: &mut Shared,
-    data: &mut PageData,
+    data: &PageData,
     inputs: &Inputs<'_>,
     meta: &ItemMeta,
+    pending: &mut Vec<PendingAction>,
 ) {
     let hub_id = data.hub.as_ref().map(|hub| hub.id);
     let cell_response = hub_id.map(|_| {
@@ -793,6 +852,7 @@ fn draw_item_cell(
             Sense::click(),
         )
     });
+    crate::table::cell_icon(ui, ui.max_rect().height(), meta.type_id);
     let name_response = ui.add(Label::new(meta.name.as_str()).selectable(false));
     {
         let source = data.hub_label();
@@ -843,7 +903,11 @@ fn draw_item_cell(
         && let Some(hub_id) = hub_id
         && kit::add_small_button(ui, style, "+ Stock list", ButtonKind::Plain).clicked()
     {
-        apply_action(ItemAction::AddStock, hub_id, meta.type_id, cx, data);
+        pending.push(PendingAction {
+            action: ItemAction::AddStock,
+            hub_id,
+            type_id: meta.type_id,
+        });
     }
     if let Some(response) = cell_response {
         let hub_id = hub_id.unwrap_or_default();
@@ -881,10 +945,22 @@ fn draw_item_cell(
                 ui.close();
             }
             if let Some(action) = action {
-                apply_action(action, hub_id, meta.type_id, cx, data);
+                pending.push(PendingAction {
+                    action,
+                    hub_id,
+                    type_id: meta.type_id,
+                });
             }
         });
     }
+}
+
+/// One item action from the hover button or the Item cell's menu, waiting for the card to finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingAction {
+    action: ItemAction,
+    hub_id: i64,
+    type_id: TypeId,
 }
 
 /// One item action from the hover button or the Item cell's menu.
@@ -949,7 +1025,7 @@ mod tests {
     use crate::kit::fmt::Separators;
     use crate::selection::Selection;
     use crate::session::{NoEve, Session};
-    use crate::theme::Style;
+    use crate::theme::{Style, height};
     use crate::worker::Worker;
 
     const NOW: i64 = 1_800_000_000;
@@ -1049,11 +1125,14 @@ mod tests {
             names: &names,
             hub_name: "Amamake",
             region_name: "Heimatar",
+            source_name: "Heimatar",
             fees: &fees,
             cargo: Volume::from_ten_thousandths(1_000_000),
             budget: None,
             jumps: 0,
             freight: None,
+            character_id: None,
+            left_out: 0,
         };
 
         let sell_now = build(&data, &inputs, base_config(), Separators::CommaDot);
@@ -1159,11 +1238,14 @@ mod tests {
             names: &names,
             hub_name: "Amamake",
             region_name: "Heimatar",
+            source_name: "Heimatar",
             fees: &fees,
             cargo: Volume::from_ten_thousandths(1_000_000),
             budget: None,
             jumps: 0,
             freight: None,
+            character_id: None,
+            left_out: 0,
         };
 
         let all = build(&data, &inputs, base_config(), Separators::CommaDot);
@@ -1265,43 +1347,60 @@ mod tests {
         names: BTreeMap<TypeId, String>,
         fees: FeeSettings,
         cargo: Volume,
+        source_name: String,
+        character_id: Option<u64>,
+        left_out: usize,
         drawn: Option<Drawn>,
+        card_rect: egui::Rect,
     }
 
     fn harness(state: State) -> Harness<'static, State> {
+        harness_sized(state, vec2(1200.0, 500.0))
+    }
+
+    fn harness_sized(state: State, size: egui::Vec2) -> Harness<'static, State> {
         let style = state.shared.style;
         let mut first = true;
-        let mut harness = Harness::builder()
-            .with_size(vec2(1200.0, 500.0))
-            .build_ui_state(
-                move |ui, state: &mut State| {
-                    style.apply(ui.ctx());
-                    if first {
-                        first = false;
-                        return;
-                    }
-                    let State {
-                        shared,
-                        data,
-                        names,
-                        fees,
-                        cargo,
-                        drawn,
-                    } = state;
-                    let inputs = Inputs {
-                        names,
-                        hub_name: "Amamake",
-                        region_name: "Heimatar",
-                        fees,
-                        cargo: *cargo,
-                        budget: None,
-                        jumps: 0,
-                        freight: None,
-                    };
-                    *drawn = Some(show(ui, shared, data, &inputs));
-                },
-                state,
-            );
+        let mut harness = Harness::builder().with_size(size).build_ui_state(
+            move |ui, state: &mut State| {
+                style.apply(ui.ctx());
+                if first {
+                    first = false;
+                    return;
+                }
+                let State {
+                    shared,
+                    data,
+                    names,
+                    fees,
+                    cargo,
+                    source_name,
+                    character_id,
+                    left_out,
+                    drawn,
+                    card_rect,
+                } = state;
+                let inputs = Inputs {
+                    names,
+                    hub_name: "Amamake",
+                    region_name: "Heimatar",
+                    source_name,
+                    fees,
+                    cargo: *cargo,
+                    budget: None,
+                    jumps: 0,
+                    freight: None,
+                    character_id: *character_id,
+                    left_out: *left_out,
+                };
+                let mut tabs = |ui: &mut Ui| {
+                    kit::tabs::view_tabs(ui, &style, &["Restock", "Explore"], 1);
+                };
+                *drawn = Some(show(ui, shared, data, &inputs, &mut tabs));
+                *card_rect = ui.min_rect();
+            },
+            state,
+        );
         harness.run_steps(2);
         harness
     }
@@ -1322,7 +1421,11 @@ mod tests {
             names: BTreeMap::from([(34, "Tritanium".to_owned())]),
             fees: explore_fees(),
             cargo: Volume::from_ten_thousandths(1_000_000),
+            source_name: "Heimatar".to_owned(),
+            character_id: None,
+            left_out: 0,
             drawn: None,
+            card_rect: egui::Rect::NOTHING,
         }
     }
 
@@ -1377,7 +1480,11 @@ mod tests {
             names: BTreeMap::new(),
             fees: explore_fees(),
             cargo: Volume::from_ten_thousandths(1_000_000),
+            source_name: "Heimatar".to_owned(),
+            character_id: None,
+            left_out: 0,
             drawn: None,
+            card_rect: egui::Rect::NOTHING,
         };
         let mut unsaved = harness(state);
         unsaved.get_by_label("Top 50").click();
@@ -1415,7 +1522,11 @@ mod tests {
             names: BTreeMap::from([(34, "Tritanium".to_owned())]),
             fees: explore_fees(),
             cargo: Volume::from_ten_thousandths(1_000_000),
+            source_name: "Heimatar".to_owned(),
+            character_id: None,
+            left_out: 0,
             drawn: None,
+            card_rect: egui::Rect::NOTHING,
         };
         let harness = harness(state);
         assert!(harness.query_by_label("Tritanium").is_some());
@@ -1454,11 +1565,14 @@ mod tests {
             names: &names,
             hub_name: "Amamake",
             region_name: "Heimatar",
+            source_name: "Heimatar",
             fees: &fees,
             cargo: Volume::from_ten_thousandths(1_000_000),
             budget: None,
             jumps: 0,
             freight: None,
+            character_id: None,
+            left_out: 0,
         };
         let built = build(
             &data,
@@ -1509,7 +1623,11 @@ mod tests {
             names: BTreeMap::from([(34, "Zeta".to_owned()), (35, "Alpha".to_owned())]),
             fees: explore_fees(),
             cargo: Volume::from_ten_thousandths(1_000_000),
+            source_name: "Heimatar".to_owned(),
+            character_id: None,
+            left_out: 0,
             drawn: None,
+            card_rect: egui::Rect::NOTHING,
         };
         let mut harness = harness(state);
         let shown_names = |harness: &Harness<'_, State>| {
@@ -1554,5 +1672,172 @@ mod tests {
             .accept_books(vec![book(34)], BTreeMap::from([(34, detail(Some(70)))]));
         harness.run_steps(1);
         assert_eq!(build_count(&harness), 4);
+    }
+
+    fn header_rects(harness: &Harness<'_, State>, labels: &[&str]) -> Vec<egui::Rect> {
+        labels
+            .iter()
+            .map(|label| harness.get_by_label(label).rect())
+            .collect()
+    }
+
+    #[test]
+    fn explore_header_controls_fit_on_one_row_at_card_width_1076() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let harness = harness_sized(saved_state(&dir), vec2(1092.0, 500.0));
+        let labels = [
+            "Restock",
+            "Explore",
+            "Top 50",
+            "Min 5 sold/day",
+            "Price Sell now",
+            "Price List",
+            "All 1",
+            "Buy now 1",
+            "Buy orders 0",
+            "Flagged 1",
+        ];
+        let rects = header_rects(&harness, &labels);
+        let card = harness.state().card_rect;
+        assert!(
+            (card.width() - 1076.0).abs() < 1.0,
+            "card is {} wide",
+            card.width()
+        );
+        let centre = rects[0].center().y;
+        for (label, rect) in labels.iter().zip(&rects) {
+            assert!(
+                (rect.center().y - centre).abs() <= 1.0,
+                "{label} centre is {} not {centre}",
+                rect.center().y
+            );
+            assert!(
+                rect.left() >= card.left()
+                    && rect.right() <= card.right()
+                    && rect.top() >= card.top()
+                    && rect.bottom() <= card.bottom(),
+                "{label} at {rect:?} is outside the card {card:?}"
+            );
+        }
+        for (index, (label, rect)) in labels.iter().zip(&rects).enumerate() {
+            for (other_label, other) in labels.iter().zip(&rects).skip(index + 1) {
+                assert!(
+                    !rect.intersects(*other),
+                    "{label} {rect:?} overlaps {other_label} {other:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explore_footer_reaches_card_bottom_and_keeps_rows_above_it_at_two_heights() {
+        let ids: Vec<TypeId> = (100..106).collect();
+        for height in [320.0_f32, 520.0_f32] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let shared = shared(&dir);
+            let mut data = PageData::default();
+            data.books = ids.iter().map(|&id| book(id)).collect();
+            data.details = ids.iter().map(|&id| (id, detail(Some(70)))).collect();
+            let names = ids.iter().map(|&id| (id, format!("Row {id}"))).collect();
+            let state = State {
+                shared,
+                data,
+                names,
+                fees: explore_fees(),
+                cargo: Volume::from_ten_thousandths(1_000_000),
+                source_name: "Heimatar".to_owned(),
+                character_id: None,
+                left_out: 0,
+                drawn: None,
+                card_rect: egui::Rect::NOTHING,
+            };
+            let harness = harness_sized(state, vec2(1092.0, height));
+            let card = harness.state().card_rect;
+            let items_label = harness.get_by_label("Items").rect();
+            let footer_bottom = items_label.center().y + height::CARD_FOOTER / 2.0;
+            let footer_top = items_label.center().y - height::CARD_FOOTER / 2.0;
+            let card_inner_bottom = card.bottom() - 1.0;
+            assert!(
+                (footer_bottom - card_inner_bottom).abs() <= 0.01,
+                "at height {height}: footer bottom {footer_bottom} card inner bottom {card_inner_bottom}"
+            );
+            let mut last_row_bottom = f32::MIN;
+            for node in harness.query_all_by_label_contains("Row ") {
+                let rect = node.rect();
+                if rect.top() >= card.top() && rect.top() < footer_bottom {
+                    last_row_bottom = last_row_bottom.max(rect.bottom());
+                }
+            }
+            assert!(
+                last_row_bottom <= footer_top,
+                "at height {height}: a row reaches {last_row_bottom} past footer top {footer_top}"
+            );
+        }
+    }
+
+    #[test]
+    fn explore_footer_has_profit_and_buy_orders_opens_next_in_game() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profit_harness = harness(saved_state(&dir));
+        assert_eq!(profit_harness.query_all_by_label("Profit").count(), 2);
+        assert!(profit_harness.query_by_label("Items").is_some());
+        assert!(profit_harness.query_by_label("Volume").is_some());
+        assert!(profit_harness.query_by_label("Cost").is_some());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared = shared(&dir);
+        let mut buy_order_book = rich_book(34);
+        buy_order_book.best_bid = Some(isk("4,600.00"));
+        buy_order_book.source_sold_a_day = Some(10_000);
+        let mut data = PageData::default();
+        data.hub = Some(Hub {
+            id: 1,
+            name: "Amamake".to_owned(),
+            buy_style: BuyStyle::BuyOrder,
+            ..Hub::default()
+        });
+        data.books = vec![buy_order_book];
+        data.details = BTreeMap::from([(34, detail(Some(70)))]);
+        let state = State {
+            shared,
+            data,
+            names: BTreeMap::from([(34, "Tritanium".to_owned())]),
+            fees: explore_fees(),
+            cargo: Volume::from_ten_thousandths(1_000_000),
+            source_name: "Heimatar".to_owned(),
+            character_id: Some(9001),
+            left_out: 0,
+            drawn: None,
+            card_rect: egui::Rect::NOTHING,
+        };
+        let mut harness = harness(state);
+        harness.get_by_label("Buy orders 1").click();
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Open next in game").is_some());
+    }
+
+    #[test]
+    fn explore_columns_use_the_source_name_and_drop_empty_region_brackets() {
+        let with_region = columns("Amamake buy orders", "Heimatar", "Heimatar");
+        assert_eq!(with_region[1].label, "Heimatar sell");
+        assert_eq!(with_region[3].label, "Sold/day (Heimatar)");
+        let no_region = columns("Amamake buy orders", "", "Source");
+        assert_eq!(no_region[1].label, "Source sell");
+        assert_eq!(no_region[3].label, "Sold/day");
+    }
+
+    #[test]
+    fn explore_left_out_adds_to_the_items_that_could_not_be_priced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = saved_state(&dir);
+        state.left_out = 2;
+        let harness = harness(state);
+        assert!(
+            harness
+                .get_by_label("2 items could not be priced")
+                .rect()
+                .width()
+                > 0.0
+        );
     }
 }
