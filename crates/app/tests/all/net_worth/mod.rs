@@ -10,9 +10,9 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use crate::ui::{coloured, hover, hover_at, on_row, shown, snapshot};
+    use crate::ui::{coloured, hover, hover_at, on_row, shown, snapshot, wait_for_worker};
     use egui::accesskit::{Role, Toggled};
     use egui::{pos2, vec2};
     use egui_kittest::Harness;
@@ -290,7 +290,11 @@ mod tests {
         };
         let mut harness = Harness::builder()
             .with_size(vec2(1280.0, 800.0))
-            .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
+            .build_eframe(move |cc| {
+                let mut app = App::new(&cc.egui_ctx, config).expect("the app starts");
+                wait_for_worker(app.shared_mut());
+                app
+            });
         harness.state_mut().shared_mut().market = Arc::new(Prices::new(forge));
         harness.state_mut().shared_mut().plex_http = Arc::new(FakePlex::offline());
         // The login characters are already loaded at the first frame, so the first frame sees
@@ -482,13 +486,16 @@ mod tests {
         }
     }
 
-    /// Asks the market for the file and runs frames until the download is held.
+    /// Asks the market for the file and runs frames until the download is held. On giving up, the
+    /// panic says what the refresh was doing: queued or running, stopped with the worker, or
+    /// failed with its answer, and how long the wait lasted.
     fn download(harness: &mut Harness<'static, App>) {
         {
             let shared = harness.state_mut().shared_mut();
             let market = Arc::clone(&shared.market);
             market.refresh(&shared.worker, NOW, true);
         }
+        let waited = Instant::now();
         for _ in 0..500 {
             harness.run();
             if harness
@@ -503,7 +510,15 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        panic!("the market file did not arrive");
+        let market = Arc::clone(&harness.state_mut().shared_mut().market);
+        panic!(
+            "the market file did not arrive: waited {:.1} s, running {}, stopped {}, \
+             last failure {:?}",
+            waited.elapsed().as_secs_f32(),
+            market.running(),
+            market.stopped(),
+            market.last_failure()
+        );
     }
 
     fn stack(item_id: i64, type_id: u32, quantity: u64, singleton: bool) -> Asset {

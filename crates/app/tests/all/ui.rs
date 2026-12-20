@@ -2,13 +2,13 @@
 //! Shared helpers for the UI tests: find a label, check that two texts share a row, click, hover
 //! and read the tooltip, check a colour, wait for the app, and take a snapshot. Every helper is
 //! generic over the harness state, so the helpers' own tests can use a small test UI.
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, Node};
-use eve_means_of_profit::images;
+use eve_means_of_profit::{Shared, images};
 
 /// An image server that never answers, so a snapshot does not depend on the network.
 pub(crate) struct NoImages;
@@ -28,6 +28,21 @@ static EMPTY_IMAGES: LazyLock<tempfile::TempDir> =
 /// whatever the image server answered during the run.
 pub(crate) fn no_images<S>(harness: &mut Harness<'_, S>) {
     images::init(&harness.ctx, EMPTY_IMAGES.path(), Arc::new(NoImages));
+}
+
+/// Waits until the app's worker has run every job queued so far, the start-up reads included.
+/// Call it inside the harness build, right after `App::new`: the harness draws its first frame in
+/// that build, and a read that lands later makes that frame see no characters, so the ones that
+/// appear afterwards are recorded as a change (on a fast build this wrote a net worth point
+/// before any test code ran).
+pub(crate) fn wait_for_worker(shared: &mut Shared) {
+    let (done, wait) = mpsc::channel();
+    let queued = shared.worker.run(Box::new(move || {
+        done.send(()).expect("the test waits for the marker");
+    }));
+    assert!(queued, "the worker runs");
+    wait.recv_timeout(Duration::from_secs(10))
+        .expect("the worker reaches the marker");
 }
 
 /// The first node that shows `text`: labelled with it, or holding it as a value (dropdowns and

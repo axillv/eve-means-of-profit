@@ -545,7 +545,11 @@ fn start(env: &Env, eve: FakeEve, clock: i64) -> Harness<'static, App> {
     let mut harness = Harness::builder()
         .with_size(vec2(1280.0, 800.0))
         .with_max_steps(crate::SETTLE_STEPS)
-        .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
+        .build_eframe(move |cc| {
+            let mut app = App::new(&cc.egui_ctx, config).expect("the app starts");
+            crate::ui::wait_for_worker(app.shared_mut());
+            app
+        });
     crate::ui::no_images(&mut harness);
     harness.state_mut().shared_mut().market = Arc::new(Prices::new(Box::new(EmptyForge)));
     harness
