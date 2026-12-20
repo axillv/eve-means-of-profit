@@ -41,6 +41,7 @@ pub mod hover;
 pub mod hub_card;
 pub mod hub_job;
 pub mod hub_settings;
+pub mod hub_update;
 pub mod inputs;
 pub mod menu;
 pub mod page;
