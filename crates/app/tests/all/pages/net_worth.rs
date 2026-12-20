@@ -35,10 +35,10 @@ fn nw_seen(
 ) -> Snapshot {
     Snapshot::Seen(Holdings {
         wallet: wallet.map(nw_isk),
-        assets: assets.iter().copied().collect(),
+        assets: Some(assets.iter().copied().collect()),
         sell_orders: sell_orders.map(nw_isk),
         buy_escrow: buy_escrow.map(nw_isk),
-        jobs_output: jobs.iter().copied().collect(),
+        jobs_output: Some(jobs.iter().copied().collect()),
     })
 }
 

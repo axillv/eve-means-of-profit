@@ -72,8 +72,14 @@ impl Store {
             Snapshot::Seen(holdings) => {
                 let (previous_assets, previous_jobs) =
                     previous_seen_sets(&tx, &record.character)?.unwrap_or((None, None));
-                let assets = set_for(&tx, previous_assets, &holdings.assets)?;
-                let jobs = set_for(&tx, previous_jobs, &holdings.jobs_output)?;
+                let assets = match &holdings.assets {
+                    Some(items) => Some(set_for(&tx, previous_assets, items)?),
+                    None => None,
+                };
+                let jobs = match &holdings.jobs_output {
+                    Some(items) => Some(set_for(&tx, previous_jobs, items)?),
+                    None => None,
+                };
                 let money = (
                     stored_money(holdings.wallet),
                     stored_money(holdings.sell_orders),
@@ -85,7 +91,7 @@ impl Store {
                     record.at,
                     KIND_SEEN,
                     money,
-                    (Some(assets), Some(jobs)),
+                    (assets, jobs),
                 )?
             }
             Snapshot::Removed => insert_record(
@@ -367,10 +373,16 @@ impl RawRecord {
         let snapshot = match self.kind {
             KIND_SEEN => Snapshot::Seen(Holdings {
                 wallet: self.wallet.map(Money::from_ten_thousandths),
-                assets: items_of(tx, required_set(self.assets_set, self.id, "assets_set")?)?,
+                assets: match self.assets_set {
+                    Some(set) => Some(items_of(tx, set)?),
+                    None => None,
+                },
                 sell_orders: self.sell_orders.map(Money::from_ten_thousandths),
                 buy_escrow: self.buy_escrow.map(Money::from_ten_thousandths),
-                jobs_output: items_of(tx, required_set(self.jobs_set, self.id, "jobs_set")?)?,
+                jobs_output: match self.jobs_set {
+                    Some(set) => Some(items_of(tx, set)?),
+                    None => None,
+                },
             }),
             KIND_IMPORTED => Snapshot::Imported(imported_parts(tx, self.id)?),
             KIND_REMOVED => Snapshot::Removed,
@@ -483,14 +495,6 @@ fn items_of(tx: &Transaction<'_>, set: i64) -> Result<BTreeMap<TypeId, u64>> {
         items.insert(type_id, from_stored(units, ITEMS, id, "units")?);
     }
     Ok(items)
-}
-
-fn required_set(set: Option<i64>, row: i64, column: &str) -> Result<i64> {
-    set.ok_or_else(|| {
-        StoreError::BadData(format!(
-            "{RECORDS} row {row}, column {column}: a seen record has no set"
-        ))
-    })
 }
 
 fn imported_parts(tx: &Transaction<'_>, record: i64) -> Result<BTreeMap<Part, Money>> {
@@ -755,6 +759,70 @@ mod tests {
             .into_iter()
             .map(|account| (account.id, account.name, account.characters))
             .collect()
+    }
+
+    #[test]
+    fn never_fetched_assets_and_jobs_stay_none_after_reopen_and_stay_distinct_from_empty() {
+        let (_dir, path, mut store) = open_temp();
+        let key = CharacterKey::Id(1);
+        let never_fetched = Holdings {
+            wallet: Some(Money::from_ten_thousandths(100)),
+            assets: None,
+            sell_orders: None,
+            buy_escrow: None,
+            jobs_output: None,
+        };
+        let fetched_empty = Holdings {
+            wallet: Some(Money::from_ten_thousandths(100)),
+            assets: Some(BTreeMap::new()),
+            sell_orders: None,
+            buy_escrow: None,
+            jobs_output: Some(BTreeMap::new()),
+        };
+        for (at, holdings) in [
+            (1_000, never_fetched.clone()),
+            (2_000, fetched_empty.clone()),
+        ] {
+            store
+                .add_record(&Record {
+                    character: key.clone(),
+                    at,
+                    snapshot: Snapshot::Seen(holdings),
+                })
+                .expect("the record is written");
+        }
+        drop(store);
+
+        let mut reopened = Store::open(&path, 2_000).expect("reopen").store;
+        let records = reopened.records(0, 3_000).expect("records read");
+        assert_eq!(
+            records,
+            vec![
+                Record {
+                    character: key.clone(),
+                    at: 1_000,
+                    snapshot: Snapshot::Seen(never_fetched),
+                },
+                Record {
+                    character: key,
+                    at: 2_000,
+                    snapshot: Snapshot::Seen(fetched_empty),
+                },
+            ]
+        );
+
+        let raw = rusqlite::Connection::open(&path).expect("raw connection");
+        let (nulls, non_nulls): (i64, i64) = raw
+            .query_row(
+                "SELECT \
+                 SUM(assets_set IS NULL AND jobs_set IS NULL), \
+                 SUM(assets_set IS NOT NULL AND jobs_set IS NOT NULL) \
+                 FROM net_worth_records",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("column check");
+        assert_eq!((nulls, non_nulls), (1, 1));
     }
 
     #[test]

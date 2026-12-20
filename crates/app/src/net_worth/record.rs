@@ -122,12 +122,15 @@ fn holdings(
     };
     let orders = data.orders.as_ref().map(|fetched| fetched.data.as_slice());
     let assets = match data.assets.as_ref() {
-        Some(fetched) => asset_units(&fetched.data.assets.assets, sde)?,
-        None => BTreeMap::new(),
+        Some(fetched) => Some(asset_units(&fetched.data.assets.assets, sde)?),
+        None => None,
     };
     let (jobs_output, missing_recipe) = match data.jobs.as_ref() {
-        Some(fetched) => jobs_output(&fetched.data, recipes)?,
-        None => (BTreeMap::new(), false),
+        Some(fetched) => {
+            let (output, missing_recipe) = jobs_output(&fetched.data, recipes)?;
+            (Some(output), missing_recipe)
+        }
+        None => (None, false),
     };
     let holdings = Holdings {
         wallet: data.wallet.as_ref().map(|fetched| fetched.data),
@@ -247,8 +250,12 @@ fn latest_types(store: &mut Store, now: i64) -> Result<BTreeSet<TypeId>, String>
     };
     for member in point.members.values() {
         if let Snapshot::Seen(holdings) = &member.snapshot {
-            types.extend(holdings.assets.keys().copied());
-            types.extend(holdings.jobs_output.keys().copied());
+            if let Some(assets) = &holdings.assets {
+                types.extend(assets.keys().copied());
+            }
+            if let Some(jobs) = &holdings.jobs_output {
+                types.extend(jobs.keys().copied());
+            }
         }
     }
     Ok(types)
@@ -515,10 +522,10 @@ mod tests {
         let key = CharacterKey::Id(MAIN);
         let holdings = Holdings {
             wallet: Some(isk("100.00")),
-            assets: BTreeMap::new(),
+            assets: Some(BTreeMap::new()),
             sell_orders: Some(Money::ZERO),
             buy_escrow: Some(Money::ZERO),
-            jobs_output: BTreeMap::new(),
+            jobs_output: Some(BTreeMap::new()),
         };
         store
             .add_record(&Record {

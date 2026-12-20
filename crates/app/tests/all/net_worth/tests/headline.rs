@@ -163,10 +163,10 @@ fn an_unpriced_type_is_named_with_its_units_on_hover() {
             NOW,
             Snapshot::Seen(Holdings {
                 wallet: Some(isk("1,000,000.00")),
-                assets: BTreeMap::from([(587, 3)]),
+                assets: Some(BTreeMap::from([(587, 3)])),
                 sell_orders: None,
                 buy_escrow: None,
-                jobs_output: BTreeMap::new(),
+                jobs_output: Some(BTreeMap::new()),
             }),
         ))
         .expect("the record is written");

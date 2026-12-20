@@ -234,8 +234,12 @@ fn priced_types(points: &[Point]) -> BTreeSet<TypeId> {
     for point in points {
         for member in point.members.values() {
             if let Snapshot::Seen(holdings) = &member.snapshot {
-                types.extend(holdings.assets.keys().copied());
-                types.extend(holdings.jobs_output.keys().copied());
+                if let Some(assets) = &holdings.assets {
+                    types.extend(assets.keys().copied());
+                }
+                if let Some(jobs) = &holdings.jobs_output {
+                    types.extend(jobs.keys().copied());
+                }
             }
         }
     }

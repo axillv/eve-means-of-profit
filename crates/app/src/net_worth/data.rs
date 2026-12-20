@@ -198,10 +198,10 @@ mod tests {
     fn main_snapshot() -> Snapshot {
         Snapshot::Seen(Holdings {
             wallet: Some(isk("1,234,567.89")),
-            assets: BTreeMap::from([(PAU, 160)]),
+            assets: Some(BTreeMap::from([(PAU, 160)])),
             sell_orders: Some(isk("6,120,000.00")),
             buy_escrow: Some(isk("550,100.00")),
-            jobs_output: BTreeMap::from([(PAU, 10)]),
+            jobs_output: Some(BTreeMap::from([(PAU, 10)])),
         })
     }
 
@@ -310,10 +310,10 @@ mod tests {
         // Two PLEX items in the assets join the vault's units under the same type.
         let with_plex_assets = point_with(Snapshot::Seen(Holdings {
             wallet: Some(isk("1,234,567.89")),
-            assets: BTreeMap::from([(PAU, 160), (PLEX, 2)]),
+            assets: Some(BTreeMap::from([(PAU, 160), (PLEX, 2)])),
             sell_orders: Some(isk("6,120,000.00")),
             buy_escrow: Some(isk("550,100.00")),
-            jobs_output: BTreeMap::from([(PAU, 10)]),
+            jobs_output: Some(BTreeMap::from([(PAU, 10)])),
         }));
         let valued =
             price_point(&with_plex_assets, &unpriced_copy, 500, &all, true).expect("value");

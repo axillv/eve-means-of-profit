@@ -44,20 +44,20 @@ mod tests {
     fn wallet_only(wallet: &str) -> Holdings {
         Holdings {
             wallet: Some(money(wallet)),
-            assets: BTreeMap::new(),
+            assets: Some(BTreeMap::new()),
             sell_orders: None,
             buy_escrow: None,
-            jobs_output: BTreeMap::new(),
+            jobs_output: Some(BTreeMap::new()),
         }
     }
 
     fn with_assets(assets: &[(u32, u64)]) -> Holdings {
         Holdings {
             wallet: Some(money("100.00")),
-            assets: assets.iter().copied().collect(),
+            assets: Some(assets.iter().copied().collect()),
             sell_orders: None,
             buy_escrow: None,
-            jobs_output: BTreeMap::new(),
+            jobs_output: Some(BTreeMap::new()),
         }
     }
 
@@ -96,10 +96,10 @@ mod tests {
             1_000,
             Holdings {
                 wallet: Some(money("100.00")),
-                assets: BTreeMap::from([(34, 1_000), (11_399, 3)]),
+                assets: Some(BTreeMap::from([(34, 1_000), (11_399, 3)])),
                 sell_orders: Some(money("200.00")),
                 buy_escrow: None,
-                jobs_output: BTreeMap::from([(2_185, 10)]),
+                jobs_output: Some(BTreeMap::from([(2_185, 10)])),
             },
         );
         let second = seen(b(), 2_000, wallet_only("50.00"));
