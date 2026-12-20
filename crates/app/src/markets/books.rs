@@ -928,9 +928,9 @@ fn risk(book: &Book, now: i64) -> Cell {
 pub struct BookDetail {
     /// The source region's 30-day median price, when its history is held.
     pub source_middle: Option<Money>,
-    /// Units the source region sold in the 7 days ending today.
+    /// Units the source region sold in the 7 days ending yesterday.
     pub source_sold_a_week: Option<u64>,
-    /// Units the destination region sold in the 7 days ending today.
+    /// Units the destination region sold in the 7 days ending yesterday.
     pub sold_a_week: Option<u64>,
     /// The destination's serving sell orders as (order id, price, units), lowest price first.
     pub sell: Vec<(u64, Money, u64)>,
@@ -958,13 +958,14 @@ pub fn book_detail(
 
 const WEEK_DAYS: i64 = 7;
 
-/// Total units sold on the days from `today - 6` through `today`, both ends counted.
+/// Total units sold on the days from `today - 7` through `today - 1`, both ends counted.
 fn week_units(days: &[HistoryDay], today: i64) -> Option<u64> {
-    let first = today.checked_sub(WEEK_DAYS.checked_sub(1)?)?;
+    let last = today.checked_sub(1)?;
+    let first = last.checked_sub(WEEK_DAYS.checked_sub(1)?)?;
     let mut sum: Option<u64> = None;
     for day in days
         .iter()
-        .filter(|day| first <= day.day && day.day <= today)
+        .filter(|day| first <= day.day && day.day <= last)
     {
         sum = Some(sum.unwrap_or(0).checked_add(day.volume)?);
     }
@@ -1158,7 +1159,25 @@ mod tests {
     }
 
     #[test]
-    fn the_week_counts_seven_days_ending_today() {
+    fn the_week_counts_seven_days_ending_yesterday() {
+        let days = [
+            history_day(20_493, 1, 1_000),
+            history_day(20_494, 1, 30),
+            history_day(20_500, 1, 70),
+            history_day(20_501, 1, 500),
+        ];
+        let source_days = [
+            history_day(20_493, 1, 500),
+            history_day(20_494, 1, 3),
+            history_day(20_499, 1, 7),
+        ];
+        let detail = book_detail(&[], &days, &source_days, 20_501);
+        assert_eq!(detail.sold_a_week, Some(100));
+        assert_eq!(detail.source_sold_a_week, Some(10));
+    }
+
+    #[test]
+    fn the_week_window_starts_seven_days_before_yesterday() {
         let days = [
             history_day(20_493, 1, 1_000),
             history_day(20_494, 1, 30),
@@ -1171,8 +1190,8 @@ mod tests {
             history_day(20_499, 1, 7),
         ];
         let detail = book_detail(&[], &days, &source_days, 20_500);
-        assert_eq!(detail.sold_a_week, Some(100));
-        assert_eq!(detail.source_sold_a_week, Some(10));
+        assert_eq!(detail.sold_a_week, Some(1_030));
+        assert_eq!(detail.source_sold_a_week, Some(510));
     }
 
     #[test]

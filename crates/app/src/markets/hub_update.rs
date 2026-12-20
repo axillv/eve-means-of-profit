@@ -1056,8 +1056,8 @@ mod tests {
                     order(4, TRITANIUM, AMARR, AMARR_SYSTEM, false, "5.00", 300),
                     order(5, TRITANIUM, AMARR, AMARR_SYSTEM, false, "5.10", 200),
                 ],
-                vec![history_day(TODAY, 1_000)],
-                vec![history_day(TODAY, 500)],
+                vec![history_day(TODAY - 1, 1_000)],
+                vec![history_day(TODAY - 1, 500)],
             ),
         ];
         let done = done(from, to, NOW, Some(NOW - 100), None, plans, &env.star);
