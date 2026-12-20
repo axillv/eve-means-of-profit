@@ -15,6 +15,7 @@ pub(crate) use crate::build::prices::{OLD_SECS, STALE_SECS};
 
 /// One market order, as the table shows it.
 pub(crate) struct Entry {
+    pub order_id: i64,
     pub type_id: TypeId,
     pub sell: bool,
     pub corporation: bool,
@@ -65,6 +66,7 @@ pub(crate) fn entries(cx: &mut Shared, now: i64) -> Vec<Entry> {
                 if worse { gap } else { None }
             });
             entries.push(Entry {
+                order_id: order.order_id,
                 type_id: order.type_id,
                 sell: !order.is_buy,
                 corporation: order.is_corporation,
@@ -104,18 +106,29 @@ pub(crate) fn footer(shown: &[&Entry]) -> String {
                 i128::from(entry.price.ten_thousandths()).checked_mul(i128::from(entry.left))?;
             sum.checked_add(value)
         });
+    let mut unknown_escrow = false;
+    let mut known_buy = false;
     let escrow = shown
         .iter()
         .filter(|entry| !entry.sell)
         .try_fold(0i128, |sum, entry| {
-            let value = i128::from(entry.escrow.unwrap_or(Money::ZERO).ten_thousandths());
-            sum.checked_add(value)
+            let Some(escrow) = entry.escrow else {
+                unknown_escrow = true;
+                return Some(sum);
+            };
+            known_buy = true;
+            sum.checked_add(i128::from(escrow.ten_thousandths()))
         });
+    let escrow_text = match (escrow, unknown_escrow, known_buy) {
+        (_, true, false) => "—".to_owned(),
+        (Some(sum), true, true) => format!("{} (incomplete)", isk_text(Some(sum))),
+        (sum, _, _) => isk_text(sum),
+    };
     format!(
         "{} orders · sell {} · escrow {}",
         shown.len(),
         isk_text(sell),
-        isk_text(escrow),
+        escrow_text,
     )
 }
 
@@ -194,10 +207,46 @@ pub(crate) fn age_label(age: Option<i64>) -> String {
 mod tests {
     use super::*;
 
+    fn order_entry(order_id: i64, sell: bool, escrow: Option<Money>) -> Entry {
+        Entry {
+            order_id,
+            type_id: 11_688,
+            sell,
+            corporation: false,
+            item: "Tritanium".to_owned(),
+            character: "Main".to_owned(),
+            location: "Jita IV - Moon 4".to_owned(),
+            price: Money::from_ten_thousandths(10_000),
+            left: 1,
+            total: 1,
+            issued: 0,
+            expires_in: None,
+            escrow,
+            forge_best: None,
+            beaten_by: None,
+            age: None,
+        }
+    }
+
     #[test]
     fn an_age_reads_in_units_and_is_old_after_a_day() {
         assert_eq!(age_label(None), "—");
         assert_eq!(age_label(Some(7_200)), "2h");
         assert_eq!(age_label(Some(90_000)), "1d old");
+    }
+
+    #[test]
+    fn unknown_escrow_is_left_out_of_the_sum_and_marked_incomplete() {
+        let known = order_entry(1, false, Some(Money::from_ten_thousandths(1_000_000)));
+        let unknown = order_entry(2, false, None);
+        assert_eq!(
+            footer(&[&known, &unknown]),
+            "2 orders · sell 0.00 · escrow 100.00 (incomplete)"
+        );
+        assert_eq!(footer(&[&known]), "1 orders · sell 0.00 · escrow 100.00");
+        assert_eq!(footer(&[&unknown]), "1 orders · sell 0.00 · escrow —");
+
+        let sell = order_entry(3, true, None);
+        assert_eq!(footer(&[&sell]), "1 orders · sell 1.00 · escrow 0.00");
     }
 }
