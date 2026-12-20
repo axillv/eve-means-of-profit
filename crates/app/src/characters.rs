@@ -548,7 +548,19 @@ fn apply(inner: &mut Inner, cx: &mut Shared, ctx: &Context, msg: Msg) {
         Msg::Removed { id, name, result } => {
             inner.busy = None;
             match result {
-                Ok(()) => cx.session.remove_character(id),
+                Ok(()) => {
+                    cx.session.remove_character(id);
+                    let record = mop_core::net_worth::Record {
+                        character: mop_core::net_worth::CharacterKey::Id(id),
+                        at: (cx.clock)(),
+                        snapshot: mop_core::net_worth::Snapshot::Removed,
+                    };
+                    if let Err(error) = cx.store.add_record(&record) {
+                        cx.notices.push(Notice::error(format!(
+                            "Could not record net worth: {error}"
+                        )));
+                    }
+                }
                 Err(error) => cx
                     .notices
                     .push(Notice::error(format!("Could not remove {name}: {error}"))),

@@ -279,6 +279,7 @@ mod tests {
             by_part,
             by_character: BTreeMap::new(),
             total: money(total),
+            unknown: BTreeMap::new(),
             unpriced: BTreeMap::new(),
             stale,
         };

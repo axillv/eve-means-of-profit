@@ -41,6 +41,8 @@ pub struct MemberValue {
     pub record_at: i64,
     /// Whether the values are jEve's own, never re-priced.
     pub imported: bool,
+    /// Parts whose amount is not known.
+    pub unknown: BTreeSet<Part>,
 }
 
 /// Values one point with `pricer`, whose day is the point's own, and adds the PLEX vault.
@@ -109,12 +111,14 @@ fn member_values(
             members: BTreeMap::from([(key.clone(), member.clone())]),
         };
         let valued = value_with(&one, price, &all_shown)?;
+        let unknown = valued.unknown.into_keys().collect();
         values.insert(
             key.clone(),
             MemberValue {
                 parts: valued.by_part,
                 record_at: member.record_at,
                 imported: is_imported(member),
+                unknown,
             },
         );
     }

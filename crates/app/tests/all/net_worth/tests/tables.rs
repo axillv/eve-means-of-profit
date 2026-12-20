@@ -100,7 +100,12 @@ fn the_by_character_table_lists_each_character_its_parts_and_its_data_age() {
         &harness,
         "Alt",
         &[
-            "0.00", "3,890.00", "0.00", "0.00", "0.00", "0.00", "3,890.00", "1d",
+            "—",
+            "3,890.00",
+            "0.00",
+            "0.00",
+            "3,890.00 · incomplete",
+            "1d",
         ]
     ));
     assert!(on_row(
@@ -149,7 +154,7 @@ fn the_right_now_table_shows_each_part_its_share_basis_and_age() {
     assert!(on_row(
         &harness,
         "6.74%",
-        &["Wallet", "1,234,567.89", "wallet", "1d"]
+        &["Wallet", "1,234,567.89 · incomplete", "wallet", "1d"]
     ));
     assert!(on_row(
         &harness,
@@ -159,12 +164,17 @@ fn the_right_now_table_shows_each_part_its_share_basis_and_age() {
     assert!(on_row(
         &harness,
         "33.42%",
-        &["Sell orders", "6,120,000.00", "own price", "1d"]
+        &[
+            "Sell orders",
+            "6,120,000.00 · incomplete",
+            "own price",
+            "1d"
+        ]
     ));
     assert!(on_row(
         &harness,
         "3.00%",
-        &["Buy escrow", "550,100.00", "escrow", "1d"]
+        &["Buy escrow", "550,100.00 · incomplete", "escrow", "1d"]
     ));
     assert!(on_row(
         &harness,

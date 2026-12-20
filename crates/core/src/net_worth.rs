@@ -213,10 +213,12 @@ pub fn points(records: &[Record]) -> Points {
     }
 }
 
-/// One part of a character's value, and the units of each type that had no price.
+/// One part of a character's value, the units of each type that had no price, and the parts whose
+/// amount is not known.
 struct Valued {
     parts: BTreeMap<Part, Money>,
     unpriced: BTreeMap<Part, BTreeMap<TypeId, u64>>,
+    unknown: BTreeSet<Part>,
 }
 
 /// The value of one point: every part for every character, and the sum over the shown parts.
@@ -229,6 +231,8 @@ pub struct PointValue {
     pub by_character: BTreeMap<CharacterKey, Money>,
     /// Sum over the shown parts of all characters.
     pub total: Money,
+    /// Shown parts whose amount is not known, by part: the characters it is missing for. Left out of the value.
+    pub unknown: BTreeMap<Part, BTreeSet<CharacterKey>>,
     /// Units of the shown parts that had no price at the basis, summed over characters. Left out of the value.
     pub unpriced: BTreeMap<TypeId, u64>,
     pub stale: Vec<(CharacterKey, i64)>,
@@ -276,6 +280,7 @@ pub fn value_with(
         Part::ALL.iter().map(|&part| (part, Money::ZERO)).collect();
     let mut by_character = BTreeMap::new();
     let mut total = Money::ZERO;
+    let mut unknown: BTreeMap<Part, BTreeSet<CharacterKey>> = BTreeMap::new();
     let mut unpriced: BTreeMap<TypeId, u64> = BTreeMap::new();
 
     for (key, member) in &point.members {
@@ -289,6 +294,11 @@ pub fn value_with(
                     .checked_add(amount)
                     .ok_or(NetWorthError::Overflow)?;
                 total = total.checked_add(amount).ok_or(NetWorthError::Overflow)?;
+            }
+        }
+        for &part in &valued.unknown {
+            if shown.contains(&part) {
+                unknown.entry(part).or_default().insert(key.clone());
             }
         }
         for (part, units) in &valued.unpriced {
@@ -307,6 +317,7 @@ pub fn value_with(
         by_part,
         by_character,
         total,
+        unknown,
         unpriced,
         stale: point.stale(),
     })
@@ -320,14 +331,24 @@ fn value_member(
     let mut parts: BTreeMap<Part, Money> =
         Part::ALL.iter().map(|&part| (part, Money::ZERO)).collect();
     let mut unpriced = BTreeMap::new();
+    let mut unknown = BTreeSet::new();
     match snapshot {
         Snapshot::Seen(holdings) => {
-            parts.insert(Part::Wallet, holdings.wallet.unwrap_or(Money::ZERO));
-            parts.insert(
-                Part::SellOrders,
-                holdings.sell_orders.unwrap_or(Money::ZERO),
-            );
-            parts.insert(Part::BuyEscrow, holdings.buy_escrow.unwrap_or(Money::ZERO));
+            let wallet = holdings.wallet.unwrap_or_else(|| {
+                unknown.insert(Part::Wallet);
+                Money::ZERO
+            });
+            let sell_orders = holdings.sell_orders.unwrap_or_else(|| {
+                unknown.insert(Part::SellOrders);
+                Money::ZERO
+            });
+            let buy_escrow = holdings.buy_escrow.unwrap_or_else(|| {
+                unknown.insert(Part::BuyEscrow);
+                Money::ZERO
+            });
+            parts.insert(Part::Wallet, wallet);
+            parts.insert(Part::SellOrders, sell_orders);
+            parts.insert(Part::BuyEscrow, buy_escrow);
             let (assets, assets_unpriced) = priced_units(&holdings.assets, price, day)?;
             let (jobs, jobs_unpriced) = priced_units(&holdings.jobs_output, price, day)?;
             parts.insert(Part::Assets, assets);
@@ -343,7 +364,11 @@ fn value_member(
         // Removed characters are left out of points, so there is nothing to value.
         Snapshot::Removed => {}
     }
-    Ok(Valued { parts, unpriced })
+    Ok(Valued {
+        parts,
+        unpriced,
+        unknown,
+    })
 }
 
 /// The value of counted units at `basis`, and the units of each type that had no price.
@@ -932,5 +957,39 @@ mod tests {
                 CharacterKey::Name("Old".into())
             ]
         );
+    }
+
+    #[test]
+    fn an_unknown_wallet_is_reported_and_left_out_of_the_total() {
+        let known = Snapshot::Seen(Holdings {
+            wallet: Some(isk("100.00")),
+            assets: BTreeMap::new(),
+            sell_orders: Some(Money::ZERO),
+            buy_escrow: Some(Money::ZERO),
+            jobs_output: BTreeMap::new(),
+        });
+        let unknown_wallet = Snapshot::Seen(Holdings {
+            wallet: None,
+            assets: BTreeMap::new(),
+            sell_orders: Some(Money::ZERO),
+            buy_escrow: Some(Money::ZERO),
+            jobs_output: BTreeMap::new(),
+        });
+        let records = vec![rec(a(), 1_000, known), rec(b(), 1_000, unknown_wallet)];
+        let point = point_at(&records, 1_000);
+        let all = value(&point, PriceBasis::Midpoint, &market, &all_parts()).unwrap();
+        assert_eq!(all.total, isk("100.00"));
+        assert_eq!(
+            all.unknown,
+            BTreeMap::from([(Part::Wallet, BTreeSet::from([b()]))])
+        );
+
+        let shown: BTreeSet<Part> = Part::ALL
+            .iter()
+            .copied()
+            .filter(|&part| part != Part::Wallet)
+            .collect();
+        let without_wallet = value(&point, PriceBasis::Midpoint, &market, &shown).unwrap();
+        assert!(without_wallet.unknown.is_empty());
     }
 }
