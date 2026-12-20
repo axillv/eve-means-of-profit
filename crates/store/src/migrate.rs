@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use mop_core::industry::TypeId;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::{Result, StoreError};
@@ -469,9 +470,78 @@ CREATE INDEX change_list_by_character_time ON change_list (character_id, at);
 CREATE INDEX change_list_by_kind_id_time ON change_list (kind, entity_id, at);
 ";
 
+/// Step 2 of the user database layout: trade hubs and their child tables.
+const HUB_LAYOUT: &str = "
+CREATE TABLE hubs (
+    id INTEGER PRIMARY KEY,
+    name TEXT COLLATE NOCASE NOT NULL UNIQUE CHECK (length(name) > 0),
+    from_station INTEGER NOT NULL DEFAULT 60003760,
+    to_station INTEGER NOT NULL DEFAULT 60008494,
+    buy_style INTEGER NOT NULL DEFAULT 0 CHECK (buy_style IN (0, 1)),
+    sell_style INTEGER NOT NULL DEFAULT 1 CHECK (sell_style IN (0, 1)),
+    fill_days INTEGER CHECK (fill_days BETWEEN 1 AND 365),
+    buy_structure_fee INTEGER CHECK (buy_structure_fee BETWEEN 0 AND 500000),
+    sell_structure_fee INTEGER CHECK (sell_structure_fee BETWEEN 0 AND 500000),
+    stock_days INTEGER NOT NULL DEFAULT 7,
+    max_per_item INTEGER NOT NULL DEFAULT 2000000000000,
+    min_sold_day INTEGER NOT NULL DEFAULT 5,
+    rate_mode INTEGER NOT NULL DEFAULT 0 CHECK (rate_mode IN (0, 1)),
+    price_mode INTEGER NOT NULL DEFAULT 0 CHECK (price_mode IN (0, 1)),
+    top_n INTEGER NOT NULL DEFAULT 50,
+    cargo_m3 INTEGER NOT NULL CHECK (cargo_m3 >= 0),
+    budget INTEGER CHECK (budget >= 0)
+);
+CREATE TABLE hub_stock_items (
+    hub INTEGER NOT NULL REFERENCES hubs (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    PRIMARY KEY (hub, type_id)
+) WITHOUT ROWID;
+CREATE TABLE hub_hidden (
+    hub INTEGER NOT NULL REFERENCES hubs (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    PRIMARY KEY (hub, type_id)
+) WITHOUT ROWID;
+CREATE TABLE hub_item_styles (
+    hub INTEGER NOT NULL REFERENCES hubs (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    buy_style INTEGER NOT NULL CHECK (buy_style IN (0, 1)),
+    PRIMARY KEY (hub, type_id)
+) WITHOUT ROWID;
+CREATE TABLE hub_characters (
+    hub INTEGER NOT NULL REFERENCES hubs (id) ON DELETE CASCADE,
+    character_id INTEGER NOT NULL CHECK (character_id > 0),
+    PRIMARY KEY (hub, character_id)
+) WITHOUT ROWID;
+CREATE TABLE hub_reads (
+    hub INTEGER NOT NULL REFERENCES hubs (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    at INTEGER NOT NULL,
+    listed_units INTEGER NOT NULL CHECK (listed_units >= 0),
+    seller_count INTEGER NOT NULL CHECK (seller_count >= 0),
+    your_7d_units INTEGER NOT NULL CHECK (your_7d_units >= 0),
+    region_7d_units INTEGER NOT NULL CHECK (region_7d_units >= 0),
+    PRIMARY KEY (hub, type_id, at)
+) WITHOUT ROWID;
+";
+
+/// One layout step: the SQL that builds it and, optionally, the data it copies after that SQL.
+struct Step {
+    sql: &'static str,
+    after: Option<fn(&Connection) -> Result<()>>,
+}
+
 /// The layout steps, oldest first: step n is `STEPS[n - 1]`. A file records the step it is at in
 /// `PRAGMA application_id`, as [`MARK`] plus the step number.
-const STEPS: &[&str] = &[LAYOUT];
+const STEPS: &[Step] = &[
+    Step {
+        sql: LAYOUT,
+        after: None,
+    },
+    Step {
+        sql: HUB_LAYOUT,
+        after: Some(copy_legacy),
+    },
+];
 
 /// The high bytes of `PRAGMA application_id` for a file this app made ("MOP" and a zero byte); the
 /// low byte holds the step number, from 1 to 255.
@@ -599,8 +669,10 @@ fn open_connection(path: &Path) -> Result<Connection> {
 /// Opens the file at `path` with the given layout steps, in order, oldest first. The file's step is
 /// the low byte of `PRAGMA application_id`; a file from a newer step is refused before anything is
 /// written. A file that is not marked yet but holds step 1's layout is marked as step 1 first.
-fn open_with(path: &Path, now: i64, steps: &[&str]) -> Result<OpenedStore> {
-    let first = steps.first().copied().ok_or(StoreError::TooLarge)?;
+fn open_with(path: &Path, now: i64, steps: &[Step]) -> Result<OpenedStore> {
+    if steps.is_empty() {
+        return Err(StoreError::TooLarge);
+    }
     if !exists_with_content(path)? {
         return Ok(OpenedStore {
             store: create_layout(path, now, steps)?,
@@ -613,7 +685,7 @@ fn open_with(path: &Path, now: i64, steps: &[&str]) -> Result<OpenedStore> {
     let step = match step_of(&store.conn)? {
         Some(step) => step,
         None => {
-            if !is_current(&store.conn, first)? {
+            if !is_current(&store.conn, LAYOUT)? {
                 drop(store);
                 return aside_and_create(path, now, steps);
             }
@@ -626,7 +698,7 @@ fn open_with(path: &Path, now: i64, steps: &[&str]) -> Result<OpenedStore> {
     if step as usize > steps.len() {
         return Err(StoreError::NewerVersion);
     }
-    if layout_of(&store.conn)?.as_deref() != Some(first) {
+    if layout_of(&store.conn)?.as_deref() != Some(LAYOUT) {
         drop(store);
         return aside_and_create(path, now, steps);
     }
@@ -643,14 +715,17 @@ fn open_with(path: &Path, now: i64, steps: &[&str]) -> Result<OpenedStore> {
 /// Copies the closed file to `backups/`, then runs the steps after `step` in one transaction. A
 /// failing step rolls the transaction back, so the file stays at its earlier step, and the backup
 /// stays.
-fn upgrade(path: &Path, step: u32, now: i64, steps: &[&str]) -> Result<OpenedStore> {
+fn upgrade(path: &Path, step: u32, now: i64, steps: &[Step]) -> Result<OpenedStore> {
     let done = usize::try_from(step).map_err(|_e| StoreError::TooLarge)?;
     keep_backup(path, step, now)?;
     let mut conn = open_connection(path)?;
     let tx = conn.transaction()?;
     let later = steps.get(done..).ok_or(StoreError::TooLarge)?;
     for step in later {
-        tx.execute_batch(step)?;
+        tx.execute_batch(step.sql)?;
+        if let Some(after) = step.after {
+            after(&tx)?;
+        }
     }
     set_step(
         &tx,
@@ -665,7 +740,7 @@ fn upgrade(path: &Path, step: u32, now: i64, steps: &[&str]) -> Result<OpenedSto
 
 /// Renames the file at `path` to `<path>.old-test`, replacing an older one there, and creates a new
 /// file. The earlier file is put back when the new one cannot be made.
-fn aside_and_create(path: &Path, now: i64, steps: &[&str]) -> Result<OpenedStore> {
+fn aside_and_create(path: &Path, now: i64, steps: &[Step]) -> Result<OpenedStore> {
     let aside = aside_path(path);
     std::fs::rename(path, &aside).map_err(|source| io_error(path, source))?;
     match create_layout(path, now, steps) {
@@ -739,8 +814,10 @@ fn layout_of(conn: &Connection) -> Result<Option<String>> {
 
 /// Creates the file (or fills an empty one) by running every step in order, and records step 1's
 /// layout text and `now`.
-fn create_layout(path: &Path, now: i64, steps: &[&str]) -> Result<Store> {
-    let first = steps.first().copied().ok_or(StoreError::TooLarge)?;
+fn create_layout(path: &Path, now: i64, steps: &[Step]) -> Result<Store> {
+    if steps.is_empty() {
+        return Err(StoreError::TooLarge);
+    }
     OpenOptions::new()
         .write(true)
         .create(true)
@@ -750,11 +827,14 @@ fn create_layout(path: &Path, now: i64, steps: &[&str]) -> Result<Store> {
     let mut conn = open_connection(path)?;
     let tx = conn.transaction()?;
     for step in steps {
-        tx.execute_batch(step)?;
+        tx.execute_batch(step.sql)?;
+        if let Some(after) = step.after {
+            after(&tx)?;
+        }
     }
     tx.execute(
         "INSERT INTO meta (id, layout, created_at) VALUES (1, ?1, ?2)",
-        params![first, now],
+        params![LAYOUT, now],
     )?;
     set_step(
         &tx,
@@ -762,6 +842,160 @@ fn create_layout(path: &Path, now: i64, steps: &[&str]) -> Result<Store> {
     )?;
     tx.commit()?;
     Ok(Store { conn })
+}
+
+/// One old trade-route setup, read before copying it to `hubs`.
+struct LegacySetup {
+    name: String,
+    from_station: i64,
+    to_station: i64,
+    cargo_m3: i64,
+    budget: Option<i64>,
+    sell_mode: i64,
+}
+
+/// The old settings that may carry over to hub 1.
+#[derive(Default)]
+struct Picks {
+    pinned: Vec<TypeId>,
+    hidden: Vec<TypeId>,
+}
+
+/// Copies the old saved data into the hub tables: setups become hubs in id order, and hub 1 also
+/// takes the old route settings and item picks. With no setups, picks that hold at least one item
+/// make one default hub named "Jita to Amarr"; empty, missing or invalid picks make no hub. Missing
+/// or invalid picks copy no items, and the old tables and settings stay as they are.
+fn copy_legacy(conn: &Connection) -> Result<()> {
+    let setups = {
+        let mut stmt = conn.prepare(
+            "SELECT name, from_station, to_station, cargo_m3, budget, sell_mode
+             FROM trade_route_setups ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(LegacySetup {
+                name: row.get(0)?,
+                from_station: row.get(1)?,
+                to_station: row.get(2)?,
+                cargo_m3: row.get(3)?,
+                budget: row.get(4)?,
+                sell_mode: row.get(5)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let picks = legacy_setting(conn, "trade_routes.picks")?.and_then(|text| parse(&text));
+    let mut id: i64 = 0;
+    for setup in setups {
+        id = id.checked_add(1).ok_or(StoreError::TooLarge)?;
+        conn.execute(
+            "INSERT INTO hubs (id, name, from_station, to_station, sell_style, cargo_m3, budget)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                setup.name,
+                setup.from_station,
+                setup.to_station,
+                setup.sell_mode,
+                setup.cargo_m3,
+                setup.budget
+            ],
+        )?;
+    }
+    if id == 0 {
+        let has_picks = picks
+            .as_ref()
+            .is_some_and(|picks| !picks.pinned.is_empty() || !picks.hidden.is_empty());
+        if !has_picks {
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT INTO hubs (id, name, cargo_m3) VALUES (1, 'Jita to Amarr', 625000000)",
+            [],
+        )?;
+    }
+    let buy_style: i64 =
+        if legacy_setting(conn, "trade_routes.buy_style")?.as_deref() == Some("buy_order") {
+            1
+        } else {
+            0
+        };
+    let fill_days = legacy_setting(conn, "trade_routes.fill_days")?
+        .and_then(|text| text.parse::<u32>().ok())
+        .filter(|days| (1..=365).contains(days))
+        .map(i64::from);
+    let buy_structure_fee = legacy_setting(conn, "trade_routes.buy_structure_fee")?
+        .and_then(|text| text.parse::<u32>().ok())
+        .filter(|ppm| *ppm <= 500_000)
+        .map(i64::from);
+    conn.execute(
+        "UPDATE hubs SET buy_style = ?1, fill_days = ?2, buy_structure_fee = ?3,
+             sell_structure_fee = NULL WHERE id = 1",
+        params![buy_style, fill_days, buy_structure_fee],
+    )?;
+    if let Some(picks) = picks {
+        for type_id in picks.pinned {
+            conn.execute(
+                "INSERT INTO hub_stock_items (hub, type_id) VALUES (1, ?1)",
+                params![i64::from(type_id)],
+            )?;
+        }
+        for type_id in picks.hidden {
+            conn.execute(
+                "INSERT INTO hub_hidden (hub, type_id) VALUES (1, ?1)",
+                params![i64::from(type_id)],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The value of one old app setting, or `None` when it is missing.
+fn legacy_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// The old picks text, parsed with the same rules as the app's own parser.
+fn parse(text: &str) -> Option<Picks> {
+    let mut picks = Picks::default();
+    let mut seen_pinned = false;
+    let mut seen_hidden = false;
+    for part in text.split(';') {
+        let (key, ids) = part.split_once(':')?;
+        let list = match key {
+            "pinned" if !seen_pinned => {
+                seen_pinned = true;
+                &mut picks.pinned
+            }
+            "hidden" if !seen_hidden => {
+                seen_hidden = true;
+                &mut picks.hidden
+            }
+            _ => return None,
+        };
+        if ids.is_empty() {
+            continue;
+        }
+        for id in ids.split(',') {
+            list.push(id.parse::<TypeId>().ok()?);
+        }
+    }
+    if !seen_pinned && !seen_hidden {
+        return None;
+    }
+    normalise(&mut picks.pinned);
+    normalise(&mut picks.hidden);
+    Some(picks)
+}
+
+fn normalise(list: &mut Vec<TypeId>) {
+    list.sort_unstable();
+    list.dedup();
 }
 
 fn aside_path(path: &Path) -> PathBuf {
@@ -1029,14 +1263,27 @@ mod tests {
     fn a_later_step_upgrades_in_place_after_a_backup() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("eve.db");
-        let mut store = Store::open(&path, 1_000).unwrap().store;
+        let first = [Step {
+            sql: LAYOUT,
+            after: None,
+        }];
+        let mut store = open_with(&path, 1_000, &first).unwrap().store;
         store
             .set_setting("columns.build_buy_list", "volume,share")
             .unwrap();
         let layout = stored_layout(&path);
         drop(store);
 
-        let steps = [LAYOUT, "CREATE TABLE extra (x INTEGER);"];
+        let steps = [
+            Step {
+                sql: LAYOUT,
+                after: None,
+            },
+            Step {
+                sql: "CREATE TABLE extra (x INTEGER);",
+                after: None,
+            },
+        ];
         let opened = open_with(&path, 2_000, &steps).unwrap();
 
         assert_eq!(opened.started_fresh, None);
@@ -1055,9 +1302,22 @@ mod tests {
     fn a_step_that_fails_rolls_back_and_keeps_the_backup() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("eve.db");
-        drop(Store::open(&path, 1_000).unwrap());
+        let first = [Step {
+            sql: LAYOUT,
+            after: None,
+        }];
+        drop(open_with(&path, 1_000, &first).unwrap());
 
-        let steps = [LAYOUT, "CREATE TABLE extra (x INTEGER); THIS IS NOT SQL;"];
+        let steps = [
+            Step {
+                sql: LAYOUT,
+                after: None,
+            },
+            Step {
+                sql: "CREATE TABLE extra (x INTEGER); THIS IS NOT SQL;",
+                after: None,
+            },
+        ];
         let Err(err) = open_with(&path, 2_000, &steps) else {
             panic!("expected the upgrade to fail");
         };
