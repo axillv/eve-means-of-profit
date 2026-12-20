@@ -2,11 +2,12 @@
 
 use std::collections::BTreeSet;
 
+use mop_core::industry::TypeId;
 use mop_core::money::{Money, Rate};
 use mop_core::stock::CharacterId;
 use mop_core::trade_route::DEFAULT_CARGO;
 use mop_core::volume::Volume;
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use crate::error::{Result, StoreError};
 use crate::migrate::Store;
@@ -15,6 +16,9 @@ use crate::trade_routes::{DEFAULT_FROM_STATION, DEFAULT_TO_STATION};
 use crate::{bad_code, clean_name, ensure_free, from_stored, id_names};
 
 const TABLE: &str = "hubs";
+const STOCK: &str = "hub_stock_items";
+const HIDDEN: &str = "hub_hidden";
+const ITEM_STYLES: &str = "hub_item_styles";
 
 /// How a hub buys its stock: from sell orders, or by placing buy orders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -241,6 +245,29 @@ impl RawHub {
     }
 }
 
+fn ensure_hub(tx: &Transaction<'_>, hub: i64) -> Result<()> {
+    let exists = tx
+        .query_row("SELECT 1 FROM hubs WHERE id = ?1", params![hub], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !exists {
+        return Err(StoreError::NotFound);
+    }
+    Ok(())
+}
+
+fn read_hub_types(tx: &Transaction<'_>, hub: i64, table: &str) -> Result<Vec<TypeId>> {
+    let sql = format!("SELECT type_id FROM {table} WHERE hub = ?1 ORDER BY type_id");
+    let mut stmt = tx.prepare(&sql)?;
+    let raw = stmt
+        .query_map(params![hub], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    raw.into_iter()
+        .map(|value| from_stored::<TypeId>(value, table, hub, "type_id"))
+        .collect()
+}
+
 impl Store {
     /// Every hub, ordered by name and then id.
     pub fn hubs(&mut self) -> Result<Vec<Hub>> {
@@ -428,6 +455,139 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+
+    /// The items on a hub's stock list, ascending by type; empty when the hub is missing.
+    pub fn hub_stock(&mut self, hub: i64) -> Result<Vec<TypeId>> {
+        let tx = self.conn.transaction()?;
+        let types = read_hub_types(&tx, hub, STOCK)?;
+        tx.commit()?;
+        Ok(types)
+    }
+
+    /// Adds an item to a hub's stock list, taking it off the hidden list.
+    pub fn set_stock_item(&mut self, hub: i64, type_id: TypeId) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        ensure_hub(&tx, hub)?;
+        let type_id = i64::from(type_id);
+        tx.execute(
+            "DELETE FROM hub_hidden WHERE hub = ?1 AND type_id = ?2",
+            params![hub, type_id],
+        )?;
+        tx.execute(
+            "INSERT INTO hub_stock_items (hub, type_id) VALUES (?1, ?2) \
+             ON CONFLICT (hub, type_id) DO NOTHING",
+            params![hub, type_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes an item from a hub's stock list; removing an absent item succeeds.
+    pub fn remove_stock_item(&mut self, hub: i64, type_id: TypeId) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        ensure_hub(&tx, hub)?;
+        tx.execute(
+            "DELETE FROM hub_stock_items WHERE hub = ?1 AND type_id = ?2",
+            params![hub, i64::from(type_id)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The items hidden from Explore for a hub, ascending by type; empty when the hub is missing.
+    pub fn hub_hidden(&mut self, hub: i64) -> Result<Vec<TypeId>> {
+        let tx = self.conn.transaction()?;
+        let types = read_hub_types(&tx, hub, HIDDEN)?;
+        tx.commit()?;
+        Ok(types)
+    }
+
+    /// Hides or shows an item for a hub; hiding takes the item off the stock list.
+    pub fn set_hidden(&mut self, hub: i64, type_id: TypeId, hidden: bool) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        ensure_hub(&tx, hub)?;
+        let type_id = i64::from(type_id);
+        if hidden {
+            tx.execute(
+                "DELETE FROM hub_stock_items WHERE hub = ?1 AND type_id = ?2",
+                params![hub, type_id],
+            )?;
+            tx.execute(
+                "INSERT INTO hub_hidden (hub, type_id) VALUES (?1, ?2) \
+                 ON CONFLICT (hub, type_id) DO NOTHING",
+                params![hub, type_id],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM hub_hidden WHERE hub = ?1 AND type_id = ?2",
+                params![hub, type_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The buy style a hub uses for an item: its override, or the hub's own style when unset.
+    pub fn hub_item_style(&mut self, hub: i64, type_id: TypeId) -> Result<BuyStyle> {
+        let tx = self.conn.transaction()?;
+        let hub_code: Option<i64> = tx
+            .query_row(
+                "SELECT buy_style FROM hubs WHERE id = ?1",
+                params![hub],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(hub_code) = hub_code else {
+            return Err(StoreError::NotFound);
+        };
+        let override_code: Option<i64> = tx
+            .query_row(
+                "SELECT buy_style FROM hub_item_styles WHERE hub = ?1 AND type_id = ?2",
+                params![hub, i64::from(type_id)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let style = match override_code {
+            Some(code) => buy_style_from_code(code).ok_or_else(|| {
+                StoreError::BadData(format!(
+                    "{ITEM_STYLES} row {hub}/{type_id}, column buy_style: unknown code {code}"
+                ))
+            })?,
+            None => buy_style_from_code(hub_code)
+                .ok_or_else(|| bad_code(TABLE, hub, "buy_style", hub_code))?,
+        };
+        tx.commit()?;
+        Ok(style)
+    }
+
+    /// Sets or clears an item's buy style override for a hub; `None` falls back to the hub's style.
+    pub fn set_item_style(
+        &mut self,
+        hub: i64,
+        type_id: TypeId,
+        style: Option<BuyStyle>,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        ensure_hub(&tx, hub)?;
+        let type_id = i64::from(type_id);
+        match style {
+            Some(style) => {
+                tx.execute(
+                    "INSERT INTO hub_item_styles (hub, type_id, buy_style) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT (hub, type_id) DO UPDATE SET buy_style = excluded.buy_style",
+                    params![hub, type_id, buy_style_code(style)],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM hub_item_styles WHERE hub = ?1 AND type_id = ?2",
+                    params![hub, type_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -606,5 +766,189 @@ mod tests {
             ));
         }
         assert_eq!(store.hub(id).expect("read"), saved);
+    }
+
+    #[test]
+    fn stock_and_hidden_round_trip() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Jita").expect("add");
+        store.set_stock_item(hub, 36).expect("stock 36");
+        store.set_stock_item(hub, 34).expect("stock 34");
+        store.set_hidden(hub, 35, true).expect("hide 35");
+        assert_eq!(store.hub_stock(hub).expect("stock"), vec![34, 36]);
+        assert_eq!(store.hub_hidden(hub).expect("hidden"), vec![35]);
+        store.remove_stock_item(hub, 34).expect("remove 34");
+        assert_eq!(store.hub_stock(hub).expect("stock"), vec![36]);
+        store.remove_stock_item(hub, 34).expect("remove absent");
+        store.set_hidden(hub, 35, false).expect("show 35");
+        assert_eq!(store.hub_hidden(hub).expect("hidden"), Vec::<TypeId>::new());
+    }
+
+    #[test]
+    fn stock_and_hidden_exclude_each_other() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Jita").expect("add");
+        store.set_stock_item(hub, 34).expect("stock 34");
+        store.set_hidden(hub, 34, true).expect("hide 34");
+        assert!(store.hub_stock(hub).expect("stock").is_empty());
+        assert_eq!(store.hub_hidden(hub).expect("hidden"), vec![34]);
+        store.set_stock_item(hub, 34).expect("stock 34 again");
+        assert_eq!(store.hub_stock(hub).expect("stock"), vec![34]);
+        assert!(store.hub_hidden(hub).expect("hidden").is_empty());
+    }
+
+    #[test]
+    fn item_style_falls_back_to_the_hub_style() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Jita").expect("add");
+        let mut saved = store.hub(hub).expect("read");
+        saved.buy_style = BuyStyle::BuyOrder;
+        store.save_hub(&saved).expect("save");
+        assert_eq!(
+            store.hub_item_style(hub, 34).expect("style"),
+            BuyStyle::BuyOrder
+        );
+        store
+            .set_item_style(hub, 34, Some(BuyStyle::SellOrders))
+            .expect("override");
+        assert_eq!(
+            store.hub_item_style(hub, 34).expect("style"),
+            BuyStyle::SellOrders
+        );
+        store.set_item_style(hub, 34, None).expect("clear");
+        assert_eq!(
+            store.hub_item_style(hub, 34).expect("style"),
+            BuyStyle::BuyOrder
+        );
+        store.set_item_style(hub, 34, None).expect("clear absent");
+        assert_eq!(
+            store.hub_item_style(hub, 35).expect("style"),
+            BuyStyle::BuyOrder
+        );
+    }
+
+    #[test]
+    fn duplicate_stock_hidden_and_style_writes_are_idempotent() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Jita").expect("add");
+        store.set_stock_item(hub, 34).expect("stock once");
+        store.set_stock_item(hub, 34).expect("stock twice");
+        store.set_hidden(hub, 35, true).expect("hide once");
+        store.set_hidden(hub, 35, true).expect("hide twice");
+        store
+            .set_item_style(hub, 34, Some(BuyStyle::BuyOrder))
+            .expect("style once");
+        store
+            .set_item_style(hub, 34, Some(BuyStyle::BuyOrder))
+            .expect("style twice");
+        assert_eq!(store.hub_stock(hub).expect("stock"), vec![34]);
+        assert_eq!(store.hub_hidden(hub).expect("hidden"), vec![35]);
+        assert_eq!(
+            store.hub_item_style(hub, 34).expect("style"),
+            BuyStyle::BuyOrder
+        );
+    }
+
+    #[test]
+    fn deleting_a_hub_removes_its_stock_hidden_and_styles() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Jita").expect("add");
+        store.set_stock_item(hub, 34).expect("stock");
+        store.set_hidden(hub, 35, true).expect("hidden");
+        store
+            .set_item_style(hub, 34, Some(BuyStyle::BuyOrder))
+            .expect("style");
+        store.delete_hub(hub).expect("delete");
+        for table in ["hub_stock_items", "hub_hidden", "hub_item_styles"] {
+            let rows: i64 = store
+                .conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("count");
+            assert_eq!(rows, 0, "{table}");
+        }
+        assert!(matches!(
+            store.hub_item_style(hub, 34),
+            Err(StoreError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn a_missing_hub_fails_writes_and_has_empty_lists() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Jita").expect("add");
+        store.set_stock_item(hub, 34).expect("stock");
+        store.set_hidden(hub, 35, true).expect("hidden");
+        assert!(store.hub_stock(hub + 1).expect("stock").is_empty());
+        assert!(store.hub_hidden(hub + 1).expect("hidden").is_empty());
+        assert!(matches!(
+            store.set_stock_item(hub + 1, 34),
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            store.remove_stock_item(hub + 1, 34),
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            store.set_hidden(hub + 1, 34, true),
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            store.set_hidden(hub + 1, 34, false),
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            store.set_item_style(hub + 1, 34, Some(BuyStyle::BuyOrder)),
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            store.hub_item_style(hub + 1, 34),
+            Err(StoreError::NotFound)
+        ));
+        assert_eq!(store.hub_stock(hub).expect("stock"), vec![34]);
+        assert_eq!(store.hub_hidden(hub).expect("hidden"), vec![35]);
+    }
+
+    #[test]
+    fn stored_item_style_and_type_ids_are_checked() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Jita").expect("add");
+        store.set_stock_item(hub, 34).expect("stock");
+        store
+            .set_item_style(hub, 34, Some(BuyStyle::BuyOrder))
+            .expect("style");
+        store
+            .conn
+            .execute("PRAGMA ignore_check_constraints = ON", [])
+            .expect("ignore checks");
+        store
+            .conn
+            .execute(
+                "UPDATE hub_item_styles SET buy_style = 5 WHERE hub = ?1 AND type_id = 34",
+                params![hub],
+            )
+            .expect("break style");
+        let err = store.hub_item_style(hub, 34).expect_err("bad style");
+        let StoreError::BadData(what) = err else {
+            panic!("expected BadData, got {err:?}");
+        };
+        assert!(what.contains("hub_item_styles"), "{what}");
+        assert!(what.contains("buy_style"), "{what}");
+        assert!(what.contains('5'), "{what}");
+
+        store
+            .conn
+            .execute(
+                "UPDATE hub_stock_items SET type_id = -1 WHERE hub = ?1",
+                params![hub],
+            )
+            .expect("break type");
+        let err = store.hub_stock(hub).expect_err("bad type");
+        let StoreError::BadData(what) = err else {
+            panic!("expected BadData, got {err:?}");
+        };
+        assert!(what.contains("hub_stock_items"), "{what}");
+        assert!(what.contains("type_id"), "{what}");
     }
 }
