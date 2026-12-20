@@ -29,10 +29,14 @@ pub struct Secrets {
 
 /// Probes the keychain once. When it works the keychain is used (and a token left in the file by an earlier fallback is still found); when not, the file is used.
 pub fn open_secrets(dir: &Path) -> Secrets {
-    match probe(&Platform) {
+    open_secrets_with(dir, Box::new(Platform))
+}
+
+fn open_secrets_with(dir: &Path, keychain: Box<dyn Keychain>) -> Secrets {
+    match probe(keychain.as_ref()) {
         Ok(()) => Secrets {
             store: Box::new(KeychainFirst {
-                keychain: Box::new(KeychainStore::new(Box::new(Platform))),
+                keychain: Box::new(KeychainStore::new(keychain)),
                 file: Box::new(FileStore::new(dir)),
             }),
             fallback: None,
@@ -284,6 +288,8 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<(
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use tempfile::TempDir;
+
     use super::*;
 
     const CHARACTER: u64 = 90_000_001;
@@ -477,5 +483,41 @@ mod tests {
 
         assert_eq!(probe(fake.as_ref()), Err(NO_DEFAULT_STORE.to_owned()));
         assert!(!fake.holds(PROBE_USER));
+    }
+
+    #[test]
+    fn opening_with_a_working_keychain_keeps_the_token_out_of_the_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let fake = Arc::new(FakeKeychain::default());
+        let secrets = open_secrets_with(dir.path(), Box::new(Arc::clone(&fake)));
+        assert_eq!(secrets.fallback, None);
+        let token = RefreshToken::new("probe-check");
+
+        secrets.store.set(CHARACTER, &token).expect("set");
+        let read = secrets.store.get(CHARACTER).expect("get").expect("a token");
+        assert_eq!(read, token);
+        assert!(!dir.path().join(FILE_NAME).exists());
+
+        secrets.store.delete(CHARACTER).expect("delete");
+        assert_eq!(secrets.store.get(CHARACTER).expect("get"), None);
+        assert!(!fake.holds("character-90000001"));
+    }
+
+    #[test]
+    fn opening_with_a_failing_keychain_falls_back_to_the_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let fake = Arc::new(FakeKeychain::default());
+        fake.fail_next_set();
+        let secrets = open_secrets_with(dir.path(), Box::new(Arc::clone(&fake)));
+        assert_eq!(secrets.fallback.as_deref(), Some(NO_DEFAULT_STORE));
+        let token = RefreshToken::new("probe-check");
+
+        secrets.store.set(CHARACTER, &token).expect("set");
+        assert!(dir.path().join(FILE_NAME).exists());
+        let read = secrets.store.get(CHARACTER).expect("get").expect("a token");
+        assert_eq!(read, token);
+
+        secrets.store.delete(CHARACTER).expect("delete");
+        assert!(!dir.path().join(FILE_NAME).exists());
     }
 }
