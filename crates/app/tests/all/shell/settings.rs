@@ -125,7 +125,7 @@ fn ctrl_comma_and_the_view_menu_open_the_settings_page() {
         "no Settings window opens"
     );
 
-    harness.get_by_label("Build").click();
+    harness.state_mut().show_page(Page::Build);
     until(&mut harness, "the build pages again", build_page_shown);
     harness.get_by_label("View").click();
     until(&mut harness, "the View menu", |h| shown(h, "Settings…"));
@@ -316,14 +316,15 @@ fn the_settings_page_shows_the_rail_choices_below_the_density() {
 }
 
 #[test]
-fn a_rail_choice_is_saved_at_once_and_resizes_the_build_entry() {
+fn a_rail_choice_is_saved_at_once_and_resizes_a_rail_entry() {
     let folders = Folders::new();
     folders.install_game_data();
     folders.set_last_check(990_000);
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
     open_display(&mut harness);
-    assert!(harness.get_by_label("Build").rect().width() > 48.0);
+    let entry = Page::Jobs.label();
+    assert!(harness.get_by_label(entry).rect().width() > 48.0);
 
     let at = harness.get_by_label("Interface size").rect().center();
     scroll_display(&mut harness, at, -200.0);
@@ -335,8 +336,8 @@ fn a_rail_choice_is_saved_at_once_and_resizes_the_build_entry() {
     );
     assert!(harness.state_mut().shared_mut().rail_icons_only);
     assert!(
-        harness.get_by_label("Build").rect().width() <= 48.0,
-        "the icons-only Build entry is at most 48 px wide"
+        harness.get_by_label(entry).rect().width() <= 48.0,
+        "the icons-only rail entry is at most 48 px wide"
     );
 
     let at = harness.get_by_label("Copy path").rect().center();
@@ -349,8 +350,8 @@ fn a_rail_choice_is_saved_at_once_and_resizes_the_build_entry() {
     );
     assert!(!harness.state_mut().shared_mut().rail_icons_only);
     assert!(
-        harness.get_by_label("Build").rect().width() > 48.0,
-        "the labelled Build entry is wider again"
+        harness.get_by_label(entry).rect().width() > 48.0,
+        "the labelled rail entry is wider again"
     );
 }
 

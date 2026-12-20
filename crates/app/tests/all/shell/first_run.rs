@@ -89,22 +89,22 @@ fn a_later_start_shows_the_build_pages_without_the_welcome() {
 }
 
 #[test]
-fn the_rail_offers_build_and_setup_once_the_pages_are_shown() {
+fn the_rail_offers_setup_and_hides_build_once_the_pages_are_shown() {
     let folders = Folders::new();
     folders.install_game_data();
     folders.set_last_check(990_000);
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
-    assert_eq!(harness.query_all_by_label("Build").count(), 1);
+    assert_eq!(harness.query_all_by_label("Build").count(), 0);
     assert_eq!(harness.query_all_by_label(Page::Setup.label()).count(), 1);
     harness.get_by_label(Page::Setup.label()).click();
     until(&mut harness, "the setup panels", |h| shown(h, "Price rule"));
-    harness.get_by_label("Build").click();
+    harness.state_mut().show_page(Page::Build);
     until(&mut harness, "the build pages again", build_page_shown);
 }
 
 #[test]
-fn a_saved_icons_only_rail_starts_narrow_with_the_build_entry_short() {
+fn a_saved_icons_only_rail_starts_narrow_with_each_entry_short() {
     let folders = Folders::new();
     folders.install_game_data();
     folders.set_last_check(990_000);
@@ -112,21 +112,21 @@ fn a_saved_icons_only_rail_starts_narrow_with_the_build_entry_short() {
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
     assert!(
-        harness.get_by_label("Build").rect().width() <= 48.0,
-        "the icons-only Build entry is at most 48 px wide"
+        harness.get_by_label(Page::Jobs.label()).rect().width() <= 48.0,
+        "the icons-only rail entry is at most 48 px wide"
     );
 }
 
 #[test]
-fn a_rail_with_nothing_saved_shows_the_build_entry_wider_than_the_narrow_width() {
+fn a_rail_with_nothing_saved_shows_each_entry_wider_than_the_narrow_width() {
     let folders = Folders::new();
     folders.install_game_data();
     folders.set_last_check(990_000);
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
     assert!(
-        harness.get_by_label("Build").rect().width() > 48.0,
-        "the labelled Build entry is wider than 48 px"
+        harness.get_by_label(Page::Jobs.label()).rect().width() > 48.0,
+        "the labelled rail entry is wider than 48 px"
     );
 }
 

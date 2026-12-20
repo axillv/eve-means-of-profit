@@ -2,6 +2,23 @@ use super::*;
 
 use eve_means_of_profit::rail;
 
+/// The pages on the rail, top to bottom, with Characters and Settings at the bottom.
+fn rail_pages() -> [Page; 8] {
+    [
+        Page::Markets,
+        Page::Orders,
+        Page::Stockpiles,
+        Page::Assets,
+        Page::NetWorth,
+        Page::Jobs,
+        Page::Characters,
+        Page::Setup,
+    ]
+}
+
+/// The pages that have no rail entry.
+const HIDDEN: [Page; 3] = [Page::Today, Page::WhatToBuild, Page::Build];
+
 /// Today's panel titles on `page`, keyed by page. Markets has its own tests in `markets.rs`.
 fn page_panels(page: Page) -> &'static [&'static str] {
     match page {
@@ -34,7 +51,7 @@ fn the_rail_lists_the_pages_and_each_shows_its_panels() {
         for panel in panels {
             // Once each (a tab bar or a second copy would show twice); a title that is also
             // a rail label shows once more, on the rail.
-            let on_rail = Page::ALL.iter().any(|other| other.label() == *panel);
+            let on_rail = rail_pages().iter().any(|other| other.label() == *panel);
             assert_eq!(
                 harness.query_all_by_label(panel).count(),
                 if on_rail { 2 } else { 1 },
@@ -71,7 +88,7 @@ fn the_settings_entry_is_on_the_rail_once_and_shows_the_settings_panels() {
 
 /// The rail's left edge. Every rail entry starts there; panel titles start to its right.
 fn rail_left(harness: &Harness<'_, App>) -> f32 {
-    harness.get_by_label(Page::Build.label()).rect().min.x
+    harness.get_by_label(Page::Markets.label()).rect().min.x
 }
 
 /// The rect of the rail entry named `label`, not a same-named page title.
@@ -90,7 +107,7 @@ fn the_rail_groups_the_pages_and_wraps_only_at_spaces() {
     let mut harness = start(&env, FakeEve::new(Vec::new(), None), NOW);
     loaded(&mut harness);
 
-    let labels: Vec<&'static str> = Page::ALL.iter().map(|page| page.label()).collect();
+    let labels: Vec<&'static str> = rail_pages().iter().map(|page| page.label()).collect();
     let entries: Vec<Rect> = labels
         .iter()
         .map(|label| rail_entry(&harness, label))
@@ -154,7 +171,7 @@ fn rail_only(icons_only: bool) -> Harness<'static, Page> {
 
 /// The rail's labels, top to bottom.
 fn rail_labels(harness: &Harness<'_, Page>) -> Vec<&'static str> {
-    let mut labels: Vec<(&'static str, f32)> = Page::ALL
+    let mut labels: Vec<(&'static str, f32)> = rail_pages()
         .iter()
         .map(|page| {
             (
@@ -171,14 +188,14 @@ fn rail_labels(harness: &Harness<'_, Page>) -> Vec<&'static str> {
 fn the_icons_only_rail_is_narrow_and_lists_the_pages_in_the_same_order() {
     let labelled = rail_only(false);
     let icons = rail_only(true);
-    let expected: Vec<&'static str> = Page::ALL.iter().map(|page| page.label()).collect();
+    let expected: Vec<&'static str> = rail_pages().iter().map(|page| page.label()).collect();
     assert_eq!(rail_labels(&labelled), expected);
     assert_eq!(
         rail_labels(&icons),
         expected,
         "icons-only keeps the labels' order"
     );
-    for page in Page::ALL {
+    for page in rail_pages() {
         let label = page.label();
         let rect = icons.get_by_label(label).rect();
         assert!(
@@ -187,12 +204,24 @@ fn the_icons_only_rail_is_narrow_and_lists_the_pages_in_the_same_order() {
             rect.width()
         );
     }
+    for page in HIDDEN {
+        assert!(
+            labelled.query_all_by_label(page.label()).next().is_none(),
+            "{} has no labelled rail entry",
+            page.label()
+        );
+        assert!(
+            icons.query_all_by_label(page.label()).next().is_none(),
+            "{} has no icons-only rail entry",
+            page.label()
+        );
+    }
 }
 
 #[test]
 fn hovering_an_icons_only_entry_shows_its_label() {
     let mut harness = rail_only(true);
-    for page in Page::ALL {
+    for page in rail_pages() {
         let tip = crate::ui::hover(&mut harness, page.label());
         assert!(
             tip.iter().any(|text| text == page.title()),
@@ -206,7 +235,14 @@ fn hovering_an_icons_only_entry_shows_its_label() {
 #[test]
 fn clicking_an_icons_only_entry_shows_its_page() {
     let mut harness = rail_only(true);
-    for page in Page::ALL {
+    for page in HIDDEN {
+        assert!(
+            harness.query_by_label(page.label()).is_none(),
+            "{} has no rail entry",
+            page.label()
+        );
+    }
+    for page in rail_pages() {
         harness.get_by_label(page.label()).click();
         harness.run();
         assert_eq!(*harness.state(), page);
@@ -235,7 +271,7 @@ fn every_page_has_a_distinct_label_and_a_non_empty_title() {
 #[test]
 fn the_labelled_rail_lists_every_page_once_at_a_positive_size() {
     let harness = rail_only(false);
-    for page in Page::ALL {
+    for page in rail_pages() {
         assert_eq!(
             harness.query_all_by_label(page.label()).count(),
             1,
@@ -251,7 +287,14 @@ fn the_labelled_rail_lists_every_page_once_at_a_positive_size() {
 #[test]
 fn clicking_a_labelled_rail_entry_shows_its_page() {
     let mut harness = rail_only(false);
-    for page in Page::ALL {
+    for page in HIDDEN {
+        assert!(
+            harness.query_by_label(page.label()).is_none(),
+            "{} has no rail entry",
+            page.label()
+        );
+    }
+    for page in rail_pages() {
         harness.get_by_label(page.label()).click();
         harness.run();
         assert_eq!(*harness.state(), page, "{} is shown", page.label());
@@ -266,7 +309,7 @@ fn clicking_a_labelled_rail_entry_shows_its_page() {
 #[test]
 fn every_icons_only_entry_sits_inside_the_rail() {
     let harness = rail_only(true);
-    for page in Page::ALL {
+    for page in rail_pages() {
         let rect = harness.get_by_label(page.label()).rect();
         assert!(rect.width() > 0.0, "{} has a width", page.label());
         assert!(rect.height() > 0.0, "{} has a height", page.label());

@@ -57,7 +57,7 @@ fn the_snapshots_for_the_owner_are_taken() {
     harness.remove_cursor();
     harness.run();
     crate::ui::picture(&mut harness, "shell-setup-empty");
-    harness.get_by_label("Build").click();
+    harness.state_mut().show_page(Page::Build);
     until(&mut harness, "the build pages again", build_page_shown);
     settings::open_display(&mut harness);
     settle(&mut harness);

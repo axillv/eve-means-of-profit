@@ -24,6 +24,7 @@ use eve_means_of_profit::characters::list::{
 };
 use eve_means_of_profit::characters::{forget_state, set_client_id_present, set_opener};
 use eve_means_of_profit::images::{self, Picture};
+use eve_means_of_profit::rail::Page;
 use eve_means_of_profit::session::{EveAccess, PendingLogin, lock_eve};
 use eve_means_of_profit::status::Level;
 use eve_means_of_profit::theme::Style;
@@ -275,6 +276,17 @@ fn until(harness: &mut Harness<'_, App>, what: &str, done: impl Fn(&Harness<'_, 
 }
 
 fn rail(harness: &mut Harness<'_, App>, label: &str) {
+    let hidden = match label {
+        "Today" => Some(Page::Today),
+        "What to build" => Some(Page::WhatToBuild),
+        "Build" => Some(Page::Build),
+        _ => None,
+    };
+    if let Some(page) = hidden {
+        harness.state_mut().show_page(page);
+        frames(harness);
+        return;
+    }
     harness
         .get_all_by_label(label)
         .next()

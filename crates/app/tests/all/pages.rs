@@ -661,9 +661,20 @@ fn loaded(harness: &mut Harness<'_, App>) {
     });
 }
 
-/// Clicks the rail entry `label`. The rail is drawn first, so its entry is the first node with
-/// that label.
+/// Opens `label` the way the rail does: a visible page by clicking its rail entry, and a hidden
+/// page directly, since it has no rail entry.
 fn rail(harness: &mut Harness<'_, App>, label: &str) {
+    let hidden = match label {
+        "Today" => Some(Page::Today),
+        "What to build" => Some(Page::WhatToBuild),
+        "Build" => Some(Page::Build),
+        _ => None,
+    };
+    if let Some(page) = hidden {
+        harness.state_mut().show_page(page);
+        harness.run();
+        return;
+    }
     harness
         .get_all_by_label(label)
         .next()

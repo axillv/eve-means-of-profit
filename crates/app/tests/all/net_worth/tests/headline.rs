@@ -128,10 +128,8 @@ fn an_empty_range_says_so_and_a_later_record_shows_after_leaving_and_returning()
         .expect("the record is written");
 
     harness
-        .get_all_by_label("Today")
-        .next()
-        .expect("the Today rail entry")
-        .click();
+        .state_mut()
+        .show_page(eve_means_of_profit::rail::Page::Today);
     harness.run();
     open_net_worth(&mut harness);
 
@@ -195,10 +193,8 @@ fn a_failed_price_read_says_so_once_and_the_points_still_show() {
         .expect("the copy table drops");
 
     harness
-        .get_all_by_label("Today")
-        .next()
-        .expect("the Today rail entry")
-        .click();
+        .state_mut()
+        .show_page(eve_means_of_profit::rail::Page::Today);
     harness.run();
     open_net_worth(&mut harness);
     harness.run_steps(20);
