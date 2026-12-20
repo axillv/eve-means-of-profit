@@ -6,9 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use mop_core::industry::TypeId;
 use mop_core::money::Money;
 use mop_market::history::HistoryDay;
+use rusqlite::params;
 
 use crate::error::{Result, StoreError};
 use crate::migrate::Store;
+use crate::to_stored_u64;
+use crate::wallet::JournalRow;
 
 /// Seven days in seconds.
 const WINDOW: i64 = 604_800;
@@ -18,6 +21,7 @@ const WINDOW: i64 = 604_800;
 pub struct CharacterSales {
     pub sales: Option<Money>,
     pub fees: Option<Money>,
+    pub unmatched_fees: Option<Money>,
     pub purchases: Option<Money>,
 }
 
@@ -33,13 +37,67 @@ pub struct ItemSales {
 pub struct Sales {
     pub sales: Option<Money>,
     pub fees: Option<Money>,
+    pub unmatched_fees: Option<Money>,
     pub net: Option<Money>,
     pub purchases: Option<Money>,
     pub characters: BTreeMap<u64, CharacterSales>,
     pub items: BTreeMap<TypeId, ItemSales>,
 }
 
+/// When and where one of a character's orders was placed or repriced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    pub order_id: i64,
+    pub location_id: i64,
+    pub issued: i64,
+}
+
 impl Store {
+    /// Keeps these placements; one already kept is left as it is.
+    pub fn record_placements(&mut self, character_id: u64, rows: &[Placement]) -> Result<()> {
+        let character = to_stored_u64(character_id)?;
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO order_placements (character_id, order_id, issued, location_id) \
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+            )?;
+            for row in rows {
+                stmt.execute(params![
+                    character,
+                    row.order_id,
+                    row.issued,
+                    row.location_id
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The character's placements issued inside `from..=now`.
+    fn placements_in_window(
+        &self,
+        character_id: u64,
+        from: i64,
+        now: i64,
+    ) -> Result<Vec<Placement>> {
+        let character = to_stored_u64(character_id)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT order_id, location_id, issued FROM order_placements \
+             WHERE character_id = ?1 AND issued >= ?2 AND issued <= ?3",
+        )?;
+        let rows = stmt.query_map(params![character, from, now], |row| {
+            Ok(Placement {
+                order_id: row.get(0)?,
+                location_id: row.get(1)?,
+                issued: row.get(2)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(StoreError::from)
+    }
+
     /// A hub's 7-day sales, fees, net and purchases from the kept wallet rows of the selected
     /// characters, with per-character and per-item splits and 7-day region volume per item.
     pub fn hub_sales(
@@ -58,65 +116,21 @@ impl Store {
         let mut per_character = BTreeMap::new();
         let mut item_units: BTreeMap<TypeId, u64> = BTreeMap::new();
         for &character in &selected {
-            let transactions = self.kept_transactions(character)?;
-            let journal = self.kept_journal(character)?;
-            let has_transactions = !transactions.is_empty();
-            let has_journal = !journal.is_empty();
-            if !has_transactions && !has_journal {
-                continue;
-            }
-            let mut sales = Money::ZERO;
-            let mut purchases = Money::ZERO;
-            for row in &transactions {
-                if row.at < from || row.at > now {
-                    continue;
-                }
-                if !row.is_buy && row.location_id == to_station {
-                    let amount = row
-                        .unit_price
-                        .checked_mul_qty(u64::from(row.quantity))
-                        .ok_or(StoreError::TooLarge)?;
-                    sales = sales.checked_add(amount).ok_or(StoreError::TooLarge)?;
-                    let units = item_units.entry(row.type_id).or_insert(0);
-                    *units = units
-                        .checked_add(u64::from(row.quantity))
-                        .ok_or(StoreError::TooLarge)?;
-                } else if row.is_buy && row.location_id == source_station {
-                    let amount = row
-                        .unit_price
-                        .checked_mul_qty(u64::from(row.quantity))
-                        .ok_or(StoreError::TooLarge)?;
-                    purchases = purchases.checked_add(amount).ok_or(StoreError::TooLarge)?;
-                }
-            }
-            let mut fees = Money::ZERO;
-            for row in &journal {
-                if row.at < from || row.at > now {
-                    continue;
-                }
-                if !is_fee(&row.ref_type) {
-                    continue;
-                }
-                let amount = row.amount.ok_or_else(|| {
-                    StoreError::BadData(format!("wallet journal id {}: fee has no amount", row.id))
-                })?;
-                let fee = Money::ZERO
-                    .checked_sub(amount)
-                    .ok_or(StoreError::TooLarge)?;
-                fees = fees.checked_add(fee).ok_or(StoreError::TooLarge)?;
-            }
-            per_character.insert(
+            if let Some(sales) = self.character_hub_sales(
                 character,
-                CharacterSales {
-                    sales: has_transactions.then_some(sales),
-                    fees: has_journal.then_some(fees),
-                    purchases: has_transactions.then_some(purchases),
-                },
-            );
+                to_station,
+                source_station,
+                from,
+                now,
+                &mut item_units,
+            )? {
+                per_character.insert(character, sales);
+            }
         }
         let ids: Vec<u64> = selected.into_iter().collect();
         let sales = total(&ids, &per_character, |c| c.sales)?;
         let fees = total(&ids, &per_character, |c| c.fees)?;
+        let unmatched_fees = total(&ids, &per_character, |c| c.unmatched_fees)?;
         let purchases = total(&ids, &per_character, |c| c.purchases)?;
         let net = match (sales, fees) {
             (Some(sales), Some(fees)) => Some(sales.checked_sub(fees).ok_or(StoreError::TooLarge)?),
@@ -136,12 +150,136 @@ impl Store {
         Ok(Sales {
             sales,
             fees,
+            unmatched_fees,
             net,
             purchases,
             characters: per_character,
             items,
         })
     }
+
+    /// One character's sales, fees and purchases over the window; `None` when neither wallet side
+    /// has rows.
+    fn character_hub_sales(
+        &mut self,
+        character: u64,
+        to_station: i64,
+        source_station: i64,
+        from: i64,
+        now: i64,
+        item_units: &mut BTreeMap<TypeId, u64>,
+    ) -> Result<Option<CharacterSales>> {
+        let transactions = self.kept_transactions(character)?;
+        let journal = self.kept_journal(character)?;
+        let placements = self.placements_in_window(character, from, now)?;
+        let has_transactions = !transactions.is_empty();
+        let has_journal = !journal.is_empty();
+        if !has_transactions && !has_journal {
+            return Ok(None);
+        }
+        let mut sales = Money::ZERO;
+        let mut purchases = Money::ZERO;
+        let mut sell_stations: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+        for row in &transactions {
+            if row.at < from || row.at > now {
+                continue;
+            }
+            if !row.is_buy {
+                add_station(&mut sell_stations, row.at, row.location_id);
+            }
+            if !row.is_buy && row.location_id == to_station {
+                let amount = row
+                    .unit_price
+                    .checked_mul_qty(u64::from(row.quantity))
+                    .ok_or(StoreError::TooLarge)?;
+                sales = sales.checked_add(amount).ok_or(StoreError::TooLarge)?;
+                let units = item_units.entry(row.type_id).or_insert(0);
+                *units = units
+                    .checked_add(u64::from(row.quantity))
+                    .ok_or(StoreError::TooLarge)?;
+            } else if row.is_buy && row.location_id == source_station {
+                let amount = row
+                    .unit_price
+                    .checked_mul_qty(u64::from(row.quantity))
+                    .ok_or(StoreError::TooLarge)?;
+                purchases = purchases.checked_add(amount).ok_or(StoreError::TooLarge)?;
+            }
+        }
+        let mut placement_stations: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+        for placement in &placements {
+            add_station(
+                &mut placement_stations,
+                placement.issued,
+                placement.location_id,
+            );
+        }
+        let (fees, unmatched_fees) = fee_totals(
+            &journal,
+            &sell_stations,
+            &placement_stations,
+            to_station,
+            from,
+            now,
+        )?;
+        Ok(Some(CharacterSales {
+            sales: has_transactions.then_some(sales),
+            fees: has_journal.then_some(fees),
+            unmatched_fees: has_journal.then_some(unmatched_fees),
+            purchases: has_transactions.then_some(purchases),
+        }))
+    }
+}
+
+/// Notes that something happened at `location_id` in the second `at`.
+fn add_station(stations: &mut BTreeMap<i64, BTreeSet<i64>>, at: i64, location_id: i64) {
+    stations.entry(at).or_default().insert(location_id);
+}
+
+/// The fees paid at `to_station` and the fees that cannot be tied to one station, over the window.
+fn fee_totals(
+    journal: &[JournalRow],
+    sell_stations: &BTreeMap<i64, BTreeSet<i64>>,
+    placement_stations: &BTreeMap<i64, BTreeSet<i64>>,
+    to_station: i64,
+    from: i64,
+    now: i64,
+) -> Result<(Money, Money)> {
+    let mut fees = Money::ZERO;
+    let mut unmatched_fees = Money::ZERO;
+    for row in journal {
+        if row.at < from || row.at > now {
+            continue;
+        }
+        if !is_fee(&row.ref_type) {
+            continue;
+        }
+        let amount = row.amount.ok_or_else(|| {
+            StoreError::BadData(format!("wallet journal id {}: fee has no amount", row.id))
+        })?;
+        let fee = Money::ZERO
+            .checked_sub(amount)
+            .ok_or(StoreError::TooLarge)?;
+        let stations = if row.ref_type == "transaction_tax" {
+            sell_stations.get(&row.at)
+        } else {
+            placement_stations.get(&row.at)
+        };
+        let station = stations
+            .filter(|stations| stations.len() == 1)
+            .and_then(|stations| stations.first().copied());
+        match station {
+            Some(station) if station == to_station => {
+                fees = fees.checked_add(fee).ok_or(StoreError::TooLarge)?;
+            }
+            Some(_) => {}
+            None => {
+                unmatched_fees = unmatched_fees
+                    .checked_add(fee)
+                    .ok_or(StoreError::TooLarge)?;
+            }
+        }
+    }
+    Ok((fees, unmatched_fees))
 }
 
 /// True for the journal reference types that count once as a fee or tax.
@@ -222,6 +360,14 @@ mod tests {
             quantity,
             type_id,
             unit_price: Money::from_ten_thousandths(unit_price),
+        }
+    }
+
+    fn placement(order_id: i64, location_id: i64, issued: i64) -> Placement {
+        Placement {
+            order_id,
+            location_id,
+            issued,
         }
     }
 
@@ -382,6 +528,12 @@ mod tests {
                 &[journal(6, NOW - 10, "brokers_fee", Some(-9_000_000), None)],
             )
             .expect("save 9003 journal");
+        store
+            .record_placements(9001, &[placement(55, TO_STATION, NOW - 10)])
+            .expect("placements 9001");
+        store
+            .record_placements(9002, &[placement(56, TO_STATION, NOW - 10)])
+            .expect("placements 9002");
         let sales = store
             .hub_sales(TO_STATION, SOURCE_STATION, &[9001, 9002, 9001], REGION, NOW)
             .expect("sales");
@@ -396,6 +548,230 @@ mod tests {
         assert_eq!(sales.fees, Some(Money::from_ten_thousandths(1_900_000)));
         assert_eq!(sales.net, Some(Money::from_ten_thousandths(100_000)));
         assert!(!sales.characters.contains_key(&9003));
+    }
+
+    #[test]
+    fn a_hub_counts_only_the_fees_paid_at_its_station() {
+        let (_dir, _path, mut store) = open_temp();
+        store
+            .save_transactions(
+                9001,
+                1_000,
+                &[
+                    transaction(1, NOW - 100, false, TO_STATION, 1, 34, 5_000_000_000_000),
+                    transaction(
+                        2,
+                        NOW - 200,
+                        false,
+                        SOURCE_STATION,
+                        1,
+                        34,
+                        20_000_000_000_000,
+                    ),
+                ],
+            )
+            .expect("save transactions");
+        store
+            .save_journal(
+                9001,
+                1_000,
+                &[
+                    journal(
+                        1,
+                        NOW - 100,
+                        "transaction_tax",
+                        Some(-168_750_000_000),
+                        None,
+                    ),
+                    journal(
+                        2,
+                        NOW - 200,
+                        "transaction_tax",
+                        Some(-675_000_000_000),
+                        None,
+                    ),
+                    journal(3, NOW - 300, "brokers_fee", Some(-50_000_000_000), None),
+                    journal(4, NOW - 400, "brokers_fee", Some(-10_000_000_000), None),
+                ],
+            )
+            .expect("save journal");
+        store
+            .record_placements(9001, &[placement(55, TO_STATION, NOW - 300)])
+            .expect("placements");
+
+        let sales = store
+            .hub_sales(TO_STATION, SOURCE_STATION, &[9001], REGION, NOW)
+            .expect("sales");
+        assert_eq!(
+            sales.sales,
+            Some(Money::from_ten_thousandths(5_000_000_000_000))
+        );
+        assert_eq!(
+            sales.fees,
+            Some(Money::from_ten_thousandths(218_750_000_000))
+        );
+        assert_eq!(
+            sales.unmatched_fees,
+            Some(Money::from_ten_thousandths(10_000_000_000))
+        );
+        assert_eq!(
+            sales.net,
+            Some(Money::from_ten_thousandths(4_781_250_000_000))
+        );
+        assert_eq!(
+            sales
+                .characters
+                .get(&9001)
+                .map(|c| (c.fees, c.unmatched_fees)),
+            Some((
+                Some(Money::from_ten_thousandths(218_750_000_000)),
+                Some(Money::from_ten_thousandths(10_000_000_000)),
+            ))
+        );
+
+        let swapped = store
+            .hub_sales(SOURCE_STATION, TO_STATION, &[9001], REGION, NOW)
+            .expect("sales");
+        assert_eq!(
+            swapped.sales,
+            Some(Money::from_ten_thousandths(20_000_000_000_000))
+        );
+        assert_eq!(
+            swapped.fees,
+            Some(Money::from_ten_thousandths(675_000_000_000))
+        );
+        assert_eq!(
+            swapped.unmatched_fees,
+            Some(Money::from_ten_thousandths(10_000_000_000))
+        );
+        assert_eq!(
+            swapped.net,
+            Some(Money::from_ten_thousandths(19_325_000_000_000))
+        );
+    }
+
+    #[test]
+    fn a_tax_at_a_time_with_two_sell_stations_is_unmatched() {
+        let (_dir, _path, mut store) = open_temp();
+        store
+            .save_transactions(
+                9001,
+                1_000,
+                &[
+                    transaction(1, NOW - 100, false, TO_STATION, 1, 34, 100_000),
+                    transaction(2, NOW - 100, false, SOURCE_STATION, 1, 34, 200_000),
+                ],
+            )
+            .expect("save transactions");
+        store
+            .save_journal(
+                9001,
+                1_000,
+                &[journal(
+                    1,
+                    NOW - 100,
+                    "transaction_tax",
+                    Some(-300_000),
+                    None,
+                )],
+            )
+            .expect("save journal");
+        let sales = store
+            .hub_sales(TO_STATION, SOURCE_STATION, &[9001], REGION, NOW)
+            .expect("sales");
+        assert_eq!(sales.fees, Some(Money::ZERO));
+        assert_eq!(
+            sales.unmatched_fees,
+            Some(Money::from_ten_thousandths(300_000))
+        );
+        assert_eq!(sales.net, Some(Money::from_ten_thousandths(100_000)));
+    }
+
+    #[test]
+    fn another_characters_sale_or_placement_in_the_same_second_never_matches() {
+        let (_dir, _path, mut store) = open_temp();
+        store
+            .save_transactions(
+                9002,
+                1_000,
+                &[transaction(1, NOW - 100, false, TO_STATION, 1, 34, 100_000)],
+            )
+            .expect("save other transactions");
+        store
+            .record_placements(9002, &[placement(55, TO_STATION, NOW - 200)])
+            .expect("placements other");
+        store
+            .save_transactions(
+                9001,
+                1_000,
+                &[transaction(
+                    2,
+                    NOW - 300,
+                    false,
+                    SOURCE_STATION,
+                    1,
+                    34,
+                    100_000,
+                )],
+            )
+            .expect("save transactions");
+        store
+            .save_journal(
+                9001,
+                1_000,
+                &[
+                    journal(1, NOW - 100, "transaction_tax", Some(-300_000), None),
+                    journal(2, NOW - 200, "brokers_fee", Some(-400_000), None),
+                ],
+            )
+            .expect("save journal");
+        let sales = store
+            .hub_sales(TO_STATION, SOURCE_STATION, &[9001], REGION, NOW)
+            .expect("sales");
+        assert_eq!(sales.fees, Some(Money::ZERO));
+        assert_eq!(
+            sales.unmatched_fees,
+            Some(Money::from_ten_thousandths(700_000))
+        );
+    }
+
+    #[test]
+    fn an_order_repriced_at_two_times_matches_both_fees_and_repeats_change_nothing() {
+        let (_dir, _path, mut store) = open_temp();
+        let placements = [
+            placement(55, TO_STATION, NOW - 300),
+            placement(55, TO_STATION, NOW - 200),
+        ];
+        store
+            .record_placements(9001, &placements)
+            .expect("record placements");
+        let revision = store.revision();
+        store
+            .record_placements(9001, &placements)
+            .expect("record placements again");
+        assert_eq!(store.revision(), revision);
+        store
+            .save_journal(
+                9001,
+                1_000,
+                &[
+                    journal(1, NOW - 300, "brokers_fee", Some(-50_000_000_000), None),
+                    journal(2, NOW - 200, "brokers_fee", Some(-20_000_000_000), None),
+                ],
+            )
+            .expect("save journal");
+        let sales = store
+            .hub_sales(TO_STATION, SOURCE_STATION, &[9001], REGION, NOW)
+            .expect("sales");
+        assert_eq!(
+            sales.characters.get(&9001).map(|c| c.fees),
+            Some(Some(Money::from_ten_thousandths(70_000_000_000)))
+        );
+        assert_eq!(
+            sales.fees,
+            Some(Money::from_ten_thousandths(70_000_000_000))
+        );
+        assert_eq!(sales.unmatched_fees, Some(Money::ZERO));
     }
 
     #[test]

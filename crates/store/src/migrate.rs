@@ -522,6 +522,13 @@ CREATE TABLE hub_reads (
     region_7d_units INTEGER NOT NULL CHECK (region_7d_units >= 0),
     PRIMARY KEY (hub, type_id, at)
 ) WITHOUT ROWID;
+CREATE TABLE order_placements (
+    character_id INTEGER NOT NULL CHECK (character_id >= 0),
+    order_id INTEGER NOT NULL CHECK (order_id >= 1),
+    issued INTEGER NOT NULL,
+    location_id INTEGER NOT NULL CHECK (location_id >= 1),
+    PRIMARY KEY (character_id, order_id, issued)
+) WITHOUT ROWID;
 ";
 
 /// One layout step: the SQL that builds it and, optionally, the data it copies after that SQL.
