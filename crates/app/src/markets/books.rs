@@ -649,7 +649,7 @@ pub(super) fn rows<'a>(
             jumps,
             freight: card,
         };
-        let result = trade_route::route(&input).ok().filter(|row| row.units > 0);
+        let result = trade_route::route(&input);
         let copy = if listing {
             book.best_ask.and_then(one_step_under)
         } else {
@@ -657,19 +657,25 @@ pub(super) fn rows<'a>(
         };
         let bid_copy = buy_order.then(|| buy_style::bid(book)).flatten();
         let (cells, profit, routed, warnings) = match result {
-            Some(result) => (
+            Ok(result) if result.units > 0 => (
                 normal_cells(cx, book, &result, now, buy_order),
                 Some(result.profit_per_m3),
                 !hidden,
                 row_warnings(&input, &result, book, resolved, buy_order),
             ),
-            None if pinned || hidden => (
-                held_cells(cx, book, now, buy_order),
+            Ok(_) if pinned || hidden => (
+                held_cells(cx, book, now, buy_order, None),
                 None,
                 false,
                 Vec::new(),
             ),
-            None => continue,
+            Ok(_) => continue,
+            Err(_) => (
+                held_cells(cx, book, now, buy_order, Some("Could not price")),
+                None,
+                false,
+                Vec::new(),
+            ),
         };
         found.push((
             profit,
@@ -829,8 +835,15 @@ fn normal_cells(
 }
 
 /// The cells of a pinned row without a profit, or a shown hidden one: the prices the books hold,
-/// and dashes for everything the route would have worked out.
-fn held_cells(cx: &mut Shared, book: &Book, now: i64, buy_order: bool) -> Vec<Cell> {
+/// and dashes for everything the route would have worked out. `item_note` says on the item name
+/// why the route could not be priced.
+fn held_cells(
+    cx: &mut Shared,
+    book: &Book,
+    now: i64,
+    buy_order: bool,
+    item_note: Option<&str>,
+) -> Vec<Cell> {
     let buy = if buy_order {
         buy_style::bid(book).map_or_else(Cell::missing, |bid| Cell {
             note: Some(sold_a_day_note(book.source_sold_a_day)),
@@ -856,7 +869,10 @@ fn held_cells(cx: &mut Shared, book: &Book, now: i64, buy_order: bool) -> Vec<Ce
             ..Cell::money(price)
         });
     vec![
-        Cell::text(type_name(book.type_id, cx.sde.as_ref(), &mut cx.notices)),
+        Cell {
+            note: item_note.map(str::to_owned),
+            ..Cell::text(type_name(book.type_id, cx.sde.as_ref(), &mut cx.notices))
+        },
         buy,
         sell,
         Cell::missing(),
@@ -957,9 +973,98 @@ fn week_units(days: &[HistoryDay], today: i64) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+    use std::ops::ControlFlow;
+    use std::sync::{Arc, Mutex};
+
     use mop_core::trade_route::Order;
+    use mop_esi::industry::IndustryData;
+    use mop_market::error::MarketError;
+    use mop_market::fuzzwork::{BytesHttp, BytesResponse};
+    use mop_sde::{Fetch, FetchError};
+    use mop_store::{Density, Store};
+    use tempfile::TempDir;
 
     use super::*;
+    use crate::Shared;
+    use crate::build::prices::Prices;
+    use crate::claims::ClaimsState;
+    use crate::selection::Selection;
+    use crate::session::{NoEve, Session};
+    use crate::theme::Style as ThemeStyle;
+    use crate::worker::Worker;
+
+    const NOW: i64 = 1_765_450_923;
+
+    struct NoFetch;
+
+    impl Fetch for NoFetch {
+        fn get_text(&self, _url: &str) -> Result<String, FetchError> {
+            Err(FetchError::Http { status: 503 })
+        }
+
+        fn download(
+            &self,
+            _url: &str,
+            _dest: &mut dyn Write,
+            _progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
+        ) -> Result<u64, FetchError> {
+            Err(FetchError::Http { status: 503 })
+        }
+    }
+
+    struct NoHttp;
+
+    impl BytesHttp for NoHttp {
+        fn get_bytes(
+            &self,
+            _url: &str,
+            _if_none_match: Option<&str>,
+        ) -> Result<BytesResponse, MarketError> {
+            Err(MarketError::Network("not in these tests".to_owned()))
+        }
+    }
+
+    fn shared(dir: &TempDir) -> Shared {
+        Shared {
+            sde: None,
+            store: Store::open(&dir.path().join("user.sqlite"), NOW)
+                .expect("the store opens")
+                .store,
+            worker: Worker::spawn(Context::default(), Box::new(NoFetch)),
+            market: Arc::new(Prices::new(Box::new(NoHttp))),
+            plex_http: Arc::new(mop_esi::http::UreqHttp::new()),
+            copy_notices: Arc::new(Mutex::new(Vec::new())),
+            style: ThemeStyle::eve_dense(),
+            density: Density::Normal,
+            rail_icons_only: false,
+            refresh_while_open: false,
+            data_dir: dir.path().to_path_buf(),
+            notices: Vec::new(),
+            clock: Box::new(|| NOW),
+            session: Session::new(Box::new(NoEve)),
+            selection: Selection::default(),
+            industry: IndustryData::default(),
+            claims: ClaimsState::default(),
+        }
+    }
+
+    fn resolved_with_max_m3(max_m3: &str) -> Resolved {
+        Resolved {
+            setup: TradeRouteSetup::default(),
+            fees: FeeSettings::default(),
+            buy: buy_style::Buy::default(),
+            freight: Some(Freight {
+                name: "Hauler".to_owned(),
+                card: RateCard {
+                    max_m3: Some(Volume::parse_decimal(max_m3).expect("a volume")),
+                    ..RateCard::default()
+                },
+                jumps: 0,
+            }),
+            unusable_service: None,
+        }
+    }
 
     fn order(price: &str, units: u64) -> Order {
         Order {
@@ -1145,5 +1250,76 @@ mod tests {
             Money::parse_isk("51,975.00").expect("an exact profit")
         );
         assert!(cheaper.run_profit > npc.run_profit);
+    }
+
+    #[test]
+    fn a_route_error_keeps_every_ordinary_row_with_the_cause() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut cx = shared(&dir);
+        let mut other = book();
+        other.type_id = 35;
+        let books = vec![book(), other];
+        let resolved = resolved_with_max_m3("0.005");
+        let prepared = prepared_orders(&books, &resolved.buy);
+        let (table, drawn, inputs) = rows(
+            &mut cx,
+            &books,
+            &prepared,
+            &resolved,
+            sales_rate(&resolved.fees),
+            &Picks::default(),
+            false,
+        );
+        assert_eq!(table.len(), 2);
+        assert_eq!(inputs, vec![None, None]);
+        for (row, expected_type) in table.iter().zip([34, 35]) {
+            let item = &row.cells[0];
+            assert_eq!(item.text, format!("type {expected_type}"));
+            assert_eq!(item.note.as_deref(), Some("Could not price"));
+            assert_eq!(row.cells[4], Cell::missing());
+        }
+        assert!(drawn.iter().all(|row| row.warnings.is_empty()));
+    }
+
+    #[test]
+    fn a_card_keeps_a_good_row_and_a_failed_row_together() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut cx = shared(&dir);
+        let mut failing = book();
+        failing.type_id = 35;
+        failing.unit_volume = Volume::parse_decimal("100").expect("a volume");
+        let books = vec![book(), failing];
+        let resolved = resolved_with_max_m3("50");
+        let prepared = prepared_orders(&books, &resolved.buy);
+        let (table, drawn, inputs) = rows(
+            &mut cx,
+            &books,
+            &prepared,
+            &resolved,
+            sales_rate(&resolved.fees),
+            &Picks::default(),
+            false,
+        );
+        assert_eq!(table.len(), 2);
+        let good = drawn
+            .iter()
+            .position(|row| row.type_id == 34)
+            .expect("the good row");
+        let failed = drawn
+            .iter()
+            .position(|row| row.type_id == 35)
+            .expect("the failed row");
+        assert!(inputs[good].is_some());
+        assert!(inputs[failed].is_none());
+        assert_eq!(table[good].cells[0].text, "type 34");
+        assert_eq!(table[good].cells[0].note, None);
+        assert_ne!(table[good].cells[4], Cell::missing());
+        assert_eq!(table[failed].cells[0].text, "type 35");
+        assert_eq!(
+            table[failed].cells[0].note.as_deref(),
+            Some("Could not price")
+        );
+        assert_eq!(table[failed].cells[4], Cell::missing());
+        assert!(drawn[failed].warnings.is_empty());
     }
 }

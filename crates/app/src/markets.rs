@@ -599,8 +599,10 @@ fn draw_cell(
     let cell = row.cells.get(column_position(column));
     match column {
         "item" => {
-            let name = row.cells.first().map_or("", |cell| cell.text.as_str());
-            item_cell(ui, style, cx, extra, name, hovered);
+            let item = row.cells.first();
+            let name = item.map_or("", |cell| cell.text.as_str());
+            let note = item.and_then(|cell| cell.note.as_deref());
+            item_cell(ui, style, cx, extra, name, note, hovered);
             true
         }
         "sell" => {
@@ -777,14 +779,16 @@ fn row_hovered(ui: &Ui) -> bool {
     })
 }
 
-/// The Item cell: the icon, the name cut with "…", the gold pin of a pinned row, the warnings'
-/// tags after them, and, on a hovered row, the pin and hide buttons at its right end.
+/// The Item cell: the icon, the name cut with "…", its muted note after the name, the gold pin of a
+/// pinned row, the warnings' tags after them, and, on a hovered row, the pin and hide buttons at
+/// its right end.
 fn item_cell(
     ui: &mut Ui,
     style: &Style,
     cx: &mut Shared,
     extra: &DrawnRow,
     name: &str,
+    note: Option<&str>,
     hovered: bool,
 ) {
     let full = ui.max_rect();
@@ -821,7 +825,7 @@ fn item_cell(
     );
 
     let name_box = Rect::from_min_max(pos2(name_left, full.min.y), pos2(name_right, full.max.y));
-    let name_end = name_label(ui, name, color, name_box);
+    let name_end = name_label(ui, name, note, color, style.mute, name_box);
     let mut cursor = name_end;
 
     if extra.pinned {
@@ -969,17 +973,65 @@ fn tag_pill(
     width
 }
 
-/// The item name inside `box`, cut with "…", returning the right edge of the name as drawn.
-fn name_label(ui: &mut Ui, name: &str, color: Color32, name_box: Rect) -> f32 {
+/// The item name inside `box`, cut with "…", with its muted note after it, returning the right
+/// edge of what was drawn.
+fn name_label(
+    ui: &mut Ui,
+    name: &str,
+    note: Option<&str>,
+    color: Color32,
+    note_color: Color32,
+    name_box: Rect,
+) -> f32 {
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(name_box)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
-            ui.add(Label::new(RichText::new(name).size(14.0).color(color)).truncate())
-                .rect
-                .max
-                .x
+            let Some(note) = note else {
+                return ui
+                    .add(Label::new(RichText::new(name).size(14.0).color(color)).truncate())
+                    .rect
+                    .max
+                    .x;
+            };
+            let font = crate::theme::text::BODY.font();
+            let mut job = LayoutJob::default();
+            job.append(
+                name,
+                0.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    color,
+                    ..TextFormat::default()
+                },
+            );
+            job.append(
+                " · ",
+                0.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    color: note_color,
+                    ..TextFormat::default()
+                },
+            );
+            job.append(
+                note,
+                0.0,
+                TextFormat {
+                    font_id: font,
+                    color: note_color,
+                    ..TextFormat::default()
+                },
+            );
+            ui.add(
+                Label::new(WidgetText::from(job))
+                    .truncate()
+                    .selectable(false),
+            )
+            .rect
+            .max
+            .x
         },
     )
     .inner
