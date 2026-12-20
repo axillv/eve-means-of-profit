@@ -52,10 +52,14 @@ impl fmt::Display for StructureError {
 impl std::error::Error for StructureError {}
 
 /// Reads every page of a structure's order book through the shared layer with `token`.
+///
+/// EVE leaves the solar system out of a structure's orders, so the caller passes in the
+/// structure's `system`, which is put on every order before the page is parsed.
 pub fn fetch_structure_orders(
     layer: &mut Layer<'_>,
     now: i64,
     structure_id: u64,
+    system: u32,
     token: &AccessToken,
 ) -> Result<Vec<Order>, StructureError> {
     let route = format!("/markets/structures/{structure_id}/");
@@ -69,7 +73,14 @@ pub fn fetch_structure_orders(
             }
         })?;
     let mut orders = Vec::new();
-    for (page, answer) in (1u32..).zip(&answers) {
+    for (page, mut answer) in (1u32..).zip(answers) {
+        if let Some(items) = answer.body.as_array_mut() {
+            for item in items {
+                if let Some(object) = item.as_object_mut() {
+                    object.insert("system_id".to_owned(), serde_json::Value::from(system));
+                }
+            }
+        }
         // `Value`'s `Display` always writes JSON, so reserialising cannot fail.
         let parsed =
             parse_orders(&answer.body.to_string()).map_err(|error| StructureError::BadPage {
@@ -99,8 +110,9 @@ mod tests {
 
     const NOW: i64 = 1_800_000_000;
     const STRUCTURE: u64 = 1_000_000_000_001;
-    const PAGE_1: &str = r#"[{"order_id":11,"type_id":34,"location_id":1000000000001,"system_id":30002053,"is_buy_order":false,"price":5.50,"volume_remain":100,"range":"station"}]"#;
-    const PAGE_2: &str = r#"[{"order_id":12,"type_id":35,"location_id":1000000000001,"system_id":30002053,"is_buy_order":true,"price":4.25,"volume_remain":250,"range":"region"}]"#;
+    const SYSTEM: u32 = 30_002_053;
+    const PAGE_1: &str = r#"[{"duration":90,"is_buy_order":false,"issued":"2026-12-19T10:00:00Z","location_id":1000000000001,"min_volume":1,"order_id":11,"price":5.50,"range":"station","type_id":34,"volume_remain":100,"volume_total":500}]"#;
+    const PAGE_2: &str = r#"[{"duration":90,"is_buy_order":true,"issued":"2026-12-19T10:00:00Z","location_id":1000000000001,"min_volume":1,"order_id":12,"price":4.25,"range":"region","type_id":35,"volume_remain":250,"volume_total":400}]"#;
 
     fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -153,7 +165,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let mut layer = Layer::open(dir.path(), &fake).expect("open");
         let token = AccessToken::new("secret");
-        let result = fetch_structure_orders(&mut layer, NOW, STRUCTURE, &token);
+        let result = fetch_structure_orders(&mut layer, NOW, STRUCTURE, SYSTEM, &token);
         (result, fake, dir)
     }
 
@@ -238,7 +250,7 @@ mod tests {
 
     #[test]
     fn a_bad_order_on_page_two_names_the_page() {
-        let bad_page = r#"[{"order_id":42,"type_id":34,"location_id":1000000000001,"system_id":30002053,"is_buy_order":false,"price":478.60001,"volume_remain":5,"range":"region"}]"#;
+        let bad_page = r#"[{"duration":90,"is_buy_order":false,"issued":"2026-12-19T10:00:00Z","location_id":1000000000001,"min_volume":1,"order_id":42,"price":478.60001,"range":"region","type_id":34,"volume_remain":5,"volume_total":500}]"#;
         let (result, _fake, _dir) = fetch(vec![
             reply(200, &[("x-pages", "2")], PAGE_1),
             reply(200, &[], bad_page),
@@ -268,6 +280,26 @@ mod tests {
             error.to_string(),
             "structure 1000000000001 order page 2 is unreadable: order 42 has an unreadable price \"478.60001\""
         );
+    }
+
+    #[test]
+    fn a_non_array_body_on_page_one_is_a_bad_page() {
+        let (result, _fake, _dir) = fetch(vec![reply(200, &[], r#"{"error":"x"}"#)]);
+        let error = result.expect_err("not an order list");
+        match &error {
+            StructureError::BadPage {
+                structure_id,
+                page,
+                error,
+            } => {
+                assert_eq!(*structure_id, STRUCTURE);
+                assert_eq!(*page, 1);
+                assert!(matches!(error, MarketError::Json(_)));
+            }
+            other @ (StructureError::NoAccess { .. } | StructureError::Esi(_)) => {
+                panic!("expected a bad page, got {other:?}")
+            }
+        }
     }
 
     #[test]
