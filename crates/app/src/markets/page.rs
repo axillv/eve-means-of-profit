@@ -1,1 +1,1867 @@
+//! The Markets page: hub tabs, the setup card and the table card.
 
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use egui::{Context, Id, Ui};
+use mop_esi::characters::Login;
+use mop_store::FeeSettings;
+use mop_store::hubs::{BuyStyle, Hub};
+use mop_store::plans::SellMode;
+use mop_store::trade_routes::{DEFAULT_FROM_STATION, DEFAULT_TO_STATION};
+
+use crate::Shared;
+use crate::build::state::type_name;
+use crate::kit::cards::{Setup, setup_card, table_card};
+use crate::kit::frame::{self, Header};
+use crate::kit::notes;
+use crate::kit::presets::{Choice, PresetEvent, Presets, preset_chip};
+use crate::kit::tabs::{Tab, TabClick, object_tabs, view_tabs};
+use crate::status::Notice;
+
+use super::data::{NOT_SAVED, PageData, PageHub};
+use super::explore_view;
+use super::hub_card::{self, Action, Card, CharacterShare};
+use super::hub_settings::{HubSettings, Outcome};
+use super::hub_update;
+use super::inputs::{self, PageInputs, Places};
+use super::place::{PlaceSearch, place_chip};
+use super::restock_view;
+use super::settings_store;
+use super::{header_age, region_name, short_station};
+
+/// The egui temporary memory key of the page.
+const PAGE_KEY: &str = "markets page";
+/// The start of the notice one failed page load leaves.
+const LOAD_ERROR: &str = "Could not load the Markets page:";
+/// Ten-thousandths of a m³ in one whole m³.
+const TEN_THOUSANDTHS_PER_M3: i64 = 10_000;
+
+fn is_saved_load_error(text: &str) -> bool {
+    text.starts_with("Could not read the saved market data")
+        || text.starts_with("Could not load the saved market data")
+}
+
+/// Which table the page shows for the hub or pair on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    /// The saved hub's restock list.
+    Restock,
+    /// The explore table.
+    Explore,
+}
+
+/// A route change clicked during a frame, applied once the cards are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteAction {
+    /// Open one saved hub.
+    Saved(i64),
+    /// Open the last unsaved pair used this run.
+    AnyPair,
+    /// Open this unsaved pair.
+    Pair { from_station: i64, to_station: i64 },
+}
+
+/// Which load put the error line on the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorKind {
+    /// The page snapshot failed to load.
+    PageLoad,
+    /// The saved books of the route failed to load.
+    SavedBooks,
+    /// The hub list failed to be read.
+    Hubs,
+}
+
+/// Where the page is in reading and selecting the saved hubs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HubInit {
+    /// Read the hubs on this frame; choose the first hub or Any pair.
+    Pending,
+    /// The first read failed; show its error until Retry.
+    FailedInitial,
+    /// The hubs are loaded and the page shows them.
+    Running,
+    /// Retry was clicked while showing data; read the hubs again.
+    RetryRunning,
+    /// A retry failed while showing data; keep the data and error until Retry.
+    RetryFailed,
+}
+
+/// Everything the page keeps between frames in egui temporary memory.
+struct Page {
+    data: PageData,
+    settings: HubSettings,
+    view: View,
+    from_search: PlaceSearch,
+    to_search: PlaceSearch,
+    inputs: PageInputs,
+    built_revision: Option<u64>,
+    built_fees: FeeSettings,
+    builds: u64,
+    loaded_route: Option<(i64, i64)>,
+    last_pair: (i64, i64),
+    to_region: u32,
+    region_dirty: bool,
+    error: Option<String>,
+    error_kind: Option<ErrorKind>,
+    hubs: HubInit,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn page_handle(ctx: &Context) -> Arc<Mutex<Page>> {
+    if let Some(held) = ctx.data(|data| data.get_temp::<Arc<Mutex<Page>>>(Id::new(PAGE_KEY))) {
+        return held;
+    }
+    let page = Page {
+        data: PageData::default(),
+        settings: HubSettings::default(),
+        view: View::Explore,
+        from_search: PlaceSearch::default(),
+        to_search: PlaceSearch::default(),
+        inputs: PageInputs::default(),
+        built_revision: None,
+        built_fees: FeeSettings::default(),
+        builds: 0,
+        loaded_route: None,
+        last_pair: (DEFAULT_FROM_STATION, DEFAULT_TO_STATION),
+        to_region: 0,
+        region_dirty: true,
+        error: None,
+        error_kind: None,
+        hubs: HubInit::Pending,
+    };
+    let held = Arc::new(Mutex::new(page));
+    ctx.data_mut(|data| data.insert_temp(Id::new(PAGE_KEY), Arc::clone(&held)));
+    held
+}
+
+/// Reads the saved hubs and chooses the first saved hub on Restock, or Any pair on Explore.
+fn initialize_hubs(cx: &mut Shared, page: &mut Page) -> Result<(), ()> {
+    let first_start = matches!(page.hubs, HubInit::Pending);
+    match cx.store.hubs() {
+        Ok(hubs) => {
+            page.data.hubs.clone_from(&hubs);
+            page.data.invalidate();
+            if let Some(first) = hubs.first() {
+                page.data.select_saved(first.id);
+                page.data.hub = Some(first.clone());
+                if first_start {
+                    page.view = View::Restock;
+                }
+            } else {
+                page.data.hub = None;
+                page.data.select_pair(page.last_pair.0, page.last_pair.1);
+                page.view = View::Explore;
+            }
+            page.loaded_route = None;
+            page.region_dirty = true;
+            if page.error_kind == Some(ErrorKind::Hubs) {
+                page.error = None;
+                page.error_kind = None;
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let text = format!("Could not load the Markets page: {error}");
+            page.error = Some(text.clone());
+            page.error_kind = Some(ErrorKind::Hubs);
+            cx.notices.push(Notice::error(text));
+            Err(())
+        }
+    }
+}
+
+/// Draws the header and the hub-list error line before any hub could be read.
+fn draw_init_error(ui: &mut Ui, cx: &mut Shared, page: &mut Page) {
+    let style = cx.style;
+    frame::page(ui, |ui| {
+        frame::page_header(
+            ui,
+            &style,
+            Header {
+                title: "Markets",
+                age: Some("Not updated yet"),
+                action: None,
+            },
+            |_ui| {},
+        );
+        if let Some(text) = page.error.clone()
+            && notes::error_line(ui, &style, &text)
+        {
+            page.hubs = HubInit::Pending;
+        }
+    });
+}
+
+/// Draws the Markets page: header with hub tabs, the setup card and the table card.
+pub fn show(ui: &mut Ui, cx: &mut Shared) {
+    let ctx = ui.ctx().clone();
+    let held = page_handle(&ctx);
+    let mut guard = lock(&held);
+    let page = &mut *guard;
+
+    match page.hubs {
+        HubInit::Pending => match initialize_hubs(cx, page) {
+            Ok(()) => page.hubs = HubInit::Running,
+            Err(()) => {
+                page.hubs = HubInit::FailedInitial;
+                draw_init_error(ui, cx, page);
+                return;
+            }
+        },
+        HubInit::RetryRunning => match initialize_hubs(cx, page) {
+            Ok(()) => page.hubs = HubInit::Running,
+            Err(()) => page.hubs = HubInit::RetryFailed,
+        },
+        HubInit::FailedInitial => {
+            draw_init_error(ui, cx, page);
+            return;
+        }
+        HubInit::Running | HubInit::RetryFailed => {}
+    }
+
+    let tick_revision = page.data.revision();
+    hub_update::tick(cx, &ctx, &mut page.data);
+    if page.data.revision() != tick_revision {
+        page.region_dirty = true;
+    }
+    if page.region_dirty {
+        page.to_region = hub_update::to_region(cx, &page.data).unwrap_or(0);
+        page.region_dirty = false;
+    }
+
+    let notice_start = cx.notices.len();
+    let revision_before = page.data.revision();
+    let all: Vec<u64> = cx
+        .session
+        .characters()
+        .iter()
+        .map(|character| character.id)
+        .collect();
+    let now = (cx.clock)();
+    page.data
+        .ensure(&mut cx.store, &all, page.to_region, now, &mut cx.notices);
+    let failed = cx
+        .notices
+        .iter()
+        .skip(notice_start)
+        .rev()
+        .find(|notice| notice.text.starts_with(LOAD_ERROR))
+        .map(|notice| notice.text.clone());
+    if let Some(text) = failed {
+        page.error = Some(text);
+        page.error_kind = Some(ErrorKind::PageLoad);
+    } else if page.error_kind == Some(ErrorKind::PageLoad)
+        && page.data.revision() != revision_before
+    {
+        page.error = None;
+        page.error_kind = None;
+    }
+
+    if let Some(route) = route_stations(&page.data)
+        && page.loaded_route != Some(route)
+    {
+        let saved_start = cx.notices.len();
+        hub_update::load_saved(cx, &mut page.data);
+        page.loaded_route = Some(route);
+        if let Some(text) = cx
+            .notices
+            .iter()
+            .skip(saved_start)
+            .find(|notice| is_saved_load_error(&notice.text))
+            .map(|notice| notice.text.clone())
+        {
+            page.error = Some(text);
+            page.error_kind = Some(ErrorKind::SavedBooks);
+        } else if page.error_kind == Some(ErrorKind::SavedBooks) {
+            page.error = None;
+            page.error_kind = None;
+        }
+    }
+
+    let revision = page.data.revision();
+    if page.built_revision != Some(revision) {
+        let fees = match cx.store.fee_settings() {
+            Ok(fees) => fees,
+            Err(error) => {
+                cx.notices.push(Notice::error(format!(
+                    "Could not read the fee settings: {error}"
+                )));
+                page.built_fees
+            }
+        };
+        page.inputs = build_inputs(cx, &page.data, &fees);
+        page.built_fees = fees;
+        page.built_revision = Some(revision);
+        // A build count cannot reach the top of u64 in the life of a window, so this cannot saturate.
+        page.builds = page.builds.saturating_add(1);
+    }
+
+    draw(ui, cx, page);
+}
+
+/// The route's two station ids, when the page knows both.
+fn route_stations(data: &PageData) -> Option<(i64, i64)> {
+    match data.active {
+        PageHub::Saved(id) => data
+            .hub
+            .as_ref()
+            .filter(|hub| hub.id == id)
+            .or_else(|| data.hubs.iter().find(|hub| hub.id == id))
+            .map(|hub| (hub.from_station, hub.to_station)),
+        PageHub::Any {
+            from_station,
+            to_station,
+        } => Some((from_station, to_station)),
+    }
+}
+
+/// The saved hub the page is on, when it is loaded.
+fn active_hub(data: &PageData) -> Option<Hub> {
+    let PageHub::Saved(id) = data.active else {
+        return None;
+    };
+    data.hub
+        .as_ref()
+        .filter(|hub| hub.id == id)
+        .cloned()
+        .or_else(|| data.hubs.iter().find(|hub| hub.id == id).cloned())
+}
+
+/// Works out the view inputs from the loaded page data once per revision.
+fn build_inputs(cx: &mut Shared, data: &PageData, fees: &FeeSettings) -> PageInputs {
+    let (from_station, to_station) =
+        route_stations(data).unwrap_or((DEFAULT_FROM_STATION, DEFAULT_TO_STATION));
+    let from_full = cx.session.place_label(from_station, cx.sde.as_ref());
+    let to_full = cx.session.place_label(to_station, cx.sde.as_ref());
+    let places = Places {
+        from: short_station(&from_full),
+        to: short_station(&to_full),
+        region: region_name(cx, to_station),
+    };
+    let characters: Vec<(u64, String)> = cx
+        .session
+        .characters()
+        .iter()
+        .map(|character| (character.id, character.name.clone()))
+        .collect();
+    let sde = cx.sde.as_ref();
+    let name_notices = std::cell::RefCell::new(Vec::new());
+    let inputs = inputs::build(
+        data,
+        fees,
+        &places,
+        |type_id| type_name(type_id, sde, &mut name_notices.borrow_mut()),
+        &characters,
+    );
+    cx.notices.extend(name_notices.into_inner());
+    inputs
+}
+
+/// The header's age words, before and after the first update.
+fn age_text(cx: &Shared, data: &PageData) -> String {
+    let Some(at) = hub_update::prices_at(cx, data) else {
+        return "Not updated yet".to_owned();
+    };
+    let now = (cx.clock)();
+    // Saturating is meant: a publish time after now (clock skew) reads as just now.
+    let age = now.saturating_sub(at);
+    let (words, _stale) = header_age(age, i64::MAX);
+    let ago = words
+        .strip_suffix(" old")
+        .map_or_else(|| words.clone(), |stem| format!("{stem} ago"));
+    format!("Updated {ago}")
+}
+
+/// The first covered character that has a login.
+fn character_id(cx: &Shared, data: &PageData) -> Option<u64> {
+    data.characters.iter().copied().find(|id| {
+        cx.session
+            .characters()
+            .iter()
+            .any(|character| character.id == *id && character.login == Login::Ok)
+    })
+}
+
+fn open_presets_editor(ctx: &Context) {
+    crate::setup::request_markets_section(ctx);
+    crate::empty::request(ctx, crate::rail::Page::Setup);
+}
+
+fn save_hub_change(cx: &mut Shared, page: &mut Page, hub: &Hub) {
+    match cx.store.save_hub(hub) {
+        Ok(()) => {
+            page.data.invalidate();
+            page.region_dirty = true;
+        }
+        Err(error) => cx
+            .notices
+            .push(Notice::error(format!("Could not save the hub: {error}"))),
+    }
+}
+
+/// A preset choice as a cargo volume, or `None` when it is out of range.
+fn cargo_volume(presets: &Presets, choice: Choice) -> Option<mop_core::volume::Volume> {
+    let whole = match choice {
+        Choice::Preset(index) => presets.list.get(index).map(|preset| preset.value),
+        Choice::Other(value) => Some(value),
+    }?;
+    whole
+        .checked_mul(TEN_THOUSANDTHS_PER_M3)
+        .map(mop_core::volume::Volume::from_ten_thousandths)
+}
+
+fn select_saved(cx: &mut Shared, page: &mut Page, id: i64) {
+    page.data.select_saved(id);
+    page.loaded_route = None;
+    page.settings.close();
+    page.region_dirty = true;
+    page.to_region = hub_update::to_region(cx, &page.data).unwrap_or(page.to_region);
+}
+
+fn select_any_pair(cx: &mut Shared, page: &mut Page) {
+    let (from_station, to_station) = page.last_pair;
+    page.data.select_pair(from_station, to_station);
+    page.loaded_route = None;
+    page.view = View::Explore;
+    page.settings.close();
+    page.region_dirty = true;
+    page.to_region = hub_update::to_region(cx, &page.data).unwrap_or(page.to_region);
+}
+
+fn select_pair(cx: &mut Shared, page: &mut Page, from_station: i64, to_station: i64) {
+    page.data.select_pair(from_station, to_station);
+    page.last_pair = (from_station, to_station);
+    page.loaded_route = None;
+    page.view = View::Explore;
+    page.region_dirty = true;
+    page.to_region = hub_update::to_region(cx, &page.data).unwrap_or(page.to_region);
+}
+
+fn apply_route_action(cx: &mut Shared, page: &mut Page, action: RouteAction) {
+    match action {
+        RouteAction::Saved(id) => select_saved(cx, page, id),
+        RouteAction::AnyPair => select_any_pair(cx, page),
+        RouteAction::Pair {
+            from_station,
+            to_station,
+        } => select_pair(cx, page, from_station, to_station),
+    }
+}
+
+fn apply_settings_outcome(cx: &mut Shared, page: &mut Page, outcome: Outcome) {
+    match outcome {
+        Outcome::None => {}
+        Outcome::Saved(id) => {
+            let hubs = match cx.store.hubs() {
+                Ok(hubs) => hubs,
+                Err(error) => {
+                    let text = format!("Could not load the Markets page: {error}");
+                    page.error = Some(text.clone());
+                    page.error_kind = Some(ErrorKind::Hubs);
+                    cx.notices.push(Notice::error(text));
+                    return;
+                }
+            };
+            page.data.hubs = hubs;
+            if let Some(hub) = page.data.hubs.iter().find(|hub| hub.id == id) {
+                page.data.hub = Some(hub.clone());
+            }
+            page.data.invalidate();
+            page.region_dirty = true;
+            select_saved(cx, page, id);
+        }
+        Outcome::Deleted(_) => {
+            let hubs = match cx.store.hubs() {
+                Ok(hubs) => hubs,
+                Err(error) => {
+                    let text = format!("Could not load the Markets page: {error}");
+                    page.error = Some(text.clone());
+                    page.error_kind = Some(ErrorKind::Hubs);
+                    cx.notices.push(Notice::error(text));
+                    return;
+                }
+            };
+            page.data.hubs.clone_from(&hubs);
+            if let Some(first) = hubs.first() {
+                let id = first.id;
+                page.data.hub = Some(first.clone());
+                page.data.invalidate();
+                select_saved(cx, page, id);
+            } else {
+                page.data.hub = None;
+                select_any_pair(cx, page);
+                page.data.invalidate();
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one page frame: header, setup card, error line, table card and the settings window"
+)]
+fn draw(ui: &mut Ui, cx: &mut Shared, page: &mut Page) {
+    let style = cx.style;
+    let ctx = ui.ctx().clone();
+    frame::page(ui, |ui| {
+        let mut route_action = None;
+        let mut next_view = None;
+        let mut clicked_tab = None;
+        let mut open_new_hub = false;
+
+        let age = age_text(cx, &page.data);
+        let running = hub_update::running(&ctx);
+        let action_label = if running { "Updating…" } else { "Update" };
+        let hub_names: Vec<String> = page.data.hubs.iter().map(|hub| hub.name.clone()).collect();
+        let selected = match page.data.active {
+            PageHub::Saved(id) => page
+                .data
+                .hubs
+                .iter()
+                .position(|hub| hub.id == id)
+                .unwrap_or(hub_names.len()),
+            PageHub::Any { .. } => hub_names.len(),
+        };
+        let update_clicked = frame::page_header(
+            ui,
+            &style,
+            Header {
+                title: "Markets",
+                age: Some(&age),
+                action: Some(action_label),
+            },
+            |ui| {
+                let mut tabs: Vec<Tab<'_>> = hub_names
+                    .iter()
+                    .map(|name| Tab {
+                        label: name.as_str(),
+                        divider_before: false,
+                    })
+                    .collect();
+                tabs.push(Tab {
+                    label: "Any pair",
+                    divider_before: true,
+                });
+                clicked_tab = object_tabs(ui, &style, &tabs, selected, Some("Hub"));
+            },
+        );
+        if update_clicked && !running {
+            hub_update::start(cx, &ctx, &page.data);
+        }
+        if let Some(click) = clicked_tab {
+            match click {
+                TabClick::Add => open_new_hub = true,
+                TabClick::Tab(index) => {
+                    if let Some(hub) = page.data.hubs.get(index) {
+                        route_action = Some(RouteAction::Saved(hub.id));
+                    } else if index == page.data.hubs.len() {
+                        route_action = Some(RouteAction::AnyPair);
+                    }
+                }
+            }
+        }
+        if open_new_hub {
+            let new_hub = Hub {
+                id: 0,
+                name: String::new(),
+                ..Hub::default()
+            };
+            page.settings.open(new_hub, &BTreeSet::new(), cx);
+        }
+
+        if matches!(page.data.active, PageHub::Saved(_)) {
+            if let Some(hub) = active_hub(&page.data) {
+                draw_saved_setup(ui, cx, page, hub);
+            }
+        } else {
+            draw_pair_setup(ui, cx, page, &mut route_action);
+        }
+
+        if let Some(text) = page.error.clone()
+            && notes::error_line(ui, &style, &text)
+        {
+            if page.error_kind == Some(ErrorKind::Hubs) {
+                page.hubs = match page.hubs {
+                    HubInit::FailedInitial | HubInit::Pending => HubInit::Pending,
+                    HubInit::Running | HubInit::RetryFailed | HubInit::RetryRunning => {
+                        HubInit::RetryRunning
+                    }
+                };
+            } else {
+                page.data.invalidate();
+                page.loaded_route = None;
+                page.region_dirty = true;
+            }
+        }
+
+        let Page {
+            data, inputs, view, ..
+        } = page;
+        draw_table_card(
+            ui,
+            cx,
+            data,
+            inputs,
+            *view,
+            matches!(data.active, PageHub::Saved(_)),
+            &mut next_view,
+        );
+        if let Some(next) = next_view {
+            *view = next;
+        }
+
+        if let Some(action) = route_action {
+            apply_route_action(cx, page, action);
+        }
+        let outcome = page.settings.show(ui, cx);
+        if outcome != Outcome::None {
+            apply_settings_outcome(cx, page, outcome);
+        }
+    });
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one setup card: its preset copies, card fields and five actions"
+)]
+fn draw_saved_setup(ui: &mut Ui, cx: &mut Shared, page: &mut Page, hub: Hub) {
+    let style = cx.style;
+    let source = page.inputs.from.clone();
+    let shares: Vec<CharacterShare<'_>> = page
+        .inputs
+        .shares
+        .iter()
+        .map(|share| CharacterShare {
+            name: &share.name,
+            sales: share.sales,
+            fees: share.fees,
+            net: share.net,
+        })
+        .collect();
+    let mut budget = page.data.settings.budget.clone();
+    let mut cargo = page.data.settings.cargo.clone();
+    budget.chosen = page
+        .data
+        .budget_pick
+        .unwrap_or_else(|| settings_store::budget_choice(&page.data.settings.budget, hub.budget));
+    cargo.chosen = page.data.cargo_pick;
+    let old_budget = budget.chosen;
+    let old_cargo = cargo.chosen;
+    let buy = match hub.buy_style {
+        BuyStyle::SellOrders => "Sell orders",
+        BuyStyle::BuyOrder => "Buy orders",
+    };
+    let sell = match hub.sell_style {
+        SellMode::BuyOrders => "Into buy orders",
+        SellMode::SellOrder => "List sell orders",
+    };
+    let action = {
+        let card = Card {
+            name: &hub.name,
+            source: &source,
+            sales: page.data.sales.sales,
+            fees: page.data.sales.fees,
+            net: page.data.sales.net,
+            unmatched_fees: page.data.sales.unmatched_fees,
+            fee_bill: &[],
+            characters: &shares,
+            buy,
+            sell,
+        };
+        hub_card::show(ui, &style, &card, &mut budget, &mut cargo)
+    };
+    match action {
+        Action::None => {}
+        Action::Buy => {
+            let mut changed = hub;
+            changed.buy_style = match changed.buy_style {
+                BuyStyle::SellOrders => BuyStyle::BuyOrder,
+                BuyStyle::BuyOrder => BuyStyle::SellOrders,
+            };
+            save_hub_change(cx, page, &changed);
+        }
+        Action::Sell => {
+            let mut changed = hub;
+            changed.sell_style = match changed.sell_style {
+                SellMode::BuyOrders => SellMode::SellOrder,
+                SellMode::SellOrder => SellMode::BuyOrders,
+            };
+            save_hub_change(cx, page, &changed);
+        }
+        Action::PresetsChanged => {
+            let mut changed = hub;
+            let mut any = false;
+            if cargo.chosen != old_cargo {
+                match cargo_volume(&cargo, cargo.chosen) {
+                    Some(volume) => {
+                        changed.cargo = volume;
+                        any = true;
+                    }
+                    None => {
+                        cx.notices.push(Notice::error(
+                            "Could not save the hub: the cargo is out of range.",
+                        ));
+                        return;
+                    }
+                }
+            }
+            if budget.chosen != old_budget {
+                changed.budget = settings_store::budget(&budget, budget.chosen);
+                any = true;
+            }
+            let mut markets = page.data.settings.clone();
+            let mut lists_changed = false;
+            if cargo.list != markets.cargo.list || cargo.default != markets.cargo.default {
+                let chosen = markets.cargo.chosen;
+                markets.cargo = cargo;
+                markets.cargo.chosen = chosen;
+                lists_changed = true;
+            }
+            if budget.list != markets.budget.list || budget.default != markets.budget.default {
+                let chosen = markets.budget.chosen;
+                markets.budget = budget;
+                markets.budget.chosen = chosen;
+                lists_changed = true;
+            }
+            if lists_changed {
+                match settings_store::save(&mut cx.store, &markets) {
+                    Ok(()) => page.data.settings = markets,
+                    Err(text) => {
+                        cx.notices.push(Notice::error(text));
+                        return;
+                    }
+                }
+            }
+            if any {
+                save_hub_change(cx, page, &changed);
+            }
+        }
+        Action::HubSettings => match cx.store.hub_characters(hub.id) {
+            Ok(characters) => page.settings.open(hub, &characters, cx),
+            Err(error) => cx.notices.push(Notice::error(format!(
+                "Could not read the hub's characters: {error}"
+            ))),
+        },
+        Action::EditPresets => open_presets_editor(ui.ctx()),
+    }
+}
+
+fn draw_pair_setup(
+    ui: &mut Ui,
+    cx: &mut Shared,
+    page: &mut Page,
+    route_action: &mut Option<RouteAction>,
+) {
+    let style = cx.style;
+    let (from_station, to_station) = match page.data.active {
+        PageHub::Any {
+            from_station,
+            to_station,
+        } => (from_station, to_station),
+        PageHub::Saved(_) => return,
+    };
+    let from_text = page.inputs.from.clone();
+    let to_text = page.inputs.to.clone();
+    let name = format!("{from_text} → {to_text}");
+    let mut budget = page.data.settings.budget.clone();
+    let mut cargo = page.data.settings.cargo.clone();
+    budget.chosen = page
+        .data
+        .budget_pick
+        .unwrap_or(page.data.settings.budget.chosen);
+    cargo.chosen = page.data.cargo_pick;
+    let old_budget = budget.chosen;
+    let old_cargo = cargo.chosen;
+    let mut from_pick = None;
+    let mut to_pick = None;
+    let mut budget_event = PresetEvent::None;
+    let mut cargo_event = PresetEvent::None;
+    let save_clicked = setup_card(
+        ui,
+        &style,
+        Setup {
+            name: &name,
+            from: Some(NOT_SAVED),
+            numbers: &[],
+            button: Some("Save as hub"),
+        },
+        |ui| {
+            if let Some((id, _)) = place_chip(ui, cx, "From", &from_text, &mut page.from_search) {
+                from_pick = Some(id);
+            }
+            if let Some((id, _)) = place_chip(ui, cx, "To", &to_text, &mut page.to_search) {
+                to_pick = Some(id);
+            }
+            budget_event = preset_chip(ui, &style, "Budget", &mut budget);
+            cargo_event = preset_chip(ui, &style, "Cargo", &mut cargo);
+        },
+    );
+    if save_clicked {
+        let new_hub = Hub {
+            id: 0,
+            name: String::new(),
+            from_station,
+            to_station,
+            cargo: page.inputs.cargo,
+            budget: page.inputs.budget,
+            ..Hub::default()
+        };
+        page.settings.open(new_hub, &BTreeSet::new(), cx);
+    }
+    if let Some(id) = from_pick {
+        if id == to_station {
+            cx.notices
+                .push(Notice::error("From and To are the same place."));
+        } else if id != from_station {
+            *route_action = Some(RouteAction::Pair {
+                from_station: id,
+                to_station,
+            });
+        }
+    }
+    if let Some(id) = to_pick {
+        if id == from_station {
+            cx.notices
+                .push(Notice::error("From and To are the same place."));
+        } else if id != to_station {
+            *route_action = Some(RouteAction::Pair {
+                from_station,
+                to_station: id,
+            });
+        }
+    }
+    if budget_event == PresetEvent::Changed
+        || cargo_event == PresetEvent::Changed
+        || budget.chosen != old_budget
+        || cargo.chosen != old_cargo
+    {
+        let mut markets = page.data.settings.clone();
+        markets.budget = budget;
+        markets.cargo = cargo;
+        match settings_store::save(&mut cx.store, &markets) {
+            Ok(()) => {
+                page.data.settings = markets;
+                page.data.invalidate();
+                page.region_dirty = true;
+            }
+            Err(text) => cx.notices.push(Notice::error(text)),
+        }
+    }
+    if budget_event == PresetEvent::EditPresets || cargo_event == PresetEvent::EditPresets {
+        open_presets_editor(ui.ctx());
+    }
+}
+
+fn draw_view_tabs(
+    ui: &mut Ui,
+    style: &crate::theme::Style,
+    saved: bool,
+    current: View,
+    next: &mut Option<View>,
+) {
+    if saved {
+        let selected = match current {
+            View::Restock => 0,
+            View::Explore => 1,
+        };
+        if let Some(index) = view_tabs(ui, style, &["Restock", "Explore"], selected) {
+            *next = Some(if index == 0 {
+                View::Restock
+            } else {
+                View::Explore
+            });
+        }
+    } else if view_tabs(ui, style, &["Explore"], 0).is_some() {
+        *next = Some(View::Explore);
+    }
+}
+
+fn draw_table_card(
+    ui: &mut Ui,
+    cx: &mut Shared,
+    data: &mut PageData,
+    inputs: &PageInputs,
+    view: View,
+    saved: bool,
+    next_view: &mut Option<View>,
+) {
+    let style = cx.style;
+    let ctx = ui.ctx().clone();
+    let character_id = character_id(cx, data);
+    let mut update_clicked = false;
+    let mut open_explore = false;
+    let mut tabs = |ui: &mut Ui| draw_view_tabs(ui, &style, saved, view, next_view);
+    if data.books.is_empty() {
+        table_card(
+            ui,
+            &style,
+            |ui| tabs(ui),
+            |_ui| {},
+            |ui| {
+                if notes::empty(ui, &style, "No prices yet.", Some("Update")) {
+                    update_clicked = true;
+                }
+            },
+        );
+    } else if view == View::Restock && data.stock.is_empty() {
+        table_card(
+            ui,
+            &style,
+            |ui| tabs(ui),
+            |_ui| {},
+            |ui| {
+                if notes::empty(
+                    ui,
+                    &style,
+                    "Nothing on the stock list yet. Add items from Explore.",
+                    Some("Open Explore"),
+                ) {
+                    open_explore = true;
+                }
+            },
+        );
+    } else {
+        match view {
+            View::Restock => {
+                let restock_inputs = restock_view::Inputs {
+                    items: &inputs.items,
+                    names: &inputs.names,
+                    region_name: &inputs.region,
+                    fees: &inputs.fees,
+                    character_id,
+                    unknown_profit: &inputs.unknown_profit,
+                    left_out: inputs.left_out,
+                };
+                restock_view::show(ui, cx, data, &restock_inputs, &mut tabs);
+            }
+            View::Explore => {
+                let hub_label = data.hub_label();
+                let explore_inputs = explore_view::Inputs {
+                    names: &inputs.names,
+                    hub_name: &hub_label,
+                    region_name: &inputs.region,
+                    source_name: &inputs.from,
+                    fees: &inputs.fees,
+                    cargo: inputs.cargo,
+                    budget: inputs.budget,
+                    jumps: 0,
+                    freight: None,
+                    character_id,
+                    left_out: inputs.left_out,
+                };
+                explore_view::show(ui, cx, data, &explore_inputs, &mut tabs);
+            }
+        }
+    }
+    if open_explore {
+        *next_view = Some(View::Explore);
+    }
+    if update_clicked {
+        hub_update::start(cx, &ctx, data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::Write;
+    use std::ops::ControlFlow;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use egui::accesskit::Role;
+    use egui::{Context, Key, Modifiers, vec2};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use mop_core::industry::TypeId;
+    use mop_core::money::Money;
+    use mop_esi::error::EsiError;
+    use mop_esi::http::{Http, HttpRequest, HttpResponse};
+    use mop_esi::industry::IndustryData;
+    use mop_market::book::{Order, Range};
+    use mop_market::error::MarketError;
+    use mop_market::fuzzwork::{BytesHttp, BytesResponse};
+    use mop_sde::{Fetch, FetchError, Sde, import};
+    use mop_store::plans::SellMode;
+    use mop_store::{Density, Store};
+    use rusqlite::{Connection, params};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::build::prices::Prices;
+    use crate::claims::ClaimsState;
+    use crate::selection::Selection;
+    use crate::session::{NoEve, Session};
+    use crate::theme::Style;
+    use crate::worker::Worker;
+
+    const NOW: i64 = 1_000_000;
+    const AT_NOW: &str = "Mon, 12 Jan 1970 13:46:40 GMT";
+    const JITA: i64 = 60_003_760;
+    const AMARR: i64 = 60_008_494;
+    const HEK: i64 = 60_008_500;
+    const HEK_NAME: &str = "Hek VIII - Boundless Creation Factory";
+    const FORGE: u32 = 10_000_002;
+    const DOMAIN: u32 = 10_000_043;
+    const JITA_SYSTEM: u32 = 30_000_142;
+    const AMARR_SYSTEM: u32 = 30_002_187;
+    const TRITANIUM: TypeId = 34;
+    const MEXALLON: TypeId = 36;
+    const HISTORY: &str = r#"[{"average":4.5,"date":"1970-01-12","highest":5.0,"lowest":4.0,"order_count":2,"volume":1000}]"#;
+
+    struct NoFetch;
+
+    impl Fetch for NoFetch {
+        fn get_text(&self, _url: &str) -> Result<String, FetchError> {
+            Err(FetchError::Http { status: 503 })
+        }
+
+        fn download(
+            &self,
+            _url: &str,
+            _dest: &mut dyn Write,
+            _progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
+        ) -> Result<u64, FetchError> {
+            Err(FetchError::Http { status: 503 })
+        }
+    }
+
+    struct NoBytes;
+
+    impl BytesHttp for NoBytes {
+        fn get_bytes(
+            &self,
+            _url: &str,
+            _if_none_match: Option<&str>,
+        ) -> Result<BytesResponse, MarketError> {
+            Err(MarketError::Network("not in these tests".to_owned()))
+        }
+    }
+
+    struct NoHttp;
+
+    impl Http for NoHttp {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            Err(EsiError::Network("not in these tests".to_owned()))
+        }
+    }
+
+    struct Env {
+        _dir: TempDir,
+        data: PathBuf,
+    }
+
+    fn env() -> Env {
+        let dir = TempDir::new().expect("a temporary directory");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("esi")).expect("the esi folder");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../sde/tests/fixtures/sde-3607705");
+        import(&fixture, &data.join("sde.sqlite")).expect("the fixture imports");
+        {
+            let db = Connection::open(data.join("sde.sqlite")).expect("the game data opens");
+            db.execute(
+                "INSERT INTO regions (region_id, name) VALUES (?1, ?2)",
+                params![i64::from(DOMAIN), "Domain"],
+            )
+            .expect("the region is named");
+            db.execute(
+                "INSERT INTO systems (system_id, name, name_lower, region_id, security_millionths) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    i64::from(AMARR_SYSTEM),
+                    "Amarr",
+                    "amarr",
+                    i64::from(DOMAIN),
+                    1_000_000_i32
+                ],
+            )
+            .expect("the system is named");
+            db.execute(
+                "INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, ?3)",
+                params![
+                    AMARR,
+                    "Amarr VIII (FromOris) - Emperor Family Academy",
+                    i64::from(AMARR_SYSTEM)
+                ],
+            )
+            .expect("the station is named");
+            db.execute(
+                "INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, ?3)",
+                params![HEK, HEK_NAME, i64::from(AMARR_SYSTEM)],
+            )
+            .expect("the second station is named");
+        }
+        Env { _dir: dir, data }
+    }
+
+    fn shared(env: &Env) -> Shared {
+        let sde = Sde::open(&env.data.join("sde.sqlite")).expect("the game data opens");
+        Shared {
+            sde: Some(sde),
+            store: Store::open(&env.data.join("user.sqlite"), NOW)
+                .expect("the store opens")
+                .store,
+            worker: Worker::spawn(egui::Context::default(), Box::new(NoFetch)),
+            market: Arc::new(Prices::new(Box::new(NoBytes))),
+            plex_http: Arc::new(NoHttp),
+            copy_notices: Arc::new(Mutex::new(Vec::new())),
+            style: Style::eve_dense(),
+            density: Density::Normal,
+            rail_icons_only: false,
+            refresh_while_open: false,
+            data_dir: env.data.clone(),
+            notices: Vec::new(),
+            clock: Box::new(|| NOW),
+            session: Session::new(Box::new(NoEve)),
+            selection: Selection::default(),
+            industry: IndustryData::default(),
+            claims: ClaimsState::default(),
+        }
+    }
+
+    struct Bench {
+        shared: Shared,
+    }
+
+    fn harness(shared: Shared) -> Harness<'static, Bench> {
+        let style = shared.style;
+        let ready = Rc::new(Cell::new(false));
+        let mut harness = Harness::builder()
+            .with_size(vec2(1280.0, 900.0))
+            .build_ui_state(
+                move |ui, state: &mut Bench| {
+                    style.apply(ui.ctx());
+                    if !ready.replace(true) {
+                        return;
+                    }
+                    show(ui, &mut state.shared);
+                },
+                Bench { shared },
+            );
+        harness.run_steps(2);
+        harness
+    }
+
+    fn add_hub(shared: &mut Shared, name: &str, stock: &[TypeId]) -> i64 {
+        let id = shared.store.add_hub(name).expect("add hub");
+        let mut hub = shared.store.hub(id).expect("hub");
+        hub.from_station = JITA;
+        hub.to_station = AMARR;
+        shared.store.save_hub(&hub).expect("save hub");
+        shared
+            .store
+            .set_hub_characters(id, &BTreeSet::new())
+            .expect("hub characters");
+        for &type_id in stock {
+            shared
+                .store
+                .set_stock_item(id, type_id)
+                .expect("stock item");
+        }
+        id
+    }
+
+    fn market_order(
+        order_id: u64,
+        type_id: TypeId,
+        location: i64,
+        system: u32,
+        is_buy: bool,
+        price: &str,
+        units: u64,
+    ) -> Order {
+        Order {
+            order_id,
+            type_id,
+            location_id: u64::try_from(location).expect("a positive id"),
+            system_id: system,
+            is_buy,
+            price: Money::parse_isk(price).expect("a price"),
+            volume_remain: units,
+            range: Range::Station,
+        }
+    }
+
+    fn seed_books(shared: &mut Shared, items: &[TypeId], fetched_at: i64) {
+        for &type_id in items {
+            let source = vec![market_order(
+                1_000 + u64::from(type_id),
+                type_id,
+                JITA,
+                JITA_SYSTEM,
+                false,
+                "4.00",
+                1_000,
+            )];
+            let destination = vec![
+                market_order(
+                    2_000 + u64::from(type_id),
+                    type_id,
+                    AMARR,
+                    AMARR_SYSTEM,
+                    true,
+                    "5.00",
+                    1_000,
+                ),
+                market_order(
+                    3_000 + u64::from(type_id),
+                    type_id,
+                    AMARR,
+                    AMARR_SYSTEM,
+                    false,
+                    "6.00",
+                    1_000,
+                ),
+            ];
+            shared
+                .store
+                .save_order_book(FORGE, type_id, fetched_at, &source)
+                .expect("source book");
+            shared
+                .store
+                .save_order_book(DOMAIN, type_id, fetched_at, &destination)
+                .expect("destination book");
+        }
+        let value = serde_json::json!({
+            "prices_at": fetched_at - 60,
+            "fetched_at": fetched_at,
+            "from": [JITA_SYSTEM, FORGE],
+            "to": [AMARR_SYSTEM, DOMAIN],
+            "items": items,
+        });
+        shared
+            .store
+            .set_setting(&format!("markets.saved.{JITA}.{AMARR}"), &value.to_string())
+            .expect("saved route");
+    }
+
+    fn page_builds(ctx: &Context) -> u64 {
+        let held = ctx
+            .data(|data| data.get_temp::<Arc<Mutex<Page>>>(Id::new(PAGE_KEY)))
+            .expect("the page is kept");
+        lock(&held).builds
+    }
+
+    fn with_page<R>(ctx: &Context, read: impl FnOnce(&Page) -> R) -> R {
+        let held = ctx
+            .data(|data| data.get_temp::<Arc<Mutex<Page>>>(Id::new(PAGE_KEY)))
+            .expect("the page is kept");
+        let page = lock(&held);
+        read(&page)
+    }
+
+    #[derive(Clone)]
+    struct Feed {
+        body: Arc<Vec<u8>>,
+        calls: Arc<Mutex<usize>>,
+        hold: Option<Arc<(Mutex<bool>, Condvar)>>,
+    }
+
+    impl Feed {
+        fn new(text: &str) -> Self {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder
+                .write_all(text.as_bytes())
+                .expect("the summary is written");
+            let body = encoder.finish().expect("the summary is zipped");
+            Self {
+                body: Arc::new(body),
+                calls: Arc::default(),
+                hold: None,
+            }
+        }
+
+        fn held(text: &str, hold: Arc<(Mutex<bool>, Condvar)>) -> Self {
+            Self {
+                hold: Some(hold),
+                ..Self::new(text)
+            }
+        }
+
+        fn calls(&self) -> usize {
+            *self.calls.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    impl BytesHttp for Feed {
+        fn get_bytes(
+            &self,
+            _url: &str,
+            _if_none_match: Option<&str>,
+        ) -> Result<BytesResponse, MarketError> {
+            {
+                let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+                *calls += 1;
+            }
+            if let Some(hold) = &self.hold {
+                let (open, changed) = &**hold;
+                let mut released = open.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*released {
+                    released = changed
+                        .wait(released)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+            Ok(BytesResponse {
+                status: 200,
+                etag: Some("\"1\"".to_owned()),
+                last_modified: Some(AT_NOW.to_owned()),
+                retry_after: None,
+                body: self.body.as_ref().clone(),
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct EsiFake {
+        orders: Arc<BTreeMap<(u32, u32), String>>,
+        histories: Arc<BTreeMap<(u32, u32), String>>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn market_key(url: &str) -> (u32, u32) {
+        let region = url
+            .split("/markets/")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|text| text.parse::<u32>().ok())
+            .expect("a region in the URL");
+        let type_id = url
+            .split("type_id=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .and_then(|text| text.parse::<u32>().ok())
+            .expect("a type id in the URL");
+        (region, type_id)
+    }
+
+    impl EsiFake {
+        fn new(
+            orders: BTreeMap<(u32, u32), String>,
+            histories: BTreeMap<(u32, u32), String>,
+        ) -> Self {
+            Self {
+                orders: Arc::new(orders),
+                histories: Arc::new(histories),
+                calls: Arc::default(),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Http for EsiFake {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request.url.clone());
+            let key = market_key(&request.url);
+            let source = if request.url.contains("/history/") {
+                &self.histories
+            } else {
+                &self.orders
+            };
+            let body = source
+                .get(&key)
+                .ok_or_else(|| EsiError::Network(format!("unexpected request {}", request.url)))?
+                .clone();
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![("last-modified".to_owned(), AT_NOW.to_owned())],
+                body: body.into_bytes(),
+            })
+        }
+    }
+
+    fn summary(rows: &[&str]) -> String {
+        let mut text = "what,weightedaverage,maxval,minval,stddev,median,volume,numorders,fivepercent,orderSet"
+            .to_owned();
+        for row in rows {
+            text.push('\n');
+            text.push_str(row);
+        }
+        text
+    }
+
+    fn esi_order(
+        order_id: u64,
+        type_id: u32,
+        location_id: u64,
+        system_id: u32,
+        is_buy: bool,
+        price: &str,
+        units: u64,
+    ) -> String {
+        format!(
+            r#"{{"order_id":{order_id},"type_id":{type_id},"location_id":{location_id},"system_id":{system_id},"is_buy_order":{is_buy},"price":{price},"volume_remain":{units},"range":"station"}}"#
+        )
+    }
+
+    fn json_list(orders: &[String]) -> String {
+        format!("[{}]", orders.join(","))
+    }
+
+    fn fake_market() -> (String, EsiFake) {
+        let summary_text = summary(&[
+            "10000002|34|false,4.50,4.60,4.40,0.0,4.50,100000,3,4.50,1",
+            "10000043|34|true,5.05,5.10,5.00,0.0,5.05,100000,2,5.05,1",
+        ]);
+        let mut orders = BTreeMap::new();
+        let mut histories = BTreeMap::new();
+        let jita = u64::try_from(JITA).expect("a positive id");
+        let amarr = u64::try_from(AMARR).expect("a positive id");
+        orders.insert(
+            (FORGE, 34),
+            json_list(&[esi_order(
+                134,
+                34,
+                jita,
+                JITA_SYSTEM,
+                false,
+                "4.00",
+                100_000,
+            )]),
+        );
+        orders.insert(
+            (DOMAIN, 34),
+            json_list(&[esi_order(
+                234,
+                34,
+                amarr,
+                AMARR_SYSTEM,
+                true,
+                "5.00",
+                100_000,
+            )]),
+        );
+        histories.insert((FORGE, 34), HISTORY.to_owned());
+        histories.insert((DOMAIN, 34), HISTORY.to_owned());
+        (summary_text, EsiFake::new(orders, histories))
+    }
+
+    fn click_button(harness: &mut Harness<'static, Bench>, label: &str) {
+        {
+            let node = harness
+                .query_all_by_label(label)
+                .find(|node| node.accesskit_node().role() == Role::Button)
+                .unwrap_or_else(|| panic!("no button {label}"));
+            node.scroll_to_me();
+        }
+        harness.run_steps(2);
+        let node = harness
+            .query_all_by_label(label)
+            .find(|node| node.accesskit_node().role() == Role::Button)
+            .unwrap_or_else(|| panic!("no button {label}"));
+        node.click();
+        harness.run_steps(2);
+    }
+
+    fn click_header_update(harness: &mut Harness<'static, Bench>) {
+        let node = harness
+            .query_all_by_label("Update")
+            .min_by(|left, right| {
+                left.rect()
+                    .top()
+                    .partial_cmp(&right.rect().top())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .expect("an Update button");
+        node.click();
+        harness.run_steps(1);
+    }
+
+    fn wait_idle(harness: &mut Harness<'static, Bench>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hub_update::running(&harness.ctx) {
+            harness.run_steps(1);
+            assert!(Instant::now() < deadline, "the update did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+        harness.run_steps(2);
+    }
+
+    fn type_into(harness: &mut Harness<'static, Bench>, caption: &str, nth: usize, text: &str) {
+        {
+            let field = harness
+                .query_all_by_label(caption)
+                .filter(|node| node.accesskit_node().role() == Role::TextInput)
+                .nth(nth)
+                .unwrap_or_else(|| panic!("no text field {nth} captioned {caption}"));
+            field.scroll_to_me();
+        }
+        harness.run_steps(2);
+        {
+            let field = harness
+                .query_all_by_label(caption)
+                .filter(|node| node.accesskit_node().role() == Role::TextInput)
+                .nth(nth)
+                .unwrap_or_else(|| panic!("no text field {nth} captioned {caption}"));
+            field.click();
+        }
+        harness.run_steps(2);
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        {
+            let field = harness
+                .query_all_by_label(caption)
+                .filter(|node| node.accesskit_node().role() == Role::TextInput)
+                .nth(nth)
+                .unwrap_or_else(|| panic!("no text field {nth} captioned {caption}"));
+            field.type_text(text);
+        }
+        harness.run_steps(3);
+    }
+
+    #[test]
+    fn an_empty_store_opens_any_pair_on_explore_with_no_prices() {
+        let env = env();
+        let harness = harness(shared(&env));
+        assert!(harness.query_by_label("Markets").is_some());
+        assert!(harness.query_by_label("Not updated yet").is_some());
+        assert!(harness.query_by_label("Jita 4-4 → Amarr VIII").is_some());
+        assert!(harness.query_by_label("Not saved").is_some());
+        assert!(harness.query_by_label("Save as hub").is_some());
+        assert!(harness.query_by_label("No prices yet.").is_some());
+        assert!(harness.query_by_label("Updated").is_none());
+        with_page(&harness.ctx, |page| {
+            assert_eq!(page.view, View::Explore);
+            assert!(matches!(page.data.active, PageHub::Any { .. }));
+            assert_eq!(
+                page.data.active,
+                PageHub::Any {
+                    from_station: JITA,
+                    to_station: AMARR
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn two_hubs_open_on_restock_and_switch_books_without_network() {
+        let env = env();
+        let mut shared = shared(&env);
+        let (summary_text, esi) = fake_market();
+        let feed = Feed::new(&summary_text);
+        seed_books(&mut shared, &[TRITANIUM, MEXALLON], NOW);
+        let first = add_hub(&mut shared, "First", &[TRITANIUM]);
+        let second = add_hub(&mut shared, "Second", &[MEXALLON]);
+        let mut harness = harness(shared);
+        hub_update::set_clients(&harness.ctx, Arc::new(feed.clone()), Arc::new(esi.clone()));
+        harness.run_steps(2);
+        assert!(harness.query_all_by_label("First").count() >= 2);
+        assert!(harness.query_by_label("Tritanium").is_some());
+        assert!(harness.query_by_label("Mexallon").is_none());
+        with_page(&harness.ctx, |page| {
+            assert_eq!(page.view, View::Restock);
+            assert_eq!(page.data.active, PageHub::Saved(first));
+        });
+
+        click_button(&mut harness, "Second");
+        harness.run_steps(2);
+        assert!(harness.query_all_by_label("Second").count() >= 2);
+        assert!(harness.query_by_label("Mexallon").is_some());
+        assert!(harness.query_by_label("Tritanium").is_none());
+        with_page(&harness.ctx, |page| {
+            assert_eq!(page.data.active, PageHub::Saved(second));
+        });
+
+        click_button(&mut harness, "First");
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Tritanium").is_some());
+        assert!(harness.query_by_label("Mexallon").is_none());
+        assert_eq!(feed.calls(), 0);
+        assert!(esi.calls().is_empty());
+        assert!(harness.state().shared.notices.is_empty());
+    }
+
+    #[test]
+    fn update_fills_the_table_once_and_a_failure_keeps_the_rows() {
+        let env = env();
+        let mut shared = shared(&env);
+        add_hub(&mut shared, "Main", &[TRITANIUM]);
+        let mut harness = harness(shared);
+        let (summary_text, esi) = fake_market();
+        let feed = Feed::new(&summary_text);
+        hub_update::set_clients(&harness.ctx, Arc::new(feed.clone()), Arc::new(esi.clone()));
+        harness.run_steps(2);
+        assert!(harness.query_by_label("No prices yet.").is_some());
+
+        click_header_update(&mut harness);
+        wait_idle(&mut harness);
+        assert!(harness.query_by_label("Tritanium").is_some());
+        assert!(harness.query_by_label("Updated just now").is_some());
+        assert_eq!(feed.calls(), 2);
+        assert_eq!(esi.calls().len(), 4);
+
+        let hold = Arc::new((Mutex::new(false), Condvar::new()));
+        let held_feed = Feed::held(&summary_text, Arc::clone(&hold));
+        hub_update::set_clients(&harness.ctx, Arc::new(held_feed.clone()), Arc::new(esi));
+        click_header_update(&mut harness);
+        harness.run_steps(1);
+        assert!(harness.query_by_label("Updating…").is_some());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while held_feed.calls() == 0 {
+            assert!(Instant::now() < deadline, "the held update did not start");
+            thread::sleep(Duration::from_millis(5));
+        }
+        harness.get_by_label("Updating…").click();
+        harness.run_steps(1);
+        {
+            let (released, changed) = &*hold;
+            *released.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            changed.notify_all();
+        }
+        wait_idle(&mut harness);
+        assert!(harness.query_by_label("Tritanium").is_some());
+        assert_eq!(held_feed.calls(), 2);
+        assert!(harness.state().shared.notices.is_empty());
+
+        harness.state_mut().shared.notices.clear();
+        hub_update::set_clients(&harness.ctx, Arc::new(NoBytes), Arc::new(NoHttp));
+        harness.run_steps(1);
+        click_header_update(&mut harness);
+        wait_idle(&mut harness);
+        assert!(harness.query_by_label("Tritanium").is_some());
+        assert_eq!(harness.state().shared.notices.len(), 1);
+        assert!(harness.state().shared.notices[0].text.contains("Could not"));
+    }
+
+    #[test]
+    fn picking_a_to_station_renames_the_pair_and_save_as_hub_opens_it() {
+        let env = env();
+        let mut harness = harness(shared(&env));
+        harness.get_by_label("To Amarr VIII").click();
+        harness.run_steps(2);
+        type_into(&mut harness, "To", 0, "Hek");
+        harness.run_steps(3);
+        harness.get_by_label(HEK_NAME).click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Jita 4-4 → Hek VIII").is_some());
+
+        click_button(&mut harness, "Save as hub");
+        type_into(&mut harness, "Name", 0, "Mine");
+        click_button(&mut harness, "Save");
+        harness.run_steps(2);
+        let state = harness.state_mut();
+        let hubs = state.shared.store.hubs().expect("hubs read");
+        assert_eq!(hubs.len(), 1);
+        assert_eq!(hubs[0].name, "Mine");
+        assert_eq!(hubs[0].from_station, JITA);
+        assert_eq!(hubs[0].to_station, HEK);
+        assert!(harness.query_all_by_label("Mine").count() >= 2);
+        with_page(&harness.ctx, |page| {
+            assert_eq!(page.data.active, PageHub::Saved(hubs[0].id));
+            assert!(!page.settings.is_open());
+        });
+    }
+
+    #[test]
+    fn flipping_sell_saves_the_hub_and_moves_the_numbers() {
+        let env = env();
+        let mut shared = shared(&env);
+        seed_books(&mut shared, &[TRITANIUM], NOW);
+        let hub = add_hub(&mut shared, "Main", &[TRITANIUM]);
+        let mut harness = harness(shared);
+        harness.run_steps(2);
+        let before = with_page(&harness.ctx, |page| {
+            page.inputs
+                .items
+                .iter()
+                .find(|item| item.type_id == TRITANIUM)
+                .map(|item| item.unit_profit)
+                .expect("the stock item's profit")
+        });
+        assert!(harness.query_by_label("Sell Into buy orders").is_some());
+        harness.get_by_label("Sell Into buy orders").click();
+        harness.run_steps(3);
+        let stored = harness.state_mut().shared.store.hub(hub).expect("hub read");
+        assert_eq!(stored.sell_style, SellMode::SellOrder);
+        assert!(harness.query_by_label("Sell List sell orders").is_some());
+        let after = with_page(&harness.ctx, |page| {
+            page.inputs
+                .items
+                .iter()
+                .find(|item| item.type_id == TRITANIUM)
+                .map(|item| item.unit_profit)
+                .expect("the stock item's profit")
+        });
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn ten_unchanged_frames_keep_the_store_revision_and_build_count() {
+        let env = env();
+        let mut shared = shared(&env);
+        seed_books(&mut shared, &[TRITANIUM], NOW);
+        add_hub(&mut shared, "Main", &[TRITANIUM]);
+        let mut harness = harness(shared);
+        harness.run_steps(2);
+        let revision = harness.state_mut().shared.store.revision();
+        let builds = page_builds(&harness.ctx);
+        harness.run_steps(10);
+        assert_eq!(harness.state_mut().shared.store.revision(), revision);
+        assert_eq!(page_builds(&harness.ctx), builds);
+    }
+
+    #[test]
+    fn a_failed_page_load_keeps_the_rows_and_shows_an_error_line() {
+        let env = env();
+        let mut shared = shared(&env);
+        seed_books(&mut shared, &[TRITANIUM], NOW);
+        let hub = add_hub(&mut shared, "Main", &[TRITANIUM]);
+        let mut harness = harness(shared);
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Tritanium").is_some());
+
+        let mut stored = harness.state_mut().shared.store.hub(hub).expect("hub");
+        stored.cargo = mop_core::volume::Volume::from_ten_thousandths(1);
+        harness
+            .state_mut()
+            .shared
+            .store
+            .save_hub(&stored)
+            .expect("fractional hub");
+        let held = harness
+            .ctx
+            .data(|data| data.get_temp::<Arc<Mutex<Page>>>(Id::new(PAGE_KEY)))
+            .expect("the page");
+        lock(&held).data.invalidate();
+        harness.run_steps(2);
+
+        assert!(harness.query_by_label("Tritanium").is_some());
+        assert!(
+            harness
+                .query_by_label_contains("Could not load the Markets page:")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Retry").is_some());
+        harness.get_by_label("Retry").click();
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_label_contains("Could not load the Markets page:")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn no_books_shows_no_prices_before_the_empty_stock_list() {
+        {
+            let env = env();
+            let mut shared = shared(&env);
+            add_hub(&mut shared, "Empty", &[]);
+            let harness = harness(shared);
+            assert!(harness.query_by_label("No prices yet.").is_some());
+            assert!(
+                harness
+                    .query_by_label("Nothing on the stock list yet. Add items from Explore.")
+                    .is_none()
+            );
+        }
+        {
+            let env = env();
+            let mut shared = shared(&env);
+            seed_books(&mut shared, &[TRITANIUM], NOW);
+            add_hub(&mut shared, "Empty", &[]);
+            let harness = harness(shared);
+            assert!(
+                harness
+                    .query_by_label("Nothing on the stock list yet. Add items from Explore.")
+                    .is_some()
+            );
+            assert!(harness.query_by_label("Open Explore").is_some());
+            assert!(harness.query_by_label("No prices yet.").is_none());
+        }
+    }
+
+    #[test]
+    fn a_saved_books_failure_shows_an_error_line_and_retry_loads_again() {
+        let env = env();
+        let mut shared = shared(&env);
+        add_hub(&mut shared, "Main", &[TRITANIUM]);
+        shared
+            .store
+            .set_setting(&format!("markets.saved.{JITA}.{AMARR}"), "junk")
+            .expect("bad saved route");
+        let mut harness = harness(shared);
+        assert!(
+            harness
+                .query_by_label("Could not read the saved market data.")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Retry").is_some());
+        assert_eq!(harness.state().shared.notices.len(), 1);
+        harness.run_steps(3);
+        assert_eq!(harness.state().shared.notices.len(), 1);
+
+        harness.get_by_label("Sell Into buy orders").click();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("Could not read the saved market data.")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Retry").is_some());
+
+        harness.get_by_label("Retry").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().shared.notices.len(), 2);
+        assert!(
+            harness
+                .query_by_label("Could not read the saved market data.")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_first_hub_read_failure_is_shown_and_retry_opens_the_first_hub() {
+        let env = env();
+        let mut shared = shared(&env);
+        add_hub(&mut shared, "Main", &[]);
+        {
+            let db = Connection::open(env.data.join("user.sqlite")).expect("the store opens");
+            db.execute("ALTER TABLE hubs RENAME TO hubs_off", [])
+                .expect("the table is renamed");
+        }
+        let mut harness = harness(shared);
+        assert!(
+            harness
+                .query_by_label_contains("Could not load the Markets page:")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Retry").is_some());
+        assert!(harness.query_by_label("Not saved").is_none());
+        assert_eq!(harness.state().shared.notices.len(), 1);
+
+        {
+            let db = Connection::open(env.data.join("user.sqlite")).expect("the store opens");
+            db.execute("ALTER TABLE hubs_off RENAME TO hubs", [])
+                .expect("the table is restored");
+        }
+        harness.get_by_label("Retry").click();
+        harness.run_steps(3);
+        assert!(harness.query_all_by_label("Main").count() >= 2);
+        assert!(harness.query_by_label("No prices yet.").is_some());
+        with_page(&harness.ctx, |page| {
+            assert_eq!(page.view, View::Restock);
+            assert!(matches!(page.data.active, PageHub::Saved(_)));
+        });
+    }
+}

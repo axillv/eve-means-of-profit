@@ -187,6 +187,16 @@ impl PageData {
         self.clear_books();
     }
 
+    /// Switches to an unsaved route from `from_station` to `to_station`, dropping the books and
+    /// marking it stale.
+    pub fn select_pair(&mut self, from_station: i64, to_station: i64) {
+        self.active = PageHub::Any {
+            from_station,
+            to_station,
+        };
+        self.clear_books();
+    }
+
     /// Replaces the books and details and marks the snapshot stale.
     pub fn accept_books(&mut self, books: Vec<Book>, details: BTreeMap<TypeId, BookDetail>) {
         self.books = books;
