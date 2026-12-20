@@ -1,6 +1,6 @@
 //! Trade hubs, their settings and the characters they cover.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mop_core::industry::TypeId;
 use mop_core::money::{Money, Rate};
@@ -560,6 +560,33 @@ impl Store {
         Ok(style)
     }
 
+    /// Every buy style override of a hub, ascending by item; not found when the hub is missing.
+    pub fn hub_item_styles(&mut self, hub: i64) -> Result<BTreeMap<TypeId, BuyStyle>> {
+        let tx = self.read_tx()?;
+        ensure_hub(&tx, hub)?;
+        let mut stmt = tx.prepare(
+            "SELECT type_id, buy_style FROM hub_item_styles WHERE hub = ?1 ORDER BY type_id",
+        )?;
+        let rows = stmt
+            .query_map(params![hub], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        let mut styles = BTreeMap::new();
+        for (raw_type_id, code) in rows {
+            let type_id: TypeId = from_stored(raw_type_id, ITEM_STYLES, hub, "type_id")?;
+            let style = buy_style_from_code(code).ok_or_else(|| {
+                StoreError::BadData(format!(
+                    "{ITEM_STYLES} row {hub}/{type_id}, column buy_style: unknown code {code}"
+                ))
+            })?;
+            styles.insert(type_id, style);
+        }
+        tx.commit()?;
+        Ok(styles)
+    }
+
     /// Sets or clears an item's buy style override for a hub; `None` falls back to the hub's style.
     pub fn set_item_style(
         &mut self,
@@ -825,6 +852,26 @@ mod tests {
             store.hub_item_style(hub, 35).expect("style"),
             BuyStyle::BuyOrder
         );
+    }
+
+    #[test]
+    fn every_item_style_override_is_listed_and_a_missing_hub_is_not_found() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Jita").expect("add");
+        store
+            .set_item_style(hub, 35, Some(BuyStyle::BuyOrder))
+            .expect("override 35");
+        store
+            .set_item_style(hub, 34, Some(BuyStyle::SellOrders))
+            .expect("override 34");
+        assert_eq!(
+            store.hub_item_styles(hub).expect("styles"),
+            BTreeMap::from([(34, BuyStyle::SellOrders), (35, BuyStyle::BuyOrder),])
+        );
+        assert!(matches!(
+            store.hub_item_styles(hub + 1),
+            Err(StoreError::NotFound)
+        ));
     }
 
     #[test]

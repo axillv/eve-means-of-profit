@@ -72,6 +72,7 @@ pub struct PageData {
     pub show_hidden: bool,
     dirty: bool,
     loads: u64,
+    revision: u64,
 }
 
 impl Default for PageData {
@@ -98,6 +99,7 @@ impl Default for PageData {
             show_hidden: false,
             dirty: true,
             loads: 0,
+            revision: 0,
         }
     }
 }
@@ -157,6 +159,7 @@ impl PageData {
                 self.reads = loaded.reads;
                 notices.extend(loaded.notices);
                 self.dirty = false;
+                self.bump_revision();
             }
             Err(error) => {
                 notices.push(Notice::error(format!(
@@ -189,11 +192,18 @@ impl PageData {
         self.books = books;
         self.details = details;
         self.dirty = true;
+        self.bump_revision();
     }
 
     /// Flips whether hidden rows are drawn.
     pub fn toggle_show_hidden(&mut self) {
         self.show_hidden = !self.show_hidden;
+        self.bump_revision();
+    }
+
+    /// A counter that moves whenever the data the views draw from may have changed.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// The loaded hub's name, or [`NOT_SAVED`] when no hub is loaded.
@@ -207,6 +217,12 @@ impl PageData {
         self.books.clear();
         self.details.clear();
         self.dirty = true;
+        self.bump_revision();
+    }
+
+    fn bump_revision(&mut self) {
+        // A revision cannot reach the top of u64 in the life of a window, so this cannot saturate.
+        self.revision = self.revision.saturating_add(1);
     }
 }
 
@@ -292,13 +308,14 @@ fn saved_snapshot(store: &mut Store, hub: &Hub, all: &[u64]) -> Result<HubSnapsh
         .map_err(|error| error.to_string())?
         .into_iter()
         .collect();
-    let mut item_styles = BTreeMap::new();
-    for &type_id in &stock {
-        let style = store
-            .hub_item_style(hub.id, type_id)
-            .map_err(|error| error.to_string())?;
-        item_styles.insert(type_id, style);
-    }
+    let mut item_styles: BTreeMap<TypeId, BuyStyle> = stock
+        .iter()
+        .map(|&type_id| (type_id, hub.buy_style))
+        .collect();
+    let overrides = store
+        .hub_item_styles(hub.id)
+        .map_err(|error| error.to_string())?;
+    item_styles.extend(overrides);
     let chosen = store
         .hub_characters(hub.id)
         .map_err(|error| error.to_string())?;

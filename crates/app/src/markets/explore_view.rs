@@ -1,1 +1,1558 @@
+//! The Explore table: every item worth hauling for a saved hub or an unsaved pair, one number per
+//! cell, with the filters and settings above it. The caller draws the card around it and the
+//! footer under it.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use egui::{Context, Id, Label, RichText, Sense, Ui};
+use mop_core::explore::{self, ExploreInput, HubPrice, Source};
+use mop_core::fees::BrokerFee;
+use mop_core::freight::RateCard;
+use mop_core::industry::TypeId;
+use mop_core::market_flags::{self, Limits, Quote};
+use mop_core::money::{Money, Rate};
+use mop_core::trade_route::RouteRow;
+use mop_core::volume::Volume;
+use mop_store::FeeSettings;
+use mop_store::hubs::{BuyStyle, PriceMode};
+use mop_store::orders::OwnOrder;
+
+use crate::Shared;
+use crate::kit::controls::{self, ChipState};
+use crate::kit::fmt::{self, Separators};
+use crate::kit::marks;
+use crate::kit::{self, ButtonKind};
+use crate::orders::rows::grouped;
+use crate::status::Notice;
+use crate::table::Table;
+use crate::table::model::{Cell, Column, ColumnKind, Row, SortKey};
+use crate::theme::Style;
+
+use super::books::{self, Book};
+use super::buy_style;
+use super::data::PageData;
+use super::flags::{self, Tag};
+use super::footer;
+use super::hover::{self, HoverData};
+
+/// Days in a week: the sales history is kept by the week and shown by the day.
+const DAYS_PER_WEEK: u64 = 7;
+/// The sold-a-day minimum of an unsaved pair.
+const UNSAVED_MIN_SOLD: u32 = 5;
+/// The default number of rows of an unsaved pair.
+const DEFAULT_TOP_N: u32 = 50;
+
+/// What the caller passes in: worked out once when the page data loads, never per frame.
+pub struct Inputs<'a> {
+    pub names: &'a BTreeMap<TypeId, String>,
+    pub hub_name: &'a str,
+    pub region_name: &'a str,
+    pub fees: &'a FeeSettings,
+    pub cargo: Volume,
+    pub budget: Option<Money>,
+    pub jumps: u32,
+    pub freight: Option<&'a RateCard>,
+}
+
+/// The rows drawn, in drawn order, for the footer, and whether the Buy orders list is showing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Drawn {
+    pub shown: Vec<footer::Shown>,
+    pub buy_orders: bool,
+}
+
+/// Which rows the table keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Filter {
+    #[default]
+    All,
+    BuyNow,
+    BuyOrders,
+    Flagged,
+}
+
+/// The choices the view keeps in egui's temporary memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Kept {
+    filter: Filter,
+    price_mode: PriceMode,
+    top_n: u32,
+}
+
+impl Default for Kept {
+    fn default() -> Self {
+        Self {
+            filter: Filter::All,
+            price_mode: PriceMode::SellNow,
+            top_n: DEFAULT_TOP_N,
+        }
+    }
+}
+
+fn state_id() -> Id {
+    Id::new("markets explore view")
+}
+
+fn cache_id() -> Id {
+    state_id().with("built")
+}
+
+fn load_kept(ctx: &Context) -> Kept {
+    ctx.data(|data| data.get_temp::<Kept>(state_id()))
+        .unwrap_or_default()
+}
+
+fn keep(ctx: &Context, kept: Kept) {
+    ctx.data_mut(|data| data.insert_temp(state_id(), kept));
+}
+
+/// The settings one build uses, from the hub or from the defaults of an unsaved pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Config {
+    filter: Filter,
+    price_mode: PriceMode,
+    top_n: u32,
+    min_sold_per_day: u32,
+    buy_style: BuyStyle,
+}
+
+/// The four counts over the items kept before the filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Counts {
+    all: usize,
+    buy_now: usize,
+    buy_orders: usize,
+    flagged: usize,
+}
+
+/// One drawn row's metadata, kept beside the table row for drawing and actions.
+#[derive(Debug, Clone)]
+struct ItemMeta {
+    type_id: TypeId,
+    name: String,
+    book_index: usize,
+    tags: Vec<Tag>,
+    in_stock: bool,
+    hidden: bool,
+    style: BuyStyle,
+    hover_style: buy_style::Style,
+    profit_sell_now: Option<Money>,
+    profit_list: Option<Money>,
+    sell_list: bool,
+    buy_now: Option<Money>,
+    buy_order: Option<Money>,
+}
+
+/// The whole calculation of one frame, with nothing drawn.
+#[derive(Debug, Clone)]
+struct Built {
+    columns: Vec<Column>,
+    rows: Vec<Row>,
+    counts: Counts,
+    shown: Vec<footer::Shown>,
+    items: Vec<ItemMeta>,
+    failed: usize,
+    buy_orders: bool,
+}
+
+/// Everything the built table depends on besides the item names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CacheKey {
+    revision: u64,
+    config: Config,
+    show_hidden: bool,
+    separators: Separators,
+    hub_name: String,
+    region_name: String,
+    fees: FeeSettings,
+    cargo: Volume,
+    budget: Option<Money>,
+    jumps: u32,
+    freight: Option<RateCard>,
+}
+
+impl CacheKey {
+    fn new(data: &PageData, inputs: &Inputs<'_>, config: Config, separators: Separators) -> Self {
+        Self {
+            revision: data.revision(),
+            config,
+            show_hidden: data.show_hidden,
+            separators,
+            hub_name: inputs.hub_name.to_owned(),
+            region_name: inputs.region_name.to_owned(),
+            fees: *inputs.fees,
+            cargo: inputs.cargo,
+            budget: inputs.budget,
+            jumps: inputs.jumps,
+            freight: inputs.freight.cloned(),
+        }
+    }
+}
+
+/// The last built table and the key it was built from, kept in egui's temporary memory.
+#[derive(Debug, Clone)]
+struct Cached {
+    key: CacheKey,
+    built: Arc<Built>,
+    builds: u64,
+}
+
+/// What one price attempt produced.
+enum PriceAttempt {
+    /// The source could not be priced because a needed setting was missing.
+    Missing,
+    /// The route calculation failed.
+    Failed,
+    Priced(RouteRow),
+}
+
+/// Draws the Explore table and its chips for `data`, returning the rows for the card footer.
+pub fn show(ui: &mut Ui, cx: &mut Shared, data: &mut PageData, inputs: &Inputs<'_>) -> Drawn {
+    let context = ui.ctx().clone();
+    let mut kept = load_kept(&context);
+    let config = match &data.hub {
+        Some(hub) => Config {
+            filter: kept.filter,
+            price_mode: hub.price_mode,
+            top_n: hub.top_n,
+            min_sold_per_day: hub.min_sold_per_day,
+            buy_style: hub.buy_style,
+        },
+        None => Config {
+            filter: kept.filter,
+            price_mode: kept.price_mode,
+            top_n: kept.top_n,
+            min_sold_per_day: UNSAVED_MIN_SOLD,
+            buy_style: BuyStyle::SellOrders,
+        },
+    };
+    let sep = kit::numbers::style(&context).separators;
+    let built = build_cached(&context, data, inputs, config, sep);
+    let mut config = config;
+    draw_chips(ui, cx, data, &context, &mut kept, &mut config, &built);
+
+    let style = cx.style;
+    let density = cx.density;
+    let table_id = Id::new("markets explore table");
+    let mut draw = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
+        if column != "item" {
+            return false;
+        }
+        let Some(meta) = built
+            .items
+            .iter()
+            .find(|meta| u64::from(meta.type_id) == key)
+        else {
+            return false;
+        };
+        draw_item_cell(ui, &style, cx, data, inputs, meta);
+        true
+    };
+    Table::new(table_id, &built.columns).no_arrows().show_with(
+        ui,
+        &style,
+        density,
+        &built.rows,
+        None,
+        &mut draw,
+    );
+    drop(draw);
+    let order = crate::table::shown_order(ui.ctx(), table_id)
+        .unwrap_or_else(|| built.rows.iter().map(|row| row.key).collect());
+    let shown_by_key: BTreeMap<u64, &footer::Shown> = built
+        .rows
+        .iter()
+        .map(|row| row.key)
+        .zip(built.shown.iter())
+        .collect();
+    let shown = order
+        .iter()
+        .filter_map(|key| shown_by_key.get(key).map(|shown| (*shown).clone()))
+        .collect();
+    Drawn {
+        shown,
+        buy_orders: built.buy_orders,
+    }
+}
+
+/// Returns the last built table when its key still matches, else builds and keeps a new one.
+fn build_cached(
+    context: &Context,
+    data: &PageData,
+    inputs: &Inputs<'_>,
+    config: Config,
+    sep: Separators,
+) -> Arc<Built> {
+    // `names` is left out of the key: the caller changes the names only when the page data
+    // loads, and every load moves the data revision.
+    let key = CacheKey::new(data, inputs, config, sep);
+    if let Some(cached) = context.data(|data| data.get_temp::<Cached>(cache_id()))
+        && cached.key == key
+    {
+        return Arc::clone(&cached.built);
+    }
+    let built = Arc::new(build(data, inputs, config, sep));
+    let builds = context
+        .data(|data| data.get_temp::<Cached>(cache_id()))
+        .map_or(1, |cached| {
+            // A build count cannot reach the top of u64 in the life of a window, so this cannot saturate.
+            cached.builds.saturating_add(1)
+        });
+    context.data_mut(|data| {
+        data.insert_temp(
+            cache_id(),
+            Cached {
+                key,
+                built: Arc::clone(&built),
+                builds,
+            },
+        );
+    });
+    built
+}
+
+/// Draws the settings and filter chips in one row, handling their clicks.
+fn draw_chips(
+    ui: &mut Ui,
+    cx: &mut Shared,
+    data: &mut PageData,
+    context: &Context,
+    kept: &mut Kept,
+    config: &mut Config,
+    built: &Built,
+) {
+    let style = cx.style;
+    ui.horizontal(|ui| {
+        if controls::compact_chip(
+            ui,
+            &style,
+            "Top",
+            &config.top_n.to_string(),
+            ChipState::Plain,
+        )
+        .clicked()
+        {
+            let next = match config.top_n {
+                50 => 100,
+                100 => 200,
+                _ => DEFAULT_TOP_N,
+            };
+            set_top_n(cx, data, context, kept, config, next);
+        }
+        controls::compact_chip(
+            ui,
+            &style,
+            "Min",
+            &format!("{} sold/day", config.min_sold_per_day),
+            ChipState::Plain,
+        );
+        for (mode, label) in [(PriceMode::SellNow, "Sell now"), (PriceMode::List, "List")] {
+            let state = if config.price_mode == mode {
+                ChipState::Open
+            } else {
+                ChipState::Plain
+            };
+            if controls::compact_chip(ui, &style, "Price", label, state).clicked() {
+                set_price_mode(cx, data, context, kept, config, mode);
+            }
+        }
+        let counts = built.counts;
+        let items = [
+            ("All", counts.all),
+            ("Buy now", counts.buy_now),
+            ("Buy orders", counts.buy_orders),
+            ("Flagged", counts.flagged),
+        ];
+        let selected = match config.filter {
+            Filter::All => 0,
+            Filter::BuyNow => 1,
+            Filter::BuyOrders => 2,
+            Filter::Flagged => 3,
+        };
+        if let Some(clicked) = controls::segments(ui, &style, &items, selected) {
+            let next = match clicked {
+                0 => Filter::All,
+                1 => Filter::BuyNow,
+                2 => Filter::BuyOrders,
+                _ => Filter::Flagged,
+            };
+            config.filter = next;
+            kept.filter = next;
+            keep(context, *kept);
+        }
+        if built.failed > 0 {
+            ui.add(Label::new(
+                RichText::new(format!("{} items could not be priced", built.failed))
+                    .color(style.mute),
+            ));
+        }
+    });
+}
+
+/// Saves a Top click on a saved hub, or keeps it for an unsaved pair.
+fn set_top_n(
+    cx: &mut Shared,
+    data: &mut PageData,
+    context: &Context,
+    kept: &mut Kept,
+    config: &mut Config,
+    next: u32,
+) {
+    if let Some(mut changed) = data.hub.clone() {
+        changed.top_n = next;
+        match cx.store.save_hub(&changed) {
+            Ok(()) => {
+                data.hub = Some(changed);
+                data.invalidate();
+            }
+            Err(error) => cx.notices.push(Notice::error(format!(
+                "Could not save the hub's top items: {error}"
+            ))),
+        }
+    } else {
+        kept.top_n = next;
+        config.top_n = next;
+        keep(context, *kept);
+    }
+}
+
+/// Saves a price-mode click on a saved hub, or keeps it for an unsaved pair.
+fn set_price_mode(
+    cx: &mut Shared,
+    data: &mut PageData,
+    context: &Context,
+    kept: &mut Kept,
+    config: &mut Config,
+    mode: PriceMode,
+) {
+    if let Some(mut changed) = data.hub.clone() {
+        changed.price_mode = mode;
+        match cx.store.save_hub(&changed) {
+            Ok(()) => {
+                data.hub = Some(changed);
+                data.invalidate();
+            }
+            Err(error) => cx.notices.push(Notice::error(format!(
+                "Could not save the hub's price mode: {error}"
+            ))),
+        }
+    } else {
+        kept.price_mode = mode;
+        config.price_mode = mode;
+        keep(context, *kept);
+    }
+}
+
+/// Works out the columns, rows, counts and footer rows of the Explore view from `data`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pass builds every kept row, its tags, counts, cells and footer row"
+)]
+fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) -> Built {
+    let fee = BrokerFee::Npc(books::broker_rate(inputs.fees));
+    let tax = books::sales_rate(inputs.fees);
+    let limits = Limits {
+        spike: data.settings.spike,
+        dip: data.settings.dip,
+    };
+    let hub_label = match config.price_mode {
+        PriceMode::SellNow => format!("{} buy orders", inputs.hub_name),
+        PriceMode::List => format!("{} list", inputs.hub_name),
+    };
+    let columns = columns(&hub_label, inputs.region_name);
+    let mut failed = 0usize;
+    let mut counts = Counts::default();
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for (book_index, book) in data.books.iter().enumerate() {
+        let Some(detail) = data.details.get(&book.type_id) else {
+            continue;
+        };
+        let style = data
+            .item_styles
+            .get(&book.type_id)
+            .copied()
+            .unwrap_or(config.buy_style);
+        let current = match price_book(book, inputs, style, config.price_mode, fee, tax) {
+            PriceAttempt::Priced(row) => row,
+            PriceAttempt::Missing | PriceAttempt::Failed => {
+                // A failed count cannot overflow: it is bounded by the length of `data.books`.
+                failed = failed.saturating_add(1);
+                continue;
+            }
+        };
+        if current.units == 0 || current.run_profit <= Money::ZERO {
+            continue;
+        }
+        let Some(sold_week) = detail.sold_a_week else {
+            continue;
+        };
+        let Some(sold) = sold_week.checked_div(DAYS_PER_WEEK) else {
+            continue;
+        };
+        if sold < u64::from(config.min_sold_per_day) {
+            continue;
+        }
+        if data.hidden.contains(&book.type_id) && !data.show_hidden {
+            continue;
+        }
+        let lowest_sell = book.sell.iter().map(|order| order.price).min();
+        let (profit_sell_now, profit_list) = match config.price_mode {
+            PriceMode::SellNow => (
+                Some(current.net_per_unit),
+                price_net(book, inputs, style, PriceMode::List, fee, tax),
+            ),
+            PriceMode::List => (
+                price_net(book, inputs, style, PriceMode::SellNow, fee, tax),
+                Some(current.net_per_unit),
+            ),
+        };
+        let mut tags = Vec::new();
+        if let Some(reads) = data.reads.get(&book.type_id)
+            && let Some(tag) = flags::supply(reads)
+        {
+            tags.push(tag);
+        }
+        if let Some(tag) = flags::bid(book, inputs.fees) {
+            tags.push(tag);
+        }
+        let source_quote = Quote {
+            price: lowest_sell.unwrap_or(Money::ZERO),
+            middle: lowest_sell.and(detail.source_middle),
+        };
+        let hub_quote = Quote {
+            price: book.best_ask.unwrap_or(Money::ZERO),
+            middle: book.best_ask.and(book.middle),
+        };
+        tags.extend(flags::movement_tags(&market_flags::flags(
+            source_quote,
+            hub_quote,
+            limits,
+        )));
+        // Each count is over the items kept so far and cannot exceed the book count.
+        counts.all = counts.all.saturating_add(1);
+        match style {
+            BuyStyle::SellOrders => counts.buy_now = counts.buy_now.saturating_add(1),
+            BuyStyle::BuyOrder => {
+                counts.buy_orders = counts.buy_orders.saturating_add(1);
+            }
+        }
+        if !tags.is_empty() {
+            counts.flagged = counts.flagged.saturating_add(1);
+        }
+        let Some(volume) = book.unit_volume.checked_mul_qty(current.units) else {
+            failed = failed.saturating_add(1);
+            continue;
+        };
+        let cost = current.buy_spend;
+        let name = inputs
+            .names
+            .get(&book.type_id)
+            .cloned()
+            .unwrap_or_else(|| "—".to_owned());
+        let order_price = buy_style::bid(book);
+        let cells = vec![
+            Cell::text(name.clone()),
+            lowest_sell.map_or_else(Cell::missing, |price| money_cell(price, sep)),
+            money_cell(current.avg_sell, sep),
+            Cell::int(i128::from(sold), grouped(sold)),
+            money_cell(current.net_per_unit, sep),
+            money_cell(current.profit_per_m3, sep),
+            Cell::int(i128::from(current.units), grouped(current.units)),
+            money_cell(current.run_profit, sep),
+        ];
+        let meta = ItemMeta {
+            type_id: book.type_id,
+            name: name.clone(),
+            book_index,
+            tags,
+            in_stock: data.stock.contains(&book.type_id),
+            hidden: data.hidden.contains(&book.type_id),
+            style,
+            hover_style: hover_style(style),
+            profit_sell_now,
+            profit_list,
+            sell_list: config.price_mode == PriceMode::List,
+            buy_now: lowest_sell,
+            buy_order: order_price,
+        };
+        let shown = footer::Shown {
+            name,
+            type_id: book.type_id,
+            units: current.units,
+            volume,
+            cost,
+            profit: current.run_profit,
+            order_price,
+            placed: data.source_orders.buys.contains_key(&book.type_id),
+        };
+        candidates.push(Candidate {
+            type_id: book.type_id,
+            row: current,
+            cells,
+            meta,
+            shown,
+        });
+    }
+    candidates.retain(|candidate| match config.filter {
+        Filter::All => true,
+        Filter::BuyNow => candidate.meta.style == BuyStyle::SellOrders,
+        Filter::BuyOrders => candidate.meta.style == BuyStyle::BuyOrder,
+        Filter::Flagged => !candidate.meta.tags.is_empty(),
+    });
+    candidates.sort_by(|left, right| {
+        right
+            .row
+            .profit_per_m3
+            .cmp(&left.row.profit_per_m3)
+            .then_with(|| left.type_id.cmp(&right.type_id))
+    });
+    let limit = usize::try_from(config.top_n).unwrap_or(usize::MAX);
+    candidates.truncate(limit);
+    let mut rows = Vec::with_capacity(candidates.len());
+    let mut items = Vec::with_capacity(candidates.len());
+    let mut shown = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        rows.push(Row {
+            key: u64::from(candidate.type_id),
+            depth: 0,
+            cells: candidate.cells,
+        });
+        items.push(candidate.meta);
+        shown.push(candidate.shown);
+    }
+    Built {
+        columns,
+        rows,
+        counts,
+        shown,
+        items,
+        failed,
+        buy_orders: config.filter == Filter::BuyOrders,
+    }
+}
+
+/// One kept item before the filter, sort and cap.
+struct Candidate {
+    type_id: TypeId,
+    row: RouteRow,
+    cells: Vec<Cell>,
+    meta: ItemMeta,
+    shown: footer::Shown,
+}
+
+/// The Explore table's columns, with the hub's price-mode header.
+fn columns(hub_label: &str, region_name: &str) -> Vec<Column> {
+    vec![
+        Column {
+            id: "item",
+            label: "Item".to_owned(),
+            kind: ColumnKind::Text,
+            width: 280.0,
+        },
+        Column {
+            id: "source",
+            label: "Source sell".to_owned(),
+            kind: ColumnKind::Money,
+            width: 110.0,
+        },
+        Column {
+            id: "hub",
+            label: hub_label.to_owned(),
+            kind: ColumnKind::Money,
+            width: 180.0,
+        },
+        Column {
+            id: "sold",
+            label: format!("Sold/day ({region_name})"),
+            kind: ColumnKind::Number,
+            width: 130.0,
+        },
+        Column {
+            id: "unit",
+            label: "Profit/unit".to_owned(),
+            kind: ColumnKind::Money,
+            width: 110.0,
+        },
+        Column {
+            id: "m3",
+            label: "ISK/m³".to_owned(),
+            kind: ColumnKind::Money,
+            width: 100.0,
+        },
+        Column {
+            id: "qty",
+            label: "Qty".to_owned(),
+            kind: ColumnKind::Number,
+            width: 100.0,
+        },
+        Column {
+            id: "profit",
+            label: "Profit".to_owned(),
+            kind: ColumnKind::Money,
+            width: 120.0,
+        },
+    ]
+}
+
+/// A money cell: short text, exact copy text and a sort key in ten-thousandths.
+fn money_cell(amount: Money, sep: Separators) -> Cell {
+    Cell {
+        text: fmt::short(amount, sep),
+        lead: None,
+        note: None,
+        plain: amount.to_plain(),
+        key: SortKey::Int(i128::from(amount.ten_thousandths())),
+    }
+}
+
+/// Prices one book under `mode` for `style`, or says why it could not be priced.
+fn price_book(
+    book: &Book,
+    inputs: &Inputs<'_>,
+    style: BuyStyle,
+    mode: PriceMode,
+    fee: BrokerFee,
+    tax: Rate,
+) -> PriceAttempt {
+    let source = match style {
+        BuyStyle::SellOrders => Source::SellOrders(&book.sell),
+        BuyStyle::BuyOrder => {
+            let (Some(best_bid), Some(units)) = (book.best_bid, book.source_sold_a_day) else {
+                return PriceAttempt::Missing;
+            };
+            Source::BuyOrder {
+                best_bid,
+                units,
+                fee,
+            }
+        }
+    };
+    let hub_price = match mode {
+        PriceMode::SellNow => HubPrice::SellNow,
+        PriceMode::List => HubPrice::List,
+    };
+    let input = ExploreInput {
+        type_id: book.type_id,
+        source,
+        hub_buy_orders: &book.buy,
+        hub_best_ask: book.best_ask,
+        unit_volume: book.unit_volume,
+        cargo: inputs.cargo,
+        budget: inputs.budget,
+        hub_price,
+        list_fee: fee,
+        tax,
+        min_margin: Rate::from_ppm(0),
+        jumps: inputs.jumps,
+        freight: inputs.freight,
+    };
+    match explore::price(&input) {
+        Ok(row) => PriceAttempt::Priced(row),
+        Err(_) => PriceAttempt::Failed,
+    }
+}
+
+/// The net profit per unit of one price mode, when that mode makes a row.
+fn price_net(
+    book: &Book,
+    inputs: &Inputs<'_>,
+    style: BuyStyle,
+    mode: PriceMode,
+    fee: BrokerFee,
+    tax: Rate,
+) -> Option<Money> {
+    match price_book(book, inputs, style, mode, fee, tax) {
+        PriceAttempt::Priced(row) if row.units > 0 => Some(row.net_per_unit),
+        PriceAttempt::Priced(_) | PriceAttempt::Missing | PriceAttempt::Failed => None,
+    }
+}
+
+/// A saved hub's buy style as the hover receipt shows it.
+fn hover_style(style: BuyStyle) -> buy_style::Style {
+    match style {
+        BuyStyle::SellOrders => buy_style::Style::SellOrders,
+        BuyStyle::BuyOrder => buy_style::Style::BuyOrder,
+    }
+}
+
+/// Draws the Item cell: the name with its hover receipt, tags, stock word, hover button and menu.
+fn draw_item_cell(
+    ui: &mut Ui,
+    style: &Style,
+    cx: &mut Shared,
+    data: &mut PageData,
+    inputs: &Inputs<'_>,
+    meta: &ItemMeta,
+) {
+    let hub_id = data.hub.as_ref().map(|hub| hub.id);
+    let cell_response = hub_id.map(|_| {
+        ui.interact(
+            ui.max_rect(),
+            ui.id().with(("markets explore item", meta.type_id)),
+            Sense::click(),
+        )
+    });
+    let name_response = ui.add(Label::new(meta.name.as_str()).selectable(false));
+    {
+        let source = data.hub_label();
+        let book = data.books.get(meta.book_index);
+        let detail = data.details.get(&meta.type_id);
+        if let (Some(book), Some(detail)) = (book, detail) {
+            let own_sells: &[OwnOrder] = data
+                .dest_orders
+                .sells
+                .get(&meta.type_id)
+                .map_or(&[], Vec::as_slice);
+            let item_sales = data.sales.items.get(&meta.type_id);
+            let character_sales: &[(&str, Option<Money>)] = &[];
+            name_response.on_hover_ui(|ui| {
+                let hover = HoverData {
+                    title: &meta.name,
+                    kind: "Explore",
+                    book,
+                    detail,
+                    own_sells,
+                    item_sales,
+                    character_sales,
+                    region_name: inputs.region_name,
+                    tags: &meta.tags,
+                    fees: inputs.fees,
+                    profit_sell_now: meta.profit_sell_now,
+                    profit_list: meta.profit_list,
+                    sell_list: meta.sell_list,
+                    buy_now: meta.buy_now,
+                    buy_order: meta.buy_order,
+                    buy_style: meta.hover_style,
+                    restock: None,
+                    source: &source,
+                };
+                hover::show(ui, style, &hover);
+            });
+        }
+    }
+    for tag in &meta.tags {
+        marks::tag(ui, style, tag.word, tag.tone).on_hover_text(tag.hover.as_str());
+    }
+    if meta.in_stock {
+        ui.add(Label::new(RichText::new("In stock").color(style.mute)).selectable(false));
+    }
+    let hovered = ui.rect_contains_pointer(ui.max_rect());
+    if hovered
+        && !meta.in_stock
+        && let Some(hub_id) = hub_id
+        && kit::add_small_button(ui, style, "+ Stock list", ButtonKind::Plain).clicked()
+    {
+        apply_action(ItemAction::AddStock, hub_id, meta.type_id, cx, data);
+    }
+    if let Some(response) = cell_response {
+        let hub_id = hub_id.unwrap_or_default();
+        response.context_menu(|ui| {
+            let mut action = None;
+            let stock_label = if meta.in_stock {
+                "Remove from stock list"
+            } else {
+                "+ Stock list"
+            };
+            if kit::add_small_button(ui, style, stock_label, ButtonKind::Plain).clicked() {
+                action = Some(if meta.in_stock {
+                    ItemAction::RemoveStock
+                } else {
+                    ItemAction::AddStock
+                });
+                ui.close();
+            }
+            let hide_label = if meta.hidden { "Show again" } else { "Hide" };
+            if kit::add_small_button(ui, style, hide_label, ButtonKind::Plain).clicked() {
+                action = Some(if meta.hidden {
+                    ItemAction::Show
+                } else {
+                    ItemAction::Hide
+                });
+                ui.close();
+            }
+            let (style_label, next_style) = if meta.style == BuyStyle::BuyOrder {
+                ("Buy from sell orders", BuyStyle::SellOrders)
+            } else {
+                ("Buy with a buy order", BuyStyle::BuyOrder)
+            };
+            if kit::add_small_button(ui, style, style_label, ButtonKind::Plain).clicked() {
+                action = Some(ItemAction::SetStyle(next_style));
+                ui.close();
+            }
+            if let Some(action) = action {
+                apply_action(action, hub_id, meta.type_id, cx, data);
+            }
+        });
+    }
+}
+
+/// One item action from the hover button or the Item cell's menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemAction {
+    AddStock,
+    RemoveStock,
+    Hide,
+    Show,
+    SetStyle(BuyStyle),
+}
+
+/// Saves one item action and marks the page snapshot stale; a failed save is one error notice.
+fn apply_action(
+    action: ItemAction,
+    hub_id: i64,
+    type_id: TypeId,
+    cx: &mut Shared,
+    data: &mut PageData,
+) {
+    let result = match action {
+        ItemAction::AddStock => cx.store.set_stock_item(hub_id, type_id),
+        ItemAction::RemoveStock => cx.store.remove_stock_item(hub_id, type_id),
+        ItemAction::Hide => cx.store.set_hidden(hub_id, type_id, true),
+        ItemAction::Show => cx.store.set_hidden(hub_id, type_id, false),
+        ItemAction::SetStyle(style) => cx.store.set_item_style(hub_id, type_id, Some(style)),
+    };
+    match result {
+        Ok(()) => data.invalidate(),
+        Err(error) => cx
+            .notices
+            .push(Notice::error(format!("Could not update the item: {error}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::ops::ControlFlow;
+    use std::sync::{Arc, Mutex};
+
+    use egui::vec2;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use mop_core::fees::BrokerFee;
+    use mop_core::money::{Money, Rate};
+    use mop_core::trade_route::Order;
+    use mop_core::volume::Volume;
+    use mop_esi::industry::IndustryData;
+    use mop_market::error::MarketError;
+    use mop_market::fuzzwork::{BytesHttp, BytesResponse};
+    use mop_sde::{Fetch, FetchError};
+    use mop_store::hubs::{BuyStyle, Hub, PriceMode};
+    use mop_store::{Density, Store};
+    use tempfile::TempDir;
+
+    use super::books::BookDetail;
+    use super::*;
+    use crate::build::prices::Prices;
+    use crate::claims::ClaimsState;
+    use crate::kit::fmt::Separators;
+    use crate::selection::Selection;
+    use crate::session::{NoEve, Session};
+    use crate::theme::Style;
+    use crate::worker::Worker;
+
+    const NOW: i64 = 1_800_000_000;
+    const ALL: &[u64] = &[9001];
+    const TO_REGION: u32 = 10_000_043;
+
+    fn isk(text: &str) -> Money {
+        Money::parse_isk(text).expect("an ISK amount")
+    }
+
+    fn book(type_id: TypeId) -> Book {
+        Book {
+            type_id,
+            fetched_at: 0,
+            unit_volume: Volume::from_ten_thousandths(100),
+            sold_a_day: None,
+            source_sold_a_day: None,
+            best_bid: None,
+            history_at: None,
+            middle: None,
+            out_of_reach: None,
+            sell: vec![Order {
+                price: isk("4.00"),
+                units: 10_000,
+            }],
+            buy: vec![
+                Order {
+                    price: isk("6.00"),
+                    units: 6_000,
+                },
+                Order {
+                    price: isk("5.50"),
+                    units: 4_000,
+                },
+            ],
+            best_ask: Some(isk("6.50")),
+        }
+    }
+
+    /// The same book at prices where the broker fee is above its 100 ISK minimum, so the hub bid
+    /// does not tag every row.
+    fn rich_book(type_id: TypeId) -> Book {
+        Book {
+            sell: vec![Order {
+                price: isk("4,000.00"),
+                units: 10_000,
+            }],
+            buy: vec![
+                Order {
+                    price: isk("6,000.00"),
+                    units: 6_000,
+                },
+                Order {
+                    price: isk("5,500.00"),
+                    units: 4_000,
+                },
+            ],
+            best_ask: Some(isk("6,500.00")),
+            ..book(type_id)
+        }
+    }
+
+    fn detail(sold_week: Option<u64>) -> BookDetail {
+        BookDetail {
+            source_middle: None,
+            source_sold_a_week: None,
+            sold_a_week: sold_week,
+            sell: Vec::new(),
+        }
+    }
+
+    fn base_config() -> Config {
+        Config {
+            filter: Filter::All,
+            price_mode: PriceMode::SellNow,
+            top_n: DEFAULT_TOP_N,
+            min_sold_per_day: UNSAVED_MIN_SOLD,
+            buy_style: BuyStyle::SellOrders,
+        }
+    }
+
+    fn explore_fees() -> FeeSettings {
+        FeeSettings {
+            broker_override: Some(Rate::from_ppm(30_000)),
+            ..FeeSettings::default()
+        }
+    }
+
+    #[test]
+    fn one_book_shows_the_same_quantity_and_each_modes_profit() {
+        let mut data = PageData::default();
+        data.books = vec![book(34)];
+        data.details = BTreeMap::from([(34, detail(Some(70)))]);
+        let names: BTreeMap<TypeId, String> = BTreeMap::from([(34, "Tritanium".to_owned())]);
+        let fees = explore_fees();
+        let inputs = Inputs {
+            names: &names,
+            hub_name: "Amamake",
+            region_name: "Heimatar",
+            fees: &fees,
+            cargo: Volume::from_ten_thousandths(1_000_000),
+            budget: None,
+            jumps: 0,
+            freight: None,
+        };
+
+        let sell_now = build(&data, &inputs, base_config(), Separators::CommaDot);
+        assert_eq!(
+            sell_now.columns.get(2).map(|column| column.label.as_str()),
+            Some("Amamake buy orders")
+        );
+        assert_eq!(sell_now.rows.len(), 1);
+        let row = sell_now.rows.first().expect("one row");
+        assert_eq!(
+            row.cells.get(6).map(|cell| cell.text.as_str()),
+            Some("10,000")
+        );
+        let core_sell_now = explore::price(&ExploreInput {
+            type_id: 34,
+            source: Source::SellOrders(&data.books[0].sell),
+            hub_buy_orders: &data.books[0].buy,
+            hub_best_ask: data.books[0].best_ask,
+            unit_volume: data.books[0].unit_volume,
+            cargo: inputs.cargo,
+            budget: inputs.budget,
+            hub_price: HubPrice::SellNow,
+            list_fee: BrokerFee::Npc(books::broker_rate(&fees)),
+            tax: books::sales_rate(&fees),
+            min_margin: Rate::from_ppm(0),
+            jumps: inputs.jumps,
+            freight: inputs.freight,
+        })
+        .expect("the core price");
+        assert_eq!(
+            sell_now.shown.first().map(|shown| shown.profit),
+            Some(core_sell_now.run_profit)
+        );
+        assert_eq!(core_sell_now.run_profit, isk("13,650.00"));
+
+        let list = build(
+            &data,
+            &inputs,
+            Config {
+                price_mode: PriceMode::List,
+                ..base_config()
+            },
+            Separators::CommaDot,
+        );
+        assert_eq!(
+            list.columns.get(2).map(|column| column.label.as_str()),
+            Some("Amamake list")
+        );
+        let row = list.rows.first().expect("one row");
+        assert_eq!(
+            row.cells.get(6).map(|cell| cell.text.as_str()),
+            Some("10,000")
+        );
+        let core_list = explore::price(&ExploreInput {
+            type_id: 34,
+            source: Source::SellOrders(&data.books[0].sell),
+            hub_buy_orders: &data.books[0].buy,
+            hub_best_ask: data.books[0].best_ask,
+            unit_volume: data.books[0].unit_volume,
+            cargo: inputs.cargo,
+            budget: inputs.budget,
+            hub_price: HubPrice::List,
+            list_fee: BrokerFee::Npc(books::broker_rate(&fees)),
+            tax: books::sales_rate(&fees),
+            min_margin: Rate::from_ppm(0),
+            jumps: inputs.jumps,
+            freight: inputs.freight,
+        })
+        .expect("the core price");
+        assert_eq!(
+            list.shown.first().map(|shown| shown.profit),
+            Some(core_list.run_profit)
+        );
+        assert_eq!(core_list.run_profit, isk("18,085.50"));
+    }
+
+    #[test]
+    fn counts_filters_and_the_top_cap_follow_the_six_books() {
+        let mut data = PageData::default();
+        let mut books = Vec::new();
+        let mut details = BTreeMap::new();
+        for id in 34..=39 {
+            let sold_week = if id == 39 { Some(28) } else { Some(70) };
+            let mut entry = rich_book(id);
+            if id == 35 || id == 36 {
+                entry.best_bid = Some(isk("4,600.00"));
+                entry.source_sold_a_day = Some(10_000);
+                data.item_styles.insert(id, BuyStyle::BuyOrder);
+            }
+            books.push(entry);
+            let mut extra = detail(sold_week);
+            if id == 38 {
+                extra.source_middle = Some(isk("3,000.00"));
+            }
+            details.insert(id, extra);
+        }
+        data.books = books;
+        data.details = details;
+        let names: BTreeMap<TypeId, String> =
+            (34..=39).map(|id| (id, format!("Item {id}"))).collect();
+        let fees = explore_fees();
+        let inputs = Inputs {
+            names: &names,
+            hub_name: "Amamake",
+            region_name: "Heimatar",
+            fees: &fees,
+            cargo: Volume::from_ten_thousandths(1_000_000),
+            budget: None,
+            jumps: 0,
+            freight: None,
+        };
+
+        let all = build(&data, &inputs, base_config(), Separators::CommaDot);
+        assert_eq!(
+            [
+                all.counts.all,
+                all.counts.buy_now,
+                all.counts.buy_orders,
+                all.counts.flagged,
+            ],
+            [5, 3, 2, 1]
+        );
+        let only_orders = build(
+            &data,
+            &inputs,
+            Config {
+                filter: Filter::BuyOrders,
+                ..base_config()
+            },
+            Separators::CommaDot,
+        );
+        assert_eq!(
+            only_orders
+                .items
+                .iter()
+                .map(|meta| meta.type_id)
+                .collect::<Vec<_>>(),
+            vec![35, 36]
+        );
+        assert!(only_orders.buy_orders);
+        let top_two = build(
+            &data,
+            &inputs,
+            Config {
+                top_n: 2,
+                ..base_config()
+            },
+            Separators::CommaDot,
+        );
+        assert_eq!(top_two.rows.len(), 2);
+    }
+
+    struct NoFetch;
+
+    impl Fetch for NoFetch {
+        fn get_text(&self, _url: &str) -> Result<String, FetchError> {
+            Err(FetchError::Http { status: 503 })
+        }
+
+        fn download(
+            &self,
+            _url: &str,
+            _dest: &mut dyn Write,
+            _progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
+        ) -> Result<u64, FetchError> {
+            Err(FetchError::Http { status: 503 })
+        }
+    }
+
+    struct NoHttp;
+
+    impl BytesHttp for NoHttp {
+        fn get_bytes(
+            &self,
+            _url: &str,
+            _if_none_match: Option<&str>,
+        ) -> Result<BytesResponse, MarketError> {
+            Err(MarketError::Network("not in these tests".to_owned()))
+        }
+    }
+
+    fn shared(dir: &TempDir) -> Shared {
+        Shared {
+            sde: None,
+            store: Store::open(&dir.path().join("user.sqlite"), NOW)
+                .expect("the store opens")
+                .store,
+            worker: Worker::spawn(Context::default(), Box::new(NoFetch)),
+            market: Arc::new(Prices::new(Box::new(NoHttp))),
+            plex_http: Arc::new(mop_esi::http::UreqHttp::new()),
+            copy_notices: Arc::new(Mutex::new(Vec::new())),
+            style: Style::eve_dense(),
+            density: Density::Normal,
+            rail_icons_only: false,
+            refresh_while_open: false,
+            data_dir: dir.path().to_path_buf(),
+            notices: Vec::new(),
+            clock: Box::new(|| NOW),
+            session: Session::new(Box::new(NoEve)),
+            selection: Selection::default(),
+            industry: IndustryData::default(),
+            claims: ClaimsState::default(),
+        }
+    }
+
+    struct State {
+        shared: Shared,
+        data: PageData,
+        names: BTreeMap<TypeId, String>,
+        fees: FeeSettings,
+        cargo: Volume,
+        drawn: Option<Drawn>,
+    }
+
+    fn harness(state: State) -> Harness<'static, State> {
+        let style = state.shared.style;
+        let mut first = true;
+        let mut harness = Harness::builder()
+            .with_size(vec2(1200.0, 500.0))
+            .build_ui_state(
+                move |ui, state: &mut State| {
+                    style.apply(ui.ctx());
+                    if first {
+                        first = false;
+                        return;
+                    }
+                    let State {
+                        shared,
+                        data,
+                        names,
+                        fees,
+                        cargo,
+                        drawn,
+                    } = state;
+                    let inputs = Inputs {
+                        names,
+                        hub_name: "Amamake",
+                        region_name: "Heimatar",
+                        fees,
+                        cargo: *cargo,
+                        budget: None,
+                        jumps: 0,
+                        freight: None,
+                    };
+                    *drawn = Some(show(ui, shared, data, &inputs));
+                },
+                state,
+            );
+        harness.run_steps(2);
+        harness
+    }
+
+    fn saved_state(dir: &TempDir) -> State {
+        let mut shared = shared(dir);
+        let hub = shared.store.add_hub("Amamake").expect("add hub");
+        shared.store.set_stock_item(hub, 34).expect("stock item 34");
+        let mut data = PageData::default();
+        data.select_saved(hub);
+        let mut notices = Vec::new();
+        data.ensure(&mut shared.store, ALL, TO_REGION, NOW, &mut notices);
+        data.accept_books(vec![book(34)], BTreeMap::from([(34, detail(Some(70)))]));
+        data.ensure(&mut shared.store, ALL, TO_REGION, NOW, &mut notices);
+        State {
+            shared,
+            data,
+            names: BTreeMap::from([(34, "Tritanium".to_owned())]),
+            fees: explore_fees(),
+            cargo: Volume::from_ten_thousandths(1_000_000),
+            drawn: None,
+        }
+    }
+
+    fn build_count(harness: &Harness<'_, State>) -> u64 {
+        harness
+            .ctx
+            .data(|data| data.get_temp::<Cached>(cache_id()))
+            .map_or(0, |cached| cached.builds)
+    }
+
+    #[test]
+    fn hiding_removes_the_item_from_the_stock_list() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = saved_state(&dir);
+        let hub = state.shared.store.hubs().expect("hubs")[0].id;
+        let mut harness = harness(state);
+        harness.get_by_label("Tritanium").click_secondary();
+        harness.run_steps(2);
+        harness.get_by_label("Hide").click();
+        harness.run_steps(2);
+        let store = &mut harness.state_mut().shared.store;
+        assert_eq!(store.hub_hidden(hub).expect("hidden"), vec![34]);
+        assert!(store.hub_stock(hub).expect("stock").is_empty());
+    }
+
+    #[test]
+    fn a_top_click_saves_on_a_hub_and_is_only_kept_for_an_unsaved_pair() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = saved_state(&dir);
+        let hub = state.shared.store.hubs().expect("hubs")[0].id;
+        let mut saved = harness(state);
+        saved.get_by_label("Top 50").click();
+        saved.run_steps(2);
+        assert_eq!(
+            saved
+                .state_mut()
+                .shared
+                .store
+                .hub(hub)
+                .expect("the hub")
+                .top_n,
+            100
+        );
+        assert!(saved.query_by_label("Top 100").is_some());
+
+        let mut unsaved_shared = shared(&dir);
+        let other = unsaved_shared.store.add_hub("Other").expect("add hub");
+        let data = PageData::default();
+        let state = State {
+            shared: unsaved_shared,
+            data,
+            names: BTreeMap::new(),
+            fees: explore_fees(),
+            cargo: Volume::from_ten_thousandths(1_000_000),
+            drawn: None,
+        };
+        let mut unsaved = harness(state);
+        unsaved.get_by_label("Top 50").click();
+        unsaved.run_steps(2);
+        assert_eq!(
+            unsaved
+                .state_mut()
+                .shared
+                .store
+                .hub(other)
+                .expect("the hub")
+                .top_n,
+            50
+        );
+        assert!(unsaved.query_by_label("Top 100").is_some());
+    }
+
+    #[test]
+    fn show_finds_the_name_stock_word_and_hub_header() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut shared = shared(&dir);
+        let hub_id = shared.store.add_hub("Amamake").expect("add hub");
+        let mut data = PageData::default();
+        data.hub = Some(Hub {
+            id: hub_id,
+            name: "Amamake".to_owned(),
+            ..Hub::default()
+        });
+        data.stock.insert(34);
+        data.books = vec![book(34)];
+        data.details.insert(34, detail(Some(70)));
+        let state = State {
+            shared,
+            data,
+            names: BTreeMap::from([(34, "Tritanium".to_owned())]),
+            fees: explore_fees(),
+            cargo: Volume::from_ten_thousandths(1_000_000),
+            drawn: None,
+        };
+        let harness = harness(state);
+        assert!(harness.query_by_label("Tritanium").is_some());
+        assert!(harness.query_by_label("In stock").is_some());
+        assert!(harness.query_by_label("Amamake buy orders").is_some());
+    }
+
+    #[test]
+    fn an_override_on_an_item_not_in_stock_is_loaded_and_counted_as_a_buy_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut shared = shared(&dir);
+        let hub = shared.store.add_hub("Amamake").expect("add hub");
+        shared.store.set_stock_item(hub, 34).expect("stock item 34");
+        shared
+            .store
+            .set_item_style(hub, 35, Some(BuyStyle::BuyOrder))
+            .expect("override item 35");
+        let mut data = PageData::default();
+        data.select_saved(hub);
+        let mut notices = Vec::new();
+        data.ensure(&mut shared.store, ALL, TO_REGION, NOW, &mut notices);
+        assert_eq!(data.item_styles.get(&35), Some(&BuyStyle::BuyOrder));
+        assert!(!data.stock.contains(&35));
+
+        let mut buy_order_book = rich_book(35);
+        buy_order_book.best_bid = Some(isk("4,600.00"));
+        buy_order_book.source_sold_a_day = Some(10_000);
+        data.accept_books(
+            vec![book(34), buy_order_book],
+            BTreeMap::from([(34, detail(Some(70))), (35, detail(Some(70)))]),
+        );
+        let names: BTreeMap<TypeId, String> =
+            BTreeMap::from([(34, "Tritanium".to_owned()), (35, "Pyerite".to_owned())]);
+        let fees = explore_fees();
+        let inputs = Inputs {
+            names: &names,
+            hub_name: "Amamake",
+            region_name: "Heimatar",
+            fees: &fees,
+            cargo: Volume::from_ten_thousandths(1_000_000),
+            budget: None,
+            jumps: 0,
+            freight: None,
+        };
+        let built = build(
+            &data,
+            &inputs,
+            Config {
+                filter: Filter::BuyOrders,
+                ..base_config()
+            },
+            Separators::CommaDot,
+        );
+        assert_eq!(built.counts.buy_orders, 1);
+        assert_eq!(
+            built
+                .items
+                .iter()
+                .map(|meta| meta.type_id)
+                .collect::<Vec<_>>(),
+            vec![35]
+        );
+        let PriceAttempt::Priced(row) = price_book(
+            &data.books[1],
+            &inputs,
+            BuyStyle::BuyOrder,
+            PriceMode::SellNow,
+            BrokerFee::Npc(books::broker_rate(&fees)),
+            books::sales_rate(&fees),
+        ) else {
+            panic!("the buy-order row prices");
+        };
+        assert_eq!(row.buy_fees, isk("1,380,300.00"));
+        assert_eq!(row.buy_spend, isk("47,390,300.00"));
+        assert_eq!(
+            built.shown.first().map(|shown| shown.cost),
+            Some(row.buy_spend)
+        );
+    }
+
+    #[test]
+    fn footer_rows_follow_the_table_order_after_a_header_click() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared = shared(&dir);
+        let mut data = PageData::default();
+        data.books = vec![rich_book(34), rich_book(35)];
+        data.details = BTreeMap::from([(34, detail(Some(70))), (35, detail(Some(70)))]);
+        let state = State {
+            shared,
+            data,
+            names: BTreeMap::from([(34, "Zeta".to_owned()), (35, "Alpha".to_owned())]),
+            fees: explore_fees(),
+            cargo: Volume::from_ten_thousandths(1_000_000),
+            drawn: None,
+        };
+        let mut harness = harness(state);
+        let shown_names = |harness: &Harness<'_, State>| {
+            harness
+                .state()
+                .drawn
+                .as_ref()
+                .expect("shown rows")
+                .shown
+                .iter()
+                .map(|shown| shown.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown_names(&harness), vec!["Zeta", "Alpha"]);
+        harness.get_by_label("Item").click();
+        harness.run_steps(2);
+        assert_eq!(shown_names(&harness), vec!["Alpha", "Zeta"]);
+        harness.get_by_label("Item").click();
+        harness.run_steps(2);
+        assert_eq!(shown_names(&harness), vec!["Zeta", "Alpha"]);
+    }
+
+    #[test]
+    fn the_built_table_is_kept_until_its_key_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut harness = harness(saved_state(&dir));
+        assert_eq!(build_count(&harness), 1);
+        harness.run_steps(1);
+        assert_eq!(build_count(&harness), 1);
+
+        harness.get_by_label("Buy now 1").click();
+        harness.run_steps(2);
+        assert_eq!(build_count(&harness), 2);
+
+        harness.state_mut().cargo = Volume::from_ten_thousandths(2_000_000);
+        harness.run_steps(1);
+        assert_eq!(build_count(&harness), 3);
+
+        harness
+            .state_mut()
+            .data
+            .accept_books(vec![book(34)], BTreeMap::from([(34, detail(Some(70)))]));
+        harness.run_steps(1);
+        assert_eq!(build_count(&harness), 4);
+    }
+}
