@@ -143,7 +143,7 @@ impl Store {
 
     /// All routes, by id.
     pub fn routes(&mut self) -> Result<Vec<RouteRow>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let raw = {
             let mut stmt =
                 tx.prepare("SELECT id, from_system, to_system FROM routes ORDER BY id")?;
@@ -309,7 +309,7 @@ impl Store {
 
     /// The services of one route, ordered by name ignoring case, then id.
     pub fn services(&mut self, route_id: i64) -> Result<Vec<ServiceRow>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let raw = {
             let mut stmt = tx.prepare(&format!(
                 "SELECT {SERVICE_COLUMNS} FROM services WHERE route_id = ?1"

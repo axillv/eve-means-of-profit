@@ -144,7 +144,7 @@ impl Store {
     /// saved. The rows come by id.
     pub fn journal(&mut self, character_id: u64) -> Result<Option<StoredJournal>> {
         let character = to_stored_u64(character_id)?;
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let fetched_at: Option<i64> = tx
             .query_row(
                 "SELECT fetched_at FROM wallet_journal_fetches WHERE character_id = ?1",
@@ -168,7 +168,7 @@ impl Store {
     /// fetch was saved. The rows come by transaction id.
     pub fn transactions(&mut self, character_id: u64) -> Result<Option<StoredTransactions>> {
         let character = to_stored_u64(character_id)?;
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let fetched_at: Option<i64> = tx
             .query_row(
                 "SELECT fetched_at FROM wallet_transactions_fetches WHERE character_id = ?1",
@@ -192,7 +192,7 @@ impl Store {
     /// are readable even when `journal` returns `None`. Empty when there are none.
     pub fn kept_journal(&mut self, character_id: u64) -> Result<Vec<JournalRow>> {
         let character = to_stored_u64(character_id)?;
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let rows = journal_rows(&tx, character)?;
         tx.commit()?;
         Ok(rows)
@@ -203,7 +203,7 @@ impl Store {
     /// none.
     pub fn kept_transactions(&mut self, character_id: u64) -> Result<Vec<TransactionRow>> {
         let character = to_stored_u64(character_id)?;
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let rows = transaction_rows(&tx, character)?;
         tx.commit()?;
         Ok(rows)

@@ -271,7 +271,7 @@ fn read_hub_types(tx: &Transaction<'_>, hub: i64, table: &str) -> Result<Vec<Typ
 impl Store {
     /// Every hub, ordered by name and then id.
     pub fn hubs(&mut self) -> Result<Vec<Hub>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let mut stmt = tx.prepare(
             "SELECT id, name, from_station, to_station, buy_style, sell_style, fill_days, \
                 buy_structure_fee, sell_structure_fee, stock_days, max_per_item, min_sold_day, \
@@ -292,7 +292,7 @@ impl Store {
 
     /// The hub with this id, or not found when it is missing.
     pub fn hub(&mut self, id: i64) -> Result<Hub> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let raw = tx
             .query_row(
                 "SELECT id, name, from_station, to_station, buy_style, sell_style, fill_days, \
@@ -404,7 +404,7 @@ impl Store {
 
     /// The characters a hub covers; an empty set means all characters.
     pub fn hub_characters(&mut self, hub: i64) -> Result<BTreeSet<CharacterId>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let exists = tx
             .query_row("SELECT 1 FROM hubs WHERE id = ?1", params![hub], |_| Ok(()))
             .optional()?
@@ -458,7 +458,7 @@ impl Store {
 
     /// The items on a hub's stock list, ascending by type; empty when the hub is missing.
     pub fn hub_stock(&mut self, hub: i64) -> Result<Vec<TypeId>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let types = read_hub_types(&tx, hub, STOCK)?;
         tx.commit()?;
         Ok(types)
@@ -496,7 +496,7 @@ impl Store {
 
     /// The items hidden from Explore for a hub, ascending by type; empty when the hub is missing.
     pub fn hub_hidden(&mut self, hub: i64) -> Result<Vec<TypeId>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let types = read_hub_types(&tx, hub, HIDDEN)?;
         tx.commit()?;
         Ok(types)
@@ -529,7 +529,7 @@ impl Store {
 
     /// The buy style a hub uses for an item: its override, or the hub's own style when unset.
     pub fn hub_item_style(&mut self, hub: i64, type_id: TypeId) -> Result<BuyStyle> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let hub_code: Option<i64> = tx
             .query_row(
                 "SELECT buy_style FROM hubs WHERE id = ?1",

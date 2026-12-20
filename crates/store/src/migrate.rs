@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use mop_core::industry::TypeId;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::error::{Result, StoreError};
 
@@ -584,6 +584,12 @@ impl Store {
         self.conn.total_changes()
     }
 
+    /// A transaction for reading: it sees one consistent state and never takes the write lock.
+    pub(crate) fn read_tx(&mut self) -> rusqlite::Result<Transaction<'_>> {
+        self.conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+    }
+
     /// Writes a complete copy of this database to `to`, which is removed first when it is there
     /// already: the save dialog has asked the player. The copy is consistent with the open file.
     pub fn save_copy(&self, to: &Path) -> Result<()> {
@@ -1140,6 +1146,113 @@ mod tests {
             })
             .unwrap();
         assert_eq!(created_at, 1001);
+    }
+
+    #[test]
+    fn reads_do_not_wait_for_another_connection_s_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eve.db");
+        let mut store = Store::open(&path, 1).unwrap().store;
+
+        let (ready, wait) = mpsc::channel();
+        let (release, go) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            let conn = open_connection(&path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            ready.send(()).unwrap();
+            go.recv().unwrap();
+            conn.execute_batch("COMMIT").unwrap();
+        });
+        wait.recv().unwrap();
+        let started = Instant::now();
+        let hubs = store.hubs();
+        let settings = store.settings();
+        let stockpiles = store.stockpiles();
+        let plans = store.plans();
+        let elapsed = started.elapsed();
+        release.send(()).unwrap();
+        writer.join().unwrap();
+
+        hubs.unwrap();
+        settings.unwrap();
+        stockpiles.unwrap();
+        plans.unwrap();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the reads took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_write_still_reports_a_busy_database_while_another_connection_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eve.db");
+        let mut store = Store::open(&path, 1).unwrap().store;
+        store.conn.busy_timeout(Duration::from_millis(50)).unwrap();
+
+        let conn = open_connection(&path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = Instant::now();
+        let error = match store.add_hub("Busy") {
+            Ok(id) => panic!("expected the write to fail, got hub {id}"),
+            Err(err) => err,
+        };
+        let waited = started.elapsed();
+        conn.execute_batch("ROLLBACK").unwrap();
+
+        assert!(
+            error.to_string().contains("database is locked"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            waited < Duration::from_secs(1),
+            "the write waited {waited:?}"
+        );
+    }
+
+    #[test]
+    fn a_read_sees_a_hub_and_its_stock_items_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eve.db");
+        let mut store = Store::open(&path, 1).unwrap().store;
+
+        let read = store.read_tx().unwrap();
+
+        let mut writer = open_connection(&path).unwrap();
+        writer.busy_timeout(Duration::from_millis(50)).unwrap();
+        let tx = writer.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO hubs (name, cargo_m3) VALUES (?1, 0)",
+            params!["New hub"],
+        )
+        .unwrap();
+        let hub = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO hub_stock_items (hub, type_id) VALUES (?1, ?2)",
+            params![hub, 34],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO hub_stock_items (hub, type_id) VALUES (?1, ?2)",
+            params![hub, 35],
+        )
+        .unwrap();
+
+        let hubs: i64 = read
+            .query_row("SELECT count(*) FROM hubs", [], |row| row.get(0))
+            .unwrap();
+        let stock: i64 = read
+            .query_row("SELECT count(*) FROM hub_stock_items", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((hubs, stock), (0, 0));
+        drop(read);
+        tx.commit().unwrap();
+        drop(writer);
+
+        let hubs = store.hubs().unwrap();
+        assert_eq!(hubs.len(), 1);
+        let stock = store.hub_stock(hubs[0].id).unwrap();
+        assert_eq!(stock, vec![34, 35]);
     }
 
     #[test]

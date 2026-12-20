@@ -166,7 +166,7 @@ impl Store {
     /// The records from `from` to `to` (Unix seconds, both included), each character's latest record
     /// before `from` first, in time order.
     pub fn records(&mut self, from: i64, to: i64) -> Result<Vec<Record>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let sql = format!(
             "SELECT {RECORD_COLUMNS} FROM net_worth_records WHERE at BETWEEN ?1 AND ?2 \
              UNION ALL \
@@ -218,7 +218,7 @@ impl Store {
         from_day: i64,
         to_day: i64,
     ) -> Result<PriceHistory> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let mut rows = BTreeMap::new();
         for type_id in types {
             let mut stmt = tx.prepare(
@@ -257,7 +257,7 @@ impl Store {
 
     /// The saved settings, or the defaults (midpoint, every part) when none were ever saved.
     pub fn net_worth_settings(&mut self) -> Result<NetWorthSettings> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let basis: Option<i64> = tx
             .query_row(
                 "SELECT basis FROM net_worth_settings WHERE id = 1",

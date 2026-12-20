@@ -317,7 +317,7 @@ fn write_filter(tx: &Transaction<'_>, id: i64, position: i64, filter: &Filter) -
 impl Store {
     /// Every stockpile, in list order.
     pub fn stockpiles(&mut self) -> Result<Vec<Stockpile>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let all = read_stockpiles(&tx)?;
         tx.commit()?;
         Ok(all)
@@ -325,7 +325,7 @@ impl Store {
 
     /// The stockpile with this id, if there is one.
     pub fn stockpile(&mut self, id: i64) -> Result<Option<Stockpile>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let stockpile = read_stockpile(&tx, id)?;
         tx.commit()?;
         Ok(stockpile)
@@ -438,7 +438,7 @@ impl Store {
     /// Whether a stockpile's Short counts stock after the plans' claims or right now. An unknown
     /// stockpile, or one holding a mode this app cannot name, is refused.
     pub fn short_mode(&mut self, stockpile_id: i64) -> Result<ShortMode> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let stored: Option<i64> = tx
             .query_row(
                 "SELECT short_mode FROM stockpiles WHERE id = ?1",
