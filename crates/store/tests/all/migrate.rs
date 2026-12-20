@@ -604,4 +604,461 @@ mod tests {
             .expect("count");
         assert_eq!(reads, 0);
     }
+
+    const STEP_ONE_LAYOUT: &str = r#"
+CREATE TABLE meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    layout TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE facilities (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL CHECK (length(name) > 0),
+    structure INTEGER CHECK (structure >= 0),
+    security INTEGER NOT NULL,
+    system INTEGER CHECK (system IS NULL OR system > 0),
+    tax_ppm INTEGER CHECK (tax_ppm IS NULL OR tax_ppm BETWEEN 0 AND 1000000)
+);
+CREATE TABLE facility_rigs (
+    facility_id INTEGER NOT NULL REFERENCES facilities (id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    PRIMARY KEY (facility_id, position)
+);
+CREATE TABLE routes (
+    id INTEGER PRIMARY KEY,
+    from_system INTEGER NOT NULL CHECK (from_system >= 0),
+    to_system INTEGER NOT NULL CHECK (to_system >= 0),
+    UNIQUE (from_system, to_system)
+);
+CREATE TABLE services (
+    id INTEGER PRIMARY KEY,
+    route_id INTEGER NOT NULL REFERENCES routes (id) ON DELETE CASCADE,
+    name TEXT NOT NULL CHECK (length(name) > 0),
+    per_m3 INTEGER CHECK (per_m3 >= 0),
+    per_jump INTEGER CHECK (per_jump >= 0),
+    per_contract INTEGER CHECK (per_contract >= 0),
+    collateral_ppm INTEGER CHECK (collateral_ppm >= 0),
+    minimum INTEGER CHECK (minimum >= 0),
+    max_m3 INTEGER CHECK (max_m3 >= 0),
+    max_collateral INTEGER CHECK (max_collateral >= 0),
+    route_kind INTEGER NOT NULL,
+    jumps_override INTEGER CHECK (jumps_override >= 0)
+);
+CREATE TABLE trade_route_setups (
+    id INTEGER PRIMARY KEY,
+    name TEXT COLLATE NOCASE NOT NULL UNIQUE CHECK (length(name) > 0),
+    from_station INTEGER NOT NULL CHECK (from_station >= 0),
+    to_station INTEGER NOT NULL CHECK (to_station >= 0),
+    cargo_m3 INTEGER NOT NULL CHECK (cargo_m3 >= 0),
+    budget INTEGER CHECK (budget >= 0),
+    sell_mode INTEGER NOT NULL CHECK (sell_mode IN (0, 1)),
+    min_margin_ppm INTEGER NOT NULL CHECK (min_margin_ppm BETWEEN 0 AND 1000000),
+    service INTEGER REFERENCES services (id) ON DELETE SET NULL
+);
+CREATE TABLE plans (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL CHECK (length(name) > 0),
+    product INTEGER NOT NULL CHECK (product >= 0),
+    quantity INTEGER NOT NULL CHECK (quantity >= 1),
+    manufacturing INTEGER REFERENCES facilities (id),
+    reactions INTEGER REFERENCES facilities (id),
+    price_rule INTEGER NOT NULL,
+    route INTEGER REFERENCES routes (id),
+    service INTEGER REFERENCES services (id) ON DELETE SET NULL,
+    packing INTEGER NOT NULL,
+    pasted_stock TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0,
+    reserve INTEGER NOT NULL DEFAULT 0 CHECK (reserve IN (0, 1)),
+    stock_source INTEGER NOT NULL DEFAULT 0 CHECK (stock_source IN (0, 1)),
+    sell_mode INTEGER NOT NULL DEFAULT 0 CHECK (sell_mode IN (0, 1)),
+    stage INTEGER NOT NULL DEFAULT 0 CHECK (stage BETWEEN 0 AND 4),
+    stage_override INTEGER CHECK (stage_override IS NULL OR stage_override BETWEEN 0 AND 4)
+);
+CREATE TABLE plan_build (
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    PRIMARY KEY (plan_id, type_id)
+);
+CREATE TABLE plan_products (
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    quantity INTEGER NOT NULL CHECK (quantity >= 1),
+    PRIMARY KEY (plan_id, position),
+    UNIQUE (plan_id, type_id)
+);
+CREATE TABLE plan_me (
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    me INTEGER NOT NULL CHECK (me BETWEEN 0 AND 10),
+    PRIMARY KEY (plan_id, type_id)
+);
+CREATE TABLE plan_stock_characters (
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    character_id INTEGER NOT NULL CHECK (character_id > 0),
+    PRIMARY KEY (plan_id, character_id)
+) WITHOUT ROWID;
+CREATE TABLE plan_stock_places (
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    location_id INTEGER NOT NULL,
+    PRIMARY KEY (plan_id, location_id)
+) WITHOUT ROWID;
+CREATE TABLE plan_manual_prices (
+    plan INTEGER NOT NULL REFERENCES plans (id),
+    type_id INTEGER NOT NULL,
+    per_unit INTEGER NOT NULL,
+    set_at INTEGER NOT NULL,
+    PRIMARY KEY (plan, type_id)
+) WITHOUT ROWID;
+CREATE TABLE plan_invention (
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL,
+    invent INTEGER NOT NULL CHECK (invent IN (0, 1)),
+    decryptor INTEGER,
+    PRIMARY KEY (plan_id, type_id)
+) WITHOUT ROWID;
+CREATE TABLE job_assignments (
+    job_id INTEGER PRIMARY KEY,
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    assigned_at INTEGER NOT NULL
+);
+CREATE TABLE app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE item_sets (
+    id INTEGER PRIMARY KEY
+);
+CREATE TABLE item_set_items (
+    set_id INTEGER NOT NULL REFERENCES item_sets (id),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    units INTEGER NOT NULL CHECK (units >= 0),
+    PRIMARY KEY (set_id, type_id)
+);
+CREATE TABLE net_worth_records (
+    id INTEGER PRIMARY KEY,
+    character_id INTEGER CHECK (character_id >= 0),
+    character_name TEXT CHECK (length(character_name) > 0),
+    at INTEGER NOT NULL,
+    kind INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 2),
+    wallet INTEGER CHECK (wallet >= 0),
+    sell_orders INTEGER CHECK (sell_orders >= 0),
+    buy_escrow INTEGER CHECK (buy_escrow >= 0),
+    assets_set INTEGER REFERENCES item_sets (id),
+    jobs_set INTEGER REFERENCES item_sets (id),
+    CHECK ((character_id IS NULL) <> (character_name IS NULL))
+);
+CREATE INDEX net_worth_records_by_at ON net_worth_records (at);
+CREATE INDEX net_worth_records_by_character ON net_worth_records (character_id, character_name, at);
+CREATE TABLE net_worth_imported (
+    record_id INTEGER NOT NULL REFERENCES net_worth_records (id),
+    part INTEGER NOT NULL CHECK (part BETWEEN 0 AND 7),
+    amount INTEGER NOT NULL CHECK (amount >= 0),
+    PRIMARY KEY (record_id, part)
+) WITHOUT ROWID;
+CREATE TABLE item_prices (
+    day INTEGER NOT NULL,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    lowest_sell INTEGER CHECK (lowest_sell >= 0),
+    highest_buy INTEGER CHECK (highest_buy >= 0),
+    average INTEGER CHECK (average >= 0),
+    PRIMARY KEY (day, type_id)
+) WITHOUT ROWID;
+CREATE INDEX item_prices_by_type ON item_prices (type_id, day);
+CREATE TABLE net_worth_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    basis INTEGER NOT NULL CHECK (basis BETWEEN 0 AND 3)
+);
+CREATE TABLE net_worth_shown (
+    id INTEGER PRIMARY KEY,
+    part INTEGER NOT NULL UNIQUE CHECK (part BETWEEN 0 AND 7)
+);
+CREATE TABLE structure_names (
+    structure_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    set_at INTEGER NOT NULL
+);
+CREATE TABLE stockpiles (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL CHECK (length(name) > 0),
+    group_name TEXT,
+    multiplier INTEGER NOT NULL CHECK (multiplier >= 1),
+    position INTEGER NOT NULL CHECK (position >= 0),
+    short_mode INTEGER NOT NULL DEFAULT 0 CHECK (short_mode IN (0, 1))
+);
+CREATE TABLE stockpile_targets (
+    stockpile INTEGER NOT NULL REFERENCES stockpiles (id) ON DELETE CASCADE,
+    type INTEGER NOT NULL CHECK (type >= 0),
+    units INTEGER NOT NULL CHECK (units >= 1),
+    ignore_multiplier INTEGER NOT NULL CHECK (ignore_multiplier IN (0, 1)),
+    PRIMARY KEY (stockpile, type)
+) WITHOUT ROWID;
+CREATE TABLE stockpile_includes (
+    parent INTEGER NOT NULL REFERENCES stockpiles (id) ON DELETE CASCADE,
+    child INTEGER NOT NULL REFERENCES stockpiles (id) ON DELETE RESTRICT,
+    count INTEGER NOT NULL CHECK (count >= 1),
+    PRIMARY KEY (parent, child),
+    CHECK (parent <> child)
+) WITHOUT ROWID;
+CREATE TABLE stockpile_filters (
+    id INTEGER PRIMARY KEY,
+    stockpile INTEGER NOT NULL REFERENCES stockpiles (id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    place_kind INTEGER NOT NULL CHECK (place_kind BETWEEN 0 AND 3),
+    place_id INTEGER CHECK (place_id >= 0),
+    assets INTEGER NOT NULL CHECK (assets IN (0, 1)),
+    sell_orders INTEGER NOT NULL CHECK (sell_orders IN (0, 1)),
+    buy_orders INTEGER NOT NULL CHECK (buy_orders IN (0, 1)),
+    jobs INTEGER NOT NULL CHECK (jobs IN (0, 1)),
+    CHECK ((place_kind = 0) = (place_id IS NULL)),
+    CHECK (assets + sell_orders + buy_orders + jobs >= 1)
+);
+CREATE TABLE stockpile_filter_characters (
+    filter INTEGER NOT NULL REFERENCES stockpile_filters (id) ON DELETE CASCADE,
+    character INTEGER NOT NULL CHECK (character >= 0),
+    PRIMARY KEY (filter, character)
+) WITHOUT ROWID;
+CREATE TABLE fee_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    accounting INTEGER NOT NULL CHECK (accounting BETWEEN 0 AND 5),
+    broker_relations INTEGER NOT NULL CHECK (broker_relations BETWEEN 0 AND 5),
+    faction_standing INTEGER NOT NULL CHECK (faction_standing BETWEEN -1000 AND 1000),
+    corporation_standing INTEGER NOT NULL CHECK (corporation_standing BETWEEN -1000 AND 1000),
+    broker_override_ppm INTEGER CHECK (broker_override_ppm IS NULL OR broker_override_ppm BETWEEN 0 AND 1000000)
+);
+CREATE TABLE history_markets (
+    id INTEGER PRIMARY KEY,
+    kind INTEGER NOT NULL,
+    place INTEGER NOT NULL,
+    daily_days INTEGER NOT NULL,
+    total_days INTEGER,
+    enabled INTEGER NOT NULL,
+    UNIQUE (kind, place)
+);
+INSERT INTO history_markets (kind, place, daily_days, total_days, enabled)
+    VALUES (0, 10000002, 90, NULL, 1);
+CREATE TABLE price_history (
+    market INTEGER NOT NULL REFERENCES history_markets (id),
+    type_id INTEGER NOT NULL,
+    side INTEGER NOT NULL,
+    day INTEGER NOT NULL,
+    min INTEGER NOT NULL,
+    max INTEGER NOT NULL,
+    weighted_average INTEGER NOT NULL,
+    median INTEGER NOT NULL,
+    five_percent INTEGER NOT NULL,
+    volume INTEGER NOT NULL,
+    orders INTEGER NOT NULL,
+    PRIMARY KEY (market, type_id, side, day)
+) WITHOUT ROWID;
+CREATE TABLE market_history (
+    type_id INTEGER CHECK (type_id >= 0),
+    region INTEGER NOT NULL CHECK (region >= 0),
+    day INTEGER CHECK (day >= 0),
+    average INTEGER CHECK (average >= 0),
+    highest INTEGER CHECK (highest >= 0),
+    lowest INTEGER CHECK (lowest >= 0),
+    volume INTEGER CHECK (volume >= 0),
+    orders INTEGER CHECK (orders >= 0),
+    PRIMARY KEY (type_id, region, day)
+) WITHOUT ROWID;
+CREATE TABLE point_prices (
+    at INTEGER PRIMARY KEY,
+    published_at INTEGER
+);
+CREATE TABLE point_price_rows (
+    at INTEGER NOT NULL REFERENCES point_prices (at),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    side INTEGER NOT NULL CHECK (side IN (0, 1)),
+    min INTEGER NOT NULL CHECK (min >= 0),
+    max INTEGER NOT NULL CHECK (max >= 0),
+    weighted_average INTEGER NOT NULL CHECK (weighted_average >= 0),
+    median INTEGER NOT NULL CHECK (median >= 0),
+    five_percent INTEGER NOT NULL CHECK (five_percent >= 0),
+    volume INTEGER NOT NULL CHECK (volume >= 0),
+    orders INTEGER NOT NULL CHECK (orders >= 0),
+    PRIMARY KEY (at, type_id, side)
+) WITHOUT ROWID;
+CREATE TABLE point_price_gone (
+    at INTEGER NOT NULL REFERENCES point_prices (at),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    side INTEGER NOT NULL CHECK (side IN (0, 1)),
+    PRIMARY KEY (at, type_id, side)
+) WITHOUT ROWID;
+CREATE TABLE history_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    limit_bytes INTEGER,
+    auto_refresh INTEGER NOT NULL
+);
+INSERT INTO history_settings (id, limit_bytes, auto_refresh) VALUES (1, NULL, 1);
+CREATE TABLE order_books (
+    region INTEGER NOT NULL CHECK (region >= 0),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    fetched_at INTEGER NOT NULL,
+    PRIMARY KEY (region, type_id)
+) WITHOUT ROWID;
+CREATE TABLE order_book_orders (
+    region INTEGER NOT NULL CHECK (region >= 0),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    order_id INTEGER NOT NULL CHECK (order_id >= 0),
+    location_id INTEGER NOT NULL CHECK (location_id >= 0),
+    system_id INTEGER NOT NULL CHECK (system_id >= 0),
+    is_buy INTEGER NOT NULL CHECK (is_buy IN (0, 1)),
+    price INTEGER NOT NULL CHECK (price >= 0),
+    volume_remain INTEGER NOT NULL CHECK (volume_remain >= 0),
+    range TEXT NOT NULL,
+    PRIMARY KEY (region, type_id, order_id),
+    FOREIGN KEY (region, type_id) REFERENCES order_books (region, type_id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE TABLE accounts (
+    id INTEGER PRIMARY KEY,
+    name TEXT COLLATE NOCASE NOT NULL UNIQUE CHECK (length(name) > 0)
+);
+CREATE TABLE account_characters (
+    character_id INTEGER PRIMARY KEY CHECK (character_id >= 0),
+    account_id INTEGER NOT NULL REFERENCES accounts (id)
+);
+CREATE TABLE plex_counts (
+    account_id INTEGER NOT NULL REFERENCES accounts (id),
+    at INTEGER NOT NULL,
+    count INTEGER NOT NULL CHECK (count >= 0),
+    PRIMARY KEY (account_id, at)
+) WITHOUT ROWID;
+CREATE TABLE price_rule_changes (
+    target_kind INTEGER NOT NULL CHECK (target_kind BETWEEN 0 AND 2),
+    target_id INTEGER NOT NULL CHECK (target_id >= 0),
+    at INTEGER NOT NULL,
+    kind INTEGER CHECK (kind IN (0, 1)),
+    market_rule INTEGER,
+    fixed INTEGER CHECK (fixed >= 0),
+    PRIMARY KEY (target_kind, target_id, at)
+) WITHOUT ROWID;
+CREATE TABLE blueprint_fetches (
+    character_id INTEGER PRIMARY KEY,
+    fetched_at INTEGER NOT NULL
+);
+CREATE TABLE blueprints (
+    character_id INTEGER NOT NULL,
+    item_id INTEGER NOT NULL,
+    type_id INTEGER NOT NULL,
+    location_id INTEGER NOT NULL,
+    flag TEXT,
+    stack INTEGER NOT NULL CHECK (stack >= 1),
+    runs INTEGER CHECK (runs IS NULL OR (runs >= 1 AND stack = 1)),
+    me INTEGER NOT NULL CHECK (me BETWEEN 0 AND 10),
+    te INTEGER NOT NULL CHECK (te BETWEEN 0 AND 20),
+    PRIMARY KEY (character_id, item_id)
+) WITHOUT ROWID;
+CREATE TABLE blueprint_overrides (
+    blueprint_id INTEGER PRIMARY KEY,
+    me INTEGER NOT NULL CHECK (me BETWEEN 0 AND 10),
+    te INTEGER NOT NULL CHECK (te BETWEEN 0 AND 20),
+    price_paid INTEGER CHECK (price_paid IS NULL OR price_paid >= 0),
+    set_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE plan_blueprints (
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    blueprint_id INTEGER NOT NULL,
+    me INTEGER NOT NULL CHECK (me BETWEEN 0 AND 10),
+    te INTEGER NOT NULL CHECK (te BETWEEN 0 AND 20),
+    price_paid INTEGER CHECK (price_paid IS NULL OR price_paid >= 0),
+    set_at INTEGER NOT NULL,
+    PRIMARY KEY (plan_id, blueprint_id)
+) WITHOUT ROWID;
+CREATE TABLE wallet_journal_fetches (
+    character_id INTEGER PRIMARY KEY,
+    fetched_at INTEGER NOT NULL
+);
+CREATE TABLE wallet_journal (
+    character_id INTEGER NOT NULL,
+    id INTEGER NOT NULL CHECK (id >= 0),
+    at INTEGER NOT NULL,
+    ref_type TEXT NOT NULL CHECK (length(ref_type) > 0),
+    ref_id INTEGER,
+    first_party_id INTEGER,
+    second_party_id INTEGER,
+    amount INTEGER,
+    balance INTEGER,
+    reason TEXT,
+    tax INTEGER,
+    tax_receiver_id INTEGER,
+    context_id INTEGER,
+    context_id_type TEXT,
+    description TEXT NOT NULL,
+    PRIMARY KEY (character_id, id)
+) WITHOUT ROWID;
+CREATE INDEX wallet_journal_by_at ON wallet_journal (character_id, at);
+CREATE TABLE wallet_transactions_fetches (
+    character_id INTEGER PRIMARY KEY,
+    fetched_at INTEGER NOT NULL
+);
+CREATE TABLE wallet_transactions (
+    character_id INTEGER NOT NULL,
+    transaction_id INTEGER NOT NULL CHECK (transaction_id >= 0),
+    at INTEGER NOT NULL,
+    client_id INTEGER NOT NULL,
+    is_buy INTEGER NOT NULL CHECK (is_buy IN (0, 1)),
+    is_personal INTEGER NOT NULL CHECK (is_personal IN (0, 1)),
+    journal_ref_id INTEGER NOT NULL,
+    location_id INTEGER NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity >= 1),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    unit_price INTEGER NOT NULL CHECK (unit_price >= 0),
+    PRIMARY KEY (character_id, transaction_id)
+) WITHOUT ROWID;
+CREATE INDEX wallet_transactions_by_at ON wallet_transactions (character_id, at);
+CREATE TABLE asset_state (
+    character_id INTEGER NOT NULL CHECK (character_id >= 0),
+    item_id INTEGER NOT NULL CHECK (item_id >= 1),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    quantity INTEGER NOT NULL CHECK (quantity >= 0),
+    location_id INTEGER NOT NULL CHECK (location_id >= 1),
+    flag TEXT,
+    singleton INTEGER NOT NULL CHECK (singleton IN (0, 1)),
+    PRIMARY KEY (character_id, item_id)
+) WITHOUT ROWID;
+CREATE TABLE order_state (
+    character_id INTEGER NOT NULL CHECK (character_id >= 0),
+    order_id INTEGER NOT NULL CHECK (order_id >= 1),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    location_id INTEGER NOT NULL CHECK (location_id >= 1),
+    is_buy INTEGER NOT NULL CHECK (is_buy IN (0, 1)),
+    price INTEGER NOT NULL CHECK (price >= 0),
+    volume_remain INTEGER NOT NULL CHECK (volume_remain >= 0),
+    PRIMARY KEY (character_id, order_id)
+) WITHOUT ROWID;
+CREATE TABLE job_state (
+    character_id INTEGER NOT NULL CHECK (character_id >= 0),
+    job_id INTEGER NOT NULL CHECK (job_id >= 1),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    runs INTEGER NOT NULL CHECK (runs >= 0),
+    facility_id INTEGER NOT NULL CHECK (facility_id >= 1),
+    state TEXT NOT NULL,
+    cost INTEGER CHECK (cost IS NULL OR cost >= 0),
+    PRIMARY KEY (character_id, job_id)
+) WITHOUT ROWID;
+CREATE TABLE change_list (
+    seq INTEGER PRIMARY KEY,
+    character_id INTEGER NOT NULL CHECK (character_id >= 0),
+    kind INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 2),
+    entity_id INTEGER NOT NULL CHECK (entity_id >= 1),
+    at INTEGER NOT NULL CHECK (at >= 0),
+    event INTEGER NOT NULL CHECK (event BETWEEN 0 AND 2),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    quantity INTEGER NOT NULL CHECK (quantity >= 0),
+    place INTEGER NOT NULL CHECK (place >= 0),
+    price INTEGER CHECK (price IS NULL OR price >= 0),
+    state TEXT
+);
+CREATE INDEX change_list_by_character_time ON change_list (character_id, at);
+CREATE INDEX change_list_by_kind_id_time ON change_list (kind, entity_id, at);
+"#;
+
+    #[test]
+    fn a_new_file_stores_the_frozen_step_one_layout_text() {
+        assert_eq!(layout_of_a_new_file(), STEP_ONE_LAYOUT);
+    }
 }
