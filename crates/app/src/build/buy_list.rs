@@ -29,7 +29,7 @@ use crate::status::Notice;
 use crate::table::model::{Cell, Column, ColumnKind, Row, SortKey};
 use crate::table::{Table, hidden_from_text};
 
-mod freight;
+pub(crate) mod freight;
 
 pub(crate) use freight::chosen_card;
 use freight::{cheapest, freight_legs, freight_reason, freight_row};
