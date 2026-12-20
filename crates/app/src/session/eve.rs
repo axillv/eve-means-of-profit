@@ -136,6 +136,18 @@ pub trait EveAccess: Send {
     ) -> Result<Option<StructureInfo>, EsiError> {
         Err(EsiError::UnknownCharacter(character_id))
     }
+    /// Reads every order at `structure_id`, which lies in `system`, as `character_id`. `None`
+    /// means this character may not dock there. The default holds no login, so no structure can
+    /// be read.
+    fn structure_orders(
+        &mut self,
+        character_id: u64,
+        _structure_id: u64,
+        _system: u32,
+        _now: i64,
+    ) -> Result<Option<Vec<mop_market::book::Order>>, EsiError> {
+        Err(EsiError::UnknownCharacter(character_id))
+    }
     /// Reads one character's fee skills and standings with one token. Quick; call it on the
     /// worker. The default holds no login, so no character can be read.
     fn read_skills_and_standings(
@@ -287,6 +299,24 @@ impl EveAccess for LiveEve {
             &self.http,
             character_id,
             structure_id,
+            now,
+        )
+    }
+
+    fn structure_orders(
+        &mut self,
+        character_id: u64,
+        structure_id: u64,
+        system: u32,
+        now: i64,
+    ) -> Result<Option<Vec<mop_market::book::Order>>, EsiError> {
+        structure_orders_with(
+            &mut self.auth,
+            &self.esi_dir,
+            &self.http,
+            character_id,
+            structure_id,
+            system,
             now,
         )
     }
@@ -509,6 +539,39 @@ fn structure_info_with(
     }))
 }
 
+/// Reads every order at `structure_id`, which lies in `system`, as `character_id` through the
+/// shared ESI layer.
+fn structure_orders_with(
+    auth: &mut Auth,
+    esi_dir: &Path,
+    http: &dyn Http,
+    character_id: u64,
+    structure_id: u64,
+    system: u32,
+    now: i64,
+) -> Result<Option<Vec<mop_market::book::Order>>, EsiError> {
+    let token = auth.access_token(character_id, now)?;
+    let mut layer = Layer::open(esi_dir, http)?;
+    match mop_market::structure::fetch_structure_orders(
+        &mut layer,
+        now,
+        structure_id,
+        system,
+        &token,
+    ) {
+        Ok(orders) => Ok(Some(orders)),
+        Err(mop_market::structure::StructureError::NoAccess { .. }) => Ok(None),
+        Err(mop_market::structure::StructureError::Esi(error)) => Err(error),
+        Err(error @ mop_market::structure::StructureError::BadPage { .. }) => {
+            Err(EsiError::BadData {
+                route: "/markets/structures/{id}/".to_owned(),
+                field: "orders",
+                text: error.to_string(),
+            })
+        }
+    }
+}
+
 /// Saves the `kind` just fetched into `data` to the industry file in `dir`. Only that kind is
 /// merged into what is on disk, so a job that started earlier with an older copy of the other
 /// kind cannot write that copy back over a newer file. A saved file that cannot be read is
@@ -581,8 +644,10 @@ impl EveAccess for NoEve {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+    use mop_core::money::Money;
     use mop_esi::auth::TOKEN_URL;
     use mop_esi::http::{Http, HttpRequest, HttpResponse, Method};
     use mop_esi::secrets::{FileStore, Secrets};
@@ -701,6 +766,45 @@ mod tests {
                 headers: Vec::new(),
                 body: self.body.clone(),
             })
+        }
+    }
+
+    /// Records every ESI request and answers each from a queue of canned responses.
+    struct ScriptedHttp {
+        replies: Arc<Mutex<VecDeque<HttpResponse>>>,
+        calls: Arc<Mutex<Vec<HttpRequest>>>,
+    }
+
+    impl ScriptedHttp {
+        fn new(replies: Vec<HttpResponse>) -> Self {
+            Self {
+                replies: Arc::new(Mutex::new(replies.into())),
+                calls: Arc::default(),
+            }
+        }
+
+        fn reply(status: u16, headers: &[(&str, &str)], body: &str) -> HttpResponse {
+            HttpResponse {
+                status,
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+                body: body.as_bytes().to_vec(),
+            }
+        }
+
+        fn calls(&self) -> Vec<HttpRequest> {
+            locked(&self.calls).clone()
+        }
+    }
+
+    impl Http for ScriptedHttp {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            locked(&self.calls).push(request.clone());
+            locked(&self.replies)
+                .pop_front()
+                .ok_or_else(|| EsiError::Network("no answer in the test".to_owned()))
         }
     }
 
@@ -925,5 +1029,116 @@ mod tests {
 
         assert_eq!(info, None);
         assert_eq!(http.calls().len(), 1);
+    }
+
+    const STRUCTURE: u64 = 1_028_858_195_912;
+    const SYSTEM: u32 = 30_000_142;
+    const PAGE_1: &str = r#"[{"duration":90,"is_buy_order":false,"issued":"2026-12-19T10:00:00Z","location_id":1028858195912,"min_volume":1,"order_id":11,"price":5.50,"range":"station","type_id":34,"volume_remain":100,"volume_total":500}]"#;
+    const PAGE_2: &str = r#"[{"duration":90,"is_buy_order":true,"issued":"2026-12-19T10:00:00Z","location_id":1028858195912,"min_volume":1,"order_id":12,"price":4.25,"range":"region","type_id":35,"volume_remain":250,"volume_total":400}]"#;
+
+    #[test]
+    fn structure_orders_reads_every_page_with_the_characters_token() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = ScriptedHttp::new(vec![
+            ScriptedHttp::reply(200, &[("x-pages", "2")], PAGE_1),
+            ScriptedHttp::reply(200, &[], PAGE_2),
+        ]);
+
+        let orders =
+            structure_orders_with(&mut auth, dir.path(), &http, TWO, STRUCTURE, SYSTEM, NOW)
+                .expect("orders")
+                .expect("some orders");
+
+        assert_eq!(orders.len(), 2);
+        assert_eq!(orders[0].order_id, 11);
+        assert_eq!(orders[0].system_id, SYSTEM);
+        assert_eq!(orders[0].price, Money::parse_isk("5.50").expect("price"));
+        assert_eq!(orders[1].order_id, 12);
+        assert_eq!(orders[1].system_id, SYSTEM);
+        assert_eq!(orders[1].price, Money::parse_isk("4.25").expect("price"));
+        let calls = http.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].url,
+            "https://esi.evetech.net/markets/structures/1028858195912/?page=1"
+        );
+        assert_eq!(
+            calls[1].url,
+            "https://esi.evetech.net/markets/structures/1028858195912/?page=2"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.headers.iter().any(|(name, value)| {
+                    name == "Authorization" && value == "Bearer access-90000002"
+                }))
+        );
+        assert!(calls.iter().all(|call| {
+            !call
+                .headers
+                .iter()
+                .any(|(_, value)| value == "Bearer access-90000001")
+        }));
+    }
+
+    #[test]
+    fn a_forbidden_structure_orders_read_returns_none() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying(403);
+
+        let orders =
+            structure_orders_with(&mut auth, dir.path(), &http, ONE, STRUCTURE, SYSTEM, NOW)
+                .expect("orders");
+
+        assert_eq!(orders, None);
+        assert_eq!(http.calls().len(), 1);
+    }
+
+    #[test]
+    fn a_server_error_reading_structure_orders_is_an_error() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying(500);
+
+        let result =
+            structure_orders_with(&mut auth, dir.path(), &http, ONE, STRUCTURE, SYSTEM, NOW);
+
+        assert!(matches!(result, Err(EsiError::Server(500))));
+    }
+
+    #[test]
+    fn a_structure_order_without_a_price_is_bad_data() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying_with(
+            200,
+            r#"[{"duration":90,"is_buy_order":false,"issued":"2026-12-19T10:00:00Z","location_id":1028858195912,"min_volume":1,"order_id":42,"range":"region","type_id":34,"volume_remain":5,"volume_total":500}]"#,
+        );
+
+        let result =
+            structure_orders_with(&mut auth, dir.path(), &http, ONE, STRUCTURE, SYSTEM, NOW);
+
+        assert!(matches!(
+            result,
+            Err(EsiError::BadData { route, field, text })
+                if route == "/markets/structures/{id}/"
+                    && field == "orders"
+                    && text.contains("order page 1 is unreadable")
+                    && text.contains("price")
+        ));
+    }
+
+    #[test]
+    fn no_eve_has_no_character_to_read_structure_orders() {
+        let mut eve = NoEve;
+
+        let orders = eve.structure_orders(ONE, STRUCTURE, SYSTEM, NOW);
+
+        assert!(matches!(
+            orders,
+            Err(EsiError::UnknownCharacter(id)) if id == ONE
+        ));
     }
 }
