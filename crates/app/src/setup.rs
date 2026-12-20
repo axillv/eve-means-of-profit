@@ -9,6 +9,7 @@ pub(crate) mod freight;
 pub mod history;
 mod invention;
 pub(crate) mod market_data;
+mod markets;
 mod price_rule;
 mod structures;
 pub mod value_prices;
@@ -73,6 +74,7 @@ pub enum SetupPanel {
     Fees,
     Invention,
     Display,
+    Markets,
     ValuePrices,
 }
 
@@ -88,6 +90,7 @@ impl SetupPanel {
             Self::Fees => "Fees and skills",
             Self::Invention => "Invention skills",
             Self::Display => "Display and updates",
+            Self::Markets => "Markets",
             Self::ValuePrices => "Value prices",
         }
     }
@@ -114,7 +117,7 @@ pub const SECTIONS: &[(&str, &[SetupPanel])] = &[
             SetupPanel::Invention,
         ],
     ),
-    ("APP", &[SetupPanel::Display]),
+    ("APP", &[SetupPanel::Display, SetupPanel::Markets]),
 ];
 
 /// Width of the section list, in points.
@@ -128,9 +131,21 @@ const ENTRY_HEIGHT: f32 = 28.0;
 /// Padding either side of an entry's text, in points.
 const ENTRY_PAD: f32 = 10.0;
 
+/// Asks the Settings page to open the Markets section on its next frame.
+pub fn request_markets_section(ctx: &Context) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("settings markets section asked"), true));
+}
+
 /// Draws the Settings page: the section list on the left and the chosen section's body on the right,
 /// both in one vertical scroll.
 pub fn show_page(page: &mut SetupPage, ui: &mut Ui, cx: &mut Shared) {
+    let asked = ui
+        .ctx()
+        .data_mut(|data| data.remove_temp::<bool>(Id::new("settings markets section asked")));
+    if asked == Some(true) {
+        markets::forget_panel(ui.ctx());
+        page.selected = SetupPanel::Markets;
+    }
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.label(RichText::new("Settings").size(20.0).strong());
         ui.add_space(12.0);
@@ -388,6 +403,7 @@ pub fn show(_page: &mut SetupPage, panel: SetupPanel, ui: &mut Ui, cx: &mut Shar
         SetupPanel::Structures => structures::show(ui, cx),
         SetupPanel::Fees => fees::show(ui, cx),
         SetupPanel::Invention => invention::show(ui, cx),
+        SetupPanel::Markets => markets::show(ui, cx),
         SetupPanel::ValuePrices => value_prices::show(ui, cx),
         SetupPanel::Display => {
             let data_dir = cx.data_dir.clone();
@@ -586,7 +602,7 @@ mod tests {
     }
 
     /// Every section, in the order the list shows them.
-    const ALL_PANELS: [SetupPanel; 10] = [
+    const ALL_PANELS: [SetupPanel; 11] = [
         SetupPanel::MarketData,
         SetupPanel::PriceHistory,
         SetupPanel::PriceRule,
@@ -597,6 +613,7 @@ mod tests {
         SetupPanel::Structures,
         SetupPanel::Invention,
         SetupPanel::Display,
+        SetupPanel::Markets,
     ];
 
     #[test]
@@ -631,5 +648,6 @@ mod tests {
         assert_eq!(SetupPanel::Invention.title(), "Invention skills");
         assert_eq!(SetupPanel::ValuePrices.title(), "Value prices");
         assert_eq!(SetupPanel::Display.title(), "Display and updates");
+        assert_eq!(SetupPanel::Markets.title(), "Markets");
     }
 }
