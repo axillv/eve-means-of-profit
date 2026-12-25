@@ -4,9 +4,12 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{Align, Id, Label, Layout, RichText, Ui, UiBuilder, vec2};
+use mop_core::fees::{BrokerFee, instant_sell, sell_order_per_unit};
+use mop_core::freight::unit_charge;
 use mop_core::industry::TypeId;
 use mop_core::market_flags::{self, Limits, Quote};
 use mop_core::money::{Money, Rate};
+use mop_core::price_step::one_step_under;
 use mop_core::restock::{
     CapReason, DaysLeft, RestockItem, RestockRow, RestockSettings, SalesRate, restock,
 };
@@ -14,13 +17,15 @@ use mop_store::FeeSettings;
 use mop_store::hubs::{BuyStyle, Hub, RateMode};
 use mop_store::plans::SellMode;
 
-use super::books::{Book, broker_rate};
+use super::books::{Book, broker_rate, sales_rate};
 use super::buy_style;
 use super::data::PageData;
 use super::flags::{self, Tag};
 use super::footer;
 use super::freight::Freight;
-use super::hover::{self, HoverData, Restock as HoverRestock};
+use super::hover::{
+    self, FreightPart, HoverData, ProfitInput, ProfitReceipt, Restock as HoverRestock,
+};
 use super::inputs::StockValue;
 use crate::Shared;
 use crate::kit::cards::table_card;
@@ -102,6 +107,8 @@ struct Line {
     name: String,
     tags: Vec<Tag>,
     style: BuyStyle,
+    profit: Option<ProfitReceipt>,
+    profit_source: String,
 }
 
 fn filter_id() -> Id {
@@ -325,7 +332,19 @@ fn compare_lines(left: &Line, right: &Line, rate: SalesRate) -> Ordering {
         .then_with(|| left.row.type_id.cmp(&right.row.type_id))
 }
 
+#[cfg(test)]
 fn lines_from(data: &PageData, hub: &Hub, inputs: &Inputs<'_>, rows: &[RestockRow]) -> Vec<Line> {
+    lines_from_named(data, hub, inputs, rows, "", None)
+}
+
+fn lines_from_named(
+    data: &PageData,
+    hub: &Hub,
+    inputs: &Inputs<'_>,
+    rows: &[RestockRow],
+    source_name: &str,
+    now: Option<i64>,
+) -> Vec<Line> {
     let items: BTreeMap<TypeId, RestockItem> = inputs
         .items
         .iter()
@@ -342,17 +361,117 @@ fn lines_from(data: &PageData, hub: &Hub, inputs: &Inputs<'_>, rows: &[RestockRo
             .get(&type_id)
             .cloned()
             .unwrap_or_else(|| format!("type {type_id}"));
+        let style = style_of(data, hub, type_id);
+        let profit_source = receipt_source(data, type_id, style, source_name, now);
+        let profit = restock_profit(data, hub, inputs, row, item, style, source_name);
         lines.push(Line {
             row: *row,
             item,
             name,
             tags: tags_for(data, inputs.fees, type_id),
-            style: style_of(data, hub, type_id),
+            style,
+            profit,
+            profit_source,
         });
     }
     let rate = settings_for(hub).rate;
     lines.sort_by(|left, right| compare_lines(left, right, rate));
     lines
+}
+
+/// The small source and age line of a Restock row's profit receipt.
+fn receipt_source(
+    data: &PageData,
+    type_id: TypeId,
+    style: BuyStyle,
+    source_name: &str,
+    now: Option<i64>,
+) -> String {
+    let base = format!(
+        "{}, ESI",
+        hover::source_label(source_name, style == BuyStyle::BuyOrder)
+    );
+    let fetched_at = book_of(data, type_id).map(|book| book.fetched_at);
+    hover::source_text(&base, fetched_at, now)
+}
+
+/// The profit/unit receipt of one Restock row, worked out with the same values as the row.
+fn restock_profit(
+    data: &PageData,
+    hub: &Hub,
+    inputs: &Inputs<'_>,
+    row: &RestockRow,
+    item: RestockItem,
+    style: BuyStyle,
+    source_name: &str,
+) -> Option<ProfitReceipt> {
+    if inputs.unknown_profit.contains(&row.type_id) {
+        return None;
+    }
+    let book = book_of(data, row.type_id)?;
+    let value = inputs.values.get(&row.type_id)?;
+    let tax_rate = sales_rate(inputs.fees);
+    let broker_rate = broker_rate(inputs.fees);
+    let sell_list = hub.sell_style == SellMode::SellOrder;
+    let price = if sell_list {
+        book.best_ask.and_then(one_step_under)?
+    } else {
+        book.buy.iter().map(|order| order.price).max()?
+    };
+    let sale = if sell_list {
+        sell_order_per_unit(price, BrokerFee::Npc(broker_rate), tax_rate).ok()?
+    } else {
+        instant_sell(price, tax_rate).ok()?
+    };
+    let goods = value.unit_value;
+    let source_fee = item.unit_cost.checked_sub(goods)?;
+    let buy_order = style == BuyStyle::BuyOrder;
+    let source_label = hover::source_label(source_name, buy_order);
+    let freight = match inputs.freight {
+        Freight::NotCounted => FreightPart::NotCounted,
+        Freight::Myself => FreightPart::SelfCarried,
+        Freight::Unknown(reason) => FreightPart::Unknown(reason.clone()),
+        Freight::Card { name, card, .. } => {
+            let unit_card = super::freight::unit_card(card);
+            match unit_charge(&unit_card, row.type_id, book.unit_volume, goods) {
+                Ok(charge) => {
+                    let volume = if charge.volume > Money::ZERO {
+                        card.per_m3
+                            .map(|rate| (book.unit_volume, rate, charge.volume))
+                    } else {
+                        None
+                    };
+                    let collateral = if charge.collateral > Money::ZERO {
+                        card.collateral.map(|rate| (rate, charge.collateral))
+                    } else {
+                        None
+                    };
+                    let fixed_note = card.per_jump.is_some()
+                        || card.per_contract.is_some()
+                        || card.minimum.is_some();
+                    FreightPart::Card {
+                        name: name.clone(),
+                        volume,
+                        collateral,
+                        fixed_note,
+                    }
+                }
+                Err(error) => FreightPart::Unknown(error.to_string()),
+            }
+        }
+    };
+    Some(hover::profit_receipt(&ProfitInput {
+        price,
+        tax_rate,
+        tax: sale.tax,
+        broker_rate,
+        sale_broker: sell_list.then_some(sale.broker),
+        source_label: &source_label,
+        source_price: goods,
+        source_broker: buy_order.then_some(source_fee),
+        freight,
+        total: item.unit_profit,
+    }))
 }
 
 fn filter_counts(lines: &[Line]) -> [usize; 4] {
@@ -487,6 +606,11 @@ fn days_left_text(tenths: u64, sep: Separators) -> String {
     grouped_with(whole, sep)
 }
 
+/// The copied form of a number written with a comma between groups: the same number, ungrouped.
+fn plain_number(shown: &str) -> String {
+    shown.replace(',', "")
+}
+
 fn days_cell(days: DaysLeft, sep: Separators) -> Cell {
     match days {
         DaysLeft::SoldOut => Cell {
@@ -496,7 +620,10 @@ fn days_cell(days: DaysLeft, sep: Separators) -> Cell {
             plain: String::new(),
             key: SortKey::Int(-1),
         },
-        DaysLeft::Days(days) => Cell::int(i128::from(days), days_left_text(days, sep)),
+        DaysLeft::Days(days) => Cell {
+            plain: plain_number(&days_left_text(days, Separators::CommaDot)),
+            ..Cell::int(i128::from(days), days_left_text(days, sep))
+        },
         DaysLeft::NoSalesYet => Cell {
             text: "No sales yet".to_owned(),
             lead: None,
@@ -508,8 +635,9 @@ fn days_cell(days: DaysLeft, sep: Separators) -> Cell {
 }
 
 fn sold_cell(week_units: Option<u64>, sep: Separators) -> Cell {
-    week_units.map_or_else(missing_cell, |week_units| {
-        Cell::int(i128::from(week_units), per_day_text(week_units, sep))
+    week_units.map_or_else(missing_cell, |week_units| Cell {
+        plain: plain_number(&per_day_text(week_units, Separators::CommaDot)),
+        ..Cell::int(i128::from(week_units), per_day_text(week_units, sep))
     })
 }
 
@@ -733,8 +861,25 @@ fn hover_row(
             to_buy: Some(line.row.to_buy),
         }),
         source: &source,
+        excl_freight: matches!(inputs.freight, Freight::NotCounted | Freight::Unknown(_)),
     };
     hover::show(ui, style, &hover);
+}
+
+/// Draws the Price cell and, when it has a profit receipt, shows it on hover.
+fn price_cell(ui: &mut Ui, style: &Style, data: &PageData, line: &Line) -> bool {
+    let price = own_sell_price(data, line.row.type_id);
+    let text = price.map_or_else(|| fmt::MISSING.to_owned(), |price| price.format_isk());
+    let label = RichText::new(text)
+        .font(crate::theme::text::BODY.font())
+        .color(style.text);
+    let response = ui.add(Label::new(label).selectable(false));
+    if let Some(receipt) = &line.profit {
+        response.on_hover_ui(|ui| {
+            hover::show_profit(ui, style, &line.name, receipt, &line.profit_source);
+        });
+    }
+    true
 }
 
 /// The one-entry buy-style menu of an Item cell.
@@ -820,7 +965,12 @@ pub fn show(
             return Drawn::default();
         }
     };
-    let lines = lines_from(data, &hub, inputs, &result.rows);
+    let source_name = {
+        let full = cx.session.place_label(hub.from_station, cx.sde.as_ref());
+        super::short_station(&full)
+    };
+    let now = (cx.clock)();
+    let lines = lines_from_named(data, &hub, inputs, &result.rows, &source_name, Some(now));
     let counts = filter_counts(&lines);
     let sep: Separators = numbers::style(ui.ctx()).separators;
     let initial_filter = ui
@@ -895,6 +1045,7 @@ pub fn show(
                             item_cell(ui, &style, data, &hub, inputs, line, &mut pending_style);
                             true
                         }
+                        "price" => price_cell(ui, &style, data, line),
                         "days" => {
                             if matches!(line.row.days_left, DaysLeft::SoldOut) {
                                 marks::state(ui, &style, State::SoldOut, false);
@@ -1068,7 +1219,22 @@ mod tests {
                 Vec::new()
             },
             style,
+            profit: None,
+            profit_source: String::new(),
         }
+    }
+
+    #[test]
+    fn copied_rates_and_days_are_the_numbers_on_screen() {
+        // 13,300 a week is 1,900 a day; 6 a week is 0.9 a day. The keys stay exact for sorting.
+        let sold = sold_cell(Some(13_300), Separators::DotComma);
+        assert_eq!((sold.text.as_str(), sold.plain.as_str()), ("1.900", "1900"));
+        assert_eq!(sold.key, SortKey::Int(13_300));
+        let slow = sold_cell(Some(6), Separators::DotComma);
+        assert_eq!((slow.text.as_str(), slow.plain.as_str()), ("0,9", "0.9"));
+        let days = days_cell(DaysLeft::Days(5), Separators::CommaDot);
+        assert_eq!((days.text.as_str(), days.plain.as_str()), ("0.5", "0.5"));
+        assert_eq!(days.key, SortKey::Int(5));
     }
 
     #[test]
@@ -1223,6 +1389,8 @@ mod tests {
             name: "Longer".to_owned(),
             tags: Vec::new(),
             style: BuyStyle::SellOrders,
+            profit: None,
+            profit_source: String::new(),
         };
         let shorter = Line {
             row: RestockRow {
@@ -1237,6 +1405,8 @@ mod tests {
             name: "Shorter".to_owned(),
             tags: Vec::new(),
             style: BuyStyle::SellOrders,
+            profit: None,
+            profit_source: String::new(),
         };
         assert_eq!(
             compare_lines(&shorter, &longer, SalesRate::Region),
@@ -1603,6 +1773,102 @@ mod tests {
         assert!(harness.query_by_label("Freight").is_some());
         assert!(harness.query_by_label("5,000").is_some());
         assert!(harness.query_by_label("Profit").is_none());
+    }
+
+    #[test]
+    fn a_restock_receipt_adds_up_to_a_loss_and_marks_it() {
+        use crate::markets::books::BookDetail;
+        use crate::markets::inputs::{self, Places};
+
+        let mut data = PageData::default();
+        data.stock = BTreeSet::from([34]);
+        data.books = vec![Book {
+            type_id: 34,
+            fetched_at: 0,
+            unit_volume: Volume::from_ten_thousandths(10_000),
+            sold_a_day: None,
+            source_sold_a_day: None,
+            best_bid: None,
+            history_at: None,
+            middle: None,
+            out_of_reach: None,
+            sell: vec![mop_core::trade_route::Order {
+                price: isk("100.00"),
+                units: 1_000,
+            }],
+            buy: vec![mop_core::trade_route::Order {
+                price: isk("110.00"),
+                units: 1_000,
+            }],
+            best_ask: None,
+        }];
+        data.details = BTreeMap::from([(
+            34,
+            BookDetail {
+                source_middle: None,
+                source_sold_a_week: None,
+                sold_a_week: Some(70),
+                sell: Vec::new(),
+            },
+        )]);
+        let card = mop_core::freight::RateCard {
+            per_m3: Some(isk("2.00")),
+            ..mop_core::freight::RateCard::default()
+        };
+        let freight = Freight::Card {
+            name: "Own rates".to_owned(),
+            card,
+            jumps: 0,
+        };
+        let fees = FeeSettings::default();
+        let places = Places {
+            from: "Jita".to_owned(),
+            to: "Amarr".to_owned(),
+            region: "Domain".to_owned(),
+        };
+        let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
+        let built = inputs::build(
+            &data,
+            &fees,
+            &places,
+            |type_id| names.get(&type_id).cloned().unwrap_or_default(),
+            &[],
+            &freight,
+        );
+        let restocked = restock(&built.items, &RestockSettings::default()).expect("a restock");
+        let inputs = Inputs {
+            items: &built.items,
+            names: &built.names,
+            region_name: &built.region,
+            fees: &built.fees,
+            character_id: None,
+            unknown_profit: &built.unknown_profit,
+            left_out: built.left_out,
+            freight: &built.freight,
+            values: &built.values,
+        };
+        let hub = Hub::default();
+        let lines = lines_from_named(&data, &hub, &inputs, &restocked.rows, "Jita", Some(0));
+        let line = lines.first().expect("one line");
+        assert_eq!(line.item.unit_profit, isk("-0.25"));
+        let receipt = line.profit.as_ref().expect("a profit receipt");
+        let lines: Vec<(&str, &str, bool)> = receipt
+            .lines
+            .iter()
+            .map(|line| (line.label.as_str(), line.value.as_str(), line.indent))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                ("Price", "110.00", false),
+                ("Sales tax 7.5%", "−8.25", false),
+                ("Jita sell", "−100.00", false),
+                ("Freight, Own rates", "−2.00", false),
+                ("1 m³ at 2.00", "−2.00", true),
+            ]
+        );
+        assert_eq!(receipt.total_value, "−0.25");
+        assert_eq!(receipt.total_tone, crate::kit::notes::ValueTone::Bad);
     }
 
     #[test]

@@ -3,8 +3,9 @@
 
 use egui::Ui;
 use mop_core::fees::{BrokerFee, broker_charge};
-use mop_core::money::Money;
+use mop_core::money::{Money, Rate};
 use mop_core::price_step::one_step_under;
+use mop_core::volume::Volume;
 use mop_store::FeeSettings;
 use mop_store::hub_sales::ItemSales;
 use mop_store::orders::OwnOrder;
@@ -12,7 +13,7 @@ use mop_store::orders::OwnOrder;
 use super::books::{Book, BookDetail, broker_rate};
 use super::buy_style::Style as BuyStyle;
 use super::flags::Tag;
-use crate::kit::notes::{self, Receipt};
+use crate::kit::notes::{self, Receipt, ValueTone};
 use crate::orders::rows::grouped;
 use crate::theme::Style;
 
@@ -20,6 +21,373 @@ use crate::theme::Style;
 const MISSING: &str = "Missing";
 /// The demand share line's label.
 const SHARE_LABEL: &str = "Share (7d, all trades, both sides)";
+
+/// One line of a profit receipt, already worked out by the row's builder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfitLine {
+    pub label: String,
+    pub value: String,
+    pub tone: ValueTone,
+    pub indent: bool,
+}
+
+/// The parts of one unit's profit, ready to lay out as a receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfitReceipt {
+    pub lines: Vec<ProfitLine>,
+    pub total_label: String,
+    pub total_value: String,
+    pub total_tone: ValueTone,
+}
+
+/// What freight contributes to one unit's profit receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FreightPart {
+    /// Freight is not counted.
+    NotCounted,
+    /// The player carries the cargo.
+    SelfCarried,
+    /// Freight cannot be worked out, with the reason.
+    Unknown(String),
+    /// A service or own-rate card charges the unit part.
+    Card {
+        name: String,
+        /// Unit volume, the per-m³ rate and the per-unit volume charge.
+        volume: Option<(Volume, Money, Money)>,
+        /// Collateral rate and the per-unit collateral charge.
+        collateral: Option<(Rate, Money)>,
+        /// Whether the card also has a jump, contract or minimum charge.
+        fixed_note: bool,
+    },
+}
+
+/// One unit's profit before it is turned into lines: every cost is a positive magnitude.
+pub struct ProfitInput<'a> {
+    pub price: Money,
+    pub tax_rate: Rate,
+    pub tax: Money,
+    pub broker_rate: Rate,
+    pub sale_broker: Option<Money>,
+    pub source_label: &'a str,
+    pub source_price: Money,
+    pub source_broker: Option<Money>,
+    pub freight: FreightPart,
+    pub total: Money,
+}
+
+/// The source line label: `Jita sell` or `Jita buy order`.
+pub fn source_label(source_name: &str, buy_order: bool) -> String {
+    let name = if source_name.is_empty() {
+        "Source"
+    } else {
+        source_name
+    };
+    if buy_order {
+        format!("{name} buy order")
+    } else {
+        format!("{name} sell")
+    }
+}
+
+/// The small source line: its base, then the age of the book when both times are known.
+pub fn source_text(base: &str, fetched_at: Option<i64>, now: Option<i64>) -> String {
+    let (Some(fetched_at), Some(now)) = (fetched_at, now) else {
+        return base.to_owned();
+    };
+    if fetched_at <= 0 {
+        return base.to_owned();
+    }
+    let seconds = now.saturating_sub(fetched_at).max(0);
+    let age = if seconds < 60 {
+        "just now".to_owned()
+    } else if seconds < 3_600 {
+        format!("{} min ago", seconds.checked_div(60).unwrap_or(0))
+    } else if seconds < 86_400 {
+        format!("{} h ago", seconds.checked_div(3_600).unwrap_or(0))
+    } else {
+        format!("{} d ago", seconds.checked_div(86_400).unwrap_or(0))
+    };
+    format!("{base}, {age}")
+}
+
+/// Turns one unit's profit parts into receipt lines, making the shown lines add up to the total.
+pub fn profit_receipt(input: &ProfitInput<'_>) -> ProfitReceipt {
+    let total_cents = cents(input.total);
+    let price_cents = cents(input.price);
+    let sale_broker = input.sale_broker.map(cents);
+    let source_cents = cents(input.source_price);
+    let source_broker = input.source_broker.map(cents);
+    let mut tax_cents = cents(input.tax);
+    let mut lines = Vec::new();
+    let (total_label, freight_is_counted) = match &input.freight {
+        FreightPart::Card { .. } => ("Profit/unit", true),
+        FreightPart::SelfCarried => ("Profit/unit", false),
+        FreightPart::NotCounted | FreightPart::Unknown(_) => ("Profit/unit (excl. freight)", false),
+    };
+    if !freight_is_counted {
+        // Without a counted freight line the tax line takes any cent left by the divisions.
+        let sale_broker = sale_broker.unwrap_or(0);
+        let source_broker = source_broker.unwrap_or(0);
+        tax_cents = price_cents
+            .checked_sub(sale_broker)
+            .and_then(|value| value.checked_sub(source_cents))
+            .and_then(|value| value.checked_sub(source_broker))
+            .and_then(|value| value.checked_sub(total_cents))
+            .unwrap_or(tax_cents);
+    }
+    push_cost_lines(
+        &mut lines,
+        input,
+        price_cents,
+        tax_cents,
+        sale_broker,
+        source_cents,
+        source_broker,
+    );
+    if let FreightPart::Card {
+        name,
+        volume,
+        collateral,
+        fixed_note,
+    } = &input.freight
+    {
+        let sale_broker = sale_broker.unwrap_or(0);
+        let source_broker = source_broker.unwrap_or(0);
+        let freight_cents = price_cents
+            .checked_sub(tax_cents)
+            .and_then(|value| value.checked_sub(sale_broker))
+            .and_then(|value| value.checked_sub(source_cents))
+            .and_then(|value| value.checked_sub(source_broker))
+            .and_then(|value| value.checked_sub(total_cents))
+            .unwrap_or(0);
+        push_card_freight(
+            &mut lines,
+            name,
+            volume,
+            collateral,
+            *fixed_note,
+            freight_cents,
+        );
+    } else {
+        push_unpriced_freight(&mut lines, &input.freight);
+    }
+    let total_tone = if total_cents > 0 {
+        ValueTone::Good
+    } else if total_cents < 0 {
+        ValueTone::Bad
+    } else {
+        ValueTone::Plain
+    };
+    ProfitReceipt {
+        lines,
+        total_label: total_label.to_owned(),
+        total_value: format_cents(total_cents),
+        total_tone,
+    }
+}
+
+fn push_unpriced_freight(lines: &mut Vec<ProfitLine>, freight: &FreightPart) {
+    match freight {
+        FreightPart::NotCounted => lines.push(ProfitLine {
+            label: "Freight".to_owned(),
+            value: "Not counted".to_owned(),
+            tone: ValueTone::Stale,
+            indent: false,
+        }),
+        FreightPart::SelfCarried => lines.push(ProfitLine {
+            label: "Freight, Self".to_owned(),
+            value: "0.00".to_owned(),
+            tone: ValueTone::Plain,
+            indent: false,
+        }),
+        FreightPart::Unknown(reason) => {
+            lines.push(ProfitLine {
+                label: "Freight".to_owned(),
+                value: "—".to_owned(),
+                tone: ValueTone::Plain,
+                indent: false,
+            });
+            lines.push(ProfitLine {
+                label: reason.clone(),
+                value: String::new(),
+                tone: ValueTone::Mute,
+                indent: true,
+            });
+        }
+        FreightPart::Card { .. } => {}
+    }
+}
+
+fn push_card_freight(
+    lines: &mut Vec<ProfitLine>,
+    name: &str,
+    volume: &Option<(Volume, Money, Money)>,
+    collateral: &Option<(Rate, Money)>,
+    fixed_note: bool,
+    freight_cents: i128,
+) {
+    lines.push(ProfitLine {
+        label: format!("Freight, {name}"),
+        value: format_cents(-freight_cents),
+        tone: ValueTone::Plain,
+        indent: false,
+    });
+    let mut parts: Vec<(String, i128)> = Vec::new();
+    if let Some((unit_volume, rate, charge)) = volume {
+        parts.push((
+            format!(
+                "{} m³ at {}",
+                unit_volume.to_plain(),
+                format_cents(cents(*rate))
+            ),
+            cents(*charge),
+        ));
+    }
+    if let Some((rate, charge)) = collateral {
+        parts.push((
+            format!("Collateral {}%", rate.to_percent_string()),
+            cents(*charge),
+        ));
+    }
+    let mut remaining = freight_cents;
+    let last = parts.len().saturating_sub(1);
+    for (index, (label, amount)) in parts.into_iter().enumerate() {
+        let shown = if index == last { remaining } else { amount };
+        remaining = remaining.checked_sub(shown).unwrap_or(0);
+        lines.push(ProfitLine {
+            label,
+            value: format_cents(-shown),
+            tone: ValueTone::Mute,
+            indent: true,
+        });
+    }
+    if fixed_note {
+        lines.push(ProfitLine {
+            label: "Jumps, contract and minimum: in the footer".to_owned(),
+            value: String::new(),
+            tone: ValueTone::Mute,
+            indent: true,
+        });
+    }
+}
+
+fn push_cost_lines(
+    lines: &mut Vec<ProfitLine>,
+    input: &ProfitInput<'_>,
+    price_cents: i128,
+    tax_cents: i128,
+    sale_broker: Option<i128>,
+    source_cents: i128,
+    source_broker: Option<i128>,
+) {
+    lines.push(ProfitLine {
+        label: "Price".to_owned(),
+        value: format_cents(price_cents),
+        tone: ValueTone::Plain,
+        indent: false,
+    });
+    lines.push(ProfitLine {
+        label: format!("Sales tax {}%", input.tax_rate.to_percent_string()),
+        value: format_cents(-tax_cents),
+        tone: ValueTone::Plain,
+        indent: false,
+    });
+    if let Some(broker) = sale_broker {
+        lines.push(ProfitLine {
+            label: format!("Broker fee {}%", input.broker_rate.to_percent_string()),
+            value: format_cents(-broker),
+            tone: ValueTone::Plain,
+            indent: false,
+        });
+    }
+    lines.push(ProfitLine {
+        label: input.source_label.to_owned(),
+        value: format_cents(-source_cents),
+        tone: ValueTone::Plain,
+        indent: false,
+    });
+    if let Some(broker) = source_broker {
+        lines.push(ProfitLine {
+            label: format!("Broker fee {}%", input.broker_rate.to_percent_string()),
+            value: format_cents(-broker),
+            tone: ValueTone::Plain,
+            indent: false,
+        });
+    }
+}
+
+/// Rounds an amount to whole cents, half away from zero.
+fn cents(amount: Money) -> i128 {
+    let raw = i128::from(amount.ten_thousandths());
+    let (magnitude, negative) = if raw < 0 {
+        (raw.checked_neg().unwrap_or(raw), true)
+    } else {
+        (raw, false)
+    };
+    let rounded = magnitude
+        .checked_add(50)
+        .and_then(|value| value.checked_div(100))
+        .unwrap_or(0);
+    if negative {
+        rounded.checked_neg().unwrap_or(0)
+    } else {
+        rounded
+    }
+}
+
+/// Groups whole cents with commas and two decimals, with a minus sign on a negative amount.
+fn format_cents(cents: i128) -> String {
+    let negative = cents < 0;
+    let magnitude = cents.checked_abs().unwrap_or(cents);
+    let whole = magnitude.checked_div(100).unwrap_or(0);
+    let part = magnitude.checked_rem(100).unwrap_or(0);
+    let digits = whole.to_string();
+    let len = digits.len();
+    let mut grouped = String::with_capacity(len + len / 3 + 4);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (len - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    let sign = if negative {
+        if magnitude == 0 { "" } else { "−" }
+    } else {
+        ""
+    };
+    format!("{sign}{grouped}.{part:02}")
+}
+
+/// Draws the Profit/unit receipt of one row's price, Profit/unit, ISK/m³ or Profit cell.
+pub fn show_profit(ui: &mut Ui, style: &Style, title: &str, receipt: &ProfitReceipt, source: &str) {
+    let lines: Vec<notes::DetailLine<'_>> = receipt
+        .lines
+        .iter()
+        .map(|line| notes::DetailLine {
+            label: line.label.as_str(),
+            value: line.value.as_str(),
+            tone: line.tone,
+            indent: line.indent,
+        })
+        .collect();
+    let total = notes::DetailLine {
+        label: receipt.total_label.as_str(),
+        value: receipt.total_value.as_str(),
+        tone: receipt.total_tone,
+        indent: false,
+    };
+    notes::detailed_receipt(
+        ui,
+        style,
+        &notes::DetailReceipt {
+            title,
+            subtitle: Some("Profit/unit"),
+            lines: &lines,
+            total,
+            source,
+        },
+    );
+}
 
 /// The restock part of a hover receipt: the lines the Restock row worked out, what capped the
 /// quantity, and how many units to buy.
@@ -51,6 +419,8 @@ pub struct HoverData<'a> {
     pub buy_style: BuyStyle,
     pub restock: Option<Restock<'a>>,
     pub source: &'a str,
+    /// Whether the profit lines exclude freight because it is not counted.
+    pub excl_freight: bool,
 }
 
 /// Draws the one hover receipt for a Restock or Explore row.
@@ -204,8 +574,16 @@ fn push_tags_and_restock(lines: &mut Vec<(String, String)>, data: &HoverData<'_>
 }
 
 fn push_profits_and_buys(lines: &mut Vec<(String, String)>, data: &HoverData<'_>) {
-    lines.push(("Sell now".to_owned(), money_text(data.profit_sell_now)));
-    lines.push(("List".to_owned(), money_text(data.profit_list)));
+    let suffix = if data.excl_freight {
+        " (excl. freight)"
+    } else {
+        ""
+    };
+    lines.push((
+        format!("Sell now{suffix}"),
+        money_text(data.profit_sell_now),
+    ));
+    lines.push((format!("List{suffix}"), money_text(data.profit_list)));
     let buy_now_label = if data.buy_style == BuyStyle::SellOrders {
         "Buy now (current)"
     } else {
@@ -237,7 +615,12 @@ fn total(data: &HoverData<'_>) -> (String, String) {
             } else {
                 data.profit_sell_now
             };
-            ("Profit/unit".to_owned(), money_text(profit))
+            let label = if data.excl_freight {
+                "Profit/unit (excl. freight)"
+            } else {
+                "Profit/unit"
+            };
+            (label.to_owned(), money_text(profit))
         }
     }
 }
@@ -312,6 +695,7 @@ mod tests {
         title: &'static str,
         region: &'static str,
         source: &'static str,
+        excl_freight: bool,
     }
 
     impl Fixture {
@@ -335,6 +719,7 @@ mod tests {
                 buy_style: self.buy_style,
                 restock: self.restock,
                 source: self.source,
+                excl_freight: self.excl_freight,
             }
         }
     }
@@ -383,6 +768,7 @@ mod tests {
             title: "Hobgoblin II",
             region: "Rens",
             source: "Rens sell, ESI, 4 min ago",
+            excl_freight: false,
         }
     }
 
@@ -527,5 +913,157 @@ mod tests {
                 "missing {text:?} in the receipt"
             );
         }
+    }
+
+    fn picture_input(total: Money, freight: FreightPart) -> ProfitInput<'static> {
+        ProfitInput {
+            price: isk("1,089,000.00"),
+            tax_rate: Rate::parse_percent("3.37").expect("a tax rate"),
+            tax: isk("36,699.30"),
+            broker_rate: Rate::parse_percent("1").expect("a broker rate"),
+            sale_broker: Some(isk("10,890.00")),
+            source_label: "Jita sell",
+            source_price: isk("762,300.00"),
+            source_broker: None,
+            freight,
+            total,
+        }
+    }
+
+    fn freight_part() -> FreightPart {
+        FreightPart::Card {
+            name: "Alliance courier".to_owned(),
+            volume: Some((
+                Volume::parse_decimal("5").expect("a volume"),
+                isk("300.00"),
+                isk("1,500.00"),
+            )),
+            collateral: Some((Rate::parse_percent("1").expect("a rate"), isk("7,623.00"))),
+            fixed_note: false,
+        }
+    }
+
+    fn push_cents(lines: &[ProfitLine]) -> i128 {
+        lines
+            .iter()
+            .filter(|line| !line.indent)
+            .filter_map(|line| {
+                let text = line.value.replace('−', "-").replace(',', "");
+                Money::parse_isk(&text).ok()
+            })
+            .map(|value| i128::from(value.ten_thousandths()) / 100)
+            .sum()
+    }
+
+    #[test]
+    fn the_picture_receipt_adds_up_to_its_total() {
+        let counted = profit_receipt(&picture_input(isk("269,987.70"), freight_part()));
+        assert_eq!(
+            counted
+                .lines
+                .iter()
+                .map(|line| (line.label.as_str(), line.value.as_str(), line.indent))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Price", "1,089,000.00", false),
+                ("Sales tax 3.37%", "−36,699.30", false),
+                ("Broker fee 1%", "−10,890.00", false),
+                ("Jita sell", "−762,300.00", false),
+                ("Freight, Alliance courier", "−9,123.00", false),
+                ("5 m³ at 300.00", "−1,500.00", true),
+                ("Collateral 1%", "−7,623.00", true),
+            ]
+        );
+        assert_eq!(counted.total_label, "Profit/unit");
+        assert_eq!(counted.total_value, "269,987.70");
+        assert_eq!(counted.total_tone, ValueTone::Good);
+        assert_eq!(push_cents(&counted.lines), 26_998_770);
+
+        let not_counted =
+            profit_receipt(&picture_input(isk("279,110.70"), FreightPart::NotCounted));
+        assert_eq!(not_counted.total_label, "Profit/unit (excl. freight)");
+        assert_eq!(not_counted.total_value, "279,110.70");
+        assert!(
+            not_counted
+                .lines
+                .iter()
+                .any(|line| line.label == "Freight" && line.value == "Not counted")
+        );
+        assert_eq!(push_cents(&not_counted.lines), 27_911_070);
+    }
+
+    #[test]
+    fn self_unknown_and_fixed_cards_add_their_lines() {
+        let myself = profit_receipt(&picture_input(isk("279,110.70"), FreightPart::SelfCarried));
+        assert!(
+            myself
+                .lines
+                .iter()
+                .any(|line| line.label == "Freight, Self" && line.value == "0.00")
+        );
+        let unknown = profit_receipt(&picture_input(
+            isk("279,110.70"),
+            FreightPart::Unknown("No gate route is known.".to_owned()),
+        ));
+        assert!(
+            unknown
+                .lines
+                .iter()
+                .any(|line| line.label == "Freight" && line.value == "—")
+        );
+        assert!(
+            unknown
+                .lines
+                .iter()
+                .any(|line| line.label == "No gate route is known.")
+        );
+        let mut fixed = freight_part();
+        if let FreightPart::Card { fixed_note, .. } = &mut fixed {
+            *fixed_note = true;
+        }
+        let note = profit_receipt(&picture_input(isk("269,987.70"), fixed));
+        assert!(
+            note.lines
+                .iter()
+                .any(|line| line.label == "Jumps, contract and minimum: in the footer")
+        );
+    }
+
+    #[test]
+    fn the_item_receipt_marks_its_profit_lines_when_freight_is_not_counted() {
+        let mut fixture = fixture_a();
+        fixture.excl_freight = true;
+        let (lines, total) = build(&fixture.data());
+        assert!(has(&lines, "Sell now (excl. freight)", "10.00"));
+        assert!(has(&lines, "List (excl. freight)", "12.50"));
+        assert_eq!(
+            total,
+            ("Profit/unit (excl. freight)".to_owned(), "10.00".to_owned(),)
+        );
+    }
+
+    #[test]
+    fn a_loss_is_red_and_its_lines_still_add_up() {
+        let mut input = picture_input(isk("-0.25"), freight_part());
+        input.price = isk("110.00");
+        input.tax_rate = Rate::parse_percent("7.5").expect("a rate");
+        input.tax = isk("8.25");
+        input.sale_broker = None;
+        input.source_label = "Jita sell";
+        input.source_price = isk("100.00");
+        input.freight = FreightPart::Card {
+            name: "Own rates".to_owned(),
+            volume: Some((
+                Volume::parse_decimal("1").expect("a volume"),
+                isk("2.00"),
+                isk("2.00"),
+            )),
+            collateral: None,
+            fixed_note: false,
+        };
+        let receipt = profit_receipt(&input);
+        assert_eq!(receipt.total_value, "−0.25");
+        assert_eq!(receipt.total_tone, ValueTone::Bad);
+        assert_eq!(push_cents(&receipt.lines), -25);
     }
 }

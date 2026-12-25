@@ -11,12 +11,17 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use eve_means_of_profit::markets::hub_update;
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use mop_core::freight::RateCard;
+use mop_core::money::Rate;
+use mop_core::volume::Volume;
 use mop_esi::error::EsiError;
 use mop_esi::http::{Http, HttpRequest, HttpResponse};
 use mop_market::error::MarketError;
 use mop_market::fuzzwork::{BytesHttp, BytesResponse};
+use mop_sde::RouteKind;
 use mop_store::Store;
 use mop_store::changes::OrderRow;
+use mop_store::hubs::Hauling;
 use mop_store::wallet::{JournalRow, TransactionRow};
 use rusqlite::{Connection, params};
 
@@ -568,8 +573,11 @@ fn wait_update(harness: &mut Harness<'_, App>) {
 
 /// The App on the Markets page with the fixed hub, stock and (through the fake network) prices.
 fn market_harness() -> Harness<'static, App> {
-    let env = seeded_env();
-    let mut harness = markets_harness(&env);
+    market_harness_on(&seeded_env())
+}
+
+fn market_harness_on(env: &Env) -> Harness<'static, App> {
+    let mut harness = markets_harness(env);
     loaded(&mut harness);
     rail(&mut harness, "Markets");
     let esi = EsiFake::new();
@@ -674,4 +682,90 @@ fn hover_receipt_lines_add_up_to_the_exact_to_buy_total() {
     );
     assert!(shown(&harness, "500,000"), "the receipt's exact total");
     crate::ui::picture(&mut harness, "markets-hover");
+}
+
+/// The fixed data set with a freight service on the hub's route, used by the hub.
+/// Keep the folder it returns: the app writes its database there.
+fn freight_harness() -> (Env, Harness<'static, App>) {
+    let env = seeded_env();
+    {
+        let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+            .expect("the store opens")
+            .store;
+        let route = store
+            .add_route(JITA_SYSTEM, AMARR_SYSTEM)
+            .expect("the route is saved");
+        let card = RateCard {
+            per_m3: Some(Money::parse_isk("50.00").expect("a rate")),
+            collateral: Some(Rate::parse_percent("0.5").expect("a share")),
+            minimum: Some(Money::parse_isk("1,000,000.00").expect("a minimum")),
+            max_m3: Some(Volume::parse_decimal("360000").expect("a volume")),
+            max_collateral: Some(Money::parse_isk("3,000,000,000.00").expect("a value")),
+            ..RateCard::default()
+        };
+        let service = store
+            .add_service(route, "Alliance courier", &card, RouteKind::Shortest, None)
+            .expect("the service is saved");
+        let mut hub = store
+            .hubs()
+            .expect("the hubs read")
+            .pop()
+            .expect("the saved hub");
+        hub.hauling = Hauling::Service;
+        hub.service = Some(service);
+        hub.own_rates = card;
+        store.save_hub(&hub).expect("the hub saves");
+    }
+    let harness = market_harness_on(&env);
+    (env, harness)
+}
+
+#[test]
+fn profit_hover_picture_adds_up_after_freight() {
+    let (_env, mut harness) = freight_harness();
+    // Mechanical Parts, 0.75 m³: sold at 890.00 less 7.5% tax 66.75, bought at 720.00, freight
+    // 0.75 x 50.00 = 37.50 plus 0.5% of 720.00 = 3.60: 890.00 - 66.75 - 720.00 - 41.10 = 62.15.
+    crate::ui::hover(&mut harness, "965.00");
+    for text in [
+        "Freight, Alliance courier",
+        "62.15",
+        "\u{2212}66.75",
+        "\u{2212}720.00",
+        "\u{2212}41.10",
+        "\u{2212}37.50",
+        "\u{2212}3.60",
+    ] {
+        assert!(shown(&harness, text), "the receipt shows {text}");
+    }
+    crate::ui::picture(&mut harness, "markets-freight-hover");
+}
+
+#[test]
+fn freight_menu_picture_lists_every_choice() {
+    let (_env, mut harness) = freight_harness();
+    crate::ui::click(&mut harness, "Freight Alliance courier");
+    harness.run_steps(2);
+    for text in ["Not counted", "Self", "Own rates", "Edit services"] {
+        assert!(shown(&harness, text), "the menu shows {text}");
+    }
+    crate::ui::click(&mut harness, "Own rates");
+    harness.run_steps(3);
+    assert!(shown(&harness, "ISK/m³"), "the own rates can be typed");
+    assert!(shown(&harness, "Save as service"));
+    crate::ui::picture(&mut harness, "markets-freight-menu");
+}
+
+#[test]
+fn hub_settings_picture_shows_the_service_and_its_cost() {
+    let (_env, mut harness) = freight_harness();
+    crate::ui::click(&mut harness, "Hub settings");
+    harness.run_steps(3);
+    for text in ["Hauling", "Outbid", "Undercut", "50.00 ISK/m³", "0.5%"] {
+        assert!(shown(&harness, text), "the window shows {text}");
+    }
+    crate::ui::picture(&mut harness, "markets-hub-settings");
+    crate::ui::click(&mut harness, "Own rates");
+    harness.run_steps(3);
+    assert!(shown(&harness, "Save as service"));
+    crate::ui::picture(&mut harness, "markets-hub-settings-own");
 }

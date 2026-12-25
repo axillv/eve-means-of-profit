@@ -12,6 +12,7 @@ use mop_store::hub_reads::HubRead;
 use mop_store::hub_sales::Sales;
 use mop_store::hubs::{BuyStyle, Hauling, Hub};
 use mop_store::orders::StationOrders;
+use mop_store::plans::SellMode;
 use mop_store::trade_routes::{DEFAULT_FROM_STATION, DEFAULT_TO_STATION};
 
 use crate::kit::presets::Choice;
@@ -57,6 +58,10 @@ pub struct PageData {
     pub active: PageHub,
     pub hub: Option<Hub>,
     pub hubs: Vec<Hub>,
+    /// The unsaved pair's buy style for this run; it starts on sell orders.
+    pub any_buy_style: BuyStyle,
+    /// The unsaved pair's sell style for this run; it starts selling into buy orders.
+    pub any_sell_mode: SellMode,
     /// The unsaved pair's hauling choice for this run; it starts not counted.
     pub any_hauling: Hauling,
     /// The freight service the unsaved pair picked for this run.
@@ -90,6 +95,8 @@ impl Default for PageData {
             active: PageHub::any(DEFAULT_TO_STATION),
             hub: None,
             hubs: Vec::new(),
+            any_buy_style: BuyStyle::SellOrders,
+            any_sell_mode: SellMode::BuyOrders,
             any_hauling: Hauling::NotCounted,
             any_service: None,
             any_own_rates: RateCard::default(),
@@ -586,20 +593,27 @@ mod tests {
             (true, true, true, true, Choice::Preset(1), None)
         );
         assert_eq!(data.characters, BTreeSet::from([9001, 9002]));
+        assert_eq!(data.any_buy_style, BuyStyle::SellOrders);
+        assert_eq!(data.any_sell_mode, SellMode::BuyOrders);
         assert_eq!(data.any_hauling, Hauling::NotCounted);
         assert_eq!(data.any_service, None);
         assert_eq!(data.any_own_rates, RateCard::default());
 
-        // Its hauling, service and own rates last for the run across a pair change and a load.
+        // Its buy and sell styles, hauling, service and own rates last for the run across a pair
+        // change and a load.
         let own = RateCard {
             per_m3: Some(m(1_000_000)),
             ..RateCard::default()
         };
+        data.any_buy_style = BuyStyle::BuyOrder;
+        data.any_sell_mode = SellMode::SellOrder;
         data.any_hauling = Hauling::OwnRates;
         data.any_service = Some(7);
         data.any_own_rates = own.clone();
         data.select_pair(SOURCE, DEST);
         loaded(&mut seeded, &mut data, &mut notices);
+        assert_eq!(data.any_buy_style, BuyStyle::BuyOrder);
+        assert_eq!(data.any_sell_mode, SellMode::SellOrder);
         assert_eq!(data.any_hauling, Hauling::OwnRates);
         assert_eq!(data.any_service, Some(7));
         assert_eq!(data.any_own_rates, own);

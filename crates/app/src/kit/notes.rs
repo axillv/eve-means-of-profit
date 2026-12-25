@@ -2,7 +2,8 @@
 //! line a failed load leaves above the last good data, and the hover explanation of one number.
 
 use egui::{
-    CornerRadius, Frame, Id, Margin, Rect, RichText, Sense, Ui, WidgetInfo, WidgetType, pos2, vec2,
+    Color32, CornerRadius, Frame, Id, Margin, Rect, RichText, Sense, Ui, WidgetInfo, WidgetType,
+    pos2, vec2,
 };
 
 use crate::theme::{Style, height, space, text};
@@ -94,28 +95,120 @@ pub struct Receipt<'a> {
     pub source: &'a str,
 }
 
+/// The colour one value of a detailed receipt is drawn in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueTone {
+    /// Ordinary text.
+    Plain,
+    /// Quiet supporting text.
+    Mute,
+    /// A gain.
+    Good,
+    /// A loss.
+    Bad,
+    /// A warning, such as freight not counted.
+    Stale,
+}
+
+/// One line of a detailed receipt: its label, its value, how the value is toned and whether it is
+/// an indented, muted sub-line.
+#[derive(Debug, Clone, Copy)]
+pub struct DetailLine<'a> {
+    pub label: &'a str,
+    pub value: &'a str,
+    pub tone: ValueTone,
+    pub indent: bool,
+}
+
+/// A hover receipt whose lines can be indented and can tone their values.
+#[derive(Debug, Clone, Copy)]
+pub struct DetailReceipt<'a> {
+    pub title: &'a str,
+    pub subtitle: Option<&'a str>,
+    pub lines: &'a [DetailLine<'a>],
+    pub total: DetailLine<'a>,
+    pub source: &'a str,
+}
+
 /// Draws a hover receipt: the title and subtitle, one row per line, a rule, the total row and the
 /// source. The caller shows it inside a hover, for example with `response.on_hover_ui`.
 pub fn receipt(ui: &mut Ui, style: &Style, receipt: &Receipt<'_>) {
+    let lines: Vec<DetailLine<'_>> = receipt
+        .lines
+        .iter()
+        .map(|(label, value)| DetailLine {
+            label,
+            value,
+            tone: ValueTone::Plain,
+            indent: false,
+        })
+        .collect();
+    let total = DetailLine {
+        label: receipt.total.0,
+        value: receipt.total.1,
+        tone: ValueTone::Plain,
+        indent: false,
+    };
+    detailed(
+        ui,
+        style,
+        receipt.title,
+        receipt.subtitle,
+        &lines,
+        &total,
+        receipt.source,
+        Some(RECEIPT_WIDTH),
+    );
+}
+
+/// Draws a hover receipt with indented muted lines and a tone per value.
+pub fn detailed_receipt(ui: &mut Ui, style: &Style, receipt: &DetailReceipt<'_>) {
+    detailed(
+        ui,
+        style,
+        receipt.title,
+        receipt.subtitle,
+        receipt.lines,
+        &receipt.total,
+        receipt.source,
+        None,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of one receipt: title, subtitle, lines, total, source and its width"
+)]
+fn detailed(
+    ui: &mut Ui,
+    style: &Style,
+    title_text: &str,
+    subtitle: Option<&str>,
+    lines: &[DetailLine<'_>],
+    total: &DetailLine<'_>,
+    source: &str,
+    width: Option<f32>,
+) {
     Frame::new()
         .inner_margin(margin(space::M, space::S))
         .show(ui, |ui| {
-            ui.set_min_width(RECEIPT_WIDTH);
+            let width = width.unwrap_or_else(|| content_width(ui, style, lines, total));
+            ui.set_min_width(width);
             ui.spacing_mut().item_spacing.y = 0.0;
-            title(ui, style, receipt);
+            title(ui, style, title_text, subtitle);
             ui.add_space(space::S);
-            for (label, value) in receipt.lines {
-                row(ui, style, label, value, false);
+            for line in lines {
+                row(ui, style, width, line, false);
             }
             ui.add_space(space::XS);
-            let (rule, _) = ui.allocate_exact_size(vec2(RECEIPT_WIDTH, 1.0), Sense::hover());
+            let (rule, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
             ui.painter()
                 .rect_filled(rule, CornerRadius::ZERO, style.line);
             ui.add_space(space::XS);
-            row(ui, style, receipt.total.0, receipt.total.1, true);
+            row(ui, style, width, total, true);
             ui.add_space(space::XS);
             ui.label(
-                RichText::new(receipt.source)
+                RichText::new(source)
                     .font(text::SMALL.font())
                     .color(style.mute),
             );
@@ -123,15 +216,15 @@ pub fn receipt(ui: &mut Ui, style: &Style, receipt: &Receipt<'_>) {
 }
 
 /// The title line: the title in semibold, then the subtitle in the mute colour.
-fn title(ui: &mut Ui, style: &Style, receipt: &Receipt<'_>) {
+fn title(ui: &mut Ui, style: &Style, title_text: &str, subtitle: Option<&str>) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S;
         ui.label(
-            RichText::new(receipt.title)
+            RichText::new(title_text)
                 .font(body_semibold().font())
                 .color(style.text),
         );
-        if let Some(subtitle) = receipt.subtitle {
+        if let Some(subtitle) = subtitle {
             ui.label(
                 RichText::new(subtitle)
                     .font(text::BODY.font())
@@ -141,36 +234,92 @@ fn title(ui: &mut Ui, style: &Style, receipt: &Receipt<'_>) {
     });
 }
 
-/// One `RECEIPT_ROW` tall row: its label on the left, its value against the right edge.
-fn row(ui: &mut Ui, style: &Style, label: &str, value: &str, strong: bool) {
+/// The receipt width needed so no line runs into its value.
+fn content_width(
+    ui: &mut Ui,
+    style: &Style,
+    lines: &[DetailLine<'_>],
+    total: &DetailLine<'_>,
+) -> f32 {
+    let mut width = RECEIPT_WIDTH;
+    for line in lines {
+        width = width.max(line_width(ui, style, line, false));
+    }
+    width = width.max(line_width(ui, style, total, true));
+    width
+}
+
+fn line_width(ui: &mut Ui, style: &Style, line: &DetailLine<'_>, strong: bool) -> f32 {
     let font = if strong {
         body_semibold().font()
     } else {
         text::SMALL.font()
     };
-    let label_galley = super::text_galley(ui, label, style.text, font.clone(), false);
-    let value_galley = super::text_galley(ui, value, style.text, font, false);
+    let indent = if line.indent { space::M } else { 0.0 };
+    let label = super::text_galley(ui, line.label, style.text, font.clone(), false)
+        .size()
+        .x;
+    let value = if line.value.is_empty() {
+        0.0
+    } else {
+        super::text_galley(ui, line.value, style.text, font, false)
+            .size()
+            .x
+    };
+    indent + label + value + space::L
+}
+
+/// One `RECEIPT_ROW` tall row: its label on the left, its value against the right edge.
+fn row(ui: &mut Ui, style: &Style, width: f32, line: &DetailLine<'_>, strong: bool) {
+    let font = if strong {
+        body_semibold().font()
+    } else {
+        text::SMALL.font()
+    };
+    let label_color = if line.indent { style.mute } else { style.text };
+    let value_color = if line.tone == ValueTone::Plain && line.indent {
+        style.mute
+    } else {
+        tone_color(style, line.tone)
+    };
+    let label_galley = super::text_galley(ui, line.label, label_color, font.clone(), false);
+    let value_galley = super::text_galley(ui, line.value, value_color, font, false);
     let label_size = label_galley.size();
     let value_size = value_galley.size();
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(RECEIPT_WIDTH, height::RECEIPT_ROW), Sense::hover());
-    let label_rect = Rect::from_min_size(rect.min, vec2(label_size.x, rect.height()));
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height::RECEIPT_ROW), Sense::hover());
+    let indent = if line.indent { space::M } else { 0.0 };
+    let label_rect = Rect::from_min_size(
+        pos2(rect.min.x + indent, rect.min.y),
+        vec2(label_size.x, rect.height()),
+    );
     let value_rect = Rect::from_min_size(
         pos2(rect.max.x - value_size.x, rect.min.y),
         vec2(value_size.x, rect.height()),
     );
     ui.painter().galley(
-        pos2(rect.left(), rect.center().y - label_size.y / 2.0),
+        pos2(label_rect.left(), rect.center().y - label_size.y / 2.0),
         label_galley,
-        style.text,
+        label_color,
     );
     ui.painter().galley(
         pos2(value_rect.left(), rect.center().y - value_size.y / 2.0),
         value_galley,
-        style.text,
+        value_color,
     );
-    name(ui, label_rect, response.id, label);
-    name(ui, value_rect, response.id, value);
+    name(ui, label_rect, response.id, line.label);
+    if !line.value.is_empty() {
+        name(ui, value_rect, response.id, line.value);
+    }
+}
+
+fn tone_color(style: &Style, tone: ValueTone) -> Color32 {
+    match tone {
+        ValueTone::Plain => style.text,
+        ValueTone::Mute => style.mute,
+        ValueTone::Good => style.pos,
+        ValueTone::Bad => style.neg,
+        ValueTone::Stale => style.stale,
+    }
 }
 
 /// Gives one part of a row its accessible name, so a test can find it and its rect.
@@ -321,5 +470,47 @@ mod tests {
         assert!(values[0].max.x - title.left() >= 260.0);
         let total = harness.get_by_label("262").rect();
         assert!((total.max.x - values[0].max.x).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_detailed_receipt_indents_sub_lines_and_tones_its_total() {
+        let style = Style::eve_dense();
+        let lines = Box::leak(Box::new([
+            DetailLine {
+                label: "Freight, Alliance courier",
+                value: "−9,123.00",
+                tone: ValueTone::Plain,
+                indent: false,
+            },
+            DetailLine {
+                label: "5 m³ at 300.00",
+                value: "−1,500.00",
+                tone: ValueTone::Mute,
+                indent: true,
+            },
+        ]));
+        let receipt = DetailReceipt {
+            title: "Hobgoblin II",
+            subtitle: Some("Profit/unit"),
+            lines,
+            total: DetailLine {
+                label: "Profit/unit",
+                value: "269,987.70",
+                tone: ValueTone::Good,
+                indent: false,
+            },
+            source: "Jita sell, ESI, 4 min ago",
+        };
+        let mut detailed = harness(move |ui| {
+            detailed_receipt(ui, &style, &receipt);
+        });
+        detailed.run_steps(2);
+        let parent = detailed.get_by_label("Freight, Alliance courier").rect();
+        let child = detailed.get_by_label("5 m³ at 300.00").rect();
+        assert!((child.left() - parent.left() - space::M).abs() < 0.5);
+        let value = detailed.get_by_label("−1,500.00").rect();
+        let parent_value = detailed.get_by_label("−9,123.00").rect();
+        assert!((value.max.x - parent_value.max.x).abs() < 0.5);
+        assert!(detailed.query_by_label("269,987.70").is_some());
     }
 }

@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use egui::{Context, Id, Ui};
 use mop_esi::characters::Login;
 use mop_store::FeeSettings;
-use mop_store::hubs::{BuyStyle, Hub};
+use mop_store::hubs::{BuyStyle, Hub, PriceMode};
 use mop_store::plans::SellMode;
 use mop_store::trade_routes::{DEFAULT_FROM_STATION, DEFAULT_TO_STATION};
 
 use crate::Shared;
 use crate::build::state::type_name;
 use crate::kit::cards::{Setup, setup_card, table_card};
+use crate::kit::controls::{self, ChipState};
 use crate::kit::frame::{self, Header};
 use crate::kit::notes;
 use crate::kit::presets::{Choice, PresetEvent, Presets, preset_chip};
@@ -896,6 +897,14 @@ fn draw_pair_setup(
     let from_text = page.inputs.from.clone();
     let to_text = page.inputs.to.clone();
     let name = format!("{from_text} → {to_text}");
+    let buy = match page.data.any_buy_style {
+        BuyStyle::SellOrders => "Sell orders",
+        BuyStyle::BuyOrder => "Buy orders",
+    };
+    let sell = match page.data.any_sell_mode {
+        SellMode::BuyOrders => "Buy orders",
+        SellMode::SellOrder => "List sell orders",
+    };
     let mut budget = page.data.settings.budget.clone();
     let mut cargo = page.data.settings.cargo.clone();
     budget.chosen = page
@@ -907,6 +916,8 @@ fn draw_pair_setup(
     let old_cargo = cargo.chosen;
     let mut from_pick = None;
     let mut to_pick = None;
+    let mut buy_clicked = false;
+    let mut sell_clicked = false;
     let mut budget_event = PresetEvent::None;
     let mut cargo_event = PresetEvent::None;
     let mut freight_change = None;
@@ -938,11 +949,29 @@ fn draw_pair_setup(
             if let Some((id, _)) = place_chip(ui, cx, "To", &to_text, &mut page.to_search) {
                 to_pick = Some(id);
             }
+            if controls::chip(ui, &style, "Buy", buy, ChipState::Plain).clicked() {
+                buy_clicked = true;
+            }
+            if controls::chip(ui, &style, "Sell", sell, ChipState::Plain).clicked() {
+                sell_clicked = true;
+            }
             budget_event = preset_chip(ui, &style, "Budget", &mut budget);
             cargo_event = preset_chip(ui, &style, "Cargo", &mut cargo);
             freight_change = freight_chip::show(ui, cx, &mut page.freight_menu, &freight_view);
         },
     );
+    if buy_clicked {
+        page.data.any_buy_style = match page.data.any_buy_style {
+            BuyStyle::SellOrders => BuyStyle::BuyOrder,
+            BuyStyle::BuyOrder => BuyStyle::SellOrders,
+        };
+    }
+    if sell_clicked {
+        page.data.any_sell_mode = match page.data.any_sell_mode {
+            SellMode::BuyOrders => SellMode::SellOrder,
+            SellMode::SellOrder => SellMode::BuyOrders,
+        };
+    }
     if let Some(choice) = freight_change {
         page.data.any_hauling = choice.hauling;
         page.data.any_service = choice.service;
@@ -955,6 +984,12 @@ fn draw_pair_setup(
             name: String::new(),
             from_station,
             to_station,
+            buy_style: page.data.any_buy_style,
+            sell_style: page.data.any_sell_mode,
+            price_mode: match page.data.any_sell_mode {
+                SellMode::BuyOrders => PriceMode::SellNow,
+                SellMode::SellOrder => PriceMode::List,
+            },
             cargo: page.inputs.cargo,
             budget: page.inputs.budget,
             hauling: page.data.any_hauling,
@@ -1405,6 +1440,60 @@ mod tests {
                 .expect("destination book");
         }
         write_saved_route(shared, items, fetched_at, Some(fetched_at - 60));
+    }
+
+    fn isk(text: &str) -> Money {
+        Money::parse_isk(text).expect("an ISK amount")
+    }
+
+    /// Seeds Any pair with one item whose source has a buy order at 4.60 under its 4.00 sell
+    /// order, whose destination buys at 6.00 and lists at 7.00, and whose history sells 1,000 a
+    /// day at both ends.
+    fn seed_pair_with_source_bid(shared: &mut Shared) {
+        let fetched_at = 30 * 86_400;
+        shared.clock = Box::new(move || fetched_at);
+        seed_books(shared, &[TRITANIUM], fetched_at);
+        let price = isk("5.00");
+        let rows: Vec<_> = (1..=30)
+            .map(|day| {
+                (
+                    TRITANIUM,
+                    mop_market::history::HistoryDay {
+                        day: fetched_at / 86_400 - day,
+                        average: price,
+                        highest: price,
+                        lowest: price,
+                        volume: 1_000,
+                        orders: 1,
+                    },
+                )
+            })
+            .collect();
+        shared
+            .store
+            .add_day_history(FORGE, &rows)
+            .expect("source history");
+        shared
+            .store
+            .add_day_history(DOMAIN, &rows)
+            .expect("destination history");
+        let source = vec![
+            market_order(1_034, TRITANIUM, JITA, JITA_SYSTEM, false, "4.00", 1_000),
+            market_order(4_034, TRITANIUM, JITA, JITA_SYSTEM, true, "4.60", 100_000),
+        ];
+        shared
+            .store
+            .save_order_book(FORGE, TRITANIUM, fetched_at, &source)
+            .expect("source book with a bid");
+        let destination = vec![
+            market_order(2_034, TRITANIUM, AMARR, AMARR_SYSTEM, true, "6.00", 1_000),
+            market_order(3_034, TRITANIUM, AMARR, AMARR_SYSTEM, false, "7.00", 1_000),
+        ];
+        shared
+            .store
+            .save_order_book(DOMAIN, TRITANIUM, fetched_at, &destination)
+            .expect("destination book");
+        write_saved_route(shared, &[TRITANIUM], fetched_at, Some(fetched_at - 60));
     }
 
     /// Loads the saved route's books into a fresh page data with the given file publish time.
@@ -1873,6 +1962,174 @@ mod tests {
                 .expect("the stock item's profit")
         });
         assert_ne!(before, after);
+    }
+
+    #[test]
+    fn buy_chip_prices_the_pair_from_a_buy_order_with_the_broker_fee() {
+        let env = env();
+        let mut shared = shared(&env);
+        seed_pair_with_source_bid(&mut shared);
+        let mut harness = harness(shared);
+        assert!(harness.query_by_label("Buy Sell orders").is_some());
+        assert!(harness.query_by_label("Sell Buy orders").is_some());
+        // Buying from sell orders: 1,000 at 4.00 costs 4,000; selling at 6.00 gives 6,000,
+        // less 7.5% sales tax of 450, is 5,550; the run profit is 1,550.
+        with_page(&harness.ctx, |page| {
+            assert_eq!(page.shown_rows.len(), 1);
+            let row = &page.shown_rows[0];
+            assert_eq!(
+                (row.units, row.cost, row.profit),
+                (1_000, isk("4,000.00"), isk("1,550.00"))
+            );
+        });
+
+        harness.get_by_label("Buy Sell orders").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Buy Buy orders").is_some());
+        // With a buy order: bid 4.61, one step over the 4.60 best bid, for 1,000 units.
+        // 4.61 * 1,000 = 4,610; the 3% broker fee is 138.30; the cost is 4,748.30.
+        // Selling at 6.00 gives 6,000 less 450 tax = 5,550; profit is 801.70.
+        with_page(&harness.ctx, |page| {
+            assert_eq!(page.data.any_buy_style, BuyStyle::BuyOrder);
+            assert_eq!(page.shown_rows.len(), 1);
+            let row = &page.shown_rows[0];
+            assert_eq!(row.order_price, Some(isk("4.61")));
+            assert_eq!(
+                (row.units, row.cost, row.profit),
+                (1_000, isk("4,748.30"), isk("801.70"))
+            );
+        });
+    }
+
+    #[test]
+    fn the_sell_chip_and_the_price_chips_change_each_other() {
+        let env = env();
+        let mut shared = shared(&env);
+        seed_pair_with_source_bid(&mut shared);
+        let mut harness = harness(shared);
+        assert!(harness.query_by_label("Sell Buy orders").is_some());
+        assert!(harness.query_by_label("Amarr VIII buy orders").is_some());
+        assert!(harness.query_by_label("Sell List sell orders").is_none());
+
+        harness.get_by_label("Sell Buy orders").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Sell List sell orders").is_some());
+        assert!(harness.query_by_label("Amarr VIII list").is_some());
+        assert!(harness.query_by_label("Amarr VIII buy orders").is_none());
+        // List sell orders at 7.00: one step under is 6.99; 6,990 less 524.25 sales tax and
+        // 209.70 broker fee is 6,256.05; less the 4,000 cost is 2,256.05.
+        with_page(&harness.ctx, |page| {
+            assert_eq!(page.data.any_sell_mode, SellMode::SellOrder);
+            assert_eq!(page.shown_rows.len(), 1);
+            assert_eq!(page.shown_rows[0].profit, isk("2,256.05"));
+        });
+
+        harness.get_by_label("Price Sell now").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Sell Buy orders").is_some());
+        assert!(harness.query_by_label("Amarr VIII buy orders").is_some());
+        with_page(&harness.ctx, |page| {
+            assert_eq!(page.data.any_sell_mode, SellMode::BuyOrders);
+            assert_eq!(page.shown_rows[0].profit, isk("1,550.00"));
+        });
+
+        harness.get_by_label("Price List").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Sell List sell orders").is_some());
+        assert!(harness.query_by_label("Amarr VIII list").is_some());
+        with_page(&harness.ctx, |page| {
+            assert_eq!(page.data.any_sell_mode, SellMode::SellOrder);
+        });
+
+        harness.get_by_label("Sell List sell orders").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Sell Buy orders").is_some());
+        assert!(harness.query_by_label("Amarr VIII buy orders").is_some());
+        with_page(&harness.ctx, |page| {
+            assert_eq!(page.data.any_sell_mode, SellMode::BuyOrders);
+        });
+    }
+
+    #[test]
+    fn save_as_hub_keeps_the_pair_buy_and_sell_choices() {
+        let env = env();
+        let mut harness = harness(shared(&env));
+        harness.get_by_label("Buy Sell orders").click();
+        harness.run_steps(2);
+        harness.get_by_label("Sell Buy orders").click();
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Buy Buy orders").is_some());
+        assert!(harness.query_by_label("Sell List sell orders").is_some());
+
+        click_button(&mut harness, "Save as hub");
+        type_into(&mut harness, "Name", 0, "Mine");
+        click_button(&mut harness, "Save");
+        harness.run_steps(2);
+        let stored = harness.state_mut().shared.store.hubs().expect("hubs read");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].buy_style, BuyStyle::BuyOrder);
+        assert_eq!(stored[0].sell_style, SellMode::SellOrder);
+        assert_eq!(stored[0].price_mode, PriceMode::List);
+        assert!(harness.query_by_label("Buy Buy orders").is_some());
+        assert!(harness.query_by_label("Sell List sell orders").is_some());
+
+        click_button(&mut harness, "Any pair");
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Buy Buy orders").is_some());
+        assert!(harness.query_by_label("Sell List sell orders").is_some());
+    }
+
+    #[test]
+    fn the_seven_pair_chips_fit_on_one_row_at_1280_wide() {
+        let env = env();
+        let mut shared = shared(&env);
+        seed_pair_with_source_bid(&mut shared);
+        let mut harness = harness(shared);
+        harness.get_by_label("Buy Sell orders").click();
+        harness.run_steps(2);
+        harness.get_by_label("Sell Buy orders").click();
+        harness.run_steps(2);
+        let labels = [
+            "From Jita 4-4",
+            "To Amarr VIII",
+            "Buy Buy orders",
+            "Sell List sell orders",
+            "Budget None",
+            "Cargo 62,500 m³",
+            "Freight Not counted",
+        ];
+        let rects: Vec<egui::Rect> = labels
+            .iter()
+            .map(|label| {
+                harness
+                    .query_by_label(label)
+                    .unwrap_or_else(|| panic!("no chip {label}"))
+                    .rect()
+            })
+            .collect();
+        let page = harness.ctx.content_rect();
+        for (label, rect) in labels.iter().zip(&rects) {
+            assert!(
+                rect.left() >= page.left() && rect.right() <= page.right(),
+                "{label} at {rect:?} lies outside the page {page:?}"
+            );
+        }
+        for (pair, names) in rects.windows(2).zip(labels.windows(2)) {
+            assert!(
+                pair[0].right() <= pair[1].left(),
+                "{} overlaps {}: {:?} and {:?}",
+                names[0],
+                names[1],
+                pair[0],
+                pair[1]
+            );
+            assert!(
+                (pair[0].top() - pair[1].top()).abs() < 0.01,
+                "{} and {} wrapped onto two rows",
+                names[0],
+                names[1]
+            );
+        }
     }
 
     #[test]
