@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use mop_store::{Store, StoreError};
+    use mop_store::{Store, StoreError, copy_database};
     use rusqlite::types::{FromSql, Value};
     use rusqlite::{Connection, params};
     use std::path::{Path, PathBuf};
@@ -1056,6 +1056,119 @@ CREATE TABLE change_list (
 CREATE INDEX change_list_by_character_time ON change_list (character_id, at);
 CREATE INDEX change_list_by_kind_id_time ON change_list (kind, entity_id, at);
 "#;
+
+    fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        PathBuf::from(sidecar)
+    }
+
+    fn committed_value(id: i64) -> String {
+        format!("c-{id:05}-{}", "x".repeat(96))
+    }
+
+    /// Writes 5000 committed rows, starts a save that changes them all, and copies the database
+    /// and its hot journal aside while the save is still open.
+    fn crashed_pair(source: &Path, live: &Path) {
+        let conn = Connection::open(source).expect("source opens");
+        conn.pragma_update(None, "application_id", 0x4D4F_5002)
+            .expect("application id");
+        conn.execute_batch("CREATE TABLE rows (id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
+            .expect("table");
+        conn.execute_batch("BEGIN").expect("begin insert");
+        {
+            let mut insert = conn
+                .prepare("INSERT INTO rows (id, value) VALUES (?1, ?2)")
+                .expect("insert prepares");
+            for id in 1..=5000 {
+                insert
+                    .execute(params![id, committed_value(id)])
+                    .expect("row");
+            }
+        }
+        conn.execute_batch("COMMIT").expect("commit");
+        conn.pragma_update(None, "cache_size", 5)
+            .expect("small cache");
+        conn.execute_batch("BEGIN").expect("begin save");
+        conn.execute("UPDATE rows SET value = 'u' || substr(value, 2)", [])
+            .expect("update");
+        let journal = sidecar_path(source, "-journal");
+        assert!(
+            std::fs::metadata(&journal).is_ok_and(|meta| meta.len() > 0),
+            "the hot journal reached the disk"
+        );
+        std::fs::copy(source, live).expect("database copied");
+        std::fs::copy(&journal, sidecar_path(live, "-journal")).expect("journal copied");
+        conn.execute_batch("ROLLBACK").expect("rollback");
+    }
+
+    #[test]
+    fn copy_database_restores_a_crashed_pair_and_keeps_its_application_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.sqlite");
+        let crashed = dir.path().join("crashed.sqlite");
+        crashed_pair(&source, &crashed);
+        let copy = dir.path().join("copy.sqlite");
+
+        copy_database(&crashed, &copy).expect("copy");
+
+        let conn = Connection::open(&copy).expect("copy opens");
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity check");
+        assert_eq!(integrity, "ok");
+        let application_id: i32 = conn
+            .query_row("PRAGMA application_id", [], |row| row.get(0))
+            .expect("application id");
+        assert_eq!(application_id, 0x4D4F_5002);
+        let mut stmt = conn
+            .prepare("SELECT id, value FROM rows ORDER BY id")
+            .expect("rows select");
+        let rows: Vec<(i64, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("rows query")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("rows");
+        assert_eq!(rows.len(), 5000);
+        for (id, value) in rows {
+            assert_eq!(value, committed_value(id));
+        }
+    }
+
+    #[test]
+    fn copy_database_does_not_create_a_missing_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing.sqlite");
+        let copy = dir.path().join("copy.sqlite");
+
+        assert!(
+            copy_database(&missing, &copy).is_err(),
+            "a missing source must fail"
+        );
+
+        assert!(!missing.exists());
+        assert!(!copy.exists());
+        assert!(!sidecar_path(&copy, ".tmp").exists());
+    }
+
+    #[test]
+    fn a_failing_copy_leaves_an_older_destination_as_it_was() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.sqlite");
+        drop(Store::open(&source, 1_000).expect("open"));
+        let copy = dir.path().join("copy.sqlite");
+        std::fs::write(&copy, b"older copy").expect("old copy");
+        let temporary = sidecar_path(&copy, ".tmp");
+        std::fs::create_dir(&temporary).expect("obstacle folder");
+
+        assert!(
+            copy_database(&source, &copy).is_err(),
+            "a failing copy must fail"
+        );
+
+        assert_eq!(std::fs::read(&copy).expect("old copy"), b"older copy");
+        assert!(temporary.is_dir(), "the obstacle folder is left alone");
+    }
 
     #[test]
     fn a_new_file_stores_the_frozen_step_one_layout_text() {

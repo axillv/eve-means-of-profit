@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use mop_core::industry::TypeId;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 
 use crate::error::{Result, StoreError};
 
@@ -605,6 +607,53 @@ impl Store {
     }
 }
 
+/// Copies the database at `from` to `to`, including a save the old version did not finish: the
+/// copy is made through SQLite into a temporary file beside `to`, synced, then renamed over `to`.
+/// A failure removes the temporary file and leaves an older `to` as it was. A missing `from` is
+/// never created.
+pub fn copy_database(from: &Path, to: &Path) -> Result<()> {
+    let temporary = temporary_beside(to);
+    let result = copy_database_to(from, to, &temporary);
+    if result.is_err() {
+        discard_temporary(&temporary);
+    }
+    result
+}
+
+fn copy_database_to(from: &Path, to: &Path, temporary: &Path) -> Result<()> {
+    match std::fs::remove_file(temporary) {
+        Ok(()) => {}
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => return Err(io_error(temporary, source)),
+    }
+    let conn = Connection::open_with_flags(
+        from,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    let destination = temporary.to_string_lossy();
+    conn.execute("VACUUM INTO ?1", params![destination.as_ref()])?;
+    drop(conn);
+    OpenOptions::new()
+        .write(true)
+        .open(temporary)
+        .map_err(|source| io_error(temporary, source))?
+        .sync_all()
+        .map_err(|source| io_error(temporary, source))?;
+    std::fs::rename(temporary, to).map_err(|source| io_error(to, source))?;
+    Ok(())
+}
+
+fn temporary_beside(path: &Path) -> PathBuf {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    PathBuf::from(temporary)
+}
+
+fn discard_temporary(path: &Path) {
+    drop(std::fs::remove_file(path));
+}
+
 /// How many kept backups of the user database stay in `backups/`.
 pub const KEPT_BACKUPS: usize = 3;
 
@@ -717,7 +766,7 @@ fn open_with(path: &Path, now: i64, steps: &[Step]) -> Result<OpenedStore> {
     }
     if (step as usize) < steps.len() {
         drop(store);
-        return upgrade(path, step, now, steps);
+        return upgrade(path, now, steps, step);
     }
     Ok(OpenedStore {
         store,
@@ -725,14 +774,35 @@ fn open_with(path: &Path, now: i64, steps: &[Step]) -> Result<OpenedStore> {
     })
 }
 
-/// Copies the closed file to `backups/`, then runs the steps after `step` in one transaction. A
-/// failing step rolls the transaction back, so the file stays at its earlier step, and the backup
-/// stays.
-fn upgrade(path: &Path, step: u32, now: i64, steps: &[Step]) -> Result<OpenedStore> {
-    let done = usize::try_from(step).map_err(|_e| StoreError::TooLarge)?;
-    keep_backup(path, step, now)?;
+/// Copies the closed file to `backups/`, then runs the steps after the file's step in one
+/// transaction. The backup is taken from `read_step`, the step [`open_with`] read, before this
+/// connection is opened: on macOS and Linux closing any handle to the database file drops every
+/// lock this process holds on it, so no file handle on the database may be opened and closed by std
+/// while the transaction is open. The step is read again once the write transaction is held, so a
+/// second upgrade running at the same time finds the work already done and runs only what is left;
+/// that second upgrade may leave one more backup. A file that became newer than this program is
+/// refused without writing anything to it. A failing step rolls the transaction back, so the file
+/// stays at its earlier step, and the backup stays.
+fn upgrade(path: &Path, now: i64, steps: &[Step], read_step: u32) -> Result<OpenedStore> {
+    let total = u32::try_from(steps.len()).map_err(|_e| StoreError::TooLarge)?;
+    keep_backup(path, read_step, now)?;
     let mut conn = open_connection(path)?;
     let tx = conn.transaction()?;
+    let Some(current) = step_of(&tx)? else {
+        return Err(StoreError::TooLarge);
+    };
+    if current > total {
+        tx.rollback()?;
+        return Err(StoreError::NewerVersion);
+    }
+    if current == total {
+        tx.rollback()?;
+        return Ok(OpenedStore {
+            store: Store { conn },
+            started_fresh: None,
+        });
+    }
+    let done = usize::try_from(current).map_err(|_e| StoreError::TooLarge)?;
     let later = steps.get(done..).ok_or(StoreError::TooLarge)?;
     for step in later {
         tx.execute_batch(step.sql)?;
@@ -740,10 +810,7 @@ fn upgrade(path: &Path, step: u32, now: i64, steps: &[Step]) -> Result<OpenedSto
             after(&tx)?;
         }
     }
-    set_step(
-        &tx,
-        u32::try_from(steps.len()).map_err(|_e| StoreError::TooLarge)?,
-    )?;
+    set_step(&tx, total)?;
     tx.commit()?;
     Ok(OpenedStore {
         store: Store { conn },
@@ -1030,7 +1097,7 @@ mod tests {
 
     use std::sync::mpsc;
     use std::thread;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn a_metadata_error_that_is_not_not_found_is_refused() {
@@ -1446,5 +1513,158 @@ mod tests {
         assert_eq!(application_id(&path), 0x4D4F_5001);
         assert_eq!(extra_tables(&path), 0);
         assert!(dir.path().join("backups/user-step-1-2000.sqlite").exists());
+    }
+
+    static UPGRADE_STARTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static UPGRADE_RELEASE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the step's after hook must return the migration result type"
+    )]
+    fn hold_upgrade_after(_conn: &Connection) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        UPGRADE_STARTED.store(true, Ordering::SeqCst);
+        while !UPGRADE_RELEASE.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_rereads_the_step_inside_the_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eve.db");
+        let steps = [
+            Step {
+                sql: LAYOUT,
+                after: None,
+            },
+            Step {
+                sql: "CREATE TABLE extra (x INTEGER);",
+                after: None,
+            },
+            Step {
+                sql: "INSERT INTO extra (x) VALUES (7);",
+                after: None,
+            },
+        ];
+        drop(open_with(&path, 1_000, &steps[..2]).unwrap());
+
+        // A second connection that read step 2 runs only step 3, and its backup names step 2.
+        drop(open_with(&path, 2_000, &steps).unwrap());
+        let count: i64 = open_connection(&path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM extra", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(application_id(&path), 0x4D4F_5003);
+        assert!(dir.path().join("backups/user-step-2-2000.sqlite").exists());
+
+        // A connection that already read the old step and only now holds the transaction finds
+        // the file at the last step: nothing runs, and the backup names the step it read.
+        drop(upgrade(&path, 3_000, &steps, 2).unwrap());
+        let count: i64 = open_connection(&path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM extra", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(dir.path().join("backups/user-step-2-3000.sqlite").exists());
+        assert!(!dir.path().join("backups/user-step-3-3000.sqlite").exists());
+
+        // A file that became newer than this program in the meantime is refused, untouched.
+        let newer = dir.path().join("newer.db");
+        drop(open_with(&newer, 1_000, &steps).unwrap());
+        let before = std::fs::read(&newer).unwrap();
+        let err = upgrade(&newer, 1_000, &steps[..2], 1).expect_err("must refuse a newer step");
+        assert!(matches!(err, StoreError::NewerVersion), "{err}");
+        assert_eq!(std::fs::read(&newer).unwrap(), before);
+        assert!(!dir.path().join("backups/user-step-3-1000.sqlite").exists());
+    }
+
+    #[test]
+    fn two_connections_that_both_read_the_old_step_upgrade_once() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eve.db");
+        let first = [Step {
+            sql: LAYOUT,
+            after: None,
+        }];
+        drop(open_with(&path, 1_000, &first).unwrap());
+        let steps = [
+            Step {
+                sql: LAYOUT,
+                after: None,
+            },
+            Step {
+                sql: "CREATE TABLE extra (x INTEGER); INSERT INTO extra (x) VALUES (7);",
+                after: Some(hold_upgrade_after),
+            },
+        ];
+        UPGRADE_STARTED.store(false, Ordering::SeqCst);
+        UPGRADE_RELEASE.store(false, Ordering::SeqCst);
+        let first_path = path.clone();
+        let first_thread = thread::spawn(move || open_with(&first_path, 2_000, &steps));
+        while !UPGRADE_STARTED.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let second_path = path.clone();
+        let second_thread = thread::spawn(move || {
+            let steps = [
+                Step {
+                    sql: LAYOUT,
+                    after: None,
+                },
+                Step {
+                    sql: "CREATE TABLE extra (x INTEGER); INSERT INTO extra (x) VALUES (7);",
+                    after: Some(hold_upgrade_after),
+                },
+            ];
+            open_with(&second_path, 3_000, &steps)
+        });
+        thread::sleep(Duration::from_millis(300));
+        UPGRADE_RELEASE.store(true, Ordering::SeqCst);
+        let first_opened = first_thread
+            .join()
+            .unwrap()
+            .expect("the first upgrade succeeds");
+        let second_opened = second_thread
+            .join()
+            .unwrap()
+            .expect("the second upgrade succeeds");
+        drop(first_opened);
+        drop(second_opened);
+
+        assert_eq!(extra_tables(&path), 1);
+        let count: i64 = open_connection(&path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM extra", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(application_id(&path), 0x4D4F_5002);
+        let mut backups: Vec<PathBuf> = std::fs::read_dir(dir.path().join("backups"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        backups.sort();
+        let names: Vec<String> = backups
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["user-step-1-2000.sqlite", "user-step-1-3000.sqlite"].map(str::to_owned),
+            "the second upgrade may keep one more backup"
+        );
+        for backup in &backups {
+            let conn = open_connection(backup).unwrap();
+            let integrity: String = conn
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok", "{}", backup.display());
+        }
     }
 }
