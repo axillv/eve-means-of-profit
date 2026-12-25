@@ -207,6 +207,18 @@ mod gates {
                 return Some(format!("{name} may fail and still count as passed"));
             }
         }
+        for only_here in [
+            "gh release create",
+            "contents: write",
+            "secrets.MINISIGN_SECRET_KEY",
+        ] {
+            if !publish.contains(only_here) || release.matches(only_here).count() != 1 {
+                return Some(format!("{only_here} is not in the publish job alone"));
+            }
+        }
+        if release.contains("write-all") {
+            return Some("every job may publish".to_owned());
+        }
         if setting(&publish, "if").is_some() {
             return Some("publish has a condition, so it can run after a failure".to_owned());
         }
@@ -249,6 +261,21 @@ mod gates {
                 checks,
                 "uses: ./.github/workflows/other.yml",
                 "system-checks does not run checks.yml",
+            ),
+            (
+                "  publish:\n",
+                "  early:\n    needs: [check, linux]\n    steps:\n      - run: gh release create \"v1\"\n\n  publish:\n",
+                "gh release create is not in the publish job alone",
+            ),
+            (
+                "  publish:\n",
+                "  early:\n    permissions:\n      contents: write\n\n  publish:\n",
+                "contents: write is not in the publish job alone",
+            ),
+            (
+                "\njobs:\n",
+                "\npermissions: write-all\n\njobs:\n",
+                "every job may publish",
             ),
             (
                 "  system-checks:\n",
