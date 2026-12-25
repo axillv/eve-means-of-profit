@@ -291,7 +291,7 @@ mod tests {
         let mut harness = Harness::builder()
             .with_size(vec2(1280.0, 800.0))
             .build_eframe(move |cc| {
-                let mut app = App::new(&cc.egui_ctx, config).expect("the app starts");
+                let mut app = crate::ui::start_on_today(&cc.egui_ctx, config);
                 wait_for_worker(app.shared_mut());
                 app
             });

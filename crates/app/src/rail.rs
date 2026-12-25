@@ -115,6 +115,36 @@ impl Page {
         }
     }
 
+    /// The name the page is saved under. It must not change: a saved name outlives an update.
+    pub(crate) fn saved_name(self) -> &'static str {
+        match self {
+            Self::Today => "today",
+            Self::Markets => "markets",
+            Self::WhatToBuild => "what-to-build",
+            Self::Build => "build",
+            Self::Stockpiles => "stockpiles",
+            Self::Assets => "assets",
+            Self::NetWorth => "net-worth",
+            Self::Orders => "orders",
+            Self::Jobs => "jobs",
+            Self::Characters => "characters",
+            Self::Setup => "settings",
+        }
+    }
+
+    /// The page a start opens on, given the name the last run saved. Markets when none was saved,
+    /// or when the name is unknown or its page has no entry on the rail.
+    pub(crate) fn at_start(saved: Option<&str>) -> Self {
+        groups()
+            .iter()
+            .copied()
+            .flatten()
+            .chain(bottom())
+            .copied()
+            .find(|page| Some(page.saved_name()) == saved)
+            .unwrap_or(Self::Markets)
+    }
+
     /// The icon that sits before the label.
     pub(crate) fn icon(self) -> &'static str {
         match self {
@@ -392,6 +422,20 @@ mod tests {
             .flat_map(|group| group.iter().copied())
             .chain(bottom().iter().copied())
             .collect()
+    }
+
+    #[test]
+    fn a_start_opens_only_on_a_page_the_rail_shows() {
+        for page in Page::ALL {
+            let opened = if HIDDEN.contains(&page) {
+                Page::Markets
+            } else {
+                page
+            };
+            assert_eq!(Page::at_start(Some(page.saved_name())), opened);
+        }
+        assert_eq!(Page::at_start(None), Page::Markets);
+        assert_eq!(Page::at_start(Some("no such page")), Page::Markets);
     }
 
     /// The pages the rail hides.

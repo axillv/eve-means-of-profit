@@ -448,6 +448,11 @@ fn window_geometry(ctx: &Context) -> WindowGeometry {
     }
 }
 
+/// The page the last run closed on, or Markets when it has no entry on the rail.
+fn saved_page(store: &Store) -> Result<Page, mop_store::StoreError> {
+    Ok(Page::at_start(store.setting("page")?.as_deref()))
+}
+
 /// When the keep-refreshing setting's first refresh falls due, `None` when the setting is off or
 /// the sum overflows (then the refresh is due once the session loads).
 fn first_refresh_at(keep_refreshing: bool, now: i64) -> Option<i64> {
@@ -669,6 +674,8 @@ pub struct App {
     refresh_at: Option<i64>,
     /// The size and position a saved earlier run opens with, sent on the first frame.
     window_restore: Option<WindowGeometry>,
+    /// The page the next start opens on, as last saved.
+    page_saved: Page,
     /// Set by a first start; the end of the next frame removes the update note.
     clear_update_note: bool,
 }
@@ -753,6 +760,7 @@ impl App {
             .transpose()?
             .map(|build| build.number);
         let style = start_style(ctx, settings.interface_size.percent());
+        let page = saved_page(&store)?;
         let (docks, (events_tx, events)) = (saved_docks(&store)?, mpsc::channel());
         let mut app = Self {
             ctx: ctx.clone(),
@@ -789,7 +797,8 @@ impl App {
             recorder,
             events,
             events_tx,
-            page: Page::Today,
+            page,
+            page_saved: page,
             what_to_build_page: WhatToBuildPage::default(),
             build_page: BuildPage::default(),
             build_dock: docks.build,
@@ -859,6 +868,25 @@ impl App {
     /// Makes `page` the page on show.
     fn go_to(&mut self, page: Page) {
         self.page = page;
+    }
+
+    /// Saves the page on show when it changed, so the next start opens on it. It is saved at once,
+    /// not at the close, because the system can end the program without one. A save that fails
+    /// becomes one error notice and is tried again at the next change.
+    fn remember_page(&mut self) {
+        if self.page == self.page_saved || !matches!(self.startup, Startup::Ready) {
+            return;
+        }
+        self.page_saved = self.page;
+        if let Err(error) = self
+            .shared
+            .store
+            .set_setting("page", self.page.saved_name())
+        {
+            self.shared.notices.push(Notice::error(format!(
+                "Could not save the settings: {error}"
+            )));
+        }
     }
 
     /// Saves the window's current size and position, so the next run opens it there.
@@ -944,6 +972,7 @@ impl App {
             | Startup::Cancelled
             | Startup::Failed(_) => self.first_run_screen(ui),
         }
+        self.remember_page();
         table::sync_sorts(&ui.ctx().clone(), &mut self.shared);
         if std::mem::take(&mut self.clear_update_note) {
             self.clear_note_after_first_frame();
@@ -2746,6 +2775,30 @@ mod tests {
             let output = run_frame_key(&ctx, &mut app, Key::Comma, modifiers);
             output.drop_without_applying_deltas();
             assert_eq!(app.page, Page::Setup, "{name} opens the Settings page");
+        }
+    }
+
+    #[test]
+    fn a_start_opens_on_the_page_the_last_run_showed() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(SAME));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+        assert_eq!(app.page, Page::Markets, "the first start opens on Markets");
+
+        for (last, next) in [
+            (Page::Orders, Page::Orders),
+            (Page::Characters, Page::Characters),
+            (Page::Today, Page::Markets),
+        ] {
+            app.startup = Startup::Ready;
+            app.go_to(last);
+            run_frame(&ctx, &mut app);
+            let again = App::new(
+                &Context::default(),
+                config(dir.path().join("data"), dir.path().join("cache")),
+            )
+            .expect("the app starts again");
+            assert_eq!(again.page, next, "after closing on {last:?}");
         }
     }
 
