@@ -42,8 +42,14 @@ fn a_kept_portrait_draws_with_the_name_and_a_missing_one_stays_blank() {
 #[test]
 fn the_characters_page_matches_its_snapshot() {
     let env = env();
-    // A fixed folder, so the path the panel shows is the same on every run.
-    let jeve = std::env::temp_dir().join("mop-characters-snapshot");
+    // A fixed folder, so the path the panel shows is the same on every run. The reference picture
+    // shows `/tmp/...`; unix uses `/tmp` itself, other systems their temp folder.
+    let base = if cfg!(unix) {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let jeve = base.join("mop-characters-snapshot");
     drop(fs::remove_dir_all(&jeve));
     fs::create_dir_all(&jeve).expect("the folder");
     fill_jeve(&jeve);
@@ -52,6 +58,9 @@ fn the_characters_page_matches_its_snapshot() {
     eve.warning = Some(KEYCHAIN.to_owned());
     let mut harness = open(&env, &eve);
     until(&mut harness, "the jEve rows", |h| shown(h, "Hauler"));
+    // The first draw can see Main's saved values before the start-up refresh lands, which marks
+    // the Assets and Jobs cells as changed; re-sort so the table clears those marks.
+    eve_means_of_profit::table::resort_all(&harness.ctx);
     frames(&mut harness);
     crate::ui::no_images(&mut harness);
     harness.snapshot("characters");

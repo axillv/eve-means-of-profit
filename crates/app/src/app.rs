@@ -2378,11 +2378,15 @@ mod tests {
         app.start_version_update(release(""));
         run_until_version_update_answered(&ctx, &mut app);
 
+        let reason = match Platform::current() {
+            Some(_) => "this copy was not started from a release file, so it cannot update itself",
+            None => "there is no build of the app for this system",
+        };
         assert_eq!(
             app.shared.notices,
-            vec![Notice::error(
-                "Could not update to 0.2.0: this copy was not started from a release file, so it cannot update itself"
-            )]
+            vec![Notice::error(format!(
+                "Could not update to 0.2.0: {reason}"
+            ))]
         );
         assert!(
             !app.shared

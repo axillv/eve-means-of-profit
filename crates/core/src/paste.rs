@@ -219,7 +219,7 @@ mod tests {
                 pasted.problems,
                 vec![LineProblem {
                     line: 1,
-                    text: text.clone(),
+                    text,
                     kind: ProblemKind::BadQuantity,
                 }],
                 "{bad}"
