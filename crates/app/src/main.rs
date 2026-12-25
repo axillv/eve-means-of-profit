@@ -45,17 +45,24 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
-    let (notices, first_start) =
-        match before_window(data_dir, Version::parse(VERSION)?, Target::running()) {
-            BeforeWindow::Run {
-                notices,
-                first_start,
-            } => (notices, first_start),
-            BeforeWindow::Exit { start } => {
-                start_program(&start)?;
-                return Ok(());
-            }
-        };
+    let (before, update_lock) =
+        before_window(data_dir, Version::parse(VERSION)?, Target::running());
+    let (notices, first_start) = match before {
+        BeforeWindow::Run {
+            notices,
+            first_start,
+        } => (notices, first_start),
+        BeforeWindow::Exit { start } => {
+            drop(update_lock);
+            start_program(&start)?;
+            return Ok(());
+        }
+        BeforeWindow::Stop { text } => {
+            drop(update_lock);
+            show_info(&text);
+            return Ok(());
+        }
+    };
     let config = AppConfig {
         data_dir: data_dir.to_path_buf(),
         cache_dir: cache_dir.to_path_buf(),
@@ -78,10 +85,18 @@ fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
         "EVE Means of Profit",
         options,
         Box::new(move |cc| {
-            let mut app = App::new(&cc.egui_ctx, config)?;
+            let mut app = match App::new(&cc.egui_ctx, config) {
+                Ok(app) => app,
+                Err(error) => {
+                    drop(update_lock);
+                    return Err(error);
+                }
+            };
             app.shared_mut().notices.extend(notices);
             if first_start {
-                app.clear_update_note_after_first_frame();
+                app.clear_update_note_after_first_frame(update_lock);
+            } else {
+                drop(update_lock);
             }
             app.check_for_new_version_at_start();
             app.import_sales_history_at_start(Arc::new(mop_market::http::UreqHttp::new()));
@@ -128,6 +143,16 @@ fn failure_text(error: &(dyn Error + 'static)) -> String {
 fn show_failure(text: &str) {
     rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Error)
+        .set_title("EVE Means of Profit")
+        .set_description(text)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+}
+
+/// Shows an information box with the same title as a start failure.
+fn show_info(text: &str) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Info)
         .set_title("EVE Means of Profit")
         .set_description(text)
         .set_buttons(rfd::MessageButtons::Ok)

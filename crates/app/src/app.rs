@@ -41,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use egui::{Context, Key, Modifiers, Ui, ViewportCommand, vec2};
 use egui_dock::DockState;
@@ -55,7 +56,7 @@ use mop_sde::{
 };
 use mop_store::{Density, InterfaceSize, Settings, Store};
 use mop_update::github::{self, Check};
-use mop_update::install::{Target, install};
+use mop_update::install::{Target, install, remove_replaced};
 use mop_update::release::{Platform, Release};
 use mop_update::{UpdateError, Version, flow, pending, verify};
 
@@ -79,6 +80,20 @@ use worker::{Job, Worker, lock};
 
 const USER_DB: &str = "user.sqlite";
 const SDE_DB: &str = "sde.sqlite";
+/// The lock a first start holds while its window is open, so a second copy leaves the update
+/// alone.
+const STARTING_LOCK: &str = "starting.lock";
+/// The folder inside the update folder where the replaced live database is set aside.
+const REPLACED_DIR: &str = "replaced";
+/// The sidecar files SQLite keeps beside a database.
+const DATABASE_SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
+/// How often a copy retries the update lock while a note is there.
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// How long a copy waits for the update lock before it stops; this many retries of the delay.
+const LOCK_RETRIES: u32 = 20;
+/// The message shown when another copy still holds the update lock.
+const UPDATE_STILL_FINISHING: &str =
+    "EVE Means of Profit is still finishing an update. Wait for its window.";
 /// Seconds before a kind of industry data is fetched again after a fetch.
 const INDUSTRY_RETRY_SECS: i64 = 60;
 /// Seconds before a kind of industry data is fetched again after a failed fetch.
@@ -456,6 +471,12 @@ fn first_refresh_at(keep_refreshing: bool, now: i64) -> Option<i64> {
         .flatten()
 }
 
+/// Holds the update lock until it is dropped, after the new version's window closes.
+#[derive(Debug)]
+pub struct UpdateLock {
+    _file: fs::File,
+}
+
 /// What the app must do before it opens its window, given the update note this start finds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BeforeWindow {
@@ -466,6 +487,8 @@ pub enum BeforeWindow {
     },
     /// Start `start` instead and exit without opening a window.
     Exit { start: PathBuf },
+    /// Show `text` in an information box and exit without opening a window or touching any data.
+    Stop { text: String },
 }
 
 /// The update folder inside the data folder.
@@ -473,62 +496,262 @@ fn update_folder(data_dir: &Path) -> PathBuf {
     data_dir.join("update")
 }
 
+/// What trying the update lock gave.
+enum LockAttempt {
+    Held(UpdateLock),
+    WouldBlock,
+    NotHeld,
+}
+
+/// Tries the exclusive lock on `<update>/starting.lock`. A held lock or any other failure to
+/// take it is not an error here; the caller decides what each means.
+fn lock_update(folder: &Path) -> LockAttempt {
+    let path = folder.join(STARTING_LOCK);
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+    else {
+        return LockAttempt::NotHeld;
+    };
+    match file.try_lock() {
+        Ok(()) => LockAttempt::Held(UpdateLock { _file: file }),
+        Err(fs::TryLockError::WouldBlock) => LockAttempt::WouldBlock,
+        Err(fs::TryLockError::Error(_)) => LockAttempt::NotHeld,
+    }
+}
+
 /// Reads the note and does what this start must do about it: keep the user database for a
 /// rollback, put a failed new version back, or report that the old version is running again.
 ///
-/// Errors leave the note as it is and become a notice.
+/// When there is a note, the update lock is tried before the note that is acted on is read. A
+/// start that had to wait for the lock and then got it stops without touching the note or any
+/// data when the program could be replaced: its program may have been replaced while it waited,
+/// so it starts that program and lets the fresh process act on the note. A first start and a
+/// failed roll-back keep the lock until the note is cleared after the first frame, so a second
+/// copy does nothing about the update meanwhile. Errors leave the note as it is and become a
+/// notice.
 pub fn before_window(
     data_dir: &Path,
     running: Version,
     target: Result<Target, UpdateError>,
-) -> BeforeWindow {
+) -> (BeforeWindow, Option<UpdateLock>) {
+    let mut wait = || std::thread::sleep(LOCK_RETRY_DELAY);
+    before_window_waiting(data_dir, running, target, LOCK_RETRIES, &mut wait)
+}
+
+/// What waiting for the update lock gave, and whether it had to wait for it.
+enum WaitLock {
+    Held {
+        lock: Option<UpdateLock>,
+        waited: bool,
+    },
+    TimedOut,
+}
+
+/// Takes the update lock, retrying through `wait`, and gives up after `retries` waits. `waited`
+/// records that at least one try found the lock held by another copy.
+fn wait_for_update_lock(folder: &Path, retries: u32, wait: &mut dyn FnMut()) -> WaitLock {
+    match lock_update(folder) {
+        LockAttempt::Held(lock) => WaitLock::Held {
+            lock: Some(lock),
+            waited: false,
+        },
+        LockAttempt::NotHeld => WaitLock::Held {
+            lock: None,
+            waited: false,
+        },
+        LockAttempt::WouldBlock => {
+            for _ in 0..retries {
+                wait();
+                match lock_update(folder) {
+                    LockAttempt::Held(lock) => {
+                        return WaitLock::Held {
+                            lock: Some(lock),
+                            waited: true,
+                        };
+                    }
+                    LockAttempt::WouldBlock => {}
+                    LockAttempt::NotHeld => {
+                        return WaitLock::Held {
+                            lock: None,
+                            waited: true,
+                        };
+                    }
+                }
+            }
+            WaitLock::TimedOut
+        }
+    }
+}
+
+/// [`before_window`] with its lock wait passed in, so tests do not sleep.
+fn before_window_waiting(
+    data_dir: &Path,
+    running: Version,
+    target: Result<Target, UpdateError>,
+    retries: u32,
+    wait: &mut dyn FnMut(),
+) -> (BeforeWindow, Option<UpdateLock>) {
     let folder = update_folder(data_dir);
+    match pending::read(&folder) {
+        Ok(None) => return (ordinary(&target), None),
+        Ok(Some(_)) => {}
+        Err(error) => return (failure(&error), None),
+    }
+    let (lock, waited) = match wait_for_update_lock(&folder, retries, wait) {
+        WaitLock::Held { lock, waited } => (lock, waited),
+        WaitLock::TimedOut => {
+            return (
+                BeforeWindow::Stop {
+                    text: UPDATE_STILL_FINISHING.to_owned(),
+                },
+                None,
+            );
+        }
+    };
+    if waited && let Ok(target) = &target {
+        return (
+            BeforeWindow::Exit {
+                start: target.program().to_path_buf(),
+            },
+            lock,
+        );
+    }
     let note = match pending::read(&folder) {
         Ok(note) => note,
-        Err(error) => return failure(&error),
+        Err(error) => return (failure(&error), None),
     };
     match pending::start_step(note.as_ref(), running) {
-        pending::StartStep::Normal => ordinary(&target),
-        pending::StartStep::Stale => match pending::clear(&folder) {
-            Ok(()) => ordinary(&target),
-            Err(error) => failure(&error),
-        },
+        pending::StartStep::Normal => (ordinary(&target), None),
+        pending::StartStep::Stale => stale_start(data_dir, &folder, &target, note.as_ref()),
         pending::StartStep::FirstStart => {
             let Some(note) = note else {
-                return ordinary(&target);
+                return (ordinary(&target), None);
             };
             match keep_database(data_dir, &folder.join(flow::PREVIOUS_DIR)) {
-                Ok(()) => first_start(&folder, &note),
-                Err(error) => failure(&error),
+                Ok(()) => match first_start(&folder, &note) {
+                    Ok(started) => (started, lock),
+                    Err(error) => (failure(&error), None),
+                },
+                Err(error) => (failure(&error), None),
             }
         }
         pending::StartStep::RollBack => {
             let Some(note) = note else {
-                return ordinary(&target);
+                return (ordinary(&target), None);
             };
             match roll_back(data_dir, &folder, target, &note) {
-                Ok(start) => BeforeWindow::Exit { start },
-                Err(error) => failure(&error),
+                Ok(start) => (BeforeWindow::Exit { start }, lock),
+                Err(RollBackError::BeforeGoingBack(error) | RollBackError::BroughtBack(error)) => {
+                    (run_failure(&error, true), lock)
+                }
+                Err(RollBackError::BringBackFailed) => stop_going_back(&folder),
+            }
+        }
+        pending::StartStep::StartOld => {
+            let Some(note) = note else {
+                return (ordinary(&target), None);
+            };
+            let mut restart = note.clone();
+            restart.restart = true;
+            match pending::write(&folder, &restart) {
+                Ok(()) => (
+                    BeforeWindow::Exit {
+                        start: note.program,
+                    },
+                    lock,
+                ),
+                Err(error) => (
+                    BeforeWindow::Stop {
+                        text: error.to_string(),
+                    },
+                    None,
+                ),
             }
         }
         pending::StartStep::CameBack {
             failed: failed_version,
             back_on,
-        } => match pending::clear(&folder) {
-            Ok(()) => BeforeWindow::Run {
-                notices: vec![Notice::info(format!(
-                    "Version {failed_version} did not start, so the app went back to {back_on}."
-                ))],
-                first_start: false,
-            },
-            Err(error) => failure(&error),
-        },
+        } => came_back(
+            data_dir,
+            &folder,
+            &target,
+            note.as_ref(),
+            failed_version,
+            back_on,
+        ),
     }
+}
+
+/// A start of a copy the note does not name, which may still have to finish another version's
+/// going back before the note is cleared.
+fn stale_start(
+    data_dir: &Path,
+    folder: &Path,
+    target: &Result<Target, UpdateError>,
+    note: Option<&pending::Pending>,
+) -> (BeforeWindow, Option<UpdateLock>) {
+    let going_back = note.is_some_and(|note| note.stage == pending::Stage::GoingBack);
+    if going_back && finish_going_back(data_dir, folder, false).is_err() {
+        return stop_going_back(folder);
+    }
+    match pending::clear(folder) {
+        Ok(()) => (ordinary(target), None),
+        Err(error) => (failure(&error), None),
+    }
+}
+
+/// The old version coming back after a failed update; a `GoingBack` note may still need the
+/// kept database or the journal files put back before the note is cleared.
+fn came_back(
+    data_dir: &Path,
+    folder: &Path,
+    target: &Result<Target, UpdateError>,
+    note: Option<&pending::Pending>,
+    failed_version: Version,
+    back_on: Version,
+) -> (BeforeWindow, Option<UpdateLock>) {
+    let going_back = note.is_some_and(|note| note.stage == pending::Stage::GoingBack);
+    if going_back && finish_going_back(data_dir, folder, true).is_err() {
+        return stop_going_back(folder);
+    }
+    match pending::clear(folder) {
+        Ok(()) => {
+            if let Ok(target) = target {
+                remove_replaced(target);
+            }
+            (
+                BeforeWindow::Run {
+                    notices: vec![Notice::info(format!(
+                        "Version {failed_version} did not start, so the app went back to {back_on}."
+                    ))],
+                    first_start: false,
+                },
+                None,
+            )
+        }
+        Err(error) => (failure(&error), None),
+    }
+}
+
+fn stop_going_back(folder: &Path) -> (BeforeWindow, Option<UpdateLock>) {
+    (
+        BeforeWindow::Stop {
+            text: bring_back_failed_text(folder),
+        },
+        None,
+    )
 }
 
 /// An ordinary start: no update bookkeeping, and no notice unless the app cannot update itself
 /// because it was started outside the Applications folder.
 fn ordinary(target: &Result<Target, UpdateError>) -> BeforeWindow {
+    if let Ok(target) = target {
+        remove_replaced(target);
+    }
     let notices = match target {
         Err(UpdateError::MoveToApplications) => vec![Notice::info(
             "Move EVE Means of Profit to the Applications folder. Updates do not work from here.",
@@ -543,64 +766,397 @@ fn ordinary(target: &Result<Target, UpdateError>) -> BeforeWindow {
 
 /// The start-up failure notice; the note stays as it is.
 fn failure(error: &UpdateError) -> BeforeWindow {
+    run_failure(error, false)
+}
+
+fn run_failure(error: &UpdateError, first_start: bool) -> BeforeWindow {
     BeforeWindow::Run {
         notices: vec![Notice::error(format!("Update: {error}"))],
-        first_start: false,
+        first_start,
     }
 }
 
-/// Copies the user database aside, so a failed first start can put it back. There being no
-/// database yet is fine.
+fn bring_back_failed_text(folder: &Path) -> String {
+    format!(
+        "EVE Means of Profit could not finish going back to the version before. Your data is safe in {}. Close other copies of the app and start it again.",
+        folder.join(REPLACED_DIR).display()
+    )
+}
+
+/// Copies the user database aside, with any unfinished save, so a failed first start can put it
+/// back. With no database in the data folder, an older kept copy is removed so it is never put
+/// back.
 fn keep_database(data_dir: &Path, previous: &Path) -> Result<(), UpdateError> {
     let database = data_dir.join(USER_DB);
-    if !database.exists() {
-        return Ok(());
+    let kept = previous.join(USER_DB);
+    let has_database = match fs::metadata(&database) {
+        Ok(meta) => meta.is_file() && meta.len() > 0,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(update_io(&database, &error)),
+    };
+    if !has_database {
+        return remove_file_if_present(&kept).map_err(|error| update_io(&kept, &error));
     }
     fs::create_dir_all(previous).map_err(|error| update_io(previous, &error))?;
-    fs::copy(&database, previous.join(USER_DB)).map_err(|error| update_io(&database, &error))?;
-    Ok(())
+    mop_store::copy_database(&database, &kept).map_err(|error| store_update_error(&error))
 }
 
 /// Marks the installed version as started and asks the window's first frame to clear the note.
-fn first_start(folder: &Path, note: &pending::Pending) -> BeforeWindow {
+fn first_start(folder: &Path, note: &pending::Pending) -> Result<BeforeWindow, UpdateError> {
     let mut started = note.clone();
     started.stage = pending::Stage::Starting;
-    match pending::write(folder, &started) {
-        Ok(()) => BeforeWindow::Run {
-            notices: Vec::new(),
-            first_start: true,
-        },
-        Err(error) => failure(&error),
+    pending::write(folder, &started)?;
+    Ok(BeforeWindow::Run {
+        notices: Vec::new(),
+        first_start: true,
+    })
+}
+
+/// Where the kept database is copied before it replaces the live one.
+fn restored_database_temp(data_dir: &Path) -> PathBuf {
+    data_dir.join(format!("{USER_DB}.tmp"))
+}
+
+fn sidecar_of(database: &Path, suffix: &str) -> PathBuf {
+    let mut sidecar = database.as_os_str().to_owned();
+    sidecar.push(suffix);
+    PathBuf::from(sidecar)
+}
+
+/// Why going back failed, and whether `replaced` was brought back.
+enum RollBackError {
+    /// The note still said `Starting`; `replaced` belongs to an older update and was left alone.
+    BeforeGoingBack(UpdateError),
+    /// The note said `GoingBack`; the newer database and its journals are back in the live place.
+    BroughtBack(UpdateError),
+    /// The note said `GoingBack` and the newer database could not be put back.
+    BringBackFailed,
+}
+
+fn path_exists(path: &Path) -> Result<bool, UpdateError> {
+    path.try_exists().map_err(|error| update_io(path, &error))
+}
+
+/// Removes an older set-aside database and its journal files, then the folder when it is empty.
+fn remove_old_replaced(replaced_folder: &Path, replaced: &Path) -> Result<(), UpdateError> {
+    for suffix in std::iter::once("").chain(DATABASE_SIDECARS) {
+        let path = sidecar_of(replaced, suffix);
+        remove_file_if_present(&path).map_err(|error| update_io(&path, &error))?;
+    }
+    drop(fs::remove_dir(replaced_folder));
+    Ok(())
+}
+
+/// Moves `from` over `to`, removing `to` first when the system cannot rename over it.
+fn move_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if fs::symlink_metadata(to).is_ok() {
+                remove_file_if_present(to)?;
+                fs::rename(from, to)
+            } else {
+                Err(first)
+            }
+        }
     }
 }
 
-/// Puts the kept old program and user database back over the running program, then records that
-/// the update was rolled back. Gives the program path to start.
+/// Moves the live database and its journal files into `replaced`, so the kept copy can take the
+/// live place. With a set-aside database already there and no live database, the live journal
+/// files belong to it and are moved there. With a live database and a set-aside one, the live one
+/// is an earlier restored copy: its journal files are removed and `replaced` is left alone.
+fn prepare_replaced_database(
+    replaced_folder: &Path,
+    replaced: &Path,
+    database: &Path,
+) -> Result<(), UpdateError> {
+    let has_replaced = path_exists(replaced)?;
+    let has_live = path_exists(database)?;
+    if !has_replaced {
+        if has_live {
+            fs::create_dir_all(replaced_folder)
+                .map_err(|error| update_io(replaced_folder, &error))?;
+            fs::rename(database, replaced).map_err(|error| update_io(database, &error))?;
+        }
+        for suffix in DATABASE_SIDECARS {
+            let from = sidecar_of(database, suffix);
+            if path_exists(&from)? {
+                fs::create_dir_all(replaced_folder)
+                    .map_err(|error| update_io(replaced_folder, &error))?;
+                move_over(&from, &sidecar_of(replaced, suffix))
+                    .map_err(|error| update_io(&from, &error))?;
+            }
+        }
+    } else if !has_live {
+        for suffix in DATABASE_SIDECARS {
+            let from = sidecar_of(database, suffix);
+            if path_exists(&from)? {
+                move_over(&from, &sidecar_of(replaced, suffix))
+                    .map_err(|error| update_io(&from, &error))?;
+            }
+        }
+    } else {
+        for suffix in DATABASE_SIDECARS {
+            let from = sidecar_of(database, suffix);
+            if path_exists(&from)? {
+                remove_file_if_present(&from).map_err(|error| update_io(&from, &error))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Moves the set-aside newer database and its journal files back to `database`, the database
+/// first, over the live one, and its journal files only when that worked. Stops at the first
+/// failure. When the set-aside database is not there but its journal files are, an earlier
+/// bring-back moved the database and died there: the journal files belong to the live database
+/// and are moved back.
+fn bring_back(replaced_folder: &Path, database: &Path) -> Result<(), UpdateError> {
+    let replaced = replaced_folder.join(USER_DB);
+    if path_exists(&replaced)? {
+        move_over(&replaced, database).map_err(|error| update_io(&replaced, &error))?;
+    }
+    for suffix in DATABASE_SIDECARS {
+        let from = sidecar_of(&replaced, suffix);
+        if path_exists(&from)? {
+            move_over(&from, &sidecar_of(database, suffix))
+                .map_err(|error| update_io(&from, &error))?;
+        }
+    }
+    drop(fs::remove_dir(replaced_folder));
+    let live_is_file = match fs::metadata(database) {
+        Ok(meta) => meta.is_file(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(update_io(database, &error)),
+    };
+    if !live_is_file {
+        return Err(UpdateError::Io(format!(
+            "{}: the live database is missing",
+            database.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `path` is a non-empty database file.
+fn has_database_file(path: &Path) -> Result<bool, UpdateError> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_file() && meta.len() > 0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(update_io(path, &error)),
+    }
+}
+
+/// Whether the set-aside database has any journal files beside it.
+fn has_replaced_journals(replaced: &Path) -> Result<bool, UpdateError> {
+    for suffix in DATABASE_SIDECARS {
+        if path_exists(&sidecar_of(replaced, suffix))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Moves live journal files beside the set-aside database when there is one, or removes them
+/// when there is not, so a restored kept database opens without another database's journals.
+fn clear_live_sidecars(
+    replaced_folder: &Path,
+    replaced: &Path,
+    database: &Path,
+    has_replaced: bool,
+) -> Result<(), UpdateError> {
+    for suffix in DATABASE_SIDECARS {
+        let from = sidecar_of(database, suffix);
+        if !path_exists(&from)? {
+            continue;
+        }
+        if has_replaced {
+            fs::create_dir_all(replaced_folder)
+                .map_err(|error| update_io(replaced_folder, &error))?;
+            move_over(&from, &sidecar_of(replaced, suffix))
+                .map_err(|error| update_io(&from, &error))?;
+        } else {
+            remove_file_if_present(&from).map_err(|error| update_io(&from, &error))?;
+        }
+    }
+    Ok(())
+}
+
+/// Finishes a `GoingBack` left by another version before its note is cleared. A third version
+/// gets the newest set-aside database back; the old version gets its kept database back when the
+/// live one is gone, leaving the set-aside database in `replaced` when it can. When the set-aside
+/// database was already moved back and only its journal files are left, they are moved back too.
+fn finish_going_back(data_dir: &Path, folder: &Path, coming_back: bool) -> Result<(), UpdateError> {
+    let database = data_dir.join(USER_DB);
+    let replaced_folder = folder.join(REPLACED_DIR);
+    let replaced = replaced_folder.join(USER_DB);
+    let kept = folder.join(flow::PREVIOUS_DIR).join(USER_DB);
+    let has_live = has_database_file(&database)?;
+    let has_kept = has_database_file(&kept)?;
+    let has_replaced = has_database_file(&replaced)?;
+    let replaced_journals = has_replaced_journals(&replaced)?;
+
+    if !has_live {
+        if coming_back && has_kept {
+            clear_live_sidecars(&replaced_folder, &replaced, &database, has_replaced)?;
+            mop_store::copy_database(&kept, &database)
+                .map_err(|error| store_update_error(&error))?;
+            return Ok(());
+        }
+        if !has_kept && !has_replaced {
+            return Ok(());
+        }
+        bring_back(&replaced_folder, &database)?;
+        return Ok(());
+    }
+
+    if replaced_journals && !has_replaced {
+        bring_back(&replaced_folder, &database)?;
+    }
+    Ok(())
+}
+
+fn roll_back_error(
+    error: UpdateError,
+    going_back: bool,
+    replaced_folder: &Path,
+    database: &Path,
+) -> RollBackError {
+    if !going_back {
+        return RollBackError::BeforeGoingBack(error);
+    }
+    match bring_back(replaced_folder, database) {
+        Ok(()) => RollBackError::BroughtBack(error),
+        Err(_) => RollBackError::BringBackFailed,
+    }
+}
+
+/// Puts the kept old user database and program back, then records that the update was rolled
+/// back. Gives the program path to start. Going back is written to the note first, and the live
+/// database and its journal files are set aside, so they are put back if going back fails.
 fn roll_back(
     data_dir: &Path,
     folder: &Path,
     target: Result<Target, UpdateError>,
     note: &pending::Pending,
-) -> Result<PathBuf, UpdateError> {
-    let target = target?;
+) -> Result<PathBuf, RollBackError> {
+    let database = data_dir.join(USER_DB);
+    let replaced_folder = folder.join(REPLACED_DIR);
+    let replaced = replaced_folder.join(USER_DB);
+    let mut going_back = note.stage == pending::Stage::GoingBack;
+    let target =
+        target.map_err(|error| roll_back_error(error, going_back, &replaced_folder, &database))?;
     let previous = folder.join(flow::PREVIOUS_DIR);
-    let name = note
-        .program
-        .file_name()
-        .ok_or_else(|| UpdateError::Io(format!("{}: has no file name", note.program.display())))?;
-    install(&previous.join(name), &target, None)?;
+    let name = note.program.file_name().ok_or_else(|| {
+        roll_back_error(
+            UpdateError::Io(format!("{}: has no file name", note.program.display())),
+            going_back,
+            &replaced_folder,
+            &database,
+        )
+    })?;
+    let kept_program = previous.join(name);
+    fs::metadata(&kept_program).map_err(|error| {
+        roll_back_error(
+            update_io(&kept_program, &error),
+            going_back,
+            &replaced_folder,
+            &database,
+        )
+    })?;
     let kept = previous.join(USER_DB);
-    if kept.exists() {
-        let database = data_dir.join(USER_DB);
-        fs::copy(&kept, &database).map_err(|error| update_io(&database, &error))?;
+    let has_kept_database = match fs::metadata(&kept) {
+        Ok(meta) => meta.is_file() && meta.len() > 0,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(roll_back_error(
+                update_io(&kept, &error),
+                going_back,
+                &replaced_folder,
+                &database,
+            ));
+        }
+    };
+    if !has_kept_database && note.stage == pending::Stage::GoingBack {
+        return Err(roll_back_error(
+            UpdateError::Io(format!("{}: the kept database is missing", kept.display())),
+            true,
+            &replaced_folder,
+            &database,
+        ));
+    }
+    if has_kept_database {
+        let temporary = restored_database_temp(data_dir);
+        discard_file(&temporary);
+        if let Err(error) = mop_store::copy_database(&kept, &temporary) {
+            discard_file(&temporary);
+            return Err(roll_back_error(
+                store_update_error(&error),
+                going_back,
+                &replaced_folder,
+                &database,
+            ));
+        }
+        if note.stage == pending::Stage::Starting {
+            if let Err(error) = remove_old_replaced(&replaced_folder, &replaced) {
+                discard_file(&temporary);
+                return Err(RollBackError::BeforeGoingBack(error));
+            }
+            let mut going_note = note.clone();
+            going_note.stage = pending::Stage::GoingBack;
+            if let Err(error) = pending::write(folder, &going_note) {
+                discard_file(&temporary);
+                return Err(RollBackError::BeforeGoingBack(error));
+            }
+            going_back = true;
+        }
+        let swapped =
+            prepare_replaced_database(&replaced_folder, &replaced, &database).and_then(|()| {
+                move_over(&temporary, &database).map_err(|error| update_io(&database, &error))
+            });
+        if let Err(error) = swapped {
+            discard_file(&temporary);
+            return Err(roll_back_error(
+                error,
+                going_back,
+                &replaced_folder,
+                &database,
+            ));
+        }
+    }
+    if let Err(error) = install(&kept_program, &target, None) {
+        return Err(roll_back_error(
+            error,
+            going_back,
+            &replaced_folder,
+            &database,
+        ));
     }
     let program = target.program().to_path_buf();
     let mut rolled_back = note.clone();
     rolled_back.program = program.clone();
     rolled_back.stage = pending::Stage::RolledBack;
     rolled_back.restart = false;
-    pending::write(folder, &rolled_back)?;
+    // A failed last note still starts the old program: it reads `GoingBack` and clears it.
+    drop(pending::write(folder, &rolled_back));
     Ok(program)
+}
+
+fn remove_file_if_present(path: &Path) -> Result<(), std::io::Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn discard_file(path: &Path) {
+    drop(fs::remove_file(path));
+}
+
+fn store_update_error(error: &mop_store::StoreError) -> UpdateError {
+    UpdateError::Io(error.to_string())
 }
 
 /// Returns the program a restart-for-update note names, once the note no longer asks for one.
@@ -679,8 +1235,21 @@ pub struct App {
     refresh_at: Option<i64>,
     /// The size and position a saved earlier run opens with, sent on the first frame.
     window_restore: Option<WindowGeometry>,
-    /// Set by a first start; the end of the next frame removes the update note.
-    clear_update_note: bool,
+    /// Where clearing the update note stands.
+    clear_update_note: NoteClear,
+    /// Holds the update lock while the note is still there for this start to clear.
+    update_lock: Option<UpdateLock>,
+}
+
+/// How far clearing the update note after the first frame has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoteClear {
+    /// No clear is needed, or the note was cleared.
+    Done,
+    /// The note still needs clearing; a failure has not been reported yet.
+    Pending,
+    /// The note still needs clearing and its first failure was reported.
+    Failed,
 }
 
 /// Whether a GitHub version check is running, and whether a player asked for one while it runs.
@@ -823,7 +1392,8 @@ impl App {
             industry_timing: IndustryTimings::default(),
             refresh_at: first_refresh_at(keep_refreshing, now),
             window_restore,
-            clear_update_note: false,
+            clear_update_note: NoteClear::Done,
+            update_lock: None,
         };
         app.begin(settings.last_sde_check, now);
         Ok(app)
@@ -851,18 +1421,49 @@ impl App {
         self.go_to(page);
     }
 
-    /// Removes the update note at the end of the next frame, once the window is up. A failed
-    /// clear becomes a notice.
-    pub fn clear_update_note_after_first_frame(&mut self) {
-        self.clear_update_note = true;
+    /// Asks the window to clear the update note from the end of its first frame, trying again on
+    /// every later frame and once when closing until a clear works. The update lock stays held
+    /// until the note is cleared or the window closes.
+    pub fn clear_update_note_after_first_frame(&mut self, update_lock: Option<UpdateLock>) {
+        self.update_lock = update_lock;
+        self.clear_update_note = NoteClear::Pending;
     }
 
-    /// Removes the note now that the window is up. A failed clear becomes a notice.
+    /// Removes the note now that the window is up, unless the note is no longer this start's own
+    /// `Starting` or `GoingBack` note. A failed clear becomes one error notice and is tried again
+    /// at the end of each later frame.
     fn clear_note_after_first_frame(&mut self) {
-        if let Err(error) = pending::clear(&update_folder(&self.shared.data_dir)) {
-            self.shared
-                .notices
-                .push(Notice::error(format!("Update: {error}")));
+        let folder = update_folder(&self.shared.data_dir);
+        let running = Version::parse(settings_window::VERSION).ok();
+        match pending::read(&folder) {
+            Ok(None) => {
+                self.clear_update_note = NoteClear::Done;
+                self.update_lock = None;
+                return;
+            }
+            Ok(Some(note))
+                if running != Some(note.to)
+                    || !matches!(
+                        note.stage,
+                        pending::Stage::Starting | pending::Stage::GoingBack
+                    ) =>
+            {
+                self.clear_update_note = NoteClear::Done;
+                self.update_lock = None;
+                return;
+            }
+            Ok(Some(_)) | Err(_) => {}
+        }
+        if let Err(error) = pending::clear(&folder) {
+            if self.clear_update_note == NoteClear::Pending {
+                self.clear_update_note = NoteClear::Failed;
+                self.shared
+                    .notices
+                    .push(Notice::error(format!("Update: {error}")));
+            }
+        } else {
+            self.clear_update_note = NoteClear::Done;
+            self.update_lock = None;
         }
     }
 
@@ -881,6 +1482,10 @@ impl App {
     fn remember_window_if_closing(&mut self, ctx: &Context) {
         if ctx.input(|input| input.viewport().close_requested()) {
             self.save_window_now(ctx);
+            if self.clear_update_note != NoteClear::Done {
+                self.clear_note_after_first_frame();
+            }
+            self.update_lock = None;
         }
     }
 
@@ -952,7 +1557,7 @@ impl App {
             | Startup::Failed(_) => self.first_run_screen(ui),
         }
         table::sync_sorts(&ui.ctx().clone(), &mut self.shared);
-        if std::mem::take(&mut self.clear_update_note) {
+        if self.clear_update_note != NoteClear::Done {
             self.clear_note_after_first_frame();
         }
     }
@@ -1914,6 +2519,7 @@ mod tests {
     use mop_market::error::MarketError;
     use mop_market::fuzzwork::{BytesHttp, BytesResponse};
     use mop_sde::{Fetch, FetchError};
+    use rusqlite::{Connection, params};
     use tempfile::TempDir;
 
     use super::*;
@@ -2686,8 +3292,7 @@ mod tests {
         let dir = TempDir::new().expect("a temp folder");
         let mut cx = shared(&dir);
         // Another connection holds the database, so the save cannot write.
-        let lock = rusqlite::Connection::open(dir.path().join(USER_DB))
-            .expect("the second connection opens");
+        let lock = Connection::open(dir.path().join(USER_DB)).expect("the second connection opens");
         lock.execute_batch("BEGIN EXCLUSIVE;")
             .expect("the database is locked");
         save_window(
@@ -3178,28 +3783,269 @@ mod tests {
         }
     }
 
+    fn running_version() -> Version {
+        update_version(settings_window::VERSION)
+    }
+
+    /// A note for the version compiled into this build, as a first start leaves it.
+    fn startup_note(program: &Path, stage: pending::Stage, restart: bool) -> pending::Pending {
+        pending::Pending {
+            from: update_version("0.0.1"),
+            to: running_version(),
+            program: program.to_path_buf(),
+            stage,
+            restart,
+        }
+    }
+
+    fn write_database(path: &Path, marker: &str) {
+        let mut store = Store::open(path, NOW)
+            .expect("the test database opens")
+            .store;
+        store
+            .set_setting("test.marker", marker)
+            .expect("the marker is stored");
+    }
+
+    fn database_marker(path: &Path) -> Option<String> {
+        let store = Store::open(path, NOW).expect("the database opens").store;
+        store.setting("test.marker").expect("the marker reads")
+    }
+
+    fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        PathBuf::from(sidecar)
+    }
+
+    fn committed_value(id: i64) -> String {
+        format!("c-{id:05}-{}", "x".repeat(96))
+    }
+
+    /// Writes 5000 committed rows, starts a save that changes them all, and copies the database
+    /// and its hot journal to `live` while the save is still open.
+    fn crashed_database_pair(source: &Path, live: &Path) {
+        let conn = Connection::open(source).expect("source opens");
+        conn.execute_batch("CREATE TABLE rows (id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
+            .expect("table");
+        conn.execute_batch("BEGIN").expect("begin insert");
+        {
+            let mut insert = conn
+                .prepare("INSERT INTO rows (id, value) VALUES (?1, ?2)")
+                .expect("insert prepares");
+            for id in 1..=5000 {
+                insert
+                    .execute(params![id, committed_value(id)])
+                    .expect("row");
+            }
+        }
+        conn.execute_batch("COMMIT").expect("commit");
+        conn.pragma_update(None, "cache_size", 5)
+            .expect("small cache");
+        conn.execute_batch("BEGIN").expect("begin save");
+        conn.execute("UPDATE rows SET value = 'u' || substr(value, 2)", [])
+            .expect("update");
+        let journal = sidecar_path(source, "-journal");
+        assert!(
+            fs::metadata(&journal).is_ok_and(|meta| meta.len() > 0),
+            "the hot journal reached the disk"
+        );
+        fs::copy(source, live).expect("database copied");
+        fs::copy(&journal, sidecar_path(live, "-journal")).expect("journal copied");
+        conn.execute_batch("ROLLBACK").expect("rollback");
+    }
+
+    /// Checks a database holding the crashed pair's committed rows and nothing from its save.
+    fn assert_committed_database(path: &Path) {
+        let conn = Connection::open(path).expect("the database opens");
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity check");
+        assert_eq!(integrity, "ok");
+        let mut stmt = conn
+            .prepare("SELECT id, value FROM rows ORDER BY id")
+            .expect("rows select");
+        let rows: Vec<(i64, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("rows query")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("rows");
+        assert_eq!(rows.len(), 5000);
+        for (id, value) in rows {
+            assert_eq!(value, committed_value(id));
+        }
+    }
+
+    fn hold_update_lock(data: &Path) -> fs::File {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(update_folder(data).join(STARTING_LOCK))
+            .expect("the lock file opens");
+        file.lock().expect("the test holds the lock");
+        file
+    }
+
+    #[cfg(unix)]
+    fn running_as_root() -> bool {
+        match std::process::Command::new("id").arg("-u").output() {
+            Ok(output) => output.stdout == b"0\n",
+            Err(_) => false,
+        }
+    }
+
+    fn snapshot_tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        fn walk(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+            let read = match fs::read_dir(dir) {
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) => panic!("{}: {error}", dir.display()),
+            };
+            for entry in read {
+                let entry = entry.expect("a folder entry");
+                let path = entry.path();
+                if fs::metadata(&path).expect("the metadata").is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push((path.clone(), fs::read(&path).expect("the file bytes")));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(root, &mut files);
+        files.sort();
+        files
+    }
+
+    fn write_kept_database(path: &Path) {
+        let conn = Connection::open(path).expect("the kept database opens");
+        conn.execute_batch(
+            "CREATE TABLE kept (value TEXT NOT NULL);
+             INSERT INTO kept (value) VALUES ('first'), ('second'), ('third');",
+        )
+        .expect("the kept rows");
+    }
+
+    fn assert_kept_database(path: &Path) {
+        let conn = Connection::open(path).expect("the kept database opens");
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity check");
+        assert_eq!(integrity, "ok");
+        let mut stmt = conn
+            .prepare("SELECT value FROM kept ORDER BY rowid")
+            .expect("kept select");
+        let rows: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .expect("kept query")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("kept rows");
+        assert_eq!(rows, ["first", "second", "third"]);
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum RollBackPoint {
+        Note,
+        DatabaseMoved,
+        Journals,
+        Rename,
+        Install,
+    }
+
+    const ROLL_BACK_POINTS: [RollBackPoint; 5] = [
+        RollBackPoint::Note,
+        RollBackPoint::DatabaseMoved,
+        RollBackPoint::Journals,
+        RollBackPoint::Rename,
+        RollBackPoint::Install,
+    ];
+
+    struct RollBackState {
+        _dir: TempDir,
+        data: PathBuf,
+        program: PathBuf,
+        update: PathBuf,
+        newest_db: Vec<u8>,
+        newest_journal: Vec<u8>,
+    }
+
+    /// Builds by hand the files a roll-back leaves at `point`.
+    fn build_roll_back_state(point: RollBackPoint) -> RollBackState {
+        let (dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        write_kept_database(&update.join("previous/user.sqlite"));
+        let live = data.join(USER_DB);
+        crashed_database_pair(&data.join("crashed-source.sqlite"), &live);
+        let newest_db = fs::read(&live).expect("the newest database");
+        let live_journal = sidecar_path(&live, "-journal");
+        let newest_journal = fs::read(&live_journal).expect("the newest journal");
+        let temporary = restored_database_temp(&data);
+        mop_store::copy_database(&update.join("previous/user.sqlite"), &temporary)
+            .expect("the temporary copy");
+        pending::write(&update, &note(&program, pending::Stage::GoingBack, false))
+            .expect("the note is written");
+        let replaced_folder = update.join("replaced");
+        let replaced = replaced_folder.join(USER_DB);
+        let set_aside = |from_db: bool, from_journal: bool| {
+            fs::create_dir_all(&replaced_folder).expect("the replaced folder");
+            if from_db {
+                fs::rename(&live, &replaced).expect("the database is set aside");
+            }
+            if from_journal {
+                fs::rename(&live_journal, sidecar_path(&replaced, "-journal"))
+                    .expect("the journal is set aside");
+            }
+        };
+        match point {
+            RollBackPoint::Note => {}
+            RollBackPoint::DatabaseMoved => set_aside(true, false),
+            RollBackPoint::Journals => set_aside(true, true),
+            RollBackPoint::Rename => {
+                set_aside(true, true);
+                fs::rename(&temporary, &live).expect("the kept database is restored");
+            }
+            RollBackPoint::Install => {
+                set_aside(true, true);
+                fs::rename(&temporary, &live).expect("the kept database is restored");
+                fs::write(&program, b"old").expect("the old program is installed");
+            }
+        }
+        RollBackState {
+            _dir: dir,
+            data,
+            program,
+            update,
+            newest_db,
+            newest_journal,
+        }
+    }
+
     #[test]
     fn the_first_start_keeps_the_database_and_clears_the_note_after_one_frame() {
         let (dir, data, program) = update_folder_with_a_kept_program();
         let update = data.join("update");
-        pending::write(&update, &note(&program, pending::Stage::Installed, false))
-            .expect("the note is written");
-        fs::write(data.join(USER_DB), b"db").expect("the database");
+        pending::write(
+            &update,
+            &startup_note(&program, pending::Stage::Installed, false),
+        )
+        .expect("the note is written");
+        write_database(&data.join(USER_DB), "kept");
 
+        let (before, update_lock) =
+            before_window(&data, running_version(), Ok(Target::AppImage(program)));
         assert_eq!(
-            before_window(
-                &data,
-                update_version("0.2.0"),
-                Ok(Target::AppImage(program))
-            ),
+            before,
             BeforeWindow::Run {
                 notices: Vec::new(),
                 first_start: true,
             }
         );
+        assert!(update_lock.is_some(), "the first start keeps the lock");
         assert_eq!(
-            fs::read(update.join("previous/user.sqlite")).expect("the kept database"),
-            b"db"
+            database_marker(&update.join("previous/user.sqlite")),
+            Some("kept".to_owned())
         );
         assert_eq!(
             pending::read(&update)
@@ -3213,7 +4059,7 @@ mod tests {
         let ctx = Context::default();
         let mut app =
             App::new(&ctx, config(data, dir.path().join("cache"))).expect("the app starts");
-        app.clear_update_note_after_first_frame();
+        app.clear_update_note_after_first_frame(update_lock);
         assert!(
             update.join(pending::PENDING_FILE).exists(),
             "the note waits for the frame"
@@ -3228,21 +4074,37 @@ mod tests {
         let update = data.join("update");
         pending::write(&update, &note(&program, pending::Stage::Starting, false))
             .expect("the note is written");
-        fs::write(update.join("previous/user.sqlite"), b"db").expect("the kept database");
-        fs::write(data.join(USER_DB), b"db2").expect("the newer database");
+        write_database(&update.join("previous/user.sqlite"), "old");
+        write_database(&data.join(USER_DB), "new");
+        let live = data.join(USER_DB);
+        fs::write(sidecar_path(&live, "-wal"), b"wal").expect("the wal file");
+        fs::write(sidecar_path(&live, "-shm"), b"shm").expect("the shm file");
 
+        let (before, update_lock) = before_window(
+            &data,
+            update_version("0.2.0"),
+            Ok(Target::AppImage(program.clone())),
+        );
         assert_eq!(
-            before_window(
-                &data,
-                update_version("0.2.0"),
-                Ok(Target::AppImage(program.clone()))
-            ),
+            before,
             BeforeWindow::Exit {
                 start: program.clone(),
             }
         );
+        drop(update_lock);
         assert_eq!(fs::read(&program).expect("the program"), b"old");
-        assert_eq!(fs::read(data.join(USER_DB)).expect("the database"), b"db");
+        assert_eq!(database_marker(&live).as_deref(), Some("old"));
+        assert!(!sidecar_path(&live, "-wal").exists());
+        assert!(!sidecar_path(&live, "-shm").exists());
+        let replaced = update.join("replaced/user.sqlite");
+        assert_eq!(
+            fs::read(sidecar_path(&replaced, "-wal")).expect("the set-aside wal"),
+            b"wal"
+        );
+        assert_eq!(
+            fs::read(sidecar_path(&replaced, "-shm")).expect("the set-aside shm"),
+            b"shm"
+        );
         let rolled_back = pending::read(&update)
             .expect("the note is read")
             .expect("a note is left");
@@ -3254,7 +4116,8 @@ mod tests {
                 &data,
                 update_version("0.1.0"),
                 Ok(Target::AppImage(program))
-            ),
+            )
+            .0,
             BeforeWindow::Run {
                 notices: vec![Notice::info(
                     "Version 0.2.0 did not start, so the app went back to 0.1.0."
@@ -3279,7 +4142,8 @@ mod tests {
                 &data,
                 update_version("0.2.0"),
                 Ok(Target::AppImage(renamed.clone()))
-            ),
+            )
+            .0,
             BeforeWindow::Exit {
                 start: renamed.clone(),
             }
@@ -3313,7 +4177,8 @@ mod tests {
                 &data,
                 update_version("0.2.0"),
                 Ok(Target::AppImage(moved.clone()))
-            ),
+            )
+            .0,
             BeforeWindow::Exit {
                 start: moved.clone(),
             }
@@ -3356,7 +4221,8 @@ mod tests {
                 &data,
                 update_version("0.2.0"),
                 Ok(Target::AppImage(program))
-            ),
+            )
+            .0,
             BeforeWindow::Run {
                 notices: vec![Notice::error(
                     "Update: the pending-update note is unreadable at line 4"
@@ -3378,7 +4244,8 @@ mod tests {
                 dir.path(),
                 update_version("0.1.0"),
                 Err(UpdateError::MoveToApplications)
-            ),
+            )
+            .0,
             BeforeWindow::Run {
                 notices: vec![Notice::info(
                     "Move EVE Means of Profit to the Applications folder. Updates do not work from here."
@@ -3408,7 +4275,8 @@ mod tests {
                 data,
                 update_version("0.3.0"),
                 Err(UpdateError::MoveToApplications)
-            ),
+            )
+            .0,
             BeforeWindow::Run {
                 notices: vec![Notice::info(
                     "Move EVE Means of Profit to the Applications folder. Updates do not work from here."
@@ -3424,7 +4292,7 @@ mod tests {
         let dir = TempDir::new().expect("a temp folder");
         let data = dir.path();
         assert_eq!(
-            before_window(data, update_version("0.1.0"), Err(UpdateError::NotARelease)),
+            before_window(data, update_version("0.1.0"), Err(UpdateError::NotARelease)).0,
             BeforeWindow::Run {
                 notices: Vec::new(),
                 first_start: false,
@@ -3435,7 +4303,8 @@ mod tests {
                 data,
                 update_version("0.1.0"),
                 Ok(Target::AppImage(PathBuf::from("/opt/eve.AppImage")))
-            ),
+            )
+            .0,
             BeforeWindow::Run {
                 notices: Vec::new(),
                 first_start: false,
@@ -3494,25 +4363,27 @@ mod tests {
         let update = data.join("update");
         pending::write(&update, &note(&bundle, pending::Stage::Starting, false))
             .expect("the note is written");
-        fs::write(update.join("previous/user.sqlite"), b"db").expect("the kept database");
-        fs::write(data.join(USER_DB), b"db2").expect("the newer database");
+        write_database(&update.join("previous/user.sqlite"), "old");
+        write_database(&data.join(USER_DB), "new");
 
+        let (before, update_lock) = before_window(
+            data,
+            update_version("0.2.0"),
+            Ok(Target::MacApp(bundle.clone())),
+        );
         assert_eq!(
-            before_window(
-                data,
-                update_version("0.2.0"),
-                Ok(Target::MacApp(bundle.clone()))
-            ),
+            before,
             BeforeWindow::Exit {
                 start: bundle.clone(),
             }
         );
+        drop(update_lock);
         assert_eq!(
             fs::read_to_string(bundle.join("Contents/Resources/marker.txt"))
                 .expect("the old marker"),
             "old"
         );
-        assert_eq!(fs::read(data.join(USER_DB)).expect("the database"), b"db");
+        assert_eq!(database_marker(&data.join(USER_DB)).as_deref(), Some("old"));
         let rolled_back = pending::read(&update)
             .expect("the note is read")
             .expect("a note is left");
@@ -3520,7 +4391,7 @@ mod tests {
         assert!(!rolled_back.restart);
 
         assert_eq!(
-            before_window(data, update_version("0.1.0"), Ok(Target::MacApp(bundle))),
+            before_window(data, update_version("0.1.0"), Ok(Target::MacApp(bundle))).0,
             BeforeWindow::Run {
                 notices: vec![Notice::info(
                     "Version 0.2.0 did not start, so the app went back to 0.1.0."
@@ -3528,6 +4399,1252 @@ mod tests {
                 first_start: false,
             }
         );
+        assert_eq!(pending::read(&update), Ok(None));
+    }
+
+    #[test]
+    fn roll_back_restores_the_kept_database_and_keeps_the_newer_one_set_aside() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::Starting, false))
+            .expect("the note is written");
+        let kept = update.join("previous/user.sqlite");
+        {
+            let conn = Connection::open(&kept).expect("the kept database opens");
+            conn.execute_batch(
+                "CREATE TABLE kept (value TEXT NOT NULL);
+                 INSERT INTO kept (value) VALUES ('first'), ('second'), ('third');",
+            )
+            .expect("the kept rows");
+        }
+        let live = data.join(USER_DB);
+        crashed_database_pair(&data.join("crashed-source.sqlite"), &live);
+
+        let (before, update_lock) = before_window(
+            &data,
+            update_version("0.2.0"),
+            Ok(Target::AppImage(program.clone())),
+        );
+        assert_eq!(
+            before,
+            BeforeWindow::Exit {
+                start: program.clone(),
+            }
+        );
+        drop(update_lock);
+
+        assert_eq!(fs::read(&program).expect("the program"), b"old");
+        assert!(!sidecar_path(&live, "-journal").exists());
+        let conn = Connection::open(&live).expect("the restored database opens");
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity check");
+        assert_eq!(integrity, "ok");
+        let mut stmt = conn
+            .prepare("SELECT value FROM kept ORDER BY rowid")
+            .expect("kept select");
+        let rows: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .expect("kept query")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("kept rows");
+        assert_eq!(rows, ["first", "second", "third"]);
+        drop(stmt);
+        drop(conn);
+
+        let replaced = update.join("replaced/user.sqlite");
+        assert!(
+            sidecar_path(&replaced, "-journal").exists(),
+            "the newer database's journal is beside it"
+        );
+        assert_committed_database(&replaced);
+    }
+
+    #[test]
+    fn a_missing_kept_program_keeps_the_live_database_and_clears_the_note_after_one_frame() {
+        let (dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(
+            &update,
+            &startup_note(&program, pending::Stage::Starting, false),
+        )
+        .expect("the note is written");
+        write_database(&update.join("previous/user.sqlite"), "kept");
+        fs::remove_file(update.join("previous/eve.AppImage")).expect("the kept program is missing");
+        write_database(&data.join(USER_DB), "live");
+        let live = data.join(USER_DB);
+        let live_before = fs::read(&live).expect("the live database");
+
+        let (before, update_lock) = before_window(
+            &data,
+            running_version(),
+            Ok(Target::AppImage(program.clone())),
+        );
+        let BeforeWindow::Run {
+            notices,
+            first_start,
+        } = before
+        else {
+            panic!("a failed roll-back opens the window");
+        };
+        assert!(first_start);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].level, status::Level::Error);
+        assert!(notices[0].text.starts_with("Update: "));
+        assert_eq!(fs::read(&live).expect("the live database"), live_before);
+        assert_eq!(
+            pending::read(&update)
+                .expect("the note is read")
+                .map(|note| note.stage),
+            Some(pending::Stage::Starting)
+        );
+
+        let ctx = Context::default();
+        let mut app =
+            App::new(&ctx, config(data.clone(), dir.path().join("cache"))).expect("the app starts");
+        app.clear_update_note_after_first_frame(update_lock);
+        run_frame(&ctx, &mut app);
+        assert_eq!(pending::read(&update), Ok(None));
+
+        let (before, next_lock) =
+            before_window(&data, running_version(), Ok(Target::AppImage(program)));
+        assert_eq!(
+            before,
+            BeforeWindow::Run {
+                notices: Vec::new(),
+                first_start: false,
+            }
+        );
+        assert!(next_lock.is_none());
+        assert_eq!(fs::read(&live).expect("the live database"), live_before);
+    }
+
+    #[test]
+    fn a_temporary_database_copy_that_cannot_be_made_leaves_the_update_alone() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::Starting, false))
+            .expect("the note is written");
+        write_database(&update.join("previous/user.sqlite"), "kept");
+        write_database(&data.join(USER_DB), "live");
+        let live = data.join(USER_DB);
+        let temporary = restored_database_temp(&data);
+        fs::create_dir(&temporary).expect("the obstacle folder");
+        let live_before = fs::read(&live).expect("the live database");
+        let program_before = fs::read(&program).expect("the program");
+        let kept_before = fs::read(update.join("previous/user.sqlite")).expect("the kept");
+        let note_before = fs::read(update.join(pending::PENDING_FILE)).expect("the note");
+
+        let (before, update_lock) = before_window(
+            &data,
+            update_version("0.2.0"),
+            Ok(Target::AppImage(program.clone())),
+        );
+        let BeforeWindow::Run {
+            notices,
+            first_start,
+        } = before
+        else {
+            panic!("a failed roll-back opens the window");
+        };
+        assert!(first_start);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].level, status::Level::Error);
+        assert!(notices[0].text.starts_with("Update: "));
+        assert_eq!(fs::read(&program).expect("the program"), program_before);
+        assert_eq!(fs::read(&live).expect("the live database"), live_before);
+        assert_eq!(
+            fs::read(update.join("previous/user.sqlite")).expect("the kept"),
+            kept_before
+        );
+        assert_eq!(
+            fs::read(update.join(pending::PENDING_FILE)).expect("the note"),
+            note_before
+        );
+        assert!(temporary.is_dir());
+        assert!(!sidecar_path(&temporary, ".tmp").exists());
+        drop(update_lock);
+    }
+
+    #[test]
+    fn a_held_update_lock_stops_the_second_copy_without_touching_any_file() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::Starting, false))
+            .expect("the note is written");
+        write_database(&update.join("previous/user.sqlite"), "kept");
+        write_database(&data.join(USER_DB), "live");
+        let held = hold_update_lock(&data);
+        let before_files = snapshot_tree(&data);
+
+        let (before, update_lock) = before_window_waiting(
+            &data,
+            update_version("0.2.0"),
+            Ok(Target::AppImage(program)),
+            3,
+            &mut || {},
+        );
+
+        assert_eq!(
+            before,
+            BeforeWindow::Stop {
+                text: "EVE Means of Profit is still finishing an update. Wait for its window."
+                    .to_owned(),
+            }
+        );
+        assert!(update_lock.is_none());
+        assert_eq!(snapshot_tree(&data), before_files);
+        assert_eq!(
+            pending::read(&update)
+                .expect("the note is read")
+                .map(|note| note.stage),
+            Some(pending::Stage::Starting)
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn a_lock_let_go_during_the_wait_with_the_note_cleared_starts_the_program() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::Starting, false))
+            .expect("the note is written");
+        write_database(&update.join("previous/user.sqlite"), "kept");
+        write_database(&data.join(USER_DB), "live");
+        let live = data.join(USER_DB);
+        let live_before = fs::read(&live).expect("the live database");
+        let mut held = Some(hold_update_lock(&data));
+        let before_files = snapshot_tree(&data);
+        let mut waited = 0;
+
+        let (before, update_lock) = before_window_waiting(
+            &data,
+            update_version("0.2.0"),
+            Ok(Target::AppImage(program.clone())),
+            5,
+            &mut || {
+                waited += 1;
+                pending::clear(&update).expect("the other copy clears the note");
+                drop(held.take());
+            },
+        );
+
+        assert_eq!(waited, 1);
+        assert_eq!(before, BeforeWindow::Exit { start: program });
+        assert!(update_lock.is_some());
+        drop(update_lock);
+        assert_eq!(pending::read(&update), Ok(None));
+        let note_path = update.join(pending::PENDING_FILE);
+        let expected: Vec<(PathBuf, Vec<u8>)> = before_files
+            .into_iter()
+            .filter(|(path, _)| path != &note_path)
+            .collect();
+        assert_eq!(snapshot_tree(&data), expected);
+        assert_eq!(fs::read(&live).expect("the live database"), live_before);
+    }
+
+    #[test]
+    fn a_waited_start_with_a_rolled_back_note_leaves_the_note_and_files_alone() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::RolledBack, false))
+            .expect("the note is written");
+        let mut held = Some(hold_update_lock(&data));
+        let before_files = snapshot_tree(&data);
+
+        let (before, update_lock) = before_window_waiting(
+            &data,
+            update_version("0.2.0"),
+            Ok(Target::AppImage(program.clone())),
+            5,
+            &mut || drop(held.take()),
+        );
+
+        assert_eq!(before, BeforeWindow::Exit { start: program });
+        assert!(update_lock.is_some());
+        assert_eq!(snapshot_tree(&data), before_files);
+        let kept = pending::read(&update)
+            .expect("the note is read")
+            .expect("the note stays");
+        assert_eq!(kept.stage, pending::Stage::RolledBack);
+        assert!(!kept.restart);
+    }
+
+    #[test]
+    fn three_waited_starts_of_the_failed_version_leave_a_going_back_note_alone() {
+        let state = build_roll_back_state(RollBackPoint::Rename);
+        let live = state.data.join(USER_DB);
+        let note_path = state.update.join(pending::PENDING_FILE);
+        let note_before = fs::read(&note_path).expect("the note");
+        let live_before = fs::read(&live).expect("the restored database");
+        let mut held_file = Some(hold_update_lock(&state.data));
+        let mut held_lock: Option<UpdateLock> = None;
+
+        for _ in 0..3 {
+            let (before, update_lock) = before_window_waiting(
+                &state.data,
+                update_version("0.2.0"),
+                Ok(Target::AppImage(state.program.clone())),
+                3,
+                &mut || {
+                    drop(held_file.take());
+                    drop(held_lock.take());
+                },
+            );
+            assert_eq!(
+                before,
+                BeforeWindow::Exit {
+                    start: state.program.clone(),
+                }
+            );
+            assert_eq!(fs::read(&note_path).expect("the note"), note_before);
+            assert_eq!(fs::read(&live).expect("the restored database"), live_before);
+            held_lock = Some(update_lock.expect("the waited start holds the lock"));
+        }
+        drop(held_lock);
+    }
+
+    #[test]
+    fn a_waited_start_with_a_target_error_goes_on_as_today() {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path();
+        let update = data.join("update");
+        pending::write(
+            &update,
+            &note(
+                Path::new("/Applications/EVE.app"),
+                pending::Stage::Installed,
+                false,
+            ),
+        )
+        .expect("the note is written");
+        let mut held = Some(hold_update_lock(data));
+
+        let (before, update_lock) = before_window_waiting(
+            data,
+            update_version("0.3.0"),
+            Err(UpdateError::MoveToApplications),
+            5,
+            &mut || drop(held.take()),
+        );
+
+        assert_eq!(
+            before,
+            BeforeWindow::Run {
+                notices: vec![Notice::info(
+                    "Move EVE Means of Profit to the Applications folder. Updates do not work from here."
+                )],
+                first_start: false,
+            }
+        );
+        assert!(update_lock.is_none());
+        assert_eq!(pending::read(&update), Ok(None));
+    }
+
+    #[test]
+    fn a_note_that_cannot_be_cleared_is_reported_once_and_retried_until_it_clears() {
+        let (dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(
+            &update,
+            &startup_note(&program, pending::Stage::Installed, false),
+        )
+        .expect("the note is written");
+        write_database(&data.join(USER_DB), "live");
+        let (before, update_lock) =
+            before_window(&data, running_version(), Ok(Target::AppImage(program)));
+        assert_eq!(
+            before,
+            BeforeWindow::Run {
+                notices: Vec::new(),
+                first_start: true,
+            }
+        );
+        drop(update_lock);
+        let note_path = update.join(pending::PENDING_FILE);
+        let note_bytes = fs::read(&note_path).expect("the note");
+        fs::remove_file(&note_path).expect("the note is removed");
+        fs::create_dir(&note_path).expect("the obstacle folder");
+        fs::write(note_path.join("blocker"), b"x").expect("the obstacle is non-empty");
+
+        let ctx = Context::default();
+        let mut app =
+            App::new(&ctx, config(data, dir.path().join("cache"))).expect("the app starts");
+        app.clear_update_note_after_first_frame(None);
+        for frame in 0..3 {
+            run_frame(&ctx, &mut app);
+            let update_errors = app
+                .shared
+                .notices
+                .iter()
+                .filter(|notice| {
+                    notice.level == status::Level::Error && notice.text.starts_with("Update: ")
+                })
+                .count();
+            assert_eq!(update_errors, 1, "frame {frame}");
+        }
+        fs::remove_dir_all(&note_path).expect("the obstacle is gone");
+        fs::write(&note_path, &note_bytes).expect("a real note is back");
+
+        run_frame(&ctx, &mut app);
+        assert_eq!(pending::read(&update), Ok(None));
+        let update_errors = app
+            .shared
+            .notices
+            .iter()
+            .filter(|notice| {
+                notice.level == status::Level::Error && notice.text.starts_with("Update: ")
+            })
+            .count();
+        assert_eq!(update_errors, 1);
+    }
+
+    #[test]
+    fn a_first_start_without_a_database_removes_an_older_kept_one() {
+        for empty in [false, true] {
+            let (_dir, data, program) = update_folder_with_a_kept_program();
+            let update = data.join("update");
+            pending::write(&update, &note(&program, pending::Stage::Installed, false))
+                .expect("the note is written");
+            let kept = update.join("previous/user.sqlite");
+            write_database(&kept, "stale");
+            if empty {
+                fs::write(data.join(USER_DB), b"").expect("an empty database");
+            }
+
+            let (before, update_lock) = before_window(
+                &data,
+                update_version("0.2.0"),
+                Ok(Target::AppImage(program)),
+            );
+            assert_eq!(
+                before,
+                BeforeWindow::Run {
+                    notices: Vec::new(),
+                    first_start: true,
+                }
+            );
+            assert!(!kept.exists(), "no older kept database is left");
+            drop(update_lock);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_install_brings_the_live_database_and_journal_back() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if running_as_root() {
+            println!("skipping the read-only folder test: root ignores file modes");
+            return;
+        }
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::Starting, false))
+            .expect("the note is written");
+        write_database(&update.join("previous/user.sqlite"), "kept");
+        let live = data.join(USER_DB);
+        crashed_database_pair(&data.join("crashed-source.sqlite"), &live);
+        let journal = sidecar_path(&live, "-journal");
+        let live_before = fs::read(&live).expect("the live database");
+        let journal_before = fs::read(&journal).expect("the live journal");
+        let folder = program.parent().expect("the apps folder").to_path_buf();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555))
+            .expect("the program folder is read-only");
+
+        let (before, update_lock) = before_window(
+            &data,
+            update_version("0.2.0"),
+            Ok(Target::AppImage(program.clone())),
+        );
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))
+            .expect("the program folder is writable again");
+        let BeforeWindow::Run {
+            notices,
+            first_start,
+        } = before
+        else {
+            panic!("a failed roll-back opens the window");
+        };
+        assert!(first_start);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].level, status::Level::Error);
+        assert!(notices[0].text.starts_with("Update: "));
+        assert_eq!(fs::read(&program).expect("the program"), b"new");
+        assert_eq!(fs::read(&live).expect("the live database"), live_before);
+        assert_eq!(
+            fs::read(&journal).expect("the live journal"),
+            journal_before
+        );
+        assert!(!update.join("replaced").exists());
+        let temporary = restored_database_temp(&data);
+        assert!(!temporary.exists());
+        assert!(!sidecar_path(&temporary, ".tmp").exists());
+        drop(update_lock);
+    }
+
+    #[test]
+    fn roll_back_finishes_when_the_live_database_was_already_set_aside() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::GoingBack, false))
+            .expect("the note is written");
+        write_database(&update.join("previous/user.sqlite"), "kept");
+        let live = data.join(USER_DB);
+        crashed_database_pair(&data.join("crashed-source.sqlite"), &live);
+        let replaced_folder = update.join("replaced");
+        fs::create_dir_all(&replaced_folder).expect("the replaced folder");
+        let replaced = replaced_folder.join(USER_DB);
+        fs::rename(&live, &replaced).expect("the live database is set aside");
+        let live_journal = sidecar_path(&live, "-journal");
+        assert!(
+            live_journal.exists(),
+            "the journal waits beside the missing database"
+        );
+
+        let (before, update_lock) = before_window(
+            &data,
+            update_version("0.2.0"),
+            Ok(Target::AppImage(program.clone())),
+        );
+        assert_eq!(
+            before,
+            BeforeWindow::Exit {
+                start: program.clone(),
+            }
+        );
+        drop(update_lock);
+
+        assert!(
+            !live_journal.exists(),
+            "the journal moved beside the set-aside database"
+        );
+        assert!(sidecar_path(&replaced, "-journal").exists());
+        assert_eq!(fs::read(&program).expect("the program"), b"old");
+        assert_eq!(database_marker(&live).as_deref(), Some("kept"));
+        assert_committed_database(&replaced);
+        let rolled_back = pending::read(&update)
+            .expect("the note is read")
+            .expect("a note is left");
+        assert_eq!(rolled_back.stage, pending::Stage::RolledBack);
+    }
+
+    #[test]
+    fn a_failed_copy_after_going_back_moves_the_live_journal_beside_the_set_aside_database() {
+        let state = build_roll_back_state(RollBackPoint::DatabaseMoved);
+        let live = state.data.join(USER_DB);
+        let replaced_folder = state.update.join("replaced");
+        let replaced = replaced_folder.join(USER_DB);
+        let live_journal = sidecar_path(&live, "-journal");
+        let replaced_journal = sidecar_path(&replaced, "-journal");
+        let temporary = restored_database_temp(&state.data);
+        fs::remove_file(&temporary).expect("the temporary copy is removed");
+        fs::create_dir(&temporary).expect("the obstacle folder");
+        fs::write(temporary.join("blocker"), b"x").expect("the obstacle is non-empty");
+        let note_path = state.update.join(pending::PENDING_FILE);
+        let note_before = fs::read(&note_path).expect("the note");
+
+        let (before, update_lock) = before_window(
+            &state.data,
+            update_version("0.1.0"),
+            Ok(Target::AppImage(state.program.clone())),
+        );
+        assert_eq!(
+            before,
+            BeforeWindow::Stop {
+                text: bring_back_failed_text(&state.update),
+            }
+        );
+        assert!(update_lock.is_none());
+        assert_eq!(fs::read(&note_path).expect("the note stays"), note_before);
+        assert_eq!(
+            pending::read(&state.update)
+                .expect("the note is read")
+                .map(|note| note.stage),
+            Some(pending::Stage::GoingBack)
+        );
+        assert_eq!(
+            fs::read(&replaced_journal).expect("the set-aside journal"),
+            state.newest_journal
+        );
+        assert!(!live_journal.exists());
+
+        fs::remove_dir_all(&temporary).expect("the obstacle is gone");
+        let (before, update_lock) = before_window(
+            &state.data,
+            update_version("0.1.0"),
+            Ok(Target::AppImage(state.program.clone())),
+        );
+        assert_eq!(
+            before,
+            BeforeWindow::Run {
+                notices: vec![Notice::info(
+                    "Version 0.2.0 did not start, so the app went back to 0.1.0."
+                )],
+                first_start: false,
+            }
+        );
+        assert!(update_lock.is_none());
+        assert_eq!(pending::read(&state.update), Ok(None));
+        assert_kept_database(&live);
+    }
+
+    #[test]
+    fn roll_back_with_the_kept_database_missing_puts_the_newest_database_back() {
+        let state = build_roll_back_state(RollBackPoint::Journals);
+        let live = state.data.join(USER_DB);
+        let kept = state.update.join("previous/user.sqlite");
+        fs::remove_file(&kept).expect("the kept database is gone");
+        let (before, update_lock) = before_window(
+            &state.data,
+            update_version("0.2.0"),
+            Ok(Target::AppImage(state.program.clone())),
+        );
+        let BeforeWindow::Run {
+            notices,
+            first_start,
+        } = before
+        else {
+            panic!("a failed roll-back opens the window");
+        };
+        assert!(first_start);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].level, status::Level::Error);
+        assert_eq!(
+            notices[0].text,
+            format!(
+                "Update: {}",
+                UpdateError::Io(format!("{}: the kept database is missing", kept.display()))
+            )
+        );
+        drop(update_lock);
+
+        assert_eq!(fs::read(&state.program).expect("the program"), b"new");
+        assert_eq!(fs::read(&live).expect("the live database"), state.newest_db);
+        assert_eq!(
+            fs::read(sidecar_path(&live, "-journal")).expect("the live journal"),
+            state.newest_journal
+        );
+        assert!(!state.update.join("replaced").exists());
+    }
+
+    #[test]
+    fn clearing_after_the_first_frame_leaves_other_notes_untouched() {
+        let (dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        write_database(&data.join(USER_DB), "live");
+        let ctx = Context::default();
+        let mut app =
+            App::new(&ctx, config(data, dir.path().join("cache"))).expect("the app starts");
+        for untouched in [
+            note(&program, pending::Stage::Installed, false),
+            startup_note(&program, pending::Stage::Installed, false),
+            note(&program, pending::Stage::Starting, false),
+        ] {
+            pending::write(&update, &untouched).expect("the other note is written");
+            let note_path = update.join(pending::PENDING_FILE);
+            let note_before = fs::read(&note_path).expect("the other note");
+            app.clear_update_note_after_first_frame(None);
+            run_frame(&ctx, &mut app);
+            assert_eq!(fs::read(&note_path).expect("the other note"), note_before);
+            assert_eq!(pending::read(&update), Ok(Some(untouched)));
+        }
+    }
+
+    #[test]
+    fn roll_back_finishes_from_every_kill_point() {
+        for point in ROLL_BACK_POINTS {
+            let state = build_roll_back_state(point);
+            let live = state.data.join(USER_DB);
+            let replaced = state.update.join("replaced").join(USER_DB);
+            let (before, update_lock) = before_window(
+                &state.data,
+                update_version("0.2.0"),
+                Ok(Target::AppImage(state.program.clone())),
+            );
+            assert_eq!(
+                before,
+                BeforeWindow::Exit {
+                    start: state.program.clone(),
+                },
+                "{point:?}"
+            );
+            drop(update_lock);
+            assert_eq!(
+                fs::read(&state.program).expect("the program"),
+                b"old",
+                "{point:?}"
+            );
+            assert_kept_database(&live);
+            assert!(!sidecar_path(&live, "-journal").exists(), "{point:?}");
+            assert_eq!(
+                fs::read(&replaced).expect("the replaced database"),
+                state.newest_db,
+                "{point:?}"
+            );
+            assert_eq!(
+                fs::read(sidecar_path(&replaced, "-journal")).expect("the replaced journal"),
+                state.newest_journal,
+                "{point:?}"
+            );
+            assert_committed_database(&replaced);
+            let rolled_back = pending::read(&state.update)
+                .expect("the note is read")
+                .expect("a note is left");
+            assert_eq!(rolled_back.stage, pending::Stage::RolledBack, "{point:?}");
+            assert!(!rolled_back.restart, "{point:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_kept_program_brings_the_newest_database_back_from_every_kill_point() {
+        for point in ROLL_BACK_POINTS {
+            let state = build_roll_back_state(point);
+            let live = state.data.join(USER_DB);
+            fs::remove_file(state.update.join("previous/eve.AppImage"))
+                .expect("the kept program is missing");
+            let (before, update_lock) = before_window(
+                &state.data,
+                update_version("0.2.0"),
+                Ok(Target::AppImage(state.program.clone())),
+            );
+            let BeforeWindow::Run {
+                notices,
+                first_start,
+            } = before
+            else {
+                panic!("{point:?}: a failed roll-back opens the window");
+            };
+            assert!(first_start, "{point:?}");
+            assert_eq!(notices.len(), 1, "{point:?}");
+            assert_eq!(notices[0].level, status::Level::Error, "{point:?}");
+            assert!(notices[0].text.starts_with("Update: "), "{point:?}");
+            assert!(update_lock.is_some(), "{point:?}");
+            drop(update_lock);
+            assert_eq!(
+                fs::read(&live).expect("the live database"),
+                state.newest_db,
+                "{point:?}"
+            );
+            assert_eq!(
+                fs::read(sidecar_path(&live, "-journal")).expect("the live journal"),
+                state.newest_journal,
+                "{point:?}"
+            );
+            assert_committed_database(&live);
+            let replaced_folder = state.update.join("replaced");
+            assert!(
+                !replaced_folder.exists()
+                    || fs::read_dir(&replaced_folder)
+                        .expect("the replaced folder")
+                        .next()
+                        .is_none(),
+                "{point:?}"
+            );
+            assert_eq!(
+                pending::read(&state.update)
+                    .expect("the note is read")
+                    .map(|note| note.stage),
+                Some(pending::Stage::GoingBack),
+                "{point:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_bring_back_stops_and_the_next_start_finishes() {
+        let state = build_roll_back_state(RollBackPoint::Journals);
+        let live = state.data.join(USER_DB);
+        let replaced_folder = state.update.join("replaced");
+        let replaced = replaced_folder.join(USER_DB);
+        fs::create_dir(&live).expect("the obstacle folder");
+        fs::write(live.join("blocker"), b"x").expect("the obstacle is non-empty");
+
+        let (before, update_lock) = before_window(
+            &state.data,
+            update_version("0.2.0"),
+            Ok(Target::AppImage(state.program.clone())),
+        );
+        assert_eq!(
+            before,
+            BeforeWindow::Stop {
+                text: format!(
+                    "EVE Means of Profit could not finish going back to the version before. Your data is safe in {}. Close other copies of the app and start it again.",
+                    replaced_folder.display()
+                ),
+            }
+        );
+        assert!(update_lock.is_none());
+        assert_eq!(
+            pending::read(&state.update)
+                .expect("the note is read")
+                .map(|note| note.stage),
+            Some(pending::Stage::GoingBack)
+        );
+        assert_eq!(
+            fs::read(&replaced).expect("the replaced database"),
+            state.newest_db
+        );
+        assert_eq!(
+            fs::read(sidecar_path(&replaced, "-journal")).expect("the replaced journal"),
+            state.newest_journal
+        );
+
+        fs::remove_dir_all(&live).expect("the obstacle is gone");
+        let (before, update_lock) = before_window(
+            &state.data,
+            update_version("0.2.0"),
+            Ok(Target::AppImage(state.program.clone())),
+        );
+        assert_eq!(
+            before,
+            BeforeWindow::Exit {
+                start: state.program.clone(),
+            }
+        );
+        drop(update_lock);
+        assert_eq!(fs::read(&state.program).expect("the program"), b"old");
+        assert_kept_database(&live);
+        assert_eq!(
+            fs::read(&replaced).expect("the replaced database"),
+            state.newest_db
+        );
+        assert!(sidecar_path(&replaced, "-journal").exists());
+        assert_committed_database(&replaced);
+    }
+
+    #[test]
+    fn another_version_finishes_a_going_back_note_with_the_right_database() {
+        for point in [RollBackPoint::DatabaseMoved, RollBackPoint::Journals] {
+            let state = build_roll_back_state(point);
+            let live = state.data.join(USER_DB);
+            let (before, update_lock) = before_window(
+                &state.data,
+                update_version("0.3.0"),
+                Ok(Target::AppImage(state.program.clone())),
+            );
+            assert_eq!(
+                before,
+                BeforeWindow::Run {
+                    notices: Vec::new(),
+                    first_start: false,
+                },
+                "Stale {point:?}"
+            );
+            assert!(update_lock.is_none(), "Stale {point:?}");
+            assert_eq!(pending::read(&state.update), Ok(None), "Stale {point:?}");
+            assert_committed_database(&live);
+
+            let state = build_roll_back_state(point);
+            let live = state.data.join(USER_DB);
+            let replaced = state.update.join("replaced").join(USER_DB);
+            let (before, update_lock) = before_window(
+                &state.data,
+                update_version("0.1.0"),
+                Ok(Target::AppImage(state.program.clone())),
+            );
+            assert_eq!(
+                before,
+                BeforeWindow::Run {
+                    notices: vec![Notice::info(
+                        "Version 0.2.0 did not start, so the app went back to 0.1.0."
+                    )],
+                    first_start: false,
+                },
+                "CameBack {point:?}"
+            );
+            assert!(update_lock.is_none(), "CameBack {point:?}");
+            assert_eq!(pending::read(&state.update), Ok(None), "CameBack {point:?}");
+            assert_kept_database(&live);
+            assert!(
+                !sidecar_path(&live, "-journal").exists(),
+                "CameBack {point:?}"
+            );
+            assert_eq!(
+                fs::read(&replaced).expect("the replaced database stays"),
+                state.newest_db,
+                "CameBack {point:?}"
+            );
+            assert!(
+                sidecar_path(&replaced, "-journal").exists(),
+                "CameBack {point:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_going_back_note_that_cannot_be_finished_stops_and_keeps_the_note() {
+        for running in ["0.3.0", "0.1.0"] {
+            let state = build_roll_back_state(RollBackPoint::Journals);
+            let live = state.data.join(USER_DB);
+            fs::create_dir(&live).expect("the obstacle folder");
+            fs::write(live.join("blocker"), b"x").expect("the obstacle is non-empty");
+            let note_path = state.update.join(pending::PENDING_FILE);
+            let note_before = fs::read(&note_path).expect("the note");
+
+            let (before, update_lock) = before_window(
+                &state.data,
+                update_version(running),
+                Ok(Target::AppImage(state.program.clone())),
+            );
+
+            assert_eq!(
+                before,
+                BeforeWindow::Stop {
+                    text: bring_back_failed_text(&state.update),
+                },
+                "{running}"
+            );
+            assert!(update_lock.is_none(), "{running}");
+            assert_eq!(
+                fs::read(&note_path).expect("the note stays"),
+                note_before,
+                "{running}"
+            );
+            assert_eq!(
+                pending::read(&state.update)
+                    .expect("the note is read")
+                    .map(|note| note.stage),
+                Some(pending::Stage::GoingBack),
+                "{running}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_going_back_note_with_no_databases_left_is_cleared() {
+        for running in ["0.3.0", "0.1.0"] {
+            let (_dir, data, program) = update_folder_with_a_kept_program();
+            let update = data.join("update");
+            pending::write(&update, &note(&program, pending::Stage::GoingBack, false))
+                .expect("the note is written");
+
+            let (before, update_lock) = before_window(
+                &data,
+                update_version(running),
+                Ok(Target::AppImage(program)),
+            );
+
+            let expected = if running == "0.3.0" {
+                BeforeWindow::Run {
+                    notices: Vec::new(),
+                    first_start: false,
+                }
+            } else {
+                BeforeWindow::Run {
+                    notices: vec![Notice::info(
+                        "Version 0.2.0 did not start, so the app went back to 0.1.0.",
+                    )],
+                    first_start: false,
+                }
+            };
+            assert_eq!(before, expected, "{running}");
+            assert!(update_lock.is_none(), "{running}");
+            assert_eq!(pending::read(&update), Ok(None), "{running}");
+        }
+    }
+
+    #[test]
+    fn an_old_replaced_set_is_not_touched_by_an_early_error_while_starting() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::Starting, false))
+            .expect("the note is written");
+        write_database(&update.join("previous/user.sqlite"), "kept");
+        let live = data.join(USER_DB);
+        write_database(&live, "live");
+        fs::write(sidecar_path(&live, "-journal"), b"live-journal").expect("the live journal");
+        let old_replaced_folder = update.join("replaced");
+        fs::create_dir(&old_replaced_folder).expect("the old replaced folder");
+        let old_replaced = old_replaced_folder.join(USER_DB);
+        write_database(&old_replaced, "older-set");
+        fs::write(sidecar_path(&old_replaced, "-journal"), b"older-journal")
+            .expect("the old replaced journal");
+        let live_before = fs::read(&live).expect("the live database");
+        let live_journal_before =
+            fs::read(sidecar_path(&live, "-journal")).expect("the live journal");
+        let replaced_before = fs::read(&old_replaced).expect("the old replaced database");
+        let replaced_journal_before =
+            fs::read(sidecar_path(&old_replaced, "-journal")).expect("the old replaced journal");
+        let note_path = update.join(pending::PENDING_FILE);
+        let note_before = fs::read(&note_path).expect("the note");
+        fs::remove_file(update.join("previous/eve.AppImage")).expect("the kept program is missing");
+
+        let (before, update_lock) = before_window_waiting(
+            &data,
+            update_version("0.2.0"),
+            Ok(Target::AppImage(program)),
+            0,
+            &mut || {},
+        );
+
+        let BeforeWindow::Run {
+            notices,
+            first_start,
+        } = before
+        else {
+            panic!("an early error opens the window");
+        };
+        assert!(first_start);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].level, status::Level::Error);
+        assert!(notices[0].text.starts_with("Update: "));
+        assert!(update_lock.is_some());
+        drop(update_lock);
+        assert_eq!(fs::read(&live).expect("the live database"), live_before);
+        assert_eq!(
+            fs::read(sidecar_path(&live, "-journal")).expect("the live journal"),
+            live_journal_before
+        );
+        assert_eq!(
+            fs::read(&old_replaced).expect("the old replaced database"),
+            replaced_before
+        );
+        assert_eq!(
+            fs::read(sidecar_path(&old_replaced, "-journal")).expect("the old replaced journal"),
+            replaced_journal_before
+        );
+        assert_eq!(fs::read(&note_path).expect("the note"), note_before);
+    }
+
+    #[test]
+    fn a_last_note_that_cannot_be_written_still_starts_the_old_program_which_clears_it() {
+        let state = build_roll_back_state(RollBackPoint::Install);
+        let obstacle = state.update.join(format!("{}.tmp", pending::PENDING_FILE));
+        fs::create_dir(&obstacle).expect("the obstacle folder");
+
+        let (before, update_lock) = before_window(
+            &state.data,
+            update_version("0.2.0"),
+            Ok(Target::AppImage(state.program.clone())),
+        );
+
+        assert_eq!(
+            before,
+            BeforeWindow::Exit {
+                start: state.program.clone(),
+            }
+        );
+        drop(update_lock);
+        assert_eq!(
+            pending::read(&state.update)
+                .expect("the note is read")
+                .map(|note| note.stage),
+            Some(pending::Stage::GoingBack)
+        );
+        fs::remove_dir(&obstacle).expect("the obstacle is gone");
+
+        let (before, update_lock) = before_window(
+            &state.data,
+            update_version("0.1.0"),
+            Ok(Target::AppImage(state.program.clone())),
+        );
+        assert_eq!(
+            before,
+            BeforeWindow::Run {
+                notices: vec![Notice::info(
+                    "Version 0.2.0 did not start, so the app went back to 0.1.0."
+                )],
+                first_start: false,
+            }
+        );
+        assert!(update_lock.is_none());
+        assert_eq!(pending::read(&state.update), Ok(None));
+        assert_eq!(fs::read(&state.program).expect("the program"), b"old");
+    }
+
+    #[test]
+    fn start_old_runs_once_then_the_same_start_is_stale() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::RolledBack, false))
+            .expect("the note is written");
+
+        let (before, update_lock) = before_window(
+            &data,
+            update_version("0.2.0"),
+            Ok(Target::AppImage(program.clone())),
+        );
+        assert_eq!(
+            before,
+            BeforeWindow::Exit {
+                start: program.clone(),
+            }
+        );
+        assert!(update_lock.is_some());
+        drop(update_lock);
+        let written = pending::read(&update)
+            .expect("the note is read")
+            .expect("a note is left");
+        assert_eq!(written.stage, pending::Stage::RolledBack);
+        assert!(written.restart);
+
+        let (before, update_lock) = before_window(
+            &data,
+            update_version("0.2.0"),
+            Ok(Target::AppImage(program)),
+        );
+        assert_eq!(
+            before,
+            BeforeWindow::Run {
+                notices: Vec::new(),
+                first_start: false,
+            }
+        );
+        assert!(update_lock.is_none());
+        assert_eq!(pending::read(&update), Ok(None));
+    }
+
+    #[test]
+    fn start_old_that_cannot_write_its_note_stops_with_the_error_text() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::RolledBack, false))
+            .expect("the note is written");
+        let obstacle = update.join(format!("{}.tmp", pending::PENDING_FILE));
+        fs::create_dir(&obstacle).expect("the obstacle folder");
+
+        let (before, update_lock) = before_window_waiting(
+            &data,
+            update_version("0.2.0"),
+            Ok(Target::AppImage(program)),
+            0,
+            &mut || {},
+        );
+
+        let BeforeWindow::Stop { text } = before else {
+            panic!("a failed note write stops the start");
+        };
+        assert!(
+            text.starts_with("could not update the app's files:"),
+            "{text}"
+        );
+        assert!(update_lock.is_none());
+        assert_eq!(
+            pending::read(&update)
+                .expect("the note is read")
+                .map(|note| note.stage),
+            Some(pending::Stage::RolledBack)
+        );
+    }
+
+    #[test]
+    fn the_update_lock_is_held_before_the_first_frame_and_free_after_the_clearing_frame() {
+        let (dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(
+            &update,
+            &startup_note(&program, pending::Stage::Installed, false),
+        )
+        .expect("the note is written");
+        write_database(&data.join(USER_DB), "kept");
+        let (before, update_lock) =
+            before_window(&data, running_version(), Ok(Target::AppImage(program)));
+        assert_eq!(
+            before,
+            BeforeWindow::Run {
+                notices: Vec::new(),
+                first_start: true,
+            }
+        );
+        let update_lock = update_lock.expect("the first start holds the lock");
+        let lock_path = update.join(STARTING_LOCK);
+        let lock_is_held = || {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .expect("the lock file opens");
+            match file.try_lock() {
+                Ok(()) => false,
+                Err(fs::TryLockError::WouldBlock) => true,
+                Err(fs::TryLockError::Error(error)) => panic!("lock probe failed: {error}"),
+            }
+        };
+        assert!(lock_is_held(), "the lock is held before the first frame");
+
+        let ctx = Context::default();
+        let mut app =
+            App::new(&ctx, config(data, dir.path().join("cache"))).expect("the app starts");
+        app.clear_update_note_after_first_frame(Some(update_lock));
+        assert!(
+            update.join(pending::PENDING_FILE).exists(),
+            "the note waits for the frame"
+        );
+        assert!(lock_is_held(), "the lock is still held before the frame");
+        run_frame(&ctx, &mut app);
+        assert_eq!(pending::read(&update), Ok(None));
+        assert!(!lock_is_held(), "the lock is free after the clearing frame");
+    }
+
+    #[test]
+    fn clearing_after_the_first_frame_accepts_a_going_back_note() {
+        let (dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(
+            &update,
+            &startup_note(&program, pending::Stage::GoingBack, false),
+        )
+        .expect("the note is written");
+        write_database(&data.join(USER_DB), "live");
+        let ctx = Context::default();
+        let mut app =
+            App::new(&ctx, config(data, dir.path().join("cache"))).expect("the app starts");
+        app.clear_update_note_after_first_frame(None);
+        run_frame(&ctx, &mut app);
+        assert_eq!(pending::read(&update), Ok(None));
+    }
+
+    #[test]
+    fn a_left_over_windows_old_file_is_removed_on_an_ordinary_start_and_after_coming_back() {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path().to_path_buf();
+        let apps = data.join("apps");
+        fs::create_dir_all(&apps).expect("the apps folder");
+        let program = apps.join("eve.exe");
+        fs::write(&program, b"old").expect("the program");
+        let old_file = apps.join(".eve.exe.old");
+        fs::write(&old_file, b"older").expect("the old file");
+
+        let (before, update_lock) = before_window_waiting(
+            &data,
+            update_version("0.1.0"),
+            Ok(Target::Windows(program.clone())),
+            0,
+            &mut || {},
+        );
+        assert_eq!(
+            before,
+            BeforeWindow::Run {
+                notices: Vec::new(),
+                first_start: false,
+            }
+        );
+        assert!(update_lock.is_none());
+        assert!(!old_file.exists());
+
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::RolledBack, false))
+            .expect("the note is written");
+        fs::write(&old_file, b"older").expect("the old file is back");
+        let (before, update_lock) = before_window_waiting(
+            &data,
+            update_version("0.1.0"),
+            Ok(Target::Windows(program)),
+            0,
+            &mut || {},
+        );
+        assert_eq!(
+            before,
+            BeforeWindow::Run {
+                notices: vec![Notice::info(
+                    "Version 0.2.0 did not start, so the app went back to 0.1.0."
+                )],
+                first_start: false,
+            }
+        );
+        assert!(update_lock.is_none());
+        assert!(!old_file.exists());
         assert_eq!(pending::read(&update), Ok(None));
     }
 }

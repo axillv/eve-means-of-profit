@@ -681,6 +681,39 @@ mod tests {
     }
 
     #[test]
+    fn a_going_back_note_is_not_a_waiting_note() {
+        let app = App::new();
+        let update = app.update_dir();
+        pending::write(
+            &update,
+            &Pending {
+                from: version("0.1.0"),
+                to: version("0.2.0"),
+                program: app.program.clone(),
+                stage: Stage::GoingBack,
+                restart: false,
+            },
+        )
+        .unwrap();
+        let (key, signature) = signed(BYTES, &trusted_comment(version("0.2.0"), FILE));
+        let fetch = FakeFetch::new(signature, BYTES);
+
+        assert_eq!(run(&app, &fetch, &key), Ok(()));
+
+        assert_eq!(fs::read(&app.program).unwrap(), BYTES);
+        assert_eq!(
+            pending::read(&update),
+            Ok(Some(Pending {
+                from: version("0.1.0"),
+                to: version("0.2.0"),
+                program: app.program,
+                stage: Stage::Installed,
+                restart: false,
+            }))
+        );
+    }
+
+    #[test]
     fn a_note_that_cannot_be_read_as_a_file_stops_before_any_download() {
         let app = App::new();
         let update = app.update_dir();
