@@ -2,10 +2,6 @@
 
 use crate::Shared;
 
-#[expect(
-    dead_code,
-    reason = "the old trade-route page code is kept until its files are removed"
-)]
 pub mod books;
 pub mod buy_style;
 pub mod data;
@@ -20,15 +16,9 @@ pub mod hub_settings;
 pub mod hub_update;
 pub mod inputs;
 pub mod page;
-pub mod picks;
 pub mod place;
 pub mod restock_view;
 pub mod settings_store;
-#[expect(
-    dead_code,
-    reason = "the old trade-route page code is kept until its files are removed"
-)]
-pub mod update;
 
 /// The words for an age and whether it is past its limit.
 pub fn header_age(age: i64, limit: i64) -> (String, bool) {
@@ -124,7 +114,10 @@ mod tests {
     fn an_age_reads_in_whole_units_and_turns_amber_past_its_limit() {
         assert_eq!(header_age(0, 900), ("just now".to_owned(), false));
         assert_eq!(header_age(59, 900), ("just now".to_owned(), false));
+        assert_eq!(header_age(60, 900), ("1 min old".to_owned(), false));
         assert_eq!(header_age(120, 900), ("2 min old".to_owned(), false));
+        assert_eq!(header_age(900, 900), ("15 min old".to_owned(), false));
+        assert_eq!(header_age(901, 900), ("15 min old".to_owned(), true));
         assert_eq!(header_age(1_860, 1_800), ("31 min old".to_owned(), true));
         assert_eq!(header_age(7_200, 900), ("2 h old".to_owned(), true));
         assert_eq!(header_age(-5, 900), ("just now".to_owned(), false));

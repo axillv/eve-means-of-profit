@@ -893,7 +893,6 @@ impl App {
             self.check_for_new_version(true);
         }
         characters::tick(&mut self.shared, &self.ctx);
-        markets::update::tick(&mut self.shared, &self.ctx);
         markets::history_import::tick(&mut self.shared, &self.ctx);
         // The keep-refreshing setting's own tick: one quiet refresh each time its gap runs out.
         self.refresh_when_due();
