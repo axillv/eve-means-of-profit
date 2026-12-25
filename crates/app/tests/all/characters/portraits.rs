@@ -62,7 +62,6 @@ fn the_characters_page_matches_its_snapshot() {
     // the Assets and Jobs cells as changed; re-sort so the table clears those marks.
     eve_means_of_profit::table::resort_all(&harness.ctx);
     frames(&mut harness);
-    crate::ui::no_images(&mut harness);
     harness.snapshot("characters");
     fs::remove_dir_all(&jeve).expect("the folder goes");
 }
