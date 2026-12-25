@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mop_core::fees::{BrokerFee, FeeError, instant_sell, sell_order};
+use mop_core::freight::unit_charge;
 use mop_core::industry::TypeId;
 use mop_core::money::{Money, Rate};
 use mop_core::price_step::one_step_under;
@@ -20,6 +21,7 @@ use crate::kit::presets::{Choice, Presets};
 use super::books::{Book, broker_rate, sales_rate};
 use super::buy_style;
 use super::data::PageData;
+use super::freight::Freight;
 use super::settings_store;
 
 /// Ten-thousandths of a unit in one whole m³.
@@ -59,8 +61,22 @@ pub struct PageInputs {
     pub cargo: Volume,
     /// The budget the run uses, when it has one.
     pub budget: Option<Money>,
+    /// The freight the active hub or unsaved pair counts, worked out once per load.
+    pub freight: Freight,
+    /// For each kept stock type: what one unit costs to buy (without broker fees) and the
+    /// freight paid on it.
+    pub values: BTreeMap<TypeId, StockValue>,
     /// One share per covered character, in the caller's order.
     pub shares: Vec<Share>,
+}
+
+/// The per-unit values the Restock footer needs beside each stock item.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StockValue {
+    /// What one unit costs to buy, without broker fees, for collateral.
+    pub unit_value: Money,
+    /// The per-unit freight already taken from the item's unit profit.
+    pub unit_freight: Money,
 }
 
 /// One character's seven days at the hub, for the hub card.
@@ -94,6 +110,7 @@ pub fn build(
     places: &Places,
     names: impl Fn(TypeId) -> String,
     characters: &[(u64, String)],
+    freight: &Freight,
 ) -> PageInputs {
     let default_hub = Hub::default();
     let hub = data.hub.as_ref().unwrap_or(&default_hub);
@@ -101,7 +118,7 @@ pub fn build(
     let broker_ppm = broker_rate(fees);
     let broker = BrokerFee::Npc(broker_ppm);
 
-    let (items, unknown_profit) = stock_items(data, hub, tax, broker_ppm, broker);
+    let (items, unknown_profit, values) = stock_items(data, hub, tax, broker_ppm, broker, freight);
     // Each stock type is visited once, so the included items can never outnumber the stock list.
     let left_out = data.stock.len().saturating_sub(items.len());
 
@@ -140,20 +157,30 @@ pub fn build(
         fees: *fees,
         cargo,
         budget,
+        freight: freight.clone(),
+        values,
         shares,
     }
 }
 
-/// One item per stock type with a book and a known cost, and the stock types with no hub price.
+/// One item per stock type with a book and a known cost, the stock types with no hub price, and
+/// each kept type's per-unit cost and freight.
 fn stock_items(
     data: &PageData,
     hub: &Hub,
     tax: Rate,
     broker_ppm: Rate,
     broker: BrokerFee,
-) -> (Vec<RestockItem>, BTreeSet<TypeId>) {
+    freight: &Freight,
+) -> (
+    Vec<RestockItem>,
+    BTreeSet<TypeId>,
+    BTreeMap<TypeId, StockValue>,
+) {
+    let unit_card = freight.unit_card();
     let mut items = Vec::new();
     let mut unknown_profit = BTreeSet::new();
+    let mut values = BTreeMap::new();
     for &type_id in &data.stock {
         let Some(book) = data.books.iter().find(|book| book.type_id == type_id) else {
             continue;
@@ -166,14 +193,27 @@ fn stock_items(
             .get(&type_id)
             .copied()
             .unwrap_or(hub.buy_style);
-        let Some(unit_cost) = unit_cost(book, style, broker_ppm) else {
+        let Some(goods) = goods_value(book, style) else {
             continue;
         };
-        let (unit_profit, unknown) = match profit(book, hub.sell_style, unit_cost, tax, broker) {
+        let Some(unit_cost) = unit_cost(style, goods, broker_ppm) else {
+            continue;
+        };
+        let (mut unit_profit, unknown) = match profit(book, hub.sell_style, unit_cost, tax, broker)
+        {
             Err(_) => continue,
             Ok(None) => (Money::ZERO, true),
             Ok(Some(profit)) => (profit, false),
         };
+        let mut unit_freight = Money::ZERO;
+        if !unknown
+            && let Some(card) = unit_card.as_ref()
+            && let Ok(charge) = unit_charge(card, type_id, book.unit_volume, goods)
+            && let Some(after) = unit_profit.checked_sub(charge.total)
+        {
+            unit_profit = after;
+            unit_freight = charge.total;
+        }
         if unknown {
             unknown_profit.insert(type_id);
         }
@@ -201,8 +241,15 @@ fn stock_items(
             unit_profit,
             unit_volume: book.unit_volume,
         });
+        values.insert(
+            type_id,
+            StockValue {
+                unit_value: goods,
+                unit_freight,
+            },
+        );
     }
-    (items, unknown_profit)
+    (items, unknown_profit, values)
 }
 
 /// One share per covered character, in the order given.
@@ -240,15 +287,23 @@ fn listed(orders: Option<&[OwnOrder]>) -> Option<u64> {
         .try_fold(0_u64, |sum, order| sum.checked_add(order.volume_remain))
 }
 
-/// What one unit costs to buy at the source: from the cheapest sell order, or a buy order's bid
-/// plus the broker fee on it.
-fn unit_cost(book: &Book, style: BuyStyle, broker: Rate) -> Option<Money> {
+/// What one unit costs to buy at the source without a broker fee: the cheapest sell order, or
+/// the bid placed one step over the best buy order.
+fn goods_value(book: &Book, style: BuyStyle) -> Option<Money> {
     match style {
         BuyStyle::SellOrders => book.sell.iter().map(|order| order.price).min(),
+        BuyStyle::BuyOrder => buy_style::bid(book),
+    }
+}
+
+/// What one unit costs to buy at the source: the goods value, plus the broker fee of a buy
+/// order placed at that value.
+fn unit_cost(style: BuyStyle, goods: Money, broker: Rate) -> Option<Money> {
+    match style {
+        BuyStyle::SellOrders => Some(goods),
         BuyStyle::BuyOrder => {
-            let bid = buy_style::bid(book)?;
-            let fee = fee_up(bid, broker)?;
-            bid.checked_add(fee)
+            let fee = fee_up(goods, broker)?;
+            goods.checked_add(fee)
         }
     }
 }
@@ -304,12 +359,14 @@ fn cargo_volume(presets: &Presets, choice: Choice) -> Volume {
 
 #[cfg(test)]
 mod tests {
+    use mop_core::freight::RateCard;
     use mop_core::money::{Money, Rate};
+    use mop_core::restock::{RestockSettings, restock};
     use mop_core::trade_route::Order;
     use mop_core::volume::Volume;
     use mop_store::FeeSettings;
     use mop_store::hub_sales::{CharacterSales, ItemSales};
-    use mop_store::hubs::{BuyStyle, Hub};
+    use mop_store::hubs::{BuyStyle, Hauling, Hub};
     use mop_store::orders::{OwnOrder, StationOrders};
     use mop_store::plans::SellMode as StoredSellMode;
 
@@ -389,7 +446,14 @@ mod tests {
             buys: BTreeMap::new(),
         };
 
-        let inputs = build(&data, &FeeSettings::default(), &places(), name, &[]);
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
         assert_eq!(inputs.items.len(), 1);
         assert_eq!(inputs.left_out, 1);
         assert_eq!(inputs.items[0].type_id, 34);
@@ -397,7 +461,14 @@ mod tests {
         assert_eq!(inputs.items[0].region_sold_a_day, Some(10));
 
         data.details.insert(34, detail(Some(71)));
-        let inputs = build(&data, &FeeSettings::default(), &places(), name, &[]);
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
         assert_eq!(inputs.items[0].region_sold_a_day, Some(10));
     }
 
@@ -412,7 +483,14 @@ mod tests {
         data.books = vec![sell_book, buy_book];
         data.item_styles.insert(35, BuyStyle::BuyOrder);
 
-        let inputs = build(&data, &FeeSettings::default(), &places(), name, &[]);
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
         assert_eq!(inputs.left_out, 0);
         assert_eq!(inputs.items.len(), 2);
         assert_eq!(inputs.items[0].unit_cost, isk("4.00"));
@@ -451,7 +529,14 @@ mod tests {
         loss.buy = vec![order(isk("100.00"), 10)];
         data.books = vec![no_buyer, loss];
 
-        let inputs = build(&data, &FeeSettings::default(), &places(), name, &[]);
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
         assert_eq!(inputs.left_out, 0);
         assert_eq!(inputs.unknown_profit, BTreeSet::from([34]));
         assert_eq!(inputs.items.len(), 2);
@@ -468,11 +553,25 @@ mod tests {
         sell_book.sell = vec![order(isk("4.00"), 10)];
         data.books = vec![sell_book];
 
-        let inputs = build(&data, &FeeSettings::default(), &places(), name, &[]);
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
         assert_eq!(inputs.items[0].your_sold_a_day, None);
 
         data.sales.sales = Some(Money::ZERO);
-        let inputs = build(&data, &FeeSettings::default(), &places(), name, &[]);
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
         assert_eq!(inputs.items[0].your_sold_a_day, Some(0));
 
         data.sales.items.insert(
@@ -482,7 +581,14 @@ mod tests {
                 region_units: None,
             },
         );
-        let inputs = build(&data, &FeeSettings::default(), &places(), name, &[]);
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
         assert_eq!(inputs.items[0].your_sold_a_day, Some(10));
     }
 
@@ -498,7 +604,14 @@ mod tests {
             buys: BTreeMap::new(),
         };
 
-        let inputs = build(&data, &FeeSettings::default(), &places(), name, &[]);
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
         assert!(inputs.items.is_empty());
         assert_eq!(inputs.left_out, 1);
         assert!(inputs.unknown_profit.is_empty());
@@ -512,7 +625,14 @@ mod tests {
         sell_book.sell = vec![order(isk("4.00"), 10)];
         data.books = vec![sell_book, book(99)];
 
-        let inputs = build(&data, &FeeSettings::default(), &places(), name, &[]);
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
         assert_eq!(
             inputs.names,
             BTreeMap::from([(34, "Type 34".to_owned()), (99, "Type 99".to_owned()),])
@@ -558,7 +678,14 @@ mod tests {
             (9003, "Unread".to_owned()),
         ];
 
-        let inputs = build(&data, &FeeSettings::default(), &places(), name, &characters);
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &characters,
+            &Freight::NotCounted,
+        );
         assert_eq!(
             inputs.shares,
             vec![
@@ -587,7 +714,14 @@ mod tests {
     #[test]
     fn cargo_and_budget_come_from_the_hub_or_the_chosen_presets() {
         let mut data = PageData::default();
-        let inputs = build(&data, &FeeSettings::default(), &places(), name, &[]);
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
         assert_eq!(inputs.cargo, volume(62_500));
         assert_eq!(inputs.budget, None);
 
@@ -602,7 +736,14 @@ mod tests {
         };
         data.cargo_pick = Choice::Preset(0);
         data.settings.budget.chosen = Choice::Preset(0);
-        let inputs = build(&data, &FeeSettings::default(), &places(), name, &[]);
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
         assert_eq!(inputs.cargo, volume(80_000));
         assert_eq!(inputs.budget, Some(isk("500,000,000.00")));
 
@@ -611,8 +752,169 @@ mod tests {
             budget: Some(isk("250,000,000.00")),
             ..Hub::default()
         });
-        let inputs = build(&data, &FeeSettings::default(), &places(), name, &[]);
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
         assert_eq!(inputs.cargo, volume(12_500));
         assert_eq!(inputs.budget, Some(isk("250,000,000.00")));
+    }
+
+    #[test]
+    fn freight_takes_the_unit_part_from_restock_profit() {
+        // Hobgoblin II: 5 m³, bought at 762,300 ISK and sold into a 1,000,000 ISK buy order.
+        // Sales tax 7.5%: net 925,000; profit before freight 925,000 - 762,300 = 162,700.
+        // Card 300 ISK/m³ and 1% collateral: 300 * 5 = 1,500; 1% of 762,300 = 7,623;
+        // unit freight 1,500 + 7,623 = 9,123 ISK; profit after freight 162,700 - 9,123 = 153,577.
+        let mut data = PageData::default();
+        data.stock = BTreeSet::from([587]);
+        let mut hobgoblin = book(587);
+        hobgoblin.unit_volume = volume(5);
+        hobgoblin.sell = vec![order(isk("762,300.00"), 100)];
+        hobgoblin.buy = vec![order(isk("1,000,000.00"), 100)];
+        data.books = vec![hobgoblin];
+        data.details.insert(587, detail(Some(70)));
+        let card = RateCard {
+            per_m3: Some(isk("300.00")),
+            collateral: Some(Rate::parse_percent("1").expect("a rate")),
+            ..RateCard::default()
+        };
+        data.hub = Some(Hub {
+            hauling: Hauling::OwnRates,
+            own_rates: card.clone(),
+            ..Hub::default()
+        });
+        let freight = Freight::Card {
+            name: "Own rates".to_owned(),
+            card,
+            jumps: 0,
+        };
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &freight,
+        );
+        assert_eq!(inputs.items.len(), 1);
+        assert_eq!(inputs.items[0].unit_cost, isk("762,300.00"));
+        assert_eq!(inputs.items[0].unit_profit, isk("153,577.00"));
+        assert_eq!(inputs.values[&587].unit_value, isk("762,300.00"));
+        assert_eq!(inputs.values[&587].unit_freight, isk("9,123.00"));
+
+        // Not counted leaves today's profit, and Self is the same in profit.
+        let plain = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
+        assert_eq!(plain.items[0].unit_profit, isk("162,700.00"));
+        let myself = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::Myself,
+        );
+        assert_eq!(myself.items[0].unit_profit, plain.items[0].unit_profit);
+    }
+
+    #[test]
+    fn restock_keeps_a_row_that_loses_money_after_freight_and_keeps_to_buy() {
+        // Tritanium: 1 m³, bought at 100 ISK and sold into a 110 ISK buy order.
+        // Tax 7.5% on 110 = 8.25, net 101.75; profit before freight 1.75 ISK a unit.
+        // Card 2 ISK/m³: freight 2 ISK a unit, profit after freight -0.25 ISK.
+        let mut data = PageData::default();
+        data.stock = BTreeSet::from([34]);
+        let mut tritanium = book(34);
+        tritanium.unit_volume = volume(1);
+        tritanium.sell = vec![order(isk("100.00"), 1_000)];
+        tritanium.buy = vec![order(isk("110.00"), 1_000)];
+        data.books = vec![tritanium];
+        data.details.insert(34, detail(Some(70)));
+        let card = RateCard {
+            per_m3: Some(isk("2.00")),
+            ..RateCard::default()
+        };
+        let freight = Freight::Card {
+            name: "Own rates".to_owned(),
+            card,
+            jumps: 0,
+        };
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &freight,
+        );
+        assert_eq!(inputs.items.len(), 1);
+        assert_eq!(inputs.items[0].unit_profit, isk("-0.25"));
+        let settings = RestockSettings::default();
+        let restocked = restock(&inputs.items, &settings).expect("a restock");
+        assert_eq!(restocked.rows.len(), 1);
+        assert_eq!(restocked.rows[0].to_buy, 70);
+        assert_eq!(restocked.rows[0].profit, isk("-17.50"));
+
+        // Not counted keeps the same item, the same To buy and the old profit.
+        let plain = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
+        let plain_restock = restock(&plain.items, &settings).expect("a restock");
+        assert_eq!(plain_restock.rows[0].to_buy, restocked.rows[0].to_buy);
+        assert_eq!(plain.items[0].unit_profit, isk("1.75"));
+    }
+
+    #[test]
+    fn restock_keeps_an_item_too_big_for_one_contract() {
+        // Tritanium: 1 m³, bought at 100 ISK and sold into a 110 ISK buy order; profit 1.75.
+        // Card contract limit 0.5 m³ cannot carry the item, so the item stays in the list at
+        // its profit before freight and with the same To buy.
+        let mut data = PageData::default();
+        data.stock = BTreeSet::from([34]);
+        let mut tritanium = book(34);
+        tritanium.unit_volume = volume(1);
+        tritanium.sell = vec![order(isk("100.00"), 1_000)];
+        tritanium.buy = vec![order(isk("110.00"), 1_000)];
+        data.books = vec![tritanium];
+        data.details.insert(34, detail(Some(70)));
+        let card = RateCard {
+            max_m3: Some(Volume::parse_decimal("0.5").expect("a volume")),
+            ..RateCard::default()
+        };
+        let freight = Freight::Card {
+            name: "Own rates".to_owned(),
+            card,
+            jumps: 0,
+        };
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &freight,
+        );
+        assert_eq!(inputs.items.len(), 1);
+        assert_eq!(inputs.items[0].unit_profit, isk("1.75"));
+        assert_eq!(inputs.values[&34].unit_freight, Money::ZERO);
+        let restocked = restock(&inputs.items, &RestockSettings::default()).expect("a restock");
+        assert_eq!(restocked.rows.len(), 1);
+        assert_eq!(restocked.rows[0].to_buy, 70);
     }
 }

@@ -1,7 +1,135 @@
 use super::*;
 
+use std::io::Write;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use egui::vec2;
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use eve_means_of_profit::markets::hub_update;
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use mop_esi::error::EsiError;
+use mop_esi::http::{Http, HttpRequest, HttpResponse};
+use mop_market::error::MarketError;
+use mop_market::fuzzwork::{BytesHttp, BytesResponse};
 use mop_store::Store;
+use mop_store::changes::OrderRow;
+use mop_store::wallet::{JournalRow, TransactionRow};
 use rusqlite::{Connection, params};
+
+const JITA: i64 = 60_003_760;
+const AMARR: i64 = 60_008_494;
+const JITA_SYSTEM: u32 = 30_000_142;
+const AMARR_SYSTEM: u32 = 30_002_187;
+const FORGE: u32 = 10_000_002;
+const DOMAIN: u32 = 10_000_043;
+const AT_NOW: &str = "Mon, 12 Jan 1970 13:46:40 GMT";
+
+/// One item of the fixed Markets data set: the same prices, volumes and stock at both stations.
+struct MarketItem {
+    type_id: u32,
+    name: &'static str,
+    /// The cheapest sell order at Jita 4-4.
+    jita_sell: &'static str,
+    /// The highest buy order at Jita 4-4.
+    jita_buy: &'static str,
+    /// How many units Jita lists on its cheapest sell order.
+    jita_listed: u64,
+    /// The highest buy order at Amarr VIII.
+    amarr_bid: &'static str,
+    /// The cheapest sell order at Amarr VIII.
+    amarr_ask: &'static str,
+    /// The player's own sell orders at Amarr VIII.
+    own_listed: u64,
+    /// Units the destination region sells on an ordinary day.
+    sold_day: u64,
+}
+
+/// Seven real items the test game data holds, with believable highsec mineral and industrial prices.
+/// Tritanium is capped by Max per item on Restock; Nocxium is sold out at Amarr; Tritanium's Jita
+/// supply also caps its Explore quantity.
+const ITEMS: &[MarketItem] = &[
+    MarketItem {
+        type_id: 34,
+        name: "Tritanium",
+        jita_sell: "4.00",
+        jita_buy: "3.60",
+        jita_listed: 1_200_000,
+        amarr_bid: "5.60",
+        amarr_ask: "6.10",
+        own_listed: 900_000,
+        sold_day: 450_000,
+    },
+    MarketItem {
+        type_id: 35,
+        name: "Pyerite",
+        jita_sell: "8.50",
+        jita_buy: "7.90",
+        jita_listed: 4_000_000,
+        amarr_bid: "11.20",
+        amarr_ask: "12.40",
+        own_listed: 60_000,
+        sold_day: 80_000,
+    },
+    MarketItem {
+        type_id: 36,
+        name: "Mexallon",
+        jita_sell: "34.00",
+        jita_buy: "31.50",
+        jita_listed: 800_000,
+        amarr_bid: "42.00",
+        amarr_ask: "46.00",
+        own_listed: 20_000,
+        sold_day: 9_000,
+    },
+    MarketItem {
+        type_id: 37,
+        name: "Isogen",
+        jita_sell: "135.00",
+        jita_buy: "126.00",
+        jita_listed: 120_000,
+        amarr_bid: "168.00",
+        amarr_ask: "182.00",
+        own_listed: 800,
+        sold_day: 1_800,
+    },
+    MarketItem {
+        type_id: 38,
+        name: "Nocxium",
+        jita_sell: "540.00",
+        jita_buy: "505.00",
+        jita_listed: 18_000,
+        amarr_bid: "660.00",
+        amarr_ask: "715.00",
+        own_listed: 0,
+        sold_day: 260,
+    },
+    MarketItem {
+        type_id: 39,
+        name: "Zydrine",
+        jita_sell: "2150.00",
+        jita_buy: "2020.00",
+        jita_listed: 2_500,
+        amarr_bid: "2650.00",
+        amarr_ask: "2920.00",
+        own_listed: 300,
+        sold_day: 70,
+    },
+    MarketItem {
+        type_id: 3689,
+        name: "Mechanical Parts",
+        jita_sell: "720.00",
+        jita_buy: "675.00",
+        jita_listed: 8_000,
+        amarr_bid: "890.00",
+        amarr_ask: "965.00",
+        own_listed: 1_200,
+        sold_day: 600,
+    },
+];
 
 /// The test game data names Jita; name the run's other station in the imported database too.
 pub(super) fn env_with_amarr() -> Env {
@@ -74,4 +202,476 @@ fn a_saved_hub_opens_on_its_tab() {
         shown(&harness, "Hub settings"),
         "the saved hub's card is open"
     );
+}
+
+/// A summary file holding both regions and both sides of every item of the fixed data set.
+fn summary_text() -> String {
+    let mut text =
+        "what,weightedaverage,maxval,minval,stddev,median,volume,numorders,fivepercent,orderSet"
+            .to_owned();
+    for item in ITEMS {
+        push_summary_row(
+            &mut text,
+            FORGE,
+            item.type_id,
+            false,
+            item.jita_sell,
+            item.jita_listed,
+        );
+        push_summary_row(
+            &mut text,
+            FORGE,
+            item.type_id,
+            true,
+            item.jita_buy,
+            5_000_000,
+        );
+        push_summary_row(
+            &mut text,
+            DOMAIN,
+            item.type_id,
+            true,
+            item.amarr_bid,
+            10_000_000,
+        );
+        push_summary_row(
+            &mut text,
+            DOMAIN,
+            item.type_id,
+            false,
+            item.amarr_ask,
+            500_000,
+        );
+    }
+    text
+}
+
+fn push_summary_row(
+    text: &mut String,
+    region: u32,
+    type_id: u32,
+    is_buy: bool,
+    price: &str,
+    volume: u64,
+) {
+    let side = if is_buy { "true" } else { "false" };
+    text.push_str(&format!(
+        "\n{region}|{type_id}|{side},{price},{price},{price},0.0,{price},{volume},3,{price},1"
+    ));
+}
+
+fn esi_order(
+    order_id: u64,
+    type_id: u32,
+    location: i64,
+    system: u32,
+    is_buy: bool,
+    price: &str,
+    units: u64,
+) -> String {
+    format!(
+        r#"{{"order_id":{order_id},"type_id":{type_id},"location_id":{location},"system_id":{system},"is_buy_order":{is_buy},"price":{price},"volume_remain":{units},"range":"station"}}"#
+    )
+}
+
+fn json_list(orders: &[String]) -> String {
+    format!("[{}]", orders.join(","))
+}
+
+/// Twelve ordinary days ending at the fixed clock's day, all at one price and volume.
+fn history_json(price: &str, volume: u64) -> String {
+    let mut rows = Vec::new();
+    for day in 1..=11 {
+        rows.push(format!(
+            r#"{{"average":{price},"date":"1970-01-{day:02}","highest":{price},"lowest":{price},"order_count":3,"volume":{volume}}}"#
+        ));
+    }
+    format!("[{}]", rows.join(","))
+}
+
+#[derive(Clone)]
+struct Feed {
+    body: Arc<Vec<u8>>,
+}
+
+impl Feed {
+    fn new(text: &str) -> Self {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(text.as_bytes())
+            .expect("the summary is written");
+        let body = encoder.finish().expect("the summary is zipped");
+        Self {
+            body: Arc::new(body),
+        }
+    }
+}
+
+impl BytesHttp for Feed {
+    fn get_bytes(
+        &self,
+        _url: &str,
+        _if_none_match: Option<&str>,
+    ) -> Result<BytesResponse, MarketError> {
+        Ok(BytesResponse {
+            status: 200,
+            etag: Some("\"1\"".to_owned()),
+            last_modified: Some(AT_NOW.to_owned()),
+            retry_after: None,
+            body: self.body.as_ref().clone(),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct EsiFake {
+    orders: Arc<BTreeMap<(u32, u32), String>>,
+    histories: Arc<BTreeMap<(u32, u32), String>>,
+}
+
+impl EsiFake {
+    fn new() -> Self {
+        let mut orders = BTreeMap::new();
+        let mut histories = BTreeMap::new();
+        let base = u64::from(JITA_SYSTEM);
+        for item in ITEMS {
+            let id = u64::from(item.type_id);
+            orders.insert(
+                (FORGE, item.type_id),
+                json_list(&[
+                    esi_order(
+                        base + id * 10 + 1,
+                        item.type_id,
+                        JITA,
+                        JITA_SYSTEM,
+                        false,
+                        item.jita_sell,
+                        item.jita_listed,
+                    ),
+                    esi_order(
+                        base + id * 10 + 2,
+                        item.type_id,
+                        JITA,
+                        JITA_SYSTEM,
+                        true,
+                        item.jita_buy,
+                        5_000_000,
+                    ),
+                ]),
+            );
+            orders.insert(
+                (DOMAIN, item.type_id),
+                json_list(&[
+                    esi_order(
+                        base + id * 10 + 3,
+                        item.type_id,
+                        AMARR,
+                        AMARR_SYSTEM,
+                        true,
+                        item.amarr_bid,
+                        10_000_000,
+                    ),
+                    esi_order(
+                        base + id * 10 + 4,
+                        item.type_id,
+                        AMARR,
+                        AMARR_SYSTEM,
+                        false,
+                        item.amarr_ask,
+                        500_000,
+                    ),
+                ]),
+            );
+            histories.insert(
+                (FORGE, item.type_id),
+                history_json(item.jita_sell, item.sold_day),
+            );
+            histories.insert(
+                (DOMAIN, item.type_id),
+                history_json(item.amarr_bid, item.sold_day),
+            );
+        }
+        Self {
+            orders: Arc::new(orders),
+            histories: Arc::new(histories),
+        }
+    }
+}
+
+fn market_key(url: &str) -> (u32, u32) {
+    let region = url
+        .split("/markets/")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .and_then(|text| text.parse::<u32>().ok())
+        .expect("a region in the URL");
+    let type_id = url
+        .split("type_id=")
+        .nth(1)
+        .and_then(|rest| rest.split('&').next())
+        .and_then(|text| text.parse::<u32>().ok())
+        .expect("a type id in the URL");
+    (region, type_id)
+}
+
+impl Http for EsiFake {
+    fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+        let key = market_key(&request.url);
+        let source = if request.url.contains("/history/") {
+            &self.histories
+        } else {
+            &self.orders
+        };
+        let body = source
+            .get(&key)
+            .ok_or_else(|| EsiError::Network(format!("unexpected request {}", request.url)))?
+            .clone();
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![("last-modified".to_owned(), AT_NOW.to_owned())],
+            body: body.into_bytes(),
+        })
+    }
+}
+
+/// The fixed data set on disk: hub "Amarr", its stock list, Main's own sell orders and one week's
+/// Tritanium sale.
+fn seeded_env() -> Env {
+    let env = env_with_amarr();
+    {
+        let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+            .expect("the store opens")
+            .store;
+        let hub = store.add_hub("Amarr").expect("the hub is saved");
+        let mut settings = store.hub(hub).expect("the hub reads");
+        settings.from_station = JITA;
+        settings.to_station = AMARR;
+        settings.max_per_item = Money::parse_isk("8,000,000.00").expect("a max per item");
+        store.save_hub(&settings).expect("the hub saves");
+        let character_id = i64::try_from(MAIN).expect("a character id that fits");
+        store
+            .set_hub_characters(hub, &BTreeSet::from([character_id]))
+            .expect("the hub's character is saved");
+        for item in ITEMS {
+            store
+                .set_stock_item(hub, item.type_id)
+                .expect("the stock item is saved");
+        }
+        let mut orders = Vec::new();
+        for item in ITEMS.iter().filter(|item| item.own_listed > 0) {
+            orders.push(OrderRow {
+                order_id: 7_000_000 + i64::from(item.type_id),
+                type_id: item.type_id,
+                location_id: AMARR,
+                is_buy: false,
+                price: Money::parse_isk(item.amarr_ask).expect("an own order price"),
+                volume_remain: item.own_listed,
+            });
+        }
+        store
+            .record_orders(MAIN, NOW, &orders)
+            .expect("the own orders are recorded");
+
+        let sold_at = NOW - 1_000;
+        store
+            .save_transactions(
+                MAIN,
+                NOW,
+                &[TransactionRow {
+                    transaction_id: 8_000_001,
+                    at: sold_at,
+                    client_id: 90_000_001,
+                    is_buy: false,
+                    is_personal: false,
+                    journal_ref_id: 8_000_001,
+                    location_id: AMARR,
+                    quantity: 300_000,
+                    type_id: 34,
+                    unit_price: Money::parse_isk("5.60").expect("a sale price"),
+                }],
+            )
+            .expect("the week's sale is saved");
+        let tax = Money::parse_isk("126,000.00").expect("the sales tax");
+        store
+            .save_journal(
+                MAIN,
+                NOW,
+                &[JournalRow {
+                    id: 8_000_001,
+                    at: sold_at,
+                    ref_type: "transaction_tax".to_owned(),
+                    ref_id: None,
+                    first_party_id: None,
+                    second_party_id: None,
+                    amount: Some(Money::ZERO.checked_sub(tax).expect("a negative fee")),
+                    balance: None,
+                    reason: None,
+                    tax: None,
+                    tax_receiver_id: None,
+                    context_id: None,
+                    context_id_type: None,
+                    description: String::new(),
+                }],
+            )
+            .expect("the sales tax is saved");
+    }
+    env
+}
+
+/// A 1280x720 App harness with Main logged in, the clock fixed at NOW and no network.
+fn markets_harness(env: &Env) -> Harness<'static, App> {
+    let config = AppConfig {
+        data_dir: env.data.clone(),
+        cache_dir: env.cache.clone(),
+        fetch: Box::new(NoNetwork),
+        clock: Box::new(|| NOW),
+        eve: Box::new(FakeEve::new(vec![character(MAIN, "Main")], None)),
+        market: Box::new(crate::offline::Offline),
+    };
+    let mut harness = Harness::builder()
+        .with_size(vec2(1280.0, 720.0))
+        .with_max_steps(crate::SETTLE_STEPS)
+        .build_eframe(move |cc| {
+            let mut app = App::new(&cc.egui_ctx, config).expect("the app starts");
+            crate::ui::wait_for_worker(app.shared_mut());
+            app
+        });
+    crate::ui::no_images(&mut harness);
+    harness.state_mut().shared_mut().market = Arc::new(Prices::new(Box::new(EmptyForge)));
+    harness
+}
+
+fn click_update(harness: &mut Harness<'_, App>) {
+    let node = harness
+        .query_all_by_label("Update")
+        .filter(|node| node.accesskit_node().role() == Role::Button)
+        .min_by(|left, right| {
+            left.rect()
+                .top()
+                .partial_cmp(&right.rect().top())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .expect("an Update button");
+    node.click();
+    harness.run_steps(1);
+}
+
+fn wait_update(harness: &mut Harness<'_, App>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while hub_update::running(&harness.ctx) {
+        harness.run_steps(1);
+        assert!(Instant::now() < deadline, "the update did not finish");
+        thread::sleep(Duration::from_millis(5));
+    }
+    harness.run_steps(2);
+}
+
+/// The App on the Markets page with the fixed hub, stock and (through the fake network) prices.
+fn market_harness() -> Harness<'static, App> {
+    let env = seeded_env();
+    let mut harness = markets_harness(&env);
+    loaded(&mut harness);
+    rail(&mut harness, "Markets");
+    let esi = EsiFake::new();
+    hub_update::set_clients(
+        &harness.ctx,
+        Arc::new(Feed::new(&summary_text())),
+        Arc::new(esi),
+    );
+    harness.run_steps(2);
+    click_update(&mut harness);
+    wait_update(&mut harness);
+    until(&mut harness, "the restock rows", |h| shown(h, "Tritanium"));
+    harness.run_steps(2);
+    harness
+}
+
+#[test]
+fn restock_picture_shows_sold_out_and_capped_rows() {
+    let mut harness = market_harness();
+
+    assert!(shown(&harness, "Amarr"), "the hub tab and card say Amarr");
+    assert!(shown(&harness, "Sold out"), "Nocxium is sold out at Amarr");
+    assert!(
+        harness
+            .query_all_by_label_contains("Capped")
+            .next()
+            .is_some(),
+        "Tritanium's To buy is capped"
+    );
+    assert!(shown(&harness, "Tritanium"));
+    assert!(shown(&harness, "Mechanical Parts"));
+    assert!(shown(&harness, ITEMS[0].name));
+    assert!(shown(&harness, ITEMS[6].name));
+    crate::ui::snapshot(&mut harness, "markets-restock");
+}
+
+#[test]
+fn explore_picture_shows_the_hub_rows() {
+    let mut harness = market_harness();
+    crate::ui::click(&mut harness, "Explore");
+    harness.run_steps(2);
+
+    assert!(
+        shown(&harness, "Profit/unit"),
+        "Explore shows its profit column"
+    );
+    assert!(shown(&harness, "Tritanium"));
+    assert!(shown(&harness, "Zydrine"));
+    assert!(shown(&harness, ITEMS[0].name));
+    assert!(shown(&harness, ITEMS[5].name));
+    crate::ui::snapshot(&mut harness, "markets-explore");
+}
+
+#[test]
+fn any_pair_picture_shows_jita_to_amarr_rows() {
+    let mut harness = market_harness();
+    crate::ui::click(&mut harness, "Any pair");
+    harness.run_steps(2);
+
+    assert!(shown(&harness, "Any pair"));
+    assert!(shown(&harness, "Not saved"));
+    assert!(shown(&harness, "Tritanium"));
+    assert!(shown(&harness, "Profit/unit"));
+    assert!(shown(&harness, ITEMS[0].name));
+    crate::ui::snapshot(&mut harness, "markets-any-pair");
+}
+
+#[test]
+fn empty_picture_shows_no_hub_and_no_prices_yet() {
+    let env = env_with_amarr();
+    let mut harness = markets_harness(&env);
+    loaded(&mut harness);
+    rail(&mut harness, "Markets");
+    harness.run_steps(2);
+
+    assert!(shown(&harness, "Not saved"), "no hub is open");
+    assert!(shown(&harness, "Save as hub"));
+    assert!(shown(&harness, "No prices yet."));
+    crate::ui::snapshot(&mut harness, "markets-empty");
+}
+
+#[test]
+fn hover_receipt_lines_add_up_to_the_exact_to_buy_total() {
+    let mut harness = market_harness();
+    crate::ui::hover(&mut harness, "Pyerite");
+
+    // Pyerite: Sold/day 80,000, Stock 7 days, Listed 60,000 -> To buy 500,000.
+    let sold: u64 = 80_000;
+    let stock: u64 = 7;
+    let listed: u64 = 60_000;
+    let total = 500_000;
+    assert_eq!(sold * stock - listed, total);
+    assert!(shown(&harness, "Sold/day"));
+    assert!(shown(&harness, "80,000"));
+    assert!(shown(&harness, "7 days"));
+    assert!(shown(&harness, "60,000"));
+    assert!(shown(&harness, "Capped by"));
+    assert_eq!(
+        harness.query_all_by_label("To buy").count(),
+        2,
+        "the column header and the receipt's total"
+    );
+    assert!(shown(&harness, "500,000"), "the receipt's exact total");
+    crate::ui::picture(&mut harness, "markets-hover");
 }

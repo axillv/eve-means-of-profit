@@ -156,8 +156,31 @@ pub fn setup_card(
     clicked
 }
 
+/// The width of the Hub settings dialog, in points.
+pub const DIALOG_WIDTH: f32 = 940.0;
+
+/// The label column of a form card's narrow rows, in points.
+pub const NARROW_LABEL: f32 = 130.0;
+
+/// The label column of the tightest form row, in points.
+pub const THIN_LABEL: f32 = 84.0;
+
+/// The gap between a form row's label and its control, in points.
+const LABEL_GAP: f32 = 12.0;
+
 /// Draws the form card: a title row, a line under it, then `rows`, each a [`form_row`].
 pub fn form_card(ui: &mut Ui, style: &Style, title: &str, rows: impl FnOnce(&mut Ui)) {
+    form_card_with(ui, style, title, |_| {}, rows);
+}
+
+/// Draws the form card like [`form_card`], with `right` content at the right of its title row.
+pub fn form_card_with(
+    ui: &mut Ui,
+    style: &Style,
+    title: &str,
+    right: impl FnOnce(&mut Ui),
+    rows: impl FnOnce(&mut Ui),
+) {
     // The title row, the line and the rows are exact: none of them takes the layout's item spacing.
     let spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -179,6 +202,7 @@ pub fn form_card(ui: &mut Ui, style: &Style, title: &str, rows: impl FnOnce(&mut
                         .font(text::TITLE.font())
                         .color(style.text),
                 );
+                row.with_layout(Layout::right_to_left(Align::Center), |ui| right(ui));
             }
             line(ui, style);
             rows(ui);
@@ -190,6 +214,27 @@ pub fn form_card(ui: &mut Ui, style: &Style, title: &str, rows: impl FnOnce(&mut
 /// Draws one row of a form: `label` in grey in a column a form label wide, then `control` in the
 /// rest of the row.
 pub fn form_row(ui: &mut Ui, style: &Style, label: &str, control: impl FnOnce(&mut Ui)) {
+    form_row_at(ui, style, label, width::FORM_LABEL, 0.0, control);
+}
+
+/// Draws one row of a form with a narrow label column and the gap the settings window draws.
+pub fn form_row_narrow(ui: &mut Ui, style: &Style, label: &str, control: impl FnOnce(&mut Ui)) {
+    form_row_at(ui, style, label, NARROW_LABEL, LABEL_GAP, control);
+}
+
+/// Draws one row of a form with the tightest label column and the settings window's gap.
+pub fn form_row_thin(ui: &mut Ui, style: &Style, label: &str, control: impl FnOnce(&mut Ui)) {
+    form_row_at(ui, style, label, THIN_LABEL, LABEL_GAP, control);
+}
+
+fn form_row_at(
+    ui: &mut Ui,
+    style: &Style,
+    label: &str,
+    label_width: f32,
+    gap: f32,
+    control: impl FnOnce(&mut Ui),
+) {
     let (rect, _) =
         ui.allocate_exact_size(vec2(ui.available_width(), height::FORM_ROW), Sense::hover());
     let mut row = ui.new_child(
@@ -206,8 +251,38 @@ pub fn form_row(ui: &mut Ui, style: &Style, label: &str, control: impl FnOnce(&m
         )
         .rect;
     // A long label takes more than the column, and the control follows it rather than overlap it.
-    row.add_space((width::FORM_LABEL - drawn.width()).max(0.0));
+    row.add_space((label_width - drawn.width()).max(0.0) + gap);
     control(&mut row);
+}
+
+/// Draws the footer of the dialog window: a line along its top edge, the left content at the left
+/// and the right content at the right, both in a 48 point row padded 16 points at the sides.
+pub fn dialog_footer(
+    ui: &mut Ui,
+    style: &Style,
+    left: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui),
+) {
+    let spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    line(ui, style);
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), height::CARD_FOOTER),
+        Sense::hover(),
+    );
+    let inner = rect.shrink2(vec2(space::L, 0.0));
+    let mut row = ui.new_child(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = space::S;
+    left(&mut row);
+    row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = space::S;
+        right(ui);
+    });
+    ui.spacing_mut().item_spacing.y = spacing.y;
 }
 
 #[cfg(test)]
@@ -371,5 +446,80 @@ mod tests {
             "the control starts {} right of the label",
             control.left() - label.left()
         );
+    }
+
+    #[test]
+    fn form_card_with_draws_its_right_action_in_the_title_row() {
+        let style = Style::eve_dense();
+        let mut harness = harness(move |ui| {
+            form_card_with(
+                ui,
+                &style,
+                "Freight",
+                |ui| {
+                    add_button(ui, &style, "Save as service", ButtonKind::Plain);
+                },
+                |ui| {
+                    form_row_narrow(ui, &style, "Rate", |ui| {
+                        ui.label("300");
+                    });
+                },
+            );
+        });
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Freight").is_some());
+        assert!(harness.query_by_label("Rate").is_some());
+        let title = harness.get_by_label("Freight").rect();
+        let action = harness.get_by_label("Save as service").rect();
+        assert!(
+            action.left() > title.right(),
+            "the action sits at the right"
+        );
+        assert!(action.right() <= title.left() + 520.0);
+    }
+
+    #[test]
+    fn a_narrow_form_row_puts_its_control_a_label_column_and_gap_right() {
+        let style = Style::eve_dense();
+        let mut harness = harness(move |ui| {
+            form_card(ui, &style, "Limits", |ui| {
+                form_row_narrow(ui, &style, "Stock", |ui| {
+                    ui.label("7");
+                });
+            });
+        });
+        harness.run_steps(2);
+        let label = harness.get_by_label("Stock").rect();
+        let control = harness.get_by_label("7").rect();
+        assert!(
+            (control.left() - label.left() - (NARROW_LABEL + LABEL_GAP)).abs() < 1.5,
+            "{}",
+            control.left() - label.left()
+        );
+    }
+
+    #[test]
+    fn a_dialog_footer_puts_left_and_right_content_at_the_two_ends() {
+        let style = Style::eve_dense();
+        let mut harness = harness(move |ui| {
+            dialog_footer(
+                ui,
+                &style,
+                |ui| {
+                    add_button(ui, &style, "Delete hub", ButtonKind::Plain);
+                },
+                |ui| {
+                    add_button(ui, &style, "Save", ButtonKind::Primary);
+                    add_button(ui, &style, "Cancel", ButtonKind::Plain);
+                },
+            );
+        });
+        harness.run_steps(2);
+        let delete = harness.get_by_label("Delete hub").rect();
+        let cancel = harness.get_by_label("Cancel").rect();
+        let save = harness.get_by_label("Save").rect();
+        assert!(delete.right() < cancel.left());
+        assert!(cancel.right() < save.left());
+        assert!((delete.height() - height::CONTROL).abs() < 0.01);
     }
 }

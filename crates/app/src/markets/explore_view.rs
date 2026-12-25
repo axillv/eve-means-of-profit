@@ -8,7 +8,7 @@ use std::sync::Arc;
 use egui::{Align, Context, Id, Label, Layout, RichText, Sense, Ui, UiBuilder, vec2};
 use mop_core::explore::{self, ExploreInput, HubPrice, Source};
 use mop_core::fees::BrokerFee;
-use mop_core::freight::RateCard;
+use mop_core::freight::{CargoLine, Packing, quote};
 use mop_core::industry::TypeId;
 use mop_core::market_flags::{self, Limits, Quote};
 use mop_core::money::{Money, Rate};
@@ -35,6 +35,7 @@ use super::buy_style;
 use super::data::PageData;
 use super::flags::{self, Tag};
 use super::footer;
+use super::freight::Freight;
 use super::hover::{self, HoverData};
 
 /// Days in a week: the sales history is kept by the week and shown by the day.
@@ -53,8 +54,7 @@ pub struct Inputs<'a> {
     pub fees: &'a FeeSettings,
     pub cargo: Volume,
     pub budget: Option<Money>,
-    pub jumps: u32,
-    pub freight: Option<&'a RateCard>,
+    pub freight: &'a Freight,
     pub character_id: Option<u64>,
     pub left_out: usize,
 }
@@ -173,8 +173,7 @@ struct CacheKey {
     fees: FeeSettings,
     cargo: Volume,
     budget: Option<Money>,
-    jumps: u32,
-    freight: Option<RateCard>,
+    freight: Freight,
 }
 
 impl CacheKey {
@@ -190,8 +189,7 @@ impl CacheKey {
             fees: *inputs.fees,
             cargo: inputs.cargo,
             budget: inputs.budget,
-            jumps: inputs.jumps,
-            freight: inputs.freight.cloned(),
+            freight: inputs.freight.clone(),
         }
     }
 }
@@ -371,9 +369,16 @@ pub fn show(
                 .filter_map(|key| shown_by_key.get(key).map(|shown| (*shown).clone()))
                 .collect();
             if built.buy_orders {
-                footer::buy_orders_footer(ui, cx, &shown, inputs.character_id, true);
+                footer::buy_orders_footer(
+                    ui,
+                    cx,
+                    &shown,
+                    inputs.character_id,
+                    true,
+                    inputs.freight,
+                );
             } else {
-                footer::multibuy_footer(ui, cx, &shown, true);
+                footer::multibuy_footer(ui, cx, &shown, true, inputs.freight);
             }
             drawn_shown = shown;
             drawn_buy_orders = built.buy_orders;
@@ -501,6 +506,8 @@ fn set_price_mode(
 fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) -> Built {
     let fee = BrokerFee::Npc(books::broker_rate(inputs.fees));
     let tax = books::sales_rate(inputs.fees);
+    let row_card = inputs.freight.unit_card();
+    let jumps = inputs.freight.jumps();
     let limits = Limits {
         spike: data.settings.spike,
         dip: data.settings.dip,
@@ -593,6 +600,29 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             failed = failed.saturating_add(1);
             continue;
         };
+        let row_freight = match row_card.as_ref() {
+            Some(card) => {
+                let Some(unit_value) = source_value(book, style) else {
+                    failed = failed.saturating_add(1);
+                    continue;
+                };
+                let cargo = CargoLine {
+                    type_id: book.type_id,
+                    units: current.units,
+                    unit_volume: book.unit_volume,
+                    unit_value,
+                };
+                match quote(card, jumps, &[cargo], Packing::TopUp) {
+                    Ok(quoted) => quoted.total,
+                    Err(_) => {
+                        failed = failed.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
+            None => Money::ZERO,
+        };
+        let profit_before_freight = current.run_profit.checked_add(row_freight);
         let cost = current.buy_spend;
         let name = inputs
             .names
@@ -630,8 +660,11 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             type_id: book.type_id,
             units: current.units,
             volume,
+            unit_volume: book.unit_volume,
+            unit_value: current.avg_buy,
             cost,
             profit: current.run_profit,
+            profit_before_freight,
             order_price,
             placed: data.source_orders.buys.contains_key(&book.type_id),
         };
@@ -760,6 +793,15 @@ fn money_cell(amount: Money, sep: Separators) -> Cell {
     }
 }
 
+/// What one unit costs to buy from `book` under `style`, without broker fees: the cheapest sell
+/// order, or the bid placed one step over the best buy order.
+fn source_value(book: &Book, style: BuyStyle) -> Option<Money> {
+    match style {
+        BuyStyle::SellOrders => book.sell.iter().map(|order| order.price).min(),
+        BuyStyle::BuyOrder => buy_style::bid(book),
+    }
+}
+
 /// Prices one book under `mode` for `style`, or says why it could not be priced.
 fn price_book(
     book: &Book,
@@ -786,6 +828,7 @@ fn price_book(
         PriceMode::SellNow => HubPrice::SellNow,
         PriceMode::List => HubPrice::List,
     };
+    let row_card = inputs.freight.unit_card();
     let input = ExploreInput {
         type_id: book.type_id,
         source,
@@ -798,8 +841,8 @@ fn price_book(
         list_fee: fee,
         tax,
         min_margin: Rate::from_ppm(0),
-        jumps: inputs.jumps,
-        freight: inputs.freight,
+        jumps: inputs.freight.jumps(),
+        freight: row_card.as_ref(),
     };
     match explore::price(&input) {
         Ok(row) => PriceAttempt::Priced(row),
@@ -1007,6 +1050,7 @@ mod tests {
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
     use mop_core::fees::BrokerFee;
+    use mop_core::freight::RateCard;
     use mop_core::money::{Money, Rate};
     use mop_core::trade_route::Order;
     use mop_core::volume::Volume;
@@ -1121,6 +1165,7 @@ mod tests {
         data.details = BTreeMap::from([(34, detail(Some(70)))]);
         let names: BTreeMap<TypeId, String> = BTreeMap::from([(34, "Tritanium".to_owned())]);
         let fees = explore_fees();
+        let freight = Freight::NotCounted;
         let inputs = Inputs {
             names: &names,
             hub_name: "Amamake",
@@ -1129,8 +1174,7 @@ mod tests {
             fees: &fees,
             cargo: Volume::from_ten_thousandths(1_000_000),
             budget: None,
-            jumps: 0,
-            freight: None,
+            freight: &freight,
             character_id: None,
             left_out: 0,
         };
@@ -1158,8 +1202,8 @@ mod tests {
             list_fee: BrokerFee::Npc(books::broker_rate(&fees)),
             tax: books::sales_rate(&fees),
             min_margin: Rate::from_ppm(0),
-            jumps: inputs.jumps,
-            freight: inputs.freight,
+            jumps: inputs.freight.jumps(),
+            freight: None,
         })
         .expect("the core price");
         assert_eq!(
@@ -1198,8 +1242,8 @@ mod tests {
             list_fee: BrokerFee::Npc(books::broker_rate(&fees)),
             tax: books::sales_rate(&fees),
             min_margin: Rate::from_ppm(0),
-            jumps: inputs.jumps,
-            freight: inputs.freight,
+            jumps: inputs.freight.jumps(),
+            freight: None,
         })
         .expect("the core price");
         assert_eq!(
@@ -1234,6 +1278,7 @@ mod tests {
         let names: BTreeMap<TypeId, String> =
             (34..=39).map(|id| (id, format!("Item {id}"))).collect();
         let fees = explore_fees();
+        let freight = Freight::NotCounted;
         let inputs = Inputs {
             names: &names,
             hub_name: "Amamake",
@@ -1242,8 +1287,7 @@ mod tests {
             fees: &fees,
             cargo: Volume::from_ten_thousandths(1_000_000),
             budget: None,
-            jumps: 0,
-            freight: None,
+            freight: &freight,
             character_id: None,
             left_out: 0,
         };
@@ -1350,6 +1394,7 @@ mod tests {
         source_name: String,
         character_id: Option<u64>,
         left_out: usize,
+        freight: Freight,
         drawn: Option<Drawn>,
         card_rect: egui::Rect,
     }
@@ -1377,6 +1422,7 @@ mod tests {
                     source_name,
                     character_id,
                     left_out,
+                    freight,
                     drawn,
                     card_rect,
                 } = state;
@@ -1388,8 +1434,7 @@ mod tests {
                     fees,
                     cargo: *cargo,
                     budget: None,
-                    jumps: 0,
-                    freight: None,
+                    freight,
                     character_id: *character_id,
                     left_out: *left_out,
                 };
@@ -1424,6 +1469,7 @@ mod tests {
             source_name: "Heimatar".to_owned(),
             character_id: None,
             left_out: 0,
+            freight: Freight::NotCounted,
             drawn: None,
             card_rect: egui::Rect::NOTHING,
         }
@@ -1483,6 +1529,7 @@ mod tests {
             source_name: "Heimatar".to_owned(),
             character_id: None,
             left_out: 0,
+            freight: Freight::NotCounted,
             drawn: None,
             card_rect: egui::Rect::NOTHING,
         };
@@ -1525,6 +1572,7 @@ mod tests {
             source_name: "Heimatar".to_owned(),
             character_id: None,
             left_out: 0,
+            freight: Freight::NotCounted,
             drawn: None,
             card_rect: egui::Rect::NOTHING,
         };
@@ -1561,6 +1609,7 @@ mod tests {
         let names: BTreeMap<TypeId, String> =
             BTreeMap::from([(34, "Tritanium".to_owned()), (35, "Pyerite".to_owned())]);
         let fees = explore_fees();
+        let freight = Freight::NotCounted;
         let inputs = Inputs {
             names: &names,
             hub_name: "Amamake",
@@ -1569,8 +1618,7 @@ mod tests {
             fees: &fees,
             cargo: Volume::from_ten_thousandths(1_000_000),
             budget: None,
-            jumps: 0,
-            freight: None,
+            freight: &freight,
             character_id: None,
             left_out: 0,
         };
@@ -1626,6 +1674,7 @@ mod tests {
             source_name: "Heimatar".to_owned(),
             character_id: None,
             left_out: 0,
+            freight: Freight::NotCounted,
             drawn: None,
             card_rect: egui::Rect::NOTHING,
         };
@@ -1672,6 +1721,12 @@ mod tests {
             .accept_books(vec![book(34)], BTreeMap::from([(34, detail(Some(70)))]));
         harness.run_steps(1);
         assert_eq!(build_count(&harness), 4);
+
+        harness.state_mut().freight = Freight::Myself;
+        harness.run_steps(1);
+        assert_eq!(build_count(&harness), 5);
+        harness.run_steps(1);
+        assert_eq!(build_count(&harness), 5);
     }
 
     fn header_rects(harness: &Harness<'_, State>, labels: &[&str]) -> Vec<egui::Rect> {
@@ -1748,6 +1803,7 @@ mod tests {
                 source_name: "Heimatar".to_owned(),
                 character_id: None,
                 left_out: 0,
+                freight: Freight::NotCounted,
                 drawn: None,
                 card_rect: egui::Rect::NOTHING,
             };
@@ -1807,6 +1863,7 @@ mod tests {
             source_name: "Heimatar".to_owned(),
             character_id: Some(9001),
             left_out: 0,
+            freight: Freight::NotCounted,
             drawn: None,
             card_rect: egui::Rect::NOTHING,
         };
@@ -1839,5 +1896,259 @@ mod tests {
                 .width()
                 > 0.0
         );
+    }
+
+    #[test]
+    fn explore_rows_pay_only_the_part_of_freight_that_grows_with_units() {
+        // Hobgoblin II: 5 m³, bought at 762,300 ISK and sold into a 1,000,000 ISK buy order.
+        // 10 units fit in 50 m³. Sales tax 7.5%: gross 10,000,000, tax 750,000; materials
+        // 7,623,000; profit before freight 1,627,000.
+        // Card: 300 ISK/m³, 1% collateral, 50,000 ISK/jump, 100,000 ISK/contract, minimum
+        // 5,000,000. A row pays only 300 * 50 + 1% of 7,623,000 = 15,000 + 76,230 = 91,230:
+        // profit 1,535,770, Profit/unit 153,577 and ISK/m³ 30,715.4.
+        let mut data = PageData::default();
+        let mut hobgoblin = book(587);
+        hobgoblin.unit_volume = Volume::parse_decimal("5").expect("a volume");
+        hobgoblin.sell = vec![Order {
+            price: isk("762,300.00"),
+            units: 100,
+        }];
+        hobgoblin.buy = vec![Order {
+            price: isk("1,000,000.00"),
+            units: 100,
+        }];
+        data.books = vec![hobgoblin];
+        data.details = BTreeMap::from([(587, detail(Some(70)))]);
+        let names = BTreeMap::from([(587, "Hobgoblin II".to_owned())]);
+        let fees = explore_fees();
+        let card = RateCard {
+            per_m3: Some(isk("300.00")),
+            per_jump: Some(isk("50,000.00")),
+            per_contract: Some(isk("100,000.00")),
+            collateral: Some(Rate::parse_percent("1").expect("a rate")),
+            minimum: Some(isk("5,000,000.00")),
+            ..RateCard::default()
+        };
+        let freight = Freight::Card {
+            name: "Own rates".to_owned(),
+            card,
+            jumps: 1,
+        };
+        let inputs = Inputs {
+            names: &names,
+            hub_name: "Amamake",
+            region_name: "Heimatar",
+            source_name: "Heimatar",
+            fees: &fees,
+            cargo: Volume::parse_decimal("50").expect("a volume"),
+            budget: None,
+            freight: &freight,
+            character_id: None,
+            left_out: 0,
+        };
+        let built = build(&data, &inputs, base_config(), Separators::CommaDot);
+        assert_eq!(built.failed, 0);
+        assert_eq!(built.rows.len(), 1);
+        let row = built.shown.first().expect("one row");
+        assert_eq!(row.profit, isk("1,535,770.00"));
+        assert_eq!(row.profit_before_freight, Some(isk("1,627,000.00")));
+        assert_eq!(row.unit_value, isk("762,300.00"));
+        assert_eq!(
+            row.unit_volume,
+            Volume::parse_decimal("5").expect("a volume")
+        );
+        let cells = &built.rows[0].cells;
+        assert_eq!(cells[4].text, "153,577");
+        assert_eq!(cells[5].text, "30,715");
+        assert_eq!(cells[7].text, "1.5M");
+
+        // Footer: the shared quote has one contract and one jump: 15,000 + 76,230 + 50,000 +
+        // 100,000 = 241,230, below the 5,000,000 minimum, so freight is 5M.
+        // Footer profit: 1,627,000 - 5,000,000 = -3,373,000, shown as -3.4M.
+        let totals = footer::totals(&built.shown, Separators::CommaDot, &freight);
+        assert_eq!(totals.freight, "5M");
+        assert_eq!(totals.profit, "-3.4M");
+        assert_eq!(totals.profit_tone, kit::frame::ValueTone::Bad);
+    }
+
+    #[test]
+    fn myself_gives_the_same_explore_numbers_as_not_counted() {
+        let mut data = PageData::default();
+        data.books = vec![book(34)];
+        data.details = BTreeMap::from([(34, detail(Some(70)))]);
+        let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
+        let fees = explore_fees();
+        let myself = Freight::Myself;
+        let not_counted = Freight::NotCounted;
+        let with_me = build(
+            &data,
+            &Inputs {
+                names: &names,
+                hub_name: "Amamake",
+                region_name: "Heimatar",
+                source_name: "Heimatar",
+                fees: &fees,
+                cargo: Volume::from_ten_thousandths(1_000_000),
+                budget: None,
+                freight: &myself,
+                character_id: None,
+                left_out: 0,
+            },
+            base_config(),
+            Separators::CommaDot,
+        );
+        let without = build(
+            &data,
+            &Inputs {
+                names: &names,
+                hub_name: "Amamake",
+                region_name: "Heimatar",
+                source_name: "Heimatar",
+                fees: &fees,
+                cargo: Volume::from_ten_thousandths(1_000_000),
+                budget: None,
+                freight: &not_counted,
+                character_id: None,
+                left_out: 0,
+            },
+            base_config(),
+            Separators::CommaDot,
+        );
+        assert_eq!(with_me.rows, without.rows);
+        assert_eq!(with_me.shown[0].profit, without.shown[0].profit);
+        assert_eq!(with_me.shown[0].profit, isk("13,650.00"));
+        let me_totals = footer::totals(&with_me.shown, Separators::CommaDot, &myself);
+        let none_totals = footer::totals(&without.shown, Separators::CommaDot, &not_counted);
+        assert_eq!(me_totals.freight, "0");
+        assert_eq!(none_totals.freight, "Not counted");
+        assert_eq!(me_totals.profit, none_totals.profit);
+    }
+
+    #[test]
+    fn a_row_that_loses_money_after_freight_disappears_from_explore() {
+        // Tritanium: 1 m³, bought at 100 ISK and sold into a 110 ISK buy order.
+        // Tax 7.5% on 110 = 8.25, net 101.75; profit before freight 1.75 ISK a unit.
+        // Card 2 ISK/m³: freight 2 ISK a unit, so the slice loses 0.25 ISK a unit and the row
+        // is left out of the explore table (an unsaved pair, as data.hub is None).
+        let mut data = PageData::default();
+        let mut tritanium = book(34);
+        tritanium.unit_volume = Volume::parse_decimal("1").expect("a volume");
+        tritanium.sell = vec![Order {
+            price: isk("100.00"),
+            units: 1_000,
+        }];
+        tritanium.buy = vec![Order {
+            price: isk("110.00"),
+            units: 1_000,
+        }];
+        data.books = vec![tritanium];
+        data.details = BTreeMap::from([(34, detail(Some(70)))]);
+        let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
+        let fees = explore_fees();
+        let card = RateCard {
+            per_m3: Some(isk("2.00")),
+            ..RateCard::default()
+        };
+        let freight = Freight::Card {
+            name: "Own rates".to_owned(),
+            card,
+            jumps: 0,
+        };
+        let built = build(
+            &data,
+            &Inputs {
+                names: &names,
+                hub_name: "Amamake",
+                region_name: "Heimatar",
+                source_name: "Heimatar",
+                fees: &fees,
+                cargo: Volume::parse_decimal("10").expect("a volume"),
+                budget: None,
+                freight: &freight,
+                character_id: None,
+                left_out: 0,
+            },
+            base_config(),
+            Separators::CommaDot,
+        );
+        assert!(built.rows.is_empty());
+        assert_eq!(built.failed, 0);
+        let plain = build(
+            &data,
+            &Inputs {
+                names: &names,
+                hub_name: "Amamake",
+                region_name: "Heimatar",
+                source_name: "Heimatar",
+                fees: &fees,
+                cargo: Volume::parse_decimal("10").expect("a volume"),
+                budget: None,
+                freight: &Freight::NotCounted,
+                character_id: None,
+                left_out: 0,
+            },
+            base_config(),
+            Separators::CommaDot,
+        );
+        assert_eq!(plain.rows.len(), 1);
+        assert_eq!(plain.shown[0].profit, isk("17.50"));
+    }
+
+    #[test]
+    fn explore_could_not_be_priced_counts_a_contract_too_small() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = saved_state(&dir);
+        // The stock row's Tritanium is 0.01 m³ a unit; a 0.0001 m³ contract limit refuses it.
+        state.freight = Freight::Card {
+            name: "Own rates".to_owned(),
+            card: RateCard {
+                max_m3: Some(Volume::from_ten_thousandths(1)),
+                ..RateCard::default()
+            },
+            jumps: 0,
+        };
+        let harness = harness(state);
+        assert!(
+            harness
+                .query_by_label("1 items could not be priced")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Tritanium").is_none());
+    }
+
+    #[test]
+    fn an_item_too_big_for_one_contract_could_not_be_priced() {
+        let mut data = PageData::default();
+        let mut hobgoblin = book(587);
+        hobgoblin.unit_volume = Volume::parse_decimal("5").expect("a volume");
+        data.books = vec![hobgoblin];
+        data.details = BTreeMap::from([(587, detail(Some(70)))]);
+        let names = BTreeMap::from([(587, "Hobgoblin II".to_owned())]);
+        let fees = explore_fees();
+        let card = RateCard {
+            max_m3: Some(Volume::parse_decimal("1").expect("a volume")),
+            ..RateCard::default()
+        };
+        let freight = Freight::Card {
+            name: "Own rates".to_owned(),
+            card,
+            jumps: 0,
+        };
+        let inputs = Inputs {
+            names: &names,
+            hub_name: "Amamake",
+            region_name: "Heimatar",
+            source_name: "Heimatar",
+            fees: &fees,
+            cargo: Volume::parse_decimal("50").expect("a volume"),
+            budget: None,
+            freight: &freight,
+            character_id: None,
+            left_out: 0,
+        };
+        let built = build(&data, &inputs, base_config(), Separators::CommaDot);
+        assert!(built.rows.is_empty());
+        assert_eq!(built.failed, 1);
+        assert_eq!(built.shown.len(), 0);
     }
 }

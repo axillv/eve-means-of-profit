@@ -5,11 +5,21 @@ use std::sync::Arc;
 
 use egui::epaint::PathStroke;
 use egui::{
-    Color32, CornerRadius, FontId, Galley, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui,
-    WidgetInfo, WidgetType, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Galley, Layout, Margin, Rect,
+    Response, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, WidgetInfo,
+    WidgetType, pos2, vec2,
 };
 
 use crate::theme::{Style, height, space, text};
+
+/// The width of a numeric form field, in points.
+pub const FIELD_WIDTH: f32 = 120.0;
+/// The side padding of a form field's text, in points.
+const FIELD_PAD: f32 = 8.0;
+/// Half the width of a dropdown field's mark, in points.
+const DROP_HALF: f32 = 4.0;
+/// Half the height of a dropdown field's mark, in points.
+const DROP_HEIGHT: f32 = 2.0;
 
 /// The three looks of a setting chip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +151,123 @@ fn draw_chip(
     response
 }
 
+/// Draws a text field as the form rows show it: 28 points tall, background and outline from the
+/// theme, `width` wide and its text aligned as `align` asks. Returns the field's response.
+pub fn text_input(
+    ui: &mut Ui,
+    style: &Style,
+    text: &mut String,
+    label: &str,
+    width: f32,
+    align: Align,
+) -> Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height::CONTROL), Sense::hover());
+    paint_field(ui, style, rect, style.line);
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let current = text.clone();
+    let response = child.add(
+        TextEdit::singleline(text)
+            .font(text::BODY.font())
+            .text_color(style.text)
+            .frame(Frame::NONE)
+            .margin(Margin::symmetric(8, 0))
+            .desired_width(rect.width())
+            .min_size(vec2(rect.width(), rect.height()))
+            .horizontal_align(align)
+            .vertical_align(Align::Center),
+    );
+    if response.has_focus() {
+        paint_field_outline(ui, style, rect, style.accent);
+    } else if response.hovered() {
+        paint_field_outline(ui, style, rect, style.tick);
+    }
+    response.widget_info(|| {
+        let mut info = WidgetInfo::labeled(WidgetType::TextEdit, ui.is_enabled(), label);
+        info.current_text_value = Some(current.clone());
+        info
+    });
+    response
+}
+
+/// Draws a dropdown field: a muted arrow at the right of a field-shaped button. `accessible` is
+/// the widget's name; `value` is what it shows.
+pub fn dropdown_field(
+    ui: &mut Ui,
+    style: &Style,
+    accessible: &str,
+    value: &str,
+    width: f32,
+    open: bool,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height::CONTROL), Sense::click());
+    let outline = if open {
+        style.accent
+    } else if response.hovered() {
+        style.tick
+    } else {
+        style.line
+    };
+    paint_field(ui, style, rect, outline);
+    let galley = super::text_galley(ui, value, style.text, text::BODY.font(), false);
+    let text_pos = pos2(
+        rect.left() + FIELD_PAD,
+        rect.center().y - galley.size().y / 2.0,
+    );
+    ui.painter().galley(text_pos, galley, style.text);
+    let arrow_x = rect.right() - space::M;
+    let arrow_y = rect.center().y;
+    let tip = vec![
+        pos2(arrow_x - DROP_HALF, arrow_y - DROP_HEIGHT),
+        pos2(arrow_x + DROP_HALF, arrow_y - DROP_HEIGHT),
+        pos2(arrow_x, arrow_y + DROP_HEIGHT),
+    ];
+    ui.painter()
+        .add(Shape::convex_polygon(tip, style.mute, PathStroke::NONE));
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), accessible));
+    response
+}
+
+/// Draws a muted unit after a field, in the body text.
+pub fn unit(ui: &mut Ui, style: &Style, text: &str) -> Response {
+    ui.label(
+        RichText::new(text)
+            .font(text::BODY.font())
+            .color(style.mute),
+    )
+}
+
+fn paint_field(ui: &Ui, style: &Style, rect: Rect, outline: Color32) {
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(style.icon_radius),
+        style.bg,
+        Stroke::new(1.0, outline),
+        StrokeKind::Inside,
+    );
+}
+
+fn paint_field_outline(ui: &Ui, style: &Style, rect: Rect, outline: Color32) {
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(style.icon_radius),
+        Color32::TRANSPARENT,
+        Stroke::new(1.0, outline),
+        StrokeKind::Inside,
+    );
+}
+
+/// Draws a row of choice segments such as "Sell orders | Buy order", with `selected` filled.
+/// Returns the index of the cell clicked this frame, if any.
+pub fn choices(ui: &mut Ui, style: &Style, labels: &[&str], selected: usize) -> Option<usize> {
+    let names: Vec<String> = labels.iter().map(|label| (*label).to_owned()).collect();
+    draw_segments(ui, style, &names, selected)
+}
+
 /// Draws a row of filter segments such as "All 14 | Buy now 6", with `selected` filled. Returns
 /// the index of the cell clicked this frame, if any.
 pub fn segments(
@@ -152,11 +279,18 @@ pub fn segments(
     if items.is_empty() {
         return None;
     }
-    let font = text::LABEL.font();
     let names: Vec<String> = items
         .iter()
         .map(|(label, count)| format!("{label} {count}"))
         .collect();
+    draw_segments(ui, style, &names, selected)
+}
+
+fn draw_segments(ui: &mut Ui, style: &Style, names: &[String], selected: usize) -> Option<usize> {
+    if names.is_empty() {
+        return None;
+    }
+    let font = text::LABEL.font();
     let colors: Vec<Color32> = (0..names.len())
         .map(|index| {
             if index == selected {
@@ -181,7 +315,7 @@ pub fn segments(
         clippy::cast_precision_loss,
         reason = "a segment count stays far below 2^24, where f32 holds whole points exactly"
     )]
-    let gaps = divider * items.len().saturating_sub(1) as f32;
+    let gaps = divider * names.len().saturating_sub(1) as f32;
     let width = 2.0 + cells + gaps;
     let (rect, row) = ui.allocate_exact_size(vec2(width, height::CONTROL), Sense::hover());
     ui.painter().rect(
@@ -214,7 +348,7 @@ pub fn segments(
             clicked = Some(index);
         }
         x += cell.width();
-        if index + 1 < items.len() {
+        if index + 1 < names.len() {
             dividers.push(x);
             x += divider;
         }
@@ -410,5 +544,65 @@ mod tests {
         harness.get_by_label("Buy now 6").click();
         harness.run_steps(2);
         assert_eq!(clicks.get(), Some(1));
+    }
+
+    #[test]
+    fn choice_segments_name_each_choice_and_return_the_clicked_one() {
+        let clicks = Rc::new(Cell::new(None));
+        let clicks_out = Rc::clone(&clicks);
+        let style = Style::eve_dense();
+        let mut harness = Harness::builder()
+            .with_size(vec2(400.0, 200.0))
+            .build_ui(move |ui| {
+                style.apply(ui.ctx());
+                if let Some(index) = choices(ui, &style, &["Sell orders", "Buy order"], 0) {
+                    clicks_out.set(Some(index));
+                }
+            });
+        harness.run_steps(2);
+        for name in ["Sell orders", "Buy order"] {
+            let node = harness.get_by_label(name);
+            assert_eq!(node.rect().height(), 26.0, "{name}");
+        }
+        harness.get_by_label("Buy order").click();
+        harness.run_steps(2);
+        assert_eq!(clicks.get(), Some(1));
+    }
+
+    #[test]
+    fn a_text_input_keeps_the_control_height_and_takes_its_text() {
+        use std::cell::RefCell;
+        let text = Rc::new(RefCell::new(String::new()));
+        let text_out = Rc::clone(&text);
+        let style = Style::eve_dense();
+        let mut harness = Harness::builder()
+            .with_size(vec2(400.0, 200.0))
+            .build_ui(move |ui| {
+                style.apply(ui.ctx());
+                let mut held = text_out.borrow_mut();
+                text_input(ui, &style, &mut held, "Name", FIELD_WIDTH, Align::Max);
+            });
+        harness.run_steps(2);
+        let field = harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Name");
+        assert_eq!(field.rect().height(), 28.0);
+        assert!((field.rect().width() - FIELD_WIDTH).abs() < 0.01);
+        *text.borrow_mut() = "typed".to_owned();
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Name").is_some());
+    }
+
+    #[test]
+    fn a_dropdown_field_names_itself_and_keeps_the_control_height() {
+        let style = Style::eve_dense();
+        let mut harness = Harness::builder()
+            .with_size(vec2(400.0, 200.0))
+            .build_ui(move |ui| {
+                style.apply(ui.ctx());
+                dropdown_field(ui, &style, "From Jita 4-4", "Jita 4-4", 220.0, false);
+            });
+        harness.run_steps(2);
+        let node = harness.get_by_role_and_label(egui::accesskit::Role::Button, "From Jita 4-4");
+        assert_eq!(node.rect().height(), 28.0);
+        assert!((node.rect().width() - 220.0).abs() < 0.01);
     }
 }

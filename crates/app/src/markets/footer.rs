@@ -2,7 +2,8 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use egui::Ui;
+use egui::{Id, Ui};
+use mop_core::freight::{CargoLine, FreightError, RateCard, shared_quote};
 use mop_core::industry::TypeId;
 use mop_core::money::Money;
 use mop_core::volume::Volume;
@@ -17,6 +18,8 @@ use crate::session::{EveAccess, lock_eve};
 use crate::status::Notice;
 use crate::theme::height;
 
+use super::freight::Freight;
+
 /// The height of a card footer: its one point top line and its row.
 pub(crate) const HEIGHT: f32 = height::CARD_FOOTER + 1.0;
 
@@ -28,8 +31,14 @@ pub struct Shown {
     pub type_id: TypeId,
     pub units: u64,
     pub volume: Volume,
+    /// The cargo volume of one unit, for the shared freight quote.
+    pub unit_volume: Volume,
+    /// What one unit costs to buy, without broker fees, for collateral.
+    pub unit_value: Money,
     pub cost: Money,
     pub profit: Money,
+    /// The row's profit before any freight is charged, or `None` when it overflows.
+    pub profit_before_freight: Option<Money>,
     pub order_price: Option<Money>,
     pub placed: bool,
 }
@@ -40,12 +49,166 @@ pub struct Totals {
     pub items: String,
     pub volume: String,
     pub cost: String,
+    pub freight: String,
+    pub freight_tone: ValueTone,
+    /// Why the freight is a dash, shown on hover; `None` when freight has a value.
+    pub freight_hover: Option<String>,
     pub profit: String,
     pub profit_tone: ValueTone,
 }
 
-/// Sums exactly the rows given. A sum that overflows is shown as a dash.
-pub fn totals(shown: &[Shown], sep: Separators) -> Totals {
+/// The footer's Freight pair: the value, its tone and what it takes from the rows' profit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FreightTotal {
+    text: String,
+    tone: ValueTone,
+    hover: Option<String>,
+    /// The freight to subtract from the rows' profit before freight; `None` when unknown.
+    charge: Option<Money>,
+}
+
+/// The egui key the last footer quote is kept under.
+fn quote_id() -> Id {
+    Id::new("markets footer freight quote")
+}
+
+/// Everything a footer's shared quote depends on: the freight and the rows' cargo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QuoteKey {
+    freight: Freight,
+    cargo: Vec<CargoLine>,
+}
+
+/// The last shared quote, with the key it was worked out from.
+#[derive(Clone)]
+struct Quoted {
+    key: QuoteKey,
+    total: Result<Money, FreightError>,
+}
+
+/// The index of the Freight pair in the footer: Items, Volume, Cost, Freight.
+const FREIGHT_PAIR: usize = 3;
+
+/// The cargo lines of the shown rows that have units, for a shared freight quote.
+fn cargo_lines(shown: &[Shown]) -> Vec<CargoLine> {
+    shown
+        .iter()
+        .filter(|row| row.units > 0)
+        .map(|row| CargoLine {
+            type_id: row.type_id,
+            units: row.units,
+            unit_volume: row.unit_volume,
+            unit_value: row.unit_value,
+        })
+        .collect()
+}
+
+/// Quotes the shown cargo with `card`, keeping the total until the rows or the freight change.
+fn quote_cached(
+    ui: &Ui,
+    shown: &[Shown],
+    freight: &Freight,
+    card: &RateCard,
+    jumps: u32,
+) -> Result<Money, FreightError> {
+    let key = QuoteKey {
+        freight: freight.clone(),
+        cargo: cargo_lines(shown),
+    };
+    if let Some(cached) = ui.data(|data| data.get_temp::<Quoted>(quote_id()))
+        && cached.key == key
+    {
+        return cached.total;
+    }
+    let total = shared_quote(card, jumps, &key.cargo).map(|shared| shared.quote.total);
+    ui.data_mut(|data| {
+        data.insert_temp(
+            quote_id(),
+            Quoted {
+                key,
+                total: total.clone(),
+            },
+        );
+    });
+    total
+}
+
+/// The Freight pair's words and charge for one freight state and its quote.
+fn freight_total(
+    freight: &Freight,
+    quote: Option<Result<Money, FreightError>>,
+    sep: Separators,
+) -> FreightTotal {
+    match freight {
+        Freight::NotCounted => FreightTotal {
+            text: "Not counted".to_owned(),
+            tone: ValueTone::Stale,
+            hover: None,
+            charge: Some(Money::ZERO),
+        },
+        Freight::Myself => FreightTotal {
+            text: "0".to_owned(),
+            tone: ValueTone::Plain,
+            hover: None,
+            charge: Some(Money::ZERO),
+        },
+        Freight::Unknown(reason) => FreightTotal {
+            text: "—".to_owned(),
+            tone: ValueTone::Plain,
+            hover: Some(reason.clone()),
+            charge: None,
+        },
+        Freight::Card { .. } => match quote {
+            Some(Ok(total)) => FreightTotal {
+                text: fmt::short(total, sep),
+                tone: ValueTone::Plain,
+                hover: None,
+                charge: Some(total),
+            },
+            Some(Err(error)) => FreightTotal {
+                text: "—".to_owned(),
+                tone: ValueTone::Plain,
+                hover: Some(error.to_string()),
+                charge: None,
+            },
+            None => FreightTotal {
+                text: "—".to_owned(),
+                tone: ValueTone::Plain,
+                hover: Some("The freight could not be quoted.".to_owned()),
+                charge: None,
+            },
+        },
+    }
+}
+
+/// Sums exactly the rows given and quotes their shared freight. A sum or quote that fails is
+/// shown as a dash.
+pub fn totals(shown: &[Shown], sep: Separators, freight: &Freight) -> Totals {
+    let quote = match freight {
+        Freight::Card { card, jumps, .. } => {
+            Some(shared_quote(card, *jumps, &cargo_lines(shown)).map(|shared| shared.quote.total))
+        }
+        Freight::NotCounted | Freight::Myself | Freight::Unknown(_) => None,
+    };
+    totals_of(shown, sep, freight, quote)
+}
+
+/// The same totals, quoting the shared freight only when the rows or the freight changed.
+fn totals_cached(ui: &Ui, shown: &[Shown], sep: Separators, freight: &Freight) -> Totals {
+    let quote = match freight {
+        Freight::Card { card, jumps, .. } => Some(quote_cached(ui, shown, freight, card, *jumps)),
+        Freight::NotCounted | Freight::Myself | Freight::Unknown(_) => None,
+    };
+    totals_of(shown, sep, freight, quote)
+}
+
+/// The totals from the rows, with the freight quote already worked out.
+fn totals_of(
+    shown: &[Shown],
+    sep: Separators,
+    freight: &Freight,
+    quote: Option<Result<Money, FreightError>>,
+) -> Totals {
     let items = grouped(u64::try_from(shown.len()).unwrap_or(u64::MAX));
     let volume = shown
         .iter()
@@ -58,9 +221,15 @@ pub fn totals(shown: &[Shown], sep: Separators) -> Totals {
         .iter()
         .try_fold(Money::ZERO, |sum, row| sum.checked_add(row.cost));
     let cost = cost.map_or_else(|| "—".to_owned(), |cost| fmt::short(cost, sep));
-    let profit = shown
-        .iter()
-        .try_fold(Money::ZERO, |sum, row| sum.checked_add(row.profit));
+    let line = freight_total(freight, quote, sep);
+    let before = shown.iter().try_fold(Money::ZERO, |sum, row| {
+        row.profit_before_freight
+            .and_then(|profit| sum.checked_add(profit))
+    });
+    let profit = match (before, line.charge) {
+        (Some(before), Some(charge)) => before.checked_sub(charge),
+        _ => None,
+    };
     let (profit, profit_tone) = profit.map_or_else(
         || ("—".to_owned(), ValueTone::Plain),
         |profit| {
@@ -76,6 +245,9 @@ pub fn totals(shown: &[Shown], sep: Separators) -> Totals {
         items,
         volume,
         cost,
+        freight: line.text,
+        freight_tone: line.tone,
+        freight_hover: line.hover,
         profit,
         profit_tone,
     }
@@ -114,7 +286,7 @@ fn copy_price(ui: &mut Ui, cx: &mut Shared, row: &Shown) {
     }
 }
 
-/// The footer's number pairs: Items, Volume and Cost, and Profit only when `show_profit`.
+/// The footer's number pairs: Items, Volume, Cost and Freight, and Profit only when `show_profit`.
 fn footer_pairs<'a>(totals: &'a Totals, show_profit: bool) -> Vec<Pair<'a>> {
     let mut pairs = vec![
         Pair {
@@ -132,6 +304,11 @@ fn footer_pairs<'a>(totals: &'a Totals, show_profit: bool) -> Vec<Pair<'a>> {
             value: &totals.cost,
             tone: ValueTone::Plain,
         },
+        Pair {
+            label: "Freight",
+            value: &totals.freight,
+            tone: totals.freight_tone,
+        },
     ];
     if show_profit {
         pairs.push(Pair {
@@ -143,14 +320,26 @@ fn footer_pairs<'a>(totals: &'a Totals, show_profit: bool) -> Vec<Pair<'a>> {
     pairs
 }
 
-/// Draws the footer for the multibuy views: Items, Volume, Cost and, when `show_profit`, Profit
-/// of the shown rows, and the Copy multibuy action when at least one row has units.
-pub fn multibuy_footer(ui: &mut Ui, cx: &mut Shared, shown: &[Shown], show_profit: bool) {
-    let totals = totals(shown, numbers::style(ui.ctx()).separators);
+/// Draws the footer for the multibuy views: Items, Volume, Cost, Freight and, when `show_profit`,
+/// Profit of the shown rows after their shared freight, and the Copy multibuy action when at least
+/// one row has units.
+pub fn multibuy_footer(
+    ui: &mut Ui,
+    cx: &mut Shared,
+    shown: &[Shown],
+    show_profit: bool,
+    freight: &Freight,
+) {
+    let sep = numbers::style(ui.ctx()).separators;
+    let totals = totals_cached(ui, shown, sep, freight);
     let pairs = footer_pairs(&totals, show_profit);
+    let hover = totals
+        .freight_hover
+        .as_deref()
+        .map(|reason| (FREIGHT_PAIR, reason));
     let text = multibuy_text(shown);
     let action = (!text.is_empty()).then_some("Copy multibuy");
-    if frame::footer(ui, &cx.style, &pairs, action) {
+    if frame::footer_with_hover(ui, &cx.style, &pairs, action, hover) {
         let lines = shown.iter().filter(|row| row.units > 0).count();
         ui.ctx().copy_text(text);
         cx.notices
@@ -166,12 +355,18 @@ pub fn buy_orders_footer(
     shown: &[Shown],
     character_id: Option<u64>,
     show_profit: bool,
+    freight: &Freight,
 ) {
-    let totals = totals(shown, numbers::style(ui.ctx()).separators);
+    let sep = numbers::style(ui.ctx()).separators;
+    let totals = totals_cached(ui, shown, sep, freight);
     let pairs = footer_pairs(&totals, show_profit);
+    let hover = totals
+        .freight_hover
+        .as_deref()
+        .map(|reason| (FREIGHT_PAIR, reason));
     let next = character_id.zip(next_not_placed(shown));
     let action = next.map(|_| "Open next in game");
-    if frame::footer(ui, &cx.style, &pairs, action)
+    if frame::footer_with_hover(ui, &cx.style, &pairs, action, hover)
         && let Some((character_id, row)) = next
     {
         copy_price(ui, cx, row);
@@ -236,7 +431,7 @@ mod tests {
     use egui::vec2;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
-    use mop_core::money::Money;
+    use mop_core::money::{Money, Rate};
     use mop_core::volume::Volume;
     use mop_esi::industry::IndustryData;
     use mop_market::error::MarketError;
@@ -246,7 +441,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        Shown, Totals, copy_price_text, multibuy_footer, multibuy_text, next_not_placed,
+        Freight, Shown, Totals, copy_price_text, multibuy_footer, multibuy_text, next_not_placed,
         open_next_on_worker, totals,
     };
     use crate::Shared;
@@ -344,8 +539,11 @@ mod tests {
             type_id,
             units,
             volume,
+            unit_volume: Volume::from_ten_thousandths(10_000),
+            unit_value: cost,
             cost,
             profit,
+            profit_before_freight: Some(profit),
             order_price,
             placed,
         }
@@ -394,15 +592,119 @@ mod tests {
     fn totals_sum_only_the_rows_given() {
         let rows = [a(), b(), c()];
         assert_eq!(
-            totals(&rows[..2], Separators::CommaDot),
+            totals(&rows[..2], Separators::CommaDot, &Freight::NotCounted),
             Totals {
                 items: "2".to_owned(),
                 volume: "30.00 m³".to_owned(),
                 cost: "100,000".to_owned(),
+                freight: "Not counted".to_owned(),
+                freight_tone: ValueTone::Stale,
+                freight_hover: None,
                 profit: "12,000".to_owned(),
                 profit_tone: ValueTone::Good,
             }
         );
+    }
+
+    #[test]
+    fn the_freight_pair_quotes_the_shared_cargo_once_with_a_minimum() {
+        // 10 Hobgoblin II: 5 m³ and 762,300 ISK each = 50 m³ and 7,623,000 ISK.
+        // Card: 300 ISK/m³, 1% collateral, 50,000 ISK/jump, 100,000 ISK/contract, 5,000,000 minimum.
+        // Volume 300 * 50 = 15,000; collateral 1% of 7,623,000 = 76,230; linear 91,230.
+        // One contract, one jump: 91,230 + 50,000 + 100,000 = 241,230, below the minimum,
+        // so the shared quote is 5,000,000 ISK.
+        // Rows' profit before freight is 1,627,000; after the shared quote it is
+        // 1,627,000 - 5,000,000 = -3,373,000, shown in short form as -3.4M.
+        let hobgoblin = Shown {
+            name: "Hobgoblin II".to_owned(),
+            type_id: 587,
+            units: 10,
+            volume: Volume::parse_decimal("50").expect("a volume"),
+            unit_volume: Volume::parse_decimal("5").expect("a volume"),
+            unit_value: money("762,300.00"),
+            cost: money("7,623,000.00"),
+            profit: money("1,535,770.00"),
+            profit_before_freight: Some(money("1,627,000.00")),
+            order_price: None,
+            placed: false,
+        };
+        let card = mop_core::freight::RateCard {
+            per_m3: Some(money("300.00")),
+            per_jump: Some(money("50,000.00")),
+            per_contract: Some(money("100,000.00")),
+            collateral: Some(Rate::parse_percent("1").expect("a rate")),
+            minimum: Some(money("5,000,000.00")),
+            ..mop_core::freight::RateCard::default()
+        };
+        let freight = Freight::Card {
+            name: "Own rates".to_owned(),
+            card,
+            jumps: 1,
+        };
+        let totals = totals(&[hobgoblin], Separators::CommaDot, &freight);
+        assert_eq!(totals.freight, "5M");
+        assert_eq!(totals.freight_tone, ValueTone::Plain);
+        assert_eq!(totals.freight_hover, None);
+        assert_eq!(totals.profit, "-3.4M");
+        assert_eq!(totals.profit_tone, ValueTone::Bad);
+    }
+
+    #[test]
+    fn myself_is_zero_and_matches_not_counted_in_profit() {
+        let row = a();
+        let not_counted = totals(
+            std::slice::from_ref(&row),
+            Separators::CommaDot,
+            &Freight::NotCounted,
+        );
+        let myself = totals(&[row], Separators::CommaDot, &Freight::Myself);
+        assert_eq!(not_counted.freight, "Not counted");
+        assert_eq!(not_counted.freight_tone, ValueTone::Stale);
+        assert_eq!(myself.freight, "0");
+        assert_eq!(myself.freight_tone, ValueTone::Plain);
+        assert_eq!(myself.profit, not_counted.profit);
+        assert_eq!(myself.profit_tone, not_counted.profit_tone);
+        assert_eq!(myself.profit, "12,345");
+    }
+
+    #[test]
+    fn unknown_freight_is_a_dash_with_its_reason_for_hover() {
+        let totals = totals(
+            &[a()],
+            Separators::CommaDot,
+            &Freight::Unknown("No gate route is known between these systems.".to_owned()),
+        );
+        assert_eq!(totals.freight, "—");
+        assert_eq!(totals.freight_tone, ValueTone::Plain);
+        assert_eq!(
+            totals.freight_hover.as_deref(),
+            Some("No gate route is known between these systems.")
+        );
+        assert_eq!(totals.profit, "—");
+        assert_eq!(totals.profit_tone, ValueTone::Plain);
+    }
+
+    #[test]
+    fn a_quote_that_cannot_carry_an_item_is_a_dash_with_its_reason() {
+        // Row a() is Tritanium at 1 m³ a unit, over the card's 0.5 m³ contract limit.
+        let card = mop_core::freight::RateCard {
+            max_m3: Some(Volume::parse_decimal("0.5").expect("a volume")),
+            ..mop_core::freight::RateCard::default()
+        };
+        let freight = Freight::Card {
+            name: "Own rates".to_owned(),
+            card,
+            jumps: 0,
+        };
+        let totals = totals(&[a()], Separators::CommaDot, &freight);
+        assert_eq!(totals.freight, "—");
+        assert!(
+            totals
+                .freight_hover
+                .as_deref()
+                .is_some_and(|reason| reason.contains("cannot be carried"))
+        );
+        assert_eq!(totals.profit, "—");
     }
 
     #[test]
@@ -470,7 +772,7 @@ mod tests {
                         return;
                     }
                     let (cx, shown) = state;
-                    multibuy_footer(ui, cx, shown, true);
+                    multibuy_footer(ui, cx, shown, true, &Freight::NotCounted);
                 },
                 (shared, shown),
             );

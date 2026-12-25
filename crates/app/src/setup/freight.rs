@@ -11,6 +11,7 @@ use mop_sde::{RouteKind, Sde, StarMap};
 use mop_store::{Density, RouteRow, ServiceRow, Store};
 
 use super::fields::{self, text_field};
+pub(crate) use super::fields::{isk as parse_isk, m3 as parse_m3, percent as parse_percent};
 use super::store_text;
 use crate::Shared;
 use crate::table::Table;

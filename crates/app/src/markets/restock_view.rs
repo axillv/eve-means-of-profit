@@ -19,7 +19,9 @@ use super::buy_style;
 use super::data::PageData;
 use super::flags::{self, Tag};
 use super::footer;
+use super::freight::Freight;
 use super::hover::{self, HoverData, Restock as HoverRestock};
+use super::inputs::StockValue;
 use crate::Shared;
 use crate::kit::cards::table_card;
 use crate::kit::controls::{self, ChipState};
@@ -50,6 +52,8 @@ pub struct Inputs<'a> {
     pub character_id: Option<u64>,
     pub unknown_profit: &'a BTreeSet<TypeId>,
     pub left_out: usize,
+    pub freight: &'a Freight,
+    pub values: &'a BTreeMap<TypeId, StockValue>,
 }
 
 /// The rows drawn, in drawn order, for the footer, and whether the Buy orders list is showing.
@@ -453,7 +457,7 @@ fn table_rows(lines: &[&Line], data: &PageData, inputs: &Inputs<'_>, filter: Fil
         .collect()
 }
 
-fn shown_row(line: &Line, data: &PageData, buy_orders: bool) -> footer::Shown {
+fn shown_row(line: &Line, data: &PageData, inputs: &Inputs<'_>, buy_orders: bool) -> footer::Shown {
     let order_price = order_price(data, line.row.type_id);
     let total = order_price.and_then(|order| order.checked_mul_qty(line.row.to_buy));
     let cost = if buy_orders {
@@ -461,13 +465,25 @@ fn shown_row(line: &Line, data: &PageData, buy_orders: bool) -> footer::Shown {
     } else {
         line.row.cost
     };
+    let value = inputs
+        .values
+        .get(&line.row.type_id)
+        .copied()
+        .unwrap_or_default();
+    let profit_before_freight = value
+        .unit_freight
+        .checked_mul_qty(line.row.to_buy)
+        .and_then(|freight| line.row.profit.checked_add(freight));
     footer::Shown {
         name: line.name.clone(),
         type_id: line.row.type_id,
         units: line.row.to_buy,
         volume: line.row.volume,
+        unit_volume: line.item.unit_volume,
+        unit_value: value.unit_value,
         cost,
         profit: line.row.profit,
+        profit_before_freight,
         order_price,
         placed: placed(data, line.row.type_id),
     }
@@ -772,14 +788,21 @@ pub fn show(
                         lines_by_key
                             .get(key)
                             .copied()
-                            .map(|line| shown_row(line, data, buy_orders))
+                            .map(|line| shown_row(line, data, inputs, buy_orders))
                     })
                     .collect::<Vec<_>>()
             };
             if buy_orders {
-                footer::buy_orders_footer(ui, cx, &shown, inputs.character_id, false);
+                footer::buy_orders_footer(
+                    ui,
+                    cx,
+                    &shown,
+                    inputs.character_id,
+                    false,
+                    inputs.freight,
+                );
             } else {
-                footer::multibuy_footer(ui, cx, &shown, false);
+                footer::multibuy_footer(ui, cx, &shown, false, inputs.freight);
             }
             drawn_shown = shown;
             drawn_buy_orders = buy_orders;
@@ -920,6 +943,8 @@ mod tests {
         ]);
         let fees = FeeSettings::default();
         let unknown_profit = BTreeSet::new();
+        let freight = Freight::NotCounted;
+        let values = BTreeMap::new();
         let inputs = Inputs {
             items: &items,
             names: &names,
@@ -928,6 +953,8 @@ mod tests {
             character_id: None,
             unknown_profit: &unknown_profit,
             left_out: 0,
+            freight: &freight,
+            values: &values,
         };
         let rows = vec![
             a_row(7, DaysLeft::Days(3)),
@@ -966,6 +993,8 @@ mod tests {
         let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
         let fees = FeeSettings::default();
         let unknown_profit = BTreeSet::new();
+        let freight = Freight::NotCounted;
+        let values = BTreeMap::new();
         let inputs = Inputs {
             items: &items,
             names: &names,
@@ -974,6 +1003,8 @@ mod tests {
             character_id: None,
             unknown_profit: &unknown_profit,
             left_out: 0,
+            freight: &freight,
+            values: &values,
         };
         let mut hub = Hub::default();
         let region = settings_for(&hub);
@@ -1097,6 +1128,8 @@ mod tests {
         character_id: Option<u64>,
         unknown_profit: BTreeSet<TypeId>,
         left_out: usize,
+        freight: Freight,
+        values: BTreeMap<TypeId, StockValue>,
         drawn: Drawn,
         card_rect: Rect,
     }
@@ -1119,6 +1152,8 @@ mod tests {
                     character_id: state.character_id,
                     unknown_profit: &state.unknown_profit,
                     left_out: state.left_out,
+                    freight: &state.freight,
+                    values: &state.values,
                 };
                 let mut tabs = |ui: &mut Ui| {
                     crate::kit::tabs::view_tabs(ui, &style, &["Restock", "Explore"], 0);
@@ -1164,6 +1199,8 @@ mod tests {
             character_id: None,
             unknown_profit: BTreeSet::new(),
             left_out: 0,
+            freight: Freight::NotCounted,
+            values: BTreeMap::new(),
             drawn: Drawn::default(),
             card_rect: Rect::NOTHING,
         };
@@ -1207,6 +1244,8 @@ mod tests {
             character_id: None,
             unknown_profit: BTreeSet::new(),
             left_out: 0,
+            freight: Freight::NotCounted,
+            values: BTreeMap::new(),
             drawn: Drawn::default(),
             card_rect: Rect::NOTHING,
         }
@@ -1314,6 +1353,8 @@ mod tests {
         assert!(harness.query_by_label("Profit").is_none());
         assert!(harness.query_by_label("Items").is_some());
         assert!(harness.query_by_label("Volume").is_some());
+        assert!(harness.query_by_label("Freight").is_some());
+        assert!(harness.query_by_label("Not counted").is_some());
         assert!(
             harness
                 .query_by_label("2 items have no price yet")
@@ -1333,6 +1374,37 @@ mod tests {
                 .query_by_label("2 items have no price yet")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn restock_footer_shows_the_shared_freight_total() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut bench = saved_bench(
+            &dir,
+            vec![an_item(34, 20)],
+            BTreeMap::from([(34, "Tritanium".to_owned())]),
+        );
+        // The card has only a 5,000 ISK minimum; the small run's linear charge is zero, so
+        // the shared quote is the minimum.
+        bench.freight = Freight::Card {
+            name: "Own rates".to_owned(),
+            card: mop_core::freight::RateCard {
+                minimum: Some(isk("5,000.00")),
+                ..mop_core::freight::RateCard::default()
+            },
+            jumps: 0,
+        };
+        bench.values.insert(
+            34,
+            StockValue {
+                unit_value: isk("0.10"),
+                unit_freight: isk("0.01"),
+            },
+        );
+        let harness = restock_harness(vec2(1092.0, 400.0), bench);
+        assert!(harness.query_by_label("Freight").is_some());
+        assert!(harness.query_by_label("5,000").is_some());
+        assert!(harness.query_by_label("Profit").is_none());
     }
 
     #[test]

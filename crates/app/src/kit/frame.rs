@@ -90,6 +90,8 @@ pub enum ValueTone {
     Good,
     /// The theme's bad colour, red.
     Bad,
+    /// The theme's stale colour, orange.
+    Stale,
 }
 
 /// A label and its value in a footer.
@@ -109,12 +111,19 @@ fn tone_color(style: &Style, tone: ValueTone) -> Color32 {
         ValueTone::Plain => style.text,
         ValueTone::Good => style.pos,
         ValueTone::Bad => style.neg,
+        ValueTone::Stale => style.stale,
     }
 }
 
 /// Draws `pairs` left to right: each label in grey, a small gap, then its value in its tone, and
-/// a large gap between pairs. Each label and value is its own label node.
+/// a large gap between pairs. Each label and value is its own label node. When `hover` names a
+/// pair index, that value shows its reason while the pointer is over it.
 pub fn pairs(ui: &mut Ui, style: &Style, pairs: &[Pair<'_>]) {
+    pairs_with_hover(ui, style, pairs, None);
+}
+
+/// Draws `pairs`, with the value of the pair at `hover.0` showing `hover.1` on hover.
+fn pairs_with_hover(ui: &mut Ui, style: &Style, pairs: &[Pair<'_>], hover: Option<(usize, &str)>) {
     for (index, pair) in pairs.iter().enumerate() {
         if index > 0 {
             ui.add_space(space::XL);
@@ -125,11 +134,16 @@ pub fn pairs(ui: &mut Ui, style: &Style, pairs: &[Pair<'_>]) {
                 .color(style.mute),
         );
         ui.add_space(space::S);
-        ui.label(
+        let value = ui.label(
             RichText::new(pair.value)
                 .font(text::BODY.font())
                 .color(tone_color(style, pair.tone)),
         );
+        if let Some((at, reason)) = hover
+            && at == index
+        {
+            value.on_hover_text(reason);
+        }
     }
 }
 
@@ -137,6 +151,18 @@ pub fn pairs(ui: &mut Ui, style: &Style, pairs: &[Pair<'_>]) {
 /// the one main `action` on the right. Returns whether the action was clicked. A page has at most
 /// one filled main button, and it is here.
 pub fn footer(ui: &mut Ui, style: &Style, pairs: &[Pair<'_>], action: Option<&str>) -> bool {
+    footer_with_hover(ui, style, pairs, action, None)
+}
+
+/// Draws the footer as [`footer`], and the value of the pair at `hover.0` shows `hover.1` on
+/// hover.
+pub fn footer_with_hover(
+    ui: &mut Ui,
+    style: &Style,
+    pairs: &[Pair<'_>],
+    action: Option<&str>,
+    hover: Option<(usize, &str)>,
+) -> bool {
     // The line and the row are exact: neither inserts the layout's item spacing.
     let spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -162,7 +188,7 @@ pub fn footer(ui: &mut Ui, style: &Style, pairs: &[Pair<'_>], action: Option<&st
                 .layout(Layout::left_to_right(Align::Center)),
         );
         row.spacing_mut().item_spacing = Vec2::ZERO;
-        self::pairs(&mut row, style, pairs);
+        pairs_with_hover(&mut row, style, pairs, hover);
         row.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some(action) = action {
                 clicked = add_button(ui, style, action, ButtonKind::Primary).clicked();

@@ -18,9 +18,11 @@ use crate::kit::notes;
 use crate::kit::presets::{Choice, PresetEvent, Presets, preset_chip};
 use crate::kit::tabs::{Tab, TabClick, object_tabs, view_tabs};
 use crate::status::Notice;
+use crate::theme::{Style, height, space, text};
 
 use super::data::{NOT_SAVED, PageData, PageHub};
 use super::explore_view;
+use super::freight;
 use super::hub_card::{self, Action, Card, CharacterShare};
 use super::hub_settings::{HubSettings, Outcome};
 use super::hub_update;
@@ -108,7 +110,9 @@ struct Page {
     hubs: HubInit,
     /// The saved order book age limit in minutes.
     book_limit_min: i64,
-    /// The store revision the saved limit was last read at, `None` before the first read.
+    /// The saved price file age limit in minutes.
+    price_limit_min: i64,
+    /// The store revision the saved limits were last read at, `None` before the first read.
     limit_revision: Option<u64>,
 }
 
@@ -120,6 +124,7 @@ fn page_handle(ctx: &Context) -> Arc<Mutex<Page>> {
     if let Some(held) = ctx.data(|data| data.get_temp::<Arc<Mutex<Page>>>(Id::new(PAGE_KEY))) {
         return held;
     }
+    let defaults = crate::setup::market_data::MarketData::default();
     let page = Page {
         data: PageData::default(),
         settings: HubSettings::default(),
@@ -137,7 +142,8 @@ fn page_handle(ctx: &Context) -> Arc<Mutex<Page>> {
         error: None,
         error_kind: None,
         hubs: HubInit::Pending,
-        book_limit_min: crate::setup::market_data::MarketData::default().book_limit_min,
+        book_limit_min: defaults.book_limit_min,
+        price_limit_min: defaults.price_limit_min,
         limit_revision: None,
     };
     let held = Arc::new(Mutex::new(page));
@@ -252,7 +258,7 @@ pub fn show(ui: &mut Ui, cx: &mut Shared) {
     let now = (cx.clock)();
     page.data
         .ensure(&mut cx.store, &all, page.to_region, now, &mut cx.notices);
-    refresh_book_limit(cx, page);
+    refresh_limits(cx, page);
     let failed = cx
         .notices
         .iter()
@@ -302,7 +308,8 @@ pub fn show(ui: &mut Ui, cx: &mut Shared) {
                 page.built_fees
             }
         };
-        page.inputs = build_inputs(cx, &page.data, &fees);
+        let inputs = build_inputs(cx, &mut page.data, &fees);
+        page.inputs = inputs;
         page.built_fees = fees;
         page.built_revision = Some(revision);
         // A build count cannot reach the top of u64 in the life of a window, so this cannot saturate.
@@ -341,7 +348,7 @@ fn active_hub(data: &PageData) -> Option<Hub> {
 }
 
 /// Works out the view inputs from the loaded page data once per revision.
-fn build_inputs(cx: &mut Shared, data: &PageData, fees: &FeeSettings) -> PageInputs {
+fn build_inputs(cx: &mut Shared, data: &mut PageData, fees: &FeeSettings) -> PageInputs {
     let (from_station, to_station) =
         route_stations(data).unwrap_or((DEFAULT_FROM_STATION, DEFAULT_TO_STATION));
     let from_full = cx.session.place_label(from_station, cx.sde.as_ref());
@@ -351,6 +358,13 @@ fn build_inputs(cx: &mut Shared, data: &PageData, fees: &FeeSettings) -> PageInp
         to: short_station(&to_full),
         region: region_name(cx, to_station),
     };
+    let freight = freight::for_page(
+        data,
+        &mut cx.store,
+        cx.sde.as_ref(),
+        from_station,
+        to_station,
+    );
     let characters: Vec<(u64, String)> = cx
         .session
         .characters()
@@ -365,39 +379,105 @@ fn build_inputs(cx: &mut Shared, data: &PageData, fees: &FeeSettings) -> PageInp
         &places,
         |type_id| type_name(type_id, sde, &mut name_notices.borrow_mut()),
         &characters,
+        &freight,
     );
     cx.notices.extend(name_notices.into_inner());
     inputs
 }
 
-/// Reads the saved order book age limit when the store changed, so a Settings edit shows on the
-/// next Markets frame without reading the setting every frame.
-fn refresh_book_limit(cx: &mut Shared, page: &mut Page) {
+/// Reads the saved age limits when the store changed, so a Settings edit shows on the next
+/// Markets frame without reading the settings every frame.
+fn refresh_limits(cx: &mut Shared, page: &mut Page) {
     let revision = cx.store.revision();
     if page.limit_revision == Some(revision) {
         return;
     }
-    page.book_limit_min =
-        crate::setup::market_data::load(&mut cx.store, &mut cx.notices).book_limit_min;
+    let limits = crate::setup::market_data::load(&mut cx.store, &mut cx.notices);
+    page.book_limit_min = limits.book_limit_min;
+    page.price_limit_min = limits.price_limit_min;
     page.limit_revision = Some(cx.store.revision());
 }
 
-/// The header's age words and whether the age is past the saved order book limit, before and
-/// after the first update.
-fn age_text(cx: &Shared, data: &PageData, book_limit_min: i64) -> (String, bool) {
-    let Some(at) = hub_update::prices_at(cx, data) else {
-        return ("Not updated yet".to_owned(), false);
+/// What the header says about the data's age: its words, whether either saved limit is passed,
+/// and the hover lines naming what is old.
+#[derive(Debug, PartialEq, Eq)]
+struct Age {
+    words: String,
+    stale: bool,
+    hover: Option<String>,
+}
+
+/// The header's age words, stale colour and hover lines. The words count from the oldest order
+/// book on screen, or from the price file when there are no books; either can mark the age stale.
+fn age_text(cx: &Shared, data: &PageData, book_limit_min: i64, price_limit_min: i64) -> Age {
+    let book_at = data.books.iter().map(|book| book.fetched_at).min();
+    let price_at = hub_update::prices_at(cx, data);
+    let Some(source_at) = book_at.or(price_at) else {
+        return Age {
+            words: "Not updated yet".to_owned(),
+            stale: false,
+            hover: None,
+        };
     };
     let now = (cx.clock)();
-    // Saturating is meant: a publish time after now (clock skew) reads as just now.
-    let age = now.saturating_sub(at);
-    // The saved limit is at most 1,440 minutes, so this cannot saturate.
-    let limit = book_limit_min.saturating_mul(60);
-    let (words, stale) = header_age(age, limit);
-    let ago = words
+    // Saturating is meant: a saved time after now (clock skew) reads as just now.
+    let book_age = book_at.map(|at| now.saturating_sub(at));
+    let price_age = price_at.map(|at| now.saturating_sub(at));
+    // The saved limits are at most 1,440 minutes, so these cannot saturate.
+    let book_limit = book_limit_min.saturating_mul(60);
+    let price_limit = price_limit_min.saturating_mul(60);
+    let book_stale = book_age.is_some_and(|age| age > book_limit);
+    let price_stale = price_age.is_some_and(|age| age > price_limit);
+    let source_age = now.saturating_sub(source_at);
+    let source_limit = if book_at.is_some() {
+        book_limit
+    } else {
+        price_limit
+    };
+    let (age_words, _) = header_age(source_age, source_limit);
+    let ago = age_words
         .strip_suffix(" old")
-        .map_or_else(|| words.clone(), |stem| format!("{stem} ago"));
-    (format!("Updated {ago}"), stale)
+        .map_or_else(|| age_words.clone(), |stem| format!("{stem} ago"));
+    let mut hover_lines = Vec::new();
+    if price_stale && let Some(age) = price_age {
+        hover_lines.push(format!("Prices {}", header_age(age, price_limit).0));
+    }
+    if book_stale && let Some(age) = book_age {
+        hover_lines.push(format!("Order books {}", header_age(age, book_limit).0));
+    }
+    let hover = (!hover_lines.is_empty()).then(|| hover_lines.join("\n"));
+    Age {
+        words: format!("Updated {ago}"),
+        stale: book_stale || price_stale,
+        hover,
+    }
+}
+
+/// Shows the age's hover lines over the age label in the page header. The header draws the label
+/// itself, so its place is found from the header's right edge, the action's width and the gap.
+fn show_age_hover(ui: &mut Ui, style: &Style, header: egui::Rect, action: &str, age: &Age) {
+    let Some(hover) = age.hover.as_deref() else {
+        return;
+    };
+    let action_font = egui::TextStyle::Button.resolve(ui.style());
+    let action_width = ui
+        .painter()
+        .layout_no_wrap(action.to_owned(), action_font, style.text)
+        .size()
+        .x
+        + 24.0;
+    let age_galley = ui
+        .painter()
+        .layout_no_wrap(age.words.clone(), text::BODY.font(), style.mute);
+    let right = header.right() - action_width - space::M;
+    let center = egui::pos2(right - age_galley.size().x / 2.0, header.center().y);
+    let rect = egui::Rect::from_center_size(center, age_galley.size());
+    ui.interact(
+        rect,
+        ui.id().with("markets age hover"),
+        egui::Sense::hover(),
+    )
+    .on_hover_text(hover);
 }
 
 /// The first covered character that has a login.
@@ -537,7 +617,7 @@ fn draw(ui: &mut Ui, cx: &mut Shared, page: &mut Page) {
         let mut clicked_tab = None;
         let mut open_new_hub = false;
 
-        let (age, age_stale) = age_text(cx, &page.data, page.book_limit_min);
+        let age = age_text(cx, &page.data, page.book_limit_min, page.price_limit_min);
         let running = hub_update::running(&ctx);
         let action_label = if running { "Updating…" } else { "Update" };
         let hub_names: Vec<String> = page.data.hubs.iter().map(|hub| hub.name.clone()).collect();
@@ -550,13 +630,17 @@ fn draw(ui: &mut Ui, cx: &mut Shared, page: &mut Page) {
                 .unwrap_or(hub_names.len()),
             PageHub::Any { .. } => hub_names.len(),
         };
+        let header_rect = egui::Rect::from_min_size(
+            ui.cursor().min,
+            egui::vec2(ui.available_width(), height::PAGE_HEADER),
+        );
         let update_clicked = frame::page_header(
             ui,
             &style,
             Header {
                 title: "Markets",
-                age: Some(&age),
-                age_stale,
+                age: Some(&age.words),
+                age_stale: age.stale,
                 action: Some(action_label),
             },
             |ui| {
@@ -574,6 +658,7 @@ fn draw(ui: &mut Ui, cx: &mut Shared, page: &mut Page) {
                 clicked_tab = object_tabs(ui, &style, &tabs, selected, Some("Hub"));
             },
         );
+        show_age_hover(ui, &style, header_rect, action_label, &age);
         if update_clicked && !running {
             hub_update::start(cx, &ctx, &page.data);
         }
@@ -881,13 +966,7 @@ fn draw_pair_setup(
     }
 }
 
-fn draw_view_tabs(
-    ui: &mut Ui,
-    style: &crate::theme::Style,
-    saved: bool,
-    current: View,
-    next: &mut Option<View>,
-) {
+fn draw_view_tabs(ui: &mut Ui, style: &Style, saved: bool, current: View, next: &mut Option<View>) {
     if saved {
         let selected = match current {
             View::Restock => 0,
@@ -960,6 +1039,8 @@ fn draw_table_card(
                     character_id,
                     unknown_profit: &inputs.unknown_profit,
                     left_out: inputs.left_out,
+                    freight: &inputs.freight,
+                    values: &inputs.values,
                 };
                 restock_view::show(ui, cx, data, &restock_inputs, &mut tabs);
             }
@@ -973,8 +1054,7 @@ fn draw_table_card(
                     fees: &inputs.fees,
                     cargo: inputs.cargo,
                     budget: inputs.budget,
-                    jumps: 0,
-                    freight: None,
+                    freight: &inputs.freight,
                     character_id,
                     left_out: inputs.left_out,
                 };
@@ -1218,6 +1298,25 @@ mod tests {
         }
     }
 
+    fn write_saved_route(
+        shared: &mut Shared,
+        items: &[TypeId],
+        fetched_at: i64,
+        prices_at: Option<i64>,
+    ) {
+        let value = serde_json::json!({
+            "prices_at": prices_at,
+            "fetched_at": fetched_at,
+            "from": [JITA_SYSTEM, FORGE],
+            "to": [AMARR_SYSTEM, DOMAIN],
+            "items": items,
+        });
+        shared
+            .store
+            .set_setting(&format!("markets.saved.{JITA}.{AMARR}"), &value.to_string())
+            .expect("saved route");
+    }
+
     fn seed_books(shared: &mut Shared, items: &[TypeId], fetched_at: i64) {
         for &type_id in items {
             let source = vec![market_order(
@@ -1258,17 +1357,17 @@ mod tests {
                 .save_order_book(DOMAIN, type_id, fetched_at, &destination)
                 .expect("destination book");
         }
-        let value = serde_json::json!({
-            "prices_at": fetched_at - 60,
-            "fetched_at": fetched_at,
-            "from": [JITA_SYSTEM, FORGE],
-            "to": [AMARR_SYSTEM, DOMAIN],
-            "items": items,
-        });
-        shared
-            .store
-            .set_setting(&format!("markets.saved.{JITA}.{AMARR}"), &value.to_string())
-            .expect("saved route");
+        write_saved_route(shared, items, fetched_at, Some(fetched_at - 60));
+    }
+
+    /// Loads the saved route's books into a fresh page data with the given file publish time.
+    fn age_data(shared: &mut Shared, books_at: i64, prices_at: Option<i64>) -> PageData {
+        seed_books(shared, &[TRITANIUM], books_at);
+        write_saved_route(shared, &[TRITANIUM], books_at, prices_at);
+        let mut data = PageData::default();
+        hub_update::load_saved(shared, &mut data);
+        assert_eq!(data.books.len(), 1);
+        data
     }
 
     fn page_builds(ctx: &Context) -> u64 {
@@ -1890,35 +1989,127 @@ mod tests {
     }
 
     #[test]
-    fn the_header_age_is_stale_only_past_the_saved_book_limit() {
+    fn the_header_age_counts_from_the_books_and_is_not_stale_while_the_price_file_is_within_its_limit()
+     {
         let env = env();
         let mut shared = shared(&env);
-        let data = PageData::default();
-        // The saved route's prices_at is its fetched_at less 60 seconds.
-        seed_books(&mut shared, &[TRITANIUM], NOW - 840);
+        // Books 120 s old, price file 1,500 s (25 min) old: words come from the books and both
+        // limits (900 s and 1,800 s) still hold.
+        let data = age_data(&mut shared, NOW - 120, Some(NOW - 1_500));
         assert_eq!(
-            age_text(&shared, &data, 15),
-            ("Updated 15 min ago".to_owned(), false)
-        );
-        seed_books(&mut shared, &[TRITANIUM], NOW - 841);
-        assert_eq!(
-            age_text(&shared, &data, 15),
-            ("Updated 15 min ago".to_owned(), true)
-        );
-        seed_books(&mut shared, &[TRITANIUM], NOW - 840);
-        assert_eq!(
-            age_text(&shared, &data, 60),
-            ("Updated 15 min ago".to_owned(), false)
-        );
-        seed_books(&mut shared, &[TRITANIUM], NOW - 841);
-        assert_eq!(
-            age_text(&shared, &data, 60),
-            ("Updated 15 min ago".to_owned(), false)
+            age_text(&shared, &data, 15, 30),
+            Age {
+                words: "Updated 2 min ago".to_owned(),
+                stale: false,
+                hover: None,
+            }
         );
     }
 
     #[test]
-    fn the_page_reads_the_saved_book_limit_on_load_and_when_it_changes() {
+    fn the_header_age_is_stale_when_the_price_file_is_past_its_limit() {
+        let env = env();
+        let mut shared = shared(&env);
+        // Books 120 s old, price file 1,860 s (31 min) old: words still come from the books.
+        let data = age_data(&mut shared, NOW - 120, Some(NOW - 1_860));
+        assert_eq!(
+            age_text(&shared, &data, 15, 30),
+            Age {
+                words: "Updated 2 min ago".to_owned(),
+                stale: true,
+                hover: Some("Prices 31 min old".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn the_header_age_is_stale_when_the_oldest_book_is_past_its_limit() {
+        let env = env();
+        let mut shared = shared(&env);
+        // 900 s (15 min) exactly is still fresh; 901 s is 15 min 1 s and stale.
+        let data = age_data(&mut shared, NOW - 900, Some(NOW - 60));
+        assert_eq!(
+            age_text(&shared, &data, 15, 30),
+            Age {
+                words: "Updated 15 min ago".to_owned(),
+                stale: false,
+                hover: None,
+            }
+        );
+        let data = age_data(&mut shared, NOW - 901, Some(NOW - 60));
+        assert_eq!(
+            age_text(&shared, &data, 15, 30),
+            Age {
+                words: "Updated 15 min ago".to_owned(),
+                stale: true,
+                hover: Some("Order books 15 min old".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn the_header_age_hover_names_both_kinds_when_both_are_stale() {
+        let env = env();
+        let mut shared = shared(&env);
+        // Books 1,200 s (20 min) old, price file 2,700 s (45 min) old.
+        let data = age_data(&mut shared, NOW - 1_200, Some(NOW - 2_700));
+        assert_eq!(
+            age_text(&shared, &data, 15, 30),
+            Age {
+                words: "Updated 20 min ago".to_owned(),
+                stale: true,
+                hover: Some("Prices 45 min old\nOrder books 20 min old".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn with_no_books_the_header_age_counts_from_the_price_file() {
+        let env = env();
+        let mut shared = shared(&env);
+        let data = PageData::default();
+        // A 1,560 s (26 min) price file is past the 15 min book limit but within the 30 min
+        // prices limit, so no books means it is not stale.
+        write_saved_route(&mut shared, &[TRITANIUM], NOW - 1_500, Some(NOW - 1_560));
+        assert_eq!(
+            age_text(&shared, &data, 15, 30),
+            Age {
+                words: "Updated 26 min ago".to_owned(),
+                stale: false,
+                hover: None,
+            }
+        );
+        write_saved_route(&mut shared, &[TRITANIUM], NOW - 1_500, Some(NOW - 1_800));
+        assert_eq!(
+            age_text(&shared, &data, 15, 30),
+            Age {
+                words: "Updated 30 min ago".to_owned(),
+                stale: false,
+                hover: None,
+            }
+        );
+        write_saved_route(&mut shared, &[TRITANIUM], NOW - 1_500, Some(NOW - 1_860));
+        assert_eq!(
+            age_text(&shared, &data, 15, 30),
+            Age {
+                words: "Updated 31 min ago".to_owned(),
+                stale: true,
+                hover: Some("Prices 31 min old".to_owned()),
+            }
+        );
+        write_saved_route(&mut shared, &[TRITANIUM], NOW - 1_500, None);
+        assert_eq!(
+            age_text(&shared, &data, 15, 30),
+            Age {
+                words: "Not updated yet".to_owned(),
+                stale: false,
+                hover: None,
+            }
+        );
+    }
+
+    #[test]
+    fn the_page_reads_the_saved_age_limits_on_load_and_when_they_change() {
         let env = env();
         let mut shared = shared(&env);
         seed_books(&mut shared, &[TRITANIUM], NOW - 841);
@@ -1926,15 +2117,31 @@ mod tests {
             .store
             .set_setting("market_data.book_limit_min", "60")
             .expect("the limit saves");
+        shared
+            .store
+            .set_setting("market_data.price_limit_min", "45")
+            .expect("the limit saves");
         let mut harness = harness(shared);
-        with_page(&harness.ctx, |page| assert_eq!(page.book_limit_min, 60));
+        with_page(&harness.ctx, |page| {
+            assert_eq!(page.book_limit_min, 60);
+            assert_eq!(page.price_limit_min, 45);
+        });
         harness
             .state_mut()
             .shared
             .store
             .set_setting("market_data.book_limit_min", "15")
             .expect("the limit saves");
+        harness
+            .state_mut()
+            .shared
+            .store
+            .set_setting("market_data.price_limit_min", "30")
+            .expect("the limit saves");
         harness.run_steps(2);
-        with_page(&harness.ctx, |page| assert_eq!(page.book_limit_min, 15));
+        with_page(&harness.ctx, |page| {
+            assert_eq!(page.book_limit_min, 15);
+            assert_eq!(page.price_limit_min, 30);
+        });
     }
 }

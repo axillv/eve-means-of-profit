@@ -5,11 +5,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mop_core::freight::RateCard;
 use mop_core::industry::TypeId;
 use mop_store::Store;
 use mop_store::hub_reads::HubRead;
 use mop_store::hub_sales::Sales;
-use mop_store::hubs::{BuyStyle, Hub};
+use mop_store::hubs::{BuyStyle, Hauling, Hub};
 use mop_store::orders::StationOrders;
 use mop_store::trade_routes::{DEFAULT_FROM_STATION, DEFAULT_TO_STATION};
 
@@ -56,6 +57,12 @@ pub struct PageData {
     pub active: PageHub,
     pub hub: Option<Hub>,
     pub hubs: Vec<Hub>,
+    /// The unsaved pair's hauling choice for this run; it starts not counted.
+    pub any_hauling: Hauling,
+    /// The freight service the unsaved pair picked for this run.
+    pub any_service: Option<i64>,
+    /// The unsaved pair's own freight rates for this run.
+    pub any_own_rates: RateCard,
     pub stock: BTreeSet<TypeId>,
     pub hidden: BTreeSet<TypeId>,
     pub item_styles: BTreeMap<TypeId, BuyStyle>,
@@ -83,6 +90,9 @@ impl Default for PageData {
             active: PageHub::any(DEFAULT_TO_STATION),
             hub: None,
             hubs: Vec::new(),
+            any_hauling: Hauling::NotCounted,
+            any_service: None,
+            any_own_rates: RateCard::default(),
             stock: BTreeSet::new(),
             hidden: BTreeSet::new(),
             item_styles: BTreeMap::new(),
@@ -395,12 +405,13 @@ fn whole_exact(ten_thousandths: i64) -> Result<i64, String> {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
+    use mop_core::freight::RateCard;
     use mop_core::money::Money;
     use mop_core::volume::Volume;
     use mop_store::Store;
     use mop_store::changes::OrderRow;
     use mop_store::hub_reads::HubRead;
-    use mop_store::hubs::BuyStyle;
+    use mop_store::hubs::{BuyStyle, Hauling};
     use mop_store::orders::OwnOrder;
     use mop_store::wallet::TransactionRow;
     use tempfile::TempDir;
@@ -575,6 +586,23 @@ mod tests {
             (true, true, true, true, Choice::Preset(1), None)
         );
         assert_eq!(data.characters, BTreeSet::from([9001, 9002]));
+        assert_eq!(data.any_hauling, Hauling::NotCounted);
+        assert_eq!(data.any_service, None);
+        assert_eq!(data.any_own_rates, RateCard::default());
+
+        // Its hauling, service and own rates last for the run across a pair change and a load.
+        let own = RateCard {
+            per_m3: Some(m(1_000_000)),
+            ..RateCard::default()
+        };
+        data.any_hauling = Hauling::OwnRates;
+        data.any_service = Some(7);
+        data.any_own_rates = own.clone();
+        data.select_pair(SOURCE, DEST);
+        loaded(&mut seeded, &mut data, &mut notices);
+        assert_eq!(data.any_hauling, Hauling::OwnRates);
+        assert_eq!(data.any_service, Some(7));
+        assert_eq!(data.any_own_rates, own);
     }
 
     #[test]

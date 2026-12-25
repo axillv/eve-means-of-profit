@@ -8,6 +8,7 @@ pub mod data;
 pub mod explore_view;
 pub mod flags;
 pub mod footer;
+pub mod freight;
 pub mod history_import;
 pub mod hover;
 pub mod hub_card;
