@@ -565,7 +565,7 @@ const STEPS: &[Step] = &[
     },
     Step {
         sql: HUB_SETTINGS_LAYOUT,
-        after: None,
+        after: Some(copy_legacy_hauling),
     },
 ];
 
@@ -978,6 +978,23 @@ fn copy_legacy(conn: &Connection) -> Result<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+/// Gives a hub the old setup's freight service and hauling choice when the setup still has the same
+/// name and stations and its service still exists. Other hubs stay with hauling not counted.
+fn copy_legacy_hauling(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "UPDATE hubs AS hub
+         SET service = setup.service, hauling = 1
+         FROM trade_route_setups AS setup
+         WHERE setup.name = hub.name
+           AND setup.from_station = hub.from_station
+           AND setup.to_station = hub.to_station
+           AND setup.service IS NOT NULL
+           AND EXISTS (SELECT 1 FROM services WHERE services.id = setup.service)",
+        [],
+    )?;
     Ok(())
 }
 

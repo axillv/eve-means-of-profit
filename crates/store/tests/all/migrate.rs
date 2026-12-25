@@ -1174,6 +1174,39 @@ CREATE TABLE order_placements (
 ) WITHOUT ROWID;
 "#;
 
+    /// Adds one freight route and a service with this id.
+    fn add_service(conn: &Connection, service: i64) {
+        conn.execute(
+            "INSERT INTO routes (id, from_system, to_system) VALUES (1, 30000142, 30002187)",
+            [],
+        )
+        .expect("route");
+        conn.execute(
+            "INSERT INTO services (id, route_id, name, route_kind)
+             VALUES (?1, 1, 'Freight', 0)",
+            [service],
+        )
+        .expect("service");
+    }
+
+    /// Adds a trade-route setup row with these stations and service.
+    fn insert_setup(
+        conn: &Connection,
+        name: &str,
+        from_station: i64,
+        to_station: i64,
+        service: Option<i64>,
+    ) {
+        conn.execute(
+            "INSERT INTO trade_route_setups
+                (id, name, from_station, to_station, cargo_m3, budget, sell_mode,
+                    min_margin_ppm, service)
+             VALUES (100, ?1, ?2, ?3, 625000000, NULL, 1, 0, ?4)",
+            params![name, from_station, to_station, service],
+        )
+        .expect("setup");
+    }
+
     /// A real step 2 file: the step 1 layout, the hub tables, and one hub with stock items,
     /// hidden items, an item style override and characters.
     fn step_two_fixture(path: &Path) {
@@ -1274,6 +1307,110 @@ CREATE TABLE order_placements (
             child_ids(&path, "hub_characters", "character_id", 5),
             [9001, 9002]
         );
+    }
+
+    #[test]
+    fn a_step_one_setup_with_a_service_gives_its_hub_the_service_and_hauling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        legacy_fixture(&path, "pinned:34,36;hidden:35");
+        {
+            let conn = raw(&path);
+            add_service(&conn, 7);
+            conn.execute(
+                "UPDATE trade_route_setups SET service = 7 WHERE name = 'Jita to Amarr'",
+                [],
+            )
+            .expect("setup service");
+        }
+
+        drop(Store::open(&path, 2_000).expect("open"));
+
+        let rows = hubs(&path);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].19, rows[0].20), (1, Some(7)));
+        assert_eq!((rows[1].19, rows[1].20), (0, None));
+    }
+
+    #[test]
+    fn a_step_two_hub_matching_a_setup_takes_its_service_and_hauling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        step_two_fixture(&path);
+        {
+            let conn = raw(&path);
+            add_service(&conn, 8);
+            insert_setup(&conn, "Jita to Amarr", 60_003_760, 60_008_494, Some(8));
+        }
+
+        drop(Store::open(&path, 3_000).expect("open"));
+
+        let rows = hubs(&path);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].19, rows[0].20), (1, Some(8)));
+    }
+
+    #[test]
+    fn a_hub_stays_unhauled_when_its_setup_has_no_service() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        step_two_fixture(&path);
+        insert_setup(&raw(&path), "Jita to Amarr", 60_003_760, 60_008_494, None);
+
+        drop(Store::open(&path, 3_000).expect("open"));
+
+        let rows = hubs(&path);
+        assert_eq!((rows[0].19, rows[0].20), (0, None));
+    }
+
+    #[test]
+    fn a_hub_stays_unhauled_when_its_setups_stations_differ_from_the_hub() {
+        for (from_station, to_station) in [(60_008_494, 60_008_494), (60_003_760, 60_003_760)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("eve.db");
+            step_two_fixture(&path);
+            {
+                let conn = raw(&path);
+                add_service(&conn, 8);
+                insert_setup(&conn, "Jita to Amarr", from_station, to_station, Some(8));
+            }
+
+            drop(Store::open(&path, 3_000).expect("open"));
+
+            let rows = hubs(&path);
+            assert_eq!(
+                (rows[0].19, rows[0].20),
+                (0, None),
+                "stations {from_station} to {to_station}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hub_stays_unhauled_when_its_setups_service_was_deleted() {
+        for foreign_keys in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("eve.db");
+            step_two_fixture(&path);
+            {
+                let conn = raw(&path);
+                conn.pragma_update(None, "foreign_keys", foreign_keys)
+                    .expect("foreign keys");
+                add_service(&conn, 8);
+                insert_setup(&conn, "Jita to Amarr", 60_003_760, 60_008_494, Some(8));
+                conn.execute("DELETE FROM services WHERE id = 8", [])
+                    .expect("delete service");
+            }
+
+            drop(Store::open(&path, 3_000).expect("open"));
+
+            let rows = hubs(&path);
+            assert_eq!(
+                (rows[0].19, rows[0].20),
+                (0, None),
+                "foreign keys {foreign_keys}"
+            );
+        }
     }
 
     #[test]

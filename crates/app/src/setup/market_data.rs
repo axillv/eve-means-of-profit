@@ -531,34 +531,24 @@ fn region_chip(ui: &mut Ui, style: &Style, region: &str, station: Option<&str>) 
     });
 }
 
-/// The two ends of the saved trade route, as the region each station sits in and the station's short
-/// name. A station the game data does not name is left out.
+/// Every saved hub's From and To, as the region each sits in and the place's short name, each region
+/// once. A structure uses its known system's region. Without hubs, the old Main run route. A place
+/// the game data does not name is left out.
 fn regions(cx: &mut Shared) -> Vec<(String, String)> {
-    let setup = match cx.store.trade_route_setup("Main run") {
-        Ok(setup) => setup,
-        Err(error) => {
-            cx.notices.push(Notice::error(format!(
-                "Market data: could not read the trade route: {error}"
-            )));
-            return Vec::new();
-        }
-    };
+    let places =
+        match markets::history_import::route_places(&mut cx.store, cx.sde.as_ref(), &cx.session) {
+            Ok(places) => places,
+            Err(error) => {
+                cx.notices.push(Notice::error(format!(
+                    "Market data: could not read the saved hubs: {error}"
+                )));
+                return Vec::new();
+            }
+        };
     let mut chips: Vec<(String, String)> = Vec::new();
-    for station_id in [setup.from_station, setup.to_station] {
-        let Some(sde) = cx.sde.as_ref() else {
-            break;
-        };
-        let Ok(Some(station)) = sde.station(station_id) else {
-            continue;
-        };
-        let Ok(Some(system)) = sde.system(station.system_id) else {
-            continue;
-        };
-        let label = cx.session.place_label(station_id, cx.sde.as_ref());
-        let chip = (system.region_name, markets::short_station(&label));
-        if !chips.contains(&chip) {
-            chips.push(chip);
-        }
+    for place in places {
+        let label = cx.session.place_label(place.place, cx.sde.as_ref());
+        chips.push((place.region_name, markets::short_station(&label)));
     }
     chips
 }

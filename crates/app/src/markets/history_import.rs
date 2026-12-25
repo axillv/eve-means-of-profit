@@ -16,16 +16,19 @@ use mop_market::error::MarketError;
 use mop_market::everef::{EverefRow, fetch_day};
 use mop_market::fuzzwork::{BytesHttp, BytesResponse};
 use mop_market::history::HistoryDay;
+use mop_sde::Sde;
+use mop_store::Store;
 
 use crate::Shared;
+use crate::session::Session;
 use crate::setup::market_data;
 
 /// The seconds between two day requests' starts.
 const REQUEST_GAP_SECS: i64 = 1;
 /// The seconds between two planning passes while no run is going.
 const PLAN_GAP_SECS: i64 = 1;
-/// The seconds between two idle checks while no run is going: a changed Keep, a changed route or a
-/// new day is then seen within a minute without redrawing every frame.
+/// The seconds between two idle checks while no run is going: a changed Keep, changed hubs or a new
+/// day is then seen within a minute without redrawing every frame.
 const IDLE_GAP_SECS: i64 = 60;
 /// The seconds after a run ends before another may start.
 const RETRY_GAP_SECS: i64 = 3_600;
@@ -278,7 +281,7 @@ fn wake_later(ctx: &Context, held: &Handle, now: i64) {
 
 /// The seconds until the import next has something to do: the rest of the gap between requests or
 /// of a rate-limit wait while a run is going, and an idle check once a minute while no run is going,
-/// so a changed Keep or route and a new day are seen soon after. A wait is never more than an hour,
+/// so a changed Keep or hub and a new day are seen soon after. A wait is never more than an hour,
 /// so the daily fetch is not missed. `None` when the import is off.
 fn wake_after(enabled: bool, running: bool, busy: bool, next_at: i64, now: i64) -> Option<i64> {
     if !enabled {
@@ -395,30 +398,70 @@ fn plan(cx: &mut Shared, held: &Handle) -> Result<Plan, String> {
     })
 }
 
-/// The route's regions, deduplicated and ascending. An empty list with every region.
+/// One place the daily sales history covers: the station or structure, its region's id and its
+/// region's name.
+pub(crate) struct RoutePlace {
+    pub(crate) place: i64,
+    pub(crate) region_id: u32,
+    pub(crate) region_name: String,
+}
+
+/// The stations of every saved hub from and to, or the old Main run route's two stations when no hub
+/// is saved.
+fn saved_stations(store: &mut Store) -> Result<Vec<i64>, mop_store::StoreError> {
+    let hubs = store.hubs()?;
+    if hubs.is_empty() {
+        let setup = store.trade_route_setup("Main run")?;
+        return Ok(vec![setup.from_station, setup.to_station]);
+    }
+    let mut stations = Vec::new();
+    for hub in hubs {
+        stations.push(hub.from_station);
+        stations.push(hub.to_station);
+    }
+    Ok(stations)
+}
+
+/// Each saved hub's From and To, with the region each sits in, each region once in the order first
+/// seen. A structure uses its known system's region. Without hubs, the old Main run route. An empty
+/// list when the game data is not in yet.
+pub(crate) fn route_places(
+    store: &mut Store,
+    sde: Option<&Sde>,
+    session: &Session,
+) -> Result<Vec<RoutePlace>, mop_store::StoreError> {
+    let stations = saved_stations(store)?;
+    let Some(sde) = sde else {
+        return Ok(Vec::new());
+    };
+    let mut places: Vec<RoutePlace> = Vec::new();
+    for place in stations {
+        let Some(system_id) = super::freight::place_system(place, Some(sde), session) else {
+            continue;
+        };
+        let Ok(Some(system)) = sde.system(system_id) else {
+            continue;
+        };
+        if places.iter().any(|held| held.region_id == system.region_id) {
+            continue;
+        }
+        places.push(RoutePlace {
+            place,
+            region_id: system.region_id,
+            region_name: system.region_name,
+        });
+    }
+    Ok(places)
+}
+
+/// The saved hubs' regions, deduplicated and ascending. An empty list with every region.
 fn regions_of(cx: &mut Shared, all_regions: bool) -> Result<(Vec<u32>, String), String> {
     if all_regions {
         return Ok((Vec::new(), "all".to_owned()));
     }
-    let setup = cx
-        .store
-        .trade_route_setup("Main run")
-        .map_err(|error| format!("Could not read the trade route: {error}"))?;
-    let Some(sde) = cx.sde.as_ref() else {
-        return Ok((Vec::new(), String::new()));
-    };
-    let mut regions = Vec::new();
-    for station_id in [setup.from_station, setup.to_station] {
-        let Ok(Some(station)) = sde.station(station_id) else {
-            continue;
-        };
-        let Ok(Some(system)) = sde.system(station.system_id) else {
-            continue;
-        };
-        if !regions.contains(&system.region_id) {
-            regions.push(system.region_id);
-        }
-    }
+    let places = route_places(&mut cx.store, cx.sde.as_ref(), &cx.session)
+        .map_err(|error| format!("Could not read the saved hubs: {error}"))?;
+    let mut regions: Vec<u32> = places.iter().map(|place| place.region_id).collect();
     regions.sort_unstable();
     let marker = regions
         .iter()
@@ -768,7 +811,156 @@ fn clear_held(cx: &mut Shared) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    use std::path::{Path, PathBuf};
+
+    use mop_esi::places::{StructureEntry, StructureNames};
+    use mop_sde::import;
+    use mop_store::TradeRouteSetup;
+
+    use crate::session::NoEve;
+
     const NOW: i64 = 1_000_000;
+    const STRUCTURE_DOMAIN: i64 = 1_000_000_000_001;
+    const STRUCTURE_FORGE: i64 = 1_000_000_000_002;
+    const JITA: i64 = 60_003_760;
+    const AMARR: i64 = 60_008_494;
+
+    fn fixture_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../sde/tests/fixtures/sde-3607705")
+    }
+
+    /// Game data with Domain, its Amarr system and station beside the fixture's The Forge.
+    fn sde_with_domain() -> (tempfile::TempDir, Sde) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sde.sqlite");
+        import(&fixture_dir(), &path).expect("import");
+        let db = rusqlite::Connection::open(&path).expect("open game data");
+        db.execute(
+            "INSERT INTO regions (region_id, name) VALUES (10000043, 'Domain')",
+            [],
+        )
+        .expect("region");
+        db.execute(
+            "INSERT INTO systems (system_id, name, name_lower, region_id, security_millionths)
+             VALUES (30002187, 'Amarr', 'amarr', 10000043, 1000000)",
+            [],
+        )
+        .expect("system");
+        db.execute(
+            "INSERT INTO stations (id, name, system_id)
+             VALUES (60008494, 'Amarr VIII', 30002187)",
+            [],
+        )
+        .expect("station");
+        drop(db);
+        let sde = Sde::open(&path).expect("open game data");
+        (dir, sde)
+    }
+
+    fn session_with(structures: &[(i64, u32)]) -> Session {
+        let mut session = Session::new(Box::new(NoEve));
+        let mut names = StructureNames::new();
+        for &(id, system_id) in structures {
+            names.insert(
+                id,
+                StructureEntry {
+                    name: Some("Keepstar".to_owned()),
+                    system_id: Some(system_id),
+                    refused: false,
+                    checked_at: 0,
+                },
+            );
+        }
+        session.set_structures(names);
+        session
+    }
+
+    fn open_store(dir: &tempfile::TempDir) -> Store {
+        Store::open(&dir.path().join("eve.db"), 1_000)
+            .expect("open")
+            .store
+    }
+
+    #[test]
+    fn without_hubs_the_regions_come_from_the_main_run_route() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = open_store(&dir);
+        let setup = TradeRouteSetup {
+            from_station: JITA,
+            to_station: 60_001_216,
+            ..TradeRouteSetup::default()
+        };
+        store
+            .save_trade_route_setup("Main run", &setup)
+            .expect("save route");
+
+        assert_eq!(
+            saved_stations(&mut store).expect("stations"),
+            [JITA, 60_001_216]
+        );
+    }
+
+    #[test]
+    fn saved_hubs_give_both_stations_of_every_hub_and_not_the_main_run_route() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = open_store(&dir);
+        let setup = TradeRouteSetup {
+            from_station: 60_001_216,
+            to_station: 60_000_142,
+            ..TradeRouteSetup::default()
+        };
+        store
+            .save_trade_route_setup("Main run", &setup)
+            .expect("save route");
+        let beta = store.add_hub("Beta").expect("hub");
+        let mut beta_hub = store.hub(beta).expect("hub");
+        beta_hub.from_station = 60_008_494;
+        beta_hub.to_station = 60_003_760;
+        store.save_hub(&beta_hub).expect("save hub");
+        store.add_hub("Alpha").expect("hub");
+
+        assert_eq!(
+            saved_stations(&mut store).expect("stations"),
+            [JITA, AMARR, AMARR, JITA],
+            "hubs in name order, each hub's From then To"
+        );
+    }
+
+    #[test]
+    fn route_places_uses_each_region_once_and_a_structures_known_system() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_sde_dir, sde) = sde_with_domain();
+        let session = session_with(&[
+            (STRUCTURE_DOMAIN, 30_002_187),
+            (STRUCTURE_FORGE, 30_001_142),
+        ]);
+        let mut store = open_store(&dir);
+        let first = store.add_hub("One").expect("hub");
+        let mut hub = store.hub(first).expect("hub");
+        hub.from_station = STRUCTURE_DOMAIN;
+        hub.to_station = JITA;
+        store.save_hub(&hub).expect("save hub");
+        let second = store.add_hub("Two").expect("hub");
+        let mut hub = store.hub(second).expect("hub");
+        hub.from_station = AMARR;
+        hub.to_station = STRUCTURE_FORGE;
+        store.save_hub(&hub).expect("save hub");
+
+        let places = route_places(&mut store, Some(&sde), &session).expect("places");
+
+        let found: Vec<(i64, u32, &str)> = places
+            .iter()
+            .map(|place| (place.place, place.region_id, place.region_name.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (STRUCTURE_DOMAIN, 10_000_043, "Domain"),
+                (JITA, 10_000_002, "The Forge"),
+            ],
+            "the structure's region comes from its known system and repeats are dropped"
+        );
+    }
 
     #[test]
     fn the_wake_covers_the_gap_the_idle_check_and_the_cap() {
