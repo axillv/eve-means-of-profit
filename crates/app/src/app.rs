@@ -906,8 +906,11 @@ impl App {
         for error in self.recorder.take_errors() {
             self.shared.notices.push(Notice::error(error));
         }
-        if ui.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Comma)) {
+        if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Comma)) {
             self.go_to(Page::Setup);
+        }
+        if ui.input_mut(|input| input.consume_key(Modifiers::MAC_CMD, Key::W)) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
         self.zoom_with_keys(ui);
         self.menu_bar(ui);
@@ -947,17 +950,18 @@ impl App {
         }
     }
 
-    /// Steps the interface size with Ctrl +, Ctrl − and Ctrl 0, then saves it. At 200% Ctrl +
-    /// and at 100% Ctrl − and Ctrl 0 do nothing: no notice and no save.
+    /// Steps the interface size with Cmd +, Cmd − and Cmd 0 on the Mac and Ctrl +, Ctrl − and
+    /// Ctrl 0 elsewhere, then saves it. At 200% + and at 100% − and 0 do nothing: no notice and
+    /// no save.
     fn zoom_with_keys(&mut self, ui: &mut Ui) {
         let size = if ui.input_mut(|input| {
-            input.consume_key(Modifiers::CTRL, Key::Plus)
-                || input.consume_key(Modifiers::CTRL, Key::Equals)
+            input.consume_key(Modifiers::COMMAND, Key::Plus)
+                || input.consume_key(Modifiers::COMMAND, Key::Equals)
         }) {
             stepped_size(self.interface_size, 1)
-        } else if ui.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Minus)) {
+        } else if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Minus)) {
             stepped_size(self.interface_size, -1)
-        } else if ui.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Num0)) {
+        } else if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Num0)) {
             (self.interface_size != InterfaceSize::P100).then_some(InterfaceSize::P100)
         } else {
             None
@@ -2628,6 +2632,55 @@ mod tests {
         ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
     }
 
+    /// Runs one frame of `app` with `key` pressed under `modifiers`, as a real system sends it.
+    fn run_frame_key(
+        ctx: &Context,
+        app: &mut App,
+        key: Key,
+        modifiers: Modifiers,
+    ) -> egui::FullOutput {
+        let raw = RawInput {
+            events: vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                egui::Event::ModifiersChanged(Modifiers::NONE),
+            ],
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| app.show(ui))
+    }
+
+    /// The modifiers a Mac sends for Cmd.
+    fn mac_cmd() -> Modifiers {
+        Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Modifiers::NONE
+        }
+    }
+
+    /// The modifiers Windows and Linux send for Ctrl.
+    fn ctrl() -> Modifiers {
+        Modifiers {
+            ctrl: true,
+            command: true,
+            ..Modifiers::NONE
+        }
+    }
+
     #[test]
     fn a_close_request_saves_the_window_size_and_position() {
         let dir = TempDir::new().expect("a temp folder");
@@ -2648,6 +2701,48 @@ mod tests {
                 .as_deref(),
             Some("1280x800@100,50")
         );
+    }
+
+    #[test]
+    fn mac_cmd_w_asks_to_close_the_window() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(SAME));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+
+        let output = run_frame_key(&ctx, &mut app, Key::W, mac_cmd());
+        assert!(
+            asked_to_close(&output),
+            "Cmd+W asks the window to close on the Mac"
+        );
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn ctrl_w_does_not_close_the_window_off_the_mac() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(SAME));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+
+        let output = run_frame_key(&ctx, &mut app, Key::W, ctrl());
+        assert!(
+            !asked_to_close(&output),
+            "Ctrl+W leaves the window open off the Mac"
+        );
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn cmd_and_ctrl_comma_open_the_settings_page() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(SAME));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+
+        for (modifiers, name) in [(mac_cmd(), "Cmd+Comma"), (ctrl(), "Ctrl+Comma")] {
+            app.page = Page::Today;
+            let output = run_frame_key(&ctx, &mut app, Key::Comma, modifiers);
+            output.drop_without_applying_deltas();
+            assert_eq!(app.page, Page::Setup, "{name} opens the Settings page");
+        }
     }
 
     #[test]

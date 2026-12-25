@@ -2,7 +2,7 @@ use super::*;
 
 /// Opens the Settings page and picks Display and updates, where the interface controls live.
 pub(super) fn open_display(harness: &mut Harness<'_, App>) {
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
     until(harness, "the settings page", |h| {
         shown(h, "Display and updates")
     });
@@ -158,7 +158,7 @@ fn ctrl_comma_on_the_first_run_screen_opens_no_settings_page_or_window() {
         )
     });
 
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Comma);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
     settle(&mut harness);
     assert!(
         !shown(&harness, "Facilities"),
