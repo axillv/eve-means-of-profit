@@ -93,6 +93,10 @@ pub enum UpdateError {
     NotARelease,
     /// The app's folder is not writable, so the program cannot be replaced there.
     ReadOnlyFolder(PathBuf),
+    /// macOS runs an app from a temporary location until it is moved, so it cannot update there.
+    MoveToApplications,
+    /// macOS refused the change because the app may not manage itself.
+    BlockedBySystem,
 }
 
 impl fmt::Display for UpdateError {
@@ -141,6 +145,14 @@ impl fmt::Display for UpdateError {
                 f,
                 "the app's folder {} cannot be written to: move the app into a folder of your own, then update again",
                 folder.display()
+            ),
+            UpdateError::MoveToApplications => write!(
+                f,
+                "move EVE Means of Profit to the Applications folder first, then open it from there"
+            ),
+            UpdateError::BlockedBySystem => write!(
+                f,
+                "macOS blocked the change: allow EVE Means of Profit in System Settings > Privacy & Security > App Management, then update again"
             ),
         }
     }

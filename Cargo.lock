@@ -2622,6 +2622,7 @@ dependencies = [
  "minisign",
  "minisign-verify",
  "mop-sde",
+ "rustix 1.1.5",
  "self-replace",
  "serde_json",
  "tempfile",
