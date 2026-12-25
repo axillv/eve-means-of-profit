@@ -683,6 +683,21 @@ mod tests {
     }
 
     #[test]
+    fn attempts_stores_its_confidence_result_in_the_shared_memo() {
+        // No other test asks for 322 copies, so only the call below can store this key.
+        let key = (322, b().num, b().den, 990_000);
+        let at = AttemptRule::Confidence(Rate::from_ppm(990_000));
+        let answer = attempts(322, b(), at);
+        assert_eq!(answer, attempts_for_confidence(322, b(), 990_000));
+        let stored = CONFIDENCE_MEMO
+            .lock()
+            .expect("the memo lock is not poisoned")
+            .get(&key);
+        assert_eq!(stored, Some(answer));
+        assert_eq!(attempts(322, b(), at), answer);
+    }
+
+    #[test]
     fn the_memo_starts_over_at_its_limit() {
         let mut memo = Memo::default();
         for copies in 1..=1_024u64 {
