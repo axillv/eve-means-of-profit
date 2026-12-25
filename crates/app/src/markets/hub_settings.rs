@@ -869,6 +869,7 @@ mod tests {
             top_n: 25,
             cargo: Volume::from_ten_thousandths(800_000_000),
             budget: Some(Money::from_ten_thousandths(7_500_000_000_000)),
+            ..Hub::default()
         }
     }
 
