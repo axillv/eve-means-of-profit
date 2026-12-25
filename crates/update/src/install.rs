@@ -151,17 +151,97 @@ fn keep_old(program: &Path, dir: &Path) -> Result<(), UpdateError> {
     Ok(())
 }
 
-/// On Windows, lets `self-replace` put `new_program` over the running program.
+/// On Windows, replaces the running program through a synced copy beside it and a rename, so its
+/// path is never left empty.
 #[cfg(windows)]
 fn replace_running(new_program: &Path, program: &Path) -> Result<(), UpdateError> {
-    self_replace::self_replace(new_program)
-        .map_err(|error| file_error(program, folder_of(program), &error))
+    replace_windows_program(new_program, program)
 }
 
 /// A copy built for another system cannot replace the program it was started from.
 #[cfg(not(windows))]
 fn replace_running(_new_program: &Path, _program: &Path) -> Result<(), UpdateError> {
     Err(UpdateError::NotARelease)
+}
+
+/// Replaces `program` with `new_program`: copies the new program to `.<name>.new` beside it and
+/// syncs the copy, removes a left-over `.<name>.old`, renames the program to `.<name>.old`, then
+/// renames the copy over the program. A failed copy or sync removes the partial `.new`. If the last
+/// rename fails, the old program is renamed back; when that rename fails too, the old program is
+/// copied back and synced. If that also fails, both `.old` and `.new` are kept and the error names
+/// `.old`; `.new` is never removed while the program's path is empty. The first error is reported
+/// through `file_error`.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "used on Windows and by tests on every system")
+)]
+fn replace_windows_program(new_program: &Path, program: &Path) -> Result<(), UpdateError> {
+    replace_windows_program_with(
+        new_program,
+        program,
+        &mut |from, to| fs::rename(from, to),
+        &mut copy_and_sync,
+    )
+}
+
+/// Copies `from` to `to` and syncs `to`.
+fn copy_and_sync(from: &Path, to: &Path) -> io::Result<()> {
+    fs::copy(from, to)?;
+    fs::File::options().write(true).open(to)?.sync_all()
+}
+
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "used on Windows and by tests on every system")
+)]
+fn replace_windows_program_with(
+    new_program: &Path,
+    program: &Path,
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+    copy_old: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<(), UpdateError> {
+    let folder = folder_of(program);
+    let new_file = folder.join(hidden_beside(program, ".new")?);
+    let old_file = folder.join(hidden_beside(program, ".old")?);
+    if let Err(error) =
+        copy_and_sync(new_program, &new_file).map_err(|error| file_error(&new_file, folder, &error))
+    {
+        discard_new(&new_file);
+        return Err(error);
+    }
+    match fs::remove_file(&old_file) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            discard_new(&new_file);
+            return Err(file_error(&old_file, folder, &error));
+        }
+    }
+    if let Err(error) = fs::rename(program, &old_file) {
+        discard_new(&new_file);
+        return Err(file_error(program, folder, &error));
+    }
+    if let Err(error) = rename(&new_file, program) {
+        if rename(&old_file, program).is_err()
+            && let Err(copy_error) = copy_old(&old_file, program)
+        {
+            return Err(io_error(&old_file, &copy_error));
+        }
+        discard_new(&new_file);
+        return Err(file_error(&new_file, folder, &error));
+    }
+    Ok(())
+}
+
+/// Removes the left-over `.<name>.old` beside a Windows program, best effort.
+pub fn remove_replaced(target: &Target) {
+    let Target::Windows(program) = target else {
+        return;
+    };
+    let Ok(name) = hidden_beside(program, ".old") else {
+        return;
+    };
+    drop(fs::remove_file(folder_of(program).join(name)));
 }
 
 /// Copies `new_program` beside `program`, makes it executable, and renames it over `program`.
@@ -202,12 +282,17 @@ fn file_name(path: &Path) -> Result<&OsStr, UpdateError> {
         .ok_or_else(|| UpdateError::Io(format!("{}: has no file name", path.display())))
 }
 
-/// The hidden `.new` file that is renamed over `program`.
-fn new_file_name(program: &Path) -> Result<OsString, UpdateError> {
+/// The hidden file called `.<name><suffix>` beside `program`.
+fn hidden_beside(program: &Path, suffix: &str) -> Result<OsString, UpdateError> {
     let mut name = OsString::from(".");
     name.push(file_name(program)?);
-    name.push(".new");
+    name.push(suffix);
     Ok(name)
+}
+
+/// The hidden `.new` file that is renamed over `program`.
+fn new_file_name(program: &Path) -> Result<OsString, UpdateError> {
+    hidden_beside(program, ".new")
 }
 
 /// The folder that holds `path`, or the current folder when it has none.
@@ -490,7 +575,10 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{System, Target, install};
+    use super::{
+        System, Target, copy_and_sync, install, remove_replaced, replace_windows_program,
+        replace_windows_program_with,
+    };
     use crate::UpdateError;
 
     /// A temp folder with `apps/eve.AppImage` holding `b"old"` and `dl/new` holding `b"new"`.
@@ -620,6 +708,135 @@ mod tests {
             ),
             Err(UpdateError::NotARelease)
         );
+    }
+
+    #[test]
+    fn the_windows_replacement_leaves_the_exact_new_bytes_and_the_old_program_aside() {
+        let app = App::new();
+        let old_program = app.dir.path().join("apps/.eve.AppImage.old");
+
+        assert_eq!(
+            replace_windows_program(&app.new_program, &app.program),
+            Ok(())
+        );
+
+        assert_eq!(fs::read(&app.program).unwrap(), b"new");
+        assert_eq!(fs::read(&old_program).unwrap(), b"old");
+        assert!(!app.dir.path().join("apps/.eve.AppImage.new").exists());
+    }
+
+    #[test]
+    fn a_failing_last_windows_rename_puts_the_old_program_back() {
+        let app = App::new();
+        let old_program = app.dir.path().join("apps/.eve.AppImage.old");
+        let program = app.program.clone();
+        let mut renames = 0;
+
+        let result = replace_windows_program_with(
+            &app.new_program,
+            &app.program,
+            &mut |from, to| {
+                renames += 1;
+                if renames == 1 {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked"))
+                } else {
+                    fs::rename(from, to)
+                }
+            },
+            &mut copy_and_sync,
+        );
+
+        assert!(
+            matches!(result, Err(UpdateError::ReadOnlyFolder(_))),
+            "{result:?}"
+        );
+        assert_eq!(renames, 2);
+        assert_eq!(fs::read(&program).unwrap(), b"old");
+        assert!(!old_program.exists());
+        assert!(!app.dir.path().join("apps/.eve.AppImage.new").exists());
+    }
+
+    #[test]
+    fn a_failing_put_back_rename_copies_the_old_program_back() {
+        let app = App::new();
+        let old_program = app.dir.path().join("apps/.eve.AppImage.old");
+        let program = app.program.clone();
+        let mut renames = 0;
+
+        let result = replace_windows_program_with(
+            &app.new_program,
+            &app.program,
+            &mut |_from, _to| {
+                renames += 1;
+                Err(io::Error::other("rename blocked"))
+            },
+            &mut copy_and_sync,
+        );
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(renames, 2);
+        assert_eq!(fs::read(&program).unwrap(), b"old");
+        assert_eq!(fs::read(&old_program).unwrap(), b"old");
+        assert!(!app.dir.path().join("apps/.eve.AppImage.new").exists());
+    }
+
+    #[test]
+    fn when_put_back_rename_and_copy_fail_both_files_stay_and_the_error_names_old() {
+        let app = App::new();
+        let old_program = app.dir.path().join("apps/.eve.AppImage.old");
+        let new_file = app.dir.path().join("apps/.eve.AppImage.new");
+        let mut renames = 0;
+
+        let result = replace_windows_program_with(
+            &app.new_program,
+            &app.program,
+            &mut |_from, _to| {
+                renames += 1;
+                Err(io::Error::other("rename failed"))
+            },
+            &mut |_from, _to| Err(io::Error::other("disk full")),
+        );
+
+        let error = result.expect_err("everything failed");
+        assert_eq!(renames, 2);
+        assert!(
+            error
+                .to_string()
+                .contains(&old_program.display().to_string()),
+            "{error}"
+        );
+        assert_eq!(fs::read(&old_program).unwrap(), b"old");
+        assert_eq!(fs::read(&new_file).unwrap(), b"new");
+        assert!(!app.program.exists());
+    }
+
+    #[test]
+    fn a_missing_windows_replacement_source_leaves_the_program_as_it_was() {
+        let app = App::new();
+        let old_program = app.dir.path().join("apps/.eve.AppImage.old");
+        let new_program = app.dir.path().join("apps/.eve.AppImage.new");
+        fs::write(&old_program, b"older").unwrap();
+        fs::write(&new_program, b"prior").unwrap();
+        let missing = app.dir.path().join("dl/missing");
+
+        assert!(replace_windows_program(&missing, &app.program).is_err());
+
+        assert_eq!(fs::read(&app.program).unwrap(), b"old");
+        assert_eq!(fs::read(&old_program).unwrap(), b"older");
+        assert!(!new_program.exists());
+    }
+
+    #[test]
+    fn remove_replaced_removes_only_the_windows_old_file() {
+        let app = App::new();
+        let old_program = app.dir.path().join("apps/.eve.AppImage.old");
+        fs::write(&old_program, b"old").unwrap();
+
+        remove_replaced(&app.target());
+        assert_eq!(fs::read(&old_program).unwrap(), b"old");
+
+        remove_replaced(&Target::Windows(app.program));
+        assert!(!old_program.exists());
     }
 
     #[cfg(unix)]
