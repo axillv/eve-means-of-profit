@@ -488,14 +488,14 @@ pub fn before_window(
         Err(error) => return failure(&error),
     };
     match pending::start_step(note.as_ref(), running) {
-        pending::StartStep::Normal => ordinary(),
+        pending::StartStep::Normal => ordinary(&target),
         pending::StartStep::Stale => match pending::clear(&folder) {
-            Ok(()) => ordinary(),
+            Ok(()) => ordinary(&target),
             Err(error) => failure(&error),
         },
         pending::StartStep::FirstStart => {
             let Some(note) = note else {
-                return ordinary();
+                return ordinary(&target);
             };
             match keep_database(data_dir, &folder.join(flow::PREVIOUS_DIR)) {
                 Ok(()) => first_start(&folder, &note),
@@ -504,7 +504,7 @@ pub fn before_window(
         }
         pending::StartStep::RollBack => {
             let Some(note) = note else {
-                return ordinary();
+                return ordinary(&target);
             };
             match roll_back(data_dir, &folder, target, &note) {
                 Ok(()) => BeforeWindow::Exit {
@@ -528,10 +528,17 @@ pub fn before_window(
     }
 }
 
-/// An ordinary start: no notices and no update bookkeeping.
-fn ordinary() -> BeforeWindow {
+/// An ordinary start: no update bookkeeping, and no notice unless the app cannot update itself
+/// because it was started outside the Applications folder.
+fn ordinary(target: &Result<Target, UpdateError>) -> BeforeWindow {
+    let notices = match target {
+        Err(UpdateError::MoveToApplications) => vec![Notice::info(
+            "Move EVE Means of Profit to the Applications folder. Updates do not work from here.",
+        )],
+        _ => Vec::new(),
+    };
     BeforeWindow::Run {
-        notices: Vec::new(),
+        notices,
         first_start: false,
     }
 }
@@ -3296,5 +3303,166 @@ mod tests {
             fs::read_to_string(update.join(pending::PENDING_FILE)).expect("the note is read"),
             text
         );
+    }
+
+    #[test]
+    fn an_ordinary_start_outside_applications_shows_a_move_notice() {
+        let dir = TempDir::new().expect("a temp folder");
+        assert_eq!(
+            before_window(
+                dir.path(),
+                update_version("0.1.0"),
+                Err(UpdateError::MoveToApplications)
+            ),
+            BeforeWindow::Run {
+                notices: vec![Notice::info(
+                    "Move EVE Means of Profit to the Applications folder. Updates do not work from here."
+                )],
+                first_start: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_stale_start_outside_applications_shows_the_move_notice_and_clears_the_note() {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path();
+        let update = data.join("update");
+        pending::write(
+            &update,
+            &note(
+                Path::new("/Applications/EVE.app"),
+                pending::Stage::Installed,
+                false,
+            ),
+        )
+        .expect("the note is written");
+
+        assert_eq!(
+            before_window(
+                data,
+                update_version("0.3.0"),
+                Err(UpdateError::MoveToApplications)
+            ),
+            BeforeWindow::Run {
+                notices: vec![Notice::info(
+                    "Move EVE Means of Profit to the Applications folder. Updates do not work from here."
+                )],
+                first_start: false,
+            }
+        );
+        assert_eq!(pending::read(&update), Ok(None));
+    }
+
+    #[test]
+    fn other_start_up_target_errors_stay_silent() {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path();
+        assert_eq!(
+            before_window(data, update_version("0.1.0"), Err(UpdateError::NotARelease)),
+            BeforeWindow::Run {
+                notices: Vec::new(),
+                first_start: false,
+            }
+        );
+        assert_eq!(
+            before_window(
+                data,
+                update_version("0.1.0"),
+                Ok(Target::AppImage(PathBuf::from("/opt/eve.AppImage")))
+            ),
+            BeforeWindow::Run {
+                notices: Vec::new(),
+                first_start: false,
+            }
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn make_mac_bundle(bundle: &Path, marker: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let contents = bundle.join("Contents");
+        fs::create_dir_all(contents.join("MacOS")).expect("the bundle folders");
+        fs::create_dir_all(contents.join("Resources")).expect("the resources folder");
+        fs::write(
+            contents.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>eve-means-of-profit</string>
+<key>CFBundleIdentifier</key><string>test.example.eve</string>
+<key>CFBundleName</key><string>EVE</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+"#,
+        )
+        .expect("Info.plist is written");
+        let program = contents.join("MacOS/eve-means-of-profit");
+        fs::copy("/usr/bin/true", &program).expect("the program copy");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("the program mode");
+        fs::write(contents.join("Resources/marker.txt"), marker).expect("the marker is written");
+        let output = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(bundle)
+            .output()
+            .expect("codesign runs");
+        assert!(
+            output.status.success(),
+            "codesign failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_first_start_with_a_mac_app_rolls_back_and_the_old_version_says_so() {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path();
+        let bundle = data.join("Applications/EVE Means of Profit.app");
+        let previous = data.join("update/previous");
+        make_mac_bundle(&previous.join("EVE Means of Profit.app"), "old");
+        fs::create_dir_all(bundle.parent().expect("the applications folder"))
+            .expect("the applications folder is created");
+        make_mac_bundle(&bundle, "new");
+        let update = data.join("update");
+        pending::write(&update, &note(&bundle, pending::Stage::Starting, false))
+            .expect("the note is written");
+        fs::write(update.join("previous/user.sqlite"), b"db").expect("the kept database");
+        fs::write(data.join(USER_DB), b"db2").expect("the newer database");
+
+        assert_eq!(
+            before_window(
+                data,
+                update_version("0.2.0"),
+                Ok(Target::MacApp(bundle.clone()))
+            ),
+            BeforeWindow::Exit {
+                start: bundle.clone(),
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(bundle.join("Contents/Resources/marker.txt"))
+                .expect("the old marker"),
+            "old"
+        );
+        assert_eq!(fs::read(data.join(USER_DB)).expect("the database"), b"db");
+        let rolled_back = pending::read(&update)
+            .expect("the note is read")
+            .expect("a note is left");
+        assert_eq!(rolled_back.stage, pending::Stage::RolledBack);
+        assert!(!rolled_back.restart);
+
+        assert_eq!(
+            before_window(data, update_version("0.1.0"), Ok(Target::MacApp(bundle))),
+            BeforeWindow::Run {
+                notices: vec![Notice::info(
+                    "Version 0.2.0 did not start, so the app went back to 0.1.0."
+                )],
+                first_start: false,
+            }
+        );
+        assert_eq!(pending::read(&update), Ok(None));
     }
 }
