@@ -22,6 +22,8 @@ pub struct Header<'a> {
     pub title: &'a str,
     /// When the page was refreshed, for example `Updated 4 min ago`; the whole text.
     pub age: Option<&'a str>,
+    /// Whether the age has passed its saved limit and is drawn in the stale colour.
+    pub age_stale: bool,
     /// The one action of the page, drawn as an outlined button at the right end.
     pub action: Option<&'a str>,
 }
@@ -65,7 +67,12 @@ pub fn page_header(
                 if header.action.is_some() {
                     ui.add_space(space::M);
                 }
-                ui.label(RichText::new(age).font(text::BODY.font()).color(style.mute));
+                let color = if header.age_stale {
+                    style.stale
+                } else {
+                    style.mute
+                };
+                ui.label(RichText::new(age).font(text::BODY.font()).color(color));
             }
         });
     }
@@ -227,6 +234,7 @@ mod tests {
                 Header {
                     title: "Markets",
                     age: Some("Updated 4 min ago"),
+                    age_stale: false,
                     action: Some("Update"),
                 },
                 |_| {},

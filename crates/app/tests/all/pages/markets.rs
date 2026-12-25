@@ -44,7 +44,11 @@ fn clicking_markets_shows_the_any_pair_page() {
     loaded(&mut harness);
     rail(&mut harness, "Markets");
 
-    assert!(shown(&harness, "Markets"), "the page title is shown");
+    assert_eq!(
+        harness.query_all_by_label("Markets").count(),
+        2,
+        "the rail label and the page title are shown"
+    );
     assert!(shown(&harness, "Any pair"), "the Any pair tab is shown");
     assert!(shown(&harness, "Update"), "the Update button is shown");
 }

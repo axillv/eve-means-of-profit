@@ -96,6 +96,7 @@ fn header(ui: &mut Ui, style: &Style) {
         frame::Header {
             title: "Markets",
             age: Some("Updated 4 min ago"),
+            age_stale: false,
             action: Some("Update"),
         },
         |ui| {
