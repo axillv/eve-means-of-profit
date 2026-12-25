@@ -1056,7 +1056,7 @@ impl App {
                     self.go_to(page);
                 }
             }
-            Page::Markets => markets::show(ui, &mut self.shared),
+            Page::Markets => markets::page::show(ui, &mut self.shared),
             Page::WhatToBuild => self.show_what_to_build(ui),
             Page::Build => {
                 let text = dock::show_page(

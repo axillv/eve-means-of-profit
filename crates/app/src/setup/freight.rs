@@ -22,38 +22,6 @@ const SEARCH_LIMIT: usize = 10;
 /// The most service rows the list shows before it scrolls.
 const TABLE_ROWS: usize = 12;
 
-/// The kind of number a shared optional field holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FieldKind {
-    Isk,
-    M3,
-    Percent,
-}
-
-/// The value of a shared optional field, parsed the way the Setup forms parse theirs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FieldValue {
-    Isk(Money),
-    M3(Volume),
-    Percent(Rate),
-}
-
-/// Parses one optional field for the Markets menus with the Setup form's own rules: empty is
-/// `None`, grouped numbers are read, and an error names the field.
-pub(crate) fn parse_field(
-    label: &str,
-    text: &str,
-    kind: FieldKind,
-) -> Result<Option<FieldValue>, String> {
-    match kind {
-        FieldKind::Isk => fields::isk(label, text).map(|value| value.map(FieldValue::Isk)),
-        FieldKind::M3 => fields::m3(label, text).map(|value| value.map(FieldValue::M3)),
-        FieldKind::Percent => {
-            fields::percent(label, text).map(|value| value.map(FieldValue::Percent))
-        }
-    }
-}
-
 /// What the panel keeps between frames, in the window's temporary memory.
 #[derive(Clone, Default)]
 struct Panel {
