@@ -507,9 +507,7 @@ pub fn before_window(
                 return ordinary(&target);
             };
             match roll_back(data_dir, &folder, target, &note) {
-                Ok(()) => BeforeWindow::Exit {
-                    start: note.program,
-                },
+                Ok(start) => BeforeWindow::Exit { start },
                 Err(error) => failure(&error),
             }
         }
@@ -576,28 +574,33 @@ fn first_start(folder: &Path, note: &pending::Pending) -> BeforeWindow {
     }
 }
 
-/// Puts the kept old program and user database back, then records that the update was rolled back.
+/// Puts the kept old program and user database back over the running program, then records that
+/// the update was rolled back. Gives the program path to start.
 fn roll_back(
     data_dir: &Path,
     folder: &Path,
     target: Result<Target, UpdateError>,
     note: &pending::Pending,
-) -> Result<(), UpdateError> {
+) -> Result<PathBuf, UpdateError> {
     let target = target?;
     let previous = folder.join(flow::PREVIOUS_DIR);
-    let name = target.program().file_name().ok_or_else(|| {
-        UpdateError::Io(format!("{}: has no file name", target.program().display()))
-    })?;
+    let name = note
+        .program
+        .file_name()
+        .ok_or_else(|| UpdateError::Io(format!("{}: has no file name", note.program.display())))?;
     install(&previous.join(name), &target, None)?;
     let kept = previous.join(USER_DB);
     if kept.exists() {
         let database = data_dir.join(USER_DB);
         fs::copy(&kept, &database).map_err(|error| update_io(&database, &error))?;
     }
+    let program = target.program().to_path_buf();
     let mut rolled_back = note.clone();
+    rolled_back.program = program.clone();
     rolled_back.stage = pending::Stage::RolledBack;
     rolled_back.restart = false;
-    pending::write(folder, &rolled_back)
+    pending::write(folder, &rolled_back)?;
+    Ok(program)
 }
 
 /// Returns the program a restart-for-update note names, once the note no longer asks for one.
@@ -3260,6 +3263,68 @@ mod tests {
             }
         );
         assert_eq!(pending::read(&update), Ok(None));
+    }
+
+    #[test]
+    fn roll_back_after_the_app_was_renamed_starts_the_renamed_file() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        let renamed = data.join("apps/renamed.AppImage");
+        fs::rename(&program, &renamed).expect("the app is renamed");
+        pending::write(&update, &note(&program, pending::Stage::Starting, false))
+            .expect("the note is written");
+
+        assert_eq!(
+            before_window(
+                &data,
+                update_version("0.2.0"),
+                Ok(Target::AppImage(renamed.clone()))
+            ),
+            BeforeWindow::Exit {
+                start: renamed.clone(),
+            }
+        );
+        assert_eq!(fs::read(&renamed).expect("the program"), b"old");
+        assert!(!program.exists(), "the old path is not created");
+        let rolled_back = pending::read(&update)
+            .expect("the note is read")
+            .expect("a note is left");
+        assert_eq!(rolled_back.program, renamed);
+        assert_eq!(rolled_back.stage, pending::Stage::RolledBack);
+    }
+
+    #[test]
+    fn roll_back_after_the_app_moved_starts_it_where_it_is() {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path().to_path_buf();
+        let update = data.join("update");
+        let old = data.join("apps/eve.AppImage");
+        let moved = data.join("moved/eve.AppImage");
+        fs::create_dir_all(moved.parent().expect("the moved folder"))
+            .expect("the moved folder is created");
+        fs::create_dir_all(update.join("previous")).expect("the update folder is created");
+        fs::write(&moved, b"new").expect("the new program");
+        fs::write(update.join("previous/eve.AppImage"), b"old").expect("the kept program");
+        pending::write(&update, &note(&old, pending::Stage::Starting, false))
+            .expect("the note is written");
+
+        assert_eq!(
+            before_window(
+                &data,
+                update_version("0.2.0"),
+                Ok(Target::AppImage(moved.clone()))
+            ),
+            BeforeWindow::Exit {
+                start: moved.clone(),
+            }
+        );
+        assert_eq!(fs::read(&moved).expect("the program"), b"old");
+        assert!(!old.exists(), "the old path is not created");
+        let rolled_back = pending::read(&update)
+            .expect("the note is read")
+            .expect("a note is left");
+        assert_eq!(rolled_back.program, moved);
+        assert_eq!(rolled_back.stage, pending::Stage::RolledBack);
     }
 
     #[test]
