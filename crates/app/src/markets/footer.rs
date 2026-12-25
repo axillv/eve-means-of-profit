@@ -153,7 +153,7 @@ fn freight_total(
             charge: Some(Money::ZERO),
         },
         Freight::Unknown(reason) => FreightTotal {
-            text: "—".to_owned(),
+            text: fmt::MISSING.to_owned(),
             tone: ValueTone::Plain,
             hover: Some(reason.clone()),
             charge: None,
@@ -166,13 +166,13 @@ fn freight_total(
                 charge: Some(total),
             },
             Some(Err(error)) => FreightTotal {
-                text: "—".to_owned(),
+                text: fmt::MISSING.to_owned(),
                 tone: ValueTone::Plain,
                 hover: Some(error.to_string()),
                 charge: None,
             },
             None => FreightTotal {
-                text: "—".to_owned(),
+                text: fmt::MISSING.to_owned(),
                 tone: ValueTone::Plain,
                 hover: Some("The freight could not be quoted.".to_owned()),
                 charge: None,
@@ -214,13 +214,13 @@ fn totals_of(
         .iter()
         .try_fold(Volume::default(), |sum, row| sum.checked_add(row.volume));
     let volume = volume.map_or_else(
-        || "—".to_owned(),
-        |volume| format!("{} m³", volume.format_m3()),
+        || fmt::MISSING.to_owned(),
+        |volume| format!("{} m³", fmt::volume(volume, sep)),
     );
     let cost = shown
         .iter()
         .try_fold(Money::ZERO, |sum, row| sum.checked_add(row.cost));
-    let cost = cost.map_or_else(|| "—".to_owned(), |cost| fmt::short(cost, sep));
+    let cost = cost.map_or_else(|| fmt::MISSING.to_owned(), |cost| fmt::short(cost, sep));
     let line = freight_total(freight, quote, sep);
     let before = shown.iter().try_fold(Money::ZERO, |sum, row| {
         row.profit_before_freight
@@ -231,7 +231,7 @@ fn totals_of(
         _ => None,
     };
     let (profit, profit_tone) = profit.map_or_else(
-        || ("—".to_owned(), ValueTone::Plain),
+        || (fmt::MISSING.to_owned(), ValueTone::Plain),
         |profit| {
             let tone = if profit < Money::ZERO {
                 ValueTone::Bad
@@ -595,7 +595,7 @@ mod tests {
             totals(&rows[..2], Separators::CommaDot, &Freight::NotCounted),
             Totals {
                 items: "2".to_owned(),
-                volume: "30.00 m³".to_owned(),
+                volume: "30 m³".to_owned(),
                 cost: "100,000".to_owned(),
                 freight: "Not counted".to_owned(),
                 freight_tone: ValueTone::Stale,
@@ -604,6 +604,24 @@ mod tests {
                 profit_tone: ValueTone::Good,
             }
         );
+    }
+
+    #[test]
+    fn volume_is_whole_m3_from_a_thousand_and_exact_below() {
+        let tenths = Volume::from_ten_thousandths(100_000);
+        let mut row = a();
+        row.volume = Volume::from_ten_thousandths(278_181_000);
+        let whole = totals(&[row], Separators::CommaDot, &Freight::NotCounted);
+        assert_eq!(whole.volume, "27,818 m³");
+        assert_eq!(whole.cost, "40,000");
+        let mut small = a();
+        small.volume = tenths;
+        let below = totals(&[small], Separators::CommaDot, &Freight::NotCounted);
+        assert_eq!(below.volume, "10 m³");
+        let mut exact = a();
+        exact.volume = Volume::from_ten_thousandths(9_999_999);
+        let near = totals(&[exact], Separators::CommaDot, &Freight::NotCounted);
+        assert_eq!(near.volume, "999.9999 m³");
     }
 
     #[test]
@@ -674,13 +692,13 @@ mod tests {
             Separators::CommaDot,
             &Freight::Unknown("No gate route is known between these systems.".to_owned()),
         );
-        assert_eq!(totals.freight, "—");
+        assert_eq!(totals.freight, "–");
         assert_eq!(totals.freight_tone, ValueTone::Plain);
         assert_eq!(
             totals.freight_hover.as_deref(),
             Some("No gate route is known between these systems.")
         );
-        assert_eq!(totals.profit, "—");
+        assert_eq!(totals.profit, "–");
         assert_eq!(totals.profit_tone, ValueTone::Plain);
     }
 
@@ -697,14 +715,14 @@ mod tests {
             jumps: 0,
         };
         let totals = totals(&[a()], Separators::CommaDot, &freight);
-        assert_eq!(totals.freight, "—");
+        assert_eq!(totals.freight, "–");
         assert!(
             totals
                 .freight_hover
                 .as_deref()
                 .is_some_and(|reason| reason.contains("cannot be carried"))
         );
-        assert_eq!(totals.profit, "—");
+        assert_eq!(totals.profit, "–");
     }
 
     #[test]

@@ -6,7 +6,7 @@ use mop_core::money::Money;
 
 use crate::kit::cards::{Setup, setup_card};
 use crate::kit::controls::{ChipState, chip};
-use crate::kit::fmt::{Separators, short};
+use crate::kit::fmt::{self, Separators, short};
 use crate::kit::frame::{Pair, ValueTone};
 use crate::kit::numbers;
 use crate::kit::presets::{PresetEvent, Presets, preset_chip};
@@ -110,7 +110,7 @@ pub struct Card<'a> {
 
 /// A pending amount as short text, or an em dash when the wallets were not all read.
 fn amount_text(amount: Option<Money>, sep: Separators) -> String {
-    amount.map_or_else(|| "—".to_owned(), |amount| short(amount, sep))
+    amount.map_or_else(|| fmt::MISSING.to_owned(), |amount| short(amount, sep))
 }
 
 /// The width of `text` in `font`.
@@ -138,6 +138,7 @@ pub fn show(
     card: &Card<'_>,
     budget: &mut Presets,
     cargo: &mut Presets,
+    freight: &mut dyn FnMut(&mut Ui),
 ) -> Action {
     let sep = numbers::style(ui.ctx()).separators;
     let top = ui.cursor().min;
@@ -187,6 +188,7 @@ pub fn show(
             if let Some(next) = preset_action(preset_chip(ui, style, "Cargo", cargo)) {
                 action = next;
             }
+            freight(ui);
         },
     );
     let body = text::BODY.font();
@@ -375,7 +377,7 @@ mod tests {
                 let card = sample_card();
                 let mut budget = budget_out.borrow_mut();
                 let mut cargo = cargo_out.borrow_mut();
-                show(ui, &style, &card, &mut budget, &mut cargo);
+                show(ui, &style, &card, &mut budget, &mut cargo, &mut |_| {});
             });
         harness.run_steps(2);
         for label in [
@@ -425,13 +427,20 @@ mod tests {
                 let first = sample_card();
                 let mut budget = budget_out.borrow_mut();
                 let mut cargo = cargo_out.borrow_mut();
-                let first_action = show(ui, &style, &first, &mut budget, &mut cargo);
+                let first_action = show(ui, &style, &first, &mut budget, &mut cargo, &mut |_| {});
                 let second = Card {
                     name: "Rens",
                     ..first
                 };
                 let mut second_cargo = second_out.borrow_mut();
-                let second_action = show(ui, &style, &second, &mut budget, &mut second_cargo);
+                let second_action = show(
+                    ui,
+                    &style,
+                    &second,
+                    &mut budget,
+                    &mut second_cargo,
+                    &mut |_| {},
+                );
                 let next = if first_action == Action::None {
                     second_action
                 } else {
@@ -473,7 +482,7 @@ mod tests {
                 let card = sample_card();
                 let mut budget = budget_presets();
                 let mut cargo = cargo_presets();
-                let next = show(ui, &style, &card, &mut budget, &mut cargo);
+                let next = show(ui, &style, &card, &mut budget, &mut cargo, &mut |_| {});
                 if next != Action::None {
                     action_out.set(next);
                 }
@@ -532,10 +541,10 @@ mod tests {
                 }
                 let mut budget = budget_presets();
                 let mut cargo = cargo_presets();
-                show(ui, &style, &card, &mut budget, &mut cargo);
+                show(ui, &style, &card, &mut budget, &mut cargo, &mut |_| {});
             });
         harness.run_steps(2);
-        assert_eq!(harness.query_all_by_label("—").count(), 1);
+        assert_eq!(harness.query_all_by_label("–").count(), 1);
         let at = harness.get_by_label("7d sales").rect().center();
         let tips = hover_tip(&mut harness, at);
         assert!(
@@ -584,7 +593,7 @@ mod tests {
                 }
                 let mut budget = budget_presets();
                 let mut cargo = cargo_presets();
-                show(ui, &style, &card, &mut budget, &mut cargo);
+                show(ui, &style, &card, &mut budget, &mut cargo, &mut |_| {});
             });
         harness.run_steps(2);
         let at = harness.get_by_label("7d fees").rect().center();

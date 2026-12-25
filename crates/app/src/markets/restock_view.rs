@@ -239,7 +239,7 @@ fn order_hint(buy_now: Money, order: Money, fee: Rate, days: DaysLeft) -> Option
     let DaysLeft::Days(days) = days else {
         return None;
     };
-    if days < MIN_ORDER_DAYS {
+    if days < MIN_ORDER_DAYS.checked_mul(10)? {
         return None;
     }
     let buy_now = i128::from(buy_now.ten_thousandths());
@@ -267,26 +267,62 @@ fn row_order_hint(data: &PageData, fees: &FeeSettings, row: &RestockRow) -> Opti
     order_hint(buy_now, order, broker_rate(fees), row.days_left)
 }
 
-fn days_rank(days: DaysLeft) -> Option<i128> {
+/// Sold out first, then days left, then no sales.
+fn days_category(days: DaysLeft) -> u8 {
     match days {
-        DaysLeft::SoldOut => Some(-1),
-        DaysLeft::Days(days) => Some(i128::from(days)),
-        DaysLeft::NoSalesYet => None,
+        DaysLeft::SoldOut => 0,
+        DaysLeft::Days(_) => 1,
+        DaysLeft::NoSalesYet => 2,
     }
 }
 
-fn compare_lines(left: &Line, right: &Line) -> Ordering {
-    match (
-        days_rank(left.row.days_left),
-        days_rank(right.row.days_left),
-    ) {
-        (Some(left_days), Some(right_days)) => left_days
-            .cmp(&right_days)
-            .then_with(|| left.row.type_id.cmp(&right.row.type_id)),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => left.row.type_id.cmp(&right.row.type_id),
+fn chosen_week(item: &RestockItem, rate: SalesRate) -> Option<u64> {
+    match rate {
+        SalesRate::Region => item.region_sold_a_week,
+        SalesRate::Yours => item.your_sold_a_week,
     }
+    .filter(|units| *units > 0)
+}
+
+fn days_tenths(days: DaysLeft) -> Option<u64> {
+    match days {
+        DaysLeft::Days(tenths) => Some(tenths),
+        DaysLeft::SoldOut | DaysLeft::NoSalesYet => None,
+    }
+}
+
+/// Exact days left compare: listed units over the chosen week's units, without rounding.
+fn compare_days(left: &Line, right: &Line, rate: SalesRate) -> Ordering {
+    let left_week = chosen_week(&left.item, rate);
+    let right_week = chosen_week(&right.item, rate);
+    match (left_week, right_week) {
+        (Some(left_week), Some(right_week)) => {
+            // A u64 times a u64 always fits in u128, so this cannot overflow.
+            match (
+                u128::from(left.row.listed).checked_mul(u128::from(right_week)),
+                u128::from(right.row.listed).checked_mul(u128::from(left_week)),
+            ) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                _ => days_tenths(left.row.days_left).cmp(&days_tenths(right.row.days_left)),
+            }
+        }
+        _ => days_tenths(left.row.days_left).cmp(&days_tenths(right.row.days_left)),
+    }
+}
+
+fn compare_lines(left: &Line, right: &Line, rate: SalesRate) -> Ordering {
+    let left_category = days_category(left.row.days_left);
+    let right_category = days_category(right.row.days_left);
+    left_category
+        .cmp(&right_category)
+        .then_with(|| {
+            if left_category == 1 {
+                compare_days(left, right, rate)
+            } else {
+                Ordering::Equal
+            }
+        })
+        .then_with(|| left.row.type_id.cmp(&right.row.type_id))
 }
 
 fn lines_from(data: &PageData, hub: &Hub, inputs: &Inputs<'_>, rows: &[RestockRow]) -> Vec<Line> {
@@ -314,7 +350,8 @@ fn lines_from(data: &PageData, hub: &Hub, inputs: &Inputs<'_>, rows: &[RestockRo
             style: style_of(data, hub, type_id),
         });
     }
-    lines.sort_by(compare_lines);
+    let rate = settings_for(hub).rate;
+    lines.sort_by(|left, right| compare_lines(left, right, rate));
     lines
 }
 
@@ -343,23 +380,114 @@ fn kept_lines(lines: &[Line], filter: Filter) -> Vec<&Line> {
         .collect()
 }
 
+fn missing_cell() -> Cell {
+    Cell {
+        text: fmt::MISSING.to_owned(),
+        lead: None,
+        note: None,
+        plain: String::new(),
+        key: SortKey::Missing,
+    }
+}
+
 fn quantity_cell(value: u64) -> Cell {
     if value == 0 {
-        Cell::int(0, "—")
+        Cell::int(0, fmt::MISSING)
     } else {
         Cell::int(i128::from(value), grouped(value))
     }
 }
 
-fn cost_cell(row: &RestockRow) -> Cell {
+fn cost_cell(row: &RestockRow, sep: Separators) -> Cell {
     if row.to_buy == 0 {
-        Cell::int(0, "—")
+        Cell::int(0, fmt::MISSING)
     } else {
-        Cell::money(row.cost)
+        Cell {
+            text: fmt::cell(row.cost, sep),
+            lead: None,
+            note: None,
+            plain: row.cost.to_plain(),
+            key: SortKey::Int(i128::from(row.cost.ten_thousandths())),
+        }
     }
 }
 
-fn days_cell(days: DaysLeft) -> Cell {
+/// Half up to tenths of a day for ``week_units / 7``.
+fn per_day_tenths(week_units: u64) -> Option<i128> {
+    let product = i128::from(week_units).checked_mul(10)?;
+    let quotient = product.checked_div(7)?;
+    let remainder = product.checked_rem(7)?;
+    if remainder.checked_mul(2)? >= 7 {
+        quotient.checked_add(1)
+    } else {
+        Some(quotient)
+    }
+}
+
+/// A whole number grouped with the player's separators.
+fn grouped_with(value: u64, sep: Separators) -> String {
+    let digits = value.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (len - index).is_multiple_of(3) {
+            out.push(sep.group());
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// Units sold a day: one decimal under 10, else whole and grouped, as `kit::fmt::per_day`.
+fn per_day_text(week_units: u64, sep: Separators) -> String {
+    let Some(tenths) = per_day_tenths(week_units) else {
+        return "0".to_owned();
+    };
+    if tenths < 100 {
+        if tenths == 0 {
+            return "0".to_owned();
+        }
+        let Some(whole) = tenths.checked_div(10) else {
+            return "0".to_owned();
+        };
+        let Some(part) = tenths.checked_rem(10) else {
+            return "0".to_owned();
+        };
+        return format!("{whole}{}{part}", sep.decimal());
+    }
+    let Some(rounded) = tenths
+        .checked_add(5)
+        .and_then(|value| value.checked_div(10))
+    else {
+        return "0".to_owned();
+    };
+    let Ok(whole) = u64::try_from(rounded) else {
+        return "0".to_owned();
+    };
+    grouped_with(whole, sep)
+}
+
+/// Days left in tenths: one decimal under 10, else whole, rounded half up.
+fn days_left_text(tenths: u64, sep: Separators) -> String {
+    if tenths < 100 {
+        let Some(whole) = tenths.checked_div(10) else {
+            return "0.0".to_owned();
+        };
+        let Some(part) = tenths.checked_rem(10) else {
+            return "0.0".to_owned();
+        };
+        return format!("{whole}{}{part}", sep.decimal());
+    }
+    let Some(whole) = tenths
+        .checked_add(5)
+        .and_then(|value| value.checked_div(10))
+    else {
+        return "0".to_owned();
+    };
+    grouped_with(whole, sep)
+}
+
+fn days_cell(days: DaysLeft, sep: Separators) -> Cell {
     match days {
         DaysLeft::SoldOut => Cell {
             text: State::SoldOut.word().to_owned(),
@@ -368,7 +496,7 @@ fn days_cell(days: DaysLeft) -> Cell {
             plain: String::new(),
             key: SortKey::Int(-1),
         },
-        DaysLeft::Days(days) => Cell::int(i128::from(days), grouped(days)),
+        DaysLeft::Days(days) => Cell::int(i128::from(days), days_left_text(days, sep)),
         DaysLeft::NoSalesYet => Cell {
             text: "No sales yet".to_owned(),
             lead: None,
@@ -379,9 +507,9 @@ fn days_cell(days: DaysLeft) -> Cell {
     }
 }
 
-fn sold_cell(rate: Option<u64>) -> Cell {
-    rate.map_or_else(Cell::missing, |units| {
-        Cell::int(i128::from(units), grouped(units))
+fn sold_cell(week_units: Option<u64>, sep: Separators) -> Cell {
+    week_units.map_or_else(missing_cell, |week_units| {
+        Cell::int(i128::from(week_units), per_day_text(week_units, sep))
     })
 }
 
@@ -393,9 +521,15 @@ fn status_cell(data: &PageData, type_id: TypeId) -> Cell {
     }
 }
 
-fn restock_cells(line: &Line, data: &PageData, inputs: &Inputs<'_>, filter: Filter) -> Vec<Cell> {
+fn restock_cells(
+    line: &Line,
+    data: &PageData,
+    inputs: &Inputs<'_>,
+    filter: Filter,
+    sep: Separators,
+) -> Vec<Cell> {
     let row = &line.row;
-    let price = own_sell_price(data, row.type_id).map_or_else(Cell::missing, Cell::money);
+    let price = own_sell_price(data, row.type_id).map_or_else(missing_cell, Cell::money);
     let mut buy = quantity_cell(row.to_buy);
     if matches!(
         row.cap,
@@ -410,10 +544,10 @@ fn restock_cells(line: &Line, data: &PageData, inputs: &Inputs<'_>, filter: Filt
         Cell::text(line.name.clone()),
         Cell::int(i128::from(row.listed), grouped(row.listed)),
         price,
-        sold_cell(line.item.region_sold_a_day),
-        days_cell(row.days_left),
+        sold_cell(line.item.region_sold_a_week, sep),
+        days_cell(row.days_left, sep),
         buy,
-        cost_cell(row),
+        cost_cell(row, sep),
     ]
 }
 
@@ -424,24 +558,30 @@ fn buy_order_cells(line: &Line, data: &PageData) -> Vec<Cell> {
     let saves = match (ask, order) {
         (Some(ask), Some(order)) => ask
             .checked_sub(order)
-            .map_or_else(Cell::missing, Cell::money),
-        (Some(_), None) | (None, _) => Cell::missing(),
+            .map_or_else(missing_cell, Cell::money),
+        (Some(_), None) | (None, _) => missing_cell(),
     };
     let total = order
         .and_then(|order| order.checked_mul_qty(row.to_buy))
-        .map_or_else(Cell::missing, Cell::money);
+        .map_or_else(missing_cell, Cell::money);
     vec![
         Cell::text(line.name.clone()),
         Cell::int(i128::from(row.to_buy), grouped(row.to_buy)),
-        order.map_or_else(Cell::missing, Cell::money),
-        ask.map_or_else(Cell::missing, Cell::money),
+        order.map_or_else(missing_cell, Cell::money),
+        ask.map_or_else(missing_cell, Cell::money),
         saves,
         total,
         status_cell(data, row.type_id),
     ]
 }
 
-fn table_rows(lines: &[&Line], data: &PageData, inputs: &Inputs<'_>, filter: Filter) -> Vec<Row> {
+fn table_rows(
+    lines: &[&Line],
+    data: &PageData,
+    inputs: &Inputs<'_>,
+    filter: Filter,
+    sep: Separators,
+) -> Vec<Row> {
     let buy_orders = filter == Filter::BuyOrders;
     lines
         .iter()
@@ -451,7 +591,7 @@ fn table_rows(lines: &[&Line], data: &PageData, inputs: &Inputs<'_>, filter: Fil
             cells: if buy_orders {
                 buy_order_cells(line, data)
             } else {
-                restock_cells(line, data, inputs, filter)
+                restock_cells(line, data, inputs, filter, sep)
             },
         })
         .collect()
@@ -512,11 +652,11 @@ fn columns(buy_orders: bool) -> [Column; 7] {
     } else {
         [
             column("item", "Item", ColumnKind::Text, 200.0),
-            column("listed", "Listed", ColumnKind::Number, 70.0),
-            column("price", "Price", ColumnKind::Money, 105.0),
-            column("sold", "Sold/day", ColumnKind::Number, 80.0),
-            column("days", "Days left", ColumnKind::Number, 80.0),
-            column("buy", "To buy", ColumnKind::Number, 115.0),
+            column("listed", "Listed", ColumnKind::Number, 100.0),
+            column("price", "Price", ColumnKind::Money, 150.0),
+            column("sold", "Sold/day", ColumnKind::Number, 100.0),
+            column("days", "Days left", ColumnKind::Number, 110.0),
+            column("buy", "To buy", ColumnKind::Number, 140.0),
             column("cost", "Cost", ColumnKind::Money, 110.0),
         ]
     }
@@ -553,11 +693,15 @@ fn hover_row(
         (Some(line.item.unit_profit), None)
     };
     let rate = match hub.rate_mode {
-        RateMode::Region => line.item.region_sold_a_day,
-        RateMode::Yours => line.item.your_sold_a_day,
+        RateMode::Region => line.item.region_sold_a_week,
+        RateMode::Yours => line.item.your_sold_a_week,
     }
     .filter(|units| *units > 0);
-    let sold = rate.map_or_else(|| "—".to_owned(), grouped);
+    let sep = numbers::style(ui.ctx()).separators;
+    let sold = rate.map_or_else(
+        || fmt::MISSING.to_owned(),
+        |week_units| per_day_text(week_units, sep),
+    );
     let stock = format!("{} days", hub.stock_days);
     let listed = grouped(line.row.listed);
     let restock_lines = [
@@ -729,7 +873,7 @@ pub fn show(
             let filter = active_filter.get();
             let kept = kept_lines(&lines, filter);
             let buy_orders = filter == Filter::BuyOrders;
-            let rows = table_rows(&kept, data, inputs, filter);
+            let rows = table_rows(&kept, data, inputs, filter, sep);
             let columns = columns(buy_orders);
             let table_id = table_id(buy_orders);
             let lines_by_key: BTreeMap<u64, &Line> = kept
@@ -762,7 +906,7 @@ pub fn show(
                         _ => false,
                     }
                 };
-                let table = Table::new(table_id, &columns).no_arrows();
+                let table = Table::new(table_id, &columns).no_arrows().fill();
                 let table = if buy_orders {
                     table
                 } else {
@@ -901,8 +1045,8 @@ mod tests {
         RestockItem {
             type_id,
             listed,
-            region_sold_a_day: Some(10),
-            your_sold_a_day: Some(5),
+            region_sold_a_week: Some(70),
+            your_sold_a_week: Some(35),
             unit_cost: tt_money(1_000),
             unit_profit: tt_money(100),
             unit_volume: tt_volume(1),
@@ -911,7 +1055,7 @@ mod tests {
 
     fn a_line(type_id: TypeId, style: BuyStyle, tagged: bool) -> Line {
         Line {
-            row: a_row(type_id, DaysLeft::Days(1)),
+            row: a_row(type_id, DaysLeft::Days(10)),
             item: an_item(type_id, 10),
             name: format!("Item {type_id}"),
             tags: if tagged {
@@ -957,14 +1101,14 @@ mod tests {
             values: &values,
         };
         let rows = vec![
-            a_row(7, DaysLeft::Days(3)),
-            a_row(6, DaysLeft::Days(1)),
+            a_row(7, DaysLeft::Days(30)),
+            a_row(6, DaysLeft::Days(10)),
             a_row(9, DaysLeft::NoSalesYet),
             a_row(8, DaysLeft::SoldOut),
         ];
         let lines = lines_from(&data, &hub, &inputs, &rows);
         let kept = kept_lines(&lines, Filter::All);
-        let model = table_rows(&kept, &data, &inputs, Filter::All);
+        let model = table_rows(&kept, &data, &inputs, Filter::All, Separators::CommaDot);
         let model_columns = columns(false);
         let labels: Vec<&str> = model_columns
             .iter()
@@ -1011,11 +1155,11 @@ mod tests {
         let result = restock(&items, &region).expect("a restock");
         assert_eq!(
             (result.rows[0].days_left, result.rows[0].to_buy),
-            (DaysLeft::Days(2), 50)
+            (DaysLeft::Days(20), 50)
         );
         let lines = lines_from(&data, &hub, &inputs, &result.rows);
         let kept = kept_lines(&lines, Filter::All);
-        let model = table_rows(&kept, &data, &inputs, Filter::All);
+        let model = table_rows(&kept, &data, &inputs, Filter::All, Separators::CommaDot);
         assert_eq!(model[0].cells[3].text, "10");
 
         hub.rate_mode = RateMode::Yours;
@@ -1023,11 +1167,11 @@ mod tests {
         let result = restock(&items, &yours).expect("a restock");
         assert_eq!(
             (result.rows[0].days_left, result.rows[0].to_buy),
-            (DaysLeft::Days(4), 15)
+            (DaysLeft::Days(40), 15)
         );
         let lines = lines_from(&data, &hub, &inputs, &result.rows);
         let kept = kept_lines(&lines, Filter::All);
-        let model = table_rows(&kept, &data, &inputs, Filter::All);
+        let model = table_rows(&kept, &data, &inputs, Filter::All, Separators::CommaDot);
         assert_eq!(model[0].cells[3].text, "10");
     }
 
@@ -1047,18 +1191,72 @@ mod tests {
     }
 
     #[test]
+    fn sold_and_days_texts_follow_one_decimal_under_ten() {
+        assert_eq!(per_day_text(0, Separators::CommaDot), "0");
+        assert_eq!(per_day_text(6, Separators::CommaDot), "0.9");
+        assert_eq!(per_day_text(44, Separators::CommaDot), "6.3");
+        assert_eq!(per_day_text(70, Separators::CommaDot), "10");
+        assert_eq!(per_day_text(315, Separators::CommaDot), "45");
+        assert_eq!(per_day_text(13_300, Separators::CommaDot), "1,900");
+        assert_eq!(per_day_text(44, Separators::DotComma), "6,3");
+        assert_eq!(per_day_text(13_300, Separators::DotComma), "1.900");
+        assert_eq!(days_left_text(5, Separators::CommaDot), "0.5");
+        assert_eq!(days_left_text(30, Separators::CommaDot), "3.0");
+        assert_eq!(days_left_text(35, Separators::CommaDot), "3.5");
+        assert_eq!(days_left_text(140, Separators::CommaDot), "14");
+        assert_eq!(days_left_text(145, Separators::CommaDot), "15");
+        assert_eq!(days_left_text(35, Separators::DotComma), "3,5");
+    }
+
+    #[test]
+    fn days_left_order_compares_the_exact_ratio_not_the_rounded_tenth() {
+        let longer = Line {
+            row: RestockRow {
+                listed: 121,
+                ..a_row(1, DaysLeft::Days(8))
+            },
+            item: RestockItem {
+                listed: 121,
+                region_sold_a_week: Some(1_000),
+                ..an_item(1, 121)
+            },
+            name: "Longer".to_owned(),
+            tags: Vec::new(),
+            style: BuyStyle::SellOrders,
+        };
+        let shorter = Line {
+            row: RestockRow {
+                listed: 116,
+                ..a_row(2, DaysLeft::Days(8))
+            },
+            item: RestockItem {
+                listed: 116,
+                region_sold_a_week: Some(1_000),
+                ..an_item(2, 116)
+            },
+            name: "Shorter".to_owned(),
+            tags: Vec::new(),
+            style: BuyStyle::SellOrders,
+        };
+        assert_eq!(
+            compare_lines(&shorter, &longer, SalesRate::Region),
+            Ordering::Less
+        );
+    }
+
+    #[test]
     fn order_hint_needs_savings_five_percent_and_three_days() {
         let fee = Rate::from_ppm(30_000);
         assert_eq!(
-            order_hint(isk("100.00"), isk("90.00"), fee, DaysLeft::Days(3)),
+            order_hint(isk("100.00"), isk("90.00"), fee, DaysLeft::Days(30)),
             Some("Order −7%".to_owned())
         );
         assert_eq!(
-            order_hint(isk("100.00"), isk("90.00"), fee, DaysLeft::Days(2)),
+            order_hint(isk("100.00"), isk("90.00"), fee, DaysLeft::Days(20)),
             None
         );
         assert_eq!(
-            order_hint(isk("100.00"), isk("95.00"), fee, DaysLeft::Days(3)),
+            order_hint(isk("100.00"), isk("95.00"), fee, DaysLeft::Days(30)),
             None
         );
     }
@@ -1182,8 +1380,8 @@ mod tests {
         let items = vec![RestockItem {
             type_id: 34,
             listed: 20,
-            region_sold_a_day: Some(10),
-            your_sold_a_day: Some(5),
+            region_sold_a_week: Some(70),
+            your_sold_a_week: Some(35),
             unit_cost: tt_money(100_000_000_000),
             unit_profit: tt_money(100),
             unit_volume: tt_volume(1),

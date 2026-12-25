@@ -659,6 +659,7 @@ pub struct Table<'a> {
     fit_rows: Option<usize>,
     icons: Option<Icon<'a>>,
     no_arrows: bool,
+    fill: bool,
     start_folded: BTreeSet<u64>,
     start_sort: Option<(usize, Direction)>,
     expanded: bool,
@@ -675,6 +676,7 @@ impl<'a> Table<'a> {
             fit_rows: None,
             icons: None,
             no_arrows: false,
+            fill: false,
             start_folded: BTreeSet::new(),
             start_sort: None,
             expanded: false,
@@ -726,6 +728,13 @@ impl<'a> Table<'a> {
     /// the cell's left edge. The Markets routes table uses it; other tables keep their arrows.
     pub fn no_arrows(mut self) -> Self {
         self.no_arrows = true;
+        self
+    }
+
+    /// Stretches the first column to take whatever width the other columns leave, so the table
+    /// ends at the panel's right edge instead of leaving a gap or cutting a column off.
+    pub fn fill(mut self) -> Self {
+        self.fill = true;
         self
     }
 
@@ -808,6 +817,10 @@ impl<'a> Table<'a> {
         clippy::too_many_arguments,
         reason = "the arguments of `show_with`, plus the panel size taken before the scroll area"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one table frame: header, body rows, footer and the state it keeps"
+    )]
     fn show_inner(
         self,
         ui: &mut Ui,
@@ -830,7 +843,19 @@ impl<'a> Table<'a> {
         let height = row_height(density);
         let mut response = TableResponse::default();
 
-        let (columns, width, more) = visible_columns(self.columns, level, panel_width);
+        let filled;
+        let (columns, width, more) = if self.fill {
+            let mut columns = self.columns.to_vec();
+            let min_total: f32 = columns.iter().map(|column| column.width).sum();
+            if let Some(first) = columns.first_mut() {
+                first.width += (panel_width - min_total).max(0.0);
+            }
+            let width = min_total.max(panel_width);
+            filled = columns;
+            (filled.as_slice(), width, None)
+        } else {
+            visible_columns(self.columns, level, panel_width)
+        };
         // Move the sort to its column's new position first, then drop it if the level hides it.
         let resort = notice_changes(ui, self.columns, self.panel, &mut state);
         drop_hidden_sort(&mut state, level, columns.len());
@@ -994,41 +1019,60 @@ fn plain_label(ui: &mut Ui, text: impl Into<WidgetText>) {
     ui.add(Label::new(text).selectable(false));
 }
 
-/// A cell's shown text: its `lead` and `note` in mute, before and after the value with a dot.
+/// A cell's shown text: its `lead` in small mute type before the value, and its `note` in mute
+/// after a dot.
 fn cell_label(ui: &Ui, cell: &Cell, style: &Style) -> WidgetText {
     let font = TextStyle::Body.resolve(ui.style());
+    let small = TextStyle::Small.resolve(ui.style());
     let mut job = LayoutJob::default();
-    let mut part = |text: &str, color: Color32| {
-        if text.is_empty() {
-            return;
-        }
-        if !job.is_empty() {
-            job.append(
-                " · ",
-                0.0,
-                TextFormat {
-                    font_id: font.clone(),
-                    color: style.mute,
-                    ..TextFormat::default()
-                },
-            );
-        }
+    if let Some(lead) = &cell.lead {
         job.append(
-            text,
+            lead,
             0.0,
             TextFormat {
-                font_id: font.clone(),
-                color,
+                font_id: small.clone(),
+                color: style.mute,
                 ..TextFormat::default()
             },
         );
-    };
-    if let Some(lead) = &cell.lead {
-        part(lead, style.mute);
+        job.append(
+            " ",
+            0.0,
+            TextFormat {
+                font_id: small,
+                color: style.mute,
+                ..TextFormat::default()
+            },
+        );
     }
-    part(&cell.text, style.text);
+    job.append(
+        &cell.text,
+        0.0,
+        TextFormat {
+            font_id: font.clone(),
+            color: style.text,
+            ..TextFormat::default()
+        },
+    );
     if let Some(note) = &cell.note {
-        part(note, style.mute);
+        job.append(
+            " · ",
+            0.0,
+            TextFormat {
+                font_id: font.clone(),
+                color: style.mute,
+                ..TextFormat::default()
+            },
+        );
+        job.append(
+            note,
+            0.0,
+            TextFormat {
+                font_id: font,
+                color: style.mute,
+                ..TextFormat::default()
+            },
+        );
     }
     WidgetText::from(job)
 }

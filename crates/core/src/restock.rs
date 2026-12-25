@@ -9,17 +9,23 @@
 use std::cmp::Ordering;
 use std::fmt;
 
+use crate::decimal::div_round;
 use crate::industry::TypeId;
 use crate::money::Money;
 use crate::volume::Volume;
 
-/// Which sales rate decides how many days of stock an item has.
+/// Days in a week: weekly sales and the stock target meet here.
+const DAYS_PER_WEEK: u64 = 7;
+/// Tenths of a day in one whole day.
+const TENTHS_PER_DAY: u64 = 10;
+
+/// Which weekly sales decide how many days of stock an item has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SalesRate {
-    /// Units sold a day in the region.
+    /// Units sold in the region over the week.
     #[default]
     Region,
-    /// Units sold a day by the player.
+    /// Units the player sold over the week.
     Yours,
 }
 
@@ -28,6 +34,7 @@ pub enum SalesRate {
 pub enum DaysLeft {
     SoldOut,
     NoSalesYet,
+    /// Days left in tenths of a day, rounded half up.
     Days(u64),
 }
 
@@ -45,8 +52,10 @@ pub enum CapReason {
 pub struct RestockItem {
     pub type_id: TypeId,
     pub listed: u64,
-    pub region_sold_a_day: Option<u64>,
-    pub your_sold_a_day: Option<u64>,
+    /// Units sold in the region over the week.
+    pub region_sold_a_week: Option<u64>,
+    /// Units the player sold over the week.
+    pub your_sold_a_week: Option<u64>,
     pub unit_cost: Money,
     pub unit_profit: Money,
     pub unit_volume: Volume,
@@ -119,7 +128,7 @@ impl std::error::Error for RestockError {}
 /// Precomputed values for one item before allocation.
 #[derive(Clone, Copy)]
 struct Prepared {
-    rate: Option<u64>,
+    week_units: Option<u64>,
     days_left: DaysLeft,
     base: u64,
     cap: Option<CapReason>,
@@ -147,30 +156,42 @@ fn check_item(item: &RestockItem) -> Result<(), RestockError> {
     Ok(())
 }
 
-/// The chosen rate, only when the source has a positive number of units a day.
-fn chosen_rate(item: &RestockItem, rate: SalesRate) -> Option<u64> {
+/// The chosen source's weekly units sold, only when it has a positive number.
+fn chosen_week_units(item: &RestockItem, rate: SalesRate) -> Option<u64> {
     let raw = match rate {
-        SalesRate::Region => item.region_sold_a_day,
-        SalesRate::Yours => item.your_sold_a_day,
+        SalesRate::Region => item.region_sold_a_week,
+        SalesRate::Yours => item.your_sold_a_week,
     };
     raw.filter(|units| *units > 0)
 }
 
-/// Days the listed units last, rounded up.
-fn days_left(listed: u64, rate: Option<u64>) -> Result<DaysLeft, RestockError> {
+/// Days the listed units last, in tenths of a day rounded half up.
+fn days_left(listed: u64, week_units: Option<u64>) -> Result<DaysLeft, RestockError> {
     if listed == 0 {
         return Ok(DaysLeft::SoldOut);
     }
-    let Some(rate) = rate else {
+    let Some(week_units) = week_units else {
         return Ok(DaysLeft::NoSalesYet);
     };
-    let one_less = rate.checked_sub(1).ok_or(RestockError::OutOfRange)?;
-    let days = listed
-        .checked_add(one_less)
-        .ok_or(RestockError::OutOfRange)?
-        .checked_div(rate)
+    let numerator = listed
+        .checked_mul(DAYS_PER_WEEK)
+        .and_then(|value| value.checked_mul(TENTHS_PER_DAY))
         .ok_or(RestockError::OutOfRange)?;
-    Ok(DaysLeft::Days(days))
+    let tenths = div_round(i128::from(numerator), i128::from(week_units))
+        .and_then(|tenths| u64::try_from(tenths).ok())
+        .ok_or(RestockError::OutOfRange)?;
+    Ok(DaysLeft::Days(tenths))
+}
+
+/// `value` divided by `divisor`, rounded up; `divisor` must not be zero.
+fn ceil_div(value: u64, divisor: u64) -> Result<u64, RestockError> {
+    let quotient = value.checked_div(divisor).ok_or(RestockError::OutOfRange)?;
+    let remainder = value.checked_rem(divisor).ok_or(RestockError::OutOfRange)?;
+    if remainder == 0 {
+        Ok(quotient)
+    } else {
+        quotient.checked_add(1).ok_or(RestockError::OutOfRange)
+    }
 }
 
 /// Whole units an amount of ten-thousandths buys at a positive unit amount.
@@ -197,11 +218,11 @@ fn compare_order(left: &Entry, right: &Entry) -> Ordering {
         if a_category != 1 {
             return Ordering::Equal;
         }
-        match (a.rate, b.rate) {
-            (Some(a_rate), Some(b_rate)) => {
+        match (a.week_units, b.week_units) {
+            (Some(a_week), Some(b_week)) => {
                 // A u64 times a u64 always fits in u128, so this cannot saturate.
-                let a_scaled = u128::from(left.1).saturating_mul(u128::from(b_rate));
-                let b_scaled = u128::from(right.1).saturating_mul(u128::from(a_rate));
+                let a_scaled = u128::from(left.1).saturating_mul(u128::from(b_week));
+                let b_scaled = u128::from(right.1).saturating_mul(u128::from(a_week));
                 a_scaled.cmp(&b_scaled)
             }
             _ => Ordering::Equal,
@@ -212,13 +233,14 @@ fn compare_order(left: &Entry, right: &Entry) -> Ordering {
 fn prepare(items: &[RestockItem], settings: &RestockSettings) -> Result<Vec<Entry>, RestockError> {
     let mut entries = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
-        let rate = chosen_rate(item, settings.rate);
-        let days = days_left(item.listed, rate)?;
-        let wanted = match rate {
-            Some(rate) => {
-                let target = rate
+        let week_units = chosen_week_units(item, settings.rate);
+        let days = days_left(item.listed, week_units)?;
+        let wanted = match week_units {
+            Some(week_units) => {
+                let sales = week_units
                     .checked_mul(settings.stock_days)
                     .ok_or(RestockError::OutOfRange)?;
+                let target = ceil_div(sales, DAYS_PER_WEEK)?;
                 if target > item.listed {
                     target
                         .checked_sub(item.listed)
@@ -234,7 +256,7 @@ fn prepare(items: &[RestockItem], settings: &RestockSettings) -> Result<Vec<Entr
             item.unit_cost.ten_thousandths(),
         )?;
         let base = wanted.min(per_item_units);
-        let cap = if rate.is_some() && wanted == 0 {
+        let cap = if week_units.is_some() && wanted == 0 {
             Some(CapReason::StockDays)
         } else if per_item_units < wanted {
             Some(CapReason::PerItem)
@@ -245,7 +267,7 @@ fn prepare(items: &[RestockItem], settings: &RestockSettings) -> Result<Vec<Entr
             index,
             item.listed,
             Prepared {
-                rate,
+                week_units,
                 days_left: days,
                 base,
                 cap,
@@ -389,8 +411,8 @@ mod tests {
     fn item(
         type_id: u32,
         listed: u64,
-        region: Option<u64>,
-        yours: Option<u64>,
+        region_week: Option<u64>,
+        your_week: Option<u64>,
         unit_cost: Money,
         unit_profit: Money,
         unit_volume: Volume,
@@ -398,8 +420,8 @@ mod tests {
         RestockItem {
             type_id,
             listed,
-            region_sold_a_day: region,
-            your_sold_a_day: yours,
+            region_sold_a_week: region_week,
+            your_sold_a_week: your_week,
             unit_cost,
             unit_profit,
             unit_volume,
@@ -421,11 +443,11 @@ mod tests {
     #[test]
     fn stock_days_and_per_item_bind() {
         let items = [
-            item(1, 315, Some(45), None, isk(1_000), isk(100), m3(1)),
+            item(1, 315, Some(315), None, isk(1_000), isk(100), m3(1)),
             item(
                 2,
                 45,
-                Some(45),
+                Some(315),
                 None,
                 isk(10_000_000),
                 isk(500_000),
@@ -437,7 +459,7 @@ mod tests {
             RestockRow {
                 type_id: 1,
                 listed: 315,
-                days_left: DaysLeft::Days(7),
+                days_left: DaysLeft::Days(70),
                 to_buy: 0,
                 cap: Some(CapReason::StockDays),
                 volume: Volume::default(),
@@ -447,7 +469,7 @@ mod tests {
             RestockRow {
                 type_id: 2,
                 listed: 45,
-                days_left: DaysLeft::Days(1),
+                days_left: DaysLeft::Days(10),
                 to_buy: 20,
                 cap: Some(CapReason::PerItem),
                 volume: Volume::from_ten_thousandths(500_000),
@@ -463,7 +485,7 @@ mod tests {
         let items = [item(
             3,
             45,
-            Some(45),
+            Some(315),
             None,
             isk(10_000_000),
             isk(500_000),
@@ -477,7 +499,7 @@ mod tests {
         let expected = vec![RestockRow {
             type_id: 3,
             listed: 45,
-            days_left: DaysLeft::Days(1),
+            days_left: DaysLeft::Days(10),
             to_buy: 2,
             cap: Some(CapReason::Budget),
             volume: m3(5),
@@ -490,8 +512,8 @@ mod tests {
     #[test]
     fn cargo_fills_sold_out_first_then_soonest_days_left() {
         let items = [
-            item(4, 90, Some(45), None, isk(1_000), isk(250), m3(10)),
-            item(5, 0, Some(10), None, isk(1_000), isk(250), m3(10)),
+            item(4, 90, Some(315), None, isk(1_000), isk(250), m3(10)),
+            item(5, 0, Some(70), None, isk(1_000), isk(250), m3(10)),
         ];
         let settings = RestockSettings {
             cargo: Some(m3(1_000)),
@@ -502,7 +524,7 @@ mod tests {
             RestockRow {
                 type_id: 4,
                 listed: 90,
-                days_left: DaysLeft::Days(2),
+                days_left: DaysLeft::Days(20),
                 to_buy: 30,
                 cap: Some(CapReason::Cargo),
                 volume: m3(300),
@@ -530,8 +552,8 @@ mod tests {
     #[test]
     fn yours_rate_never_falls_back_and_sold_out_wins_over_no_sales() {
         let items = [
-            item(6, 90, Some(45), None, isk(1_000), isk(250), m3(10)),
-            item(7, 0, None, Some(10), isk(1_000), isk(250), m3(10)),
+            item(6, 90, Some(315), None, isk(1_000), isk(250), m3(10)),
+            item(7, 0, None, Some(70), isk(1_000), isk(250), m3(10)),
             item(8, 0, None, None, isk(1_000), isk(250), m3(10)),
         ];
         let settings = RestockSettings {
@@ -577,7 +599,7 @@ mod tests {
         let region = RestockRow {
             type_id: 6,
             listed: 90,
-            days_left: DaysLeft::Days(2),
+            days_left: DaysLeft::Days(20),
             to_buy: 225,
             cap: None,
             volume: m3(2_250),
@@ -592,7 +614,7 @@ mod tests {
         let items = [item(
             9,
             0,
-            Some(1),
+            Some(7),
             None,
             tt_money(1),
             tt_money(-1),
@@ -642,7 +664,7 @@ mod tests {
 
     #[test]
     fn budget_wins_ties_and_later_limits_do_not_replace_a_provisional_cap() {
-        let items = [item(10, 0, Some(10), None, isk(1_000), isk(250), m3(10))];
+        let items = [item(10, 0, Some(70), None, isk(1_000), isk(250), m3(10))];
         let tie = RestockSettings {
             budget: Some(isk(30_000)),
             cargo: Some(m3(300)),
@@ -668,7 +690,7 @@ mod tests {
         let result = restock(&items, &exact).unwrap();
         assert_eq!(result.rows.first().map(|row| row.cap), Some(None));
 
-        let enough = [item(12, 70, Some(10), None, isk(1_000), isk(250), m3(10))];
+        let enough = [item(12, 70, Some(70), None, isk(1_000), isk(250), m3(10))];
         let stock_days = RestockSettings {
             max_per_item: Money::ZERO,
             ..RestockSettings::default()
@@ -682,7 +704,7 @@ mod tests {
 
     #[test]
     fn zero_cargo_buys_nothing_for_items_that_take_space() {
-        let items = [item(11, 0, Some(10), None, isk(1_000), isk(250), m3(10))];
+        let items = [item(11, 0, Some(70), None, isk(1_000), isk(250), m3(10))];
         let settings = RestockSettings {
             cargo: Some(Volume::default()),
             ..RestockSettings::default()
@@ -696,5 +718,92 @@ mod tests {
             Some((0, Some(CapReason::Cargo), Volume::default()))
         );
         assert_eq!(result.items, 0);
+    }
+
+    #[test]
+    fn slow_sellers_use_exact_weeks_for_days_left_and_target() {
+        let slow = [item(20, 3, Some(6), None, isk(1_000), isk(100), m3(1))];
+        let result = restock(&slow, &RestockSettings::default()).unwrap();
+        assert_eq!(
+            (
+                result.rows[0].days_left,
+                result.rows[0].to_buy,
+                result.rows[0].cap
+            ),
+            (DaysLeft::Days(35), 3, None)
+        );
+
+        let fast = [item(21, 22, Some(315), None, isk(1_000), isk(100), m3(1))];
+        let result = restock(&fast, &RestockSettings::default()).unwrap();
+        assert_eq!(
+            (
+                result.rows[0].days_left,
+                result.rows[0].to_buy,
+                result.rows[0].cap
+            ),
+            (DaysLeft::Days(5), 293, None)
+        );
+    }
+
+    #[test]
+    fn sold_out_and_small_weekly_targets_keep_their_meaning() {
+        let sold_out = [item(22, 0, Some(315), None, isk(1_000), isk(100), m3(1))];
+        let result = restock(&sold_out, &RestockSettings::default()).unwrap();
+        assert_eq!(result.rows[0].days_left, DaysLeft::SoldOut);
+        assert_eq!(result.rows[0].to_buy, 315);
+
+        let settings = RestockSettings {
+            stock_days: 1,
+            ..RestockSettings::default()
+        };
+        let one_a_week = [item(23, 0, Some(1), None, isk(1_000), isk(100), m3(1))];
+        let result = restock(&one_a_week, &settings).unwrap();
+        assert_eq!(result.rows[0].days_left, DaysLeft::SoldOut);
+        assert_eq!(result.rows[0].to_buy, 1);
+        assert_eq!(result.rows[0].cap, None);
+
+        let no_sales = [item(24, 5, None, None, isk(1_000), isk(100), m3(1))];
+        let result = restock(&no_sales, &RestockSettings::default()).unwrap();
+        assert_eq!(result.rows[0].days_left, DaysLeft::NoSalesYet);
+        assert_eq!(result.rows[0].to_buy, 0);
+    }
+
+    #[test]
+    fn days_left_round_half_up_to_tenths_and_overflow_is_an_error() {
+        let half = [item(25, 1, Some(4), None, isk(1_000), isk(100), m3(1))];
+        let result = restock(&half, &RestockSettings::default()).unwrap();
+        assert_eq!(result.rows[0].days_left, DaysLeft::Days(18));
+
+        let overflowing_days = [item(
+            26,
+            u64::MAX,
+            Some(1),
+            None,
+            tt_money(1),
+            tt_money(1),
+            tt_volume(1),
+        )];
+        assert_eq!(
+            restock(&overflowing_days, &RestockSettings::default()),
+            Err(RestockError::OutOfRange)
+        );
+
+        let overflowing_target = [item(
+            27,
+            0,
+            Some(2),
+            None,
+            tt_money(1),
+            tt_money(1),
+            tt_volume(1),
+        )];
+        let settings = RestockSettings {
+            stock_days: u64::MAX,
+            ..RestockSettings::default()
+        };
+        assert_eq!(
+            restock(&overflowing_target, &settings),
+            Err(RestockError::OutOfRange)
+        );
     }
 }

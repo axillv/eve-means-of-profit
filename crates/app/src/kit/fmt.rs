@@ -4,9 +4,16 @@
 //! rate itself and every page follows the player's chosen separators.
 
 use mop_core::money::Money;
+use mop_core::volume::Volume;
 
 /// Ten-thousandths of ISK in one whole ISK.
 const TEN_THOUSANDTHS_PER_ISK: u128 = 10_000;
+/// Ten-thousandths of a m³ in one whole m³.
+const TEN_THOUSANDTHS_PER_M3: u128 = 10_000;
+/// The smallest volume shown in whole m³, in ten-thousandths of a m³.
+const WHOLE_M3_FROM: i128 = 1_000 * 10_000;
+/// The smallest amount shown in whole ISK, in ten-thousandths of ISK.
+const WHOLE_ISK_FROM: u128 = 1_000 * TEN_THOUSANDTHS_PER_ISK;
 /// Ten-thousandths of ISK in one million ISK: the size at which the short form starts.
 const MILLION_TEN_THOUSANDTHS: u128 = 1_000_000 * TEN_THOUSANDTHS_PER_ISK;
 /// The units of the short form, smallest first: its letter, its size in ten-thousandths of ISK,
@@ -96,6 +103,40 @@ pub fn short(amount: Money, sep: Separators) -> String {
     )
 }
 
+/// The dash shown for a missing number on the Markets page.
+pub const MISSING: &str = "–";
+
+/// The amount as a Markets table cell writes it: cents under 1,000 ISK, whole grouped ISK up to
+/// a million, then the short form.
+pub fn cell(amount: Money, sep: Separators) -> String {
+    let raw = i128::from(amount.ten_thousandths());
+    let magnitude = raw.unsigned_abs();
+    if magnitude < WHOLE_ISK_FROM {
+        return isk(amount, sep);
+    }
+    if magnitude < MILLION_TEN_THOUSANDTHS {
+        let whole = round_half_away(magnitude, TEN_THOUSANDTHS_PER_ISK);
+        let sign = if raw < 0 && whole != 0 { "-" } else { "" };
+        return format!("{sign}{}", group_digits(&whole.to_string(), sep.group()));
+    }
+    short(amount, sep)
+}
+
+/// A volume for a footer: whole grouped m³ from 1,000 m³ up, else the exact value.
+pub fn volume(volume: Volume, sep: Separators) -> String {
+    let raw = i128::from(volume.ten_thousandths());
+    if raw >= WHOLE_M3_FROM {
+        let whole = round_half_away(raw.unsigned_abs(), TEN_THOUSANDTHS_PER_M3);
+        return group_digits(&whole.to_string(), sep.group());
+    }
+    let exact = volume.to_plain();
+    if sep.decimal() == '.' {
+        exact
+    } else {
+        exact.replace('.', &sep.decimal().to_string())
+    }
+}
+
 /// A count of things, grouped, followed by the noun: `1 item`, `0 items`, `1,204 stacks`.
 ///
 /// The noun takes a plain `s` in the plural; callers pass nouns that do.
@@ -176,9 +217,10 @@ fn group_digits(digits: &str, group: char) -> String {
 #[cfg(test)]
 mod tests {
     use mop_core::money::Money;
+    use mop_core::volume::Volume;
 
     use super::Separators::{CommaDot, DotComma, SpaceComma};
-    use super::{count, isk, per_day, short};
+    use super::{cell, count, isk, per_day, short, volume};
 
     fn tt(count: i64) -> Money {
         Money::from_ten_thousandths(count)
@@ -186,6 +228,14 @@ mod tests {
 
     fn whole_isk(amount: i64) -> Money {
         tt(amount * 10_000)
+    }
+
+    fn isk_amount(text: &str) -> Money {
+        Money::parse_isk(text).expect("an ISK amount")
+    }
+
+    fn m3(text: &str) -> Volume {
+        Volume::parse_decimal(text).expect("a volume")
     }
 
     #[test]
@@ -279,5 +329,38 @@ mod tests {
         assert_eq!(per_day(f64::NAN, CommaDot), "0");
         assert_eq!(per_day(f64::INFINITY, CommaDot), "0");
         assert_eq!(per_day(0.04, CommaDot), "0");
+    }
+
+    #[test]
+    fn cell_cents_under_a_thousand_whole_to_a_million_then_short() {
+        assert_eq!(cell(isk_amount("291.56"), CommaDot), "291.56");
+        assert_eq!(cell(isk_amount("4.10"), CommaDot), "4.10");
+        assert_eq!(cell(isk_amount("850.00"), CommaDot), "850.00");
+        assert_eq!(cell(isk_amount("526.84"), CommaDot), "526.84");
+        assert_eq!(cell(isk_amount("104.70"), CommaDot), "104.70");
+        assert_eq!(cell(isk_amount("4.10"), DotComma), "4,10");
+        assert_eq!(cell(isk_amount("999.99"), CommaDot), "999.99");
+        assert_eq!(cell(isk_amount("1000"), CommaDot), "1,000");
+        assert_eq!(cell(isk_amount("1000"), DotComma), "1.000");
+        assert_eq!(cell(isk_amount("39,967"), CommaDot), "39,967");
+        assert_eq!(cell(isk_amount("999,999"), CommaDot), "999,999");
+        assert_eq!(cell(isk_amount("1,000,000"), CommaDot), "1M");
+        assert_eq!(cell(isk_amount("39,700,000"), CommaDot), "39.7M");
+        assert_eq!(cell(isk_amount("297,136"), CommaDot), "297,136");
+        assert_eq!(cell(whole_isk(-4_100_000), CommaDot), "-4.1M");
+        assert_eq!(cell(whole_isk(-291_600), CommaDot), "-291,600");
+        assert_eq!(cell(isk_amount("-4.10"), CommaDot), "-4.10");
+    }
+
+    #[test]
+    fn volume_is_whole_grouped_from_a_thousand_and_exact_below() {
+        assert_eq!(volume(m3("0"), CommaDot), "0");
+        assert_eq!(volume(m3("50"), CommaDot), "50");
+        assert_eq!(volume(m3("999.5"), CommaDot), "999.5");
+        assert_eq!(volume(m3("999.5"), DotComma), "999,5");
+        assert_eq!(volume(m3("1000"), CommaDot), "1,000");
+        assert_eq!(volume(m3("27818.10"), CommaDot), "27,818");
+        assert_eq!(volume(m3("27818.50"), CommaDot), "27,819");
+        assert_eq!(volume(m3("27818"), DotComma), "27.818");
     }
 }

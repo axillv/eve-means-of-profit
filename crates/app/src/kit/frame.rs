@@ -24,6 +24,8 @@ pub struct Header<'a> {
     pub age: Option<&'a str>,
     /// Whether the age has passed its saved limit and is drawn in the stale colour.
     pub age_stale: bool,
+    /// What the age label shows while hovered, such as the old files it counts.
+    pub age_hover: Option<&'a str>,
     /// The one action of the page, drawn as an outlined button at the right end.
     pub action: Option<&'a str>,
 }
@@ -72,7 +74,10 @@ pub fn page_header(
                 } else {
                     style.mute
                 };
-                ui.label(RichText::new(age).font(text::BODY.font()).color(color));
+                let label = ui.label(RichText::new(age).font(text::BODY.font()).color(color));
+                if let Some(hover) = header.age_hover {
+                    label.on_hover_text(hover);
+                }
             }
         });
     }
@@ -261,6 +266,7 @@ mod tests {
                     title: "Markets",
                     age: Some("Updated 4 min ago"),
                     age_stale: false,
+                    age_hover: None,
                     action: Some("Update"),
                 },
                 |_| {},

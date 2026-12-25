@@ -344,14 +344,10 @@ pub fn show(
                         .max_rect(table_rect)
                         .layout(Layout::top_down(Align::Min)),
                     |ui| {
-                        Table::new(table_id, &built.columns).no_arrows().show_with(
-                            ui,
-                            &style,
-                            density,
-                            &built.rows,
-                            None,
-                            &mut draw,
-                        );
+                        Table::new(table_id, &built.columns)
+                            .no_arrows()
+                            .fill()
+                            .show_with(ui, &style, density, &built.rows, None, &mut draw);
                     },
                 );
                 drop(draw);
@@ -628,11 +624,11 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             .names
             .get(&book.type_id)
             .cloned()
-            .unwrap_or_else(|| "—".to_owned());
+            .unwrap_or_else(|| fmt::MISSING.to_owned());
         let order_price = buy_style::bid(book);
         let cells = vec![
             Cell::text(name.clone()),
-            lowest_sell.map_or_else(Cell::missing, |price| money_cell(price, sep)),
+            lowest_sell.map_or_else(missing_cell, |price| money_cell(price, sep)),
             money_cell(current.avg_sell, sep),
             Cell::int(i128::from(sold), grouped(sold)),
             money_cell(current.net_per_unit, sep),
@@ -735,57 +731,68 @@ fn columns(hub_label: &str, region_name: &str, source_name: &str) -> Vec<Column>
             id: "item",
             label: "Item".to_owned(),
             kind: ColumnKind::Text,
-            width: 280.0,
+            width: 240.0,
         },
         Column {
             id: "source",
             label: format!("{source_name} sell"),
             kind: ColumnKind::Money,
-            width: 110.0,
+            width: 105.0,
         },
         Column {
             id: "hub",
             label: hub_label.to_owned(),
             kind: ColumnKind::Money,
-            width: 180.0,
+            width: 170.0,
         },
         Column {
             id: "sold",
             label: sold_label,
             kind: ColumnKind::Number,
-            width: 130.0,
+            width: 125.0,
         },
         Column {
             id: "unit",
             label: "Profit/unit".to_owned(),
             kind: ColumnKind::Money,
-            width: 110.0,
+            width: 100.0,
         },
         Column {
             id: "m3",
             label: "ISK/m³".to_owned(),
             kind: ColumnKind::Money,
-            width: 100.0,
+            width: 96.0,
         },
         Column {
             id: "qty",
             label: "Qty".to_owned(),
             kind: ColumnKind::Number,
-            width: 100.0,
+            width: 70.0,
         },
         Column {
             id: "profit",
             label: "Profit".to_owned(),
             kind: ColumnKind::Money,
-            width: 120.0,
+            width: 90.0,
         },
     ]
+}
+
+/// A missing cell, drawn as the Markets dash.
+fn missing_cell() -> Cell {
+    Cell {
+        text: fmt::MISSING.to_owned(),
+        lead: None,
+        note: None,
+        plain: String::new(),
+        key: SortKey::Missing,
+    }
 }
 
 /// A money cell: short text, exact copy text and a sort key in ten-thousandths.
 fn money_cell(amount: Money, sep: Separators) -> Cell {
     Cell {
-        text: fmt::short(amount, sep),
+        text: fmt::cell(amount, sep),
         lead: None,
         note: None,
         plain: amount.to_plain(),
@@ -1750,7 +1757,7 @@ mod tests {
             "All 1",
             "Buy now 1",
             "Buy orders 0",
-            "Flagged 1",
+            "Flagged 0",
         ];
         let rects = header_rects(&harness, &labels);
         let card = harness.state().card_rect;

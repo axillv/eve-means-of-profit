@@ -18,11 +18,13 @@ use crate::kit::notes;
 use crate::kit::presets::{Choice, PresetEvent, Presets, preset_chip};
 use crate::kit::tabs::{Tab, TabClick, object_tabs, view_tabs};
 use crate::status::Notice;
-use crate::theme::{Style, height, space, text};
+use crate::theme::{Style, space};
 
 use super::data::{NOT_SAVED, PageData, PageHub};
 use super::explore_view;
+use super::footer;
 use super::freight;
+use super::freight_chip;
 use super::hub_card::{self, Action, Card, CharacterShare};
 use super::hub_settings::{HubSettings, Outcome};
 use super::hub_update;
@@ -114,6 +116,12 @@ struct Page {
     price_limit_min: i64,
     /// The store revision the saved limits were last read at, `None` before the first read.
     limit_revision: Option<u64>,
+    /// The Freight chip's open menu and its cached amounts.
+    freight_menu: freight_chip::Menu,
+    /// The rows the table footer drew this frame, for the menu's amounts.
+    shown_rows: Vec<footer::Shown>,
+    /// The Restock rows last drawn, for the settings window's Freight preview.
+    preview_rows: Vec<footer::Shown>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -145,6 +153,9 @@ fn page_handle(ctx: &Context) -> Arc<Mutex<Page>> {
         book_limit_min: defaults.book_limit_min,
         price_limit_min: defaults.price_limit_min,
         limit_revision: None,
+        freight_menu: freight_chip::Menu::default(),
+        shown_rows: Vec::new(),
+        preview_rows: Vec::new(),
     };
     let held = Arc::new(Mutex::new(page));
     ctx.data_mut(|data| data.insert_temp(Id::new(PAGE_KEY), Arc::clone(&held)));
@@ -190,7 +201,7 @@ fn initialize_hubs(cx: &mut Shared, page: &mut Page) -> Result<(), ()> {
 /// Draws the header and the hub-list error line before any hub could be read.
 fn draw_init_error(ui: &mut Ui, cx: &mut Shared, page: &mut Page) {
     let style = cx.style;
-    frame::page(ui, |ui| {
+    ui.vertical(|ui| {
         frame::page_header(
             ui,
             &style,
@@ -198,6 +209,7 @@ fn draw_init_error(ui: &mut Ui, cx: &mut Shared, page: &mut Page) {
                 title: "Markets",
                 age: Some("Not updated yet"),
                 age_stale: false,
+                age_hover: None,
                 action: None,
             },
             |_ui| {},
@@ -362,6 +374,7 @@ fn build_inputs(cx: &mut Shared, data: &mut PageData, fees: &FeeSettings) -> Pag
         data,
         &mut cx.store,
         cx.sde.as_ref(),
+        &cx.session,
         from_station,
         to_station,
     );
@@ -451,33 +464,6 @@ fn age_text(cx: &Shared, data: &PageData, book_limit_min: i64, price_limit_min: 
         stale: book_stale || price_stale,
         hover,
     }
-}
-
-/// Shows the age's hover lines over the age label in the page header. The header draws the label
-/// itself, so its place is found from the header's right edge, the action's width and the gap.
-fn show_age_hover(ui: &mut Ui, style: &Style, header: egui::Rect, action: &str, age: &Age) {
-    let Some(hover) = age.hover.as_deref() else {
-        return;
-    };
-    let action_font = egui::TextStyle::Button.resolve(ui.style());
-    let action_width = ui
-        .painter()
-        .layout_no_wrap(action.to_owned(), action_font, style.text)
-        .size()
-        .x
-        + 24.0;
-    let age_galley = ui
-        .painter()
-        .layout_no_wrap(age.words.clone(), text::BODY.font(), style.mute);
-    let right = header.right() - action_width - space::M;
-    let center = egui::pos2(right - age_galley.size().x / 2.0, header.center().y);
-    let rect = egui::Rect::from_center_size(center, age_galley.size());
-    ui.interact(
-        rect,
-        ui.id().with("markets age hover"),
-        egui::Sense::hover(),
-    )
-    .on_hover_text(hover);
 }
 
 /// The first covered character that has a login.
@@ -611,7 +597,7 @@ fn apply_settings_outcome(cx: &mut Shared, page: &mut Page, outcome: Outcome) {
 fn draw(ui: &mut Ui, cx: &mut Shared, page: &mut Page) {
     let style = cx.style;
     let ctx = ui.ctx().clone();
-    frame::page(ui, |ui| {
+    ui.vertical(|ui| {
         let mut route_action = None;
         let mut next_view = None;
         let mut clicked_tab = None;
@@ -630,10 +616,6 @@ fn draw(ui: &mut Ui, cx: &mut Shared, page: &mut Page) {
                 .unwrap_or(hub_names.len()),
             PageHub::Any { .. } => hub_names.len(),
         };
-        let header_rect = egui::Rect::from_min_size(
-            ui.cursor().min,
-            egui::vec2(ui.available_width(), height::PAGE_HEADER),
-        );
         let update_clicked = frame::page_header(
             ui,
             &style,
@@ -641,6 +623,7 @@ fn draw(ui: &mut Ui, cx: &mut Shared, page: &mut Page) {
                 title: "Markets",
                 age: Some(&age.words),
                 age_stale: age.stale,
+                age_hover: age.hover.as_deref(),
                 action: Some(action_label),
             },
             |ui| {
@@ -658,7 +641,6 @@ fn draw(ui: &mut Ui, cx: &mut Shared, page: &mut Page) {
                 clicked_tab = object_tabs(ui, &style, &tabs, selected, Some("Hub"));
             },
         );
-        show_age_hover(ui, &style, header_rect, action_label, &age);
         if update_clicked && !running {
             hub_update::start(cx, &ctx, &page.data);
         }
@@ -708,26 +690,36 @@ fn draw(ui: &mut Ui, cx: &mut Shared, page: &mut Page) {
             }
         }
 
-        let Page {
-            data, inputs, view, ..
-        } = page;
-        draw_table_card(
-            ui,
-            cx,
-            data,
-            inputs,
-            *view,
-            matches!(data.active, PageHub::Saved(_)),
-            &mut next_view,
-        );
-        if let Some(next) = next_view {
-            *view = next;
+        let (current_view, rows) = {
+            let Page {
+                data, inputs, view, ..
+            } = page;
+            ui.add_space(space::M);
+            let current = *view;
+            let rows = draw_table_card(
+                ui,
+                cx,
+                data,
+                inputs,
+                *view,
+                matches!(data.active, PageHub::Saved(_)),
+                &mut next_view,
+            );
+            if let Some(next) = next_view {
+                *view = next;
+            }
+            (current, rows)
+        };
+        let rows = rows.unwrap_or_default();
+        if current_view == View::Restock {
+            page.preview_rows.clone_from(&rows);
         }
+        page.shown_rows = rows;
 
         if let Some(action) = route_action {
             apply_route_action(cx, page, action);
         }
-        let outcome = page.settings.show(ui, cx);
+        let outcome = page.settings.show(ui, cx, &page.preview_rows);
         if outcome != Outcome::None {
             apply_settings_outcome(cx, page, outcome);
         }
@@ -769,6 +761,20 @@ fn draw_saved_setup(ui: &mut Ui, cx: &mut Shared, page: &mut Page, hub: Hub) {
         SellMode::BuyOrders => "Into buy orders",
         SellMode::SellOrder => "List sell orders",
     };
+    let mut hub = hub;
+    let freight_choice = freight::Choice {
+        hauling: hub.hauling,
+        service: hub.service,
+        own_rates: hub.own_rates.clone(),
+    };
+    let freight_view = freight_chip::View {
+        from_station: hub.from_station,
+        to_station: hub.to_station,
+        choice: &freight_choice,
+        freight: &page.inputs.freight,
+        rows: &page.shown_rows,
+    };
+    let mut freight_change = None;
     let action = {
         let card = Card {
             name: &hub.name,
@@ -782,8 +788,17 @@ fn draw_saved_setup(ui: &mut Ui, cx: &mut Shared, page: &mut Page, hub: Hub) {
             buy,
             sell,
         };
-        hub_card::show(ui, &style, &card, &mut budget, &mut cargo)
+        let menu = &mut page.freight_menu;
+        hub_card::show(ui, &style, &card, &mut budget, &mut cargo, &mut |ui| {
+            freight_change = freight_chip::show(ui, cx, menu, &freight_view);
+        })
     };
+    if let Some(choice) = freight_change {
+        hub.hauling = choice.hauling;
+        hub.service = choice.service;
+        hub.own_rates = choice.own_rates;
+        save_hub_change(cx, page, &hub);
+    }
     match action {
         Action::None => {}
         Action::Buy => {
@@ -860,6 +875,10 @@ fn draw_saved_setup(ui: &mut Ui, cx: &mut Shared, page: &mut Page, hub: Hub) {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one setup card: its chips, freight change, presets and route clicks"
+)]
 fn draw_pair_setup(
     ui: &mut Ui,
     cx: &mut Shared,
@@ -890,6 +909,19 @@ fn draw_pair_setup(
     let mut to_pick = None;
     let mut budget_event = PresetEvent::None;
     let mut cargo_event = PresetEvent::None;
+    let mut freight_change = None;
+    let freight_choice = freight::Choice {
+        hauling: page.data.any_hauling,
+        service: page.data.any_service,
+        own_rates: page.data.any_own_rates.clone(),
+    };
+    let freight_view = freight_chip::View {
+        from_station,
+        to_station,
+        choice: &freight_choice,
+        freight: &page.inputs.freight,
+        rows: &page.shown_rows,
+    };
     let save_clicked = setup_card(
         ui,
         &style,
@@ -908,8 +940,15 @@ fn draw_pair_setup(
             }
             budget_event = preset_chip(ui, &style, "Budget", &mut budget);
             cargo_event = preset_chip(ui, &style, "Cargo", &mut cargo);
+            freight_change = freight_chip::show(ui, cx, &mut page.freight_menu, &freight_view);
         },
     );
+    if let Some(choice) = freight_change {
+        page.data.any_hauling = choice.hauling;
+        page.data.any_service = choice.service;
+        page.data.any_own_rates = choice.own_rates;
+        page.data.invalidate();
+    }
     if save_clicked {
         let new_hub = Hub {
             id: 0,
@@ -918,6 +957,9 @@ fn draw_pair_setup(
             to_station,
             cargo: page.inputs.cargo,
             budget: page.inputs.budget,
+            hauling: page.data.any_hauling,
+            service: page.data.any_service,
+            own_rates: page.data.any_own_rates.clone(),
             ..Hub::default()
         };
         page.settings.open(new_hub, &BTreeSet::new(), cx);
@@ -992,13 +1034,14 @@ fn draw_table_card(
     view: View,
     saved: bool,
     next_view: &mut Option<View>,
-) {
+) -> Option<Vec<footer::Shown>> {
     let style = cx.style;
     let ctx = ui.ctx().clone();
     let character_id = character_id(cx, data);
     let mut update_clicked = false;
     let mut open_explore = false;
     let mut tabs = |ui: &mut Ui| draw_view_tabs(ui, &style, saved, view, next_view);
+    let mut shown = None;
     if data.books.is_empty() {
         table_card(
             ui,
@@ -1029,7 +1072,7 @@ fn draw_table_card(
             },
         );
     } else {
-        match view {
+        shown = Some(match view {
             View::Restock => {
                 let restock_inputs = restock_view::Inputs {
                     items: &inputs.items,
@@ -1042,10 +1085,13 @@ fn draw_table_card(
                     freight: &inputs.freight,
                     values: &inputs.values,
                 };
-                restock_view::show(ui, cx, data, &restock_inputs, &mut tabs);
+                restock_view::show(ui, cx, data, &restock_inputs, &mut tabs).shown
             }
             View::Explore => {
-                let hub_label = data.hub_label();
+                let hub_label = match &data.hub {
+                    Some(hub) => hub.name.clone(),
+                    None => inputs.to.clone(),
+                };
                 let explore_inputs = explore_view::Inputs {
                     names: &inputs.names,
                     hub_name: &hub_label,
@@ -1058,9 +1104,9 @@ fn draw_table_card(
                     character_id,
                     left_out: inputs.left_out,
                 };
-                explore_view::show(ui, cx, data, &explore_inputs, &mut tabs);
+                explore_view::show(ui, cx, data, &explore_inputs, &mut tabs).shown
             }
-        }
+        });
     }
     if open_explore {
         *next_view = Some(View::Explore);
@@ -1068,6 +1114,7 @@ fn draw_table_card(
     if update_clicked {
         hub_update::start(cx, &ctx, data);
     }
+    shown
 }
 
 #[cfg(test)]
@@ -2109,6 +2156,162 @@ mod tests {
     }
 
     #[test]
+    fn a_budget_with_no_limit_shows_none_and_its_menu_offers_none() {
+        let hub_env = env();
+        let mut shared_hub = shared(&hub_env);
+        add_hub(&mut shared_hub, "Main", &[TRITANIUM]);
+        let mut hub_harness = harness(shared_hub);
+        assert!(hub_harness.query_by_label("Budget None").is_some());
+        assert!(hub_harness.query_by_label("Budget 0").is_none());
+        hub_harness.get_by_label("Budget None").click();
+        hub_harness.run_steps(2);
+        assert_eq!(
+            hub_harness
+                .query_all_by_label("None")
+                .filter(|node| node.accesskit_node().role() == Role::Button)
+                .count(),
+            1
+        );
+        assert_eq!(
+            hub_harness.query_all_by_label("Main").count(),
+            2,
+            "the hub tab stays named"
+        );
+
+        let pair_env = env();
+        let mut pair_harness = harness(shared(&pair_env));
+        assert!(pair_harness.query_by_label("Budget None").is_some());
+        assert!(pair_harness.query_by_label("Budget 0").is_none());
+        pair_harness.get_by_label("Budget None").click();
+        pair_harness.run_steps(2);
+        assert_eq!(
+            pair_harness
+                .query_all_by_label("None")
+                .filter(|node| node.accesskit_node().role() == Role::Button)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_unsaved_pair_names_its_hub_price_column_after_the_destination() {
+        let env = env();
+        let mut seeded = shared(&env);
+        seed_books(&mut seeded, &[TRITANIUM], NOW);
+        let mut harness = harness(seeded);
+        assert!(harness.query_by_label("Amarr VIII buy orders").is_some());
+        assert!(harness.query_by_label("Not saved buy orders").is_none());
+        assert!(harness.query_by_label("Jita 4-4 sell").is_some());
+
+        harness.get_by_label("Price List").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Amarr VIII list").is_some());
+        assert!(harness.query_by_label("Amarr VIII buy orders").is_none());
+        assert!(harness.query_by_label("Jita 4-4 sell").is_some());
+    }
+
+    fn column_header_rects(harness: &Harness<'_, Bench>, labels: &[&str]) -> Vec<egui::Rect> {
+        labels
+            .iter()
+            .map(|label| {
+                harness
+                    .query_all_by_label(label)
+                    .filter(|node| node.accesskit_node().role() == Role::Label)
+                    .min_by(|left, right| {
+                        left.rect()
+                            .top()
+                            .partial_cmp(&right.rect().top())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .unwrap_or_else(|| panic!("no column header {label}"))
+                    .rect()
+            })
+            .collect()
+    }
+
+    fn assert_columns_fit(harness: &Harness<'_, Bench>, labels: &[&str]) {
+        let rects = column_header_rects(harness, labels);
+        let page = harness.ctx.content_rect();
+        let card_left = page.left();
+        let card_right = page.right();
+        for (label, rect) in labels.iter().zip(&rects) {
+            assert!(
+                rect.left() >= card_left && rect.right() <= card_right,
+                "{label} at {rect:?} lies outside the card {card_left}..{card_right}"
+            );
+            assert!(
+                rect.right() - rect.left() > 10.0,
+                "{label} has no width at {rect:?}"
+            );
+        }
+        for pair in rects.windows(2) {
+            assert!(
+                pair[0].right() <= pair[1].left(),
+                "columns overlap: {:?} and {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        let last = rects.last().expect("at least one column");
+        assert!(
+            last.right() <= card_right && last.right() >= card_right - 24.0,
+            "the last column ends at {} not the card's right padding {card_right}",
+            last.right()
+        );
+    }
+
+    #[test]
+    fn every_column_fits_inside_the_card_at_1280_wide() {
+        let env = env();
+        let mut seeded = shared(&env);
+        seed_books(&mut seeded, &[TRITANIUM], NOW);
+        add_hub(&mut seeded, "Main", &[TRITANIUM]);
+        let mut harness = harness(seeded);
+        assert_columns_fit(
+            &harness,
+            &[
+                "Item",
+                "Listed",
+                "Price",
+                "Sold/day",
+                "Days left",
+                "To buy",
+                "Cost",
+            ],
+        );
+
+        click_button(&mut harness, "Explore");
+        assert_columns_fit(
+            &harness,
+            &[
+                "Item",
+                "Jita 4-4 sell",
+                "Main buy orders",
+                "Sold/day (Domain)",
+                "Profit/unit",
+                "ISK/m³",
+                "Qty",
+                "Profit",
+            ],
+        );
+
+        click_button(&mut harness, "Any pair");
+        assert_columns_fit(
+            &harness,
+            &[
+                "Item",
+                "Jita 4-4 sell",
+                "Amarr VIII buy orders",
+                "Sold/day (Domain)",
+                "Profit/unit",
+                "ISK/m³",
+                "Qty",
+                "Profit",
+            ],
+        );
+    }
+
+    #[test]
     fn the_page_reads_the_saved_age_limits_on_load_and_when_they_change() {
         let env = env();
         let mut shared = shared(&env);
@@ -2143,5 +2346,270 @@ mod tests {
             assert_eq!(page.book_limit_min, 15);
             assert_eq!(page.price_limit_min, 30);
         });
+    }
+
+    fn seed_week_history(shared: &mut Shared, items: &[TypeId]) {
+        let price = Money::parse_isk("5").expect("a price");
+        for &type_id in items {
+            let rows: Vec<_> = (1..=7)
+                .map(|day| {
+                    (
+                        type_id,
+                        mop_market::history::HistoryDay {
+                            day: NOW / 86_400 - day,
+                            average: price,
+                            highest: price,
+                            lowest: price,
+                            volume: 700,
+                            orders: 1,
+                        },
+                    )
+                })
+                .collect();
+            shared.store.add_day_history(FORGE, &rows).expect("history");
+            if FORGE != DOMAIN {
+                shared
+                    .store
+                    .add_day_history(DOMAIN, &rows)
+                    .expect("history");
+            }
+        }
+    }
+
+    #[test]
+    fn the_freight_chip_shows_not_counted_on_a_new_hub_and_its_menu_closes_on_escape() {
+        let env = env();
+        let mut shared = shared(&env);
+        add_hub(&mut shared, "Main", &[]);
+        let mut harness = harness(shared);
+        assert!(harness.query_by_label("Freight Not counted").is_some());
+        let chip = harness.get_by_label("Freight Not counted").rect();
+        assert!(chip.right() <= 1280.0, "{chip:?}");
+        harness.get_by_label("Freight Not counted").click();
+        harness.run_steps(2);
+        for label in ["Self 0", "Own rates –", "Save as service", "Edit services"] {
+            assert!(
+                harness.query_all_by_label(label).next().is_some(),
+                "{label}"
+            );
+        }
+        let edit = harness.get_by_label("Edit services").rect();
+        assert!(edit.right() <= 1280.0, "{edit:?}");
+        harness.key_press(Key::Escape);
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Edit services").is_none());
+        assert!(harness.query_by_label("Freight Not counted").is_some());
+    }
+
+    #[test]
+    fn picking_a_service_changes_rows_and_footer_and_survives_a_restart() {
+        let env = env();
+        let mut seeded = shared(&env);
+        seed_books(&mut seeded, &[TRITANIUM], NOW);
+        seed_week_history(&mut seeded, &[TRITANIUM]);
+        let hub = add_hub(&mut seeded, "Main", &[TRITANIUM]);
+        let route = seeded
+            .store
+            .add_route(JITA_SYSTEM, AMARR_SYSTEM)
+            .expect("route");
+        let service = seeded
+            .store
+            .add_service(
+                route,
+                "Alliance courier",
+                &mop_core::freight::RateCard {
+                    per_m3: Some(Money::parse_isk("300").expect("a rate")),
+                    ..mop_core::freight::RateCard::default()
+                },
+                mop_sde::RouteKind::Shortest,
+                None,
+            )
+            .expect("service");
+        let _pushx = seeded
+            .store
+            .add_service(
+                route,
+                "PushX",
+                &mop_core::freight::RateCard {
+                    per_m3: Some(Money::parse_isk("600").expect("a rate")),
+                    ..mop_core::freight::RateCard::default()
+                },
+                mop_sde::RouteKind::Shortest,
+                None,
+            )
+            .expect("service");
+        let mut first = harness(seeded);
+        with_page(&first.ctx, |page| {
+            assert_eq!(page.shown_rows.len(), 1);
+            assert_eq!(page.shown_rows[0].units, 4_900);
+            assert_eq!(page.inputs.freight, freight::Freight::NotCounted);
+        });
+        first.get_by_label("Freight Not counted").click();
+        first.run_steps(2);
+        assert!(first.query_by_label("Alliance courier 14,700").is_some());
+        assert!(first.query_by_label("PushX 29,400").is_some());
+        first.get_by_label("Alliance courier").click();
+        first.run_steps(2);
+        assert!(first.query_by_label("Freight Alliance courier").is_some());
+        with_page(&first.ctx, |page| {
+            assert_eq!(
+                page.inputs.freight,
+                freight::Freight::Card {
+                    name: "Alliance courier".to_owned(),
+                    card: mop_core::freight::RateCard {
+                        per_m3: Some(Money::parse_isk("300").expect("a rate")),
+                        ..mop_core::freight::RateCard::default()
+                    },
+                    jumps: 0,
+                }
+            );
+            let sep = crate::kit::fmt::Separators::CommaDot;
+            let totals = footer::totals(&page.shown_rows, sep, &page.inputs.freight);
+            assert_eq!(totals.volume, "49 m³");
+            assert_eq!(totals.freight, "14,700");
+        });
+        let stored = first.state_mut().shared.store.hub(hub).expect("the hub");
+        assert_eq!(stored.hauling, mop_store::hubs::Hauling::Service);
+        assert_eq!(stored.service, Some(service));
+        first.get_by_label("PushX").click();
+        first.run_steps(2);
+        assert!(first.query_by_label("Freight PushX").is_some());
+        first.key_press(Key::Escape);
+        first.run_steps(2);
+        drop(first);
+
+        let restarted = harness(shared(&env));
+        assert!(restarted.query_by_label("Freight PushX").is_some());
+        with_page(&restarted.ctx, |page| {
+            assert_eq!(page.shown_rows.len(), 1);
+            assert_eq!(page.shown_rows[0].units, 4_900);
+            let sep = crate::kit::fmt::Separators::CommaDot;
+            let totals = footer::totals(&page.shown_rows, sep, &page.inputs.freight);
+            assert_eq!(totals.freight, "29,400");
+        });
+    }
+
+    #[test]
+    fn own_rates_typed_on_an_unsaved_pair_save_self_and_bad_rates_change_nothing() {
+        let env = env();
+        let mut shared = shared(&env);
+        seed_books(&mut shared, &[TRITANIUM], NOW);
+        seed_week_history(&mut shared, &[TRITANIUM]);
+        let mut harness = harness(shared);
+        with_page(&harness.ctx, |page| {
+            assert!(!page.shown_rows.is_empty());
+            assert_eq!(page.data.any_hauling, mop_store::hubs::Hauling::NotCounted);
+        });
+        let chip = harness.get_by_label("Freight Not counted").rect();
+        assert!(chip.right() <= 1280.0, "{chip:?}");
+        harness.get_by_label("Freight Not counted").click();
+        harness.run_steps(2);
+        harness.get_by_label("Own rates").click();
+        harness.run_steps(2);
+        type_into(&mut harness, "Rate", 0, "10");
+        harness.key_press(Key::Enter);
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Freight Own rates").is_some());
+        with_page(&harness.ctx, |page| {
+            assert_eq!(page.data.any_hauling, mop_store::hubs::Hauling::OwnRates);
+            assert_eq!(
+                page.data.any_own_rates.per_m3,
+                Some(Money::parse_isk("10").expect("a rate"))
+            );
+            assert_eq!(page.data.any_own_rates.per_jump, None);
+            assert!(!page.shown_rows.is_empty());
+        });
+        type_into(&mut harness, "Rate", 0, "oops");
+        harness.key_press(Key::Enter);
+        harness.run_steps(2);
+        with_page(&harness.ctx, |page| {
+            assert_eq!(
+                page.data.any_own_rates.per_m3,
+                Some(Money::parse_isk("10").expect("a rate"))
+            );
+            assert_eq!(page.data.any_hauling, mop_store::hubs::Hauling::OwnRates);
+        });
+        harness.get_by_label("Self").click();
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Freight Self").is_some());
+        with_page(&harness.ctx, |page| {
+            assert_eq!(page.data.any_hauling, mop_store::hubs::Hauling::Myself);
+            let sep = crate::kit::fmt::Separators::CommaDot;
+            let totals = footer::totals(&page.shown_rows, sep, &page.inputs.freight);
+            assert_eq!(totals.freight, "0");
+        });
+        harness.key_press(Key::Escape);
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Edit services").is_none());
+    }
+
+    #[test]
+    fn the_settings_freight_card_previews_the_to_buy_list_and_follows_typed_rates() {
+        let env = env();
+        let mut shared = shared(&env);
+        seed_books(&mut shared, &[TRITANIUM], NOW);
+        seed_week_history(&mut shared, &[TRITANIUM]);
+        let hub = add_hub(&mut shared, "Main", &[TRITANIUM]);
+        let mut stored = shared.store.hub(hub).expect("the hub");
+        stored.hauling = mop_store::hubs::Hauling::OwnRates;
+        stored.own_rates = mop_core::freight::RateCard {
+            per_m3: Some(Money::parse_isk("300").expect("a rate")),
+            ..mop_core::freight::RateCard::default()
+        };
+        shared.store.save_hub(&stored).expect("the hub saves");
+        let mut harness = harness(shared);
+        click_button(&mut harness, "Hub settings");
+        harness.run_steps(2);
+        assert_eq!(harness.query_all_by_label("49 m³").count(), 2);
+        assert_eq!(harness.query_all_by_label("14,700").count(), 2);
+        type_into(&mut harness, "Rate", 0, "600");
+        harness.run_steps(2);
+        assert_eq!(harness.query_all_by_label("29,400").count(), 1);
+        assert_eq!(harness.query_all_by_label("14,700").count(), 1);
+    }
+
+    #[test]
+    fn the_freight_menu_saves_own_rates_as_a_service_and_closes_outside() {
+        let env = env();
+        let mut shared = shared(&env);
+        let hub = add_hub(&mut shared, "Main", &[TRITANIUM]);
+        let mut harness = harness(shared);
+        harness.get_by_label("Freight Not counted").click();
+        harness.run_steps(2);
+        harness.get_by_label("Own rates").click();
+        harness.run_steps(2);
+        type_into(&mut harness, "Rate", 0, "300");
+        harness.key_press(Key::Enter);
+        harness.run_steps(2);
+        harness.get_by_label("Save as service").click();
+        harness.run_steps(2);
+        type_into(&mut harness, "Service name", 0, "My Haul");
+        click_button(&mut harness, "Save service");
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Freight My Haul").is_some());
+        let state = harness.state_mut();
+        let routes = state.shared.store.routes().expect("routes");
+        assert_eq!(routes.len(), 1);
+        let services = state.shared.store.services(routes[0].id).expect("services");
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].name, "My Haul");
+        assert_eq!(
+            services[0].card.per_m3,
+            Some(Money::parse_isk("300").expect("a rate"))
+        );
+        let stored = state.shared.store.hub(hub).expect("the hub");
+        assert_eq!(stored.hauling, mop_store::hubs::Hauling::Service);
+        assert_eq!(stored.service, Some(services[0].id));
+        let outside = egui::pos2(700.0, 600.0);
+        for pressed in [true, false] {
+            harness.input_mut().events.push(egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::default(),
+            });
+        }
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Edit services").is_none());
     }
 }

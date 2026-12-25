@@ -2,9 +2,13 @@
 //! once when the page data loads.
 
 use mop_core::freight::RateCard;
+use mop_esi::places::FIRST_STRUCTURE_ID;
 use mop_sde::{RouteKind, Sde};
+use mop_store::ServiceRow;
 use mop_store::Store;
 use mop_store::hubs::Hauling;
+
+use crate::session::Session;
 
 use super::data::{PageData, PageHub};
 
@@ -81,6 +85,7 @@ pub fn for_page(
     data: &mut PageData,
     store: &mut Store,
     sde: Option<&Sde>,
+    session: &Session,
     from_station: i64,
     to_station: i64,
 ) -> Freight {
@@ -105,7 +110,7 @@ pub fn for_page(
             None => (Choice::default(), false),
         },
     };
-    let outcome = resolve(store, sde, from_station, to_station, &choice);
+    let outcome = resolve(store, sde, session, from_station, to_station, &choice);
     if any && outcome.missing_service {
         data.any_hauling = Hauling::NotCounted;
     }
@@ -116,6 +121,7 @@ pub fn for_page(
 pub fn resolve(
     store: &mut Store,
     sde: Option<&Sde>,
+    session: &Session,
     from_station: i64,
     to_station: i64,
     choice: &Choice,
@@ -130,17 +136,69 @@ pub fn resolve(
             missing_service: false,
         },
         Hauling::OwnRates => Outcome {
-            freight: own_rates(sde, from_station, to_station, &choice.own_rates),
+            freight: own_rates(sde, session, from_station, to_station, &choice.own_rates),
             missing_service: false,
         },
-        Hauling::Service => resolve_service(store, sde, from_station, to_station, choice.service),
+        Hauling::Service => resolve_service(
+            store,
+            sde,
+            session,
+            from_station,
+            to_station,
+            choice.service,
+        ),
+    }
+}
+
+/// The solar system a place sits in: a station's from the game data, or a player structure's
+/// from the session's structure entries. `None` when the place is not known.
+pub fn place_system(id: i64, sde: Option<&Sde>, session: &Session) -> Option<u32> {
+    if id >= FIRST_STRUCTURE_ID {
+        session
+            .structures()
+            .get(&id)
+            .and_then(|entry| entry.system_id)
+    } else {
+        sde?.station(id)
+            .ok()
+            .flatten()
+            .map(|station| station.system_id)
     }
 }
 
 /// A card of the hub's own rates; its jumps are the shortest route's, when it charges per jump.
-fn own_rates(sde: Option<&Sde>, from_station: i64, to_station: i64, card: &RateCard) -> Freight {
+fn own_rates(
+    sde: Option<&Sde>,
+    session: &Session,
+    from_station: i64,
+    to_station: i64,
+    card: &RateCard,
+) -> Freight {
+    if card.per_jump.is_none() {
+        return Freight::Card {
+            name: "Own rates".to_owned(),
+            card: card.clone(),
+            jumps: 0,
+        };
+    }
+    let from_system = place_system(from_station, sde, session);
+    let to_system = place_system(to_station, sde, session);
+    own_rates_at(sde, from_system, to_system, card)
+}
+
+/// A card of own rates between two systems, when they are known. A card that charges nothing
+/// per jump needs no systems.
+pub fn own_rates_at(
+    sde: Option<&Sde>,
+    from_system: Option<u32>,
+    to_system: Option<u32>,
+    card: &RateCard,
+) -> Freight {
     let jumps = if card.per_jump.is_some() {
-        match route_jumps(sde, from_station, to_station, RouteKind::Shortest) {
+        let (Some(from_system), Some(to_system)) = (from_system, to_system) else {
+            return Freight::Unknown("A place is not in a known solar system.".to_owned());
+        };
+        match jumps_between(sde, from_system, to_system, RouteKind::Shortest) {
             Ok(Some(jumps)) => jumps,
             Ok(None) => {
                 return Freight::Unknown(
@@ -164,6 +222,7 @@ fn own_rates(sde: Option<&Sde>, from_station: i64, to_station: i64, card: &RateC
 fn resolve_service(
     store: &mut Store,
     sde: Option<&Sde>,
+    session: &Session,
     from_station: i64,
     to_station: i64,
     service_id: Option<i64>,
@@ -174,7 +233,7 @@ fn resolve_service(
             missing_service: true,
         };
     };
-    match service_freight(store, sde, from_station, to_station, service_id) {
+    match service_freight(store, sde, session, from_station, to_station, service_id) {
         Ok(Some(freight)) => Outcome {
             freight,
             missing_service: false,
@@ -194,11 +253,12 @@ fn resolve_service(
 fn service_freight(
     store: &mut Store,
     sde: Option<&Sde>,
+    session: &Session,
     from_station: i64,
     to_station: i64,
     service_id: i64,
 ) -> Result<Option<Freight>, String> {
-    let (from_system, to_system) = station_systems(sde, from_station, to_station)?;
+    let (from_system, to_system) = station_systems(sde, session, from_station, to_station)?;
     let routes = store
         .routes()
         .map_err(|error| format!("Could not read the freight routes: {error}"))?;
@@ -217,53 +277,122 @@ fn service_freight(
     else {
         return Ok(None);
     };
+    Ok(Some(service_freight_for(
+        sde,
+        route.from_system,
+        route.to_system,
+        &service,
+    )))
+}
+
+/// A saved service's freight on its route, or why it cannot be worked out.
+pub fn service_freight_for(
+    sde: Option<&Sde>,
+    from_system: u32,
+    to_system: u32,
+    service: &ServiceRow,
+) -> Freight {
     let jumps = if service.card.per_jump.is_some() {
         match service.jumps_override {
             Some(jumps) => jumps,
-            None => {
-                let Some(sde) = sde else {
-                    return Err(
-                        "The game data is not loaded, so the route's jumps are not known."
+            None => match jumps_between(sde, from_system, to_system, service.route_kind) {
+                Ok(Some(jumps)) => jumps,
+                Ok(None) => {
+                    return Freight::Unknown(
+                        "No gate route of the service's kind is known between these systems."
                             .to_owned(),
                     );
-                };
-                let map = sde
-                    .star_map()
-                    .map_err(|error| format!("Could not read the map: {error}"))?;
-                match map
-                    .jumps(route.from_system, route.to_system, service.route_kind)
-                    .map_err(|error| error.to_string())?
-                {
-                    Some(jumps) => jumps,
-                    None => {
-                        return Err(
-                            "No gate route of the service's kind is known between these systems."
-                                .to_owned(),
-                        );
-                    }
                 }
-            }
+                Err(reason) => return Freight::Unknown(reason),
+            },
         }
     } else {
         0
     };
-    Ok(Some(Freight::Card {
-        name: service.name,
-        card: service.card,
+    Freight::Card {
+        name: service.name.clone(),
+        card: service.card.clone(),
         jumps,
-    }))
+    }
 }
 
-/// The jumps of a route of `kind` between two stations.
-fn route_jumps(
+/// The services saved for a route between two systems, with the freight each would charge.
+pub fn route_services(
+    store: &mut Store,
     sde: Option<&Sde>,
+    from_system: Option<u32>,
+    to_system: Option<u32>,
+) -> Result<Vec<(ServiceRow, Freight)>, String> {
+    let (Some(from_system), Some(to_system)) = (from_system, to_system) else {
+        return Ok(Vec::new());
+    };
+    let routes = store
+        .routes()
+        .map_err(|error| format!("Could not read the freight routes: {error}"))?;
+    let Some(route) = routes
+        .into_iter()
+        .find(|route| route.from_system == from_system && route.to_system == to_system)
+    else {
+        return Ok(Vec::new());
+    };
+    let services = store
+        .services(route.id)
+        .map_err(|error| format!("Could not read the freight services: {error}"))?;
+    Ok(services
+        .into_iter()
+        .map(|service| {
+            let freight = service_freight_for(sde, route.from_system, route.to_system, &service);
+            (service, freight)
+        })
+        .collect())
+}
+
+/// Saves a service for the route between two places, adding the route when it does not exist.
+pub fn save_service(
+    store: &mut Store,
+    sde: Option<&Sde>,
+    session: &Session,
     from_station: i64,
     to_station: i64,
+    name: &str,
+    card: &RateCard,
+) -> Result<i64, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Give the service a name.".to_owned());
+    }
+    let (Some(from_system), Some(to_system)) = (
+        place_system(from_station, sde, session),
+        place_system(to_station, sde, session),
+    ) else {
+        return Err("From and To must both be in a known system.".to_owned());
+    };
+    let routes = store
+        .routes()
+        .map_err(|error| format!("Could not save the service: {error}"))?;
+    let route_id = match routes
+        .into_iter()
+        .find(|route| route.from_system == from_system && route.to_system == to_system)
+    {
+        Some(route) => route.id,
+        None => store
+            .add_route(from_system, to_system)
+            .map_err(|error| format!("Could not save the service: {error}"))?,
+    };
+    store
+        .add_service(route_id, name, card, RouteKind::Shortest, None)
+        .map_err(|error| format!("Could not save the service: {error}"))
+}
+
+/// The jumps of a route of `kind` between two systems.
+fn jumps_between(
+    sde: Option<&Sde>,
+    from_system: u32,
+    to_system: u32,
     kind: RouteKind,
 ) -> Result<Option<u32>, String> {
-    let (from_system, to_system) = station_systems(sde, from_station, to_station)?;
     let Some(sde) = sde else {
-        return Err("The game data is not loaded, so the route is not known.".to_owned());
+        return Err("The game data is not loaded, so the route's jumps are not known.".to_owned());
     };
     let map = sde
         .star_map()
@@ -272,33 +401,28 @@ fn route_jumps(
         .map_err(|error| error.to_string())
 }
 
-/// The solar systems of two stations.
+/// The solar systems of two places, from the game data or the session's structures.
 fn station_systems(
     sde: Option<&Sde>,
+    session: &Session,
     from_station: i64,
     to_station: i64,
 ) -> Result<(u32, u32), String> {
-    let Some(sde) = sde else {
-        return Err("The game data is not loaded, so the route is not known.".to_owned());
-    };
-    let from = station_system(sde, from_station)?;
-    let to = station_system(sde, to_station)?;
+    let from = place_system(from_station, sde, session).ok_or_else(|| {
+        if sde.is_none() && from_station < FIRST_STRUCTURE_ID {
+            "The game data is not loaded, so the route is not known.".to_owned()
+        } else {
+            format!("Place {from_station} is not in a known solar system.")
+        }
+    })?;
+    let to = place_system(to_station, sde, session).ok_or_else(|| {
+        if sde.is_none() && to_station < FIRST_STRUCTURE_ID {
+            "The game data is not loaded, so the route is not known.".to_owned()
+        } else {
+            format!("Place {to_station} is not in a known solar system.")
+        }
+    })?;
     Ok((from, to))
-}
-
-/// The solar system a station sits in, when the game data knows both.
-fn station_system(sde: &Sde, station_id: i64) -> Result<u32, String> {
-    let Some(station) = sde
-        .station(station_id)
-        .map_err(|error| format!("Could not read station {station_id}: {error}"))?
-    else {
-        return Err(format!("Station {station_id} is not in the game data."));
-    };
-    let system = sde
-        .system(station.system_id)
-        .map_err(|error| format!("Could not read system {}: {error}", station.system_id))?
-        .ok_or_else(|| format!("System {} is not in the game data.", station.system_id))?;
-    Ok(system.id)
 }
 
 #[cfg(test)]
@@ -312,7 +436,32 @@ mod tests {
     use super::*;
     use mop_core::freight::RateCard;
     use mop_core::money::{Money, Rate};
+    use mop_esi::places::{StructureEntry, StructureNames};
     use mop_store::hubs::{Hauling, Hub};
+
+    use crate::session::NoEve;
+
+    fn no_session() -> Session {
+        Session::new(Box::new(NoEve))
+    }
+
+    fn session_with(structures: &[(i64, u32)]) -> Session {
+        let mut session = no_session();
+        let mut names = StructureNames::new();
+        for &(id, system_id) in structures {
+            names.insert(
+                id,
+                StructureEntry {
+                    name: Some("Keepstar".to_owned()),
+                    system_id: Some(system_id),
+                    refused: false,
+                    checked_at: 0,
+                },
+            );
+        }
+        session.set_structures(names);
+        session
+    }
 
     const NOW: i64 = 1_800_000_000;
     const JITA_SYSTEM: u32 = 30_000_142;
@@ -385,7 +534,7 @@ mod tests {
             service: None,
             own_rates: card.clone(),
         };
-        let outcome = resolve(&mut store, None, MISSING, MISSING, &choice);
+        let outcome = resolve(&mut store, None, &no_session(), MISSING, MISSING, &choice);
         assert_eq!(
             outcome.freight,
             Freight::Card {
@@ -418,7 +567,14 @@ mod tests {
             own_rates: card.clone(),
         };
         // Jita to Kiainti on the fixture's map is 11 jumps on the shortest route.
-        let outcome = resolve(&mut store, Some(&sde), JITA, KIAINTI, &choice);
+        let outcome = resolve(
+            &mut store,
+            Some(&sde),
+            &no_session(),
+            JITA,
+            KIAINTI,
+            &choice,
+        );
         assert_eq!(
             outcome.freight,
             Freight::Card {
@@ -427,9 +583,16 @@ mod tests {
                 jumps: 11,
             }
         );
-        let missing = resolve(&mut store, Some(&sde), JITA, MISSING, &choice);
+        let missing = resolve(
+            &mut store,
+            Some(&sde),
+            &no_session(),
+            JITA,
+            MISSING,
+            &choice,
+        );
         assert!(matches!(missing.freight, Freight::Unknown(_)));
-        let no_sde = resolve(&mut store, None, JITA, KIAINTI, &choice);
+        let no_sde = resolve(&mut store, None, &no_session(), JITA, KIAINTI, &choice);
         assert!(matches!(no_sde.freight, Freight::Unknown(_)));
     }
 
@@ -456,6 +619,7 @@ mod tests {
             resolve(
                 &mut store,
                 Some(&sde),
+                &no_session(),
                 JITA,
                 KIAINTI,
                 &service_choice(shortest)
@@ -468,7 +632,15 @@ mod tests {
             }
         );
         assert_eq!(
-            resolve(&mut store, Some(&sde), JITA, KIAINTI, &service_choice(high)).freight,
+            resolve(
+                &mut store,
+                Some(&sde),
+                &no_session(),
+                JITA,
+                KIAINTI,
+                &service_choice(high)
+            )
+            .freight,
             Freight::Card {
                 name: "High sec".to_owned(),
                 card: card.clone(),
@@ -479,6 +651,7 @@ mod tests {
             resolve(
                 &mut store,
                 Some(&sde),
+                &no_session(),
                 JITA,
                 KIAINTI,
                 &service_choice(fixed)
@@ -507,7 +680,15 @@ mod tests {
             .expect("service");
         // The card has no jump price, so the missing gate route is never looked up.
         assert_eq!(
-            resolve(&mut store, Some(&sde), JITA, OBE, &service_choice(plain)).freight,
+            resolve(
+                &mut store,
+                Some(&sde),
+                &no_session(),
+                JITA,
+                OBE,
+                &service_choice(plain)
+            )
+            .freight,
             Freight::Card {
                 name: "No jump".to_owned(),
                 card: no_jump,
@@ -521,13 +702,27 @@ mod tests {
         let jump = store
             .add_service(route, "Jump", &jump_card, RouteKind::HighSecOnly, None)
             .expect("service");
-        let outcome = resolve(&mut store, Some(&sde), JITA, OBE, &service_choice(jump));
+        let outcome = resolve(
+            &mut store,
+            Some(&sde),
+            &no_session(),
+            JITA,
+            OBE,
+            &service_choice(jump),
+        );
         assert!(
             matches!(outcome.freight, Freight::Unknown(ref reason) if !reason.is_empty()),
             "{:?}",
             outcome.freight
         );
-        let no_sde = resolve(&mut store, None, JITA, OBE, &service_choice(jump));
+        let no_sde = resolve(
+            &mut store,
+            None,
+            &no_session(),
+            JITA,
+            OBE,
+            &service_choice(jump),
+        );
         assert!(matches!(no_sde.freight, Freight::Unknown(_)));
     }
 
@@ -561,6 +756,7 @@ mod tests {
         let outcome = resolve(
             &mut store,
             Some(&sde),
+            &no_session(),
             JITA,
             PERIMETER,
             &service_choice(service_a),
@@ -573,7 +769,7 @@ mod tests {
             service: None,
             own_rates: RateCard::default(),
         };
-        let outcome = resolve(&mut store, Some(&sde), JITA, KIAINTI, &blank);
+        let outcome = resolve(&mut store, Some(&sde), &no_session(), JITA, KIAINTI, &blank);
         assert_eq!(outcome.freight, Freight::NotCounted);
         assert!(outcome.missing_service);
 
@@ -581,6 +777,7 @@ mod tests {
         let outcome = resolve(
             &mut store,
             Some(&sde),
+            &no_session(),
             KIAINTI,
             PERIMETER,
             &service_choice(service_a),
@@ -588,7 +785,14 @@ mod tests {
         assert_eq!(outcome.freight, Freight::NotCounted);
         assert!(outcome.missing_service);
 
-        let unreadable = resolve(&mut store, None, JITA, KIAINTI, &service_choice(service_a));
+        let unreadable = resolve(
+            &mut store,
+            None,
+            &no_session(),
+            JITA,
+            KIAINTI,
+            &service_choice(service_a),
+        );
         assert!(matches!(unreadable.freight, Freight::Unknown(_)));
     }
 
@@ -608,14 +812,28 @@ mod tests {
         assert_eq!(data.any_hauling, Hauling::NotCounted);
         data.select_pair(JITA, KIAINTI);
         assert_eq!(
-            for_page(&mut data, &mut store, Some(&sde), JITA, KIAINTI),
+            for_page(
+                &mut data,
+                &mut store,
+                Some(&sde),
+                &no_session(),
+                JITA,
+                KIAINTI
+            ),
             Freight::NotCounted
         );
 
         data.any_hauling = Hauling::Service;
         data.any_service = Some(service);
         assert_eq!(
-            for_page(&mut data, &mut store, Some(&sde), JITA, KIAINTI),
+            for_page(
+                &mut data,
+                &mut store,
+                Some(&sde),
+                &no_session(),
+                JITA,
+                KIAINTI
+            ),
             Freight::Card {
                 name: "Alliance".to_owned(),
                 card: service_card.clone(),
@@ -627,7 +845,14 @@ mod tests {
         // A newly picked pair on another route drops the service choice to not counted.
         data.select_pair(JITA, PERIMETER);
         assert_eq!(
-            for_page(&mut data, &mut store, Some(&sde), JITA, PERIMETER),
+            for_page(
+                &mut data,
+                &mut store,
+                Some(&sde),
+                &no_session(),
+                JITA,
+                PERIMETER
+            ),
             Freight::NotCounted
         );
         assert_eq!(data.any_hauling, Hauling::NotCounted);
@@ -641,7 +866,14 @@ mod tests {
         data.any_own_rates = own.clone();
         data.select_pair(JITA, KIAINTI);
         assert_eq!(
-            for_page(&mut data, &mut store, Some(&sde), JITA, KIAINTI),
+            for_page(
+                &mut data,
+                &mut store,
+                Some(&sde),
+                &no_session(),
+                JITA,
+                KIAINTI
+            ),
             Freight::Card {
                 name: "Own rates".to_owned(),
                 card: own,
@@ -675,12 +907,130 @@ mod tests {
         });
         // The hub's own systems, from its stations, are Jita and Perimeter.
         assert_eq!(
-            for_page(&mut data, &mut store, Some(&sde), JITA, PERIMETER),
+            for_page(
+                &mut data,
+                &mut store,
+                Some(&sde),
+                &no_session(),
+                JITA,
+                PERIMETER
+            ),
             Freight::NotCounted
         );
         assert_eq!(
             data.hub.as_ref().map(|hub| hub.hauling),
             Some(Hauling::Service)
         );
+    }
+
+    const KEEPSTAR: i64 = 1_028_858_195_912;
+
+    fn structure_hub(hauling: Hauling, service: Option<i64>, own_rates: RateCard) -> PageData {
+        let mut data = PageData::default();
+        data.select_saved(1);
+        data.hub = Some(Hub {
+            id: 1,
+            from_station: JITA,
+            to_station: KEEPSTAR,
+            hauling,
+            service,
+            own_rates,
+            ..Hub::default()
+        });
+        data
+    }
+
+    #[test]
+    fn a_keepstar_hub_counts_a_service_on_its_route() {
+        let (dir, sde) = stations();
+        let mut store = store(&dir);
+        let route = store.add_route(JITA_SYSTEM, KIAINTI_SYSTEM).expect("route");
+        let card = RateCard {
+            per_m3: Some(isk("300.00")),
+            ..RateCard::default()
+        };
+        let service = store
+            .add_service(route, "Alliance courier", &card, RouteKind::Shortest, None)
+            .expect("service");
+        let mut data = structure_hub(Hauling::Service, Some(service), RateCard::default());
+        let session = session_with(&[(KEEPSTAR, KIAINTI_SYSTEM)]);
+        assert_eq!(
+            for_page(&mut data, &mut store, Some(&sde), &session, JITA, KEEPSTAR),
+            Freight::Card {
+                name: "Alliance courier".to_owned(),
+                card,
+                jumps: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn a_keepstar_hub_counts_its_own_rates_and_their_jumps() {
+        let (dir, sde) = stations();
+        let mut store = store(&dir);
+        let card = RateCard {
+            per_m3: Some(isk("300.00")),
+            per_jump: Some(isk("50,000.00")),
+            ..RateCard::default()
+        };
+        let mut data = structure_hub(Hauling::OwnRates, None, card.clone());
+        let session = session_with(&[(KEEPSTAR, KIAINTI_SYSTEM)]);
+        // Jita to the Keepstar in Kiainti is 11 jumps on the shortest route.
+        assert_eq!(
+            for_page(&mut data, &mut store, Some(&sde), &session, JITA, KEEPSTAR),
+            Freight::Card {
+                name: "Own rates".to_owned(),
+                card,
+                jumps: 11,
+            }
+        );
+    }
+
+    #[test]
+    fn an_unknown_structure_still_counts_own_rates_without_a_jump_price_but_not_a_service() {
+        let (dir, sde) = stations();
+        let mut store = store(&dir);
+        let card = RateCard {
+            per_m3: Some(isk("300.00")),
+            ..RateCard::default()
+        };
+        let session = session_with(&[]);
+        let mut own = structure_hub(Hauling::OwnRates, None, card.clone());
+        assert_eq!(
+            for_page(&mut own, &mut store, Some(&sde), &session, JITA, KEEPSTAR),
+            Freight::Card {
+                name: "Own rates".to_owned(),
+                card: card.clone(),
+                jumps: 0,
+            }
+        );
+        let mut jump = structure_hub(
+            Hauling::OwnRates,
+            None,
+            RateCard {
+                per_jump: Some(isk("50,000.00")),
+                ..card.clone()
+            },
+        );
+        assert!(matches!(
+            for_page(&mut jump, &mut store, Some(&sde), &session, JITA, KEEPSTAR),
+            Freight::Unknown(_)
+        ));
+        let route = store.add_route(JITA_SYSTEM, KIAINTI_SYSTEM).expect("route");
+        let service = store
+            .add_service(route, "Alliance courier", &card, RouteKind::Shortest, None)
+            .expect("service");
+        let mut served = structure_hub(Hauling::Service, Some(service), RateCard::default());
+        assert!(matches!(
+            for_page(
+                &mut served,
+                &mut store,
+                Some(&sde),
+                &session,
+                JITA,
+                KEEPSTAR
+            ),
+            Freight::Unknown(_)
+        ));
     }
 }

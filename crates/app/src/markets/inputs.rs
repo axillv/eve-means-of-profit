@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mop_core::fees::{BrokerFee, FeeError, instant_sell, sell_order};
+use mop_core::fees::{BrokerFee, FeeError, instant_sell, sell_order_per_unit};
 use mop_core::freight::unit_charge;
 use mop_core::industry::TypeId;
 use mop_core::money::{Money, Rate};
@@ -30,15 +30,13 @@ const TEN_THOUSANDTHS_PER_M3: i64 = 10_000;
 const PPM: i128 = 1_000_000;
 /// The largest part of a million below one whole ppm, for rounding a rate product up.
 const PPM_ROUND_UP: i128 = 999_999;
-/// Days in a week, which turns a week's units sold into a day's.
-const DAYS_PER_WEEK: u64 = 7;
 
 /// Owned values worked out from one load of the page data.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PageInputs {
     /// One per stock type with a book and a known cost, by type id.
     ///
-    /// `RestockItem::your_sold_a_day` is `None` when the wallets were not read and `Some(0)`
+    /// `RestockItem::your_sold_a_week` is `None` when the wallets were not read and `Some(0)`
     /// when they were read with no sale of the item. `restock` treats both as no rate and gives
     /// `DaysLeft::NoSalesYet` for both unless nothing is listed, which is `SoldOut`; `Some(0)` is
     /// the read, no-sales-yet case.
@@ -217,26 +215,25 @@ fn stock_items(
         if unknown {
             unknown_profit.insert(type_id);
         }
-        let region_sold_a_day = data
+        let region_sold_a_week = data
             .details
             .get(&type_id)
-            .and_then(|detail| detail.sold_a_week)
-            .and_then(|week| week.checked_div(DAYS_PER_WEEK));
-        let your_sold_a_day = if data.sales.sales.is_some() {
-            let units = data
-                .sales
-                .items
-                .get(&type_id)
-                .map_or(0, |sales| sales.units);
-            units.checked_div(DAYS_PER_WEEK)
+            .and_then(|detail| detail.sold_a_week);
+        let your_sold_a_week = if data.sales.sales.is_some() {
+            Some(
+                data.sales
+                    .items
+                    .get(&type_id)
+                    .map_or(0, |sales| sales.units),
+            )
         } else {
             None
         };
         items.push(RestockItem {
             type_id,
             listed,
-            region_sold_a_day,
-            your_sold_a_day,
+            region_sold_a_week,
+            your_sold_a_week,
             unit_cost,
             unit_profit,
             unit_volume: book.unit_volume,
@@ -338,7 +335,7 @@ fn profit(
             let Some(price) = book.best_ask.and_then(one_step_under) else {
                 return Ok(None);
             };
-            sell_order(price, broker, tax)?.net
+            sell_order_per_unit(price, broker, tax)?.net
         }
     };
     net.checked_sub(unit_cost)
@@ -434,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn stock_without_a_book_is_left_out_and_rates_are_whole_days() {
+    fn stock_without_a_book_is_left_out_and_rates_are_whole_weeks() {
         let mut data = PageData::default();
         data.stock = BTreeSet::from([34, 35]);
         let mut listed_book = book(34);
@@ -458,7 +455,7 @@ mod tests {
         assert_eq!(inputs.left_out, 1);
         assert_eq!(inputs.items[0].type_id, 34);
         assert_eq!(inputs.items[0].listed, 7);
-        assert_eq!(inputs.items[0].region_sold_a_day, Some(10));
+        assert_eq!(inputs.items[0].region_sold_a_week, Some(70));
 
         data.details.insert(34, detail(Some(71)));
         let inputs = build(
@@ -469,7 +466,7 @@ mod tests {
             &[],
             &Freight::NotCounted,
         );
-        assert_eq!(inputs.items[0].region_sold_a_day, Some(10));
+        assert_eq!(inputs.items[0].region_sold_a_week, Some(71));
     }
 
     #[test]
@@ -519,6 +516,20 @@ mod tests {
     }
 
     #[test]
+    fn a_unit_listed_at_12_40_charges_the_broker_rate_not_the_order_minimum() {
+        let mut priced = book(34);
+        // Listed one step under the 12.41 ISK best ask, at 12.40 ISK.
+        priced.best_ask = Some(isk("12.41"));
+        let tax = Rate::from_ppm(33_700);
+        let broker = BrokerFee::Npc(Rate::from_ppm(10_000));
+        let unit_profit = profit(&priced, StoredSellMode::SellOrder, Money::ZERO, tax, broker)
+            .expect("a profit")
+            .expect("a hub price");
+        assert_eq!(unit_profit, Money::from_ten_thousandths(118_621));
+        assert!(unit_profit > Money::ZERO);
+    }
+
+    #[test]
     fn no_hub_buyer_is_unknown_at_zero_and_a_loss_stays_negative() {
         let mut data = PageData::default();
         data.stock = BTreeSet::from([34, 35]);
@@ -561,7 +572,7 @@ mod tests {
             &[],
             &Freight::NotCounted,
         );
-        assert_eq!(inputs.items[0].your_sold_a_day, None);
+        assert_eq!(inputs.items[0].your_sold_a_week, None);
 
         data.sales.sales = Some(Money::ZERO);
         let inputs = build(
@@ -572,7 +583,7 @@ mod tests {
             &[],
             &Freight::NotCounted,
         );
-        assert_eq!(inputs.items[0].your_sold_a_day, Some(0));
+        assert_eq!(inputs.items[0].your_sold_a_week, Some(0));
 
         data.sales.items.insert(
             34,
@@ -589,7 +600,7 @@ mod tests {
             &[],
             &Freight::NotCounted,
         );
-        assert_eq!(inputs.items[0].your_sold_a_day, Some(10));
+        assert_eq!(inputs.items[0].your_sold_a_week, Some(70));
     }
 
     #[test]

@@ -26,6 +26,8 @@ const OTHER_FIELD: f32 = 120.0;
 const CHOSEN_BAR: f32 = 2.0;
 /// The word a row of the default preset adds after its value.
 const DEFAULT_WORD: &str = "Default";
+/// The word for no budget when an ISK preset set is set to zero.
+const NONE_WORD: &str = "None";
 /// The link that stores the one-off number as a preset.
 const SAVE_LINK: &str = "Save as preset";
 /// The link that opens the presets list.
@@ -96,15 +98,19 @@ impl Presets {
         }
     }
 
-    /// `value` written as this set's unit writes it: grouped m³, or short ISK.
+    /// `value` written as this set's unit writes it: grouped m³, short ISK, or `None` for a
+    /// budget of zero.
     ///
     /// A volume groups its digits with the separators' mark and gains ` m³`: `62,500 m³`. An ISK
-    /// value is written short by the app's number formats: `500M`. `value` is a whole number from
-    /// 1 to 10^14, as every preset value is.
+    /// value is written short by the app's number formats: `500M`; zero is `None`. `value` is a
+    /// whole number from 0 to 10^14, as every preset value is.
     pub fn text(&self, value: i64, sep: Separators) -> String {
         match self.unit {
             Unit::Volume => format!("{} m³", grouped(value, sep.group())),
             Unit::Isk => {
+                if value == 0 {
+                    return NONE_WORD.to_owned();
+                }
                 // The top of the range needs 18 digits of ten-thousandths, so this cannot
                 // overflow; a value above it keeps the top of `i64` and still writes as a number.
                 let ten_thousandths = value
@@ -190,8 +196,10 @@ pub fn preset_chip(ui: &mut Ui, style: &Style, label: &str, presets: &mut Preset
         ui.data_mut(|data| data.insert_temp(id.with(OPEN), open));
         if open {
             let typed = match presets.chosen {
-                Choice::Other(value) => grouped(value, sep.group()),
-                Choice::Preset(_) => String::new(),
+                Choice::Other(value) if !(presets.unit == Unit::Isk && value == 0) => {
+                    grouped(value, sep.group())
+                }
+                Choice::Other(_) | Choice::Preset(_) => String::new(),
             };
             ui.data_mut(|data| data.insert_temp(id.with(OTHER), typed));
         }
@@ -250,6 +258,12 @@ fn popup_body(
         ui.set_width(width::POPOVER);
         ui.spacing_mut().item_spacing.y = 0.0;
         let mut clicked = None;
+        let none = presets.chosen == Choice::Other(0);
+        if presets.unit == Unit::Isk && none_row(ui, style, none) {
+            presets.chosen = Choice::Other(0);
+            event = PresetEvent::Changed;
+            close = true;
+        }
         for (index, preset) in presets.list.iter().enumerate() {
             let value = presets.text(preset.value, sep);
             let chosen = presets.chosen == Choice::Preset(index);
@@ -270,8 +284,8 @@ fn popup_body(
             event = PresetEvent::Changed;
         }
         let other = match presets.chosen {
-            Choice::Other(value) => Some(value),
-            Choice::Preset(_) => None,
+            Choice::Other(value) if !(presets.unit == Unit::Isk && value == 0) => Some(value),
+            Choice::Other(_) | Choice::Preset(_) => None,
         };
         let (save, edit) = links_row(ui, style, other.is_some());
         if save && let Some(value) = other {
@@ -295,6 +309,26 @@ fn popup_frame(style: &Style) -> Frame {
         .stroke(Stroke::new(1.0, style.line))
         .corner_radius(CornerRadius::same(style.radius))
         .inner_margin(space::XS)
+}
+
+/// The row that clears a budget: its word on the left, filled and barred when chosen. Returns
+/// whether it was clicked.
+fn none_row(ui: &mut Ui, style: &Style, chosen: bool) -> bool {
+    let font = text::LABEL.font();
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height::CONTROL), Sense::click());
+    if chosen {
+        ui.painter().rect_filled(rect, 0.0, style.sel);
+        let bar = Rect::from_min_size(rect.min, vec2(CHOSEN_BAR, rect.height()));
+        ui.painter().rect_filled(bar, 0.0, style.accent);
+    }
+    let middle = rect.center().y;
+    let galley = super::text_galley(ui, NONE_WORD, style.text, font, false);
+    let pos = pos2(rect.left() + space::S, middle - galley.size().y / 2.0);
+    part(ui, response.id, "none", pos, galley.size(), NONE_WORD);
+    ui.painter().galley(pos, galley, style.text);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), NONE_WORD));
+    response.clicked()
 }
 
 /// One preset row: its name on the left and its value on the right, marked as the default and
@@ -558,6 +592,44 @@ mod tests {
         let isk = isk();
         assert_eq!(isk.text(500_000_000, CommaDot), "500M");
         assert_eq!(isk.value(), Some(500_000_000));
+    }
+
+    #[test]
+    fn zero_budget_shows_none_and_the_menu_offers_it() {
+        let mut presets = isk();
+        presets.chosen = Choice::Other(0);
+        assert_eq!(presets.value(), Some(0));
+        assert_eq!(presets.text(0, CommaDot), "None");
+        let mut shown = chip_harness(presets);
+        shown.harness.run_steps(2);
+        assert_eq!(shown.harness.query_all_by_label("Cargo None").count(), 1);
+        shown.harness.get_by_label("Cargo None").click();
+        shown.harness.run_steps(2);
+        assert_eq!(
+            shown
+                .harness
+                .query_all_by_label("None")
+                .filter(|node| node.accesskit_node().role() == Role::Button)
+                .count(),
+            1
+        );
+        assert!(shown.harness.query_by_label("500M 500M").is_some());
+
+        let mut chosen = isk();
+        chosen.chosen = Choice::Preset(0);
+        let mut chip = chip_harness(chosen);
+        chip.harness.run_steps(2);
+        chip.harness.get_by_label("Cargo 500M").click();
+        chip.harness.run_steps(2);
+        chip.harness
+            .query_all_by_label("None")
+            .find(|node| node.accesskit_node().role() == Role::Button)
+            .expect("the None row")
+            .click();
+        chip.harness.run_steps(2);
+        assert_eq!(chip.state.borrow().chosen, Choice::Other(0));
+        assert_eq!(chip.events.borrow().as_slice(), [PresetEvent::Changed]);
+        assert_eq!(chip.harness.query_all_by_label("Cargo None").count(), 1);
     }
 
     #[test]

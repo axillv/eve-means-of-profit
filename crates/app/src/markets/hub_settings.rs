@@ -10,13 +10,14 @@ use mop_core::money::{Money, Rate};
 use mop_core::stock::CharacterId;
 use mop_core::volume::Volume;
 use mop_esi::places::FIRST_STRUCTURE_ID;
-use mop_sde::RouteKind;
 use mop_store::Store;
 use mop_store::hubs::{BuyStyle, Hauling, Hub, Reach};
 use mop_store::plans::SellMode;
 
 use super::books::{broker_rate, sales_rate};
 use super::buy_style;
+use super::footer;
+use super::freight::{self, Freight};
 use super::place::PlaceSearch;
 use crate::Shared;
 use crate::kit::cards::{
@@ -103,6 +104,31 @@ struct Editor {
     picked: BTreeSet<CharacterId>,
     confirm_delete: bool,
     error: Option<String>,
+    preview: PreviewCache,
+}
+
+/// The last `To buy` preview the Freight card drew and the values it was worked out from.
+#[derive(Debug, Default)]
+struct PreviewCache {
+    rows: Vec<footer::Shown>,
+    choice: Option<PreviewChoice>,
+    sep: Option<fmt::Separators>,
+    totals: Option<footer::Totals>,
+}
+
+/// The freight choice an unsaved edit asks the preview to count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreviewChoice {
+    Own {
+        card: Result<RateCard, String>,
+        from_system: Option<u32>,
+        to_system: Option<u32>,
+    },
+    Service {
+        service: Option<mop_store::ServiceRow>,
+        from_system: Option<u32>,
+        to_system: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +219,7 @@ impl HubSettings {
             picked: characters.clone(),
             confirm_delete: false,
             error: None,
+            preview: PreviewCache::default(),
             base: hub,
         };
         refresh_route(&mut editor, cx, false);
@@ -204,7 +231,7 @@ impl HubSettings {
         self.editor = None;
     }
 
-    pub fn show(&mut self, ui: &mut Ui, cx: &mut Shared) -> Outcome {
+    pub fn show(&mut self, ui: &mut Ui, cx: &mut Shared, shown: &[footer::Shown]) -> Outcome {
         let editor = &mut self.editor;
         if editor.is_none() {
             return Outcome::None;
@@ -229,7 +256,7 @@ impl HubSettings {
                     let Some(ed) = editor.as_mut() else {
                         return;
                     };
-                    draw_cards(ui, cx, ed);
+                    draw_cards(ui, cx, ed, shown);
                     ui.add_space(space::L);
                     action = draw_buttons(ui, cx.style, ed);
                 });
@@ -258,7 +285,7 @@ impl HubSettings {
     }
 }
 
-fn money_text(amount: Money) -> String {
+pub(super) fn money_text(amount: Money) -> String {
     let raw = amount.ten_thousandths();
     match (raw.checked_rem(10_000), raw.checked_div(10_000)) {
         (Some(0), Some(whole)) => mop_core::format::group_thousands(whole),
@@ -290,18 +317,7 @@ fn fee_labels(cx: &mut Shared) -> (String, String) {
 }
 
 fn place_system(cx: &Shared, id: i64) -> Option<u32> {
-    if id >= FIRST_STRUCTURE_ID {
-        cx.session
-            .structures()
-            .get(&id)
-            .and_then(|entry| entry.system_id)
-    } else {
-        let sde = cx.sde.as_ref()?;
-        sde.station(id)
-            .ok()
-            .flatten()
-            .map(|station| station.system_id)
-    }
+    freight::place_system(id, cx.sde.as_ref(), &cx.session)
 }
 
 /// Re-reads the route between the two places and its services from the store. With
@@ -357,7 +373,7 @@ fn route_and_services(
     (Some(route_id), services)
 }
 
-fn draw_cards(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
+fn draw_cards(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor, shown: &[footer::Shown]) {
     let style = cx.style;
     ui.spacing_mut().item_spacing.x = space::M;
     ui.columns(2, |columns| {
@@ -371,7 +387,7 @@ fn draw_cards(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
         buying_card(left, &style, ed);
         left.add_space(space::M);
         selling_card(left, &style, ed);
-        freight_card(right, cx, ed);
+        freight_card(right, cx, ed, shown);
         right.add_space(space::M);
         limits_card(right, &style, ed);
     });
@@ -632,7 +648,7 @@ fn selling_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
     });
 }
 
-fn freight_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
+fn freight_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor, shown: &[footer::Shown]) {
     let style = cx.style;
     let mut start_service = false;
     let mut edit_services = false;
@@ -668,6 +684,10 @@ fn freight_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
                 service_rows(ui, &style, ed, &mut edit_services, &mut pick_service);
             } else if ed.hauling == Hauling::OwnRates {
                 own_rates_rows(ui, &style, ed, &mut save_service, &mut discard_service);
+            }
+            refresh_preview(ed, cx, shown, ui);
+            if let Some(totals) = &ed.preview.totals {
+                preview_row(ui, &style, totals);
             }
         },
     );
@@ -965,7 +985,7 @@ fn limits_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
     });
 }
 
-fn open_freight_services(ctx: &egui::Context) {
+pub(super) fn open_freight_services(ctx: &egui::Context) {
     crate::setup::request_section(ctx, crate::setup::SetupPanel::FreightServices);
     crate::empty::request(ctx, crate::rail::Page::Setup);
 }
@@ -1042,10 +1062,10 @@ fn save_service_as(ed: &mut Editor, cx: &mut Shared) {
         ed.error = Some("Give the service a name.".to_owned());
         return;
     }
-    let (Some(from), Some(to)) = (ed.from_system, ed.to_system) else {
+    if ed.from_system.is_none() || ed.to_system.is_none() {
         ed.error = Some("From and To must both be in a known system.".to_owned());
         return;
-    };
+    }
     let card = match parse_own_rates(ed) {
         Ok(card) => card,
         Err(error) => {
@@ -1053,23 +1073,18 @@ fn save_service_as(ed: &mut Editor, cx: &mut Shared) {
             return;
         }
     };
-    let route = match ed.route_id {
-        Some(route) => route,
-        None => match cx.store.add_route(from, to) {
-            Ok(route) => route,
-            Err(error) => {
-                ed.error = Some(format!("Could not save the service: {error}"));
-                return;
-            }
-        },
-    };
-    let service = match cx
-        .store
-        .add_service(route, &name, &card, RouteKind::Shortest, None)
-    {
+    let service = match freight::save_service(
+        &mut cx.store,
+        cx.sde.as_ref(),
+        &cx.session,
+        ed.from.id,
+        ed.to.id,
+        &name,
+        &card,
+    ) {
         Ok(service) => service,
         Err(error) => {
-            ed.error = Some(format!("Could not save the service: {error}"));
+            ed.error = Some(error);
             return;
         }
     };
@@ -1079,6 +1094,102 @@ fn save_service_as(ed: &mut Editor, cx: &mut Shared) {
     ed.service_name = None;
     ed.service_open = false;
     ed.error = None;
+}
+
+/// The preview choice of the hauling choice being edited, or `None` when no preview applies.
+fn preview_choice(ed: &Editor) -> Option<PreviewChoice> {
+    match ed.hauling {
+        Hauling::OwnRates => Some(PreviewChoice::Own {
+            card: parse_own_rates(ed),
+            from_system: ed.from_system,
+            to_system: ed.to_system,
+        }),
+        Hauling::Service => {
+            let service = ed
+                .service
+                .and_then(|id| ed.services.iter().find(|service| service.id == id).cloned());
+            Some(PreviewChoice::Service {
+                service,
+                from_system: ed.from_system,
+                to_system: ed.to_system,
+            })
+        }
+        Hauling::NotCounted | Hauling::Myself => None,
+    }
+}
+
+/// Works out the Freight card's last row for the edited choice, keeping the last result until the
+/// rows, the choice or the separators change.
+fn refresh_preview(ed: &mut Editor, cx: &Shared, shown: &[footer::Shown], ui: &Ui) {
+    let choice = preview_choice(ed);
+    let Some(choice) = choice else {
+        ed.preview.totals = None;
+        ed.preview.rows.clear();
+        ed.preview.choice = None;
+        ed.preview.sep = None;
+        return;
+    };
+    if ed.base.id == 0 || shown.is_empty() {
+        ed.preview.totals = None;
+        ed.preview.rows.clear();
+        ed.preview.choice = None;
+        ed.preview.sep = None;
+        return;
+    }
+    let sep = numbers::style(ui.ctx()).separators;
+    let same = ed.preview.rows.as_slice() == shown
+        && ed.preview.choice.as_ref() == Some(&choice)
+        && ed.preview.sep == Some(sep);
+    if same {
+        return;
+    }
+    let freight = match &choice {
+        PreviewChoice::Own {
+            card: Ok(card),
+            from_system,
+            to_system,
+        } => freight::own_rates_at(cx.sde.as_ref(), *from_system, *to_system, card),
+        PreviewChoice::Own {
+            card: Err(reason), ..
+        } => Freight::Unknown(reason.clone()),
+        PreviewChoice::Service {
+            service: Some(service),
+            from_system: Some(from),
+            to_system: Some(to),
+        } => freight::service_freight_for(cx.sde.as_ref(), *from, *to, service),
+        PreviewChoice::Service {
+            service: Some(_), ..
+        } => Freight::Unknown("From and To must both be in a known system.".to_owned()),
+        PreviewChoice::Service { service: None, .. } => Freight::NotCounted,
+    };
+    ed.preview.totals = Some(footer::totals(shown, sep, &freight));
+    ed.preview.rows = shown.to_vec();
+    ed.preview.choice = Some(choice);
+    ed.preview.sep = Some(sep);
+}
+
+/// The Freight card's last row: the cargo volume and what the edited choice would charge for it.
+fn preview_row(ui: &mut Ui, style: &Style, totals: &footer::Totals) {
+    form_row_narrow(ui, style, "To buy", |ui| {
+        ui.label(
+            RichText::new(totals.volume.as_str())
+                .font(text::BODY.font())
+                .color(style.text),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(totals.freight.as_str())
+                    .font(text::BODY.font())
+                    .color(style.text),
+            );
+            ui.add_space(space::S);
+            ui.label(
+                RichText::new("Freight")
+                    .font(text::BODY.font())
+                    .color(style.mute),
+            );
+        });
+    });
 }
 
 fn build(editor: &Editor) -> Result<(Hub, BTreeSet<CharacterId>), String> {
@@ -1606,7 +1717,7 @@ mod tests {
                     if !ready_out.replace(true) {
                         return;
                     }
-                    let outcome = state.settings.show(ui, &mut state.cx);
+                    let outcome = state.settings.show(ui, &mut state.cx, &[]);
                     if outcome != Outcome::None {
                         state.outcomes.push(outcome);
                     }
