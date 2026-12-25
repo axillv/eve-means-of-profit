@@ -79,7 +79,7 @@ pub enum UpdateError {
     WrongSize { expected: u64, got: u64 },
     /// The release's program file is larger than the app accepts.
     TooLarge { size: u64 },
-    /// A download file could not be written, read or removed.
+    /// A file of the update or the app could not be written, read, moved or removed.
     Io(String),
     /// This copy of the app has no release key built in.
     NoReleaseKey,
@@ -97,6 +97,8 @@ pub enum UpdateError {
     MoveToApplications,
     /// macOS refused the change because the app may not manage itself.
     BlockedBySystem,
+    /// macOS refused the change because the app or its folder is locked in Finder.
+    Locked(PathBuf),
 }
 
 impl fmt::Display for UpdateError {
@@ -124,7 +126,7 @@ impl fmt::Display for UpdateError {
                 )
             }
             UpdateError::Io(message) => {
-                write!(f, "could not write the download: {message}")
+                write!(f, "could not update the app's files: {message}")
             }
             UpdateError::NoReleaseKey => {
                 write!(
@@ -152,7 +154,12 @@ impl fmt::Display for UpdateError {
             ),
             UpdateError::BlockedBySystem => write!(
                 f,
-                "macOS blocked the change: allow EVE Means of Profit in System Settings > Privacy & Security > App Management, then update again"
+                "macOS blocked the change: allow EVE Means of Profit in System Settings > Privacy & Security > App Management, then try again"
+            ),
+            UpdateError::Locked(path) => write!(
+                f,
+                "{} is locked: untick Locked in Finder's Get Info window, then try again",
+                path.display()
             ),
         }
     }

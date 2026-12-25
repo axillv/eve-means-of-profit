@@ -24,8 +24,15 @@ pub struct Here<'a> {
 /// The folder inside the update folder where the replaced program is kept.
 pub const PREVIOUS_DIR: &str = "previous";
 
+/// Puts a checked new program in place, optionally keeping the old one in a folder.
+type InstallProgram<'a> = dyn FnMut(&Path, &Target, Option<&Path>) -> Result<(), UpdateError> + 'a;
+
 /// Downloads and checks `release`'s program, puts it in place of the running one while keeping
 /// the old one aside, removes the downloaded copy, and leaves the note the next start reads.
+///
+/// A note left by this still-running version for the same program means the installed file is
+/// the newer version that was installed and the kept copy is the running one. If that install
+/// already put `release`'s version in place, this returns without touching anything.
 ///
 /// The first failure returns and the later steps do not run.
 pub fn install_release(
@@ -35,6 +42,39 @@ pub fn install_release(
     update_dir: &Path,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), UpdateError> {
+    install_release_using(
+        fetch,
+        release,
+        here,
+        update_dir,
+        progress,
+        &mut |new_program, target, keep_old_in| install(new_program, target, keep_old_in),
+    )
+}
+
+fn install_release_using(
+    fetch: &dyn Fetch,
+    release: &Release,
+    here: &Here<'_>,
+    update_dir: &Path,
+    progress: &mut dyn FnMut(u64, u64),
+    install_program: &mut InstallProgram<'_>,
+) -> Result<(), UpdateError> {
+    // A damaged note counts as no note: only a new install replaces it, so refusing would block
+    // updates for good.
+    let note = match pending::read(update_dir) {
+        Ok(note) => note,
+        Err(UpdateError::BadPending(_)) => None,
+        Err(error) => return Err(error),
+    };
+    let waiting = note.as_ref().filter(|pending| {
+        pending.stage == Stage::Installed
+            && pending.from == here.running
+            && pending.program == here.target.program()
+    });
+    if waiting.is_some_and(|pending| pending.to == release.version) {
+        return Ok(());
+    }
     let downloaded = download(
         fetch,
         release,
@@ -44,24 +84,34 @@ pub fn install_release(
         progress,
     )?;
     let previous = update_dir.join(PREVIOUS_DIR);
-    install(&downloaded, here.target, Some(&previous))?;
+    let written = Pending {
+        from: here.running,
+        to: release.version,
+        program: here.target.program().to_path_buf(),
+        stage: Stage::Installed,
+        restart: false,
+    };
+    pending::write(update_dir, &written)?;
+    let keep_old_in = if waiting.is_some() {
+        None
+    } else {
+        Some(previous.as_path())
+    };
+    if let Err(error) = install_program(&downloaded, here.target, keep_old_in) {
+        match waiting {
+            Some(earlier) => drop(pending::write(update_dir, earlier)),
+            None => drop(pending::clear(update_dir)),
+        }
+        return Err(error);
+    }
     // The program is in place, so a copy that cannot be removed is not worth refusing the update.
     drop(fs::remove_file(&downloaded));
-    pending::write(
-        update_dir,
-        &Pending {
-            from: here.running,
-            to: release.version,
-            program: here.target.program().to_path_buf(),
-            stage: Stage::Installed,
-            restart: false,
-        },
-    )
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::fs;
     use std::io::Write;
     use std::ops::ControlFlow;
@@ -70,7 +120,7 @@ mod tests {
     use mop_sde::{Fetch, FetchError};
     use tempfile::TempDir;
 
-    use super::{Here, PREVIOUS_DIR, install_release};
+    use super::{Here, PREVIOUS_DIR, install_release, install_release_using};
     use crate::install::Target;
     use crate::pending::{self, Pending, Stage};
     use crate::release::{Asset, Platform, Release, program_name, signature_name};
@@ -198,6 +248,68 @@ mod tests {
         )
     }
 
+    fn release_of(version_text: &str, bytes: &[u8]) -> Release {
+        let version = version(version_text);
+        let file = program_name(version, Platform::LinuxAppImage);
+        Release {
+            version,
+            notes: String::new(),
+            assets: vec![
+                Asset {
+                    name: file.clone(),
+                    size: bytes.len() as u64,
+                    url: "https://example.invalid/program".to_owned(),
+                },
+                Asset {
+                    name: signature_name(&file),
+                    size: 331,
+                    url: "https://example.invalid/signature".to_owned(),
+                },
+            ],
+        }
+    }
+
+    /// Installs 0.2.0 from the app's 0.1.0 program, leaving the waiting note behind.
+    fn install_first_update(app: &App) {
+        let (key, signature) = signed(BYTES, &trusted_comment(version("0.2.0"), FILE));
+        let fetch = FakeFetch::new(signature, BYTES);
+        assert_eq!(run(app, &fetch, &key), Ok(()));
+    }
+
+    /// A fetch that counts how often the update asks it for anything.
+    struct CountingFetch {
+        calls: Cell<usize>,
+    }
+
+    impl CountingFetch {
+        fn new() -> Self {
+            Self {
+                calls: Cell::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.get()
+        }
+    }
+
+    impl Fetch for CountingFetch {
+        fn get_text(&self, _url: &str) -> Result<String, FetchError> {
+            self.calls.set(self.calls.get() + 1);
+            Err(FetchError::Network("unexpected request".to_owned()))
+        }
+
+        fn download(
+            &self,
+            _url: &str,
+            _dest: &mut dyn Write,
+            _progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
+        ) -> Result<u64, FetchError> {
+            self.calls.set(self.calls.get() + 1);
+            Err(FetchError::Network("unexpected request".to_owned()))
+        }
+    }
+
     #[test]
     fn the_whole_update_downloads_checks_installs_and_leaves_the_note() {
         let app = App::new();
@@ -268,5 +380,235 @@ mod tests {
         let update = app.update_dir();
         assert!(!update.join("pending.txt").exists());
         assert!(update.join(FILE).exists());
+    }
+
+    #[test]
+    fn the_second_press_for_the_same_version_changes_nothing() {
+        let app = App::new();
+        install_first_update(&app);
+        let update = app.update_dir();
+        let program_before = fs::read(&app.program).unwrap();
+        let previous_before = fs::read(update.join(PREVIOUS_DIR).join("eve.AppImage")).unwrap();
+        let note_before = fs::read(update.join("pending.txt")).unwrap();
+        let target = app.target();
+
+        let fetch = CountingFetch::new();
+        let result = install_release(
+            &fetch,
+            &release(),
+            &here(&target, "unused"),
+            &update,
+            &mut |_done, _total| panic!("the second press must not report progress"),
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(fetch.calls(), 0);
+        assert_eq!(fs::read(&app.program).unwrap(), program_before);
+        assert_eq!(
+            fs::read(update.join(PREVIOUS_DIR).join("eve.AppImage")).unwrap(),
+            previous_before
+        );
+        assert_eq!(fs::read(update.join("pending.txt")).unwrap(), note_before);
+        assert_eq!(
+            pending::read(&update),
+            Ok(Some(Pending {
+                from: version("0.1.0"),
+                to: version("0.2.0"),
+                program: app.program,
+                stage: Stage::Installed,
+                restart: false,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_newer_release_while_one_waits_keeps_the_running_copy() {
+        let app = App::new();
+        install_first_update(&app);
+        let newest = b"newest program";
+        let release = release_of("0.3.0", newest);
+        let file = program_name(version("0.3.0"), Platform::LinuxAppImage);
+        let (key, signature) = signed(newest, &trusted_comment(version("0.3.0"), &file));
+        let fetch = FakeFetch::new(signature, newest);
+        let target = app.target();
+        let update = app.update_dir();
+
+        let result = install_release(
+            &fetch,
+            &release,
+            &here(&target, &key),
+            &update,
+            &mut |_done, _total| {},
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(fs::read(&app.program).unwrap(), newest);
+        assert_eq!(
+            fs::read(update.join(PREVIOUS_DIR).join("eve.AppImage")).unwrap(),
+            b"old"
+        );
+        assert_eq!(
+            pending::read(&update),
+            Ok(Some(Pending {
+                from: version("0.1.0"),
+                to: version("0.3.0"),
+                program: app.program,
+                stage: Stage::Installed,
+                restart: false,
+            }))
+        );
+        assert!(!update.join(file).exists());
+    }
+
+    #[test]
+    fn a_failed_install_puts_the_waiting_note_back() {
+        let app = App::new();
+        install_first_update(&app);
+        let update = app.update_dir();
+        let note_before = pending::read(&update).unwrap();
+        let text_before = fs::read(update.join("pending.txt")).unwrap();
+        fs::remove_dir_all(app.program.parent().unwrap()).unwrap();
+
+        let newest = b"newest program";
+        let release = release_of("0.3.0", newest);
+        let file = program_name(version("0.3.0"), Platform::LinuxAppImage);
+        let (key, signature) = signed(newest, &trusted_comment(version("0.3.0"), &file));
+        let fetch = FakeFetch::new(signature, newest);
+        let target = app.target();
+        let result = install_release(
+            &fetch,
+            &release,
+            &here(&target, &key),
+            &update,
+            &mut |_done, _total| {},
+        );
+
+        assert!(matches!(result, Err(UpdateError::Io(_))));
+        assert_eq!(pending::read(&update), Ok(note_before));
+        assert_eq!(fs::read(update.join("pending.txt")).unwrap(), text_before);
+        assert_eq!(
+            fs::read(update.join(PREVIOUS_DIR).join("eve.AppImage")).unwrap(),
+            b"old"
+        );
+    }
+
+    #[test]
+    fn a_waiting_note_for_another_program_path_is_not_waiting() {
+        let app = App::new();
+        let update = app.update_dir();
+        pending::write(
+            &update,
+            &Pending {
+                from: version("0.1.0"),
+                to: version("0.2.0"),
+                program: app.dir.path().join("apps/other.AppImage"),
+                stage: Stage::Installed,
+                restart: false,
+            },
+        )
+        .unwrap();
+        let (key, signature) = signed(BYTES, &trusted_comment(version("0.2.0"), FILE));
+        let fetch = FakeFetch::new(signature, BYTES);
+
+        assert_eq!(run(&app, &fetch, &key), Ok(()));
+
+        assert_eq!(fs::read(&app.program).unwrap(), BYTES);
+        assert_eq!(
+            fs::read(update.join(PREVIOUS_DIR).join("eve.AppImage")).unwrap(),
+            b"old"
+        );
+        assert_eq!(
+            pending::read(&update),
+            Ok(Some(Pending {
+                from: version("0.1.0"),
+                to: version("0.2.0"),
+                program: app.program,
+                stage: Stage::Installed,
+                restart: false,
+            }))
+        );
+    }
+
+    #[test]
+    fn the_note_is_on_disk_when_the_install_runs() {
+        let app = App::new();
+        let (key, signature) = signed(BYTES, &trusted_comment(version("0.2.0"), FILE));
+        let fetch = FakeFetch::new(signature, BYTES);
+        let target = app.target();
+        let update = app.update_dir();
+        let expected = Pending {
+            from: version("0.1.0"),
+            to: version("0.2.0"),
+            program: app.program,
+            stage: Stage::Installed,
+            restart: false,
+        };
+        let mut seen = None;
+
+        let result = install_release_using(
+            &fetch,
+            &release(),
+            &here(&target, &key),
+            &update,
+            &mut |_done, _total| {},
+            &mut |_new, _target, _keep| {
+                seen = Some(pending::read(&update));
+                Err(UpdateError::Io("install stopped".to_owned()))
+            },
+        );
+
+        assert_eq!(result, Err(UpdateError::Io("install stopped".to_owned())));
+        assert_eq!(seen, Some(Ok(Some(expected))));
+        assert_eq!(pending::read(&update), Ok(None));
+    }
+
+    #[test]
+    fn a_damaged_note_does_not_stop_the_update() {
+        let app = App::new();
+        let update = app.update_dir();
+        fs::create_dir_all(&update).unwrap();
+        let text = "from 0.1.0\nto 0.2.0\nprogram /p\nstage done\nrestart no\n";
+        fs::write(update.join("pending.txt"), text).unwrap();
+        let (key, signature) = signed(BYTES, &trusted_comment(version("0.2.0"), FILE));
+        let fetch = FakeFetch::new(signature, BYTES);
+
+        assert_eq!(run(&app, &fetch, &key), Ok(()));
+
+        assert_eq!(fs::read(&app.program).unwrap(), BYTES);
+        assert_eq!(
+            fs::read(update.join(PREVIOUS_DIR).join("eve.AppImage")).unwrap(),
+            b"old"
+        );
+        assert_eq!(
+            pending::read(&update),
+            Ok(Some(Pending {
+                from: version("0.1.0"),
+                to: version("0.2.0"),
+                program: app.program,
+                stage: Stage::Installed,
+                restart: false,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_note_that_cannot_be_read_as_a_file_stops_before_any_download() {
+        let app = App::new();
+        let update = app.update_dir();
+        fs::create_dir_all(update.join("pending.txt")).unwrap();
+        let target = app.target();
+        let fetch = CountingFetch::new();
+
+        let result = install_release(
+            &fetch,
+            &release(),
+            &here(&target, "unused"),
+            &update,
+            &mut |_done, _total| panic!("an unreadable note must stop before progress"),
+        );
+
+        assert!(matches!(result, Err(UpdateError::Io(_))));
+        assert_eq!(fetch.calls(), 0);
+        assert_eq!(fs::read(&app.program).unwrap(), b"old");
     }
 }

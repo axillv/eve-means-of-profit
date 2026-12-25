@@ -459,7 +459,22 @@ fn remove_path(path: &Path) -> io::Result<()> {
 #[cfg(target_os = "macos")]
 fn mac_error(path: &Path, folder: &Path, error: &io::Error) -> UpdateError {
     match error.raw_os_error() {
-        Some(EPERM) => UpdateError::BlockedBySystem,
+        Some(EPERM) => {
+            use std::os::macos::fs::MetadataExt;
+            const UF_IMMUTABLE: u32 = 0x2;
+            const SF_IMMUTABLE: u32 = 0x20000;
+            let locked = |candidate: &Path| {
+                fs::metadata(candidate)
+                    .is_ok_and(|metadata| metadata.st_flags() & (UF_IMMUTABLE | SF_IMMUTABLE) != 0)
+            };
+            if locked(path) {
+                UpdateError::Locked(path.to_path_buf())
+            } else if locked(folder) {
+                UpdateError::Locked(folder.to_path_buf())
+            } else {
+                UpdateError::BlockedBySystem
+            }
+        }
         Some(EACCES) => UpdateError::ReadOnlyFolder(folder.to_path_buf()),
         _ => io_error(path, error),
     }
@@ -467,6 +482,7 @@ fn mac_error(path: &Path, folder: &Path, error: &io::Error) -> UpdateError {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::ffi::OsString;
     use std::fs;
     use std::io;
@@ -605,6 +621,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn from_parts_picks_the_running_release_file() {
         let exe = PathBuf::from("/unused");
@@ -632,6 +649,10 @@ mod tests {
             Target::from_parts(System::Other, None, Ok(exe), None),
             Err(UpdateError::NotARelease)
         );
+    }
+
+    #[test]
+    fn from_parts_picks_the_windows_program_file() {
         assert_eq!(
             Target::from_parts(
                 System::Windows,
@@ -643,6 +664,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn from_parts_finds_the_mac_bundle_from_its_executable() {
         let bundle = "/Users/pilot/Applications/EVE Means of Profit.app";
@@ -669,6 +691,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn from_parts_refuses_mac_executables_outside_an_app_bundle() {
         for exe in [
@@ -688,6 +711,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn from_parts_sends_translocated_and_downloaded_mac_apps_to_applications() {
         let home = Some(PathBuf::from("/Users/pilot"));
@@ -784,7 +808,11 @@ mod tests {
         );
         assert_eq!(
             UpdateError::BlockedBySystem.to_string(),
-            "macOS blocked the change: allow EVE Means of Profit in System Settings > Privacy & Security > App Management, then update again"
+            "macOS blocked the change: allow EVE Means of Profit in System Settings > Privacy & Security > App Management, then try again"
+        );
+        assert_eq!(
+            UpdateError::Locked(PathBuf::from("/Applications/EVE.app")).to_string(),
+            "/Applications/EVE.app is locked: untick Locked in Finder's Get Info window, then try again"
         );
     }
 
@@ -848,6 +876,19 @@ mod tests {
                 .unwrap()
                 .status
                 .success()
+        }
+
+        fn chflags(path: &Path, flags: &str) {
+            let output = Command::new("/usr/bin/chflags")
+                .arg(flags)
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "chflags {flags} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
 
         fn tag_with_finder_colour(path: &Path) {
@@ -1231,6 +1272,30 @@ mod tests {
                 mac_error(path, folder, &io::Error::from_raw_os_error(2)),
                 UpdateError::Io(text) if text.starts_with("/Applications/EVE.app: ")
             ));
+        }
+
+        #[test]
+        fn a_locked_bundle_is_named_and_keeps_the_old_marker() {
+            let app = MacApp::new();
+            let bundle = app.bundle();
+            chflags(&bundle, "uchg");
+            let result = install(&app.zip, &app.target(), Some(&app.keep()));
+            chflags(&bundle, "nouchg");
+            assert_eq!(result, Err(UpdateError::Locked(bundle)));
+            assert_eq!(marker(&app.bundle()), "old");
+            assert!(!app.staging().exists());
+        }
+
+        #[test]
+        fn a_locked_folder_is_named_and_keeps_the_old_marker() {
+            let app = MacApp::new();
+            let folder = app.apps();
+            chflags(&folder, "uchg");
+            let result = install(&app.zip, &app.target(), Some(&app.keep()));
+            chflags(&folder, "nouchg");
+            assert_eq!(result, Err(UpdateError::Locked(folder)));
+            assert_eq!(marker(&app.bundle()), "old");
+            assert!(!app.staging().exists());
         }
     }
 }
