@@ -10,7 +10,7 @@ use crate::http::{Http, HttpRequest, encode};
 use crate::jwt::{self, Claims, Jwks};
 use crate::pkce::Pkce;
 use crate::secrets::Secrets;
-use crate::token::{self, AccessToken};
+use crate::token::{self, AccessToken, RefreshToken};
 
 pub const CALLBACK_PORT: u16 = 9376;
 pub const REDIRECT_URI: &str = "http://localhost:9376/eve-means-of-profit";
@@ -56,6 +56,8 @@ pub const REVOKE_URL: &str = "https://login.eveonline.com/v2/oauth/revoke";
 const JWKS_URL: &str = "https://login.eveonline.com/oauth/jwks";
 /// An access token is renewed when it has less than this many seconds left.
 const RENEW_BEFORE: i64 = 60;
+/// How long to wait before trying again to save a key the store refused.
+const UNSAVED_RETRY_SECONDS: i64 = 300;
 
 /// One login in progress: the page to open, and the PKCE pair the answer is checked against.
 pub struct LoginStart {
@@ -80,6 +82,12 @@ struct Held {
     expires: i64,
 }
 
+struct Unsaved {
+    token: RefreshToken,
+    reason: String,
+    last_try: i64,
+}
+
 pub struct Auth {
     http: Box<dyn Http>,
     secrets: Secrets,
@@ -87,6 +95,7 @@ pub struct Auth {
     client_id: String,
     keys: Option<Jwks>,
     held: BTreeMap<u64, Held>,
+    unsaved: BTreeMap<u64, Unsaved>,
 }
 
 impl fmt::Debug for Auth {
@@ -112,6 +121,7 @@ impl Auth {
             client_id: client_id.to_owned(),
             keys: None,
             held: BTreeMap::new(),
+            unsaved: BTreeMap::new(),
         })
     }
 
@@ -145,16 +155,35 @@ impl Auth {
             now,
         )?;
         let claims = self.verify(tokens.access.as_str(), now)?;
-        self.secrets
-            .store
-            .set(claims.character_id, &tokens.refresh)?;
-        let character = self.characters.upsert(Character {
+        match self.secrets.store.set(claims.character_id, &tokens.refresh) {
+            Ok(()) => {
+                self.unsaved.remove(&claims.character_id);
+            }
+            Err(error) => {
+                // A refused save must not stop the login: keep the key to retry and to use for renewal.
+                self.unsaved.insert(
+                    claims.character_id,
+                    Unsaved {
+                        token: tokens.refresh.clone(),
+                        reason: error.to_string(),
+                        last_try: now,
+                    },
+                );
+            }
+        }
+        let character = match self.characters.upsert(Character {
             id: claims.character_id,
             name: claims.name,
             scopes: claims.scopes,
             added_at: now,
             login: Login::Ok,
-        })?;
+        }) {
+            Ok(character) => character,
+            Err(error) => {
+                self.unsaved.remove(&claims.character_id);
+                return Err(error);
+            }
+        };
         self.held.insert(
             character.id,
             Held {
@@ -170,14 +199,27 @@ impl Auth {
         if self.characters.get(character_id).is_none() {
             return Err(EsiError::UnknownCharacter(character_id));
         }
-        if let Some(held) = self.held.get(&character_id).filter(|held| {
-            held.expires
-                .checked_sub(now)
-                .is_some_and(|left| left > RENEW_BEFORE)
-        }) {
-            return Ok(held.token.clone());
+        let held = self
+            .held
+            .get(&character_id)
+            .filter(|held| {
+                held.expires
+                    .checked_sub(now)
+                    .is_some_and(|left| left > RENEW_BEFORE)
+            })
+            .map(|held| held.token.clone());
+        if let Some(token) = held {
+            self.retry_unsaved(character_id, now);
+            return Ok(token);
         }
         self.renew(character_id, now)
+    }
+
+    /// Why the character's key is not saved, or `None` when it is saved.
+    pub fn unsaved_reason(&self, character_id: u64) -> Option<&str> {
+        self.unsaved
+            .get(&character_id)
+            .map(|unsaved| unsaved.reason.as_str())
     }
 
     /// Ends the login with EVE, then forgets the character. A failed revoke does not stop the removal.
@@ -186,7 +228,11 @@ impl Auth {
             return Err(EsiError::UnknownCharacter(character_id));
         }
         // The revoke is best effort: the local copy is removed whatever EVE answers, and a token that cannot be read cannot be revoked.
-        if let Ok(Some(stored)) = self.secrets.store.get(character_id) {
+        let stored = match self.unsaved.remove(&character_id) {
+            Some(unsaved) => Some(unsaved.token),
+            None => self.secrets.store.get(character_id).unwrap_or_default(),
+        };
+        if let Some(stored) = stored {
             drop(token::revoke(&*self.http, &self.client_id, &stored));
         }
         self.secrets.store.delete(character_id)?;
@@ -224,33 +270,118 @@ impl Auth {
     }
 
     fn renew(&mut self, character_id: u64, now: i64) -> Result<AccessToken, EsiError> {
-        let Some(stored) = self.secrets.store.get(character_id)? else {
-            return self.expire(character_id);
-        };
-        match token::refresh(&*self.http, &self.client_id, &stored, now) {
-            Ok(tokens) => {
-                // The new refresh token is stored before the new access token is handed out.
-                self.secrets.store.set(character_id, &tokens.refresh)?;
-                self.held.insert(
-                    character_id,
-                    Held {
-                        token: tokens.access.clone(),
-                        expires: tokens.expires,
-                    },
-                );
-                Ok(tokens.access)
+        let mut refused: Vec<RefreshToken> = Vec::new();
+        let mut candidate = self.unsaved.get(&character_id).map(|u| u.token.clone());
+        loop {
+            let stored = match candidate.take() {
+                Some(token) => token,
+                None => {
+                    let found = if refused.is_empty() {
+                        self.secrets.store.get(character_id)
+                    } else {
+                        self.secrets.store.get_other(character_id, &refused)
+                    };
+                    match found {
+                        Ok(Some(token)) => token,
+                        Ok(None) => return self.expire(character_id),
+                        Err(error) => return Err(self.lookup_error(character_id, error)),
+                    }
+                }
+            };
+            match token::refresh(&*self.http, &self.client_id, &stored, now) {
+                Ok(tokens) => {
+                    self.held.insert(
+                        character_id,
+                        Held {
+                            token: tokens.access.clone(),
+                            expires: tokens.expires,
+                        },
+                    );
+                    match self.secrets.store.set(character_id, &tokens.refresh) {
+                        Ok(()) => {
+                            self.unsaved.remove(&character_id);
+                        }
+                        Err(error) => {
+                            self.unsaved.insert(
+                                character_id,
+                                Unsaved {
+                                    token: tokens.refresh,
+                                    reason: error.to_string(),
+                                    last_try: now,
+                                },
+                            );
+                        }
+                    }
+                    if self
+                        .characters
+                        .get(character_id)
+                        .is_some_and(|character| character.login == Login::Expired)
+                    {
+                        // The renewal already succeeded; a list write failure leaves the marker for next time.
+                        drop(self.characters.set_login(character_id, Login::Ok));
+                    }
+                    return Ok(tokens.access);
+                }
+                Err(EsiError::LoginExpired) => {
+                    refused.push(stored);
+                }
+                Err(error) => return Err(error),
             }
-            Err(EsiError::LoginExpired) => self.expire(character_id),
-            Err(error) => Err(error),
+        }
+    }
+
+    /// A store lookup error is reported as it is, except an already expired login stays reported as expired.
+    fn lookup_error(&self, character_id: u64, error: EsiError) -> EsiError {
+        if self
+            .characters
+            .get(character_id)
+            .is_some_and(|character| character.login == Login::Expired)
+        {
+            EsiError::LoginExpired
+        } else {
+            error
+        }
+    }
+
+    fn retry_unsaved(&mut self, character_id: u64, now: i64) {
+        let Some(unsaved) = self.unsaved.get(&character_id) else {
+            return;
+        };
+        if !now
+            .checked_sub(unsaved.last_try)
+            .is_some_and(|elapsed| elapsed >= UNSAVED_RETRY_SECONDS)
+        {
+            return;
+        }
+        let token = unsaved.token.clone();
+        match self.secrets.store.set(character_id, &token) {
+            Ok(()) => {
+                self.unsaved.remove(&character_id);
+            }
+            Err(error) => {
+                if let Some(unsaved) = self.unsaved.get_mut(&character_id) {
+                    unsaved.reason = error.to_string();
+                    unsaved.last_try = now;
+                }
+            }
         }
     }
 
     /// EVE refused the refresh token: the character stays listed, marked expired, with no stored login.
     fn expire(&mut self, character_id: u64) -> Result<AccessToken, EsiError> {
         self.held.remove(&character_id);
+        self.unsaved.remove(&character_id);
         self.characters.set_login(character_id, Login::Expired)?;
         // EVE has already refused the token, so a copy left behind by a failed delete is refused again on the next renewal; the refusal is what the caller must see.
         drop(self.secrets.store.delete(character_id));
         Err(EsiError::LoginExpired)
+    }
+}
+
+impl Drop for Auth {
+    fn drop(&mut self) {
+        for (character_id, unsaved) in &self.unsaved {
+            drop(self.secrets.store.set(*character_id, &unsaved.token));
+        }
     }
 }

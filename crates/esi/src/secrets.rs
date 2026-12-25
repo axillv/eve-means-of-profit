@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,34 @@ pub trait SecretStore: Send {
     fn get(&self, character_id: u64) -> Result<Option<RefreshToken>, EsiError>;
     fn set(&self, character_id: u64, token: &RefreshToken) -> Result<(), EsiError>;
     fn delete(&self, character_id: u64) -> Result<(), EsiError>;
+
+    /// The first saved copy not in `refused`.
+    fn get_other(
+        &self,
+        character_id: u64,
+        refused: &[RefreshToken],
+    ) -> Result<Option<RefreshToken>, EsiError> {
+        match self.get(character_id)? {
+            Some(token) if refused.contains(&token) => Ok(None),
+            other => Ok(other),
+        }
+    }
+
+    /// Checks that the store can write, read back and remove a probe entry.
+    fn probe(&self) -> Result<(), String> {
+        const PROBE_ID: u64 = u64::MAX;
+        let token = RefreshToken::new("probe");
+        self.set(PROBE_ID, &token)
+            .map_err(|error| error.to_string())?;
+        let read = self.get(PROBE_ID).map_err(|error| error.to_string());
+        let deleted = self.delete(PROBE_ID).map_err(|error| error.to_string());
+        deleted?;
+        if read? == Some(token) {
+            Ok(())
+        } else {
+            Err("the keychain returned a different value".to_owned())
+        }
+    }
 }
 
 /// The store the login uses. `fallback` is set when the keychain is missing; the reason is the text the keychain gave.
@@ -27,22 +56,28 @@ pub struct Secrets {
     pub fallback: Option<String>,
 }
 
-/// Probes the keychain once. When it works the keychain is used (and a token left in the file by an earlier fallback is still found); when not, the file is used.
+/// Probes the keychain once. The same store keeps both places: the plain file is used only while the keychain is away.
 pub fn open_secrets(dir: &Path) -> Secrets {
     open_secrets_with(dir, Box::new(Platform))
 }
 
 fn open_secrets_with(dir: &Path, keychain: Box<dyn Keychain>) -> Secrets {
+    let keychain: Arc<dyn Keychain> = Arc::from(keychain);
     match probe(keychain.as_ref()) {
         Ok(()) => Secrets {
             store: Box::new(KeychainFirst {
-                keychain: Box::new(KeychainStore::new(keychain)),
+                keychain: Box::new(KeychainStore::new(Arc::clone(&keychain))),
                 file: Box::new(FileStore::new(dir)),
+                keychain_worked: true,
             }),
             fallback: None,
         },
         Err(reason) => Secrets {
-            store: Box::new(FileStore::new(dir)),
+            store: Box::new(KeychainFirst {
+                keychain: Box::new(KeychainStore::new(keychain)),
+                file: Box::new(FileStore::new(dir)),
+                keychain_worked: false,
+            }),
             fallback: Some(reason),
         },
     }
@@ -100,11 +135,11 @@ pub fn fallback_warning(dir: impl AsRef<Path>, reason: &str) -> String {
 
 /// The system keychain, one entry per character.
 pub struct KeychainStore {
-    keychain: Box<dyn Keychain>,
+    keychain: Arc<dyn Keychain>,
 }
 
 impl KeychainStore {
-    fn new(keychain: Box<dyn Keychain>) -> Self {
+    fn new(keychain: Arc<dyn Keychain>) -> Self {
         Self { keychain }
     }
 }
@@ -138,38 +173,94 @@ impl SecretStore for KeychainStore {
             Err(error) => Err(keychain_error(&error)),
         }
     }
+
+    fn probe(&self) -> Result<(), String> {
+        probe(self.keychain.as_ref())
+    }
 }
 
-/// Reads and writes the keychain first; the file is read only for characters the keychain does not hold. A keychain write also removes the character from the file.
+/// Reads the newer plain file first, then the keychain. The file is written only while the keychain is away.
 pub struct KeychainFirst {
     pub keychain: Box<dyn SecretStore>,
     pub file: Box<dyn SecretStore>,
+    pub keychain_worked: bool,
 }
 
 impl SecretStore for KeychainFirst {
     fn get(&self, character_id: u64) -> Result<Option<RefreshToken>, EsiError> {
-        match self.keychain.get(character_id)? {
-            Some(token) => {
-                // A copy left in the plain file by a failed cleanup is removed now; still best effort.
-                drop(self.file.delete(character_id));
-                Ok(Some(token))
+        match self.file.get(character_id) {
+            Ok(Some(token)) => Ok(Some(token)),
+            Ok(None) => self.keychain.get(character_id),
+            Err(file_error) => match self.keychain.get(character_id) {
+                Ok(Some(token)) => Ok(Some(token)),
+                Ok(None) | Err(_) => Err(file_error),
+            },
+        }
+    }
+
+    fn get_other(
+        &self,
+        character_id: u64,
+        refused: &[RefreshToken],
+    ) -> Result<Option<RefreshToken>, EsiError> {
+        let mut file_error = None;
+        match self.file.get(character_id) {
+            Ok(Some(token)) if !refused.contains(&token) => return Ok(Some(token)),
+            Ok(_) => {}
+            Err(error) => file_error = Some(error),
+        }
+        match self.keychain.get(character_id) {
+            Ok(Some(token)) if !refused.contains(&token) => Ok(Some(token)),
+            Ok(_) => match file_error {
+                Some(error) => Err(error),
+                None => Ok(None),
+            },
+            Err(error) => {
+                if self.keychain_worked {
+                    Err(error)
+                } else if let Some(file_error) = file_error {
+                    Err(file_error)
+                } else {
+                    Ok(None)
+                }
             }
-            None => self.file.get(character_id),
         }
     }
 
     fn set(&self, character_id: u64, token: &RefreshToken) -> Result<(), EsiError> {
-        self.keychain.set(character_id, token)?;
-        // The keychain holds the new token and is read first, so a leftover copy in the file is harmless and its removal is best effort.
-        drop(self.file.delete(character_id));
-        Ok(())
+        if self.keychain_worked {
+            self.keychain.set(character_id, token)?;
+            drop(self.file.delete(character_id));
+            return Ok(());
+        }
+        match self.keychain.probe() {
+            Ok(()) => {
+                self.keychain.set(character_id, token)?;
+                drop(self.file.delete(character_id));
+                Ok(())
+            }
+            Err(reason) => {
+                let file_has_copy = matches!(self.file.get(character_id), Ok(Some(_)));
+                // A readable keychain login is never moved into the plain file.
+                if !file_has_copy && matches!(self.keychain.get(character_id), Ok(Some(_))) {
+                    return Err(EsiError::Keychain(reason));
+                }
+                self.file.set(character_id, token)
+            }
+        }
     }
 
     fn delete(&self, character_id: u64) -> Result<(), EsiError> {
-        self.keychain.delete(character_id)?;
-        // A damaged plain file must not stop the removal of a character the keychain already forgot.
-        drop(self.file.delete(character_id));
-        Ok(())
+        if self.keychain_worked {
+            self.keychain.delete(character_id)?;
+            // A damaged plain file must not stop the removal of a character the keychain already forgot.
+            drop(self.file.delete(character_id));
+            Ok(())
+        } else {
+            let result = self.file.delete(character_id);
+            drop(self.keychain.delete(character_id));
+            result
+        }
     }
 }
 
@@ -391,7 +482,9 @@ mod tests {
     }
 
     fn store(fake: &Arc<FakeKeychain>) -> KeychainStore {
-        KeychainStore::new(Box::new(Arc::clone(fake)))
+        let owned: Arc<FakeKeychain> = Arc::clone(fake);
+        let keychain: Arc<dyn Keychain> = owned;
+        KeychainStore::new(keychain)
     }
 
     // Catches `KeychainStore::set` replaced with `Ok(())`: the token never reaches the fake.
@@ -511,6 +604,8 @@ mod tests {
         let secrets = open_secrets_with(dir.path(), Box::new(Arc::clone(&fake)));
         assert_eq!(secrets.fallback.as_deref(), Some(NO_DEFAULT_STORE));
         let token = RefreshToken::new("probe-check");
+        // Still away when the token is saved, so the file is used.
+        fake.fail_next_set();
 
         secrets.store.set(CHARACTER, &token).expect("set");
         assert!(dir.path().join(FILE_NAME).exists());
@@ -519,5 +614,41 @@ mod tests {
 
         secrets.store.delete(CHARACTER).expect("delete");
         assert!(!dir.path().join(FILE_NAME).exists());
+    }
+
+    /// Fails every request, so a test sees whether the app would have asked EVE.
+    struct Offline;
+
+    impl crate::http::Http for Offline {
+        fn send(
+            &self,
+            _request: &crate::http::HttpRequest,
+        ) -> Result<crate::http::HttpResponse, EsiError> {
+            Err(EsiError::Network("offline".to_owned()))
+        }
+    }
+
+    // The keychain is locked at start and still locked at the renewal, but it holds the login.
+    #[test]
+    fn a_keychain_locked_at_start_does_not_mark_its_login_expired() {
+        let dir = TempDir::new().expect("temp dir");
+        let list = r#"{"version":1,"characters":[{"id":90000001,"name":"Main","scopes":[],"added_at":1,"login":"ok"}]}"#;
+        let list_path = dir.path().join("characters.json");
+        fs::write(&list_path, list).expect("list");
+        let fake = Arc::new(FakeKeychain::default());
+        guard(&fake.entries).insert("character-90000001".to_owned(), "R1".to_owned());
+        fake.fail_next_set();
+        let secrets = open_secrets_with(dir.path(), Box::new(Arc::clone(&fake)));
+        assert!(secrets.fallback.is_some());
+        fake.fail_next_get();
+        let mut auth = crate::auth::Auth::open(dir.path(), Box::new(Offline), secrets, "client")
+            .expect("open");
+
+        let error = auth
+            .access_token(CHARACTER, 1_800_000_000)
+            .expect_err("no key could be read");
+        assert!(matches!(error, EsiError::Keychain(_)), "{error}");
+        assert_eq!(fs::read_to_string(&list_path).expect("list"), list);
+        assert_eq!(fake.text("character-90000001").as_deref(), Some("R1"));
     }
 }

@@ -132,6 +132,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct Memory {
         tokens: Arc<Mutex<BTreeMap<u64, String>>>,
+        refuse_get: Arc<AtomicBool>,
         refuse_set: Arc<AtomicBool>,
     }
 
@@ -139,10 +140,17 @@ mod tests {
         fn holds(&self, id: u64) -> Option<String> {
             locked(&self.tokens).get(&id).cloned()
         }
+
+        fn seed(&self, id: u64, token: &str) {
+            locked(&self.tokens).insert(id, token.to_owned());
+        }
     }
 
     impl SecretStore for Memory {
         fn get(&self, character_id: u64) -> Result<Option<RefreshToken>, EsiError> {
+            if self.refuse_get.load(Ordering::SeqCst) {
+                return Err(EsiError::Keychain("unavailable".to_owned()));
+            }
             Ok(self
                 .holds(character_id)
                 .map(|text| RefreshToken::new(text.as_str())))
@@ -160,6 +168,36 @@ mod tests {
             locked(&self.tokens).remove(&character_id);
             Ok(())
         }
+    }
+
+    fn keychain_first(
+        keychain: Box<dyn SecretStore>,
+        file: Box<dyn SecretStore>,
+        keychain_worked: bool,
+    ) -> KeychainFirst {
+        KeychainFirst {
+            keychain,
+            file,
+            keychain_worked,
+        }
+    }
+
+    fn unsaved_reason(auth: &Auth, character_id: u64) -> Option<&str> {
+        auth.unsaved_reason(character_id)
+    }
+
+    fn seed_character(dir: &Path, login: &str) {
+        let rows = json!({
+            "version": 1,
+            "characters": [{
+                "id": CHARACTER,
+                "name": "Test Pilot",
+                "scopes": SCOPES,
+                "added_at": NOW,
+                "login": login,
+            }]
+        });
+        fs::write(dir.join("characters.json"), rows.to_string()).expect("write characters");
     }
 
     struct Setup {
@@ -536,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_store_write_returns_the_error_and_keeps_the_old_token() {
+    fn a_failed_store_write_keeps_the_new_token_unsaved_and_returns_the_access() {
         let mut setup = setup(vec![
             token_reply(&character_token(), "R1"),
             jwks_reply(),
@@ -548,11 +586,14 @@ mod tests {
             .expect("login");
         setup.store.refuse_set.store(true, Ordering::SeqCst);
 
-        let result = setup.auth.access_token(CHARACTER, 1_792_405_140);
-        let error = result.expect_err("refused");
-        assert!(matches!(error, EsiError::Keychain(_)));
+        let access = setup
+            .auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect("access even when the save fails");
+        assert_eq!(access.as_str(), "fresh-access");
         assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R1"));
-        let text = format!("{error:?} {error}");
+        let reason = unsaved_reason(&setup.auth, CHARACTER).expect("unsaved reason");
+        let text = format!("{:?} {reason:?} {reason}", setup.auth);
         assert!(!text.contains("R1") && !text.contains("R2") && !text.contains("fresh-access"));
     }
 
@@ -703,10 +744,7 @@ mod tests {
         let keychain = Memory::default();
         let file = Memory::default();
         file.set(CHARACTER, &RefreshToken::new("R1")).expect("seed");
-        let store = KeychainFirst {
-            keychain: Box::new(keychain.clone()),
-            file: Box::new(file.clone()),
-        };
+        let store = keychain_first(Box::new(keychain.clone()), Box::new(file.clone()), true);
         assert_eq!(
             store
                 .get(CHARACTER)
@@ -720,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn reading_a_keychain_token_removes_an_old_copy_left_in_the_file() {
+    fn reading_prefers_the_file_copy_and_leaves_both_copies() {
         let keychain = Memory::default();
         let file = Memory::default();
         keychain
@@ -728,13 +766,11 @@ mod tests {
             .expect("seed keychain");
         file.set(CHARACTER, &RefreshToken::new("R1"))
             .expect("seed file");
-        let store = KeychainFirst {
-            keychain: Box::new(keychain),
-            file: Box::new(file.clone()),
-        };
+        let store = keychain_first(Box::new(keychain.clone()), Box::new(file.clone()), true);
         let read = store.get(CHARACTER).expect("get").expect("a token");
-        assert_eq!(read.as_str(), "R2");
-        assert_eq!(file.holds(CHARACTER), None);
+        assert_eq!(read.as_str(), "R1");
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R2"));
+        assert_eq!(file.holds(CHARACTER).as_deref(), Some("R1"));
     }
 
     #[test]
@@ -743,10 +779,11 @@ mod tests {
         FileStore::new(dir.path())
             .set(CHARACTER, &RefreshToken::new("R1"))
             .expect("seed");
-        let store = KeychainFirst {
-            keychain: Box::new(Memory::default()),
-            file: Box::new(FileStore::new(dir.path())),
-        };
+        let store = keychain_first(
+            Box::new(Memory::default()),
+            Box::new(FileStore::new(dir.path())),
+            true,
+        );
         store.set(CHARACTER, &RefreshToken::new("R2")).expect("set");
         assert!(!dir.path().join("tokens.json").exists());
     }
@@ -858,13 +895,388 @@ mod tests {
             .set(CHARACTER, &RefreshToken::new("R1"))
             .expect("seed");
         file.set(CHARACTER, &RefreshToken::new("R0")).expect("seed");
-        let store = KeychainFirst {
-            keychain: Box::new(keychain.clone()),
-            file: Box::new(file.clone()),
-        };
+        let store = keychain_first(Box::new(keychain.clone()), Box::new(file.clone()), true);
         store.delete(CHARACTER).expect("delete");
         assert_eq!(keychain.holds(CHARACTER), None);
         assert_eq!(file.holds(CHARACTER), None);
+    }
+
+    #[test]
+    fn a_keychain_that_stays_unreadable_leaves_the_login_ok_and_untouched() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "ok");
+        let keychain = Memory::default();
+        keychain.seed(CHARACTER, "R1");
+        keychain.refuse_get.store(true, Ordering::SeqCst);
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(FileStore::new(dir.path())),
+                false,
+            )),
+            fallback: Some("no keychain".to_owned()),
+        };
+        let fake = Fake::with(Vec::new());
+        let mut auth =
+            Auth::open(dir.path(), Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        let error = auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect_err("keychain unreadable");
+        assert!(matches!(error, EsiError::Keychain(_)));
+        assert_eq!(read_rows(dir.path())["characters"][0]["login"], "ok");
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R1"));
+        assert_eq!(fake.call_count(), 0);
+    }
+
+    #[test]
+    fn a_keychain_that_works_again_saves_the_renewed_key_without_a_file() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "ok");
+        let keychain = Memory::default();
+        keychain.seed(CHARACTER, "R1");
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(FileStore::new(dir.path())),
+                false,
+            )),
+            fallback: Some("no keychain".to_owned()),
+        };
+        let fake = Fake::with(vec![token_reply("fresh-access", "R2")]);
+        let mut auth =
+            Auth::open(dir.path(), Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        let access = auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect("renewed");
+        assert_eq!(access.as_str(), "fresh-access");
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R2"));
+        assert!(!dir.path().join("tokens.json").exists());
+        let refresh = fake.posts_to(TOKEN_URL);
+        assert_eq!(refresh.len(), 1);
+        assert!(body_text(&refresh[0]).contains("refresh_token=R1"));
+    }
+
+    #[test]
+    fn an_expired_character_whose_renewal_succeeds_is_ok_again() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "expired");
+        let store = Memory::default();
+        store.seed(CHARACTER, "R1");
+        let secrets = Secrets {
+            store: Box::new(store.clone()),
+            fallback: None,
+        };
+        let fake = Fake::with(vec![token_reply("fresh-access", "R2")]);
+        let mut auth = Auth::open(dir.path(), Box::new(fake), secrets, CLIENT).expect("open");
+        let access = auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect("renewed");
+        assert_eq!(access.as_str(), "fresh-access");
+        assert_eq!(read_rows(dir.path())["characters"][0]["login"], "ok");
+        assert_eq!(store.holds(CHARACTER).as_deref(), Some("R2"));
+    }
+
+    #[test]
+    fn a_file_token_added_while_away_is_renewed_before_an_old_keychain_token() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "ok");
+        let keychain = Memory::default();
+        keychain.seed(CHARACTER, "R1");
+        FileStore::new(dir.path())
+            .set(CHARACTER, &RefreshToken::new("R2"))
+            .expect("seed file");
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(FileStore::new(dir.path())),
+                true,
+            )),
+            fallback: None,
+        };
+        let fake = Fake::with(vec![token_reply("fresh-access", "R3")]);
+        let mut auth =
+            Auth::open(dir.path(), Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        let access = auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect("renewed");
+        assert_eq!(access.as_str(), "fresh-access");
+        let refresh = fake.posts_to(TOKEN_URL);
+        assert_eq!(refresh.len(), 1);
+        assert!(body_text(&refresh[0]).contains("refresh_token=R2"));
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R3"));
+        assert!(!dir.path().join("tokens.json").exists());
+    }
+
+    #[test]
+    fn a_refused_file_copy_falls_back_to_the_keychain_copy() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "ok");
+        let keychain = Memory::default();
+        keychain.seed(CHARACTER, "R_key");
+        let file = Memory::default();
+        file.seed(CHARACTER, "R_file");
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(file.clone()),
+                true,
+            )),
+            fallback: None,
+        };
+        let fake = Fake::with(vec![
+            reply(
+                400,
+                r#"{"error":"invalid_grant","error_description":"expired"}"#,
+            ),
+            token_reply("fresh-access", "R_new"),
+        ]);
+        let mut auth =
+            Auth::open(dir.path(), Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        let access = auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect("renewed from keychain");
+        assert_eq!(access.as_str(), "fresh-access");
+        assert_eq!(read_rows(dir.path())["characters"][0]["login"], "ok");
+        let refresh = fake.posts_to(TOKEN_URL);
+        assert_eq!(refresh.len(), 2);
+        assert!(body_text(&refresh[0]).contains("refresh_token=R_file"));
+        assert!(body_text(&refresh[1]).contains("refresh_token=R_key"));
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R_new"));
+        assert_eq!(file.holds(CHARACTER), None);
+    }
+
+    #[test]
+    fn both_refused_copies_expire_and_are_deleted() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "ok");
+        let keychain = Memory::default();
+        keychain.seed(CHARACTER, "R_key");
+        let file = Memory::default();
+        file.seed(CHARACTER, "R_file");
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(file.clone()),
+                true,
+            )),
+            fallback: None,
+        };
+        let refused = || {
+            reply(
+                400,
+                r#"{"error":"invalid_grant","error_description":"expired"}"#,
+            )
+        };
+        let fake = Fake::with(vec![refused(), refused()]);
+        let mut auth =
+            Auth::open(dir.path(), Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        let error = auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect_err("expired");
+        assert!(matches!(error, EsiError::LoginExpired));
+        assert_eq!(read_rows(dir.path())["characters"][0]["login"], "expired");
+        assert_eq!(keychain.holds(CHARACTER), None);
+        assert_eq!(file.holds(CHARACTER), None);
+        let refresh = fake.posts_to(TOKEN_URL);
+        assert_eq!(refresh.len(), 2);
+        assert!(body_text(&refresh[0]).contains("refresh_token=R_file"));
+        assert!(body_text(&refresh[1]).contains("refresh_token=R_key"));
+    }
+
+    #[test]
+    fn a_refused_keychain_save_keeps_the_new_key_for_the_next_renewal_and_retries_at_300_seconds() {
+        let mut setup = setup(vec![
+            token_reply(&character_token(), "R1"),
+            jwks_reply(),
+            token_reply("fresh-access", "R2"),
+            token_reply("fresh-access-2", "R3"),
+        ]);
+        setup
+            .auth
+            .finish_login(&start(), "code", NOW)
+            .expect("login");
+        setup.store.refuse_set.store(true, Ordering::SeqCst);
+        let t1 = 1_792_405_140;
+        let first = setup
+            .auth
+            .access_token(CHARACTER, t1)
+            .expect("renewal returns access");
+        assert_eq!(first.as_str(), "fresh-access");
+        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R1"));
+        assert!(unsaved_reason(&setup.auth, CHARACTER).is_some());
+
+        let t2 = t1 + 1200;
+        let second = setup
+            .auth
+            .access_token(CHARACTER, t2)
+            .expect("next renewal");
+        assert_eq!(second.as_str(), "fresh-access-2");
+        assert!(unsaved_reason(&setup.auth, CHARACTER).is_some());
+        let refresh = setup.fake.posts_to(TOKEN_URL);
+        assert_eq!(refresh.len(), 3);
+        assert!(body_text(&refresh[1]).contains("refresh_token=R1"));
+        assert!(body_text(&refresh[2]).contains("refresh_token=R2"));
+        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R1"));
+
+        setup.store.refuse_set.store(false, Ordering::SeqCst);
+        let held_299 = setup.auth.access_token(CHARACTER, t2 + 299).expect("held");
+        assert_eq!(held_299.as_str(), "fresh-access-2");
+        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R1"));
+        assert!(unsaved_reason(&setup.auth, CHARACTER).is_some());
+
+        let held_300 = setup.auth.access_token(CHARACTER, t2 + 300).expect("held");
+        assert_eq!(held_300.as_str(), "fresh-access-2");
+        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R3"));
+        assert!(unsaved_reason(&setup.auth, CHARACTER).is_none());
+    }
+
+    #[test]
+    fn a_failed_new_login_save_keeps_the_key_unsaved_and_never_writes_tokens_json() {
+        let dir = TempDir::new().expect("temp dir");
+        let keychain = Memory::default();
+        keychain.refuse_set.store(true, Ordering::SeqCst);
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(FileStore::new(dir.path())),
+                true,
+            )),
+            fallback: None,
+        };
+        let fake = Fake::with(vec![token_reply(&character_token(), "R1"), jwks_reply()]);
+        let mut auth = Auth::open(dir.path(), Box::new(fake), secrets, CLIENT).expect("open");
+        let character = auth
+            .finish_login(&start(), "code", NOW)
+            .expect("login goes on");
+        assert_eq!(character.login, Login::Ok);
+        assert!(unsaved_reason(&auth, CHARACTER).is_some());
+        assert_eq!(read_rows(dir.path())["characters"][0]["login"], "ok");
+        assert!(!dir.path().join("tokens.json").exists());
+        let held = auth.access_token(CHARACTER, NOW).expect("held access");
+        assert_eq!(held.as_str(), character_token());
+
+        keychain.refuse_set.store(false, Ordering::SeqCst);
+        let held_300 = auth.access_token(CHARACTER, NOW + 300).expect("held");
+        assert_eq!(held_300.as_str(), character_token());
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R1"));
+        assert!(unsaved_reason(&auth, CHARACTER).is_none());
+        assert!(!dir.path().join("tokens.json").exists());
+    }
+
+    #[test]
+    fn dropping_auth_saves_an_unsaved_key_once_the_store_works() {
+        let dir = TempDir::new().expect("temp dir");
+        let keychain = Memory::default();
+        keychain.refuse_set.store(true, Ordering::SeqCst);
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(FileStore::new(dir.path())),
+                true,
+            )),
+            fallback: None,
+        };
+        let fake = Fake::with(vec![token_reply(&character_token(), "R1"), jwks_reply()]);
+        let mut auth = Auth::open(dir.path(), Box::new(fake), secrets, CLIENT).expect("open");
+        auth.finish_login(&start(), "code", NOW)
+            .expect("login goes on");
+        assert!(unsaved_reason(&auth, CHARACTER).is_some());
+        assert_eq!(keychain.holds(CHARACTER), None);
+        keychain.refuse_set.store(false, Ordering::SeqCst);
+        drop(auth);
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R1"));
+    }
+
+    #[test]
+    fn with_no_keychain_add_renew_and_remove_use_tokens_json_and_a_refused_key_expires() {
+        let dir = TempDir::new().expect("temp dir");
+        let keychain = Memory::default();
+        keychain.refuse_get.store(true, Ordering::SeqCst);
+        keychain.refuse_set.store(true, Ordering::SeqCst);
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain),
+                Box::new(FileStore::new(dir.path())),
+                false,
+            )),
+            fallback: Some("no keychain".to_owned()),
+        };
+        let fake = Fake::with(vec![
+            token_reply(&character_token(), "R1"),
+            jwks_reply(),
+            token_reply("fresh-access", "R2"),
+            reply(200, ""),
+            token_reply(&character_token(), "R3"),
+            reply(
+                400,
+                r#"{"error":"invalid_grant","error_description":"expired"}"#,
+            ),
+        ]);
+        let mut auth =
+            Auth::open(dir.path(), Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        let file_path = dir.path().join("tokens.json");
+
+        auth.finish_login(&start(), "code", NOW).expect("add");
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("tokens.json"),
+            r#"{"version":1,"tokens":{"2112625428":"R1"}}"#
+        );
+
+        let renewed = auth.access_token(CHARACTER, 1_792_405_140).expect("renew");
+        assert_eq!(renewed.as_str(), "fresh-access");
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("tokens.json"),
+            r#"{"version":1,"tokens":{"2112625428":"R2"}}"#
+        );
+
+        auth.remove(CHARACTER).expect("remove");
+        let revokes = fake.posts_to(REVOKE_URL);
+        assert_eq!(revokes.len(), 1);
+        assert!(body_text(&revokes[0]).contains("token=R2"));
+        assert!(!file_path.exists());
+        assert!(auth.characters().is_empty());
+
+        auth.finish_login(&start(), "code", NOW).expect("add again");
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("tokens.json"),
+            r#"{"version":1,"tokens":{"2112625428":"R3"}}"#
+        );
+        let error = auth
+            .access_token(CHARACTER, 1_792_406_340)
+            .expect_err("refused");
+        assert!(matches!(error, EsiError::LoginExpired));
+        assert_eq!(read_rows(dir.path())["characters"][0]["login"], "expired");
+        assert!(!file_path.exists());
+    }
+
+    #[test]
+    fn a_readable_but_unwritable_keychain_keeps_the_renewed_key_out_of_tokens_json() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "ok");
+        let keychain = Memory::default();
+        keychain.seed(CHARACTER, "R1");
+        keychain.refuse_set.store(true, Ordering::SeqCst);
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(FileStore::new(dir.path())),
+                false,
+            )),
+            fallback: Some("read only".to_owned()),
+        };
+        let fake = Fake::with(vec![token_reply("fresh-access", "R2")]);
+        let mut auth =
+            Auth::open(dir.path(), Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        let access = auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect("renewed");
+        assert_eq!(access.as_str(), "fresh-access");
+        assert!(unsaved_reason(&auth, CHARACTER).is_some());
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R1"));
+        assert!(!dir.path().join("tokens.json").exists());
+        let refresh = fake.posts_to(TOKEN_URL);
+        assert_eq!(refresh.len(), 1);
+        assert!(body_text(&refresh[0]).contains("refresh_token=R1"));
     }
 
     #[test]
