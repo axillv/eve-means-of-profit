@@ -14,6 +14,10 @@ use egui::{
 
 /// The most bytes an answer may carry: an icon is a few KiB.
 const MAX_BYTES: u64 = 1024 * 1024;
+/// The side of a portrait in pixels, one of the sizes the image server offers. The server's own
+/// choice is 1024, which looks grainy shrunk into a table row. The size is part of the kept file's
+/// name, so a portrait kept at another size is fetched again.
+const PORTRAIT_SIZE: u32 = 128;
 /// The longest a picture request may take, including connecting and reading the body.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -39,7 +43,7 @@ impl Picture {
         match self {
             Self::Type(id) => format!("https://images.evetech.net/types/{id}/icon"),
             Self::Character(id) => {
-                format!("https://images.evetech.net/characters/{id}/portrait")
+                format!("https://images.evetech.net/characters/{id}/portrait?size={PORTRAIT_SIZE}")
             }
             Self::Login { dark: true } => LOGIN_URL_WHITE.to_owned(),
             Self::Login { dark: false } => LOGIN_URL_BLACK.to_owned(),
@@ -51,7 +55,7 @@ impl Picture {
     pub fn file_name(self) -> String {
         match self {
             Self::Type(id) => format!("types-{id}-icon.png"),
-            Self::Character(id) => format!("characters-{id}-portrait.png"),
+            Self::Character(id) => format!("characters-{id}-portrait-{PORTRAIT_SIZE}.png"),
             Self::Login { dark: true } => "login-white-large.png".to_owned(),
             Self::Login { dark: false } => "login-black-large.png".to_owned(),
         }
@@ -469,11 +473,11 @@ mod tests {
     fn a_character_picture_has_the_portrait_name() {
         assert_eq!(
             Picture::Character(90_000_001).file_name(),
-            "characters-90000001-portrait.png"
+            "characters-90000001-portrait-128.png"
         );
         assert_eq!(
             Picture::Character(90_000_001).url(),
-            "https://images.evetech.net/characters/90000001/portrait"
+            "https://images.evetech.net/characters/90000001/portrait?size=128"
         );
     }
 
