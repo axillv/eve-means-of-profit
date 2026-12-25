@@ -1,0 +1,305 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    name: Checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - windows-latest
+          - macos-latest
+    steps:
+      # Tests compare file text with "\n".
+      - name: Disable CRLF conversion on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - name: Check out
+        id: checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        id: toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+
+      - name: Install Linux system packages
+        id: deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb imagemagick mesa-vulkan-drivers libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 libxrandr2
+
+      - name: Check formatting
+        id: fmt
+        run: cargo fmt --all --check
+
+      # One failed check must not hide the others, unless setup failed.
+      - name: Lint
+        id: clippy
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' && (steps.deps.outcome == 'success' || steps.deps.outcome == 'skipped') }}
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        id: test
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' && (steps.deps.outcome == 'success' || steps.deps.outcome == 'skipped') }}
+        run: cargo test --workspace --locked --no-fail-fast
+
+      - name: Upload picture differences
+        if: ${{ failure() && steps.test.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: picture-differences-${{ runner.os }}
+          path: |
+            crates/**/*.diff.png
+            crates/**/*.new.png
+          if-no-files-found: ignore
+
+      - name: Build the app
+        id: build
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' && (steps.deps.outcome == 'success' || steps.deps.outcome == 'skipped') }}
+        run: cargo build -p eve-means-of-profit --locked
+
+      - name: Start the app and capture a screenshot (Linux and macOS)
+        id: start_unix
+        if: ${{ !cancelled() && runner.os != 'Windows' && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p start-check
+
+          app_pid=""
+          xvfb_pid=""
+          cleanup() {
+            # Stop only the processes started here.
+            for pid in "$app_pid" "$xvfb_pid"; do
+              if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                kill "$pid" 2>/dev/null || true
+              fi
+            done
+            for pid in "$app_pid" "$xvfb_pid"; do
+              if [ -n "$pid" ]; then
+                wait "$pid" 2>/dev/null || true
+              fi
+            done
+          }
+          trap cleanup EXIT
+
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            Xvfb :99 -screen 0 1280x800x24 >start-check/xvfb.log 2>&1 &
+            xvfb_pid=$!
+            export DISPLAY=:99
+            if command -v xdpyinfo >/dev/null 2>&1; then
+              probe=(xdpyinfo -display :99)
+            else
+              probe=(import -display :99 -window root png:-)
+            fi
+            ready=0
+            for _ in $(seq 1 100); do
+              if "${probe[@]}" >/dev/null 2>&1; then
+                ready=1
+                break
+              fi
+              if ! kill -0 "$xvfb_pid" 2>/dev/null; then
+                echo "Xvfb exited before it was ready" >&2
+                cat start-check/xvfb.log >&2 || true
+                exit 1
+              fi
+              sleep 0.2
+            done
+            if [ "$ready" -ne 1 ]; then
+              echo "Xvfb did not answer on :99" >&2
+              cat start-check/xvfb.log >&2 || true
+              exit 1
+            fi
+          fi
+
+          target/debug/eve-means-of-profit >start-check/stdout.log 2>start-check/stderr.log &
+          app_pid=$!
+
+          sleep 20
+
+          screenshot_ok=1
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            screencapture -x start-check/screenshot.png || screenshot_ok=0
+          else
+            import -window root start-check/screenshot.png || screenshot_ok=0
+          fi
+          if [ ! -s start-check/screenshot.png ]; then
+            screenshot_ok=0
+          fi
+
+          failed=0
+          if kill -0 "$app_pid" 2>/dev/null; then
+            echo "App is running (pid $app_pid)"
+          else
+            status=0
+            wait "$app_pid" || status=$?
+            echo "App exited with code $status"
+            echo "--- stdout ---"
+            cat start-check/stdout.log || true
+            echo "--- stderr ---"
+            cat start-check/stderr.log || true
+            failed=1
+          fi
+
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            data_dir="${HOME}/Library/Application Support/eve-means-of-profit"
+          else
+            data_dir="${HOME}/.local/share/eve-means-of-profit"
+          fi
+          log_dir="${data_dir}/logs"
+          shopt -s nullglob
+          logs=("${log_dir}"/start-*.log)
+          if [ "${#logs[@]}" -eq 0 ]; then
+            echo "No app log file found in ${log_dir}" >&2
+            failed=1
+          else
+            for log in "${logs[@]}"; do
+              cp "$log" start-check/
+              # A failed start keeps the process alive behind a message box.
+              if grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} panic( |$)|The app could not start' "$log"; then
+                failed=1
+              fi
+            done
+          fi
+
+          if [ "$screenshot_ok" -ne 1 ]; then
+            echo "Screenshot failed" >&2
+            failed=1
+          fi
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Start the app and capture a screenshot (Windows)
+        id: start_windows
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.build.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = (Get-Location).Path
+          $checkDir = Join-Path $root 'start-check'
+          New-Item -ItemType Directory -Path $checkDir -Force | Out-Null
+
+          $app = $null
+          $failed = $false
+          try {
+            try {
+              Set-DisplayResolution -Width 1920 -Height 1080 -Force -ErrorAction Stop
+            } catch {
+              Write-Warning "Could not set display resolution: $_"
+            }
+
+            $stdout = Join-Path $checkDir 'stdout.log'
+            $stderr = Join-Path $checkDir 'stderr.log'
+            $exe = Join-Path $root 'target/debug/eve-means-of-profit.exe'
+            $app = Start-Process -FilePath $exe -WorkingDirectory $root -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+
+            Start-Sleep -Seconds 20
+
+            $screenshotOk = $true
+            $screenshotError = ''
+            $screenshotPath = Join-Path $checkDir 'screenshot.png'
+            try {
+              Add-Type -AssemblyName System.Windows.Forms
+              Add-Type -AssemblyName System.Drawing
+              $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+              $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+              try {
+                $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+                $bitmap.Save($screenshotPath, [System.Drawing.Imaging.ImageFormat]::Png)
+              } finally {
+                $graphics.Dispose()
+                $bitmap.Dispose()
+              }
+            } catch {
+              $screenshotOk = $false
+              $screenshotError = "$_"
+            }
+            if (-not (Test-Path $screenshotPath)) {
+              $screenshotOk = $false
+              if (-not $screenshotError) { $screenshotError = 'screenshot.png was not written' }
+            }
+
+            $app.Refresh()
+            if ($app.HasExited) {
+              Write-Host "App exited with code $($app.ExitCode)"
+              Write-Host '--- stdout ---'
+              if (Test-Path $stdout) { Get-Content $stdout }
+              Write-Host '--- stderr ---'
+              if (Test-Path $stderr) { Get-Content $stderr }
+              $failed = $true
+            } else {
+              Write-Host "App is running (pid $($app.Id))"
+            }
+
+            $logDir = Join-Path (Join-Path (Join-Path $env:APPDATA 'eve-means-of-profit') 'data') 'logs'
+            $logs = @()
+            if (Test-Path $logDir) {
+              $logs = @(Get-ChildItem -Path $logDir -Filter 'start-*.log' -File)
+            }
+            if ($logs.Count -eq 0) {
+              Write-Host "No app log file found in $logDir"
+              $failed = $true
+            } else {
+              foreach ($log in $logs) {
+                Copy-Item -Path $log.FullName -Destination $checkDir -Force
+                # A failed start keeps the process alive behind a message box.
+                $lines = Get-Content -Path $log.FullName
+                foreach ($line in $lines) {
+                  if ($line -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} panic( |$)' -or $line.Contains('The app could not start')) {
+                    Write-Host "Log failure: $line"
+                    $failed = $true
+                  }
+                }
+              }
+            }
+
+            if (-not $screenshotOk) {
+              Write-Host "Screenshot failed: $screenshotError"
+              $failed = $true
+            }
+          } finally {
+            if ($null -ne $app) {
+              $app.Refresh()
+              if (-not $app.HasExited) {
+                Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+                $app.WaitForExit()
+              }
+            }
+          }
+
+          if ($failed) {
+            exit 1
+          }
+
+      - name: Upload start check
+        if: ${{ !cancelled() && (steps.start_unix.outcome == 'success' || steps.start_unix.outcome == 'failure' || steps.start_windows.outcome == 'success' || steps.start_windows.outcome == 'failure') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: start-check-${{ runner.os }}
+          path: start-check
+          if-no-files-found: error
