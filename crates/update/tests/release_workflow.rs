@@ -84,15 +84,6 @@ mod tests {
     }
 
     #[test]
-    fn publish_waits_for_every_platform() {
-        let text = workflow();
-        assert!(
-            text.contains("needs: [check, windows, linux, macos]"),
-            "publish does not need all three platform builds"
-        );
-    }
-
-    #[test]
     fn the_macos_job_runs_on_apple_silicon_and_bundles_the_app() {
         let text = workflow();
         let (_, rest) = text
@@ -152,6 +143,225 @@ mod tests {
             let text = read(file);
             assert!(text.contains(needle), "{file} does not contain {needle}");
         }
+    }
+}
+
+/// Nothing is published unless the checks pass, and nothing unchecked goes into a release.
+#[cfg(test)]
+mod gates {
+    const RELEASE: &str = include_str!("../../../.github/workflows/release.yml");
+    const CHECKS: &str = include_str!("../../../.github/workflows/checks.yml");
+    const LIBRARIES: &str = include_str!("../../../.github/workflows/libraries.yml");
+
+    /// The lines of one job, without comments.
+    fn job(text: &str, name: &str) -> Option<String> {
+        let start = format!("  {name}:");
+        let lines: Vec<&str> = text
+            .lines()
+            .skip_while(|line| *line != "jobs:")
+            .skip_while(|line| *line != start)
+            .skip(1)
+            .take_while(|line| line.is_empty() || line.starts_with("   "))
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// The value of a job's own `key: value` line, not one of its steps'.
+    fn setting<'a>(job: &'a str, key: &str) -> Option<&'a str> {
+        job.lines()
+            .find_map(|line| {
+                line.strip_prefix("    ")?
+                    .strip_prefix(key)?
+                    .strip_prefix(':')
+            })
+            .map(str::trim)
+    }
+
+    /// Why this release file could publish without passing checks, if it could.
+    fn publish_gap(release: &str) -> Option<String> {
+        let Some(publish) = job(release, "publish") else {
+            return Some("there is no publish job".to_owned());
+        };
+        let needs: Vec<&str> = setting(&publish, "needs")
+            .unwrap_or_default()
+            .trim_matches(['[', ']'])
+            .split(',')
+            .map(str::trim)
+            .collect();
+        for name in [
+            "check",
+            "system-checks",
+            "libraries",
+            "windows",
+            "linux",
+            "macos",
+        ] {
+            if !needs.contains(&name) {
+                return Some(format!("publish does not wait for {name}"));
+            }
+            let Some(needed) = job(release, name) else {
+                return Some(format!("there is no {name} job"));
+            };
+            if needed.contains("continue-on-error") {
+                return Some(format!("{name} may fail and still count as passed"));
+            }
+        }
+        if setting(&publish, "if").is_some() {
+            return Some("publish has a condition, so it can run after a failure".to_owned());
+        }
+        for (name, file) in [("system-checks", "checks"), ("libraries", "libraries")] {
+            let called = job(release, name).unwrap_or_default();
+            let expected = format!("./.github/workflows/{file}.yml");
+            if setting(&called, "uses") != Some(expected.as_str()) {
+                return Some(format!("{name} does not run {file}.yml"));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn publish_waits_for_the_checks_and_every_build() {
+        assert_eq!(publish_gap(RELEASE), None);
+    }
+
+    #[test]
+    fn a_release_file_that_skips_the_checks_is_caught() {
+        let needs = "needs: [check, system-checks, libraries, windows, linux, macos]";
+        let checks = "uses: ./.github/workflows/checks.yml";
+        for (from, to, gap) in [
+            (
+                needs,
+                "needs: [check, libraries, windows, linux, macos]",
+                "publish does not wait for system-checks",
+            ),
+            (
+                needs,
+                "needs: [check, system-checks, windows, linux, macos]",
+                "publish does not wait for libraries",
+            ),
+            (
+                needs,
+                "needs: [check, system-checks, libraries, windows, linux, macos]\n    if: ${{ always() }}",
+                "publish has a condition, so it can run after a failure",
+            ),
+            (
+                checks,
+                "uses: ./.github/workflows/other.yml",
+                "system-checks does not run checks.yml",
+            ),
+            (
+                "  system-checks:\n",
+                "  # system-checks:\n",
+                "there is no system-checks job",
+            ),
+        ] {
+            assert!(RELEASE.contains(from), "the release file has no {from}");
+            let changed = RELEASE.replacen(from, to, 1);
+            assert_eq!(publish_gap(&changed).as_deref(), Some(gap));
+        }
+    }
+
+    #[test]
+    fn the_checks_cover_every_system_and_cannot_pass_after_a_failure() {
+        for text in [CHECKS, LIBRARIES] {
+            assert!(
+                text.contains("\n  workflow_call:\n"),
+                "a release cannot call it"
+            );
+            assert!(!text.contains("continue-on-error"), "a failure is ignored");
+        }
+        let checks = job(CHECKS, "checks").expect("there is no checks job");
+        assert_eq!(setting(&checks, "if"), None, "the checks can be skipped");
+        for needed in [
+            "\n          - ubuntu-24.04",
+            "\n          - windows-latest",
+            "\n          - macos-latest",
+            "run: cargo fmt --all --check",
+            "run: cargo clippy --workspace --all-targets --locked -- -D warnings",
+            "run: cargo test --workspace --locked --no-fail-fast",
+        ] {
+            assert!(checks.contains(needed), "the checks have no {needed}");
+        }
+        let libraries = job(LIBRARIES, "libraries").expect("there is no libraries job");
+        assert_eq!(setting(&libraries, "if"), None, "the check can be skipped");
+        assert!(libraries.contains("check licenses sources"));
+        assert!(
+            libraries.contains(
+                "NOTICES_BLOCK: ${{ github.event_name == 'schedule' || github.ref_type == 'tag' }}"
+            ),
+            "a security notice does not stop a release"
+        );
+    }
+
+    #[test]
+    fn the_signing_key_stays_out_of_the_checks() {
+        assert!(!RELEASE.contains("secrets: inherit"));
+        assert!(!CHECKS.contains("secrets."));
+        assert!(!LIBRARIES.contains("secrets."));
+    }
+
+    #[test]
+    fn the_release_uses_the_same_rust_version_as_the_checks() {
+        let version = |text: &str| {
+            text.lines()
+                .find_map(|line| line.trim().strip_prefix("RUSTUP_TOOLCHAIN: "))
+                .map(str::to_owned)
+        };
+        let fixed = version(CHECKS).expect("the checks do not fix a Rust version");
+        assert!(fixed.starts_with(|first: char| first.is_ascii_digit()));
+        assert_eq!(version(RELEASE).as_deref(), Some(fixed.as_str()));
+        assert_eq!(version(LIBRARIES).as_deref(), Some(fixed.as_str()));
+        let install = format!("- run: rustup toolchain install {fixed} --profile minimal\n");
+        for name in ["windows", "linux", "macos"] {
+            let build = job(RELEASE, name).expect("a build job is missing");
+            let (before, _) = build
+                .split_once("cargo build --release")
+                .expect("a build job builds nothing");
+            assert!(before.contains(&install), "{name} does not install {fixed}");
+        }
+    }
+
+    #[test]
+    fn downloaded_tools_are_checked_before_they_run() {
+        for (text, name, files, first_use) in [
+            (
+                RELEASE,
+                "linux",
+                &["appimagetool-x86_64.AppImage", "runtime-x86_64"][..],
+                "chmod +x",
+            ),
+            (
+                LIBRARIES,
+                "libraries",
+                &["cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz"][..],
+                "tar -xzf",
+            ),
+        ] {
+            let job = job(text, name).expect("the job is missing");
+            assert_eq!(job.matches("curl ").count(), files.len(), "{name}");
+            assert!(!job.contains("/continuous/"), "{name} loads a moving file");
+            let (_, rest) = job
+                .split_once("sha256sum -c - <<'SUMS'\n")
+                .expect("nothing is checked");
+            let (sums, after) = rest.split_once("SUMS\n").expect("the list does not end");
+            assert!(after.contains(first_use), "{name} runs before the check");
+            for file in files {
+                let listed = sums.lines().any(|line| {
+                    line.trim().split_once("  ").is_some_and(|(sum, listed)| {
+                        listed == *file
+                            && sum.len() == 64
+                            && sum.chars().all(|digit| digit.is_ascii_hexdigit())
+                    })
+                });
+                assert!(listed, "{file} has no fingerprint");
+            }
+        }
+        let linux = job(RELEASE, "linux").expect("there is no Linux job");
+        assert!(
+            linux.contains("--runtime-file runtime-x86_64"),
+            "the packaging tool downloads a file of its own"
+        );
     }
 }
 
