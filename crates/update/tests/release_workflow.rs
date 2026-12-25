@@ -1,4 +1,4 @@
-//! The release workflow builds the program for Windows and Linux from a version tag.
+//! The release workflow builds the program for Windows, Linux and macOS from a version tag.
 
 #[cfg(test)]
 mod tests {
@@ -26,7 +26,6 @@ mod tests {
         let lower = text.to_lowercase();
         assert!(!lower.contains("pull_request"), "a pull request builds too");
         assert!(!lower.contains("prerelease"), "a prerelease field is set");
-        assert!(!lower.contains("macos"), "a macOS build is set up");
     }
 
     #[test]
@@ -41,11 +40,16 @@ mod tests {
             pinned.contains("eve-means-of-profit-0.1.0-linux-x86_64.AppImage"),
             "no Linux program named for version 0.1.0"
         );
+        assert!(
+            pinned.contains("eve-means-of-profit-0.1.0-macos-arm64.zip"),
+            "no macOS program named for version 0.1.0"
+        );
         let windows = format!("eve-means-of-profit-{VERSION}-windows-x86_64.exe");
         let linux = format!("eve-means-of-profit-{VERSION}-linux-x86_64.AppImage");
+        let macos = format!("eve-means-of-profit-{VERSION}-macos-arm64.zip");
         assert!(
-            text.contains(&windows) && text.contains(&linux),
-            "the artifact names do not both take the version from the check job"
+            text.contains(&windows) && text.contains(&linux) && text.contains(&macos),
+            "the artifact names do not all take the version from the check job"
         );
     }
 
@@ -67,15 +71,64 @@ mod tests {
     }
 
     #[test]
-    fn keeps_both_programs_as_artifacts() {
+    fn keeps_all_programs_as_artifacts() {
         let text = workflow();
         assert!(text.contains("name: eve-means-of-profit-windows-x86_64"));
         assert!(text.contains("name: eve-means-of-profit-linux-x86_64"));
+        assert!(text.contains("name: eve-means-of-profit-macos-arm64"));
         assert_eq!(
             text.matches("actions/upload-artifact@v4").count(),
-            2,
-            "not exactly two artifacts are uploaded"
+            3,
+            "not exactly three artifacts are uploaded"
         );
+    }
+
+    #[test]
+    fn publish_waits_for_every_platform() {
+        let text = workflow();
+        assert!(
+            text.contains("needs: [check, windows, linux, macos]"),
+            "publish does not need all three platform builds"
+        );
+    }
+
+    #[test]
+    fn the_macos_job_runs_on_apple_silicon_and_bundles_the_app() {
+        let text = workflow();
+        let (_, rest) = text
+            .split_once("\n  macos:\n")
+            .expect("there is no macOS job");
+        let (job, _) = rest
+            .split_once("\n  publish:\n")
+            .expect("the macOS job does not end before publish");
+        assert!(
+            job.contains("runs-on: macos-15"),
+            "the macOS job does not run on macos-15"
+        );
+        assert!(
+            job.contains("packaging/macos/bundle.sh"),
+            "the macOS job does not call bundle.sh"
+        );
+    }
+
+    #[test]
+    fn the_macos_app_bundle_declares_its_identity() {
+        let text = read("packaging/macos/Info.plist");
+        for (key, value) in [
+            ("CFBundleExecutable", "<string>eve-means-of-profit</string>"),
+            (
+                "CFBundleIdentifier",
+                "<string>io.github.axillv.eve-means-of-profit</string>",
+            ),
+            ("CFBundleIconFile", "<string>icon</string>"),
+            ("CFBundleShortVersionString", "<string>@VERSION@</string>"),
+        ] {
+            let pair = format!("<key>{key}</key>\n\t{value}");
+            assert!(
+                text.contains(&pair),
+                "Info.plist does not set {key} to its value"
+            );
+        }
     }
 
     #[test]
@@ -122,6 +175,7 @@ mod signing {
         for file in [
             "eve-means-of-profit-0.1.0-windows-x86_64.exe",
             "eve-means-of-profit-0.1.0-linux-x86_64.AppImage",
+            "eve-means-of-profit-0.1.0-macos-arm64.zip",
         ] {
             let expected = format!("-t \"{}\"", trusted_comment(v, file));
             assert!(
@@ -132,7 +186,7 @@ mod signing {
     }
 
     #[test]
-    fn the_release_carries_both_signatures() {
+    fn the_release_carries_all_signatures() {
         let text = with_release_version(&signed_workflow_text());
         assert!(
             text.contains("gh release create \"v0.1.0\""),
@@ -145,6 +199,14 @@ mod signing {
         assert!(
             text.contains("dist/eve-means-of-profit-0.1.0-linux-x86_64.AppImage.minisig"),
             "the Linux signature is not uploaded"
+        );
+        assert!(
+            text.contains("dist/eve-means-of-profit-0.1.0-macos-arm64.zip"),
+            "the macOS zip is not uploaded"
+        );
+        assert!(
+            text.contains("dist/eve-means-of-profit-0.1.0-macos-arm64.zip.minisig"),
+            "the macOS signature is not uploaded"
         );
     }
 
