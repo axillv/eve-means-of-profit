@@ -30,9 +30,10 @@ type InstallProgram<'a> = dyn FnMut(&Path, &Target, Option<&Path>) -> Result<(),
 /// Downloads and checks `release`'s program, puts it in place of the running one while keeping
 /// the old one aside, removes the downloaded copy, and leaves the note the next start reads.
 ///
-/// A note left by this still-running version for the same program means the installed file is
-/// the newer version that was installed and the kept copy is the running one. If that install
-/// already put `release`'s version in place, this returns without touching anything.
+/// A note left by this still-running version for the same program with stage `Installed` or
+/// `Starting` (not `RolledBack`) means the installed file is the newer version that was
+/// installed and the kept copy is the running one. If that install already put `release`'s
+/// version in place, this returns without touching anything.
 ///
 /// The first failure returns and the later steps do not run.
 pub fn install_release(
@@ -68,7 +69,7 @@ fn install_release_using(
         Err(error) => return Err(error),
     };
     let waiting = note.as_ref().filter(|pending| {
-        pending.stage == Stage::Installed
+        matches!(pending.stage, Stage::Installed | Stage::Starting)
             && pending.from == here.running
             && pending.program == here.target.program()
     });
@@ -432,6 +433,94 @@ mod tests {
         let fetch = FakeFetch::new(signature, newest);
         let target = app.target();
         let update = app.update_dir();
+
+        let result = install_release(
+            &fetch,
+            &release,
+            &here(&target, &key),
+            &update,
+            &mut |_done, _total| {},
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(fs::read(&app.program).unwrap(), newest);
+        assert_eq!(
+            fs::read(update.join(PREVIOUS_DIR).join("eve.AppImage")).unwrap(),
+            b"old"
+        );
+        assert_eq!(
+            pending::read(&update),
+            Ok(Some(Pending {
+                from: version("0.1.0"),
+                to: version("0.3.0"),
+                program: app.program,
+                stage: Stage::Installed,
+                restart: false,
+            }))
+        );
+        assert!(!update.join(file).exists());
+    }
+
+    #[test]
+    fn the_second_press_for_the_same_version_while_starting_changes_nothing() {
+        let app = App::new();
+        install_first_update(&app);
+        let update = app.update_dir();
+        let starting = Pending {
+            from: version("0.1.0"),
+            to: version("0.2.0"),
+            program: app.program.clone(),
+            stage: Stage::Starting,
+            restart: false,
+        };
+        pending::write(&update, &starting).unwrap();
+        let program_before = fs::read(&app.program).unwrap();
+        let previous_before = fs::read(update.join(PREVIOUS_DIR).join("eve.AppImage")).unwrap();
+        let note_before = fs::read(update.join("pending.txt")).unwrap();
+        let target = app.target();
+
+        let fetch = CountingFetch::new();
+        let result = install_release(
+            &fetch,
+            &release(),
+            &here(&target, "unused"),
+            &update,
+            &mut |_done, _total| panic!("the second press must not report progress"),
+        );
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(fetch.calls(), 0);
+        assert_eq!(fs::read(&app.program).unwrap(), program_before);
+        assert_eq!(
+            fs::read(update.join(PREVIOUS_DIR).join("eve.AppImage")).unwrap(),
+            previous_before
+        );
+        assert_eq!(fs::read(update.join("pending.txt")).unwrap(), note_before);
+        assert_eq!(pending::read(&update), Ok(Some(starting)));
+    }
+
+    #[test]
+    fn a_newer_release_while_starting_keeps_the_running_copy() {
+        let app = App::new();
+        install_first_update(&app);
+        let update = app.update_dir();
+        pending::write(
+            &update,
+            &Pending {
+                from: version("0.1.0"),
+                to: version("0.2.0"),
+                program: app.program.clone(),
+                stage: Stage::Starting,
+                restart: false,
+            },
+        )
+        .unwrap();
+        let newest = b"newest program";
+        let release = release_of("0.3.0", newest);
+        let file = program_name(version("0.3.0"), Platform::LinuxAppImage);
+        let (key, signature) = signed(newest, &trusted_comment(version("0.3.0"), &file));
+        let fetch = FakeFetch::new(signature, newest);
+        let target = app.target();
 
         let result = install_release(
             &fetch,

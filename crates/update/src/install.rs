@@ -600,6 +600,7 @@ mod tests {
         assert!(!app.dir.path().join("apps/.eve.AppImage.new").exists());
     }
 
+    #[cfg(unix)]
     fn running_as_root() -> bool {
         match std::process::Command::new("id").arg("-u").output() {
             Ok(output) => output.stdout == b"0\n",

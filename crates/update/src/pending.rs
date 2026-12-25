@@ -171,7 +171,7 @@ fn program(line: Option<&[u8]>) -> Result<PathBuf, UpdateError> {
         .strip_prefix(b"program ")
         .ok_or(UpdateError::BadPending(3))?;
     let Ok(text) = std::str::from_utf8(rest) else {
-        return Err(UpdateError::Io("program path is not text".to_owned()));
+        return Err(UpdateError::BadPending(3));
     };
     if text.is_empty() {
         return Err(UpdateError::BadPending(3));
@@ -395,7 +395,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn read_names_a_program_path_that_is_not_text() {
+    fn read_reports_the_line_of_a_program_path_that_is_not_text() {
         let temp = tempdir().unwrap();
         let dir = temp.path().join("update");
         fs::create_dir_all(&dir).unwrap();
@@ -405,9 +405,6 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            read(&dir),
-            Err(UpdateError::Io("program path is not text".to_owned()))
-        );
+        assert_eq!(read(&dir), Err(UpdateError::BadPending(3)));
     }
 }
