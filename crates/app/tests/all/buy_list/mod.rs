@@ -463,7 +463,7 @@ fn start_window(env: &Env, world: &World, size: Vec2) -> Harness<'static, App> {
     let mut harness = Harness::builder()
         .with_size(size)
         .with_max_steps(crate::SETTLE_STEPS)
-        .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
+        .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
     crate::ui::no_images(&mut harness);
     harness.state_mut().show_page(Page::Build);
     harness

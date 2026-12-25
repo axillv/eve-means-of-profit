@@ -393,7 +393,7 @@ mod tests {
             .with_size(vec2(1280.0, 800.0))
             .with_max_steps(crate::SETTLE_STEPS)
             .build_eframe(move |cc| {
-                let mut app = App::new(&cc.egui_ctx, config).expect("the app starts");
+                let mut app = crate::ui::start_on_today(&cc.egui_ctx, config);
                 // Waits for the start-up reads before the first frame, so the first frame records
                 // the net worth baseline and queues no price-copy job on the worker ahead of the
                 // market download below.

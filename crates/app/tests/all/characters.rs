@@ -231,7 +231,7 @@ fn open_app(env: &Env, eve: &FakeEve, hooks: bool) -> Harness<'static, App> {
     let mut harness = Harness::builder()
         .with_size(vec2(1280.0, 800.0))
         .with_max_steps(crate::SETTLE_STEPS)
-        .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
+        .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
     // The net worth copy job asks PLEX's market: keep these tests off the real network.
     harness.state_mut().shared_mut().plex_http = Arc::new(NoPlex);
     if hooks {

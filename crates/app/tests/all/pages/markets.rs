@@ -855,7 +855,7 @@ fn update_harness_at(
     let mut harness = Harness::builder()
         .with_size(vec2(1280.0, 720.0))
         .with_max_steps(crate::SETTLE_STEPS)
-        .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
+        .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
     crate::ui::no_images(&mut harness);
     harness.state_mut().shared_mut().market = Arc::new(Prices::new(Box::new(EmptyForge)));
     harness.state_mut().shared_mut().plex_http = Arc::new(esi.clone());

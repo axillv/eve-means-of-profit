@@ -546,7 +546,7 @@ fn start(env: &Env, eve: FakeEve, clock: i64) -> Harness<'static, App> {
         .with_size(vec2(1280.0, 800.0))
         .with_max_steps(crate::SETTLE_STEPS)
         .build_eframe(move |cc| {
-            let mut app = App::new(&cc.egui_ctx, config).expect("the app starts");
+            let mut app = crate::ui::start_on_today(&cc.egui_ctx, config);
             crate::ui::wait_for_worker(app.shared_mut());
             app
         });

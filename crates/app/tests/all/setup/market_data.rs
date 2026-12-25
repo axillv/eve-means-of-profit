@@ -406,7 +406,7 @@ fn import_harness(folders: &Folders, clock: &Arc<AtomicI64>) -> Harness<'static,
     let mut harness = Harness::builder()
         .with_size(vec2(1280.0, 720.0))
         .with_max_steps(crate::SETTLE_STEPS)
-        .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
+        .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
     harness.run_steps(2);
     harness
 }
