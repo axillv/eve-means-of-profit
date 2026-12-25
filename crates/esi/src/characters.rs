@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -34,13 +34,37 @@ struct CharacterFile {
     characters: Vec<Character>,
 }
 
+/// Only the version, read before the rows so a newer file is left for a newer app.
+#[derive(Deserialize)]
+struct VersionHeader {
+    version: Option<u32>,
+}
+
+/// Why the list could not be opened as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListProblem {
+    /// The damaged file was renamed aside and a new list was started.
+    SetAside { to: PathBuf },
+    /// A newer version wrote the file; it is left as it is and writes are refused.
+    Newer { path: PathBuf },
+    /// The file could not be read or renamed aside; writes are refused.
+    Unreadable { path: PathBuf, reason: String },
+}
+
 /// `<dir>/characters.json`, in the order the characters were added.
 pub struct CharacterList {
     path: PathBuf,
     rows: Vec<Character>,
+    problem: Option<ListProblem>,
 }
 
 impl CharacterList {
+    /// Always gives a list: a damaged file is renamed aside, and an unreadable or newer file is
+    /// left where it is and described by [`Self::problem`].
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "keeps its existing Result signature for callers"
+    )]
     pub fn open(dir: &Path) -> Result<Self, EsiError> {
         let path = dir.join(FILE_NAME);
         let bytes = match fs::read(&path) {
@@ -49,22 +73,42 @@ impl CharacterList {
                 return Ok(Self {
                     path,
                     rows: Vec::new(),
+                    problem: None,
                 });
             }
-            Err(error) => return Err(EsiError::bad_file(&path, error.to_string())),
+            Err(error) => {
+                let reason = error.to_string();
+                return Ok(Self {
+                    path: path.clone(),
+                    rows: Vec::new(),
+                    problem: Some(ListProblem::Unreadable { path, reason }),
+                });
+            }
         };
-        let file: CharacterFile = serde_json::from_slice(&bytes)
-            .map_err(|error| EsiError::bad_file(&path, error.to_string()))?;
-        if file.version != 1 {
-            return Err(EsiError::bad_file(
-                &path,
-                format!("unknown version {}", file.version),
-            ));
+        let version = match serde_json::from_slice::<VersionHeader>(&bytes) {
+            Ok(header) => header.version,
+            Err(_) => None,
+        };
+        match version {
+            Some(version) if version > 1 => Ok(Self {
+                path: path.clone(),
+                rows: Vec::new(),
+                problem: Some(ListProblem::Newer { path }),
+            }),
+            Some(1) => match serde_json::from_slice::<CharacterFile>(&bytes) {
+                Ok(file) => Ok(Self {
+                    path,
+                    rows: file.characters,
+                    problem: None,
+                }),
+                Err(_) => Ok(set_aside(dir, path)),
+            },
+            _ => Ok(set_aside(dir, path)),
         }
-        Ok(Self {
-            path,
-            rows: file.characters,
-        })
+    }
+
+    pub fn problem(&self) -> Option<&ListProblem> {
+        self.problem.as_ref()
     }
 
     pub fn all(&self) -> &[Character] {
@@ -73,6 +117,22 @@ impl CharacterList {
 
     pub fn get(&self, id: u64) -> Option<&Character> {
         self.rows.iter().find(|row| row.id == id)
+    }
+
+    /// The error a write gives when the list on disk must stay as it is.
+    pub(crate) fn write_refusal(&self) -> Option<EsiError> {
+        match &self.problem {
+            None | Some(ListProblem::SetAside { .. }) => None,
+            Some(ListProblem::Newer { path }) => Some(EsiError::BadFile {
+                path: path.clone(),
+                reason: "the list was made by a newer version of the app and was left unchanged"
+                    .to_owned(),
+            }),
+            Some(ListProblem::Unreadable { path, reason }) => Some(EsiError::BadFile {
+                path: path.clone(),
+                reason: format!("the list could not be read and was left unchanged: {reason}"),
+            }),
+        }
     }
 
     /// Adds the character, or replaces the name, scopes and login of the row that has its id (keeping its place and `added_at`).
@@ -95,6 +155,9 @@ impl CharacterList {
     }
 
     pub fn set_login(&mut self, id: u64, login: Login) -> Result<(), EsiError> {
+        if let Some(error) = self.write_refusal() {
+            return Err(error);
+        }
         let mut rows = self.rows.clone();
         let row = rows
             .iter_mut()
@@ -105,6 +168,9 @@ impl CharacterList {
     }
 
     pub fn remove(&mut self, id: u64) -> Result<(), EsiError> {
+        if let Some(error) = self.write_refusal() {
+            return Err(error);
+        }
         let mut rows = self.rows.clone();
         rows.retain(|row| row.id != id);
         self.commit(rows)
@@ -112,6 +178,9 @@ impl CharacterList {
 
     /// The file is written before the list changes, so a failed write leaves the list as it was.
     fn commit(&mut self, rows: Vec<Character>) -> Result<(), EsiError> {
+        if let Some(error) = self.write_refusal() {
+            return Err(error);
+        }
         let bytes = serde_json::to_vec(&CharacterFile {
             version: 1,
             characters: rows.clone(),
@@ -119,6 +188,52 @@ impl CharacterList {
         .map_err(|error| EsiError::bad_file(&self.path, error.to_string()))?;
         write_atomic(&self.path, &bytes, false)?;
         self.rows = rows;
+        if matches!(self.problem, Some(ListProblem::SetAside { .. })) {
+            self.problem = None;
+        }
         Ok(())
     }
+}
+
+/// Starts an empty list after renaming the damaged file aside, or leaves it and refuses writes
+/// when it cannot be moved.
+fn set_aside(dir: &Path, path: PathBuf) -> CharacterList {
+    match move_aside(&path, dir) {
+        Ok(to) => CharacterList {
+            path,
+            rows: Vec::new(),
+            problem: Some(ListProblem::SetAside { to }),
+        },
+        Err(error) => {
+            let reason = format!("could not set the damaged file aside: {error}");
+            CharacterList {
+                path: path.clone(),
+                rows: Vec::new(),
+                problem: Some(ListProblem::Unreadable { path, reason }),
+            }
+        }
+    }
+}
+
+/// Moves the damaged file to `characters.damaged.json`, then `-2`, `-3` and so on, never
+/// replacing an existing file.
+fn move_aside(path: &Path, dir: &Path) -> io::Result<PathBuf> {
+    for index in 1u32.. {
+        let name = if index == 1 {
+            "characters.damaged.json".to_owned()
+        } else {
+            format!("characters.damaged-{index}.json")
+        };
+        let to = dir.join(name);
+        // A broken link counts as taken too, so nothing is ever replaced.
+        match fs::symlink_metadata(&to) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                fs::rename(path, &to)?;
+                return Ok(to);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("no free name for the damaged file"))
 }

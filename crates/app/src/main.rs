@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use eve_means_of_profit::session::LiveEve;
 use eve_means_of_profit::settings_window::VERSION;
-use eve_means_of_profit::status::logfile;
+use eve_means_of_profit::status::{Notice, logfile};
 use eve_means_of_profit::{App, AppConfig, BeforeWindow, after_window, before_window};
 use mop_sde::HttpFetch;
 use mop_update::Version;
@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
-    let (notices, first_start) =
+    let (mut notices, first_start) =
         match before_window(data_dir, Version::parse(VERSION)?, Target::running()) {
             BeforeWindow::Run {
                 notices,
@@ -55,12 +55,16 @@ fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
                 return Ok(());
             }
         };
+    let eve = LiveEve::open(data_dir)?;
+    if let Some(text) = eve.start_notice() {
+        notices.push(Notice::error(text));
+    }
     let config = AppConfig {
         data_dir: data_dir.to_path_buf(),
         cache_dir: cache_dir.to_path_buf(),
         fetch: Box::new(HttpFetch::new()),
         clock: Box::new(system_clock),
-        eve: Box::new(LiveEve::open(data_dir)?),
+        eve: Box::new(eve),
         market: Box::new(mop_market::http::UreqHttp::new()),
     };
     let icon = window_icon()?;

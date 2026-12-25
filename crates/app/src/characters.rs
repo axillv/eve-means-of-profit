@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use egui::{Context, Id, Ui};
 use mop_esi::auth::CLIENT_ID;
 use mop_esi::character_data::CharacterData;
-use mop_esi::characters::{Character, Login};
+use mop_esi::characters::Character;
 use mop_esi::error::EsiError;
 use mop_esi::places::StructureNames;
 use mop_jeve::JeveData;
@@ -155,7 +155,10 @@ enum Msg {
     Notice(Notice),
     /// The login ended without a character; the notice says why, when it needs saying.
     LoginEnded(Notice),
-    LoggedIn(Character),
+    LoggedIn {
+        character: Character,
+        unsaved: bool,
+    },
     Refreshed(Box<refresh::Outcome>),
     RefreshDone(Option<Notice>),
     Removed {
@@ -270,7 +273,7 @@ pub fn refresh_all(cx: &mut Shared, ctx: &Context, explicit: bool) {
             .iter()
             .map(|character| character.id)
             .collect();
-        start_refresh(&mut inner, cx, ctx, &ids);
+        start_refresh(&mut inner, cx, ctx, &ids, true);
     }
     if explicit {
         jeve::read_again(&mut inner, cx, ctx);
@@ -364,11 +367,11 @@ fn act(inner: &mut Inner, cx: &mut Shared, ctx: &Context, click: list::Click) {
                 .iter()
                 .map(|character| character.id)
                 .collect();
-            start_refresh(inner, cx, ctx, &ids);
+            start_refresh(inner, cx, ctx, &ids, true);
         }
         list::Click::Refresh(id) => {
             crate::table::resort_all(ctx);
-            start_refresh(inner, cx, ctx, &[id]);
+            start_refresh(inner, cx, ctx, &[id], true);
         }
         list::Click::Remove(id) => {
             let name = name_of(cx, id);
@@ -453,14 +456,35 @@ fn run_login(
             return Msg::LoginEnded(Notice::error(format!("Could not log in: {error}")));
         }
     };
-    let finished = lock_eve(eve).finish_login(&code);
+    let (finished, unsaved) = {
+        let mut login = lock_eve(eve);
+        let finished = login.finish_login(&code);
+        let unsaved = match &finished {
+            Ok(character) => login.login_unsaved(character.id),
+            Err(_) => false,
+        };
+        (finished, unsaved)
+    };
     match finished {
-        Ok(character) => Msg::LoggedIn(character),
+        Ok(character) => Msg::LoggedIn { character, unsaved },
         Err(error) => Msg::LoginEnded(Notice::error(format!("Could not log in: {error}"))),
     }
 }
 
-fn start_refresh(inner: &mut Inner, cx: &mut Shared, ctx: &Context, ids: &[u64]) {
+/// The one notice shown when a character's login key could not be saved.
+pub(super) fn unsaved_notice(name: &str) -> Notice {
+    Notice::error(format!(
+        "{name} is logged in, but the login could not be saved. Unlock your keychain, or you may have to log in again after a restart."
+    ))
+}
+
+fn start_refresh(
+    inner: &mut Inner,
+    cx: &mut Shared,
+    ctx: &Context,
+    ids: &[u64],
+    announce_unsaved: bool,
+) {
     let mut targets: Vec<refresh::Target> = cx
         .session
         .characters()
@@ -474,6 +498,7 @@ fn start_refresh(inner: &mut Inner, cx: &mut Shared, ctx: &Context, ids: &[u64])
                 .character_data(character.id)
                 .cloned()
                 .unwrap_or_else(|| CharacterData::new(character.id)),
+            announce_unsaved,
         })
         .collect();
     if targets.is_empty() {
@@ -533,12 +558,16 @@ fn apply(inner: &mut Inner, cx: &mut Shared, ctx: &Context, msg: Msg) {
             inner.waiting = None;
             cx.notices.push(notice);
         }
-        Msg::LoggedIn(character) => {
+        Msg::LoggedIn { character, unsaved } => {
             inner.busy = None;
             inner.waiting = None;
             let id = character.id;
+            let name = character.name.clone();
             cx.session.put_character(character);
-            start_refresh(inner, cx, ctx, &[id]);
+            if unsaved {
+                cx.notices.push(unsaved_notice(&name));
+            }
+            start_refresh(inner, cx, ctx, &[id], !unsaved);
         }
         Msg::Refreshed(outcome) => apply_outcome(cx, *outcome),
         Msg::RefreshDone(notice) => {
@@ -583,16 +612,19 @@ fn apply_outcome(cx: &mut Shared, outcome: refresh::Outcome) {
     if let Some(names) = outcome.structures {
         cx.session.set_structures(names);
     }
-    if outcome.expired
-        && let Some(held) = cx
+    if let Some(login) = outcome.login {
+        let held = cx
             .session
             .characters()
             .iter()
             .find(|character| character.id == outcome.id)
-    {
-        let mut expired = held.clone();
-        expired.login = Login::Expired;
-        cx.session.put_character(expired);
+            .cloned();
+        if let Some(mut updated) = held
+            && updated.login != login
+        {
+            updated.login = login;
+            cx.session.put_character(updated);
+        }
     }
     cx.notices.extend(outcome.notices);
 }

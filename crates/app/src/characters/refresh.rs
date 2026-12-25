@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use mop_esi::character_data::{CharacterData, JobStatus, Kind, Refreshed};
+use mop_esi::characters::Login;
 use mop_esi::error::EsiError;
 use mop_esi::places::{FIRST_STRUCTURE_ID, StructureNames};
 use mop_esi::wallet::{JournalEntry, WalletTransaction};
@@ -12,7 +13,7 @@ use mop_store::hub_sales::Placement;
 use mop_store::wallet::{JournalRow, TransactionRow};
 use mop_store::{Store, StoreError};
 
-use super::Msg;
+use super::{Msg, unsaved_notice};
 use crate::build::prices::age_text;
 use crate::session::{EveAccess, lock_eve};
 use crate::status::Notice;
@@ -22,6 +23,8 @@ pub(super) struct Target {
     pub(super) id: u64,
     pub(super) name: String,
     pub(super) data: CharacterData,
+    /// False when the login itself already showed that its key could not be saved.
+    pub(super) announce_unsaved: bool,
 }
 
 /// What one character's refresh gives the page to apply.
@@ -32,8 +35,8 @@ pub(super) struct Outcome {
     /// The structure names after naming, when naming ran and EVE answered.
     pub(super) structures: Option<StructureNames>,
     pub(super) notices: Vec<Notice>,
-    /// The login turned out to be expired.
-    pub(super) expired: bool,
+    /// The login state to show: expired after a refused kind, otherwise what the login says.
+    pub(super) login: Option<Login>,
 }
 
 /// How many kinds answered and how many of those were not yet due.
@@ -204,7 +207,12 @@ fn refresh_one(
     now: i64,
     store: &mut Option<Store>,
 ) -> (Outcome, Tally) {
-    let Target { id, name, mut data } = target;
+    let Target {
+        id,
+        name,
+        mut data,
+        announce_unsaved,
+    } = target;
     let results = eve.refresh_all(&mut data, now);
     let mut notices = Vec::new();
     let mut tally = Tally::default();
@@ -264,12 +272,23 @@ fn refresh_one(
         )));
     }
     let named = name_structures(eve, &data, structures, now, &mut notices);
+    if announce_unsaved && eve.login_unsaved(id) {
+        notices.push(unsaved_notice(&name));
+    }
+    let login = if expired {
+        Some(Login::Expired)
+    } else {
+        eve.characters()
+            .into_iter()
+            .find(|character| character.id == id)
+            .map(|character| character.login)
+    };
     let outcome = Outcome {
         id,
         data: fetched.then_some(data),
         structures: named,
         notices,
-        expired,
+        login,
     };
     (outcome, tally)
 }
@@ -868,6 +887,7 @@ mod tests {
             id: CHARACTER,
             name: "Main".to_owned(),
             data: CharacterData::new(CHARACTER),
+            announce_unsaved: true,
         }
     }
 
@@ -1016,6 +1036,29 @@ mod tests {
                 .iter()
                 .any(|msg| matches!(msg, Msg::Refreshed(_)))
         );
+    }
+
+    #[test]
+    fn a_refresh_outcome_takes_the_listed_login_or_none_when_unlisted() {
+        let (_dir, store) = open_temp();
+        let mut slot = Some(store);
+        let mut eve = FakeEve::new(assets_fetched);
+        let (outcome, _) =
+            refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        assert_eq!(outcome.login, None);
+    }
+
+    #[test]
+    fn a_refresh_outcome_is_expired_when_a_kind_answered_login_expired() {
+        fn login_expired(_data: &mut CharacterData) -> Results {
+            vec![(Kind::Assets, Err(EsiError::LoginExpired))]
+        }
+        let (_dir, store) = open_temp();
+        let mut slot = Some(store);
+        let mut eve = FakeEve::new(login_expired);
+        let (outcome, _) =
+            refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        assert_eq!(outcome.login, Some(Login::Expired));
     }
 
     #[test]

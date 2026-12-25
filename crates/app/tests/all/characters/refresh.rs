@@ -22,6 +22,17 @@ fn limited(data: &mut CharacterData) -> Results {
     ]
 }
 
+fn login_of(harness: &mut Harness<'_, App>, id: u64) -> Option<Login> {
+    harness
+        .state_mut()
+        .shared_mut()
+        .session
+        .characters()
+        .iter()
+        .find(|character| character.id == id)
+        .map(|character| character.login)
+}
+
 /// Like [`open`], but saves no character file: the session holds only what the fake's login
 /// lists.
 fn open_without_saved(env: &Env, eve: &FakeEve) -> Harness<'static, App> {
@@ -235,6 +246,53 @@ fn an_expired_login_found_on_refresh_is_marked() {
     until(&mut harness, "Main's login", |h| {
         count(h, "Log in again") == 2
     });
+}
+
+#[test]
+fn an_unsaved_login_shows_one_error_notice_per_refresh_and_none_when_saved() {
+    {
+        let env = env();
+        let mut eve = FakeEve::new(&env, partial);
+        eve.unsaved.push(MAIN);
+        let mut harness = open(&env, &eve);
+        clear_notices(&mut harness);
+        press(&mut harness, "Refresh", 1);
+        let expected = "Main is logged in, but the login could not be saved. Unlock your keychain, or you may have to log in again after a restart.";
+        assert_eq!(notices(&mut harness), vec![expected.to_owned()]);
+        clear_notices(&mut harness);
+        press(&mut harness, "Refresh", 1);
+        assert_eq!(notices(&mut harness), vec![expected.to_owned()]);
+    }
+
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    clear_notices(&mut harness);
+    press(&mut harness, "Refresh", 1);
+    assert!(notices(&mut harness).is_empty());
+}
+
+#[test]
+fn an_expired_login_clears_after_a_good_refresh_without_a_restart() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    assert_eq!(login_of(&mut harness, ALT), Some(Login::Expired));
+    clear_notices(&mut harness);
+    eve.renew_login_on_refresh.store(true, Ordering::Relaxed);
+    press(&mut harness, "Refresh all", 0);
+    assert_eq!(login_of(&mut harness, ALT), Some(Login::Ok));
+}
+
+#[test]
+fn a_still_expired_login_stays_expired_after_a_refresh() {
+    let env = env();
+    let eve = FakeEve::new(&env, expired);
+    let mut harness = open(&env, &eve);
+    assert_eq!(login_of(&mut harness, ALT), Some(Login::Expired));
+    clear_notices(&mut harness);
+    press(&mut harness, "Refresh all", 0);
+    assert_eq!(login_of(&mut harness, ALT), Some(Login::Expired));
 }
 
 #[test]

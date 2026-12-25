@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
-use crate::characters::{Character, CharacterList, Login};
+use crate::characters::{Character, CharacterList, ListProblem, Login};
 use crate::error::EsiError;
 use crate::http::{Http, HttpRequest, encode};
 use crate::jwt::{self, Claims, Jwks};
@@ -132,6 +132,9 @@ impl Auth {
     /// Starts a login that asks for `scopes`, in the order given: the authorize URL lists exactly
     /// those permissions.
     pub fn begin_login_with(&self, scopes: &[&str]) -> Result<LoginStart, EsiError> {
+        if let Some(error) = self.characters.write_refusal() {
+            return Err(error);
+        }
         if self.client_id.is_empty() {
             return Err(EsiError::NoClientId);
         }
@@ -147,6 +150,9 @@ impl Auth {
         code: &str,
         now: i64,
     ) -> Result<Character, EsiError> {
+        if let Some(error) = self.characters.write_refusal() {
+            return Err(error);
+        }
         let tokens = token::exchange_code(
             &*self.http,
             &self.client_id,
@@ -224,6 +230,9 @@ impl Auth {
 
     /// Ends the login with EVE, then forgets the character. A failed revoke does not stop the removal.
     pub fn remove(&mut self, character_id: u64) -> Result<(), EsiError> {
+        if let Some(error) = self.characters.write_refusal() {
+            return Err(error);
+        }
         if self.characters.get(character_id).is_none() {
             return Err(EsiError::UnknownCharacter(character_id));
         }
@@ -242,6 +251,11 @@ impl Auth {
 
     pub fn characters(&self) -> &[Character] {
         self.characters.all()
+    }
+
+    /// Why the character list could not be opened as it is, or `None` when it was opened whole.
+    pub fn list_problem(&self) -> Option<&ListProblem> {
+        self.characters.problem()
     }
 
     /// Verifies a token against EVE's keys. The key set is fetched on first use and again once when the token names an unknown key.

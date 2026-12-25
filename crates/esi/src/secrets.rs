@@ -204,9 +204,11 @@ impl SecretStore for KeychainFirst {
         refused: &[RefreshToken],
     ) -> Result<Option<RefreshToken>, EsiError> {
         let mut file_error = None;
+        let mut file_refused = false;
         match self.file.get(character_id) {
             Ok(Some(token)) if !refused.contains(&token) => return Ok(Some(token)),
-            Ok(_) => {}
+            Ok(Some(_)) => file_refused = true,
+            Ok(None) => {}
             Err(error) => file_error = Some(error),
         }
         match self.keychain.get(character_id) {
@@ -216,12 +218,12 @@ impl SecretStore for KeychainFirst {
                 None => Ok(None),
             },
             Err(error) => {
-                if self.keychain_worked {
-                    Err(error)
-                } else if let Some(file_error) = file_error {
-                    Err(file_error)
-                } else {
+                // While the keychain is away the file holds the newest copy, so its refusal settles
+                // it. Otherwise the keychain may still hold a copy EVE has not refused.
+                if file_refused && !self.keychain_worked {
                     Ok(None)
+                } else {
+                    Err(file_error.unwrap_or(error))
                 }
             }
         }

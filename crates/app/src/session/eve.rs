@@ -12,7 +12,7 @@ use mop_core::stock::CharacterId;
 use mop_esi::auth::{Auth, CLIENT_ID, LoginStart, SCOPES};
 use mop_esi::callback;
 use mop_esi::character_data::{self, CharacterData, Kind, Refreshed};
-use mop_esi::characters::Character;
+use mop_esi::characters::{Character, ListProblem};
 use mop_esi::error::EsiError;
 use mop_esi::http::{Http, UreqHttp, encode};
 use mop_esi::industry::{self, IndustryData, IndustryKind};
@@ -77,6 +77,10 @@ pub struct StructureInfo {
 pub trait EveAccess: Send {
     /// The characters added to the login, in the order they were added.
     fn characters(&self) -> Vec<Character>;
+    /// Whether the character's login key could not be saved.
+    fn login_unsaved(&self, _character_id: u64) -> bool {
+        false
+    }
     /// Starts a login. The pending login holds the address the browser opens and the wait for the
     /// answer. The text is what the player reads when the login cannot start.
     fn begin_login(&mut self) -> Result<PendingLogin, String>;
@@ -217,11 +221,38 @@ impl LiveEve {
             pending: None,
         })
     }
+
+    /// The start-up notice for the character list, when it could not be opened as it is.
+    pub fn start_notice(&self) -> Option<String> {
+        self.auth.list_problem().map(start_notice_text)
+    }
+}
+
+/// The start-up text for a character list problem. Pure, so tests need no real keychain.
+pub fn start_notice_text(problem: &ListProblem) -> String {
+    match problem {
+        ListProblem::SetAside { to } => format!(
+            "The list of your logged-in characters was damaged, so the app started without it. Add your characters again on the Characters page. The damaged file was kept: {}",
+            to.display()
+        ),
+        ListProblem::Newer { path } => format!(
+            "The list of your logged-in characters was made by a newer version of the app. Update the app to see them. Nothing was changed: {}",
+            path.display()
+        ),
+        ListProblem::Unreadable { path, reason } => format!(
+            "The list of your logged-in characters could not be read ({reason}), so the app started without it. Check that you can open this file, then restart the app. Nothing was changed: {}",
+            path.display()
+        ),
+    }
 }
 
 impl EveAccess for LiveEve {
     fn characters(&self) -> Vec<Character> {
         self.auth.characters().to_vec()
+    }
+
+    fn login_unsaved(&self, character_id: u64) -> bool {
+        self.auth.unsaved_reason(character_id).is_some()
     }
 
     fn begin_login(&mut self) -> Result<PendingLogin, String> {

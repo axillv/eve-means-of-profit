@@ -25,19 +25,23 @@ use eve_means_of_profit::characters::list::{
 use eve_means_of_profit::characters::{forget_state, set_client_id_present, set_opener};
 use eve_means_of_profit::images::{self, Picture};
 use eve_means_of_profit::rail::Page;
+use eve_means_of_profit::session::eve::start_notice_text;
 use eve_means_of_profit::session::{EveAccess, PendingLogin, lock_eve};
 use eve_means_of_profit::status::Level;
 use eve_means_of_profit::theme::Style;
 use eve_means_of_profit::{App, AppConfig};
 use mop_core::money::Money;
 use mop_core::stock::{Asset, CharacterAssets};
+use mop_esi::auth::Auth;
 use mop_esi::character_data::{
     CharacterData, Fetched, Job, JobStatus, Kind, Order, OwnedAssets, Refreshed,
 };
-use mop_esi::characters::{Character, Login};
+use mop_esi::characters::{Character, ListProblem, Login};
 use mop_esi::error::EsiError;
+use mop_esi::http::{Http, HttpRequest, HttpResponse};
 use mop_esi::places::{NamingReport, StructureEntry, StructureNames};
 use mop_esi::saved;
+use mop_esi::secrets::{FileStore, Secrets};
 use mop_market::error::MarketError;
 use mop_market::fuzzwork::{BytesHttp, BytesResponse};
 use mop_sde::{Fetch, FetchError, import};
@@ -403,6 +407,79 @@ fn history_off(db: &Path) {
     store
         .save_history_settings(&settings)
         .expect("history settings saved");
+}
+
+struct NoHttp;
+
+impl Http for NoHttp {
+    fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+        Err(EsiError::Network("offline".to_owned()))
+    }
+}
+
+#[test]
+fn start_notice_text_names_each_list_problem_exactly() {
+    assert_eq!(
+        start_notice_text(&ListProblem::SetAside {
+            to: PathBuf::from("/data/esi/characters.damaged.json"),
+        }),
+        "The list of your logged-in characters was damaged, so the app started without it. Add your characters again on the Characters page. The damaged file was kept: /data/esi/characters.damaged.json"
+    );
+    assert_eq!(
+        start_notice_text(&ListProblem::Newer {
+            path: PathBuf::from("/data/esi/characters.json"),
+        }),
+        "The list of your logged-in characters was made by a newer version of the app. Update the app to see them. Nothing was changed: /data/esi/characters.json"
+    );
+    assert_eq!(
+        start_notice_text(&ListProblem::Unreadable {
+            path: PathBuf::from("/data/esi/characters.json"),
+            reason: "Is a directory (os error 21)".to_owned(),
+        }),
+        "The list of your logged-in characters could not be read (Is a directory (os error 21)), so the app started without it. Check that you can open this file, then restart the app. Nothing was changed: /data/esi/characters.json"
+    );
+}
+
+#[test]
+fn auth_open_reports_the_problem_and_its_text_uses_the_kept_path() {
+    let dir = TempDir::new().expect("temp dir");
+    let file = dir.path().join("characters.json");
+    fs::write(&file, b"not json").expect("damaged list");
+    let secrets = Secrets {
+        store: Box::new(FileStore::new(dir.path())),
+        fallback: None,
+    };
+    let auth = Auth::open(dir.path(), Box::new(NoHttp), secrets, "client").expect("opens");
+    assert!(auth.characters().is_empty());
+    let problem = auth.list_problem().expect("a list problem");
+    let kept = dir.path().join("characters.damaged.json");
+    assert!(matches!(problem, ListProblem::SetAside { to } if to == &kept));
+    assert_eq!(
+        start_notice_text(problem),
+        format!(
+            "The list of your logged-in characters was damaged, so the app started without it. Add your characters again on the Characters page. The damaged file was kept: {}",
+            kept.display()
+        )
+    );
+    assert_eq!(fs::read(&kept).expect("kept file"), b"not json");
+
+    let newer = TempDir::new().expect("temp dir");
+    let path = newer.path().join("characters.json");
+    fs::write(&path, br#"{"version":2,"characters":[]}"#).expect("newer list");
+    let secrets = Secrets {
+        store: Box::new(FileStore::new(newer.path())),
+        fallback: None,
+    };
+    let auth = Auth::open(newer.path(), Box::new(NoHttp), secrets, "client").expect("opens");
+    let problem = auth.list_problem().expect("a list problem");
+    assert!(matches!(problem, ListProblem::Newer { path: held } if held == &path));
+    assert_eq!(
+        start_notice_text(problem),
+        format!(
+            "The list of your logged-in characters was made by a newer version of the app. Update the app to see them. Nothing was changed: {}",
+            path.display()
+        )
+    );
 }
 
 mod accounts;

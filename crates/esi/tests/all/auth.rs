@@ -3,7 +3,7 @@
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, VecDeque};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::fs;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -18,7 +18,7 @@ mod tests {
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use mop_esi::auth::{Auth, LoginStart, REVOKE_URL, SCOPES, TOKEN_URL, authorize_url};
     use mop_esi::callback::wait_for_code;
-    use mop_esi::characters::Login;
+    use mop_esi::characters::{Character, CharacterList, ListProblem, Login};
     use mop_esi::error::EsiError;
     use mop_esi::http::{Http, HttpRequest, HttpResponse, Method};
     use mop_esi::jwt::{self, Jwks};
@@ -205,6 +205,27 @@ mod tests {
         fake: Fake,
         store: Memory,
         auth: Auth,
+    }
+
+    fn open_scripted(dir: &Path, replies: Vec<HttpResponse>) -> (Auth, Fake, Memory) {
+        let fake = Fake::with(replies);
+        let store = Memory::default();
+        let secrets = Secrets {
+            store: Box::new(store.clone()),
+            fallback: None,
+        };
+        let auth = Auth::open(dir, Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        (auth, fake, store)
+    }
+
+    fn sample_character() -> Character {
+        Character {
+            id: CHARACTER,
+            name: "Test Pilot".to_owned(),
+            scopes: BTreeSet::new(),
+            added_at: NOW,
+            login: Login::Ok,
+        }
     }
 
     fn setup(replies: Vec<HttpResponse>) -> Setup {
@@ -869,8 +890,14 @@ mod tests {
             store: Box::new(Memory::default()),
             fallback: None,
         };
-        let opened = Auth::open(dir.path(), Box::new(Fake::default()), secrets, CLIENT);
-        assert!(matches!(opened, Err(EsiError::BadFile { .. })));
+        let opened = Auth::open(dir.path(), Box::new(Fake::default()), secrets, CLIENT)
+            .expect("opens without the list");
+        assert!(opened.characters().is_empty());
+        assert!(matches!(
+            opened.list_problem(),
+            Some(ListProblem::Unreadable { path, .. }) if path == &dir.path().join("characters.json")
+        ));
+        assert!(dir.path().join("characters.json").is_dir());
 
         let versioned = TempDir::new().expect("temp dir");
         let file = versioned.path().join("characters.json");
@@ -879,12 +906,272 @@ mod tests {
             store: Box::new(Memory::default()),
             fallback: None,
         };
-        let opened = Auth::open(versioned.path(), Box::new(Fake::default()), secrets, CLIENT);
-        assert!(matches!(opened, Err(EsiError::BadFile { .. })));
+        let opened = Auth::open(versioned.path(), Box::new(Fake::default()), secrets, CLIENT)
+            .expect("opens without the list");
+        assert!(opened.characters().is_empty());
+        assert!(matches!(
+            opened.list_problem(),
+            Some(ListProblem::Newer { path }) if path == &file
+        ));
         assert_eq!(
             fs::read_to_string(&file).expect("file"),
             r#"{"version":2,"characters":[]}"#
         );
+    }
+
+    #[test]
+    fn a_missing_or_good_list_has_no_problem() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut list = CharacterList::open(dir.path()).expect("open");
+        assert!(list.all().is_empty());
+        assert!(list.problem().is_none());
+        list.upsert(sample_character()).expect("write");
+        let reopened = CharacterList::open(dir.path()).expect("reopen");
+        assert_eq!(reopened.all().len(), 1);
+        assert_eq!(reopened.all()[0], sample_character());
+        assert!(reopened.problem().is_none());
+        assert_eq!(read_rows(dir.path())["version"], 1);
+
+        let (auth, _fake, _store) = open_scripted(dir.path(), Vec::new());
+        assert!(auth.list_problem().is_none());
+    }
+
+    #[test]
+    fn damaged_character_files_are_set_aside_byte_for_byte() {
+        let cases: &[(&str, &[u8])] = &[
+            ("not json", b"{not json"),
+            (
+                "version 1 with unreadable rows",
+                br#"{"version":1,"characters":[{"id":"not a number"}]}"#,
+            ),
+            ("version zero", br#"{"version":0,"characters":[]}"#),
+            ("no version", br#"{"characters":[]}"#),
+        ];
+        for (label, bytes) in cases.iter().copied() {
+            let dir = TempDir::new().expect("temp dir");
+            let file = dir.path().join("characters.json");
+            fs::write(&file, bytes).expect("write damaged");
+            let list = CharacterList::open(dir.path()).expect("open always gives a list");
+            assert!(list.all().is_empty(), "{label}");
+            let expected = dir.path().join("characters.damaged.json");
+            match list.problem() {
+                Some(ListProblem::SetAside { to }) => assert_eq!(to, &expected, "{label}"),
+                other => panic!("{label}: unexpected problem {other:?}"),
+            }
+            assert!(!file.exists(), "{label}: original moved");
+            assert_eq!(
+                fs::read(&expected).expect("kept damaged file"),
+                bytes,
+                "{label}: exact bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn two_damaged_files_in_a_row_keep_both_and_never_replace_an_existing_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let file = dir.path().join("characters.json");
+        let first = b"first damaged bytes";
+        fs::write(&file, first).expect("first damaged");
+        let opened = CharacterList::open(dir.path()).expect("open");
+        assert!(matches!(
+            opened.problem(),
+            Some(ListProblem::SetAside { to }) if to == &dir.path().join("characters.damaged.json")
+        ));
+        assert_eq!(
+            fs::read(dir.path().join("characters.damaged.json")).expect("first kept"),
+            first
+        );
+
+        let second = b"second damaged bytes";
+        fs::write(&file, second).expect("second damaged");
+        let opened = CharacterList::open(dir.path()).expect("open");
+        assert!(matches!(
+            opened.problem(),
+            Some(ListProblem::SetAside { to }) if to == &dir.path().join("characters.damaged-2.json")
+        ));
+        assert_eq!(
+            fs::read(dir.path().join("characters.damaged.json")).expect("first still kept"),
+            first
+        );
+        assert_eq!(
+            fs::read(dir.path().join("characters.damaged-2.json")).expect("second kept"),
+            second
+        );
+
+        let taken = b"already there, never replaced";
+        fs::write(dir.path().join("characters.damaged-3.json"), taken).expect("taken name");
+        let third = b"third damaged bytes";
+        fs::write(&file, third).expect("third damaged");
+        let opened = CharacterList::open(dir.path()).expect("open");
+        assert!(matches!(
+            opened.problem(),
+            Some(ListProblem::SetAside { to }) if to == &dir.path().join("characters.damaged-4.json")
+        ));
+        assert_eq!(
+            fs::read(dir.path().join("characters.damaged-3.json")).expect("existing kept"),
+            taken
+        );
+        assert_eq!(
+            fs::read(dir.path().join("characters.damaged-4.json")).expect("third kept"),
+            third
+        );
+    }
+
+    #[test]
+    fn a_damaged_list_is_set_aside_and_logins_write_a_good_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let file = dir.path().join("characters.json");
+        let damaged = b"not a character list";
+        fs::write(&file, damaged).expect("damaged file");
+        let (mut auth, fake, store) = open_scripted(
+            dir.path(),
+            vec![
+                token_reply(&character_token(), "R1"),
+                jwks_reply(),
+                token_reply(&character_token(), "R2"),
+            ],
+        );
+        assert!(matches!(
+            auth.list_problem(),
+            Some(ListProblem::SetAside { to }) if to == &dir.path().join("characters.damaged.json")
+        ));
+
+        let start = auth
+            .begin_login_with(&["esi-assets.read_assets.v1"])
+            .expect("login starts");
+        let first = auth.finish_login(&start, "code", NOW).expect("login");
+        assert_eq!(first.id, CHARACTER);
+        assert_eq!(store.holds(CHARACTER).as_deref(), Some("R1"));
+        let rows = read_rows(dir.path());
+        assert_eq!(rows["version"], 1);
+        assert_eq!(rows["characters"].as_array().map(Vec::len), Some(1));
+        assert_eq!(rows["characters"][0]["id"], CHARACTER);
+        assert_eq!(
+            fs::read(dir.path().join("characters.damaged.json")).expect("kept"),
+            damaged
+        );
+
+        let second = auth.finish_login(&start, "code", NOW + 1).expect("re-add");
+        assert_eq!(second.id, CHARACTER);
+        assert_eq!(store.holds(CHARACTER).as_deref(), Some("R2"));
+        assert_eq!(auth.characters().len(), 1);
+        let rows = read_rows(dir.path());
+        assert_eq!(rows["characters"].as_array().map(Vec::len), Some(1));
+        assert_eq!(fake.calls_to(TOKEN_URL).len(), 2);
+    }
+
+    #[test]
+    fn a_newer_list_is_left_untouched_and_refuses_logins_and_writes() {
+        let dir = TempDir::new().expect("temp dir");
+        let file = dir.path().join("characters.json");
+        let bytes: &[u8] = br#"{"version":2,"characters":[]}"#;
+        fs::write(&file, bytes).expect("newer file");
+        let (mut auth, fake, store) = open_scripted(
+            dir.path(),
+            vec![token_reply(&character_token(), "R1"), jwks_reply()],
+        );
+        store.seed(CHARACTER, "R0");
+        assert!(auth.characters().is_empty());
+        assert!(matches!(
+            auth.list_problem(),
+            Some(ListProblem::Newer { path }) if path == &file
+        ));
+
+        let Err(error) = auth.begin_login_with(&["esi-assets.read_assets.v1"]) else {
+            panic!("begin_login should be refused");
+        };
+        assert!(
+            matches!(&error, EsiError::BadFile { path, reason } if path == &file && reason.contains("newer")),
+            "{error:?}"
+        );
+        let error = auth
+            .finish_login(&start(), "code", NOW)
+            .expect_err("refused");
+        assert!(
+            matches!(&error, EsiError::BadFile { path, reason } if path == &file && reason.contains("newer")),
+            "{error:?}"
+        );
+        assert_eq!(fake.call_count(), 0);
+        assert_eq!(store.holds(CHARACTER).as_deref(), Some("R0"));
+        assert_eq!(fs::read(&file).expect("file"), bytes);
+
+        let mut list = CharacterList::open(dir.path()).expect("open");
+        let error = list.upsert(sample_character()).expect_err("refused");
+        assert!(matches!(error, EsiError::BadFile { .. }));
+        let error = list.set_login(CHARACTER, Login::Ok).expect_err("refused");
+        assert!(matches!(error, EsiError::BadFile { .. }));
+        let error = list.remove(CHARACTER).expect_err("refused");
+        assert!(matches!(error, EsiError::BadFile { .. }));
+        assert_eq!(fs::read(&file).expect("file"), bytes);
+    }
+
+    #[test]
+    fn an_unreadable_list_starts_empty_refuses_writes_and_leaves_the_store_alone() {
+        let dir = TempDir::new().expect("temp dir");
+        let file = dir.path().join("characters.json");
+        fs::create_dir(&file).expect("folder in place of the list");
+        let (mut auth, fake, store) = open_scripted(
+            dir.path(),
+            vec![token_reply(&character_token(), "R1"), jwks_reply()],
+        );
+        store.seed(CHARACTER, "R0");
+        assert!(auth.characters().is_empty());
+        match auth.list_problem() {
+            Some(ListProblem::Unreadable { path, reason }) => {
+                assert_eq!(path, &file);
+                assert!(!reason.is_empty());
+            }
+            other => panic!("unexpected problem {other:?}"),
+        }
+
+        let Err(error) = auth.begin_login_with(&["esi-assets.read_assets.v1"]) else {
+            panic!("begin_login should be refused");
+        };
+        assert!(matches!(&error, EsiError::BadFile { path, .. } if path == &file));
+        let error = auth
+            .finish_login(&start(), "code", NOW)
+            .expect_err("refused");
+        assert!(matches!(&error, EsiError::BadFile { path, .. } if path == &file));
+        assert_eq!(fake.call_count(), 0);
+        assert_eq!(store.holds(CHARACTER).as_deref(), Some("R0"));
+        assert!(file.is_dir());
+
+        let mut list = CharacterList::open(dir.path()).expect("open");
+        let error = list.upsert(sample_character()).expect_err("refused");
+        assert!(matches!(error, EsiError::BadFile { .. }));
+        let error = list.set_login(CHARACTER, Login::Ok).expect_err("refused");
+        assert!(matches!(error, EsiError::BadFile { .. }));
+        let error = list.remove(CHARACTER).expect_err("refused");
+        assert!(matches!(error, EsiError::BadFile { .. }));
+        assert!(file.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_list_that_cannot_be_set_aside_is_left_and_refuses_writes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().expect("temp dir");
+        let file = dir.path().join("characters.json");
+        let bytes: &[u8] = b"damaged and cannot move";
+        fs::write(&file, bytes).expect("damaged file");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555))
+            .expect("lock the folder");
+        let mut list = CharacterList::open(dir.path()).expect("open");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))
+            .expect("unlock the folder");
+        match list.problem() {
+            Some(ListProblem::Unreadable { path, reason }) => {
+                assert_eq!(path, &file);
+                assert!(!reason.is_empty());
+            }
+            other => panic!("unexpected problem {other:?}"),
+        }
+        assert_eq!(fs::read(&file).expect("file"), bytes);
+        assert!(!dir.path().join("characters.damaged.json").exists());
+        let error = list.upsert(sample_character()).expect_err("refused");
+        assert!(matches!(error, EsiError::BadFile { .. }));
+        assert_eq!(fs::read(&file).expect("file"), bytes);
     }
 
     #[test]
@@ -1277,6 +1564,52 @@ mod tests {
         let refresh = fake.posts_to(TOKEN_URL);
         assert_eq!(refresh.len(), 1);
         assert!(body_text(&refresh[0]).contains("refresh_token=R1"));
+    }
+
+    #[test]
+    fn a_refused_unsaved_key_does_not_expire_a_login_the_keychain_may_still_hold() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "ok");
+        let keychain = Memory::default();
+        keychain.seed(CHARACTER, "R1");
+        keychain.refuse_set.store(true, Ordering::SeqCst);
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(FileStore::new(dir.path())),
+                false,
+            )),
+            fallback: Some("read only".to_owned()),
+        };
+        let refused = || reply(400, r#"{"error":"invalid_grant"}"#);
+        let fake = Fake::with(vec![
+            token_reply("access-2", "R2"),
+            refused(),
+            refused(),
+            token_reply("access-3", "R3"),
+        ]);
+        let mut auth =
+            Auth::open(dir.path(), Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        auth.access_token(CHARACTER, NOW).expect("renewed, unsaved");
+
+        keychain.refuse_get.store(true, Ordering::SeqCst);
+        let error = auth
+            .access_token(CHARACTER, NOW + 1_200)
+            .expect_err("the keychain copy cannot be read");
+        assert!(matches!(error, EsiError::Keychain(_)));
+        assert_eq!(read_rows(dir.path())["characters"][0]["login"], "ok");
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R1"));
+
+        keychain.refuse_get.store(false, Ordering::SeqCst);
+        let access = auth
+            .access_token(CHARACTER, NOW + 1_201)
+            .expect("the keychain copy still works");
+        assert_eq!(access.as_str(), "access-3");
+        let sent: Vec<String> = fake.posts_to(TOKEN_URL).iter().map(body_text).collect();
+        assert_eq!(sent.len(), 4);
+        for (body, key) in sent.iter().zip(["R1", "R2", "R2", "R1"]) {
+            assert!(body.contains(&format!("refresh_token={key}&")), "{body}");
+        }
     }
 
     #[test]

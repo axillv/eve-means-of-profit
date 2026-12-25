@@ -160,6 +160,59 @@ fn the_keychain_warning_is_a_notice_once_and_stays_above_the_table() {
 }
 
 #[test]
+fn a_login_that_cannot_be_saved_shows_one_error_notice() {
+    let env = env();
+    let mut eve = FakeEve::new(&env, partial);
+    eve.unsaved.push(GAMMA);
+    let mut harness = open(&env, &eve);
+    clear_notices(&mut harness);
+    harness.get_by_label("Add character").click();
+    frames(&mut harness);
+    harness.get_by_label("LOG IN with EVE Online").click();
+    until(&mut harness, "the waiting text", |h| {
+        shown(h, "Waiting for the EVE login in your browser…")
+    });
+    eve.release.store(true, Ordering::Relaxed);
+    until(&mut harness, "Gamma's row", |h| shown(h, "Gamma"));
+    until(&mut harness, "Gamma's refresh", |h| {
+        !disabled(h, "Refresh all")
+    });
+    frames(&mut harness);
+    assert_eq!(
+        notices(&mut harness),
+        vec![
+            "Gamma is logged in, but the login could not be saved. Unlock your keychain, or you may have to log in again after a restart."
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn a_saved_login_shows_no_unsaved_notice() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    clear_notices(&mut harness);
+    harness.get_by_label("Add character").click();
+    frames(&mut harness);
+    harness.get_by_label("LOG IN with EVE Online").click();
+    until(&mut harness, "the waiting text", |h| {
+        shown(h, "Waiting for the EVE login in your browser…")
+    });
+    eve.release.store(true, Ordering::Relaxed);
+    until(&mut harness, "Gamma's row", |h| shown(h, "Gamma"));
+    until(&mut harness, "Gamma's refresh", |h| {
+        !disabled(h, "Refresh all")
+    });
+    frames(&mut harness);
+    assert!(
+        notices(&mut harness)
+            .iter()
+            .all(|notice| !notice.contains("could not be saved"))
+    );
+}
+
+#[test]
 fn no_characters_says_how_to_add_one() {
     let env = env();
     let mut eve = FakeEve::new(&env, partial);
