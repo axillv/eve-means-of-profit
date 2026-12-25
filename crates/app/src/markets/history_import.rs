@@ -228,6 +228,13 @@ pub fn tick(cx: &mut Shared, ctx: &Context) {
         wake_later(ctx, &held, now);
         return;
     }
+    // The saved hubs' structures and their systems are only known once the session has loaded.
+    // Planning before then would read a structure hub as having no region and start the whole year
+    // over, only to start it again when the session arrived.
+    if !cx.session.loaded() {
+        wake_later(ctx, &held, now);
+        return;
+    }
     if !plan_due(&held, now) {
         wake_later(ctx, &held, now);
         return;
@@ -321,32 +328,32 @@ fn plan(cx: &mut Shared, held: &Handle) -> Result<Plan, String> {
     let wanted_to = today
         .checked_sub(1)
         .ok_or_else(|| OUT_OF_RANGE.to_owned())?;
-    let (regions, marker) = regions_of(cx, data.all_regions)?;
-    // A route whose stations are not in the game data yet has no regions to fetch. Leave the held
-    // range alone rather than taking the empty list for a changed one.
-    if !data.all_regions && regions.is_empty() {
+    let computed = regions_of(cx, data.all_regions)?;
+    let stored_marker = read_text(cx, KEY_HAVE_REGIONS)?;
+    let mut from = read_day(cx, KEY_HAVE_FROM)?;
+    let mut to = read_day(cx, KEY_HAVE_TO)?;
+    let regions = plan_regions(
+        cx,
+        held,
+        computed,
+        data.all_regions,
+        stored_marker.as_deref(),
+        &mut from,
+        &mut to,
+    )?;
+    if !regions.fetch {
         return Ok(Plan {
-            regions,
-            marker,
+            regions: regions.regions,
+            marker: regions.marker,
             wanted_to,
             from: None,
             to: None,
             days: Vec::new(),
         });
     }
-
-    let stored_marker = read_text(cx, KEY_HAVE_REGIONS)?;
-    let mut from = read_day(cx, KEY_HAVE_FROM)?;
-    let mut to = read_day(cx, KEY_HAVE_TO)?;
-    if stored_marker.as_deref() != Some(marker.as_str()) {
-        // A different region list starts over, at once rather than after the hour.
-        if stored_marker.is_some() || from.is_some() || to.is_some() {
-            clear_held(cx)?;
-            lock(&held.inner).last_ended = None;
-        }
-        from = None;
-        to = None;
-    }
+    let PlanRegions {
+        regions, marker, ..
+    } = regions;
     if from.is_none() || to.is_none() {
         from = None;
         to = None;
@@ -395,6 +402,80 @@ fn plan(cx: &mut Shared, held: &Handle) -> Result<Plan, String> {
         from,
         to,
         days,
+    })
+}
+
+/// The region list a plan fetches with, and whether it is ready to fetch at all.
+struct PlanRegions {
+    regions: Vec<u32>,
+    marker: String,
+    fetch: bool,
+}
+
+/// Decides the region list from the saved region list, saving a narrower list or clearing the
+/// held range and marker when a region was added or changed.
+fn plan_regions(
+    cx: &mut Shared,
+    held: &Handle,
+    computed: ComputedRegions,
+    all_regions: bool,
+    stored_marker: Option<&str>,
+    from: &mut Option<i64>,
+    to: &mut Option<i64>,
+) -> Result<PlanRegions, String> {
+    let mut computed = computed;
+    if computed.incomplete {
+        // A hub in a structure whose system is not known yet has no region to add, and may never
+        // have one. Keep every held region, take the known ones, and add the missing region once
+        // its structure is known.
+        let mut regions = stored_marker.and_then(held_regions).unwrap_or_default();
+        for region in &computed.regions {
+            if !regions.contains(region) {
+                regions.push(*region);
+            }
+        }
+        regions.sort_unstable();
+        computed.marker = marker_of(&regions);
+        computed.regions = regions;
+    }
+    // A route whose stations are not in the game data yet has no regions to fetch. Leave the held
+    // range alone rather than taking the empty list for a changed one.
+    if !all_regions && computed.regions.is_empty() {
+        return Ok(PlanRegions {
+            regions: computed.regions,
+            marker: computed.marker,
+            fetch: false,
+        });
+    }
+    match stored_marker {
+        None => {
+            if from.is_some() || to.is_some() {
+                clear_held(cx)?;
+                lock(&held.inner).last_ended = None;
+            }
+            *from = None;
+            *to = None;
+        }
+        Some(saved) if saved == computed.marker => {}
+        Some(saved) => {
+            if list_is_part_of(&computed.marker, saved) {
+                // A deleted hub only narrows the list. The held range stays and nothing old is
+                // fetched again.
+                save_kept_marker(cx, &computed.marker, *from, *to)?;
+            } else {
+                // A region was added or changed, so every held day lacks it. Start over at once,
+                // keeping the rows already saved for the other regions.
+                clear_held(cx)?;
+                lock(&held.inner).last_ended = None;
+                *from = None;
+                *to = None;
+            }
+        }
+    }
+    Ok(PlanRegions {
+        regions: computed.regions,
+        marker: computed.marker,
+        fetch: true,
     })
 }
 
@@ -454,21 +535,115 @@ pub(crate) fn route_places(
     Ok(places)
 }
 
-/// The saved hubs' regions, deduplicated and ascending. An empty list with every region.
-fn regions_of(cx: &mut Shared, all_regions: bool) -> Result<(Vec<u32>, String), String> {
-    if all_regions {
-        return Ok((Vec::new(), "all".to_owned()));
-    }
-    let places = route_places(&mut cx.store, cx.sde.as_ref(), &cx.session)
-        .map_err(|error| format!("Could not read the saved hubs: {error}"))?;
-    let mut regions: Vec<u32> = places.iter().map(|place| place.region_id).collect();
-    regions.sort_unstable();
-    let marker = regions
+/// The text a region list is saved as.
+fn marker_of(regions: &[u32]) -> String {
+    regions
         .iter()
         .map(u32::to_string)
         .collect::<Vec<_>>()
-        .join(",");
-    Ok((regions, marker))
+        .join(",")
+}
+
+/// The saved hubs' regions, sorted and deduplicated, with the marker they save as, and whether
+/// some hub's place has no known system yet.
+struct ComputedRegions {
+    regions: Vec<u32>,
+    marker: String,
+    incomplete: bool,
+}
+
+/// The saved hubs' regions, deduplicated and ascending. An empty list with every region. A place
+/// whose system is not known yet, or missing game data, marks the list incomplete.
+fn regions_of(cx: &mut Shared, all_regions: bool) -> Result<ComputedRegions, String> {
+    if all_regions {
+        return Ok(ComputedRegions {
+            regions: Vec::new(),
+            marker: "all".to_owned(),
+            incomplete: false,
+        });
+    }
+    let stations = saved_stations(&mut cx.store)
+        .map_err(|error| format!("Could not read the saved hubs: {error}"))?;
+    let Some(sde) = cx.sde.as_ref() else {
+        return Ok(ComputedRegions {
+            regions: Vec::new(),
+            marker: String::new(),
+            incomplete: true,
+        });
+    };
+    let mut regions: Vec<u32> = Vec::new();
+    let mut incomplete = false;
+    for place in stations {
+        let Some(system_id) = super::freight::place_system(place, Some(sde), &cx.session) else {
+            incomplete = true;
+            continue;
+        };
+        let Ok(Some(system)) = sde.system(system_id) else {
+            incomplete = true;
+            continue;
+        };
+        if !regions.contains(&system.region_id) {
+            regions.push(system.region_id);
+        }
+    }
+    regions.sort_unstable();
+    let marker = marker_of(&regions);
+    Ok(ComputedRegions {
+        regions,
+        marker,
+        incomplete,
+    })
+}
+
+/// The regions a saved marker names, sorted. `all` is every region, and no other marker has an
+/// empty list meaning every region. `None` when the marker cannot name any region to fetch.
+fn held_regions(marker: &str) -> Option<Vec<u32>> {
+    if marker == "all" {
+        return Some(Vec::new());
+    }
+    if marker.is_empty() {
+        return None;
+    }
+    let mut regions = Vec::new();
+    for part in marker.split(',') {
+        let region: u32 = part.parse().ok()?;
+        if !regions.contains(&region) {
+            regions.push(region);
+        }
+    }
+    regions.sort_unstable();
+    Some(regions)
+}
+
+/// Whether `new` is the same as or a part of `held`, so no old day is missing a new region. The
+/// list `all` holds every region.
+fn list_is_part_of(new: &str, held: &str) -> bool {
+    if held == "all" {
+        return true;
+    }
+    if new == "all" || new.is_empty() {
+        return false;
+    }
+    let (Some(new), Some(held)) = (held_regions(new), held_regions(held)) else {
+        return false;
+    };
+    new.iter().all(|region| held.contains(region))
+}
+
+/// Saves a narrower region list while keeping the held range, with no re-download.
+fn save_kept_marker(
+    cx: &mut Shared,
+    marker: &str,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> Result<(), String> {
+    match (from, to) {
+        (Some(held_from), Some(held_to)) => save_held(cx, held_from, held_to, marker),
+        _ => cx
+            .store
+            .set_setting(KEY_HAVE_REGIONS, marker)
+            .map_err(|error| save_error(&error)),
+    }
 }
 
 /// The days outside the held range. A held range is filled forward to yesterday, then back to the
@@ -811,49 +986,72 @@ fn clear_held(cx: &mut Shared) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    use std::io::Write;
+    use std::ops::ControlFlow;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
 
+    use bzip2::Compression;
+    use bzip2::write::BzEncoder;
+    use egui::Context;
+    use mop_core::money::Money;
+    use mop_esi::error::EsiError;
+    use mop_esi::http::{Http, HttpRequest, HttpResponse};
+    use mop_esi::industry::IndustryData;
     use mop_esi::places::{StructureEntry, StructureNames};
-    use mop_sde::import;
-    use mop_store::TradeRouteSetup;
+    use mop_sde::{Fetch, FetchError, import};
+    use mop_store::{Density, TradeRouteSetup};
 
+    use crate::build::prices::Prices;
+    use crate::claims::ClaimsState;
+    use crate::selection::Selection;
     use crate::session::NoEve;
+    use crate::theme::Style;
+    use crate::worker::Worker;
 
     const NOW: i64 = 1_000_000;
     const STRUCTURE_DOMAIN: i64 = 1_000_000_000_001;
     const STRUCTURE_FORGE: i64 = 1_000_000_000_002;
     const JITA: i64 = 60_003_760;
     const AMARR: i64 = 60_008_494;
+    const DODIXIE: i64 = 60_001_216;
+    const AMARR_SYSTEM: u32 = 30_002_187;
 
     fn fixture_dir() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../sde/tests/fixtures/sde-3607705")
     }
 
-    /// Game data with Domain, its Amarr system and station beside the fixture's The Forge.
-    fn sde_with_domain() -> (tempfile::TempDir, Sde) {
+    /// A data folder with Domain and Sinq Laison, their systems and stations, beside the fixture's
+    /// The Forge.
+    fn data_dir_with_domain() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("sde.sqlite");
         import(&fixture_dir(), &path).expect("import");
         let db = rusqlite::Connection::open(&path).expect("open game data");
-        db.execute(
-            "INSERT INTO regions (region_id, name) VALUES (10000043, 'Domain')",
-            [],
+        db.execute_batch(
+            "INSERT INTO regions (region_id, name) VALUES (10000043, 'Domain');
+             INSERT INTO systems (system_id, name, name_lower, region_id, security_millionths)
+                 VALUES (30002187, 'Amarr', 'amarr', 10000043, 1000000);
+             INSERT INTO stations (id, name, system_id)
+                 VALUES (60008494, 'Amarr VIII', 30002187);
+             INSERT INTO regions (region_id, name) VALUES (10000032, 'Sinq Laison');
+             INSERT INTO systems (system_id, name, name_lower, region_id, security_millionths)
+                 VALUES (30002659, 'Dodixie', 'dodixie', 10000032, 1000000);
+             INSERT INTO stations (id, name, system_id)
+                 VALUES (60001216, 'Dodixie IX', 30002659);",
         )
-        .expect("region");
-        db.execute(
-            "INSERT INTO systems (system_id, name, name_lower, region_id, security_millionths)
-             VALUES (30002187, 'Amarr', 'amarr', 10000043, 1000000)",
-            [],
-        )
-        .expect("system");
-        db.execute(
-            "INSERT INTO stations (id, name, system_id)
-             VALUES (60008494, 'Amarr VIII', 30002187)",
-            [],
-        )
-        .expect("station");
+        .expect("seed game data");
         drop(db);
-        let sde = Sde::open(&path).expect("open game data");
+        dir
+    }
+
+    /// Game data with Domain, its Amarr system and station beside the fixture's The Forge.
+    fn sde_with_domain() -> (tempfile::TempDir, Sde) {
+        let dir = data_dir_with_domain();
+        let sde = Sde::open(&dir.path().join("sde.sqlite")).expect("open game data");
         (dir, sde)
     }
 
@@ -879,6 +1077,184 @@ mod tests {
         Store::open(&dir.path().join("eve.db"), 1_000)
             .expect("open")
             .store
+    }
+
+    struct NoFetch;
+
+    impl Fetch for NoFetch {
+        fn get_text(&self, _url: &str) -> Result<String, FetchError> {
+            Err(FetchError::Http { status: 503 })
+        }
+
+        fn download(
+            &self,
+            _url: &str,
+            _dest: &mut dyn Write,
+            _progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
+        ) -> Result<u64, FetchError> {
+            Err(FetchError::Http { status: 503 })
+        }
+    }
+
+    struct NoHttp;
+
+    impl Http for NoHttp {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            Err(EsiError::Network("not in these tests".to_owned()))
+        }
+    }
+
+    struct NoBytes;
+
+    impl BytesHttp for NoBytes {
+        fn get_bytes(
+            &self,
+            _url: &str,
+            _if_none_match: Option<&str>,
+        ) -> Result<BytesResponse, MarketError> {
+            Err(MarketError::Network("not in these tests".to_owned()))
+        }
+    }
+
+    /// Answers every day with an empty published file and records the day asked for.
+    #[derive(Clone)]
+    struct FakeHistory {
+        calls: Arc<Mutex<Vec<String>>>,
+        body: Arc<Vec<u8>>,
+    }
+
+    impl FakeHistory {
+        fn new() -> Self {
+            let mut encoder = BzEncoder::new(Vec::new(), Compression::default());
+            encoder
+                .write_all(
+                    b"average,date,highest,lowest,order_count,volume,http_last_modified,region_id,type_id\r\n",
+                )
+                .expect("the day compresses");
+            Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                body: Arc::new(encoder.finish().expect("the day compresses")),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            lock(&self.calls).clone()
+        }
+    }
+
+    impl BytesHttp for FakeHistory {
+        fn get_bytes(
+            &self,
+            url: &str,
+            _if_none_match: Option<&str>,
+        ) -> Result<BytesResponse, MarketError> {
+            let date = url
+                .rsplit('/')
+                .next()
+                .and_then(|name| name.strip_prefix("market-history-"))
+                .and_then(|name| name.strip_suffix(".csv.bz2"))
+                .unwrap_or_default()
+                .to_owned();
+            lock(&self.calls).push(date);
+            Ok(BytesResponse {
+                status: 200,
+                etag: None,
+                last_modified: None,
+                retry_after: None,
+                body: (*self.body).clone(),
+            })
+        }
+    }
+
+    fn shared(dir: &tempfile::TempDir, ctx: Context, clock: &Arc<AtomicI64>) -> Shared {
+        let sde = Sde::open(&dir.path().join("sde.sqlite")).expect("open game data");
+        let store = Store::open(&dir.path().join("user.sqlite"), NOW)
+            .expect("open store")
+            .store;
+        let at = Arc::clone(clock);
+        Shared {
+            sde: Some(sde),
+            store,
+            worker: Worker::spawn(ctx, Box::new(NoFetch)),
+            market: Arc::new(Prices::new(Box::new(NoBytes))),
+            plex_http: Arc::new(NoHttp),
+            copy_notices: Arc::new(Mutex::new(Vec::new())),
+            style: Style::eve_dense(),
+            density: Density::Normal,
+            rail_icons_only: false,
+            refresh_while_open: false,
+            data_dir: dir.path().to_path_buf(),
+            notices: Vec::new(),
+            clock: Box::new(move || at.load(Ordering::SeqCst)),
+            session: Session::new(Box::new(NoEve)),
+            selection: Selection::default(),
+            industry: IndustryData::default(),
+            claims: ClaimsState::default(),
+        }
+    }
+
+    fn add_hub(store: &mut Store, name: &str, from: i64, to: i64) -> i64 {
+        let id = store.add_hub(name).expect("add hub");
+        let mut hub = store.hub(id).expect("read hub");
+        hub.from_station = from;
+        hub.to_station = to;
+        store.save_hub(&hub).expect("save hub");
+        id
+    }
+
+    fn save_setting(cx: &mut Shared, key: &str, value: &str) {
+        cx.store.set_setting(key, value).expect("save setting");
+    }
+
+    fn saved(cx: &Shared, key: &str) -> Option<String> {
+        cx.store.setting(key).expect("read setting")
+    }
+
+    fn set_structures(cx: &mut Shared, structures: &[(i64, Option<u32>)]) {
+        let mut names = StructureNames::new();
+        for &(id, system_id) in structures {
+            names.insert(
+                id,
+                StructureEntry {
+                    name: Some("Keepstar".to_owned()),
+                    system_id,
+                    refused: false,
+                    checked_at: 0,
+                },
+            );
+        }
+        cx.session.set_structures(names);
+    }
+
+    fn load_session(cx: &mut Shared, structures: &[(i64, Option<u32>)]) {
+        set_structures(cx, structures);
+        cx.session.mark_loaded();
+    }
+
+    fn run_frames(cx: &mut Shared, ctx: &Context, clock: &Arc<AtomicI64>, frames: usize) {
+        for _ in 0..frames {
+            clock.fetch_add(2, Ordering::SeqCst);
+            tick(cx, ctx);
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn settle_until(
+        cx: &mut Shared,
+        ctx: &Context,
+        clock: &Arc<AtomicI64>,
+        what: &str,
+        done: impl Fn(&Shared, &Context) -> bool,
+    ) {
+        for _ in 0..5_000 {
+            clock.fetch_add(2, Ordering::SeqCst);
+            tick(cx, ctx);
+            if done(cx, ctx) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        panic!("{what} did not finish");
     }
 
     #[test]
@@ -960,6 +1336,256 @@ mod tests {
             ],
             "the structure's region comes from its known system and repeats are dropped"
         );
+    }
+
+    #[test]
+    fn a_structure_hub_waits_for_the_session_and_fetches_the_year_once() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let ctx = Context::default();
+        let mut cx = shared(&dir, ctx.clone(), &clock);
+        add_hub(&mut cx.store, "Home", STRUCTURE_DOMAIN, JITA);
+        let fake = FakeHistory::new();
+        enable(&mut cx, &ctx, Arc::new(fake.clone()));
+
+        run_frames(&mut cx, &ctx, &clock, 30);
+        assert!(
+            fake.calls().is_empty(),
+            "nothing is planned before the saved session loads"
+        );
+        assert_eq!(saved(&cx, KEY_HAVE_FROM), None);
+
+        load_session(&mut cx, &[(STRUCTURE_DOMAIN, Some(AMARR_SYSTEM))]);
+        settle_until(&mut cx, &ctx, &clock, "the first year", |_, ctx| {
+            !running(ctx)
+        });
+        assert_eq!(fake.calls().len(), 365, "one year, not two");
+        assert_eq!(
+            saved(&cx, KEY_HAVE_REGIONS).as_deref(),
+            Some("10000002,10000043")
+        );
+        assert_eq!(saved(&cx, KEY_HAVE_FROM).as_deref(), Some("-354"));
+        assert_eq!(saved(&cx, KEY_HAVE_TO).as_deref(), Some("10"));
+        drop(cx);
+
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let ctx = Context::default();
+        let mut again = shared(&dir, ctx.clone(), &clock);
+        load_session(&mut again, &[(STRUCTURE_DOMAIN, Some(AMARR_SYSTEM))]);
+        let fake = FakeHistory::new();
+        enable(&mut again, &ctx, Arc::new(fake.clone()));
+
+        run_frames(&mut again, &ctx, &clock, 10);
+        assert!(fake.calls().is_empty(), "a second start asks for nothing");
+        clock.store(NOW + DAY_SECS, Ordering::SeqCst);
+        settle_until(&mut again, &ctx, &clock, "the new day", |_, ctx| {
+            !running(ctx)
+        });
+        assert_eq!(
+            fake.calls(),
+            ["1970-01-12".to_owned()],
+            "only the new day is asked for"
+        );
+        assert_eq!(saved(&again, KEY_HAVE_FROM).as_deref(), Some("-353"));
+        assert_eq!(saved(&again, KEY_HAVE_TO).as_deref(), Some("11"));
+    }
+
+    #[test]
+    fn an_unreadable_structure_keeps_the_held_list_and_range() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let ctx = Context::default();
+        let mut cx = shared(&dir, ctx.clone(), &clock);
+        add_hub(&mut cx.store, "Home", STRUCTURE_DOMAIN, JITA);
+        save_setting(&mut cx, KEY_HAVE_FROM, "-354");
+        save_setting(&mut cx, KEY_HAVE_TO, "10");
+        save_setting(&mut cx, KEY_HAVE_REGIONS, "10000002,10000043");
+        load_session(&mut cx, &[(STRUCTURE_DOMAIN, None)]);
+        let fake = FakeHistory::new();
+        enable(&mut cx, &ctx, Arc::new(fake.clone()));
+
+        run_frames(&mut cx, &ctx, &clock, 10);
+        assert!(fake.calls().is_empty(), "no year starts over");
+        assert_eq!(
+            saved(&cx, KEY_HAVE_REGIONS).as_deref(),
+            Some("10000002,10000043"),
+            "the held list stays while the structure has no system"
+        );
+        assert_eq!(saved(&cx, KEY_HAVE_FROM).as_deref(), Some("-354"));
+        assert_eq!(saved(&cx, KEY_HAVE_TO).as_deref(), Some("10"));
+
+        clock.store(clock.load(Ordering::SeqCst) + DAY_SECS, Ordering::SeqCst);
+        settle_until(&mut cx, &ctx, &clock, "the new day", |_, ctx| !running(ctx));
+        assert_eq!(
+            fake.calls(),
+            ["1970-01-12".to_owned()],
+            "only the new day is fetched for the held regions"
+        );
+        assert_eq!(
+            saved(&cx, KEY_HAVE_REGIONS).as_deref(),
+            Some("10000002,10000043")
+        );
+        assert_eq!(saved(&cx, KEY_HAVE_FROM).as_deref(), Some("-353"));
+        assert_eq!(saved(&cx, KEY_HAVE_TO).as_deref(), Some("11"));
+
+        set_structures(&mut cx, &[(STRUCTURE_DOMAIN, Some(AMARR_SYSTEM))]);
+        run_frames(&mut cx, &ctx, &clock, 10);
+        assert_eq!(
+            fake.calls().len(),
+            1,
+            "the known structure matches the held list and fetches nothing more"
+        );
+    }
+
+    #[test]
+    fn a_first_import_fetches_the_known_regions_when_a_structure_stays_unknown() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let ctx = Context::default();
+        let mut cx = shared(&dir, ctx.clone(), &clock);
+        add_hub(&mut cx.store, "Home", JITA, STRUCTURE_DOMAIN);
+        load_session(&mut cx, &[(STRUCTURE_DOMAIN, None)]);
+        let fake = FakeHistory::new();
+        enable(&mut cx, &ctx, Arc::new(fake.clone()));
+        settle_until(&mut cx, &ctx, &clock, "The Forge's year", |_, ctx| {
+            fake.calls().len() >= 365 && !running(ctx)
+        });
+        run_frames(&mut cx, &ctx, &clock, 10);
+        assert_eq!(fake.calls().len(), 365, "Jita's region is fetched, once");
+        assert_eq!(saved(&cx, KEY_HAVE_REGIONS).as_deref(), Some("10000002"));
+    }
+
+    #[test]
+    fn a_structure_region_is_added_once_its_system_is_known() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let ctx = Context::default();
+        let mut cx = shared(&dir, ctx.clone(), &clock);
+        add_hub(&mut cx.store, "Home", STRUCTURE_DOMAIN, JITA);
+        save_setting(&mut cx, KEY_HAVE_FROM, "-354");
+        save_setting(&mut cx, KEY_HAVE_TO, "10");
+        save_setting(&mut cx, KEY_HAVE_REGIONS, "10000002");
+        cx.store
+            .add_day_history(
+                10_000_002,
+                &[(
+                    34,
+                    HistoryDay {
+                        day: 5,
+                        average: Money::from_ten_thousandths(10_000),
+                        highest: Money::from_ten_thousandths(10_000),
+                        lowest: Money::from_ten_thousandths(10_000),
+                        volume: 1,
+                        orders: 1,
+                    },
+                )],
+            )
+            .expect("seed old day");
+        load_session(&mut cx, &[(STRUCTURE_DOMAIN, None)]);
+        let fake = FakeHistory::new();
+        enable(&mut cx, &ctx, Arc::new(fake.clone()));
+
+        run_frames(&mut cx, &ctx, &clock, 10);
+        assert!(
+            fake.calls().is_empty(),
+            "nothing is fetched for a missing region"
+        );
+        assert_eq!(saved(&cx, KEY_HAVE_REGIONS).as_deref(), Some("10000002"));
+
+        set_structures(&mut cx, &[(STRUCTURE_DOMAIN, Some(AMARR_SYSTEM))]);
+        settle_until(&mut cx, &ctx, &clock, "the added region", |_, ctx| {
+            fake.calls().len() >= 365 && !running(ctx)
+        });
+        assert_eq!(fake.calls().len(), 365, "the range is fetched once");
+        run_frames(&mut cx, &ctx, &clock, 10);
+        assert_eq!(fake.calls().len(), 365, "no second run follows");
+        assert_eq!(
+            saved(&cx, KEY_HAVE_REGIONS).as_deref(),
+            Some("10000002,10000043")
+        );
+        assert_eq!(saved(&cx, KEY_HAVE_FROM).as_deref(), Some("-354"));
+        assert_eq!(saved(&cx, KEY_HAVE_TO).as_deref(), Some("10"));
+        let old = cx.store.day_history(34, 10_000_002).expect("old rows");
+        assert_eq!(old.len(), 1, "the day already held stays");
+        assert_eq!(old.first().map(|day| day.day), Some(5));
+    }
+
+    #[test]
+    fn a_deleted_hub_shortens_the_held_list_without_fetching() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let ctx = Context::default();
+        let mut cx = shared(&dir, ctx.clone(), &clock);
+        add_hub(&mut cx.store, "Forge and Domain", JITA, AMARR);
+        let sinq = add_hub(&mut cx.store, "Sinq and Domain", DODIXIE, AMARR);
+        save_setting(&mut cx, KEY_HAVE_FROM, "-354");
+        save_setting(&mut cx, KEY_HAVE_TO, "10");
+        save_setting(&mut cx, KEY_HAVE_REGIONS, "10000002,10000032,10000043");
+        cx.store.delete_hub(sinq).expect("delete hub");
+        load_session(&mut cx, &[]);
+        let fake = FakeHistory::new();
+        enable(&mut cx, &ctx, Arc::new(fake.clone()));
+
+        run_frames(&mut cx, &ctx, &clock, 10);
+        assert!(fake.calls().is_empty(), "a deleted hub downloads nothing");
+        assert_eq!(
+            saved(&cx, KEY_HAVE_REGIONS).as_deref(),
+            Some("10000002,10000043")
+        );
+        assert_eq!(saved(&cx, KEY_HAVE_FROM).as_deref(), Some("-354"));
+        assert_eq!(saved(&cx, KEY_HAVE_TO).as_deref(), Some("10"));
+    }
+
+    #[test]
+    fn an_added_hub_fetches_the_range_once_and_keeps_the_old_days() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let ctx = Context::default();
+        let mut cx = shared(&dir, ctx.clone(), &clock);
+        add_hub(&mut cx.store, "Forge and Domain", JITA, AMARR);
+        add_hub(&mut cx.store, "Sinq and Domain", DODIXIE, AMARR);
+        save_setting(&mut cx, KEY_HAVE_FROM, "-354");
+        save_setting(&mut cx, KEY_HAVE_TO, "10");
+        save_setting(&mut cx, KEY_HAVE_REGIONS, "10000002,10000043");
+        cx.store
+            .add_day_history(
+                10_000_002,
+                &[(
+                    34,
+                    HistoryDay {
+                        day: 5,
+                        average: Money::from_ten_thousandths(10_000),
+                        highest: Money::from_ten_thousandths(10_000),
+                        lowest: Money::from_ten_thousandths(10_000),
+                        volume: 1,
+                        orders: 1,
+                    },
+                )],
+            )
+            .expect("seed old day");
+        load_session(&mut cx, &[]);
+        let fake = FakeHistory::new();
+        enable(&mut cx, &ctx, Arc::new(fake.clone()));
+
+        settle_until(&mut cx, &ctx, &clock, "the added region", |_, ctx| {
+            fake.calls().len() >= 365 && !running(ctx)
+        });
+        assert_eq!(fake.calls().len(), 365, "one run of the range");
+        run_frames(&mut cx, &ctx, &clock, 10);
+        assert_eq!(
+            fake.calls().len(),
+            365,
+            "never a second run for the same added regions"
+        );
+        assert_eq!(
+            saved(&cx, KEY_HAVE_REGIONS).as_deref(),
+            Some("10000002,10000032,10000043")
+        );
+        assert_eq!(saved(&cx, KEY_HAVE_FROM).as_deref(), Some("-354"));
+        assert_eq!(saved(&cx, KEY_HAVE_TO).as_deref(), Some("10"));
+        let old = cx.store.day_history(34, 10_000_002).expect("old rows");
+        assert_eq!(old.len(), 1, "the day already held stays");
+        assert_eq!(old.first().map(|day| day.day), Some(5));
     }
 
     #[test]

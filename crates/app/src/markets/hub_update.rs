@@ -264,6 +264,11 @@ pub fn start(cx: &mut Shared, ctx: &Context, data: &PageData) {
     if lock(&held.inner).running {
         return;
     }
+    if matches!(data.active, PageHub::Saved(_)) && data.hub.is_none() {
+        cx.notices
+            .push(Notice::error("Could not update: the hub is not loaded."));
+        return;
+    }
     let Some((target, from_id, to_id, request)) = build_request(cx, ctx, data) else {
         return;
     };
@@ -553,8 +558,6 @@ pub fn load_saved(cx: &mut Shared, data: &mut PageData) {
     let Some(today) = saved.fetched_at.checked_div(86_400) else {
         return;
     };
-    let from_structure = from_id >= FIRST_STRUCTURE_ID;
-    let to_structure = to_id >= FIRST_STRUCTURE_ID;
     let mut books = Vec::new();
     let mut details = BTreeMap::new();
     for &type_id in &saved.items {
@@ -565,10 +568,9 @@ pub fn load_saved(cx: &mut Shared, data: &mut PageData) {
         else {
             continue;
         };
-        if from_structure && from_book.fetched_at != saved.fetched_at {
-            continue;
-        }
-        if to_structure && to_book.fetched_at != saved.fetched_at {
+        if !book_is_current(from_book, saved.fetched_at, from_id)
+            || !book_is_current(to_book, saved.fetched_at, to_id)
+        {
             continue;
         }
         let days = match cx.store.day_history(type_id, to.region) {
@@ -618,6 +620,22 @@ pub fn load_saved(cx: &mut Shared, data: &mut PageData) {
     if !books.is_empty() {
         data.accept_books(books, details);
     }
+}
+
+/// Whether a saved region book still serves this end of the hub: its own fetch, a newer book
+/// holding orders at a structure, or for an NPC station any newer region book. An older book is
+/// skipped.
+fn book_is_current(book: &mop_store::OrderBook, saved_at: i64, end_id: i64) -> bool {
+    if book.fetched_at < saved_at {
+        return false;
+    }
+    if book.fetched_at == saved_at || end_id < FIRST_STRUCTURE_ID {
+        return true;
+    }
+    let Ok(end) = u64::try_from(end_id) else {
+        return false;
+    };
+    book.orders.iter().any(|order| order.location_id == end)
 }
 
 /// Each region's saved books, once per region, by item.
@@ -1783,6 +1801,273 @@ mod tests {
                 .expect("old setting read")
                 .is_some(),
             "the old route list stays for a hub that has not been updated"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "both hubs' multi-item answers and their book assertions read best together"
+    )]
+    fn a_hub_loads_a_shared_item_from_a_newer_structure_book_five_minutes_later() {
+        let mut env = env();
+        let hub_a = stored_hub(&mut env.cx, JITA, STRUCTURE);
+        let hub_b = stored_hub(&mut env.cx, JITA, STRUCTURE);
+        let later = NOW + 300;
+        let from = station(JITA, JITA_SYSTEM, FORGE);
+        let to = station(STRUCTURE, AMARR_SYSTEM, DOMAIN);
+        let done_a = done(
+            from,
+            to,
+            NOW,
+            Some(NOW - 50),
+            None,
+            vec![
+                plan(
+                    &env.cx,
+                    TRITANIUM,
+                    vec![order(1, TRITANIUM, JITA, JITA_SYSTEM, false, "4.00", 900)],
+                    vec![order(
+                        2,
+                        TRITANIUM,
+                        STRUCTURE,
+                        AMARR_SYSTEM,
+                        false,
+                        "6.00",
+                        500,
+                    )],
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                plan(
+                    &env.cx,
+                    MEXALLON,
+                    vec![order(3, MEXALLON, JITA, JITA_SYSTEM, false, "1.00", 900)],
+                    vec![order(
+                        4,
+                        MEXALLON,
+                        STRUCTURE,
+                        AMARR_SYSTEM,
+                        false,
+                        "2.00",
+                        300,
+                    )],
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            ],
+            &env.star,
+        );
+        save(
+            &mut env.cx,
+            &done_a,
+            Target::Hub(hub_a, JITA, STRUCTURE),
+            JITA,
+            STRUCTURE,
+            &[9001],
+            NOW,
+        )
+        .expect("hub A saves");
+        let done_b = done(
+            from,
+            to,
+            later,
+            Some(later - 50),
+            None,
+            vec![plan(
+                &env.cx,
+                TRITANIUM,
+                vec![order(5, TRITANIUM, JITA, JITA_SYSTEM, false, "4.50", 900)],
+                vec![order(
+                    6,
+                    TRITANIUM,
+                    STRUCTURE,
+                    AMARR_SYSTEM,
+                    false,
+                    "6.50",
+                    400,
+                )],
+                Vec::new(),
+                Vec::new(),
+            )],
+            &env.star,
+        );
+        save(
+            &mut env.cx,
+            &done_b,
+            Target::Hub(hub_b, JITA, STRUCTURE),
+            JITA,
+            STRUCTURE,
+            &[9001],
+            later,
+        )
+        .expect("hub B saves");
+
+        let mut data_a = loaded_page(&mut env.cx, hub_a);
+        load_saved(&mut env.cx, &mut data_a);
+        assert_eq!(book_ids(&data_a), vec![TRITANIUM, MEXALLON]);
+        let trit = data_a
+            .books
+            .iter()
+            .find(|book| book.type_id == TRITANIUM)
+            .expect("the shared item");
+        assert_eq!(trit.fetched_at, later);
+        assert_eq!(
+            trit.best_ask,
+            Some(Money::parse_isk("6.50").expect("a price"))
+        );
+        assert_eq!(
+            data_a.details[&TRITANIUM].sell,
+            vec![(6, Money::parse_isk("6.50").expect("a price"), 400)]
+        );
+        let mex = data_a
+            .books
+            .iter()
+            .find(|book| book.type_id == MEXALLON)
+            .expect("the item only hub A updated");
+        assert_eq!(mex.fetched_at, NOW);
+        assert_eq!(
+            mex.best_ask,
+            Some(Money::parse_isk("2.00").expect("a price"))
+        );
+        assert_eq!(
+            data_a.books.iter().map(|book| book.fetched_at).min(),
+            Some(NOW),
+            "the header's age stays that of the oldest book shown"
+        );
+    }
+
+    #[test]
+    fn a_station_hub_takes_a_newer_region_book_and_skips_an_older_one() {
+        let mut env = env();
+        let hub_id = stored_hub(&mut env.cx, JITA, AMARR);
+        let from = station(JITA, JITA_SYSTEM, FORGE);
+        let to = station(AMARR, AMARR_SYSTEM, DOMAIN);
+        let saved_done = done(
+            from,
+            to,
+            NOW,
+            Some(NOW - 50),
+            None,
+            vec![
+                plan(
+                    &env.cx,
+                    TRITANIUM,
+                    vec![order(11, TRITANIUM, JITA, JITA_SYSTEM, false, "4.00", 900)],
+                    vec![order(
+                        12,
+                        TRITANIUM,
+                        AMARR,
+                        AMARR_SYSTEM,
+                        false,
+                        "5.00",
+                        500,
+                    )],
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                plan(
+                    &env.cx,
+                    MEXALLON,
+                    vec![order(21, MEXALLON, JITA, JITA_SYSTEM, false, "1.00", 900)],
+                    vec![order(22, MEXALLON, AMARR, AMARR_SYSTEM, false, "2.00", 500)],
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            ],
+            &env.star,
+        );
+        save(
+            &mut env.cx,
+            &saved_done,
+            Target::Hub(hub_id, JITA, AMARR),
+            JITA,
+            AMARR,
+            &[9001],
+            NOW,
+        )
+        .expect("the hub saves");
+        env.cx
+            .store
+            .save_order_book(FORGE, TRITANIUM, LATER, &[])
+            .expect("newer Forge book");
+        env.cx
+            .store
+            .save_order_book(DOMAIN, TRITANIUM, LATER, &[])
+            .expect("newer Domain book");
+        let old = NOW - 100;
+        env.cx
+            .store
+            .save_order_book(
+                FORGE,
+                MEXALLON,
+                old,
+                &[order(31, MEXALLON, JITA, JITA_SYSTEM, false, "0.90", 100)],
+            )
+            .expect("older Forge book");
+        env.cx
+            .store
+            .save_order_book(
+                DOMAIN,
+                MEXALLON,
+                old,
+                &[order(32, MEXALLON, AMARR, AMARR_SYSTEM, false, "1.90", 100)],
+            )
+            .expect("older Domain book");
+
+        let mut data = loaded_page(&mut env.cx, hub_id);
+        load_saved(&mut env.cx, &mut data);
+        assert_eq!(
+            book_ids(&data),
+            vec![TRITANIUM],
+            "the newer station book loads and the older one is skipped"
+        );
+        assert_eq!(data.books[0].fetched_at, LATER);
+    }
+
+    #[test]
+    fn starting_on_a_hub_that_did_not_load_records_nothing_and_shows_a_notice() {
+        let mut env = env();
+        let hub_id = stored_hub(&mut env.cx, JITA, STRUCTURE);
+        let hub = u64::try_from(hub_id).expect("a positive id");
+        let kept = HubRead {
+            hub,
+            type_id: TRITANIUM,
+            at: NOW - 100,
+            listed_units: 500,
+            seller_count: 2,
+            your_7d_units: 15,
+            region_7d_units: 1_000,
+        };
+        env.cx
+            .store
+            .save_hub_read(&kept)
+            .expect("the earlier read saves");
+        let ctx = Context::default();
+        set_clients(&ctx, Arc::new(NoBytes), Arc::new(NoHttp));
+        let mut data = PageData::default();
+        data.select_saved(hub_id);
+        data.hubs = env.cx.store.hubs().expect("the hubs read");
+        assert!(data.hub.is_none(), "the hub's load failed");
+        let before = env.cx.store.revision();
+        env.cx.notices.clear();
+
+        start(&mut env.cx, &ctx, &data);
+
+        assert!(!running(&ctx));
+        assert_eq!(env.cx.notices.len(), 1);
+        assert_eq!(
+            env.cx.notices[0].text,
+            "Could not update: the hub is not loaded."
+        );
+        assert_eq!(env.cx.notices[0].level, Level::Error);
+        assert_eq!(env.cx.store.revision(), before, "nothing was recorded");
+        assert_eq!(
+            env.cx
+                .store
+                .hub_reads(hub, TRITANIUM, 10)
+                .expect("the reads"),
+            vec![kept]
         );
     }
 

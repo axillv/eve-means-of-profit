@@ -634,15 +634,15 @@ fn buying_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
         });
         if ed.buy_style == BuyStyle::BuyOrder {
             text_row(rows, style, "Days to fill", &mut ed.fill_days, None);
-            if ed.from.id >= FIRST_STRUCTURE_ID {
-                text_row(
-                    rows,
-                    style,
-                    "Structure broker fee",
-                    &mut ed.buy_fee,
-                    Some("%"),
-                );
-            }
+        }
+        if ed.from.id >= FIRST_STRUCTURE_ID {
+            text_row(
+                rows,
+                style,
+                "Structure broker fee",
+                &mut ed.buy_fee,
+                Some("%"),
+            );
         }
     });
 }
@@ -677,8 +677,14 @@ fn selling_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
                 };
             }
         });
-        if ed.sell_style == SellMode::SellOrder && ed.to.id >= FIRST_STRUCTURE_ID {
-            text_row(rows, style, "Broker fee", &mut ed.sell_fee, Some("%"));
+        if ed.to.id >= FIRST_STRUCTURE_ID {
+            text_row(
+                rows,
+                style,
+                "Structure broker fee",
+                &mut ed.sell_fee,
+                Some("%"),
+            );
         } else {
             read_only_row(rows, style, "Broker fee", ed.broker_fee.as_str());
         }
@@ -1199,9 +1205,7 @@ fn build(editor: &Editor) -> Result<(Hub, BTreeSet<CharacterId>), String> {
     if editor.from.id == editor.to.id {
         return Err("From and To are the same place.".to_owned());
     }
-    let buy_order = editor.buy_style == BuyStyle::BuyOrder;
-    let sell_order = editor.sell_style == SellMode::SellOrder;
-    let fill_days = if buy_order {
+    let fill_days = {
         let text = editor.fill_days.trim();
         if text.is_empty() {
             None
@@ -1211,18 +1215,16 @@ fn build(editor: &Editor) -> Result<(Hub, BTreeSet<CharacterId>), String> {
                 _ => return Err("Days to fill must be 1 to 365.".to_owned()),
             }
         }
-    } else {
-        None
     };
-    let buy_fee = if buy_order && editor.from.id >= FIRST_STRUCTURE_ID {
+    let buy_fee = if editor.from.id >= FIRST_STRUCTURE_ID {
         parse_fee(editor.buy_fee.trim())?
     } else {
-        None
+        editor.base.buy_structure_fee
     };
-    let sell_fee = if sell_order && editor.to.id >= FIRST_STRUCTURE_ID {
+    let sell_fee = if editor.to.id >= FIRST_STRUCTURE_ID {
         parse_fee(editor.sell_fee.trim())?
     } else {
-        None
+        editor.base.sell_structure_fee
     };
     let own_rates = parse_own_rates(editor)?;
     let stock_days = match editor.stock_days.trim().parse::<u32>() {
@@ -1966,7 +1968,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_fee_fields_are_saved_as_none() {
+    fn fees_and_days_stay_saved_when_the_hub_styles_change() {
         let dir = TempDir::new().expect("a temporary directory");
         let mut shared = shared(&dir);
         let mut hub = full_hub();
@@ -1977,32 +1979,99 @@ mod tests {
         let mut harness = start(shared, settings);
         click(&mut harness, "Sell orders");
         click(&mut harness, "Buy orders");
+        let fee_fields = harness
+            .query_all_by_label("Structure broker fee")
+            .filter(|node| node.accesskit_node().role() == Role::TextInput)
+            .count();
+        assert_eq!(fee_fields, 2, "both structure fees stay on screen");
+        let day_fields = harness
+            .query_all_by_label("Days to fill")
+            .filter(|node| node.accesskit_node().role() == Role::TextInput)
+            .count();
+        assert_eq!(day_fields, 0, "Days to fill is shown only for Buy order");
         click(&mut harness, "Save");
         let state = harness.state_mut();
         let saved = state.cx.store.hub(id).expect("the hub");
-        assert_eq!(saved.fill_days, None);
-        assert_eq!(saved.buy_structure_fee, None);
-        assert_eq!(saved.sell_structure_fee, None);
+        assert_eq!(saved.fill_days, Some(3));
+        assert_eq!(saved.buy_structure_fee, Some(Rate::from_ppm(20_000)));
+        assert_eq!(saved.sell_structure_fee, Some(Rate::from_ppm(15_000)));
     }
 
     #[test]
-    fn a_station_destination_hides_its_structure_fee() {
+    fn a_station_end_keeps_its_saved_structure_fee_untouched() {
         let dir = TempDir::new().expect("a temporary directory");
         let mut shared = shared(&dir);
         let mut hub = full_hub();
-        hub.to_station = STATION;
-        hub.sell_style = SellMode::SellOrder;
+        hub.from_station = STATION;
+        hub.to_station = AMARR_STATION;
+        hub.buy_structure_fee = Some(Rate::from_ppm(20_000));
         hub.sell_structure_fee = Some(Rate::from_ppm(15_000));
         let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
         hub.id = id;
         let mut settings = HubSettings::default();
         settings.open(hub, &BTreeSet::new(), &mut shared);
         let mut harness = start(shared, settings);
+        let fee_fields = harness
+            .query_all_by_label("Structure broker fee")
+            .filter(|node| node.accesskit_node().role() == Role::TextInput)
+            .count();
+        assert_eq!(fee_fields, 0, "stations show the NPC broker fee");
         click(&mut harness, "Save");
         let state = harness.state_mut();
+        let saved = state.cx.store.hub(id).expect("the hub");
+        assert_eq!(saved.buy_structure_fee, Some(Rate::from_ppm(20_000)));
+        assert_eq!(saved.sell_structure_fee, Some(Rate::from_ppm(15_000)));
+    }
+
+    #[test]
+    fn save_with_buy_orders_keeps_the_five_percent_fee_and_seven_days() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let mut hub = full_hub();
+        hub.from_station = STATION;
+        hub.to_station = STRUCT_B;
+        hub.buy_style = BuyStyle::SellOrders;
+        hub.sell_style = SellMode::BuyOrders;
+        hub.fill_days = Some(7);
+        hub.buy_structure_fee = None;
+        hub.sell_structure_fee = Some(Rate::parse_percent("5").expect("a rate"));
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        let fee_fields = harness
+            .query_all_by_label("Structure broker fee")
+            .filter(|node| node.accesskit_node().role() == Role::TextInput)
+            .count();
         assert_eq!(
-            state.cx.store.hub(id).expect("the hub").sell_structure_fee,
-            None
+            fee_fields, 1,
+            "the destination structure shows its broker fee while selling to buy orders"
+        );
+        click(&mut harness, "Save");
+        assert_eq!(harness.state().outcomes, vec![Outcome::Saved(id)]);
+        let state = harness.state_mut();
+        let saved = state.cx.store.hub(id).expect("the hub");
+        assert_eq!(
+            saved.sell_structure_fee,
+            Some(Rate::parse_percent("5").expect("a rate"))
+        );
+        assert_eq!(saved.fill_days, Some(7));
+        let fee = crate::markets::books::sell_broker(
+            Some(&saved),
+            STRUCT_B,
+            &mop_store::FeeSettings::default(),
+        );
+        let charge = mop_core::fees::broker_charge(
+            Money::parse_isk("10,000,000.00").expect("an order value"),
+            fee,
+        )
+        .expect("a charge")
+        .total()
+        .expect("a total");
+        assert_eq!(
+            charge,
+            Money::parse_isk("550,000.00").expect("the structure broker and SCC")
         );
     }
 
@@ -2590,6 +2659,37 @@ mod tests {
     }
 
     #[test]
+    fn the_window_fits_720_with_both_ends_structures() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let mut hub = full_hub();
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        harness.run_steps(10);
+        assert_inside_window(
+            &harness,
+            &[
+                "Structure broker fee",
+                "Days to fill",
+                "Sales tax",
+                "Explore items",
+                "Save",
+                "Cancel",
+                "Delete hub",
+            ],
+        );
+        let sales_tax = harness.get_by_label("Sales tax").rect();
+        let delete = harness.get_by_label("Delete hub").rect();
+        assert!(
+            sales_tax.bottom() < delete.top(),
+            "the whole form stays above the footer without scrolling: {sales_tax:?} vs {delete:?}"
+        );
+    }
+
+    #[test]
     fn the_window_fits_720_with_service_and_own_rates_and_one_character() {
         for hauling in [Hauling::Service, Hauling::OwnRates] {
             let dir = TempDir::new().expect("a temporary directory");
@@ -2849,7 +2949,7 @@ mod tests {
         );
         click_role(&mut harness, "Buy orders");
         click_role(&mut harness, "List sell orders");
-        type_into(&mut harness, "Broker fee", 0, "1.5");
+        type_into(&mut harness, "Structure broker fee", 1, "1.5");
         click_role(&mut harness, "Service");
         click_role(&mut harness, "Self");
         click_role(&mut harness, "Not counted");
