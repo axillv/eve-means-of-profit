@@ -27,6 +27,8 @@ pub const NOT_SAVED: &str = "Not saved";
 const READS_SHOWN: u32 = 8;
 /// Ten-thousandths of a unit in one whole m³ or ISK.
 const TEN_THOUSANDTHS_PER_UNIT: i64 = 10_000;
+/// The pick used when a hub holds a fractional cargo or budget, which no whole preset represents.
+const FRACTIONAL_PICK: Choice = Choice::Other(-1);
 
 /// Which hub the page works on: one saved hub, or an unsaved route between two stations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +85,7 @@ pub struct PageData {
     pub details: BTreeMap<TypeId, BookDetail>,
     pub show_hidden: bool,
     dirty: bool,
-    loads: u64,
+    pub(crate) loads: u64,
     revision: u64,
 }
 
@@ -145,7 +147,8 @@ struct Loaded {
 }
 
 impl PageData {
-    /// Loads the page snapshot when dirty; a failed load leaves the previous fields in place.
+    /// Loads the page snapshot when dirty; a failed load clears the hub and everything worked
+    /// out for it, so no previous hub stays on screen under another hub's tab.
     pub fn ensure(
         &mut self,
         store: &mut Store,
@@ -182,9 +185,29 @@ impl PageData {
                 notices.push(Notice::error(format!(
                     "Could not load the Markets page: {error}"
                 )));
+                self.clear_hub();
                 self.dirty = false;
             }
         }
+    }
+
+    /// Drops the loaded hub and everything worked out for it, leaving nothing another hub could
+    /// show or change.
+    pub fn clear_hub(&mut self) {
+        self.hub = None;
+        self.stock.clear();
+        self.hidden.clear();
+        self.item_styles.clear();
+        self.characters.clear();
+        self.cargo_pick = self.settings.cargo.chosen;
+        self.budget_pick = None;
+        self.dest_orders = StationOrders::default();
+        self.source_orders = StationOrders::default();
+        self.sales = Sales::default();
+        self.reads.clear();
+        self.books.clear();
+        self.details.clear();
+        self.bump_revision();
     }
 
     /// Marks the snapshot stale so the next [`Self::ensure`] reloads it.
@@ -306,7 +329,7 @@ fn load(
         Some(hub) => load_reads(store, hub, &snapshot.stock, &sales)?,
         None => BTreeMap::new(),
     };
-    let (cargo_pick, budget_pick) = picks(&settings, hub.as_ref())?;
+    let (cargo_pick, budget_pick) = picks(&settings, hub.as_ref());
 
     Ok(Loaded {
         hub,
@@ -381,31 +404,29 @@ fn load_reads(
     Ok(reads)
 }
 
-/// Works out the cargo and budget picks from the hub's held values.
-fn picks(settings: &MarketSettings, hub: Option<&Hub>) -> Result<(Choice, Option<Choice>), String> {
+/// Works out the cargo and budget picks from the hub's held values. A fractional value has no
+/// whole pick; the page shows the hub's exact amount in its chip instead.
+fn picks(settings: &MarketSettings, hub: Option<&Hub>) -> (Choice, Option<Choice>) {
     let Some(hub) = hub else {
-        return Ok((settings.cargo.chosen, None));
+        return (settings.cargo.chosen, None);
     };
-    let cargo = whole_exact(hub.cargo.ten_thousandths())?;
-    let cargo_pick = settings_store::choice(&settings.cargo, cargo);
-    let budget_pick = match hub.budget {
-        Some(budget) => Some(settings_store::choice(
-            &settings.budget,
-            whole_exact(budget.ten_thousandths())?,
-        )),
-        None => None,
-    };
-    Ok((cargo_pick, budget_pick))
+    let cargo_pick = whole_value(hub.cargo.ten_thousandths()).map_or(FRACTIONAL_PICK, |cargo| {
+        settings_store::choice(&settings.cargo, cargo)
+    });
+    let budget_pick = hub.budget.map(|budget| {
+        whole_value(budget.ten_thousandths()).map_or(FRACTIONAL_PICK, |budget| {
+            settings_store::choice(&settings.budget, budget)
+        })
+    });
+    (cargo_pick, budget_pick)
 }
 
-/// A ten-thousandths value as a whole unit, or an error when it has a fraction.
-fn whole_exact(ten_thousandths: i64) -> Result<i64, String> {
+/// A ten-thousandths value as a whole unit, or `None` when it has a fraction.
+fn whole_value(ten_thousandths: i64) -> Option<i64> {
     if ten_thousandths.checked_rem(TEN_THOUSANDTHS_PER_UNIT) != Some(0) {
-        return Err("the hub's cargo or budget is not a whole number".to_owned());
+        return None;
     }
-    ten_thousandths
-        .checked_div(TEN_THOUSANDTHS_PER_UNIT)
-        .ok_or_else(|| "the hub's cargo or budget is out of range".to_owned())
+    ten_thousandths.checked_div(TEN_THOUSANDTHS_PER_UNIT)
 }
 
 #[cfg(test)]
@@ -723,18 +744,31 @@ mod tests {
     }
 
     #[test]
-    fn failure_keeps_prior_fields_with_one_notice() {
+    fn failure_clears_the_hub_stock_sales_and_books_with_one_notice() {
         let mut seeded = seeded();
-        seeded
-            .store
-            .set_setting("markets.cargo_presets", "junk")
-            .expect("bad cargo setting");
         let mut data = PageData::default();
         let mut notices = Vec::new();
         data.select_saved(seeded.hub);
         loaded(&mut seeded, &mut data, &mut notices);
         assert_eq!(data.loads, 1);
         notices.clear();
+        assert!(data.sales.sales.is_some());
+        assert!(!data.stock.is_empty());
+        let books = vec![Book {
+            type_id: 34,
+            fetched_at: 0,
+            unit_volume: v(10_000),
+            sold_a_day: None,
+            source_sold_a_day: None,
+            best_bid: None,
+            history_at: None,
+            middle: None,
+            out_of_reach: None,
+            sell: Vec::new(),
+            buy: Vec::new(),
+            best_ask: None,
+        }];
+        data.accept_books(books, BTreeMap::new());
 
         data.select_saved(999_999);
         loaded(&mut seeded, &mut data, &mut notices);
@@ -746,61 +780,43 @@ mod tests {
                 "Could not load the Markets page: hub 999999 not found"
             )
         );
-        assert_eq!(
-            (
-                data.hub_label(),
-                data.stock.clone(),
-                data.characters.clone(),
-            ),
-            (
-                "Main".to_owned(),
-                BTreeSet::from([34, 36]),
-                BTreeSet::from([9001u64]),
-            )
-        );
+        assert!(data.hub.is_none());
+        assert!(data.stock.is_empty());
+        assert!(data.hidden.is_empty());
+        assert!(data.item_styles.is_empty());
+        assert!(data.characters.is_empty());
+        assert!(data.dest_orders.sells.is_empty());
+        assert!(data.source_orders.sells.is_empty());
+        assert_eq!(data.sales, Sales::default());
+        assert!(data.reads.is_empty());
+        assert!(data.books.is_empty());
+        assert!(data.details.is_empty());
         loaded(&mut seeded, &mut data, &mut notices);
         assert_eq!((data.loads, notices.len()), (2, 1));
     }
 
     #[test]
-    fn fractional_cargo_or_budget_is_a_load_error() {
+    fn fractional_cargo_and_budget_load_with_their_exact_values() {
         let mut seeded = seeded();
         let mut stored = seeded.store.hub(seeded.hub).expect("hub");
-        stored.cargo = v(1);
+        stored.cargo = v(625_005_000);
+        stored.budget = Some(m(625_005_000));
         seeded
             .store
             .save_hub(&stored)
-            .expect("save fractional cargo");
+            .expect("save fractional cargo and budget");
         let mut data = PageData::default();
         let mut notices = Vec::new();
         data.select_saved(seeded.hub);
         loaded(&mut seeded, &mut data, &mut notices);
         assert_eq!(data.loads, 1);
-        assert!(data.hub.is_none());
-        assert_eq!(notices.len(), 1);
-        assert!(
-            notices[0]
-                .text
-                .starts_with("Could not load the Markets page:")
-        );
-
-        let mut stored = seeded.store.hub(seeded.hub).expect("hub");
-        stored.cargo = v(625_000_000);
-        stored.budget = Some(m(1));
-        seeded
-            .store
-            .save_hub(&stored)
-            .expect("save fractional budget");
-        data.invalidate();
-        notices.clear();
-        loaded(&mut seeded, &mut data, &mut notices);
-        assert_eq!(data.loads, 2);
-        assert!(data.hub.is_none());
-        assert_eq!(notices.len(), 1);
-        assert!(
-            notices[0]
-                .text
-                .starts_with("Could not load the Markets page:")
+        assert!(notices.is_empty());
+        let hub = data.hub.as_ref().expect("the hub loads");
+        assert_eq!(hub.cargo, v(625_005_000));
+        assert_eq!(hub.budget, Some(m(625_005_000)));
+        assert_eq!(
+            (data.cargo_pick, data.budget_pick),
+            (FRACTIONAL_PICK, Some(FRACTIONAL_PICK))
         );
     }
 }

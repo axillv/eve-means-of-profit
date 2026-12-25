@@ -21,7 +21,7 @@ use mop_sde::RouteKind;
 use mop_sde::Sde;
 use mop_sde::map::StarMap;
 use mop_store::FeeSettings;
-use mop_store::hubs::{BuyStyle, PriceMode};
+use mop_store::hubs::{BuyStyle, Hub, PriceMode};
 
 use crate::build::buy_list::too_soon_notice;
 use crate::markets::books::{self, Book, BookDetail};
@@ -42,6 +42,8 @@ pub struct Request {
     pub stock: BTreeSet<TypeId>,
     /// The characters to try at a structure, in order.
     pub characters: Vec<u64>,
+    /// The saved hub the update is for; `None` for an unsaved pair.
+    pub hub: Option<Hub>,
     pub now: i64,
     pub data_dir: PathBuf,
 }
@@ -417,7 +419,9 @@ fn rank(
     from_quotes: Option<&BTreeMap<TypeId, StructureQuote>>,
     to_quotes: Option<&BTreeMap<TypeId, StructureQuote>>,
 ) -> Vec<(TypeId, Volume)> {
-    let broker = BrokerFee::Npc(books::broker_rate(&request.fees));
+    let hub = request.hub.as_ref();
+    let buy_fee = books::buy_broker(hub, request.from, &request.fees);
+    let list_fee = books::sell_broker(hub, request.to, &request.fees);
     let tax = books::sales_rate(&request.fees);
     let hub_price = match request.price_mode {
         PriceMode::SellNow => HubPrice::SellNow,
@@ -440,7 +444,8 @@ fn rank(
             volume,
             source,
             destination,
-            broker,
+            buy_fee,
+            list_fee,
             tax,
             hub_price,
         ) else {
@@ -499,6 +504,7 @@ fn source_prices(
     from_quotes: Option<&BTreeMap<TypeId, StructureQuote>>,
     type_id: TypeId,
 ) -> Option<SourcePrices> {
+    let fill_days = request.hub.as_ref().and_then(|hub| hub.fill_days);
     if let Some(quotes) = from_quotes {
         let quote = quotes.get(&type_id)?;
         return match request.buy_style {
@@ -508,7 +514,7 @@ fn source_prices(
             }),
             BuyStyle::BuyOrder => Some(SourcePrices {
                 price: quote.best_buy?,
-                units: quote.buy_units,
+                units: books::fill_units(Some(quote.buy_units), fill_days)?,
             }),
         };
     }
@@ -524,7 +530,7 @@ fn source_prices(
             let row = summary.from_buy.get(&type_id)?;
             Some(SourcePrices {
                 price: row.price(Side::Buy, Stat::Best),
-                units: row.volume,
+                units: books::fill_units(Some(row.volume), fill_days)?,
             })
         }
     }
@@ -572,7 +578,8 @@ fn price_row(
     volume: Volume,
     source: SourcePrices,
     destination: DestinationPrices,
-    fee: BrokerFee,
+    buy_fee: BrokerFee,
+    list_fee: BrokerFee,
     tax: Rate,
     hub_price: HubPrice,
 ) -> Option<mop_core::trade_route::RouteRow> {
@@ -585,7 +592,7 @@ fn price_row(
         BuyStyle::BuyOrder => Source::BuyOrder {
             best_bid: source.price,
             units: source.units,
-            fee,
+            fee: buy_fee,
         },
     };
     let hub_buy_orders: Vec<TradeOrder> = destination.buy.into_iter().collect();
@@ -598,7 +605,7 @@ fn price_row(
         cargo: request.cargo,
         budget: request.budget,
         hub_price,
-        list_fee: fee,
+        list_fee,
         tax,
         min_margin: Rate::from_ppm(0),
         jumps: 0,
@@ -1162,6 +1169,7 @@ mod tests {
             hidden: BTreeSet::new(),
             stock: BTreeSet::new(),
             characters: Vec::new(),
+            hub: None,
             now: NOW,
             data_dir: env.data.clone(),
         }

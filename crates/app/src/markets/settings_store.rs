@@ -223,6 +223,31 @@ pub fn save(store: &mut Store, markets: &MarketSettings) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks and writes only the preset lists given, leaving the Spike and Dip limits and any list
+/// not changed untouched. A bad value writes nothing and refuses the whole save.
+pub fn save_presets(
+    store: &mut Store,
+    cargo: Option<&Presets>,
+    budget: Option<&Presets>,
+) -> Result<(), String> {
+    if cargo.is_some_and(|presets| !valid_presets(presets, Unit::Volume))
+        || budget.is_some_and(|presets| !valid_presets(presets, Unit::Isk))
+    {
+        return Err(OUT_OF_RANGE.to_owned());
+    }
+    if let Some(presets) = cargo {
+        store
+            .set_setting(CARGO_KEY, &encode_presets(presets))
+            .map_err(|error| format!("Could not save the Markets settings: {error}"))?;
+    }
+    if let Some(presets) = budget {
+        store
+            .set_setting(BUDGET_KEY, &encode_presets(presets))
+            .map_err(|error| format!("Could not save the Markets settings: {error}"))?;
+    }
+    Ok(())
+}
+
 /// Whether a presets list is in range for `unit`.
 fn valid_presets(presets: &Presets, unit: Unit) -> bool {
     if presets.unit != unit || presets.list.is_empty() {

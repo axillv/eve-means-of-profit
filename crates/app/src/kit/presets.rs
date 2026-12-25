@@ -176,12 +176,27 @@ pub enum PresetEvent {
 /// Draws the preset chip: its label and the number in force, opening a popup of presets and a
 /// one-off number. Returns what the player did.
 pub fn preset_chip(ui: &mut Ui, style: &Style, label: &str, presets: &mut Presets) -> PresetEvent {
+    preset_chip_showing(ui, style, label, presets, None)
+}
+
+/// The preset chip showing `exact` as its value: an amount with a fraction, which no whole preset
+/// can stand for. Its popup marks no preset until the player picks one.
+pub fn preset_chip_showing(
+    ui: &mut Ui,
+    style: &Style,
+    label: &str,
+    presets: &mut Presets,
+    exact: Option<&str>,
+) -> PresetEvent {
     // The chip's own id: read before drawing, so its popup's state is known while it draws.
     let id = ui.next_auto_id();
     let sep = numbers::style(ui.ctx()).separators;
-    let value = presets
-        .value()
-        .map_or_else(String::new, |value| presets.text(value, sep));
+    let value = match exact {
+        Some(exact) => exact.to_owned(),
+        None => presets
+            .value()
+            .map_or_else(String::new, |value| presets.text(value, sep)),
+    };
     let mut open = ui
         .data(|data| data.get_temp::<bool>(id.with(OPEN)))
         .unwrap_or(false);
@@ -196,9 +211,7 @@ pub fn preset_chip(ui: &mut Ui, style: &Style, label: &str, presets: &mut Preset
         ui.data_mut(|data| data.insert_temp(id.with(OPEN), open));
         if open {
             let typed = match presets.chosen {
-                Choice::Other(value) if !(presets.unit == Unit::Isk && value == 0) => {
-                    grouped(value, sep.group())
-                }
+                Choice::Other(value) if value >= MIN_VALUE => grouped(value, sep.group()),
                 Choice::Other(_) | Choice::Preset(_) => String::new(),
             };
             ui.data_mut(|data| data.insert_temp(id.with(OTHER), typed));
@@ -284,7 +297,7 @@ fn popup_body(
             event = PresetEvent::Changed;
         }
         let other = match presets.chosen {
-            Choice::Other(value) if !(presets.unit == Unit::Isk && value == 0) => Some(value),
+            Choice::Other(value) if value >= MIN_VALUE => Some(value),
             Choice::Other(_) | Choice::Preset(_) => None,
         };
         let (save, edit) = links_row(ui, style, other.is_some());

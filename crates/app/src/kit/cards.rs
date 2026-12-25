@@ -1,7 +1,10 @@
 //! The table card, the setup card and the form card: the frames pages sit their content in, so no
 //! page builds its own.
 
-use egui::{Align, Layout, RichText, Sense, Stroke, Ui, UiBuilder, Vec2, vec2};
+use egui::{
+    Align, Color32, Context, CornerRadius, Frame, Id, Layout, Modal, Rect, Response, RichText,
+    Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType, pos2, vec2,
+};
 
 use super::frame::{Pair, pairs};
 use super::{ButtonKind, add_button};
@@ -237,9 +240,36 @@ fn form_row_at(
 ) {
     let (rect, _) =
         ui.allocate_exact_size(vec2(ui.available_width(), height::FORM_ROW), Sense::hover());
+    form_row_in(
+        ui,
+        style,
+        row_rect(rect, 0.0),
+        label,
+        label_width,
+        gap,
+        control,
+    );
+}
+
+fn row_rect(rect: Rect, cut_bottom: f32) -> Rect {
+    Rect::from_min_max(
+        pos2(rect.left() + space::L, rect.top()),
+        pos2(rect.right() - space::L, rect.bottom() - cut_bottom),
+    )
+}
+
+fn form_row_in(
+    ui: &mut Ui,
+    style: &Style,
+    rect: Rect,
+    label: &str,
+    label_width: f32,
+    gap: f32,
+    control: impl FnOnce(&mut Ui),
+) {
     let mut row = ui.new_child(
         UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(space::L, 0.0)))
+            .max_rect(rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
     row.spacing_mut().item_spacing.x = 0.0;
@@ -255,6 +285,113 @@ fn form_row_at(
     control(&mut row);
 }
 
+/// The rows of a dialog form card: each row is 36 points tall with its bottom line inside, and a
+/// line sits at the top of every row after the first.
+pub struct FormRows<'a> {
+    ui: &'a mut Ui,
+    style: &'a Style,
+    drawn: usize,
+}
+
+impl FormRows<'_> {
+    /// Draws one row with a narrow label column, as the settings cards do.
+    pub fn narrow(&mut self, label: &str, control: impl FnOnce(&mut Ui)) {
+        self.row(label, NARROW_LABEL, LABEL_GAP, control);
+    }
+
+    /// Draws one row with the tightest label column.
+    pub fn thin(&mut self, label: &str, control: impl FnOnce(&mut Ui)) {
+        self.row(label, THIN_LABEL, LABEL_GAP, control);
+    }
+
+    /// The row's Ui, for a popover that sits at the window's own coordinates.
+    pub fn ui(&mut self) -> &mut Ui {
+        self.ui
+    }
+
+    fn row(&mut self, label: &str, label_width: f32, gap: f32, control: impl FnOnce(&mut Ui)) {
+        let (rect, _) = self.ui.allocate_exact_size(
+            vec2(self.ui.available_width(), height::FORM_ROW),
+            Sense::hover(),
+        );
+        if self.drawn > 0 {
+            // The line is the last point of the row above it.
+            self.ui.painter().hline(
+                rect.left()..=rect.right(),
+                rect.top() - 0.5,
+                Stroke::new(1.0, self.style.row),
+            );
+        }
+        self.drawn += 1;
+        form_row_in(
+            self.ui,
+            self.style,
+            row_rect(rect, 1.0),
+            label,
+            label_width,
+            gap,
+            control,
+        );
+    }
+}
+
+/// Draws the form card of a dialog window: the title row, its line inside the row, then each row
+/// 36 points tall with its line inside.
+pub fn dialog_form_card(
+    ui: &mut Ui,
+    style: &Style,
+    title: &str,
+    rows: impl FnOnce(&mut FormRows<'_>),
+) {
+    dialog_form_card_with(ui, style, title, |_| {}, rows);
+}
+
+/// Draws [`dialog_form_card`] with `right` content at the right of its title row.
+pub fn dialog_form_card_with(
+    ui: &mut Ui,
+    style: &Style,
+    title: &str,
+    right: impl FnOnce(&mut Ui),
+    rows: impl FnOnce(&mut FormRows<'_>),
+) {
+    let spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    super::sheet_frame(style).show(ui, |ui| {
+        ui.vertical(|ui| {
+            let (rect, _) = ui.allocate_exact_size(
+                vec2(ui.available_width(), height::CARD_HEADER),
+                Sense::hover(),
+            );
+            {
+                let mut row = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(row_rect(rect, 1.0))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                row.spacing_mut().item_spacing = Vec2::ZERO;
+                row.label(
+                    RichText::new(title)
+                        .font(text::TITLE.font())
+                        .color(style.text),
+                );
+                row.with_layout(Layout::right_to_left(Align::Center), |ui| right(ui));
+            }
+            ui.painter().hline(
+                rect.left()..=rect.right(),
+                rect.bottom() - 0.5,
+                Stroke::new(1.0, style.line),
+            );
+            let mut drawn = FormRows {
+                ui,
+                style,
+                drawn: 0,
+            };
+            rows(&mut drawn);
+        });
+    });
+    ui.spacing_mut().item_spacing.y = spacing.y;
+}
+
 /// Draws the footer of the dialog window: a line along its top edge, the left content at the left
 /// and the right content at the right, both in a 48 point row padded 16 points at the sides.
 pub fn dialog_footer(
@@ -265,12 +402,29 @@ pub fn dialog_footer(
 ) {
     let spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing.y = 0.0;
-    line(ui, style);
     let (rect, _) = ui.allocate_exact_size(
         vec2(ui.available_width(), height::CARD_FOOTER),
         Sense::hover(),
     );
-    let inner = rect.shrink2(vec2(space::L, 0.0));
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: style.radius,
+            se: style.radius,
+        },
+        style.panel,
+    );
+    ui.painter().hline(
+        rect.left()..=rect.right(),
+        rect.top() + 0.5,
+        Stroke::new(1.0, style.line),
+    );
+    let inner = Rect::from_min_max(
+        pos2(rect.left() + space::L, rect.top() + 1.0),
+        pos2(rect.right() - space::L, rect.bottom()),
+    );
     let mut row = ui.new_child(
         UiBuilder::new()
             .max_rect(inner)
@@ -283,6 +437,120 @@ pub fn dialog_footer(
         right(ui);
     });
     ui.spacing_mut().item_spacing.y = spacing.y;
+}
+
+/// Draws the modal dialog window: a dimmed backdrop that takes clicks, the title row in the panel
+/// colour with its close box, a body that scrolls only when the window cannot be as tall as its
+/// content, and the footer row always in view. Returns whether the close box was clicked.
+pub fn dialog(
+    ctx: &Context,
+    style: &Style,
+    id: Id,
+    title: &str,
+    body: impl FnOnce(&mut Ui),
+    left: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui),
+) -> bool {
+    const BORDER: f32 = 1.0;
+    let chrome = 2.0 * BORDER + height::CARD_HEADER + 2.0 * space::L + height::CARD_FOOTER;
+    let screen = ctx.content_rect();
+    let max_panel = (screen.height() - 2.0 * space::M).max(0.0);
+    let max_body = (max_panel - chrome).max(0.0);
+    let mut close = false;
+    Modal::new(id)
+        .backdrop_color(Color32::from_rgba_unmultiplied(8, 9, 10, 158))
+        .frame(
+            Frame::new()
+                .fill(style.bg)
+                .stroke(Stroke::new(BORDER, style.tick))
+                .corner_radius(CornerRadius::same(style.radius))
+                .inner_margin(0.0)
+                .shadow(Shadow {
+                    offset: [0, 12],
+                    blur: 40,
+                    spread: 0,
+                    color: Color32::from_black_alpha(153),
+                }),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(DIALOG_WIDTH - 2.0 * BORDER);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let (rect, _) = ui.allocate_exact_size(
+                vec2(ui.available_width(), height::CARD_HEADER),
+                Sense::hover(),
+            );
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius {
+                    nw: style.radius,
+                    ne: style.radius,
+                    sw: 0,
+                    se: 0,
+                },
+                style.panel,
+            );
+            ui.painter().hline(
+                rect.left()..=rect.right(),
+                rect.bottom() - 0.5,
+                Stroke::new(1.0, style.line),
+            );
+            {
+                let mut row = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(row_rect(rect, 1.0))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                row.spacing_mut().item_spacing = Vec2::ZERO;
+                row.label(
+                    RichText::new(title)
+                        .font(text::TITLE.font())
+                        .color(style.text),
+                );
+                row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close = close_button(ui, style, "Close").clicked();
+                });
+            }
+            Frame::new()
+                .inner_margin(vec2(space::L, space::L))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(id)
+                        .animated(false)
+                        .max_height(max_body)
+                        .auto_shrink([false, true])
+                        .show(ui, body);
+                });
+            dialog_footer(ui, style, left, right);
+        });
+    close
+}
+
+/// The 24 point close box of a dialog title row: the page colour, the line outline and a muted X.
+fn close_button(ui: &mut Ui, style: &Style, name: &str) -> Response {
+    let galley = super::text_galley(
+        ui,
+        egui_phosphor::regular::X,
+        style.mute,
+        text::LABEL.font(),
+        false,
+    );
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(height::COMPACT, height::COMPACT), Sense::click());
+    let stroke = if response.hovered() {
+        ui.visuals().widgets.hovered.bg_stroke
+    } else {
+        Stroke::new(1.0, style.line)
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(style.icon_radius),
+        style.bg,
+        stroke,
+        StrokeKind::Inside,
+    );
+    super::paint_centered(ui, rect, galley, style.mute);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), name));
+    response.on_hover_text(name)
 }
 
 #[cfg(test)]

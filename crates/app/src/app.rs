@@ -894,6 +894,7 @@ impl App {
         }
         characters::tick(&mut self.shared, &self.ctx);
         markets::history_import::tick(&mut self.shared, &self.ctx);
+        markets::hub_update::tick(&mut self.shared, &self.ctx);
         // The keep-refreshing setting's own tick: one quiet refresh each time its gap runs out.
         self.refresh_when_due();
         self.refresh_industry_when_due();

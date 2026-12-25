@@ -20,6 +20,7 @@ use mop_store::FeeSettings;
 use mop_store::hubs::{BuyStyle, PriceMode};
 use mop_store::orders::OwnOrder;
 use mop_store::plans::SellMode;
+use mop_store::trade_routes::{DEFAULT_FROM_STATION, DEFAULT_TO_STATION};
 
 use crate::Shared;
 use crate::kit::cards::table_card;
@@ -35,7 +36,7 @@ use crate::theme::Style;
 
 use super::books::{self, Book};
 use super::buy_style;
-use super::data::PageData;
+use super::data::{PageData, PageHub};
 use super::flags::{self, Tag};
 use super::footer;
 use super::freight::Freight;
@@ -110,6 +111,18 @@ fn load_kept(ctx: &Context) -> Kept {
 
 fn keep(ctx: &Context, kept: Kept) {
     ctx.data_mut(|data| data.insert_temp(state_id(), kept));
+}
+
+/// The number of rows the unsaved pair's Explore view asks for.
+pub(crate) fn pair_top_n(ctx: &Context) -> u32 {
+    load_kept(ctx).top_n
+}
+
+#[cfg(test)]
+pub(crate) fn set_pair_top_n(ctx: &Context, top_n: u32) {
+    let mut kept = load_kept(ctx);
+    kept.top_n = top_n;
+    keep(ctx, kept);
 }
 
 /// The settings one build uses, from the hub or from the defaults of an unsaved pair.
@@ -510,14 +523,40 @@ fn set_price_mode(cx: &mut Shared, data: &mut PageData, config: &mut Config, mod
     }
 }
 
+/// The broker fees on the two sides of the route.
+#[derive(Debug, Clone, Copy)]
+struct RouteFees {
+    buy: BrokerFee,
+    sell: BrokerFee,
+}
+
+/// The route's source and destination station ids: the hub's when loaded, else the active pair.
+fn stations(data: &PageData) -> (i64, i64) {
+    if let Some(hub) = data.hub.as_ref() {
+        return (hub.from_station, hub.to_station);
+    }
+    match data.active {
+        PageHub::Any {
+            from_station,
+            to_station,
+        } => (from_station, to_station),
+        PageHub::Saved(_) => (DEFAULT_FROM_STATION, DEFAULT_TO_STATION),
+    }
+}
+
 /// Works out the columns, rows, counts and footer rows of the Explore view from `data`.
 #[expect(
     clippy::too_many_lines,
     reason = "one pass builds every kept row, its tags, counts, cells and footer row"
 )]
 fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) -> Built {
-    let broker_rate = books::broker_rate(inputs.fees);
-    let fee = BrokerFee::Npc(broker_rate);
+    let hub = data.hub.as_ref();
+    let (from_station, to_station) = stations(data);
+    let fees = RouteFees {
+        buy: books::buy_broker(hub, from_station, inputs.fees),
+        sell: books::sell_broker(hub, to_station, inputs.fees),
+    };
+    let fill_days = hub.and_then(|hub| hub.fill_days);
     let tax = books::sales_rate(inputs.fees);
     let limits = Limits {
         spike: data.settings.spike,
@@ -540,7 +579,8 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             .get(&book.type_id)
             .copied()
             .unwrap_or(config.buy_style);
-        let receipt = match price_book(book, inputs, style, config.price_mode, fee, tax) {
+        let receipt = match price_book(book, inputs, style, config.price_mode, fees, fill_days, tax)
+        {
             PriceAttempt::Priced(receipt) => receipt,
             PriceAttempt::Missing | PriceAttempt::Failed => {
                 // A failed count cannot overflow: it is bounded by the length of `data.books`.
@@ -575,10 +615,18 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
         let (profit_sell_now, profit_list) = match config.price_mode {
             PriceMode::SellNow => (
                 Some(current.net_per_unit),
-                price_net(book, inputs, style, PriceMode::List, fee, tax),
+                price_net(book, inputs, style, PriceMode::List, fees, fill_days, tax),
             ),
             PriceMode::List => (
-                price_net(book, inputs, style, PriceMode::SellNow, fee, tax),
+                price_net(
+                    book,
+                    inputs,
+                    style,
+                    PriceMode::SellNow,
+                    fees,
+                    fill_days,
+                    tax,
+                ),
                 Some(current.net_per_unit),
             ),
         };
@@ -588,7 +636,7 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
         {
             tags.push(tag);
         }
-        if let Some(tag) = flags::bid(book, inputs.fees) {
+        if let Some(tag) = books::bid_tag(book, hub, to_station, inputs.fees) {
             tags.push(tag);
         }
         let source_quote = Quote {
@@ -644,7 +692,7 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             style,
             config.price_mode == PriceMode::List,
             tax,
-            broker_rate,
+            fees,
         );
         let profit_source = format!(
             "{}, ESI",
@@ -899,7 +947,7 @@ fn explore_profit(
     style: BuyStyle,
     sell_list: bool,
     tax_rate: Rate,
-    broker_rate: Rate,
+    fees: RouteFees,
 ) -> Option<ProfitReceipt> {
     let row = adjusted.row;
     let units = row.units;
@@ -907,13 +955,19 @@ fn explore_profit(
         return None;
     }
     let sale_broker = if sell_list {
-        Some(adjusted.broker.checked_div_qty(units)?)
+        Some(hover::BrokerLine {
+            rate: books::broker_percent(fees.sell),
+            amount: adjusted.broker.checked_div_qty(units)?,
+        })
     } else {
         None
     };
     let buy_order = style == BuyStyle::BuyOrder;
     let source_broker = if buy_order {
-        Some(row.buy_fees.checked_div_qty(units)?)
+        Some(hover::BrokerLine {
+            rate: books::broker_percent(fees.buy),
+            amount: row.buy_fees.checked_div_qty(units)?,
+        })
     } else {
         None
     };
@@ -949,7 +1003,6 @@ fn explore_profit(
         price: row.avg_sell,
         tax_rate,
         tax: adjusted.sales_tax.checked_div_qty(units)?,
-        broker_rate,
         sale_broker,
         source_label: &source_label,
         source_price: row.avg_buy,
@@ -965,19 +1018,23 @@ fn price_book(
     inputs: &Inputs<'_>,
     style: BuyStyle,
     mode: PriceMode,
-    fee: BrokerFee,
+    fees: RouteFees,
+    fill_days: Option<u32>,
     tax: Rate,
 ) -> PriceAttempt {
     let source = match style {
         BuyStyle::SellOrders => Source::SellOrders(&book.sell),
         BuyStyle::BuyOrder => {
-            let (Some(best_bid), Some(units)) = (book.best_bid, book.source_sold_a_day) else {
+            let Some(units) = books::fill_units(book.source_sold_a_day, fill_days) else {
+                return PriceAttempt::Missing;
+            };
+            let Some(best_bid) = book.best_bid else {
                 return PriceAttempt::Missing;
             };
             Source::BuyOrder {
                 best_bid,
                 units,
-                fee,
+                fee: fees.buy,
             }
         }
     };
@@ -995,7 +1052,7 @@ fn price_book(
         cargo: inputs.cargo,
         budget: inputs.budget,
         hub_price,
-        list_fee: fee,
+        list_fee: fees.sell,
         tax,
         min_margin: Rate::from_ppm(0),
         jumps: inputs.freight.jumps(),
@@ -1065,10 +1122,11 @@ fn price_net(
     inputs: &Inputs<'_>,
     style: BuyStyle,
     mode: PriceMode,
-    fee: BrokerFee,
+    fees: RouteFees,
+    fill_days: Option<u32>,
     tax: Rate,
 ) -> Option<Money> {
-    match price_book(book, inputs, style, mode, fee, tax) {
+    match price_book(book, inputs, style, mode, fees, fill_days, tax) {
         PriceAttempt::Priced(receipt) if receipt.row.units > 0 => {
             adjusted_row(receipt, book, inputs).map(|adjusted| adjusted.row.net_per_unit)
         }
@@ -1155,6 +1213,8 @@ fn draw_item_cell(
                 .map_or(&[], Vec::as_slice);
             let item_sales = data.sales.items.get(&meta.type_id);
             let character_sales: &[(&str, Option<Money>)] = &[];
+            let (_, to_station) = stations(data);
+            let sell_fee = books::sell_broker(data.hub.as_ref(), to_station, inputs.fees);
             name_response.on_hover_ui(|ui| {
                 let hover = HoverData {
                     title: &meta.name,
@@ -1166,7 +1226,7 @@ fn draw_item_cell(
                     character_sales,
                     region_name: inputs.region_name,
                     tags: &meta.tags,
-                    fees: inputs.fees,
+                    sell_fee,
                     profit_sell_now: meta.profit_sell_now,
                     profit_list: meta.profit_list,
                     sell_list: meta.sell_list,
@@ -1891,12 +1951,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![35]
         );
+        let route_fees = RouteFees {
+            buy: books::buy_broker(data.hub.as_ref(), stations(&data).0, &fees),
+            sell: books::sell_broker(data.hub.as_ref(), stations(&data).1, &fees),
+        };
         let PriceAttempt::Priced(receipt) = price_book(
             &data.books[1],
             &inputs,
             BuyStyle::BuyOrder,
             PriceMode::SellNow,
-            BrokerFee::Npc(books::broker_rate(&fees)),
+            route_fees,
+            data.hub.as_ref().and_then(|hub| hub.fill_days),
             books::sales_rate(&fees),
         ) else {
             panic!("the buy-order row prices");
@@ -2527,5 +2592,175 @@ mod tests {
         assert!(built.rows.is_empty());
         assert_eq!(built.failed, 1);
         assert_eq!(built.shown.len(), 0);
+    }
+
+    const STRUCTURE: i64 = 1_000_000_000_001;
+
+    #[test]
+    fn buy_order_rows_take_source_sales_a_day_times_fill_days() {
+        // 1,000 units sold a day at the source: one day offers 1,000 units, 7 days 7,000.
+        let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
+        let fees = explore_fees();
+        let freight = Freight::NotCounted;
+        let inputs = Inputs {
+            names: &names,
+            hub_name: "Amamake",
+            region_name: "Heimatar",
+            source_name: "Jita",
+            fees: &fees,
+            cargo: Volume::parse_decimal("100000").expect("a volume"),
+            budget: None,
+            freight: &freight,
+            character_id: None,
+            left_out: 0,
+        };
+        for (fill_days, expected) in [(None, 1_000u64), (Some(1), 1_000), (Some(7), 7_000)] {
+            let mut data = PageData::default();
+            let mut buy_book = book(34);
+            buy_book.unit_volume = Volume::parse_decimal("1").expect("a volume");
+            buy_book.sell = Vec::new();
+            buy_book.best_bid = Some(isk("100.00"));
+            buy_book.source_sold_a_day = Some(1_000);
+            buy_book.buy = vec![Order {
+                price: isk("200.00"),
+                units: 10_000,
+            }];
+            buy_book.best_ask = Some(isk("300.00"));
+            data.books = vec![buy_book];
+            data.details = BTreeMap::from([(34, detail(Some(70)))]);
+            data.hub = Some(Hub {
+                buy_style: BuyStyle::BuyOrder,
+                fill_days,
+                ..Hub::default()
+            });
+            let built = build(
+                &data,
+                &inputs,
+                Config {
+                    buy_style: BuyStyle::BuyOrder,
+                    ..base_config()
+                },
+                Separators::CommaDot,
+            );
+            assert_eq!(built.failed, 0);
+            let row = built.shown.first().expect("one row");
+            assert_eq!(row.units, expected, "fill_days {fill_days:?}");
+        }
+    }
+
+    #[test]
+    fn explore_listing_uses_the_structure_fee_and_scc() {
+        // Listing one unit at 10,000,000 ISK in a 5% + 0.5% structure pays 550,000, not
+        // 300,000: gross 10,000,000 - tax 750,000 - fee 550,000 - cost 8,000,000 = 700,000.
+        let mut data = PageData::default();
+        let mut tritanium = book(34);
+        tritanium.unit_volume = Volume::parse_decimal("1").expect("a volume");
+        tritanium.sell = vec![Order {
+            price: isk("8,000,000.00"),
+            units: 10,
+        }];
+        tritanium.buy = Vec::new();
+        tritanium.best_ask = Some(isk("10,000,001.00"));
+        data.books = vec![tritanium];
+        data.details = BTreeMap::from([(34, detail(Some(70)))]);
+        data.hub = Some(Hub {
+            to_station: STRUCTURE,
+            sell_structure_fee: Some(Rate::parse_percent("5").expect("a rate")),
+            ..Hub::default()
+        });
+        let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
+        let fees = explore_fees();
+        let freight = Freight::NotCounted;
+        let inputs = Inputs {
+            names: &names,
+            hub_name: "Amamake",
+            region_name: "Heimatar",
+            source_name: "Jita",
+            fees: &fees,
+            cargo: Volume::parse_decimal("1").expect("a volume"),
+            budget: None,
+            freight: &freight,
+            character_id: None,
+            left_out: 0,
+        };
+        let built = build(
+            &data,
+            &inputs,
+            Config {
+                price_mode: PriceMode::List,
+                ..base_config()
+            },
+            Separators::CommaDot,
+        );
+        assert_eq!(built.failed, 0);
+        let row = built.shown.first().expect("one row");
+        assert_eq!(row.units, 1);
+        assert_eq!(row.profit, isk("700,000.00"));
+        let receipt = built.items[0].profit_receipt.as_ref().expect("a receipt");
+        assert!(
+            receipt
+                .lines
+                .iter()
+                .any(|line| line.label == "Broker fee 5.5%" && line.value == "−550,000.00"),
+            "lines: {:?}",
+            receipt.lines
+        );
+    }
+
+    #[test]
+    fn explore_source_buy_order_uses_the_structure_fee_and_scc() {
+        // Placing a 10,000,000 ISK bid at a 5% + 0.5% structure pays 550,000 broker and SCC.
+        let mut data = PageData::default();
+        let mut tritanium = book(34);
+        tritanium.unit_volume = Volume::parse_decimal("1").expect("a volume");
+        tritanium.sell = Vec::new();
+        tritanium.best_bid = Some(isk("9,999,000.00"));
+        tritanium.source_sold_a_day = Some(1_000);
+        tritanium.buy = vec![Order {
+            price: isk("15,000,000.00"),
+            units: 10,
+        }];
+        tritanium.best_ask = Some(isk("16,000,000.00"));
+        data.books = vec![tritanium];
+        data.details = BTreeMap::from([(34, detail(Some(70)))]);
+        data.hub = Some(Hub {
+            from_station: STRUCTURE,
+            buy_structure_fee: Some(Rate::parse_percent("5").expect("a rate")),
+            ..Hub::default()
+        });
+        let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
+        let fees = explore_fees();
+        let freight = Freight::NotCounted;
+        let inputs = Inputs {
+            names: &names,
+            hub_name: "Amamake",
+            region_name: "Heimatar",
+            source_name: "Jita",
+            fees: &fees,
+            cargo: Volume::parse_decimal("1").expect("a volume"),
+            budget: None,
+            freight: &freight,
+            character_id: None,
+            left_out: 0,
+        };
+        let built = build(
+            &data,
+            &inputs,
+            Config {
+                buy_style: BuyStyle::BuyOrder,
+                ..base_config()
+            },
+            Separators::CommaDot,
+        );
+        assert_eq!(built.failed, 0);
+        let receipt = built.items[0].profit_receipt.as_ref().expect("a receipt");
+        assert!(
+            receipt
+                .lines
+                .iter()
+                .any(|line| line.label == "Broker fee 5.5%" && line.value == "−550,000.00"),
+            "lines: {:?}",
+            receipt.lines
+        );
     }
 }

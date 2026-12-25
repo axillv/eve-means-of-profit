@@ -572,8 +572,11 @@ fn wait_update(harness: &mut Harness<'_, App>) {
 }
 
 /// The App on the Markets page with the fixed hub, stock and (through the fake network) prices.
-fn market_harness() -> Harness<'static, App> {
-    market_harness_on(&seeded_env())
+/// Keep the folder it returns: the app reads its game data and writes its database there.
+fn market_harness() -> (Env, Harness<'static, App>) {
+    let env = seeded_env();
+    let harness = market_harness_on(&env);
+    (env, harness)
 }
 
 fn market_harness_on(env: &Env) -> Harness<'static, App> {
@@ -596,7 +599,7 @@ fn market_harness_on(env: &Env) -> Harness<'static, App> {
 
 #[test]
 fn restock_picture_shows_sold_out_and_capped_rows() {
-    let mut harness = market_harness();
+    let (_env, mut harness) = market_harness();
 
     assert!(shown(&harness, "Amarr"), "the hub tab and card say Amarr");
     assert!(shown(&harness, "Sold out"), "Nocxium is sold out at Amarr");
@@ -616,7 +619,7 @@ fn restock_picture_shows_sold_out_and_capped_rows() {
 
 #[test]
 fn explore_picture_shows_the_hub_rows() {
-    let mut harness = market_harness();
+    let (_env, mut harness) = market_harness();
     crate::ui::click(&mut harness, "Explore");
     harness.run_steps(2);
 
@@ -633,9 +636,12 @@ fn explore_picture_shows_the_hub_rows() {
 
 #[test]
 fn any_pair_picture_shows_jita_to_amarr_rows() {
-    let mut harness = market_harness();
+    let (_env, mut harness) = market_harness();
     crate::ui::click(&mut harness, "Any pair");
     harness.run_steps(2);
+    // The pair has its own list of items, apart from the hub's on the same route.
+    click_update(&mut harness);
+    wait_update(&mut harness);
 
     assert!(shown(&harness, "Any pair"));
     assert!(shown(&harness, "Not saved"));
@@ -661,7 +667,7 @@ fn empty_picture_shows_no_hub_and_no_prices_yet() {
 
 #[test]
 fn hover_receipt_lines_add_up_to_the_exact_to_buy_total() {
-    let mut harness = market_harness();
+    let (_env, mut harness) = market_harness();
     crate::ui::hover(&mut harness, "Pyerite");
 
     // Pyerite: Sold/day 80,000, Stock 7 days, Listed 60,000 -> To buy 500,000.

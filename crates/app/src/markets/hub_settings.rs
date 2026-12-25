@@ -2,9 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use egui::{
-    Align, Area, Id, Key, Layout, Modifiers, Order, Rect, RichText, Ui, Window, pos2, vec2,
-};
+use egui::{Align, Area, Id, Key, Layout, Modifiers, Order, Rect, RichText, Ui, pos2, vec2};
 use mop_core::freight::RateCard;
 use mop_core::money::{Money, Rate};
 use mop_core::stock::CharacterId;
@@ -20,9 +18,7 @@ use super::footer;
 use super::freight::{self, Freight};
 use super::place::PlaceSearch;
 use crate::Shared;
-use crate::kit::cards::{
-    DIALOG_WIDTH, dialog_footer, form_card, form_card_with, form_row_narrow, form_row_thin,
-};
+use crate::kit::cards::{FormRows, dialog, dialog_form_card, dialog_form_card_with};
 use crate::kit::controls::{self, FIELD_WIDTH};
 use crate::kit::fmt;
 use crate::kit::numbers;
@@ -245,23 +241,57 @@ impl HubSettings {
         } else {
             "Hub settings"
         };
-        let mut open = true;
-        let mut action = ButtonAction::None;
-        Window::new(title)
-            .collapsible(false)
-            .default_width(DIALOG_WIDTH)
-            .open(&mut open)
-            .show(ui.ctx(), |ui| {
-                egui::ScrollArea::vertical().animated(false).show(ui, |ui| {
-                    let Some(ed) = editor.as_mut() else {
-                        return;
-                    };
-                    draw_cards(ui, cx, ed, shown);
-                    ui.add_space(space::L);
-                    action = draw_buttons(ui, cx.style, ed);
-                });
-            });
-        if !open || action == ButtonAction::Cancel {
+        let style = cx.style;
+        let confirm_delete = editor.as_ref().is_some_and(|ed| ed.confirm_delete);
+        let saved = editor.as_ref().is_some_and(|ed| ed.base.id != 0);
+        let mut left_action = ButtonAction::None;
+        let mut right_action = ButtonAction::None;
+        let close = dialog(
+            ui.ctx(),
+            &style,
+            Id::new("hub settings"),
+            title,
+            |ui| {
+                let Some(ed) = editor.as_mut() else {
+                    return;
+                };
+                draw_cards(ui, cx, ed, shown);
+                if let Some(error) = &ed.error {
+                    ui.add_space(space::M);
+                    ui.colored_label(style.neg, error.as_str());
+                }
+            },
+            |ui| {
+                if confirm_delete {
+                    ui.label("Delete this hub?");
+                    if add_button(ui, &style, "Delete", ButtonKind::Plain).clicked() {
+                        left_action = ButtonAction::ConfirmDelete;
+                    }
+                    if add_button(ui, &style, "Keep", ButtonKind::Plain).clicked() {
+                        left_action = ButtonAction::Keep;
+                    }
+                } else if saved && add_button(ui, &style, "Delete hub", ButtonKind::Plain).clicked()
+                {
+                    left_action = ButtonAction::StartDelete;
+                }
+            },
+            |ui| {
+                if !confirm_delete {
+                    if add_button(ui, &style, "Save", ButtonKind::Primary).clicked() {
+                        right_action = ButtonAction::Save;
+                    }
+                    if add_button(ui, &style, "Cancel", ButtonKind::Plain).clicked() {
+                        right_action = ButtonAction::Cancel;
+                    }
+                }
+            },
+        );
+        let action = if left_action != ButtonAction::None {
+            left_action
+        } else {
+            right_action
+        };
+        if close || action == ButtonAction::Cancel {
             *editor = None;
             return Outcome::None;
         }
@@ -394,7 +424,7 @@ fn draw_cards(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor, shown: &[footer::Sh
 }
 
 fn place_row(
-    ui: &mut Ui,
+    rows: &mut FormRows<'_>,
     style: &Style,
     cx: &mut Shared,
     place: &mut Place,
@@ -404,14 +434,15 @@ fn place_row(
 ) -> bool {
     let mut anchor = Rect::NOTHING;
     let mut field_clicked = false;
-    form_row_narrow(ui, style, label, |ui| {
-        let accessible = format!("{label} {}", place.name);
+    let shown_name = super::short_station(&place.name);
+    rows.narrow(label, |ui| {
+        let accessible = format!("{label} {shown_name}");
         let width = ui.available_width();
         let response = controls::dropdown_field(
             ui,
             style,
             &accessible,
-            &place.name,
+            &shown_name,
             width,
             popup.open == Some(side),
         );
@@ -438,6 +469,7 @@ fn place_row(
     if popup.open != Some(side) {
         return false;
     }
+    let ui = rows.ui();
     if !field_clicked {
         let clicked = ui.input(|input| input.pointer.primary_clicked());
         let at = ui.input(|input| input.pointer.interact_pos());
@@ -473,8 +505,14 @@ fn place_row(
     false
 }
 
-fn text_row(ui: &mut Ui, style: &Style, label: &str, field: &mut String, unit: Option<&str>) {
-    form_row_narrow(ui, style, label, |ui| {
+fn text_row(
+    rows: &mut FormRows<'_>,
+    style: &Style,
+    label: &str,
+    field: &mut String,
+    unit: Option<&str>,
+) {
+    rows.narrow(label, |ui| {
         controls::text_input(ui, style, field, label, FIELD_WIDTH, Align::Max);
         if let Some(unit) = unit {
             ui.add_space(space::M);
@@ -483,8 +521,8 @@ fn text_row(ui: &mut Ui, style: &Style, label: &str, field: &mut String, unit: O
     });
 }
 
-fn read_only_row(ui: &mut Ui, style: &Style, label: &str, value: &str) {
-    form_row_narrow(ui, style, label, |ui| {
+fn read_only_row(rows: &mut FormRows<'_>, style: &Style, label: &str, value: &str) {
+    rows.narrow(label, |ui| {
         ui.label(
             RichText::new(value)
                 .font(text::BODY.font())
@@ -496,13 +534,13 @@ fn read_only_row(ui: &mut Ui, style: &Style, label: &str, value: &str) {
 fn hub_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
     let style = cx.style;
     let mut place_changed = false;
-    form_card(ui, &style, "Hub", |ui| {
-        form_row_narrow(ui, &style, "Name", |ui| {
+    dialog_form_card(ui, &style, "Hub", |rows| {
+        rows.narrow("Name", |ui| {
             let width = ui.available_width();
             controls::text_input(ui, &style, &mut ed.name, "Name", width, Align::Min);
         });
         if place_row(
-            ui,
+            rows,
             &style,
             cx,
             &mut ed.from,
@@ -513,7 +551,7 @@ fn hub_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
             place_changed = true;
         }
         if place_row(
-            ui,
+            rows,
             &style,
             cx,
             &mut ed.to,
@@ -533,7 +571,7 @@ fn hub_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
                     .map(|id| (id, character.name.clone()))
             })
             .collect();
-        form_row_narrow(ui, &style, "Characters", |ui| {
+        rows.narrow("Characters", |ui| {
             let mut all = ed.all;
             if ui.checkbox(&mut all, "All characters").changed() {
                 ed.all = all;
@@ -546,7 +584,7 @@ fn hub_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
         });
         if !ed.all {
             for (id, name) in &characters {
-                form_row_narrow(ui, &style, "", |ui| {
+                rows.narrow("", |ui| {
                     let mut ticked = ed.picked.contains(id);
                     if ui.checkbox(&mut ticked, name.as_str()).changed() {
                         if ticked {
@@ -565,8 +603,8 @@ fn hub_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
 }
 
 fn buying_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
-    form_card(ui, style, "Buying", |ui| {
-        form_row_narrow(ui, style, "Buy from", |ui| {
+    dialog_form_card(ui, style, "Buying", |rows| {
+        rows.narrow("Buy from", |ui| {
             let selected = match ed.buy_style {
                 BuyStyle::SellOrders => 0,
                 BuyStyle::BuyOrder => 1,
@@ -581,7 +619,7 @@ fn buying_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
                 };
             }
         });
-        form_row_narrow(ui, style, "Outbid", |ui| {
+        rows.narrow("Outbid", |ui| {
             let selected = match ed.outbid {
                 Reach::Market => 0,
                 Reach::Region => 1,
@@ -595,10 +633,10 @@ fn buying_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
             }
         });
         if ed.buy_style == BuyStyle::BuyOrder {
-            text_row(ui, style, "Days to fill", &mut ed.fill_days, None);
+            text_row(rows, style, "Days to fill", &mut ed.fill_days, None);
             if ed.from.id >= FIRST_STRUCTURE_ID {
                 text_row(
-                    ui,
+                    rows,
                     style,
                     "Structure broker fee",
                     &mut ed.buy_fee,
@@ -610,8 +648,8 @@ fn buying_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
 }
 
 fn selling_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
-    form_card(ui, style, "Selling", |ui| {
-        form_row_narrow(ui, style, "Sell to", |ui| {
+    dialog_form_card(ui, style, "Selling", |rows| {
+        rows.narrow("Sell to", |ui| {
             let selected = match ed.sell_style {
                 SellMode::SellOrder => 0,
                 SellMode::BuyOrders => 1,
@@ -626,7 +664,7 @@ fn selling_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
                 };
             }
         });
-        form_row_narrow(ui, style, "Undercut", |ui| {
+        rows.narrow("Undercut", |ui| {
             let selected = match ed.undercut {
                 Reach::Market => 0,
                 Reach::Region => 1,
@@ -640,11 +678,11 @@ fn selling_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
             }
         });
         if ed.sell_style == SellMode::SellOrder && ed.to.id >= FIRST_STRUCTURE_ID {
-            text_row(ui, style, "Broker fee", &mut ed.sell_fee, Some("%"));
+            text_row(rows, style, "Broker fee", &mut ed.sell_fee, Some("%"));
         } else {
-            read_only_row(ui, style, "Broker fee", ed.broker_fee.as_str());
+            read_only_row(rows, style, "Broker fee", ed.broker_fee.as_str());
         }
-        read_only_row(ui, style, "Sales tax", ed.sales_tax.as_str());
+        read_only_row(rows, style, "Sales tax", ed.sales_tax.as_str());
     });
 }
 
@@ -657,7 +695,7 @@ fn freight_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor, shown: &[footer::
     let mut discard_service = false;
     let known_systems = ed.from_system.is_some() && ed.to_system.is_some();
     let own_rates_active = ed.hauling == Hauling::OwnRates;
-    form_card_with(
+    dialog_form_card_with(
         ui,
         &style,
         "Freight",
@@ -678,16 +716,16 @@ fn freight_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor, shown: &[footer::
                 }
             }
         },
-        |ui| {
-            hauling_row(ui, &style, ed);
+        |rows| {
+            hauling_row(rows, &style, ed);
             if ed.hauling == Hauling::Service {
-                service_rows(ui, &style, ed, &mut edit_services, &mut pick_service);
+                service_rows(rows, &style, ed, &mut edit_services, &mut pick_service);
             } else if ed.hauling == Hauling::OwnRates {
-                own_rates_rows(ui, &style, ed, &mut save_service, &mut discard_service);
+                own_rates_rows(rows, &style, ed, &mut save_service, &mut discard_service);
             }
-            refresh_preview(ed, cx, shown, ui);
+            refresh_preview(ed, cx, shown, rows.ui());
             if let Some(totals) = &ed.preview.totals {
-                preview_row(ui, &style, totals);
+                preview_row(rows, &style, totals);
             }
         },
     );
@@ -712,9 +750,9 @@ fn freight_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor, shown: &[footer::
     }
 }
 
-fn hauling_row(ui: &mut Ui, style: &Style, ed: &mut Editor) {
+fn hauling_row(rows: &mut FormRows<'_>, style: &Style, ed: &mut Editor) {
     let mut changed = None;
-    form_row_thin(ui, style, "Hauling", |ui| {
+    rows.thin("Hauling", |ui| {
         let selected = match ed.hauling {
             Hauling::NotCounted => 0,
             Hauling::Service => 1,
@@ -745,41 +783,42 @@ fn hauling_row(ui: &mut Ui, style: &Style, ed: &mut Editor) {
 }
 
 fn own_rates_rows(
-    ui: &mut Ui,
+    rows: &mut FormRows<'_>,
     style: &Style,
     ed: &mut Editor,
     save_service: &mut bool,
     discard_service: &mut bool,
 ) {
-    if ed.service_name.is_some() && service_name_rows(ui, style, ed, save_service, discard_service)
+    if ed.service_name.is_some()
+        && service_name_rows(rows, style, ed, save_service, discard_service)
     {
         *save_service = true;
     }
-    text_row(ui, style, "Rate", &mut ed.own_rate, Some("ISK/m³"));
-    text_row(ui, style, "Jump rate", &mut ed.own_jump, Some("ISK/jump"));
+    text_row(rows, style, "Rate", &mut ed.own_rate, Some("ISK/m³"));
+    text_row(rows, style, "Jump rate", &mut ed.own_jump, Some("ISK/jump"));
     text_row(
-        ui,
+        rows,
         style,
         "Contract rate",
         &mut ed.own_contract,
         Some("ISK/contract"),
     );
     text_row(
-        ui,
+        rows,
         style,
         "Collateral",
         &mut ed.own_collateral,
         Some("% of cost"),
     );
     text_row(
-        ui,
+        rows,
         style,
         "Minimum",
         &mut ed.own_minimum,
         Some("ISK/contract"),
     );
     text_row(
-        ui,
+        rows,
         style,
         "Max contract",
         &mut ed.own_max_contract,
@@ -788,14 +827,14 @@ fn own_rates_rows(
 }
 
 fn service_rows(
-    ui: &mut Ui,
+    rows: &mut FormRows<'_>,
     style: &Style,
     ed: &mut Editor,
     edit_services: &mut bool,
     pick_service: &mut Option<i64>,
 ) {
     if ed.services.is_empty() {
-        form_row_narrow(ui, style, "Service", |ui| {
+        rows.narrow("Service", |ui| {
             ui.label(
                 RichText::new("No services for this route")
                     .font(text::BODY.font())
@@ -820,7 +859,7 @@ fn service_rows(
         .unwrap_or_else(|| "Pick a service".to_owned());
     let mut anchor = Rect::NOTHING;
     let mut field_clicked = false;
-    form_row_narrow(ui, style, "Service", |ui| {
+    rows.narrow("Service", |ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if add_small_button(ui, style, "Edit", ButtonKind::Plain).clicked() {
                 *edit_services = true;
@@ -845,51 +884,54 @@ fn service_rows(
     if field_clicked {
         ed.service_open = !ed.service_open;
     }
-    if ed.service_open && !field_clicked {
-        let clicked = ui.input(|input| input.pointer.primary_clicked());
-        let at = ui.input(|input| input.pointer.interact_pos());
-        if clicked
-            && at.is_some_and(|at| !anchor.contains(at) && !ed.service_popup_rect.contains(at))
-        {
-            ed.service_open = false;
+    {
+        let ui = rows.ui();
+        if ed.service_open && !field_clicked {
+            let clicked = ui.input(|input| input.pointer.primary_clicked());
+            let at = ui.input(|input| input.pointer.interact_pos());
+            if clicked
+                && at.is_some_and(|at| !anchor.contains(at) && !ed.service_popup_rect.contains(at))
+            {
+                ed.service_open = false;
+            }
         }
-    }
-    if ed.service_open {
-        let services = &ed.services;
-        let selected_id = ed.service;
-        let shown = Area::new(Id::new("hub settings service popup"))
-            .order(Order::Foreground)
-            .fixed_pos(pos2(anchor.left(), anchor.bottom() + space::XS))
-            .show(ui.ctx(), |ui| {
-                crate::kit::sheet_body(ui, style, vec2(space::XS, space::XS), |ui| {
-                    ui.set_width(anchor.width());
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for service in services {
-                        if ui
-                            .selectable_label(
-                                selected_id == Some(service.id),
-                                service.name.as_str(),
-                            )
-                            .clicked()
-                        {
-                            *pick_service = Some(service.id);
+        if ed.service_open {
+            let services = &ed.services;
+            let selected_id = ed.service;
+            let shown = Area::new(Id::new("hub settings service popup"))
+                .order(Order::Foreground)
+                .fixed_pos(pos2(anchor.left(), anchor.bottom() + space::XS))
+                .show(ui.ctx(), |ui| {
+                    crate::kit::sheet_body(ui, style, vec2(space::XS, space::XS), |ui| {
+                        ui.set_width(anchor.width());
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for service in services {
+                            if ui
+                                .selectable_label(
+                                    selected_id == Some(service.id),
+                                    service.name.as_str(),
+                                )
+                                .clicked()
+                            {
+                                *pick_service = Some(service.id);
+                            }
                         }
-                    }
+                    });
                 });
-            });
-        ed.service_popup_rect = shown.response.rect;
+            ed.service_popup_rect = shown.response.rect;
+        }
     }
     if let Some(card) = ed
         .service
         .and_then(|id| ed.services.iter().find(|service| service.id == id))
         .map(|service| service.card.clone())
     {
-        read_only_card(ui, style, &card);
+        read_only_card(rows, style, &card);
     }
 }
 
 fn service_name_rows(
-    ui: &mut Ui,
+    rows: &mut FormRows<'_>,
     style: &Style,
     ed: &mut Editor,
     save_service: &mut bool,
@@ -899,14 +941,14 @@ fn service_name_rows(
         return false;
     };
     let mut enter = false;
-    form_row_narrow(ui, style, "Service name", |ui| {
+    rows.narrow("Service name", |ui| {
         let width = ui.available_width();
         let response = controls::text_input(ui, style, name, "Service name", width, Align::Min);
         if response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
             enter = true;
         }
     });
-    form_row_thin(ui, style, "", |ui| {
+    rows.thin("", |ui| {
         if add_small_button(ui, style, "Save service", ButtonKind::Plain).clicked() {
             *save_service = true;
         }
@@ -922,11 +964,11 @@ fn contract_amount_text(amount: Money) -> String {
     amount.format_isk_short().replace(' ', "")
 }
 
-fn read_only_card(ui: &mut Ui, style: &Style, card: &RateCard) {
-    let sep = numbers::style(ui.ctx()).separators;
+fn read_only_card(rows: &mut FormRows<'_>, style: &Style, card: &RateCard) {
+    let sep = numbers::style(rows.ui().ctx()).separators;
     if let Some(amount) = card.per_m3 {
         read_only_row(
-            ui,
+            rows,
             style,
             "Rate",
             &format!("{} ISK/m³", fmt::isk(amount, sep)),
@@ -934,7 +976,7 @@ fn read_only_card(ui: &mut Ui, style: &Style, card: &RateCard) {
     }
     if let Some(amount) = card.per_jump {
         read_only_row(
-            ui,
+            rows,
             style,
             "Jump rate",
             &format!("{} ISK/jump", fmt::isk(amount, sep)),
@@ -942,7 +984,7 @@ fn read_only_card(ui: &mut Ui, style: &Style, card: &RateCard) {
     }
     if let Some(amount) = card.per_contract {
         read_only_row(
-            ui,
+            rows,
             style,
             "Contract rate",
             &format!("{} ISK/contract", fmt::isk(amount, sep)),
@@ -950,7 +992,7 @@ fn read_only_card(ui: &mut Ui, style: &Style, card: &RateCard) {
     }
     if let Some(rate) = card.collateral {
         read_only_row(
-            ui,
+            rows,
             style,
             "Collateral",
             &format!("{}%", rate.to_percent_string()),
@@ -958,7 +1000,7 @@ fn read_only_card(ui: &mut Ui, style: &Style, card: &RateCard) {
     }
     if let Some(amount) = card.minimum {
         read_only_row(
-            ui,
+            rows,
             style,
             "Minimum",
             &format!("{} ISK", fmt::isk(amount, sep)),
@@ -972,64 +1014,22 @@ fn read_only_card(ui: &mut Ui, style: &Style, card: &RateCard) {
         contract.push(contract_amount_text(amount));
     }
     if !contract.is_empty() {
-        read_only_row(ui, style, "Max contract", &contract.join(", "));
+        read_only_row(rows, style, "Max contract", &contract.join(", "));
     }
 }
 
 fn limits_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
-    form_card(ui, style, "Limits", |ui| {
-        text_row(ui, style, "Stock", &mut ed.stock_days, Some("days"));
-        text_row(ui, style, "Max/item", &mut ed.max_per_item, Some("ISK"));
-        text_row(ui, style, "Min sold/day", &mut ed.min_sold_per_day, None);
-        text_row(ui, style, "Explore items", &mut ed.top_n, None);
+    dialog_form_card(ui, style, "Limits", |rows| {
+        text_row(rows, style, "Stock", &mut ed.stock_days, Some("days"));
+        text_row(rows, style, "Max/item", &mut ed.max_per_item, Some("ISK"));
+        text_row(rows, style, "Min sold/day", &mut ed.min_sold_per_day, None);
+        text_row(rows, style, "Explore items", &mut ed.top_n, None);
     });
 }
 
 pub(super) fn open_freight_services(ctx: &egui::Context) {
     crate::setup::request_section(ctx, crate::setup::SetupPanel::FreightServices);
     crate::empty::request(ctx, crate::rail::Page::Setup);
-}
-
-fn draw_buttons(ui: &mut Ui, style: Style, ed: &Editor) -> ButtonAction {
-    if let Some(error) = &ed.error {
-        ui.colored_label(style.neg, error.as_str());
-    }
-    let mut left_action = ButtonAction::None;
-    let mut right_action = ButtonAction::None;
-    dialog_footer(
-        ui,
-        &style,
-        |ui| {
-            if ed.confirm_delete {
-                ui.label("Delete this hub?");
-                if add_button(ui, &style, "Delete", ButtonKind::Plain).clicked() {
-                    left_action = ButtonAction::ConfirmDelete;
-                }
-                if add_button(ui, &style, "Keep", ButtonKind::Plain).clicked() {
-                    left_action = ButtonAction::Keep;
-                }
-            } else if ed.base.id != 0
-                && add_button(ui, &style, "Delete hub", ButtonKind::Plain).clicked()
-            {
-                left_action = ButtonAction::StartDelete;
-            }
-        },
-        |ui| {
-            if !ed.confirm_delete {
-                if add_button(ui, &style, "Save", ButtonKind::Primary).clicked() {
-                    right_action = ButtonAction::Save;
-                }
-                if add_button(ui, &style, "Cancel", ButtonKind::Plain).clicked() {
-                    right_action = ButtonAction::Cancel;
-                }
-            }
-        },
-    );
-    if left_action != ButtonAction::None {
-        left_action
-    } else {
-        right_action
-    }
 }
 
 fn parse_fee(text: &str) -> Result<Option<Rate>, String> {
@@ -1169,8 +1169,8 @@ fn refresh_preview(ed: &mut Editor, cx: &Shared, shown: &[footer::Shown], ui: &U
 }
 
 /// The Freight card's last row: the cargo volume and what the edited choice would charge for it.
-fn preview_row(ui: &mut Ui, style: &Style, totals: &footer::Totals) {
-    form_row_narrow(ui, style, "To buy", |ui| {
+fn preview_row(rows: &mut FormRows<'_>, style: &Style, totals: &footer::Totals) {
+    rows.narrow("To buy", |ui| {
         ui.label(
             RichText::new(totals.volume.as_str())
                 .font(text::BODY.font())
@@ -1394,7 +1394,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use egui::accesskit::Role;
-    use egui::{Key, Modifiers, pos2, vec2};
+    use egui::{Id, Key, Modifiers, Rect, Shape, Vec2, pos2, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
     use mop_core::freight::RateCard;
@@ -1418,6 +1418,7 @@ mod tests {
     use crate::Shared;
     use crate::build::prices::Prices;
     use crate::claims::ClaimsState;
+    use crate::kit::{ButtonKind, add_button};
     use crate::markets::place::{PlaceSearch, place_chip};
     use crate::selection::Selection;
     use crate::session::eve::StructureInfo;
@@ -1705,31 +1706,70 @@ mod tests {
         outcomes: Vec<Outcome>,
     }
 
-    fn start(shared: Shared, settings: HubSettings) -> Harness<'static, Bench> {
+    fn start_at(shared: Shared, settings: HubSettings, size: Vec2) -> Harness<'static, Bench> {
         let style = shared.style;
         let ready = Rc::new(Cell::new(false));
         let ready_out = Rc::clone(&ready);
-        let mut harness = Harness::builder()
-            .with_size(vec2(1280.0, 720.0))
-            .build_ui_state(
-                move |ui, state: &mut Bench| {
-                    style.apply(ui.ctx());
-                    if !ready_out.replace(true) {
-                        return;
-                    }
-                    let outcome = state.settings.show(ui, &mut state.cx, &[]);
-                    if outcome != Outcome::None {
-                        state.outcomes.push(outcome);
-                    }
-                },
-                Bench {
-                    settings,
-                    cx: shared,
-                    outcomes: Vec::new(),
-                },
-            );
+        let mut harness = Harness::builder().with_size(size).build_ui_state(
+            move |ui, state: &mut Bench| {
+                style.apply(ui.ctx());
+                if !ready_out.replace(true) {
+                    return;
+                }
+                let outcome = state.settings.show(ui, &mut state.cx, &[]);
+                if outcome != Outcome::None {
+                    state.outcomes.push(outcome);
+                }
+            },
+            Bench {
+                settings,
+                cx: shared,
+                outcomes: Vec::new(),
+            },
+        );
         harness.run_steps(2);
         harness
+    }
+
+    fn start(shared: Shared, settings: HubSettings) -> Harness<'static, Bench> {
+        start_at(shared, settings, vec2(1280.0, 720.0))
+    }
+
+    fn window_rect(harness: &Harness<'static, Bench>) -> Rect {
+        harness
+            .ctx
+            .memory(|memory| memory.area_rect(Id::new("hub settings")))
+            .expect("the dialog window has a rect")
+    }
+
+    fn assert_inside_window(harness: &Harness<'static, Bench>, labels: &[&str]) {
+        let window = window_rect(harness);
+        let screen = harness.ctx.content_rect();
+        assert!(
+            (window.width() - crate::kit::cards::DIALOG_WIDTH).abs() < 1.0,
+            "the window {window:?} is the dialog width"
+        );
+        assert!(
+            screen.contains_rect(window),
+            "the window {window:?} sits inside the screen {screen:?}"
+        );
+        for label in labels {
+            let nodes: Vec<Rect> = harness
+                .query_all_by_label(label)
+                .map(|node| node.rect())
+                .collect();
+            assert!(!nodes.is_empty(), "{label} is drawn");
+            for rect in nodes {
+                assert!(
+                    window.contains_rect(rect),
+                    "{label} {rect:?} sits inside the window {window:?}"
+                );
+                assert!(
+                    screen.contains_rect(rect),
+                    "{label} {rect:?} sits inside the screen {screen:?}"
+                );
+            }
+        }
     }
 
     fn click(harness: &mut Harness<'static, Bench>, label: &str) {
@@ -2109,7 +2149,7 @@ mod tests {
         let mut harness = start(shared, settings);
         let from_label = {
             let ed = harness.state().settings.editor.as_ref().expect("an editor");
-            format!("From {}", ed.from.name)
+            format!("From {}", crate::markets::short_station(&ed.from.name))
         };
         click_role(&mut harness, &from_label);
         type_into(&mut harness, "From", 0, "Ji");
@@ -2503,6 +2543,253 @@ mod tests {
         for rect in [delete, cancel, save] {
             assert!(rect.bottom() <= 720.0, "{rect:?}");
         }
+    }
+
+    fn freight_card_with_all_rows() -> RateCard {
+        RateCard {
+            per_m3: Some(Money::parse_isk("50.00").expect("a rate")),
+            collateral: Some(Rate::parse_percent("0.5").expect("a share")),
+            minimum: Some(Money::parse_isk("1,000,000.00").expect("a minimum")),
+            max_m3: Some(Volume::parse_decimal("360000").expect("a volume")),
+            max_collateral: Some(Money::parse_isk("3,000,000,000.00").expect("a value")),
+            ..RateCard::default()
+        }
+    }
+
+    fn full_hub_with_service_or_own_rates(dir: &TempDir, hauling: Hauling) -> (Shared, Hub) {
+        let mut shared = shared_with(dir, Box::new(NoEve), vec![character(9001, "Pilot")]);
+        shared.sde = Some(amarr_sde(dir));
+        let card = freight_card_with_all_rows();
+        let service = if hauling == Hauling::Service {
+            let route = shared
+                .store
+                .add_route(JITA_SYSTEM, AMARR_SYSTEM)
+                .expect("the route saves");
+            Some(
+                shared
+                    .store
+                    .add_service(route, "Alliance courier", &card, RouteKind::Shortest, None)
+                    .expect("the service saves"),
+            )
+        } else {
+            None
+        };
+        let hub = Hub {
+            id: 1,
+            name: "Amarr".to_owned(),
+            from_station: STATION,
+            to_station: AMARR_STATION,
+            buy_style: BuyStyle::SellOrders,
+            sell_style: SellMode::SellOrder,
+            hauling,
+            service,
+            own_rates: card,
+            ..Hub::default()
+        };
+        (shared, hub)
+    }
+
+    #[test]
+    fn the_window_fits_720_with_service_and_own_rates_and_one_character() {
+        for hauling in [Hauling::Service, Hauling::OwnRates] {
+            let dir = TempDir::new().expect("a temporary directory");
+            let (mut shared, hub) = full_hub_with_service_or_own_rates(&dir, hauling);
+            let characters = BTreeSet::from([9001]);
+            let mut settings = HubSettings::default();
+            settings.open(hub, &characters, &mut shared);
+            let harness = start(shared, settings);
+            assert_inside_window(&harness, &["Save", "Cancel", "Delete hub", "Explore items"]);
+        }
+    }
+
+    #[test]
+    fn the_button_row_stays_visible_and_inside_the_screen_at_1024x640() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let (mut shared, hub) = full_hub_with_service_or_own_rates(&dir, Hauling::OwnRates);
+        let characters = BTreeSet::from([9001]);
+        let mut settings = HubSettings::default();
+        settings.open(hub, &characters, &mut shared);
+        let harness = start_at(shared, settings, vec2(1024.0, 640.0));
+        assert_inside_window(&harness, &["Save", "Cancel", "Delete hub"]);
+    }
+
+    #[test]
+    fn a_long_structure_name_ends_in_an_ellipsis_inside_its_box() {
+        const LONG: &str =
+            "Jita Trade Fortress of the Caldari Navy Assembly Plant and Shipyard Number One";
+        fn collect(shape: &Shape, text: &str, found: &mut Vec<(Rect, bool, String)>) {
+            match shape {
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, text, found);
+                    }
+                }
+                Shape::Text(shown) => {
+                    if shown.galley.text() == text {
+                        found.push((
+                            Rect::from_min_size(shown.pos, shown.galley.size()),
+                            shown.galley.elided,
+                            shown.galley.rows[0].text(),
+                        ));
+                    }
+                }
+                Shape::Noop
+                | Shape::Circle(_)
+                | Shape::Ellipse(_)
+                | Shape::LineSegment { .. }
+                | Shape::Path(_)
+                | Shape::Rect(_)
+                | Shape::Mesh(_)
+                | Shape::QuadraticBezier(_)
+                | Shape::CubicBezier(_)
+                | Shape::Callback(_) => {}
+            }
+        }
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared
+            .session
+            .set_typed_names(std::collections::BTreeMap::from([(
+                STRUCT_A,
+                LONG.to_owned(),
+            )]));
+        let hub = Hub {
+            name: "Main".to_owned(),
+            from_station: STRUCT_A,
+            to_station: STRUCT_B,
+            ..Hub::default()
+        };
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let harness = start(shared, settings);
+        let accessible = format!("From {LONG}");
+        let field = harness
+            .get_by_role_and_label(Role::Button, accessible.as_str())
+            .rect();
+        let mut found = Vec::new();
+        for clipped in &harness.output().shapes {
+            collect(&clipped.shape, LONG, &mut found);
+        }
+        assert_eq!(found.len(), 1, "the dropdown draws the long name once");
+        let (text_rect, elided, row) = &found[0];
+        assert!(*elided, "the long name is truncated");
+        assert!(
+            row.ends_with('…'),
+            "the truncated text ends in an ellipsis: {row}"
+        );
+        assert!(
+            field.contains_rect(*text_rect),
+            "the text {text_rect:?} stays inside its box {field:?}"
+        );
+    }
+
+    #[test]
+    fn from_and_to_show_the_short_station_name() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.sde = Some(amarr_sde(&dir));
+        let hub = Hub {
+            name: "Main".to_owned(),
+            from_station: STATION,
+            to_station: AMARR_STATION,
+            ..Hub::default()
+        };
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let harness = start(shared, settings);
+        assert!(
+            harness.query_by_label("To Amarr VIII").is_some(),
+            "the To box shows the short station name"
+        );
+        assert!(
+            harness
+                .query_by_label(&format!("To {AMARR_NAME}"))
+                .is_none(),
+            "the full station name is not shown"
+        );
+    }
+
+    struct PageBench {
+        settings: HubSettings,
+        cx: Shared,
+        clicks: usize,
+    }
+
+    #[test]
+    fn a_click_beside_the_window_changes_nothing_on_the_page() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let mut hub = full_hub();
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub.clone(), &BTreeSet::new(), &mut shared);
+        let style = shared.style;
+        let ready = Rc::new(Cell::new(false));
+        let ready_out = Rc::clone(&ready);
+        let mut harness = Harness::builder()
+            .with_size(vec2(1280.0, 720.0))
+            .build_ui_state(
+                move |ui, state: &mut PageBench| {
+                    style.apply(ui.ctx());
+                    if !ready_out.replace(true) {
+                        return;
+                    }
+                    if add_button(ui, &style, "Behind", ButtonKind::Plain).clicked() {
+                        state.clicks += 1;
+                    }
+                    state.settings.show(ui, &mut state.cx, &[]);
+                },
+                PageBench {
+                    settings,
+                    cx: shared,
+                    clicks: 0,
+                },
+            );
+        harness.run_steps(2);
+        let before = harness
+            .state()
+            .settings
+            .editor
+            .as_ref()
+            .expect("an editor")
+            .name
+            .clone();
+        harness.get_by_label("Behind").click();
+        harness.run_steps(3);
+        {
+            let state = harness.state();
+            assert_eq!(state.clicks, 0, "the page did not take the click");
+            assert!(state.settings.is_open(), "the window stays open");
+            assert_eq!(
+                state.settings.editor.as_ref().expect("an editor").name,
+                before,
+                "nothing on the page changed"
+            );
+        }
+        assert_eq!(
+            harness.state_mut().cx.store.hub(id).expect("the hub"),
+            hub,
+            "the stored hub is unchanged"
+        );
+    }
+
+    #[test]
+    fn the_close_box_closes_without_saving() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let mut hub = full_hub();
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub.clone(), &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        click(&mut harness, "Close");
+        let state = harness.state();
+        assert!(!state.settings.is_open());
+        assert!(state.settings.editor.is_none());
+        assert!(state.outcomes.is_empty());
+        assert_eq!(harness.state_mut().cx.store.hub(id).expect("the hub"), hub);
     }
 
     #[test]
@@ -2912,7 +3199,7 @@ mod tests {
         assert!(harness.query_by_label("Service Alliance courier").is_some());
         let to_label = {
             let ed = harness.state().settings.editor.as_ref().expect("editor");
-            format!("To {}", ed.to.name)
+            format!("To {}", crate::markets::short_station(&ed.to.name))
         };
         click_role(&mut harness, &to_label);
         type_into(&mut harness, "To", 0, "Rens");
@@ -3018,7 +3305,7 @@ mod tests {
         let mut harness = start(shared, settings);
         click_role(&mut harness, "Edit");
         let asked = harness.ctx.data(|data| {
-            data.get_temp::<crate::setup::SetupPanel>(egui::Id::new("settings section asked"))
+            data.get_temp::<crate::setup::SetupPanel>(Id::new("settings section asked"))
         });
         assert_eq!(asked, Some(crate::setup::SetupPanel::FreightServices));
         assert!(matches!(

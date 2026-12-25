@@ -6,8 +6,8 @@ use std::sync::Arc;
 use egui::epaint::PathStroke;
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Galley, Layout, Margin, Rect,
-    Response, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, WidgetInfo,
-    WidgetType, pos2, vec2,
+    Response, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, TextWrapMode, Ui, UiBuilder,
+    WidgetInfo, WidgetText, WidgetType, pos2, vec2,
 };
 
 use crate::theme::{Style, height, space, text};
@@ -173,8 +173,7 @@ pub fn text_input(
         TextEdit::singleline(text)
             .font(text::BODY.font())
             .text_color(style.text)
-            .frame(Frame::NONE)
-            .margin(Margin::symmetric(8, 0))
+            .frame(Frame::NONE.inner_margin(Margin::symmetric(8, 0)))
             .desired_width(rect.width())
             .min_size(vec2(rect.width(), rect.height()))
             .horizontal_align(align)
@@ -212,7 +211,11 @@ pub fn dropdown_field(
         style.line
     };
     paint_field(ui, style, rect, outline);
-    let galley = super::text_galley(ui, value, style.text, text::BODY.font(), false);
+    let font = text::BODY.font();
+    let max_text = (rect.width() - 2.0 * FIELD_PAD - space::M - DROP_HALF).max(0.0);
+    let rich = RichText::new(value).font(font.clone()).color(style.text);
+    let galley =
+        WidgetText::from(rich).into_galley(ui, Some(TextWrapMode::Truncate), max_text, font);
     let text_pos = pos2(
         rect.left() + FIELD_PAD,
         rect.center().y - galley.size().y / 2.0,
@@ -604,5 +607,67 @@ mod tests {
         let node = harness.get_by_role_and_label(egui::accesskit::Role::Button, "From Jita 4-4");
         assert_eq!(node.rect().height(), 28.0);
         assert!((node.rect().width() - 220.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_long_dropdown_value_ends_in_an_ellipsis_inside_the_field() {
+        const LONG: &str =
+            "Jita Trade Fortress of the Caldari Navy Assembly Plant and Shipyard Number One";
+        fn collect(shape: &Shape, text: &str, found: &mut Vec<(Rect, bool, String)>) {
+            match shape {
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, text, found);
+                    }
+                }
+                Shape::Text(shown) => {
+                    if shown.galley.text() == text {
+                        found.push((
+                            Rect::from_min_size(shown.pos, shown.galley.size()),
+                            shown.galley.elided,
+                            shown.galley.rows[0].text(),
+                        ));
+                    }
+                }
+                Shape::Noop
+                | Shape::Circle(_)
+                | Shape::Ellipse(_)
+                | Shape::LineSegment { .. }
+                | Shape::Path(_)
+                | Shape::Rect(_)
+                | Shape::Mesh(_)
+                | Shape::QuadraticBezier(_)
+                | Shape::CubicBezier(_)
+                | Shape::Callback(_) => {}
+            }
+        }
+        let style = Style::eve_dense();
+        let mut harness = Harness::builder()
+            .with_size(vec2(400.0, 200.0))
+            .build_ui(move |ui| {
+                style.apply(ui.ctx());
+                let accessible = format!("From {LONG}");
+                dropdown_field(ui, &style, &accessible, LONG, 220.0, false);
+            });
+        harness.run_steps(2);
+        let accessible = format!("From {LONG}");
+        let field = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, accessible.as_str())
+            .rect();
+        let mut found = Vec::new();
+        for clipped in &harness.output().shapes {
+            collect(&clipped.shape, LONG, &mut found);
+        }
+        assert_eq!(found.len(), 1, "the value is drawn once");
+        let (text_rect, elided, row) = &found[0];
+        assert!(*elided, "the value is truncated");
+        assert!(
+            row.ends_with('…'),
+            "the truncated value ends in an ellipsis: {row}"
+        );
+        assert!(
+            field.contains_rect(*text_rect),
+            "the text {text_rect:?} stays inside its box {field:?}"
+        );
     }
 }

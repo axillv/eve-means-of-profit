@@ -8,7 +8,7 @@ use mop_core::fees::{BrokerFee, instant_sell, sell_order_per_unit};
 use mop_core::freight::unit_charge;
 use mop_core::industry::TypeId;
 use mop_core::market_flags::{self, Limits, Quote};
-use mop_core::money::{Money, Rate};
+use mop_core::money::Money;
 use mop_core::price_step::one_step_under;
 use mop_core::restock::{
     CapReason, DaysLeft, RestockItem, RestockRow, RestockSettings, SalesRate, restock,
@@ -17,14 +17,14 @@ use mop_store::FeeSettings;
 use mop_store::hubs::{BuyStyle, Hub, RateMode};
 use mop_store::plans::SellMode;
 
-use super::books::{Book, broker_rate, sales_rate};
+use super::books::{self, Book, broker_percent, buy_broker, sales_rate, sell_broker};
 use super::buy_style;
 use super::data::PageData;
 use super::flags::{self, Tag};
 use super::footer;
 use super::freight::Freight;
 use super::hover::{
-    self, FreightPart, HoverData, ProfitInput, ProfitReceipt, Restock as HoverRestock,
+    self, BrokerLine, FreightPart, HoverData, ProfitInput, ProfitReceipt, Restock as HoverRestock,
 };
 use super::inputs::StockValue;
 use crate::Shared;
@@ -194,7 +194,7 @@ fn cap_label(cap: Option<CapReason>) -> &'static str {
 }
 
 /// The tags of one row: supply, then the hub bid, then price moves when a book is held.
-fn tags_for(data: &PageData, fees: &FeeSettings, type_id: TypeId) -> Vec<Tag> {
+fn tags_for(data: &PageData, hub: &Hub, fees: &FeeSettings, type_id: TypeId) -> Vec<Tag> {
     let mut tags = Vec::new();
     let reads = data.reads.get(&type_id).map_or(&[][..], Vec::as_slice);
     if let Some(tag) = flags::supply(reads) {
@@ -203,7 +203,7 @@ fn tags_for(data: &PageData, fees: &FeeSettings, type_id: TypeId) -> Vec<Tag> {
     let Some(book) = book_of(data, type_id) else {
         return tags;
     };
-    if let Some(tag) = flags::bid(book, fees) {
+    if let Some(tag) = books::bid_tag(book, Some(hub), hub.to_station, fees) {
         tags.push(tag);
     }
     let source_quote = match lowest_sell(book) {
@@ -242,24 +242,21 @@ fn tags_for(data: &PageData, fees: &FeeSettings, type_id: TypeId) -> Vec<Tag> {
 }
 
 /// A buy-order hint when the order saves enough and the stock lasts at least three days.
-fn order_hint(buy_now: Money, order: Money, fee: Rate, days: DaysLeft) -> Option<String> {
+fn order_hint(buy_now: Money, order: Money, fee: BrokerFee, days: DaysLeft) -> Option<String> {
     let DaysLeft::Days(days) = days else {
         return None;
     };
     if days < MIN_ORDER_DAYS.checked_mul(10)? {
         return None;
     }
+    let fee = books::fee_up(order, fee)?;
     let buy_now = i128::from(buy_now.ten_thousandths());
     let order = i128::from(order.ten_thousandths());
     if buy_now <= 0 || order < 0 {
         return None;
     }
-    let ppm = i128::from(fee.ppm());
-    let fee_isk = order
-        .checked_mul(ppm)?
-        .checked_add(999_999)?
-        .checked_div(1_000_000)?;
-    let save = buy_now.checked_sub(order)?.checked_sub(fee_isk)?;
+    let fee_tt = i128::from(fee.ten_thousandths());
+    let save = buy_now.checked_sub(order)?.checked_sub(fee_tt)?;
     let percent = save.checked_mul(100)?.checked_div(buy_now)?;
     if percent < MIN_ORDER_SAVE_PERCENT {
         return None;
@@ -267,11 +264,17 @@ fn order_hint(buy_now: Money, order: Money, fee: Rate, days: DaysLeft) -> Option
     Some(format!("Order \u{2212}{percent}%"))
 }
 
-fn row_order_hint(data: &PageData, fees: &FeeSettings, row: &RestockRow) -> Option<String> {
+fn row_order_hint(
+    data: &PageData,
+    hub: &Hub,
+    fees: &FeeSettings,
+    row: &RestockRow,
+) -> Option<String> {
     let book = book_of(data, row.type_id)?;
     let buy_now = lowest_sell(book)?;
     let order = buy_style::bid(book)?;
-    order_hint(buy_now, order, broker_rate(fees), row.days_left)
+    let fee = buy_broker(Some(hub), hub.from_station, fees);
+    order_hint(buy_now, order, fee, row.days_left)
 }
 
 /// Sold out first, then days left, then no sales.
@@ -368,7 +371,7 @@ fn lines_from_named(
             row: *row,
             item,
             name,
-            tags: tags_for(data, inputs.fees, type_id),
+            tags: tags_for(data, hub, inputs.fees, type_id),
             style,
             profit,
             profit_source,
@@ -411,7 +414,8 @@ fn restock_profit(
     let book = book_of(data, row.type_id)?;
     let value = inputs.values.get(&row.type_id)?;
     let tax_rate = sales_rate(inputs.fees);
-    let broker_rate = broker_rate(inputs.fees);
+    let sell_fee = sell_broker(Some(hub), hub.to_station, inputs.fees);
+    let buy_fee = buy_broker(Some(hub), hub.from_station, inputs.fees);
     let sell_list = hub.sell_style == SellMode::SellOrder;
     let price = if sell_list {
         book.best_ask.and_then(one_step_under)?
@@ -419,13 +423,25 @@ fn restock_profit(
         book.buy.iter().map(|order| order.price).max()?
     };
     let sale = if sell_list {
-        sell_order_per_unit(price, BrokerFee::Npc(broker_rate), tax_rate).ok()?
+        sell_order_per_unit(price, sell_fee, tax_rate).ok()?
     } else {
         instant_sell(price, tax_rate).ok()?
     };
     let goods = value.unit_value;
     let source_fee = item.unit_cost.checked_sub(goods)?;
     let buy_order = style == BuyStyle::BuyOrder;
+    let sale_broker = if sell_list {
+        Some(BrokerLine {
+            rate: broker_percent(sell_fee),
+            amount: sale.broker.checked_add(sale.scc)?,
+        })
+    } else {
+        None
+    };
+    let source_broker = buy_order.then_some(BrokerLine {
+        rate: broker_percent(buy_fee),
+        amount: source_fee,
+    });
     let source_label = hover::source_label(source_name, buy_order);
     let freight = match inputs.freight {
         Freight::NotCounted => FreightPart::NotCounted,
@@ -464,11 +480,10 @@ fn restock_profit(
         price,
         tax_rate,
         tax: sale.tax,
-        broker_rate,
-        sale_broker: sell_list.then_some(sale.broker),
+        sale_broker,
         source_label: &source_label,
         source_price: goods,
-        source_broker: buy_order.then_some(source_fee),
+        source_broker,
         freight,
         total: item.unit_profit,
     }))
@@ -652,6 +667,7 @@ fn status_cell(data: &PageData, type_id: TypeId) -> Cell {
 fn restock_cells(
     line: &Line,
     data: &PageData,
+    hub: &Hub,
     inputs: &Inputs<'_>,
     filter: Filter,
     sep: Separators,
@@ -666,7 +682,7 @@ fn restock_cells(
         buy.lead = Some("Capped".to_owned());
     }
     if filter == Filter::All {
-        buy.note = row_order_hint(data, inputs.fees, row);
+        buy.note = row_order_hint(data, hub, inputs.fees, row);
     }
     vec![
         Cell::text(line.name.clone()),
@@ -706,6 +722,7 @@ fn buy_order_cells(line: &Line, data: &PageData) -> Vec<Cell> {
 fn table_rows(
     lines: &[&Line],
     data: &PageData,
+    hub: &Hub,
     inputs: &Inputs<'_>,
     filter: Filter,
     sep: Separators,
@@ -719,7 +736,7 @@ fn table_rows(
             cells: if buy_orders {
                 buy_order_cells(line, data)
             } else {
-                restock_cells(line, data, inputs, filter, sep)
+                restock_cells(line, data, hub, inputs, filter, sep)
             },
         })
         .collect()
@@ -848,7 +865,7 @@ fn hover_row(
         character_sales: &[],
         region_name: inputs.region_name,
         tags: &line.tags,
-        fees: inputs.fees,
+        sell_fee: sell_broker(Some(hub), hub.to_station, inputs.fees),
         profit_sell_now,
         profit_list,
         sell_list,
@@ -1023,7 +1040,7 @@ pub fn show(
             let filter = active_filter.get();
             let kept = kept_lines(&lines, filter);
             let buy_orders = filter == Filter::BuyOrders;
-            let rows = table_rows(&kept, data, inputs, filter, sep);
+            let rows = table_rows(&kept, data, &hub, inputs, filter, sep);
             let columns = columns(buy_orders);
             let table_id = table_id(buy_orders);
             let lines_by_key: BTreeMap<u64, &Line> = kept
@@ -1148,6 +1165,7 @@ mod tests {
     use egui::{Rect, Vec2, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
+    use mop_core::money::Rate;
     use mop_core::volume::Volume;
     use mop_esi::industry::IndustryData;
     use mop_market::error::MarketError;
@@ -1274,7 +1292,14 @@ mod tests {
         ];
         let lines = lines_from(&data, &hub, &inputs, &rows);
         let kept = kept_lines(&lines, Filter::All);
-        let model = table_rows(&kept, &data, &inputs, Filter::All, Separators::CommaDot);
+        let model = table_rows(
+            &kept,
+            &data,
+            &hub,
+            &inputs,
+            Filter::All,
+            Separators::CommaDot,
+        );
         let model_columns = columns(false);
         let labels: Vec<&str> = model_columns
             .iter()
@@ -1325,7 +1350,14 @@ mod tests {
         );
         let lines = lines_from(&data, &hub, &inputs, &result.rows);
         let kept = kept_lines(&lines, Filter::All);
-        let model = table_rows(&kept, &data, &inputs, Filter::All, Separators::CommaDot);
+        let model = table_rows(
+            &kept,
+            &data,
+            &hub,
+            &inputs,
+            Filter::All,
+            Separators::CommaDot,
+        );
         assert_eq!(model[0].cells[3].text, "10");
 
         hub.rate_mode = RateMode::Yours;
@@ -1337,7 +1369,14 @@ mod tests {
         );
         let lines = lines_from(&data, &hub, &inputs, &result.rows);
         let kept = kept_lines(&lines, Filter::All);
-        let model = table_rows(&kept, &data, &inputs, Filter::All, Separators::CommaDot);
+        let model = table_rows(
+            &kept,
+            &data,
+            &hub,
+            &inputs,
+            Filter::All,
+            Separators::CommaDot,
+        );
         assert_eq!(model[0].cells[3].text, "10");
     }
 
@@ -1416,7 +1455,7 @@ mod tests {
 
     #[test]
     fn order_hint_needs_savings_five_percent_and_three_days() {
-        let fee = Rate::from_ppm(30_000);
+        let fee = BrokerFee::Npc(Rate::from_ppm(30_000));
         assert_eq!(
             order_hint(isk("100.00"), isk("90.00"), fee, DaysLeft::Days(30)),
             Some("Order −7%".to_owned())
@@ -1428,6 +1467,13 @@ mod tests {
         assert_eq!(
             order_hint(isk("100.00"), isk("95.00"), fee, DaysLeft::Days(30)),
             None
+        );
+        // A 5% structure with 0.5% SCC pays 4.95 on a 90.00 bid instead of 2.70, leaving
+        // 5.05 saved: 5% of 100.00, not 7%.
+        let structure = BrokerFee::structure(Rate::parse_percent("5").expect("a rate"));
+        assert_eq!(
+            order_hint(isk("100.00"), isk("90.00"), structure, DaysLeft::Days(30)),
+            Some("Order −5%".to_owned())
         );
     }
 

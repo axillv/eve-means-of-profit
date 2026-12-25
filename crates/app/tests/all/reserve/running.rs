@@ -192,5 +192,7 @@ fn the_running_snapshot_is_taken() {
     reserving_pair(&env);
     let mut harness = start(&env, login());
     click(&mut harness, "Hobgoblin B");
+    // On a busy machine values land after the table's first draw, which marks them as changed.
+    eve_means_of_profit::table::resort_all(&harness.ctx);
     snapshot(&mut harness, "build_running");
 }

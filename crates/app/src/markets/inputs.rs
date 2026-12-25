@@ -18,18 +18,14 @@ use mop_store::plans::SellMode as StoredSellMode;
 
 use crate::kit::presets::{Choice, Presets};
 
-use super::books::{Book, broker_rate, sales_rate};
+use super::books::{Book, buy_broker, fee_up, sales_rate, sell_broker};
 use super::buy_style;
-use super::data::PageData;
+use super::data::{PageData, PageHub};
 use super::freight::Freight;
 use super::settings_store;
 
 /// Ten-thousandths of a unit in one whole m³.
 const TEN_THOUSANDTHS_PER_M3: i64 = 10_000;
-/// Parts per million in one whole rate.
-const PPM: i128 = 1_000_000;
-/// The largest part of a million below one whole ppm, for rounding a rate product up.
-const PPM_ROUND_UP: i128 = 999_999;
 
 /// Owned values worked out from one load of the page data.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -111,12 +107,23 @@ pub fn build(
     freight: &Freight,
 ) -> PageInputs {
     let default_hub = Hub::default();
-    let hub = data.hub.as_ref().unwrap_or(&default_hub);
+    let hub_option = data.hub.as_ref();
+    let hub = hub_option.unwrap_or(&default_hub);
+    let (from_station, to_station) = match hub_option {
+        Some(hub) => (hub.from_station, hub.to_station),
+        None => match data.active {
+            PageHub::Any {
+                from_station,
+                to_station,
+            } => (from_station, to_station),
+            PageHub::Saved(_) => (default_hub.from_station, default_hub.to_station),
+        },
+    };
     let tax = sales_rate(fees);
-    let broker_ppm = broker_rate(fees);
-    let broker = BrokerFee::Npc(broker_ppm);
+    let buy_fee = buy_broker(hub_option, from_station, fees);
+    let sell_fee = sell_broker(hub_option, to_station, fees);
 
-    let (items, unknown_profit, values) = stock_items(data, hub, tax, broker_ppm, broker, freight);
+    let (items, unknown_profit, values) = stock_items(data, hub, tax, buy_fee, sell_fee, freight);
     // Each stock type is visited once, so the included items can never outnumber the stock list.
     let left_out = data.stock.len().saturating_sub(items.len());
 
@@ -167,8 +174,8 @@ fn stock_items(
     data: &PageData,
     hub: &Hub,
     tax: Rate,
-    broker_ppm: Rate,
-    broker: BrokerFee,
+    buy_fee: BrokerFee,
+    sell_fee: BrokerFee,
     freight: &Freight,
 ) -> (
     Vec<RestockItem>,
@@ -194,25 +201,33 @@ fn stock_items(
         let Some(goods) = goods_value(book, style) else {
             continue;
         };
-        let Some(unit_cost) = unit_cost(style, goods, broker_ppm) else {
+        let Some(unit_cost) = unit_cost(style, goods, buy_fee) else {
             continue;
         };
-        let (mut unit_profit, unknown) = match profit(book, hub.sell_style, unit_cost, tax, broker)
-        {
-            Err(_) => continue,
-            Ok(None) => (Money::ZERO, true),
-            Ok(Some(profit)) => (profit, false),
-        };
+        let (mut unit_profit, mut unknown) =
+            match profit(book, hub.sell_style, unit_cost, tax, sell_fee) {
+                Err(_) => continue,
+                Ok(None) => (Money::ZERO, true),
+                Ok(Some(profit)) => (profit, false),
+            };
         let mut unit_freight = Money::ZERO;
-        if !unknown
-            && let Some(card) = unit_card.as_ref()
-            && let Ok(charge) = unit_charge(card, type_id, book.unit_volume, goods)
-            && let Some(after) = unit_profit.checked_sub(charge.total)
-        {
-            unit_profit = after;
-            unit_freight = charge.total;
+        if !unknown && let Some(card) = unit_card.as_ref() {
+            match unit_charge(card, type_id, book.unit_volume, goods)
+                .ok()
+                .and_then(|charge| {
+                    unit_profit
+                        .checked_sub(charge.total)
+                        .map(|after| (after, charge.total))
+                }) {
+                Some((after, total)) => {
+                    unit_profit = after;
+                    unit_freight = total;
+                }
+                None => unknown = true,
+            }
         }
         if unknown {
+            unit_profit = Money::ZERO;
             unknown_profit.insert(type_id);
         }
         let region_sold_a_week = data
@@ -295,7 +310,7 @@ fn goods_value(book: &Book, style: BuyStyle) -> Option<Money> {
 
 /// What one unit costs to buy at the source: the goods value, plus the broker fee of a buy
 /// order placed at that value.
-fn unit_cost(style: BuyStyle, goods: Money, broker: Rate) -> Option<Money> {
+fn unit_cost(style: BuyStyle, goods: Money, broker: BrokerFee) -> Option<Money> {
     match style {
         BuyStyle::SellOrders => Some(goods),
         BuyStyle::BuyOrder => {
@@ -303,16 +318,6 @@ fn unit_cost(style: BuyStyle, goods: Money, broker: Rate) -> Option<Money> {
             goods.checked_add(fee)
         }
     }
-}
-
-/// `price` times `rate`, rounded up to a ten-thousandth so it is never below the exact fee.
-fn fee_up(price: Money, rate: Rate) -> Option<Money> {
-    if price < Money::ZERO {
-        return None;
-    }
-    let product = i128::from(price.ten_thousandths()).checked_mul(i128::from(rate.ppm()))?;
-    let fee = product.checked_add(PPM_ROUND_UP)?.checked_div(PPM)?;
-    i64::try_from(fee).ok().map(Money::from_ten_thousandths)
 }
 
 /// What one unit brings at the hub after fees minus `unit_cost`, or `None` when the hub holds no
@@ -892,10 +897,10 @@ mod tests {
     }
 
     #[test]
-    fn restock_keeps_an_item_too_big_for_one_contract() {
+    fn restock_makes_profit_unknown_when_one_unit_cannot_be_carried() {
         // Tritanium: 1 m³, bought at 100 ISK and sold into a 110 ISK buy order; profit 1.75.
-        // Card contract limit 0.5 m³ cannot carry the item, so the item stays in the list at
-        // its profit before freight and with the same To buy.
+        // Card contract limit 0.5 m³ cannot carry one unit, so the profit is unknown, not the
+        // profit without freight.
         let mut data = PageData::default();
         data.stock = BTreeSet::from([34]);
         let mut tritanium = book(34);
@@ -922,10 +927,181 @@ mod tests {
             &freight,
         );
         assert_eq!(inputs.items.len(), 1);
-        assert_eq!(inputs.items[0].unit_profit, isk("1.75"));
+        assert_eq!(inputs.items[0].unit_profit, Money::ZERO);
+        assert_eq!(inputs.unknown_profit, BTreeSet::from([34]));
         assert_eq!(inputs.values[&34].unit_freight, Money::ZERO);
         let restocked = restock(&inputs.items, &RestockSettings::default()).expect("a restock");
         assert_eq!(restocked.rows.len(), 1);
         assert_eq!(restocked.rows[0].to_buy, 70);
+    }
+
+    #[test]
+    fn restock_keeps_a_hull_too_valuable_for_one_contract_unknown() {
+        // A 1.2B ISK hull sold into a 1.5B buy order makes 187.5M before freight, but the
+        // 1B contract limit cannot carry even one unit, so its profit is unknown.
+        let mut data = PageData::default();
+        data.stock = BTreeSet::from([587]);
+        let mut hull = book(587);
+        hull.unit_volume = volume(1);
+        hull.sell = vec![order(isk("1,200,000,000.00"), 10)];
+        hull.buy = vec![order(isk("1,500,000,000.00"), 10)];
+        data.books = vec![hull];
+        data.details.insert(587, detail(Some(70)));
+        let card = RateCard {
+            max_collateral: Some(isk("1,000,000,000.00")),
+            ..RateCard::default()
+        };
+        let freight = Freight::Card {
+            name: "Own rates".to_owned(),
+            card,
+            jumps: 0,
+        };
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &freight,
+        );
+        assert_eq!(inputs.items.len(), 1);
+        assert_eq!(inputs.items[0].unit_profit, Money::ZERO);
+        assert_eq!(inputs.unknown_profit, BTreeSet::from([587]));
+        assert_eq!(inputs.values[&587].unit_freight, Money::ZERO);
+        let plain = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
+        assert_eq!(plain.items[0].unit_profit, isk("187,500,000.00"));
+    }
+
+    const NPC_STATION: i64 = 60_003_760;
+    const STRUCTURE: i64 = 1_000_000_000_001;
+
+    fn structure_hub() -> Hub {
+        Hub {
+            from_station: STRUCTURE,
+            to_station: STRUCTURE,
+            buy_structure_fee: Some(Rate::parse_percent("5").expect("a rate")),
+            sell_structure_fee: Some(Rate::parse_percent("5").expect("a rate")),
+            ..Hub::default()
+        }
+    }
+
+    #[test]
+    fn restock_unit_cost_with_a_buy_order_uses_the_structure_fee_and_scc() {
+        // Bid at 10,000,000 ISK: 5% + 0.5% SCC = 550,000 fee, so unit cost is 10,550,000.
+        let mut data = PageData::default();
+        data.stock = BTreeSet::from([34]);
+        let mut book = book(34);
+        book.best_bid = Some(isk("9,999,000.00"));
+        data.books = vec![book];
+        data.hub = Some(Hub {
+            buy_style: BuyStyle::BuyOrder,
+            ..structure_hub()
+        });
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
+        assert_eq!(inputs.items[0].unit_cost, isk("10,550,000.00"));
+        assert_eq!(inputs.values[&34].unit_value, isk("10,000,000.00"));
+
+        // The same hub's fee at an NPC source station pays 3% = 300,000, not 550,000.
+        data.hub = Some(Hub {
+            buy_style: BuyStyle::BuyOrder,
+            from_station: NPC_STATION,
+            ..structure_hub()
+        });
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
+        assert_eq!(inputs.items[0].unit_cost, isk("10,300,000.00"));
+
+        // A structure with no fee set on the hub also pays 300,000.
+        data.hub = Some(Hub {
+            buy_style: BuyStyle::BuyOrder,
+            buy_structure_fee: None,
+            ..structure_hub()
+        });
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
+        assert_eq!(inputs.items[0].unit_cost, isk("10,300,000.00"));
+    }
+
+    #[test]
+    fn restock_unit_profit_when_listing_uses_the_structure_fee_and_scc() {
+        // Listing at 10,000,000 ISK in a 5% + 0.5% structure pays 550,000, not 300,000:
+        // 10,000,000 - 750,000 tax - 550,000 fee - 8,000,000 cost = 700,000.
+        let mut data = PageData::default();
+        data.stock = BTreeSet::from([34]);
+        let mut book = book(34);
+        book.sell = vec![order(isk("8,000,000.00"), 100)];
+        book.best_ask = Some(isk("10,000,001.00"));
+        data.books = vec![book];
+        data.hub = Some(Hub {
+            sell_style: StoredSellMode::SellOrder,
+            ..structure_hub()
+        });
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
+        assert_eq!(inputs.items[0].unit_profit, isk("700,000.00"));
+
+        // At an NPC destination station it pays 3% = 300,000, so profit is 950,000.
+        data.hub = Some(Hub {
+            sell_style: StoredSellMode::SellOrder,
+            to_station: NPC_STATION,
+            ..structure_hub()
+        });
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
+        assert_eq!(inputs.items[0].unit_profit, isk("950,000.00"));
+
+        // A structure with no fee set also pays 300,000.
+        data.hub = Some(Hub {
+            sell_style: StoredSellMode::SellOrder,
+            sell_structure_fee: None,
+            ..structure_hub()
+        });
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
+        assert_eq!(inputs.items[0].unit_profit, isk("950,000.00"));
     }
 }

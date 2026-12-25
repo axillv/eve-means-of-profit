@@ -6,11 +6,10 @@ use mop_core::fees::{BrokerFee, broker_charge};
 use mop_core::money::{Money, Rate};
 use mop_core::price_step::one_step_under;
 use mop_core::volume::Volume;
-use mop_store::FeeSettings;
 use mop_store::hub_sales::ItemSales;
 use mop_store::orders::OwnOrder;
 
-use super::books::{Book, BookDetail, broker_rate};
+use super::books::{Book, BookDetail};
 use super::buy_style::Style as BuyStyle;
 use super::flags::Tag;
 use crate::kit::notes::{self, Receipt, ValueTone};
@@ -61,16 +60,24 @@ pub enum FreightPart {
     },
 }
 
+/// One broker line of a receipt: the rate shown on the label and the amount charged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrokerLine {
+    /// The broker rate plus the structure's SCC, when there is one.
+    pub rate: Rate,
+    /// The broker fee plus the structure's SCC.
+    pub amount: Money,
+}
+
 /// One unit's profit before it is turned into lines: every cost is a positive magnitude.
 pub struct ProfitInput<'a> {
     pub price: Money,
     pub tax_rate: Rate,
     pub tax: Money,
-    pub broker_rate: Rate,
-    pub sale_broker: Option<Money>,
+    pub sale_broker: Option<BrokerLine>,
     pub source_label: &'a str,
     pub source_price: Money,
-    pub source_broker: Option<Money>,
+    pub source_broker: Option<BrokerLine>,
     pub freight: FreightPart,
     pub total: Money,
 }
@@ -114,9 +121,9 @@ pub fn source_text(base: &str, fetched_at: Option<i64>, now: Option<i64>) -> Str
 pub fn profit_receipt(input: &ProfitInput<'_>) -> ProfitReceipt {
     let total_cents = cents(input.total);
     let price_cents = cents(input.price);
-    let sale_broker = input.sale_broker.map(cents);
+    let sale_broker = input.sale_broker.map(|line| cents(line.amount));
     let source_cents = cents(input.source_price);
-    let source_broker = input.source_broker.map(cents);
+    let source_broker = input.source_broker.map(|line| cents(line.amount));
     let mut tax_cents = cents(input.tax);
     let mut lines = Vec::new();
     let (total_label, freight_is_counted) = match &input.freight {
@@ -292,9 +299,9 @@ fn push_cost_lines(
         tone: ValueTone::Plain,
         indent: false,
     });
-    if let Some(broker) = sale_broker {
+    if let (Some(broker), Some(line)) = (sale_broker, input.sale_broker) {
         lines.push(ProfitLine {
-            label: format!("Broker fee {}%", input.broker_rate.to_percent_string()),
+            label: format!("Broker fee {}%", line.rate.to_percent_string()),
             value: format_cents(-broker),
             tone: ValueTone::Plain,
             indent: false,
@@ -306,9 +313,9 @@ fn push_cost_lines(
         tone: ValueTone::Plain,
         indent: false,
     });
-    if let Some(broker) = source_broker {
+    if let (Some(broker), Some(line)) = (source_broker, input.source_broker) {
         lines.push(ProfitLine {
-            label: format!("Broker fee {}%", input.broker_rate.to_percent_string()),
+            label: format!("Broker fee {}%", line.rate.to_percent_string()),
             value: format_cents(-broker),
             tone: ValueTone::Plain,
             indent: false,
@@ -410,7 +417,8 @@ pub struct HoverData<'a> {
     pub character_sales: &'a [(&'a str, Option<Money>)],
     pub region_name: &'a str,
     pub tags: &'a [Tag],
-    pub fees: &'a FeeSettings,
+    /// The broker fee on a sell order placed at the destination hub.
+    pub sell_fee: BrokerFee,
     pub profit_sell_now: Option<Money>,
     pub profit_list: Option<Money>,
     pub sell_list: bool,
@@ -522,7 +530,7 @@ fn push_position(
         .try_fold(0_u64, |sum, order| sum.checked_add(order.volume_remain));
     let fee = own_units
         .and_then(|units| first.checked_mul_qty(units))
-        .and_then(|gross| broker_charge(gross, BrokerFee::Npc(broker_rate(data.fees))).ok())
+        .and_then(|gross| broker_charge(gross, data.sell_fee).ok())
         .and_then(|charge| charge.total());
     lines.push(("Repost fee".to_owned(), money_text(fee)));
 }
@@ -642,6 +650,7 @@ mod tests {
     use egui::vec2;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
+    use mop_core::fees::BrokerFee;
     use mop_core::money::Rate;
     use mop_core::volume::Volume;
 
@@ -683,7 +692,7 @@ mod tests {
         item: Option<ItemSales>,
         chars: Vec<(&'static str, Option<Money>)>,
         tags: Vec<Tag>,
-        fees: FeeSettings,
+        sell_fee: BrokerFee,
         profit_sell_now: Option<Money>,
         profit_list: Option<Money>,
         sell_list: bool,
@@ -710,7 +719,7 @@ mod tests {
                 character_sales: &self.chars,
                 region_name: self.region,
                 tags: &self.tags,
-                fees: &self.fees,
+                sell_fee: self.sell_fee,
                 profit_sell_now: self.profit_sell_now,
                 profit_list: self.profit_list,
                 sell_list: self.sell_list,
@@ -753,10 +762,7 @@ mod tests {
                 tone: Tone::Warn,
                 hover: "Spike: source 25%, hub 31%".to_owned(),
             }],
-            fees: FeeSettings {
-                broker_override: Some(Rate::from_ppm(25_000)),
-                ..FeeSettings::default()
-            },
+            sell_fee: BrokerFee::Npc(Rate::from_ppm(25_000)),
             profit_sell_now: Some(isk("10.00")),
             profit_list: Some(isk("12.50")),
             sell_list: false,
@@ -920,8 +926,10 @@ mod tests {
             price: isk("1,089,000.00"),
             tax_rate: Rate::parse_percent("3.37").expect("a tax rate"),
             tax: isk("36,699.30"),
-            broker_rate: Rate::parse_percent("1").expect("a broker rate"),
-            sale_broker: Some(isk("10,890.00")),
+            sale_broker: Some(BrokerLine {
+                rate: Rate::parse_percent("1").expect("a broker rate"),
+                amount: isk("10,890.00"),
+            }),
             source_label: "Jita sell",
             source_price: isk("762,300.00"),
             source_broker: None,
@@ -1065,5 +1073,41 @@ mod tests {
         assert_eq!(receipt.total_value, "−0.25");
         assert_eq!(receipt.total_tone, ValueTone::Bad);
         assert_eq!(push_cents(&receipt.lines), -25);
+    }
+
+    #[test]
+    fn a_structure_broker_line_shows_the_rate_with_scc_and_adds_up() {
+        // Listing at 10,000,000 in a 5% structure with 0.5% SCC pays 550,000, not 300,000.
+        let input = ProfitInput {
+            price: isk("10,000,000.00"),
+            tax_rate: Rate::parse_percent("7.5").expect("a rate"),
+            tax: isk("750,000.00"),
+            sale_broker: Some(BrokerLine {
+                rate: Rate::parse_percent("5.5").expect("a rate"),
+                amount: isk("550,000.00"),
+            }),
+            source_label: "Jita sell",
+            source_price: Money::ZERO,
+            source_broker: None,
+            freight: FreightPart::NotCounted,
+            total: isk("8,700,000.00"),
+        };
+        let receipt = profit_receipt(&input);
+        assert!(
+            receipt
+                .lines
+                .iter()
+                .any(|line| line.label == "Broker fee 5.5%" && line.value == "−550,000.00")
+        );
+        assert_eq!(push_cents(&receipt.lines), 870_000_000);
+    }
+
+    #[test]
+    fn repost_fee_uses_the_hub_structure_fee_and_scc() {
+        let mut fixture = fixture_a();
+        fixture.sell_fee = BrokerFee::structure(Rate::parse_percent("5").expect("a rate"));
+        let (lines, _) = build(&fixture.data());
+        // 100 own units at 60.00 ISK is 6,000.00: 5% broker 300.00 + 0.5% SCC 30.00 = 330.00.
+        assert!(has(&lines, "Repost fee", "330.00"));
     }
 }

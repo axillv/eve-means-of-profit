@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use egui::Context;
 use mop_core::industry::TypeId;
+use mop_core::volume::Volume;
 use mop_esi::http::Http;
 use mop_esi::places::FIRST_STRUCTURE_ID;
 use mop_market::book::{self, StationRef};
@@ -16,21 +17,43 @@ use mop_sde::RouteKind;
 use mop_sde::map::StarMap;
 use mop_store::StoreError;
 use mop_store::hub_reads::HubRead;
-use mop_store::hubs::{BuyStyle, Hub, PriceMode};
+use mop_store::hubs::{Hub, PriceMode};
+use mop_store::plans::SellMode;
 use serde_json::{Value, json};
 
 use crate::Shared;
+use crate::kit::presets::Choice;
 use crate::markets::books;
 use crate::markets::data::{PageData, PageHub};
 use crate::markets::hub_job::{self, Done, Request};
+use crate::markets::settings_store;
 use crate::status::Notice;
+
+/// Ten-thousandths of a cubic metre in one whole cubic metre.
+const TEN_THOUSANDTHS_PER_M3: i64 = 10_000;
+
+/// What a saved item list and a running answer belong to: one saved hub on its route (id, From,
+/// To), so a hub moved to another station starts without the old one's prices, or an unsaved
+/// pair's two stations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Target {
+    Hub(i64, i64, i64),
+    Pair(i64, i64),
+}
+
+/// A finished answer kept until the page shows its target.
+struct Finished {
+    books: Vec<books::Book>,
+    details: BTreeMap<TypeId, books::BookDetail>,
+    note: Option<String>,
+}
 
 /// The job's answer, with the route and the hub it was made for.
 struct Answer {
     result: Result<Done, String>,
+    target: Target,
     from_id: i64,
     to_id: i64,
-    hub_id: Option<i64>,
     characters: Vec<u64>,
     now: i64,
 }
@@ -39,6 +62,7 @@ struct Inner {
     tx: Sender<Answer>,
     rx: Receiver<Answer>,
     running: bool,
+    ready: BTreeMap<Target, Finished>,
     bytes: Arc<dyn BytesHttp + Send + Sync>,
     http: Option<Arc<dyn Http + Send + Sync>>,
 }
@@ -68,6 +92,7 @@ fn handle(ctx: &Context) -> Handle {
             tx,
             rx,
             running: false,
+            ready: BTreeMap::new(),
             bytes: Arc::new(mop_market::http::UreqHttp::new()),
             http: None,
         })),
@@ -117,36 +142,60 @@ fn route_ids(data: &PageData) -> Option<(i64, i64)> {
     }
 }
 
-/// Starts one job for the route on screen. A press while one runs does nothing.
-#[expect(
-    clippy::too_many_lines,
-    reason = "building the request, its clients and the worker job reads best in one place"
-)]
-pub fn start(cx: &mut Shared, ctx: &Context, data: &PageData) {
-    let held = handle(ctx);
-    if lock(&held.inner).running {
-        return;
+/// What the saved list and any running answer belong to on screen.
+fn target_of(data: &PageData) -> Target {
+    match data.active {
+        PageHub::Saved(id) => {
+            let (from, to) = route_ids(data).unwrap_or_default();
+            Target::Hub(id, from, to)
+        }
+        PageHub::Any {
+            from_station,
+            to_station,
+        } => Target::Pair(from_station, to_station),
     }
-    let Some((from_id, to_id)) = route_ids(data) else {
-        return;
+}
+
+/// A cargo preset choice as a volume: its whole m³ times ten thousand, or zero without a value.
+fn cargo_volume(presets: &crate::kit::presets::Presets, choice: Choice) -> Volume {
+    let whole = match choice {
+        Choice::Preset(index) => presets.list.get(index).map(|preset| preset.value),
+        Choice::Other(value) => Some(value),
     };
+    whole
+        .and_then(|m3| m3.checked_mul(TEN_THOUSANDTHS_PER_M3))
+        .map_or_else(Volume::default, Volume::from_ten_thousandths)
+}
+
+/// The number of rows the unsaved pair's Explore view asks for.
+fn pair_top_n(ctx: &Context) -> u32 {
+    crate::markets::explore_view::pair_top_n(ctx)
+}
+
+/// Builds the job's request from the hub or pair on screen.
+fn build_request(
+    cx: &mut Shared,
+    ctx: &Context,
+    data: &PageData,
+) -> Option<(Target, i64, i64, Request)> {
+    let (from_id, to_id) = route_ids(data)?;
+    let target = target_of(data);
     let fees = match cx.store.fee_settings() {
         Ok(fees) => fees,
         Err(error) => {
             cx.notices.push(Notice::error(format!(
                 "Could not read the fee settings: {error}"
             )));
-            return;
+            return None;
         }
     };
-    let defaults = Hub::default();
-    let (from, to, buy_style, price_mode, cargo, budget, top_n, hidden, stock, characters, hub_id) =
+    let (from, to, buy_style, price_mode, cargo, budget, top_n, hidden, stock, characters, hub) =
         match active_hub(data) {
             Some(hub) => {
                 let Ok(top_n) = usize::try_from(hub.top_n) else {
                     cx.notices
                         .push(Notice::error("The hub's item count is out of range."));
-                    return;
+                    return None;
                 };
                 (
                     hub.from_station,
@@ -159,25 +208,37 @@ pub fn start(cx: &mut Shared, ctx: &Context, data: &PageData) {
                     data.hidden.clone(),
                     data.stock.clone(),
                     data.characters.iter().copied().collect::<Vec<_>>(),
-                    Some(hub.id),
+                    Some(hub.clone()),
                 )
             }
-            None => (
-                from_id,
-                to_id,
-                BuyStyle::SellOrders,
-                PriceMode::SellNow,
-                defaults.cargo,
-                None,
-                50,
-                BTreeSet::new(),
-                BTreeSet::new(),
-                data.characters.iter().copied().collect::<Vec<_>>(),
-                None,
-            ),
+            None => {
+                let Ok(top_n) = usize::try_from(pair_top_n(ctx)) else {
+                    cx.notices
+                        .push(Notice::error("The pair's item count is out of range."));
+                    return None;
+                };
+                (
+                    from_id,
+                    to_id,
+                    data.any_buy_style,
+                    match data.any_sell_mode {
+                        SellMode::BuyOrders => PriceMode::SellNow,
+                        SellMode::SellOrder => PriceMode::List,
+                    },
+                    cargo_volume(&data.settings.cargo, data.cargo_pick),
+                    settings_store::budget(
+                        &data.settings.budget,
+                        data.budget_pick.unwrap_or(data.settings.budget.chosen),
+                    ),
+                    top_n,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
+                    data.characters.iter().copied().collect::<Vec<_>>(),
+                    None,
+                )
+            }
         };
     let now = (cx.clock)();
-    let used_characters = characters.clone();
     let request = Request {
         from,
         to,
@@ -190,9 +251,24 @@ pub fn start(cx: &mut Shared, ctx: &Context, data: &PageData) {
         hidden,
         stock,
         characters,
+        hub,
         now,
         data_dir: cx.data_dir.clone(),
     };
+    Some((target, from_id, to_id, request))
+}
+
+/// Starts one job for the route on screen. A press while one runs does nothing.
+pub fn start(cx: &mut Shared, ctx: &Context, data: &PageData) {
+    let held = handle(ctx);
+    if lock(&held.inner).running {
+        return;
+    }
+    let Some((target, from_id, to_id, request)) = build_request(cx, ctx, data) else {
+        return;
+    };
+    let used_characters = request.characters.clone();
+    let now = request.now;
     let (tx, bytes, http) = {
         let mut inner = lock(&held.inner);
         inner.running = true;
@@ -216,9 +292,9 @@ pub fn start(cx: &mut Shared, ctx: &Context, data: &PageData) {
         let result = hub_job::run(&request, &clients);
         let answer = Answer {
             result,
-            from_id: from,
-            to_id: to,
-            hub_id,
+            target,
+            from_id,
+            to_id,
             characters: used_characters,
             now,
         };
@@ -234,16 +310,17 @@ pub fn start(cx: &mut Shared, ctx: &Context, data: &PageData) {
     }
 }
 
-/// Takes in a finished job: saves it, and hands it to `data` when it is for the route on screen.
-pub fn tick(cx: &mut Shared, ctx: &Context, data: &mut PageData) {
+/// Takes in a finished job from the app's frame loop: saves it and keeps the books until the page
+/// shows its target. A failed job gives its one notice here.
+pub fn tick(cx: &mut Shared, ctx: &Context) {
     let held = handle(ctx);
     let answers: Vec<Answer> = lock(&held.inner).rx.try_iter().collect();
     for answer in answers {
         let Answer {
             result,
+            target,
             from_id,
             to_id,
-            hub_id,
             characters,
             now,
         } = answer;
@@ -255,16 +332,31 @@ pub fn tick(cx: &mut Shared, ctx: &Context, data: &mut PageData) {
                 continue;
             }
         };
-        if let Err(error) = save(cx, &done, from_id, to_id, hub_id, &characters, now) {
+        if let Err(error) = save(cx, &done, target, from_id, to_id, &characters, now) {
             cx.notices.push(Notice::error(format!(
                 "Could not save the market data: {error}"
             )));
         }
-        if route_ids(data) == Some((from_id, to_id)) {
-            data.accept_books(done.books, done.details);
-            if let Some(note) = done.note {
-                cx.notices.push(Notice::info(note));
-            }
+        lock(&held.inner).ready.insert(
+            target,
+            Finished {
+                books: done.books,
+                details: done.details,
+                note: done.note,
+            },
+        );
+    }
+}
+
+/// Takes in any finished job and hands the page the answer for its hub or pair, if one is waiting.
+pub fn show(cx: &mut Shared, ctx: &Context, data: &mut PageData) {
+    tick(cx, ctx);
+    let target = target_of(data);
+    let finished = lock(&handle(ctx).inner).ready.remove(&target);
+    if let Some(finished) = finished {
+        data.accept_books(finished.books, finished.details);
+        if let Some(note) = finished.note {
+            cx.notices.push(Notice::info(note));
         }
     }
 }
@@ -274,9 +366,9 @@ pub fn tick(cx: &mut Shared, ctx: &Context, data: &mut PageData) {
 fn save(
     cx: &mut Shared,
     done: &Done,
+    target: Target,
     from_id: i64,
     to_id: i64,
-    hub_id: Option<i64>,
     characters: &[u64],
     now: i64,
 ) -> Result<(), StoreError> {
@@ -292,7 +384,7 @@ fn save(
         cx.store
             .save_day_history(item.type_id, from_region, &item.source_days)?;
     }
-    if let Some(hub_id) = hub_id {
+    if let Target::Hub(hub_id, _, _) = target {
         save_reads(cx, done, hub_id, from_id, to_id, characters, now)?;
     }
     let saved = Saved {
@@ -310,8 +402,8 @@ fn save(
         "items": saved.items,
     });
     cx.store
-        .set_setting(&saved_key(from_id, to_id), &value.to_string())?;
-    remember(cx, (from_id, to_id), Some(saved));
+        .set_setting(&saved_key(target), &value.to_string())?;
+    remember(cx, target, Some(saved));
     Ok(())
 }
 
@@ -375,18 +467,19 @@ pub fn load_saved(cx: &mut Shared, data: &mut PageData) {
     let Some((from_id, to_id)) = route_ids(data) else {
         return;
     };
-    let saved = match cx.store.setting(&saved_key(from_id, to_id)) {
+    let target = target_of(data);
+    let saved = match read_saved(cx, target, (from_id, to_id)) {
         Ok(None) => {
-            remember(cx, (from_id, to_id), None);
+            remember(cx, target, None);
             return;
         }
         Ok(Some(text)) => match parse_saved(&text) {
             Some(saved) => {
-                remember(cx, (from_id, to_id), Some(saved.clone()));
+                remember(cx, target, Some(saved.clone()));
                 saved
             }
             None => {
-                remember(cx, (from_id, to_id), None);
+                remember(cx, target, None);
                 cx.notices
                     .push(Notice::error("Could not read the saved market data."));
                 return;
@@ -542,7 +635,8 @@ fn books_by_type(
 /// When the prices on screen were made, for the header's age.
 pub fn prices_at(cx: &Shared, data: &PageData) -> Option<i64> {
     let route = route_ids(data)?;
-    cached_saved(cx, route).and_then(|saved| saved.prices_at)
+    let target = target_of(data);
+    cached_saved(cx, target, route).and_then(|saved| saved.prices_at)
 }
 
 /// The destination's region: from the game data for a station, from the saved setting for a
@@ -555,7 +649,8 @@ pub fn to_region(cx: &Shared, data: &PageData) -> Option<u32> {
         let system = sde.system(station.system_id).ok()??;
         return Some(system.region_id);
     }
-    cached_saved(cx, (from_id, to_id)).map(|saved| saved.to.1)
+    let target = target_of(data);
+    cached_saved(cx, target, (from_id, to_id)).map(|saved| saved.to.1)
 }
 
 fn jumps_between(star: &StarMap, from: u32, to: u32) -> Option<u32> {
@@ -573,8 +668,28 @@ struct Saved {
     items: Vec<TypeId>,
 }
 
-fn saved_key(from: i64, to: i64) -> String {
+fn saved_key(target: Target) -> String {
+    match target {
+        Target::Hub(id, from, to) => format!("markets.saved.hub.{id}.{from}.{to}"),
+        Target::Pair(from, to) => old_saved_key(from, to),
+    }
+}
+
+fn old_saved_key(from: i64, to: i64) -> String {
     format!("markets.saved.{from}.{to}")
+}
+
+/// Reads the target's own saved list; a hub with none yet reads the route's older list.
+fn read_saved(
+    cx: &Shared,
+    target: Target,
+    route: (i64, i64),
+) -> Result<Option<String>, StoreError> {
+    let text = cx.store.setting(&saved_key(target))?;
+    if text.is_some() || !matches!(target, Target::Hub(..)) {
+        return Ok(text);
+    }
+    cx.store.setting(&old_saved_key(route.0, route.1))
 }
 
 fn parse_saved(text: &str) -> Option<Saved> {
@@ -618,7 +733,7 @@ fn parse_place(value: &Value) -> Option<(u32, u32)> {
 #[derive(Default)]
 struct StoreCache {
     revision: u64,
-    routes: BTreeMap<(i64, i64), Option<Saved>>,
+    targets: BTreeMap<Target, Option<Saved>>,
 }
 
 fn saved_cache() -> &'static Mutex<BTreeMap<(PathBuf, usize), StoreCache>> {
@@ -630,39 +745,39 @@ fn store_key(cx: &Shared) -> (PathBuf, usize) {
     (cx.data_dir.clone(), std::ptr::from_ref(&cx.store).addr())
 }
 
-fn recall(cx: &Shared, route: (i64, i64)) -> Option<Option<Saved>> {
+fn recall(cx: &Shared, target: Target) -> Option<Option<Saved>> {
     let key = store_key(cx);
     let revision = cx.store.revision();
     let mut cache = lock(saved_cache());
     let entry = cache.entry(key).or_default();
     if entry.revision != revision {
         entry.revision = revision;
-        entry.routes.clear();
+        entry.targets.clear();
     }
-    entry.routes.get(&route).cloned()
+    entry.targets.get(&target).cloned()
 }
 
-fn remember(cx: &Shared, route: (i64, i64), saved: Option<Saved>) {
+fn remember(cx: &Shared, target: Target, saved: Option<Saved>) {
     let key = store_key(cx);
     let revision = cx.store.revision();
     let mut cache = lock(saved_cache());
     let entry = cache.entry(key).or_default();
     if entry.revision != revision {
         entry.revision = revision;
-        entry.routes.clear();
+        entry.targets.clear();
     }
-    entry.routes.insert(route, saved);
+    entry.targets.insert(target, saved);
 }
 
-fn cached_saved(cx: &Shared, route: (i64, i64)) -> Option<Saved> {
-    if let Some(hit) = recall(cx, route) {
+fn cached_saved(cx: &Shared, target: Target, route: (i64, i64)) -> Option<Saved> {
+    if let Some(hit) = recall(cx, target) {
         return hit;
     }
-    let saved = match cx.store.setting(&saved_key(route.0, route.1)) {
+    let saved = match read_saved(cx, target, route) {
         Ok(Some(text)) => parse_saved(&text),
         Ok(None) | Err(_) => None,
     };
-    remember(cx, route, saved.clone());
+    remember(cx, target, saved.clone());
     saved
 }
 
@@ -1068,14 +1183,15 @@ mod tests {
             &ctx,
             Answer {
                 result: Ok(done),
+                target: Target::Hub(hub_id, JITA, AMARR),
                 from_id: JITA,
                 to_id: AMARR,
-                hub_id: Some(hub_id),
                 characters: vec![9001],
                 now: NOW,
             },
         );
-        tick(&mut env.cx, &ctx, &mut data);
+        tick(&mut env.cx, &ctx);
+        show(&mut env.cx, &ctx, &mut data);
         assert_eq!(data.books, expected_books);
         assert_eq!(data.details, expected_details);
         assert!(env.cx.notices.is_empty());
@@ -1171,20 +1287,21 @@ mod tests {
             &ctx,
             Answer {
                 result: Ok(done),
+                target: Target::Pair(JITA, STRUCTURE),
                 from_id: JITA,
                 to_id: STRUCTURE,
-                hub_id: None,
                 characters: vec![9001],
                 now: NOW,
             },
         );
-        tick(&mut env.cx, &ctx, &mut data);
+        tick(&mut env.cx, &ctx);
+        show(&mut env.cx, &ctx, &mut data);
         assert_eq!(data.books, vec![sentinel]);
         assert_eq!(data.details, sentinel_details);
         assert!(
             env.cx
                 .store
-                .setting(&saved_key(JITA, STRUCTURE))
+                .setting(&saved_key(Target::Pair(JITA, STRUCTURE)))
                 .expect("setting read")
                 .is_some()
         );
@@ -1244,14 +1361,15 @@ mod tests {
             &ctx,
             Answer {
                 result: Ok(done),
+                target: Target::Hub(hub_id, JITA, STRUCTURE),
                 from_id: JITA,
                 to_id: STRUCTURE,
-                hub_id: Some(hub_id),
                 characters: vec![9001],
                 now: NOW,
             },
         );
-        tick(&mut env.cx, &ctx, &mut data);
+        tick(&mut env.cx, &ctx);
+        show(&mut env.cx, &ctx, &mut data);
         assert_eq!(data.books, expected_books);
         assert_eq!(data.details, expected_details);
         let mut fresh = loaded_page(&mut env.cx, hub_id);
@@ -1305,14 +1423,15 @@ mod tests {
             &ctx,
             Answer {
                 result: Ok(station_done),
+                target: Target::Hub(station_hub, JITA, AMARR),
                 from_id: JITA,
                 to_id: AMARR,
-                hub_id: Some(station_hub),
                 characters: vec![9001],
                 now: NOW,
             },
         );
-        tick(&mut env.cx, &ctx, &mut station_data);
+        tick(&mut env.cx, &ctx);
+        show(&mut env.cx, &ctx, &mut station_data);
 
         let from = station(JITA, JITA_SYSTEM, FORGE);
         let to = station(STRUCTURE, AMARR_SYSTEM, DOMAIN);
@@ -1363,14 +1482,15 @@ mod tests {
             &ctx,
             Answer {
                 result: Ok(structure_done),
+                target: Target::Hub(structure_hub, JITA, STRUCTURE),
                 from_id: JITA,
                 to_id: STRUCTURE,
-                hub_id: Some(structure_hub),
                 characters: vec![9001],
                 now: NOW,
             },
         );
-        tick(&mut env.cx, &ctx, &mut structure_data);
+        tick(&mut env.cx, &ctx);
+        show(&mut env.cx, &ctx, &mut structure_data);
 
         env.cx
             .store
@@ -1456,7 +1576,8 @@ mod tests {
         assert!(running(&ctx));
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            tick(&mut cx, &ctx, &mut data);
+            tick(&mut cx, &ctx);
+            show(&mut cx, &ctx, &mut data);
             if !running(&ctx) {
                 break;
             }
@@ -1480,12 +1601,318 @@ mod tests {
         assert!(running(&ctx));
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            tick(&mut cx, &ctx, &mut data);
+            tick(&mut cx, &ctx);
+            show(&mut cx, &ctx, &mut data);
             if !running(&ctx) {
                 break;
             }
             assert!(Instant::now() < deadline, "the second job did not finish");
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn route_plan(
+        cx: &Shared,
+        type_id: TypeId,
+        source_price: &str,
+        destination_price: &str,
+    ) -> Plan {
+        plan(
+            cx,
+            type_id,
+            vec![order(
+                1_000 + u64::from(type_id),
+                type_id,
+                JITA,
+                JITA_SYSTEM,
+                false,
+                source_price,
+                1_000,
+            )],
+            vec![order(
+                2_000 + u64::from(type_id),
+                type_id,
+                AMARR,
+                AMARR_SYSTEM,
+                false,
+                destination_price,
+                1_000,
+            )],
+            vec![history_day(TODAY - 1, 1_000)],
+            vec![history_day(TODAY - 1, 1_000)],
+        )
+    }
+
+    fn book_ids(data: &PageData) -> Vec<TypeId> {
+        data.books.iter().map(|book| book.type_id).collect()
+    }
+
+    fn stored_route_done(
+        env: &mut Env,
+        type_id: TypeId,
+        source_price: &str,
+        destination_price: &str,
+    ) -> Done {
+        let from = station(JITA, JITA_SYSTEM, FORGE);
+        let to = station(AMARR, AMARR_SYSTEM, DOMAIN);
+        done(
+            from,
+            to,
+            NOW,
+            Some(NOW - 10),
+            None,
+            vec![route_plan(
+                &env.cx,
+                type_id,
+                source_price,
+                destination_price,
+            )],
+            &env.star,
+        )
+    }
+
+    #[test]
+    fn a_hub_moved_to_another_station_does_not_load_its_old_route() {
+        let mut env = env();
+        let hub_id = stored_hub(&mut env.cx, JITA, AMARR);
+        let done = stored_route_done(&mut env, TRITANIUM, "1.00", "2.00");
+        save(
+            &mut env.cx,
+            &done,
+            Target::Hub(hub_id, JITA, AMARR),
+            JITA,
+            AMARR,
+            &[9001],
+            NOW,
+        )
+        .expect("the update saves");
+        let mut before = loaded_page(&mut env.cx, hub_id);
+        load_saved(&mut env.cx, &mut before);
+        assert_eq!(book_ids(&before), vec![TRITANIUM]);
+
+        let mut hub = env.cx.store.hub(hub_id).expect("the hub");
+        hub.to_station = STRUCTURE;
+        env.cx.store.save_hub(&hub).expect("the hub saves");
+        let mut moved = loaded_page(&mut env.cx, hub_id);
+        load_saved(&mut env.cx, &mut moved);
+        assert!(book_ids(&moved).is_empty(), "Amarr's books stay at Amarr");
+    }
+
+    #[test]
+    fn two_hubs_on_one_route_keep_their_own_saved_lists() {
+        let mut env = env();
+        let hub_a = stored_hub(&mut env.cx, JITA, AMARR);
+        let hub_b = stored_hub(&mut env.cx, JITA, AMARR);
+        let ctx = Context::default();
+        let old = stored_route_done(&mut env, ISOGEN, "2.00", "3.00");
+        save(
+            &mut env.cx,
+            &old,
+            Target::Pair(JITA, AMARR),
+            JITA,
+            AMARR,
+            &[9001],
+            NOW,
+        )
+        .expect("the old route list saves");
+        let mut data_a = loaded_page(&mut env.cx, hub_a);
+        load_saved(&mut env.cx, &mut data_a);
+        assert_eq!(book_ids(&data_a), vec![ISOGEN]);
+        let mut data_b = loaded_page(&mut env.cx, hub_b);
+        load_saved(&mut env.cx, &mut data_b);
+        assert_eq!(
+            book_ids(&data_b),
+            vec![ISOGEN],
+            "each hub reads the old route list"
+        );
+
+        let trit = stored_route_done(&mut env, TRITANIUM, "4.00", "5.00");
+        send_answer(
+            &ctx,
+            Answer {
+                result: Ok(trit),
+                target: Target::Hub(hub_a, JITA, AMARR),
+                from_id: JITA,
+                to_id: AMARR,
+                characters: vec![9001],
+                now: NOW,
+            },
+        );
+        tick(&mut env.cx, &ctx);
+        show(&mut env.cx, &ctx, &mut data_a);
+        assert_eq!(book_ids(&data_a), vec![TRITANIUM]);
+
+        let mut fresh_b = loaded_page(&mut env.cx, hub_b);
+        load_saved(&mut env.cx, &mut fresh_b);
+        assert_eq!(
+            book_ids(&fresh_b),
+            vec![ISOGEN],
+            "updating one hub leaves the other's items alone"
+        );
+
+        let mex = stored_route_done(&mut env, MEXALLON, "1.00", "2.00");
+        send_answer(
+            &ctx,
+            Answer {
+                result: Ok(mex),
+                target: Target::Hub(hub_b, JITA, AMARR),
+                from_id: JITA,
+                to_id: AMARR,
+                characters: vec![9001],
+                now: NOW,
+            },
+        );
+        tick(&mut env.cx, &ctx);
+        show(&mut env.cx, &ctx, &mut fresh_b);
+        assert_eq!(book_ids(&fresh_b), vec![MEXALLON]);
+
+        let mut fresh_a = loaded_page(&mut env.cx, hub_a);
+        load_saved(&mut env.cx, &mut fresh_a);
+        assert_eq!(book_ids(&fresh_a), vec![TRITANIUM]);
+        let mut fresh_b_again = loaded_page(&mut env.cx, hub_b);
+        load_saved(&mut env.cx, &mut fresh_b_again);
+        assert_eq!(book_ids(&fresh_b_again), vec![MEXALLON]);
+        assert_ne!(
+            saved_key(Target::Hub(hub_a, JITA, AMARR)),
+            saved_key(Target::Hub(hub_b, JITA, AMARR))
+        );
+        assert!(
+            env.cx
+                .store
+                .setting(&old_saved_key(JITA, AMARR))
+                .expect("old setting read")
+                .is_some(),
+            "the old route list stays for a hub that has not been updated"
+        );
+    }
+
+    #[test]
+    fn an_answer_after_a_hub_switch_lands_on_its_own_hub() {
+        let mut env = env();
+        let hub_a = stored_hub(&mut env.cx, JITA, AMARR);
+        let hub_b = stored_hub(&mut env.cx, JITA, AMARR);
+        let ctx = Context::default();
+        let mex = stored_route_done(&mut env, MEXALLON, "1.00", "2.00");
+        save(
+            &mut env.cx,
+            &mex,
+            Target::Hub(hub_b, JITA, AMARR),
+            JITA,
+            AMARR,
+            &[9001],
+            NOW,
+        )
+        .expect("hub B saves");
+        let mut data = loaded_page(&mut env.cx, hub_b);
+        load_saved(&mut env.cx, &mut data);
+        assert_eq!(book_ids(&data), vec![MEXALLON]);
+        env.cx.notices.clear();
+
+        let trit = stored_route_done(&mut env, TRITANIUM, "4.00", "5.00");
+        send_answer(
+            &ctx,
+            Answer {
+                result: Ok(trit),
+                target: Target::Hub(hub_a, JITA, AMARR),
+                from_id: JITA,
+                to_id: AMARR,
+                characters: vec![9001],
+                now: NOW,
+            },
+        );
+        tick(&mut env.cx, &ctx);
+        show(&mut env.cx, &ctx, &mut data);
+        assert_eq!(
+            book_ids(&data),
+            vec![MEXALLON],
+            "the answer for hub A does not land on hub B"
+        );
+
+        data.select_saved(hub_a);
+        data.ensure(&mut env.cx.store, &[9001], DOMAIN, NOW, &mut env.cx.notices);
+        load_saved(&mut env.cx, &mut data);
+        assert_eq!(book_ids(&data), vec![TRITANIUM]);
+        let mut fresh_b = loaded_page(&mut env.cx, hub_b);
+        load_saved(&mut env.cx, &mut fresh_b);
+        assert_eq!(book_ids(&fresh_b), vec![MEXALLON]);
+        assert!(env.cx.notices.is_empty());
+    }
+
+    #[test]
+    fn any_pair_update_uses_its_buy_sell_cargo_budget_and_top() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut cx = shared(&dir, None);
+        let ctx = Context::default();
+        crate::markets::explore_view::set_pair_top_n(&ctx, 100);
+        let mut data = PageData::default();
+        data.select_pair(JITA, AMARR);
+        data.any_buy_style = mop_store::hubs::BuyStyle::BuyOrder;
+        data.any_sell_mode = SellMode::SellOrder;
+        data.cargo_pick = Choice::Other(1_000);
+        data.budget_pick = Some(Choice::Preset(0));
+
+        let (target, from_id, to_id, request) =
+            build_request(&mut cx, &ctx, &data).expect("the pair builds a request");
+        assert_eq!(target, Target::Pair(JITA, AMARR));
+        assert_eq!((from_id, to_id), (JITA, AMARR));
+        assert_eq!(request.buy_style, mop_store::hubs::BuyStyle::BuyOrder);
+        assert_eq!(request.price_mode, PriceMode::List);
+        assert_eq!(request.cargo, Volume::from_ten_thousandths(10_000_000));
+        assert_eq!(
+            request.budget,
+            Some(Money::from_ten_thousandths(5_000_000_000_000))
+        );
+        assert_eq!(request.top_n, 100);
+        assert_eq!(request.hub, None);
+        assert!(request.hidden.is_empty());
+        assert!(request.stock.is_empty());
+    }
+
+    #[test]
+    fn a_finished_update_is_saved_when_markets_is_not_drawn() {
+        let mut env = env();
+        let hub = stored_hub(&mut env.cx, JITA, AMARR);
+        let ctx = Context::default();
+        let trit = stored_route_done(&mut env, TRITANIUM, "4.00", "5.00");
+        let expected_books = trit.books.clone();
+        send_answer(
+            &ctx,
+            Answer {
+                result: Ok(trit),
+                target: Target::Hub(hub, JITA, AMARR),
+                from_id: JITA,
+                to_id: AMARR,
+                characters: vec![9001],
+                now: NOW,
+            },
+        );
+        tick(&mut env.cx, &ctx);
+        assert!(
+            env.cx
+                .store
+                .setting(&saved_key(Target::Hub(hub, JITA, AMARR)))
+                .expect("setting read")
+                .is_some()
+        );
+        let mut fresh = loaded_page(&mut env.cx, hub);
+        load_saved(&mut env.cx, &mut fresh);
+        assert_eq!(fresh.books, expected_books);
+
+        env.cx.notices.clear();
+        send_answer(
+            &ctx,
+            Answer {
+                result: Err("the market is down".to_owned()),
+                target: Target::Hub(hub, JITA, AMARR),
+                from_id: JITA,
+                to_id: AMARR,
+                characters: vec![9001],
+                now: NOW,
+            },
+        );
+        tick(&mut env.cx, &ctx);
+        tick(&mut env.cx, &ctx);
+        assert_eq!(env.cx.notices.len(), 1);
+        assert_eq!(env.cx.notices[0].text, "the market is down");
     }
 }
