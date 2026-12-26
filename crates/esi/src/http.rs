@@ -6,7 +6,7 @@ use ureq::RequestBuilder;
 
 use crate::error::EsiError;
 
-const TIMEOUT: Duration = Duration::from_secs(20);
+pub const TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
