@@ -86,6 +86,8 @@ fn the_error_snapshot_is_taken_on_the_status_line() {
             "Could not get the game data: the server answered with status 503",
         )
     });
+    settle(&mut harness);
+    assert!(shown(&harness, "Dismiss"));
     harness.snapshot("shell-status-error");
 }
 

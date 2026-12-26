@@ -376,26 +376,33 @@ fn the_jeve_panel_listed_during_a_login_wait_finds_the_real_folder() {
     eve.release.store(true, Ordering::Relaxed);
 }
 
+/// How many messages came, a repeated one counted each time.
+fn repeats(harness: &mut Harness<'_, App>) -> u32 {
+    let notices = &harness.state_mut().shared_mut().notices;
+    notices.iter().map(|notice| notice.times()).sum()
+}
+
 #[test]
 fn the_keychain_warning_asked_during_a_login_wait_is_shown() {
     let env = env();
     let mut eve = FakeEve::new(&env, partial);
     eve.warning = Some(KEYCHAIN.to_owned());
     let mut harness = first_show_during_a_login(&eve, &env);
-    // The first show gave one notice; the second, during the wait, gives another.
+    // The first show gave one notice; the second, during the wait, repeats it.
     for _ in 0..WAIT_STEPS {
         frames(&mut harness);
-        if notices(&mut harness).len() >= 2 {
+        if repeats(&mut harness) >= 2 {
             break;
         }
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(
         notices(&mut harness),
-        vec![KEYCHAIN.to_owned(), KEYCHAIN.to_owned()],
+        vec![KEYCHAIN.to_owned()],
         "keychain asks: {}",
         eve.log(|log| log.keychain)
     );
+    assert_eq!(repeats(&mut harness), 2);
     frames(&mut harness);
     assert!(shown(&harness, KEYCHAIN));
     eve.release.store(true, Ordering::Relaxed);
