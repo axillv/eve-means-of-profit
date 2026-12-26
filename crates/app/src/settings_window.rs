@@ -14,7 +14,7 @@ use crate::Shared;
 use crate::kit::cards::{FormRows, dialog_form_card, note};
 use crate::kit::controls::choices;
 use crate::kit::fmt::{self, Separators};
-use crate::kit::numbers::{self, Compact, NumberStyle};
+use crate::kit::numbers::{self, NumberStyle};
 use crate::request_new_version_check;
 use crate::setup::{number_style, parts};
 use crate::status::Notice;
@@ -123,7 +123,8 @@ fn display_rows(rows: &mut FormRows<'_>, cx: &mut Shared) {
     }
 }
 
-/// How every number is written: its separators, and whether it may be shortened.
+/// How every number is written. Whether numbers may be shortened is saved with it, and gets its own
+/// row once the pages follow it.
 fn number_rows(rows: &mut FormRows<'_>, cx: &mut Shared) {
     let style = cx.style;
     let ctx = rows.ui().ctx().clone();
@@ -137,15 +138,6 @@ fn number_rows(rows: &mut FormRows<'_>, cx: &mut Shared) {
     .map(|separators| (separators, fmt::isk(sample, separators)));
     if let Some(separators) = choice_row(rows, &style, "Separators", &separators, now.separators) {
         number_style::choose(cx, &ctx, NumberStyle { separators, ..now });
-    }
-    let lengths = [
-        (Compact::Auto, "Auto"),
-        (Compact::Always, "Always short"),
-        (Compact::Never, "Always full"),
-    ]
-    .map(|(length, words)| (length, words.to_owned()));
-    if let Some(compact) = choice_row(rows, &style, "Length", &lengths, now.compact) {
-        number_style::choose(cx, &ctx, NumberStyle { compact, ..now });
     }
 }
 
@@ -522,12 +514,14 @@ mod tests {
         harness.run_steps(2);
         harness.get_by_label("1.234,56").click();
         harness.run_steps(2);
-        harness.get_by_label("Always full").click();
-        harness.run_steps(2);
+        assert!(
+            harness.query_by_label("Length").is_none(),
+            "no row for a choice no page follows"
+        );
 
         let chosen = NumberStyle {
             separators: Separators::DotComma,
-            compact: Compact::Never,
+            compact: Compact::Auto,
         };
         assert_eq!(numbers::style(&harness.ctx), chosen);
         assert_eq!(
