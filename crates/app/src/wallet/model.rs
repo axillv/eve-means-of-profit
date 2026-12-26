@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mop_core::industry::TypeId;
-use mop_core::ledger::{Entry, Kind, Ledger, LedgerError, kind_of, ledger};
+use mop_core::ledger::{Booking, Entry, Kind, Ledger, LedgerError, kind_of, ledger};
 use mop_core::money::Money;
 use mop_store::wallet::{JournalRow, TransactionRow};
 
@@ -200,18 +200,10 @@ pub fn build(input: &Input<'_>) -> Result<Model, LedgerError> {
         .filter(|character| input.pick.holds(character.id))
         .collect();
     let cover = coverage(&ticked);
-    let entries: Vec<Entry<'_>> = ticked
-        .iter()
-        .flat_map(|character| {
-            character.journal.iter().map(|row| Entry {
-                at: row.at,
-                ref_type: row.ref_type.as_str(),
-                amount: row.amount,
-                first_party: row.first_party_id,
-                second_party: row.second_party_id,
-            })
-        })
-        .collect();
+    let mut entries: Vec<Entry<'_>> = Vec::new();
+    for character in &ticked {
+        add_entries(character, &mut entries)?;
+    }
     let totals = ledger(
         &entries,
         &own,
@@ -252,6 +244,74 @@ pub fn build(input: &Input<'_>) -> Result<Model, LedgerError> {
         expense,
         net,
     })
+}
+
+/// The character's journal lines, and its bought trades that have no line. A trade from before
+/// the first kept line is left out: its escrow line is not kept either.
+fn add_entries<'a>(
+    character: &'a CharacterHistory,
+    entries: &mut Vec<Entry<'a>>,
+) -> Result<(), LedgerError> {
+    let lookup = LineLookup::of(character);
+    let mut paid: BTreeSet<i64> = BTreeSet::new();
+    for row in &character.journal {
+        let trade = lookup.trade_for(row);
+        if let Some(trade) = trade
+            && is_market_line(&row.ref_type)
+        {
+            paid.insert(trade.transaction_id);
+        }
+        entries.push(entry_of(row, trade));
+    }
+    let Some(first) = character.journal.iter().map(|row| row.at).min() else {
+        return Ok(());
+    };
+    for trade in &character.transactions {
+        if !trade.is_buy || trade.at < first || paid.contains(&trade.transaction_id) {
+            continue;
+        }
+        let value = trade
+            .unit_price
+            .checked_mul_qty(u64::from(trade.quantity))
+            .ok_or(LedgerError::OutOfRange)?;
+        entries.push(Entry {
+            at: trade.at,
+            ref_type: "market_escrow",
+            amount: Some(
+                Money::ZERO
+                    .checked_sub(value)
+                    .ok_or(LedgerError::OutOfRange)?,
+            ),
+            first_party: None,
+            second_party: None,
+            booking: Booking::Fill,
+        });
+    }
+    Ok(())
+}
+
+/// One journal line for the ledger. An escrow line that belongs to a trade paid for it, also when
+/// only the sold side of that trade is kept, as in a trade with oneself.
+fn entry_of<'a>(row: &'a JournalRow, trade: Option<&TransactionRow>) -> Entry<'a> {
+    let paid = trade.is_some() && row.amount.is_some_and(|amount| amount < Money::ZERO);
+    let booking = if row.ref_type == "market_escrow" && paid {
+        Booking::Paid
+    } else {
+        Booking::Line
+    };
+    Entry {
+        at: row.at,
+        ref_type: row.ref_type.as_str(),
+        amount: row.amount,
+        first_party: row.first_party_id,
+        second_party: row.second_party_id,
+        booking,
+    }
+}
+
+/// The two kinds of line EVE writes for a trade's price: a sale, and the escrow of a direct buy.
+fn is_market_line(ref_type: &str) -> bool {
+    matches!(ref_type, "market_transaction" | "market_escrow")
 }
 
 /// The earliest line of any ticked character, the latest of each character's first lines, and
@@ -465,13 +525,7 @@ fn build_lines(
             if !in_window(row.at, input.now, start) {
                 continue;
             }
-            let entry = Entry {
-                at: row.at,
-                ref_type: row.ref_type.as_str(),
-                amount: row.amount,
-                first_party: row.first_party_id,
-                second_party: row.second_party_id,
-            };
+            let entry = entry_of(row, lookup.trade_for(row));
             let kind = kind_of(&entry, own);
             if input.kind.is_some_and(|wanted| wanted != kind) {
                 continue;
@@ -560,8 +614,9 @@ fn words(ref_type: &str) -> String {
 }
 
 fn describe(row: &JournalRow, kind: Kind, lookup: &LineLookup<'_>, input: &Input<'_>) -> String {
-    if row.ref_type == "market_transaction"
+    if is_market_line(&row.ref_type)
         && let Some(trade) = lookup.trade_for(row)
+        && (trade.is_buy || row.ref_type == "market_transaction")
     {
         return trade_description(trade, input);
     }
@@ -1415,5 +1470,59 @@ mod tests {
         };
         let input = make_input(&lines, &Pick::All, Period::Day, &items, &places, &parties);
         assert_eq!(build(&input), Err(LedgerError::OutOfRange));
+    }
+
+    /// EVE's own booking: a direct buy is an escrow line naming its trade, a filled buy order has
+    /// no line, and placing the order is an escrow line that names no trade.
+    #[test]
+    fn purchases_are_the_bought_trades_and_escrow_is_what_orders_still_hold() {
+        let mut kessa = character(KESSA, "Kessa Dorn");
+        let mut direct = journal(1, at(8, 0), "market_escrow", Some(isk("-703,998.00")));
+        direct.context_id = Some(71);
+        direct.context_id_type = Some("market_transaction_id".to_owned());
+        kessa.journal = vec![
+            direct,
+            journal(2, at(9, 0), "market_escrow", Some(isk("-6,444,000.00"))),
+        ];
+        kessa.transactions = vec![
+            transaction(71, at(8, 0), BARRAGE, 1_800, "391.11", true, (ORU, 901)),
+            // 100 of the 300 ordered at 21,480.00 fill.
+            transaction(72, at(10, 0), NANITE, 100, "21,480.00", true, (ORU, 902)),
+            // Older than the first kept line, so its escrow line is not kept either.
+            transaction(70, at(7, 0), WARRIOR, 1, "228,700.00", true, (ORU, 900)),
+        ];
+        let history = History {
+            characters: vec![kessa],
+        };
+        let (items, places, parties) = (items(), places(), parties());
+        let mut input = make_input(&history, &Pick::All, Period::Day, &items, &places, &parties);
+        let model = build(&input).expect("model");
+        let row = |kind: Kind| {
+            model
+                .ledger
+                .lines
+                .iter()
+                .find(|line| line.kind == kind)
+                .map(|line| (line.entries, line.current))
+                .expect("the row")
+        };
+        assert_eq!(row(Kind::Purchases), (2, isk("-2,851,998.00")));
+        assert_eq!(row(Kind::BuyEscrow), (1, isk("-4,296,000.00")));
+        assert_eq!(model.ledger.current, isk("-7,147,998.00"));
+
+        let labels: Vec<(&str, &str)> = model
+            .lines
+            .iter()
+            .map(|line| (line.type_label.as_str(), line.description.as_str()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("Buy escrow", "EVE 2"),
+                ("Purchase", "1,800 Barrage M from Oru Sentek"),
+            ]
+        );
+        input.kind = Some(Kind::Purchases);
+        assert_eq!(build(&input).expect("purchases").lines.len(), 1);
     }
 }

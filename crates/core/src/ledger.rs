@@ -46,7 +46,21 @@ impl Kind {
     ];
 }
 
-/// One journal line, as far as the ledger needs it.
+/// How an entry was paid. EVE books no purchase as one: a direct buy is an escrow line, and a
+/// filled buy order has no line at all, since its escrow left the wallet when it was placed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Booking {
+    /// A journal line that stands for itself.
+    #[default]
+    Line,
+    /// An escrow line that paid for a trade: a purchase.
+    Paid,
+    /// A bought trade without a journal line. Its amount, below zero, moves from the escrow row to
+    /// the purchases row, so the total does not change.
+    Fill,
+}
+
+/// One journal line, or a bought trade that has none, as far as the ledger needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry<'a> {
     pub at: i64,
@@ -54,11 +68,16 @@ pub struct Entry<'a> {
     pub amount: Option<Money>,
     pub first_party: Option<i64>,
     pub second_party: Option<i64>,
+    pub booking: Booking,
 }
 
 /// The ledger kind of one journal entry.
 pub fn kind_of(entry: &Entry<'_>, own: &BTreeSet<i64>) -> Kind {
+    if entry.booking == Booking::Fill {
+        return Kind::Purchases;
+    }
     match entry.ref_type {
+        "market_escrow" if entry.booking == Booking::Paid => Kind::Purchases,
         "market_transaction" => market_kind(entry.amount),
         "bounty_prizes" | "bounty_prize" | "ess_escrow_transfer" => Kind::Bounties,
         "brokers_fee" | "broker_fee" | "relist_fee" | "market_provider_tax" => {
@@ -247,6 +266,25 @@ fn accumulate(
                 .checked_add(amount)
                 .ok_or(LedgerError::OutOfRange)?;
         }
+        if entry.booking == Booking::Fill
+            && let Some(amount) = entry.amount
+        {
+            let escrow = accs
+                .get_mut(&Kind::BuyEscrow)
+                .ok_or(LedgerError::OutOfRange)?;
+            if in_current {
+                escrow.current = escrow
+                    .current
+                    .checked_sub(amount)
+                    .ok_or(LedgerError::OutOfRange)?;
+            }
+            if show_prior && in_prior {
+                escrow.prior = escrow
+                    .prior
+                    .checked_sub(amount)
+                    .ok_or(LedgerError::OutOfRange)?;
+            }
+        }
     }
     Ok(accs)
 }
@@ -388,7 +426,7 @@ fn share_tenths(fees: Money, sales: Money) -> Result<i64, LedgerError> {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{Entry, Kind, Ledger, LedgerError, Line, kind_of, ledger};
+    use super::{Booking, Entry, Kind, Ledger, LedgerError, Line, kind_of, ledger};
     use crate::money::Money;
 
     const NOW: i64 = 1_700_000_000;
@@ -413,6 +451,7 @@ mod tests {
             amount,
             first_party: None,
             second_party: None,
+            booking: Booking::Line,
         }
     }
 
@@ -427,6 +466,7 @@ mod tests {
             amount: Some(isk("1.00")),
             first_party,
             second_party,
+            booking: Booking::Line,
         }
     }
 
@@ -568,6 +608,7 @@ mod tests {
             amount: Some(isk("-150,000,000.00")),
             first_party: Some(10),
             second_party: Some(20),
+            booking: Booking::Line,
         };
         let in_entry = Entry {
             at: 1_000_000,
@@ -575,6 +616,7 @@ mod tests {
             amount: Some(isk("150,000,000.00")),
             first_party: Some(20),
             second_party: Some(10),
+            booking: Booking::Line,
         };
         let both = ledger(&[out_entry, in_entry], &own, 1_000_000, None, None, None).unwrap();
         let transfers = line(&both, Kind::OwnTransfers);
@@ -973,5 +1015,55 @@ mod tests {
             ledger(&huge_fee, &own, 10, None, None, None),
             Err(LedgerError::OutOfRange)
         );
+    }
+
+    /// Placing a buy order for 100 units at 10.00 takes 1,000.00; 60 of them fill later, and 5
+    /// units are bought directly for 55.00.
+    #[test]
+    fn a_filled_buy_order_moves_from_escrow_to_purchases_and_the_total_stays() {
+        let own = BTreeSet::new();
+        let line = |at, amount: &str, booking| Entry {
+            at,
+            ref_type: "market_escrow",
+            amount: Some(isk(amount)),
+            first_party: None,
+            second_party: None,
+            booking,
+        };
+        let entries = [
+            line(850, "-1,000.00", Booking::Line),
+            line(950, "-55.00", Booking::Paid),
+            line(960, "-600.00", Booking::Fill),
+        ];
+        let row = |out: &Ledger, kind| *out.lines.iter().find(|line| line.kind == kind).unwrap();
+
+        let whole = ledger(&entries, &own, 1_000, None, None, None).unwrap();
+        assert_eq!(row(&whole, Kind::Purchases).current, isk("-655.00"));
+        assert_eq!(row(&whole, Kind::Purchases).entries, 2);
+        assert_eq!(row(&whole, Kind::BuyEscrow).current, isk("-400.00"));
+        assert_eq!(row(&whole, Kind::BuyEscrow).entries, 1);
+        assert_eq!(whole.current, isk("-1,055.00"));
+
+        // The order was placed in the prior window and filled in this one.
+        let split = ledger(&entries, &own, 1_000, Some(100), None, Some(800)).unwrap();
+        let escrow = row(&split, Kind::BuyEscrow);
+        assert_eq!(escrow.current, isk("600.00"));
+        assert_eq!(escrow.entries, 0);
+        assert_eq!(escrow.prior, Some(isk("-1,000.00")));
+        assert_eq!(row(&split, Kind::Purchases).current, isk("-655.00"));
+        assert_eq!(row(&split, Kind::Purchases).prior, Some(Money::ZERO));
+        assert_eq!(split.current, isk("-55.00"));
+        assert_eq!(split.prior, Some(isk("-1,000.00")));
+
+        // A fill in the prior window moves the prior amounts.
+        let earlier = [
+            line(840, "-1,000.00", Booking::Line),
+            line(860, "-600.00", Booking::Fill),
+        ];
+        let prior = ledger(&earlier, &own, 1_000, Some(100), None, Some(800)).unwrap();
+        assert_eq!(row(&prior, Kind::BuyEscrow).prior, Some(isk("-400.00")));
+        assert_eq!(row(&prior, Kind::Purchases).prior, Some(isk("-600.00")));
+        assert_eq!(prior.prior, Some(isk("-1,000.00")));
+        assert_eq!(prior.current, Money::ZERO);
     }
 }
