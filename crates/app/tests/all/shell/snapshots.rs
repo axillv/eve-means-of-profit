@@ -46,7 +46,7 @@ fn the_snapshots_for_the_owner_are_taken() {
     until(&mut harness, "the welcome", |h| {
         shown(h, "Welcome to EVE Means of Profit")
     });
-    harness.snapshot("shell-first-run-welcome");
+    crate::ui::snapshot(&mut harness, "shell-first-run-welcome");
     finish_first_run(&mut harness);
     until(&mut harness, "the build pages", build_page_shown);
     harness.remove_cursor();

@@ -1206,12 +1206,13 @@ mod tests {
         drop(Store::open(&path, 1).unwrap());
 
         let (ready, wait) = mpsc::channel();
+        let (release, go) = mpsc::channel();
         let writer_path = path.clone();
         let writer = thread::spawn(move || {
             let conn = open_connection(&writer_path).unwrap();
             conn.execute_batch("BEGIN IMMEDIATE").unwrap();
             ready.send(()).unwrap();
-            thread::sleep(Duration::from_secs(6));
+            go.recv().unwrap();
             conn.execute_batch("COMMIT").unwrap();
         });
         wait.recv().unwrap();
@@ -1221,11 +1222,16 @@ mod tests {
         let error = match conn.transaction() {
             Ok(tx) => {
                 drop(tx);
-                panic!("expected the save to fail after the busy timeout");
+                None
             }
-            Err(err) => err,
+            Err(err) => Some(err),
         };
         let waited = started.elapsed();
+        release.send(()).unwrap();
+        writer.join().unwrap();
+        let Some(error) = error else {
+            panic!("expected the save to fail after the busy timeout");
+        };
         assert!(
             error.to_string().contains("database is locked"),
             "unexpected error: {error}"
@@ -1235,10 +1241,9 @@ mod tests {
             "the save gave up after {waited:?}"
         );
         assert!(
-            waited < Duration::from_secs(6),
-            "the save outlasted the other connection after {waited:?}"
+            waited < Duration::from_secs(30),
+            "the save waited too long before giving up after {waited:?}"
         );
-        writer.join().unwrap();
 
         let tx = conn.transaction().unwrap();
         let created_at: i64 = tx

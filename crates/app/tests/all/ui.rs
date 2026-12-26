@@ -8,8 +8,7 @@ use std::time::Duration;
 
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, Node};
-use eve_means_of_profit::rail::Page;
-use eve_means_of_profit::{App, AppConfig, Shared, images};
+use eve_means_of_profit::{App, Shared, images};
 
 /// An image server that never answers, so a snapshot does not depend on the network.
 pub(crate) struct NoImages;
@@ -52,6 +51,15 @@ pub(crate) fn wait_for_worker(shared: &mut Shared) {
     assert!(queued, "the worker runs");
     wait.recv_timeout(Duration::from_secs(10))
         .expect("the worker reaches the marker");
+}
+
+/// Waits until the app's worker has run every job queued so far and the frames after it have
+/// taken in what those jobs sent, including the jobs a frame queues when it reads the last result.
+pub(crate) fn wait_for_app(harness: &mut Harness<'_, App>) {
+    for _ in 0..4 {
+        wait_for_worker(harness.state_mut().shared_mut());
+        harness.run_steps(1);
+    }
 }
 
 /// The first node that shows `text`: labelled with it, or holding it as a value (dropdowns and

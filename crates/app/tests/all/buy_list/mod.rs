@@ -463,7 +463,11 @@ fn start_window(env: &Env, world: &World, size: Vec2) -> Harness<'static, App> {
     let mut harness = Harness::builder()
         .with_size(size)
         .with_max_steps(crate::SETTLE_STEPS)
-        .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
+        .build_eframe(move |cc| {
+            let mut app = App::new(&cc.egui_ctx, config).expect("the app starts");
+            crate::ui::wait_for_worker(app.shared_mut());
+            app
+        });
     crate::ui::no_images(&mut harness);
     harness.state_mut().show_page(Page::Build);
     harness
@@ -697,6 +701,7 @@ fn complete_list_sized(
     let env = make_env(services);
     let mut harness = start_sized(&env, world, width);
     harness.run();
+    crate::ui::wait_for_app(&mut harness);
     buy_list_for(&mut harness);
     settle(&mut harness, "Oldest: 4m");
     lock_folders(world).push(env);
@@ -715,6 +720,7 @@ fn invention_list(world: &World, choice: InventionChoice) -> Harness<'static, Ap
     let env = make_env(&standard_services());
     let mut harness = start_window(&env, world, size);
     harness.run();
+    crate::ui::wait_for_app(&mut harness);
     buy_list_for_quantity(&mut harness, 8);
     settle(&mut harness, "Oldest: 4m");
     click(&mut harness, "Save");
@@ -752,6 +758,7 @@ fn aged_list(world: &World, seconds: i64, age: &str) -> Harness<'static, App> {
     let env = make_env(&standard_services());
     let mut harness = start(&env, world);
     harness.run();
+    crate::ui::wait_for_app(&mut harness);
     buy_list_for(&mut harness);
     settle(&mut harness, age);
     lock_folders(world).push(env);

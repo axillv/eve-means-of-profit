@@ -309,11 +309,16 @@ mod tests {
         let mut harness = Harness::builder()
             .with_size(size)
             .with_max_steps(crate::SETTLE_STEPS)
-            .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
+            .build_eframe(move |cc| {
+                let mut app = App::new(&cc.egui_ctx, config).expect("the app starts");
+                crate::ui::wait_for_worker(app.shared_mut());
+                app
+            });
         crate::ui::no_images(&mut harness);
         harness
             .state_mut()
             .show_page(eve_means_of_profit::rail::Page::Build);
+        crate::ui::wait_for_app(&mut harness);
         harness
     }
 
