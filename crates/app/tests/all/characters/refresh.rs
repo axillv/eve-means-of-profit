@@ -293,3 +293,61 @@ fn failing_to_name_structures_keeps_the_refresh() {
     let session = &harness.state_mut().shared_mut().session;
     assert_eq!(session.revision(MAIN), before + 1);
 }
+
+/// Main logged in again without Wallet: the kind is refused inside the app, nothing else is due.
+fn wallet_not_permitted(_data: &mut CharacterData) -> Results {
+    let later = NOW + 900;
+    vec![
+        (Kind::Assets, Ok(Refreshed::NotYet { until: later })),
+        (Kind::Orders, Ok(Refreshed::NotYet { until: later })),
+        (Kind::Jobs, Ok(Refreshed::NotYet { until: later })),
+        (
+            Kind::Wallet,
+            Err(EsiError::NoPermission {
+                permission: "Wallet",
+            }),
+        ),
+    ]
+}
+
+#[test]
+fn a_wallet_no_longer_permitted_is_forgotten_and_net_worth_records_it_as_unknown() {
+    let env = env();
+    let mut eve = FakeEve::new(&env, wallet_not_permitted);
+    eve.characters = vec![character(MAIN, "Main", Login::Ok)];
+    let mut data = main_data();
+    // 1.2B ISK, read 40 days ago: the only old kind Main holds.
+    let old = NOW - 40 * 86_400;
+    data.wallet = Some(held(
+        Money::from_ten_thousandths(12_000_000_000_000),
+        old,
+        None,
+    ));
+    saved::save_character(&esi_dir(&env), &data).expect("the saved data");
+    let mut harness = open_app(&env, &eve, true);
+    drop(settle_start(&mut harness));
+    frames(&mut harness);
+
+    let shared = harness.state_mut().shared_mut();
+    let kept = shared.session.character_data(MAIN).expect("Main's data");
+    assert!(kept.wallet.is_none(), "the old amount is gone");
+    assert!(kept.assets.is_some() && kept.orders.is_some());
+    assert_eq!(
+        shared.session.oldest_fetch(),
+        Some(NOW - 4_000),
+        "the age no longer counts the wallet"
+    );
+    let records = shared.store.records(0, NOW + 1).expect("the records");
+    let last = records.last().expect("a net worth point");
+    let mop_core::net_worth::Snapshot::Seen(holdings) = &last.snapshot else {
+        panic!("a point with holdings");
+    };
+    assert_eq!(last.at, NOW);
+    assert_eq!(holdings.wallet, None, "unknown, not 1.2B and not 0");
+    assert_eq!(holdings.sell_orders, Some(Money::ZERO));
+
+    let file = saved::load_character(&esi_dir(&env), MAIN)
+        .expect("the file reads")
+        .expect("Main has a file");
+    assert!(file.wallet.is_none(), "a restart does not bring it back");
+}

@@ -278,6 +278,7 @@ pub(super) fn read_row(
     ui: &mut Ui,
     cx: &mut Shared,
     id_salt: &str,
+    needs: Needs,
 ) {
     let characters: Vec<(u64, String)> = cx
         .session
@@ -312,19 +313,28 @@ pub(super) fn read_row(
             let busy = reading.is_some();
             let button = ui.add_enabled(!busy, Button::new(if busy { READING } else { "Read" }));
             if button.clicked() {
-                start_read(*character, reading, cx, ui.ctx());
+                start_read(*character, reading, cx, ui.ctx(), needs);
             }
         }
     });
 }
 
-/// Asks the worker for one character's skills and standings. The answer comes back on a channel
+/// What a panel's Read button asks for: a panel that uses no standings must not need the
+/// permission for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Needs {
+    Skills,
+    SkillsAndStandings,
+}
+
+/// Asks the worker for what `needs` says of one character. The answer comes back on a channel
 /// the panel keeps, and is taken in by [`take_read`].
 fn start_read(
     character: Option<u64>,
     reading: &mut Option<Reading>,
     cx: &mut Shared,
     ctx: &Context,
+    needs: Needs,
 ) {
     let Some(id) = character else {
         return;
@@ -347,7 +357,12 @@ fn start_read(
     });
     let ctx = ctx.clone();
     let job = move || {
-        let result = lock_eve(&eve).read_skills_and_standings(id, now);
+        let result = match needs {
+            Needs::SkillsAndStandings => lock_eve(&eve).read_skills_and_standings(id, now),
+            Needs::Skills => lock_eve(&eve)
+                .read_skills(id, now)
+                .map(|skills| (skills, Vec::new())),
+        };
         drop(tx.send(result));
         ctx.request_repaint();
     };

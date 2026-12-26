@@ -29,6 +29,19 @@ pub(super) struct State {
     plex: Option<PlexEdit>,
 }
 
+impl State {
+    /// Whether an open popover holds text the player typed, which no other click may throw away.
+    fn has_typed_text(&self) -> bool {
+        self.add
+            .as_ref()
+            .is_some_and(|edit| !edit.name.trim().is_empty())
+            || self
+                .plex
+                .as_ref()
+                .is_some_and(|edit| !edit.count.trim().is_empty())
+    }
+}
+
 /// The open Account menu of one character row and the rectangles that close it.
 #[derive(Debug)]
 pub(super) struct AccountMenu {
@@ -161,7 +174,9 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Shared, inner: &mut Inner) {
             },
         );
     });
-    if let Some(anchor) = open_add {
+    if let Some(anchor) = open_add
+        && !state.has_typed_text()
+    {
         if state.add.is_some() {
             state.add = None;
         } else {
@@ -274,7 +289,7 @@ fn table(
             }
             "actions" => {
                 let response = kit::add_small_button(ui, style, "Set PLEX", kit::ButtonKind::Plain);
-                if response.clicked() {
+                if response.clicked() && !state.has_typed_text() {
                     if state
                         .plex
                         .as_ref()
@@ -345,7 +360,8 @@ fn add_popover(ui: &mut Ui, cx: &mut Shared, style: &Style, state: &mut State) {
                 .interact_pos()
                 .is_some_and(|at| !edit.anchor.contains(at) && !edit.popup.contains(at))
     });
-    if escape || outside {
+    // A click elsewhere closes only an empty popover: typed text goes on Add or Escape alone.
+    if escape || (outside && edit.name.trim().is_empty()) {
         return;
     }
     let mut submit = false;
@@ -393,8 +409,8 @@ fn add_popover(ui: &mut Ui, cx: &mut Shared, style: &Style, state: &mut State) {
     }
 }
 
-/// Draws the open `Set PLEX` popover: the PLEX and Date fields and Save. Escape or a click
-/// outside closes it without saving.
+/// Draws the open `Set PLEX` popover: the PLEX and Date fields and Save. Enter saves. Escape
+/// closes it without saving, and so does a click outside while no count is typed.
 fn plex_popover(
     ui: &mut Ui,
     cx: &mut Shared,
@@ -414,10 +430,12 @@ fn plex_popover(
                 .interact_pos()
                 .is_some_and(|at| !edit.anchor.contains(at) && !edit.popup.contains(at))
     });
-    if escape || outside {
+    // A click elsewhere closes only an empty popover: a typed count goes on Save or Escape alone.
+    if escape || (outside && edit.count.trim().is_empty()) {
         return;
     }
     let mut save = false;
+    let mut typing = false;
     let shown = Area::new(Id::new(("characters set plex popover", edit.account)))
         .order(Order::Foreground)
         .fixed_pos(pos2(edit.anchor.left(), edit.anchor.bottom() + space::XS))
@@ -428,7 +446,7 @@ fn plex_popover(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = space::S;
                     ui.label(RichText::new("PLEX").color(style.mute));
-                    kit::controls::text_input(
+                    let count = kit::controls::text_input(
                         ui,
                         style,
                         &mut edit.count,
@@ -436,11 +454,12 @@ fn plex_popover(
                         PLEX_FIELD,
                         Align::Max,
                     );
+                    typing |= count.has_focus() || count.lost_focus();
                 });
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = space::S;
                     ui.label(RichText::new("Date").color(style.mute));
-                    kit::controls::text_input(
+                    let date = kit::controls::text_input(
                         ui,
                         style,
                         &mut edit.date,
@@ -448,6 +467,7 @@ fn plex_popover(
                         DATE_FIELD,
                         Align::Min,
                     );
+                    typing |= date.has_focus() || date.lost_focus();
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     save =
@@ -456,7 +476,8 @@ fn plex_popover(
             });
         });
     edit.popup = shown.response.rect;
-    if save {
+    let enter = typing && ui.input(|input| input.key_pressed(Key::Enter));
+    if save || enter {
         match save_plex(cx, edit.account, &edit.count, &edit.date, today, now) {
             Ok(()) => {}
             Err(error) => {
@@ -641,16 +662,35 @@ fn save_plex(
         .map_err(|error| format!("Could not save the PLEX count: {error}"))
 }
 
-/// The number of PLEX the player typed: commas are allowed and the rest must be a whole number.
+/// The number of PLEX the player typed: plain digits, or groups of three behind one kind of
+/// separator, a comma, a dot or a space, whatever the player's number style. Anything else, such
+/// as `1,5`, is refused rather than guessed.
 fn parse_plex(text: &str) -> Result<u64, String> {
-    let cleaned = text.replace(',', "");
-    let trimmed = cleaned.trim();
+    const REFUSED: &str = "Type a whole number of PLEX.";
+    let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("Type the number of PLEX.".to_owned());
     }
-    match trimmed.parse::<u64>() {
+    let separator = trimmed.chars().find(|c| !c.is_ascii_digit());
+    let digits = match separator {
+        None => trimmed.to_owned(),
+        Some(mark @ (',' | '.' | ' ' | '\u{A0}' | '\u{202F}')) => {
+            let mut groups = trimmed.split(mark);
+            let first = groups.next().unwrap_or_default();
+            if !(1..=3).contains(&first.len()) || groups.any(|group| group.len() != 3) {
+                return Err(REFUSED.to_owned());
+            }
+            trimmed.replace(mark, "")
+        }
+        Some(_) => return Err(REFUSED.to_owned()),
+    };
+    if !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+        return Err(REFUSED.to_owned());
+    }
+    // Only digits are left, so the one failure is a number too large to keep.
+    match digits.parse::<u64>() {
         Ok(count) => Ok(count),
-        Err(_) => Err("Type a whole number of PLEX.".to_owned()),
+        Err(_) => Err(REFUSED.to_owned()),
     }
 }
 
@@ -838,5 +878,35 @@ mod tests {
         assert_eq!(parse_date("1970-02-30"), None);
         assert_eq!(parse_date("10 Jan"), None);
         assert_eq!(date_text(11), "1970-01-12");
+    }
+
+    #[test]
+    fn a_plex_count_reads_in_every_number_style_and_never_guesses() {
+        for typed in ["1250", "1,250", "1.250", "1 250", "1\u{202F}250", " 1,250 "] {
+            assert_eq!(parse_plex(typed), Ok(1_250), "{typed:?}");
+        }
+        assert_eq!(parse_plex("1.234.567"), Ok(1_234_567));
+        assert_eq!(parse_plex("0"), Ok(0));
+        for typed in [
+            "1,5",
+            "1.5",
+            "12,50",
+            "1,2500",
+            "1,250.5",
+            "1,250.500",
+            ",250",
+            "1,250,",
+            "-5",
+            "12x",
+            "1250,000",
+            "99999999999999999999",
+        ] {
+            assert_eq!(
+                parse_plex(typed),
+                Err("Type a whole number of PLEX.".to_owned()),
+                "{typed:?}"
+            );
+        }
+        assert_eq!(parse_plex("  "), Err("Type the number of PLEX.".to_owned()));
     }
 }

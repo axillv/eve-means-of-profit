@@ -168,6 +168,12 @@ pub trait EveAccess: Send {
     ) -> Result<(CharacterSkills, Vec<NpcStanding>), EsiError> {
         Err(EsiError::UnknownCharacter(character_id))
     }
+    /// Reads one character's skills alone, for a page that needs no standings. The default reads
+    /// both and keeps the skills.
+    fn read_skills(&mut self, character_id: u64, now: i64) -> Result<CharacterSkills, EsiError> {
+        self.read_skills_and_standings(character_id, now)
+            .map(|(skills, _)| skills)
+    }
     /// Reads one character's wallet journal and market transactions. Quick; call it on the
     /// worker. The default holds no login, so it reads nothing.
     fn read_wallet_history(
@@ -420,6 +426,16 @@ impl EveAccess for LiveEve {
         now: i64,
     ) -> Result<(CharacterSkills, Vec<NpcStanding>), EsiError> {
         read_skills_and_standings_with(
+            &mut self.auth,
+            &self.esi_dir,
+            &*self.http,
+            character_id,
+            now,
+        )
+    }
+
+    fn read_skills(&mut self, character_id: u64, now: i64) -> Result<CharacterSkills, EsiError> {
+        read_skills_with(
             &mut self.auth,
             &self.esi_dir,
             &*self.http,
@@ -681,6 +697,23 @@ fn read_skills_and_standings_with(
     let skills = skills::read_skills(&mut layer, now, &token, character)?;
     let standings = skills::read_standings(&mut layer, now, &token, character)?;
     Ok((skills, standings))
+}
+
+/// Reads `character_id`'s skills through the shared ESI layer.
+fn read_skills_with(
+    auth: &mut Auth,
+    esi_dir: &Path,
+    http: &dyn Http,
+    character_id: u64,
+    now: i64,
+) -> Result<CharacterSkills, EsiError> {
+    let Ok(character) = u32::try_from(character_id) else {
+        return Err(EsiError::UnknownCharacter(character_id));
+    };
+    ensure_permitted(auth, character_id, permissions::SKILLS)?;
+    let token = auth.access_token(character_id, now)?;
+    let mut layer = Layer::open(esi_dir, http)?;
+    skills::read_skills(&mut layer, now, &token, character)
 }
 
 /// Reads `character_id`'s wallet journal and market transactions through the shared ESI layer.
@@ -1603,6 +1636,30 @@ mod tests {
         let result = read_skills_and_standings_with(&mut auth, dir.path(), &http, ONE, NOW);
 
         assert_no_permission(result, "Standings");
+        assert_eq!(http.calls().len(), 0);
+        assert_eq!(locked(&auth_calls).len(), 0);
+    }
+
+    #[test]
+    fn skills_alone_need_no_standings_permission() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut auth, _calls) =
+            open_auth_with(dir.path(), &[permissions::SKILLS], &[permissions::SKILLS]);
+        let http = FakeHttp::replying_with(200, r#"{"skills":[],"total_sp":0}"#);
+        read_skills_with(&mut auth, dir.path(), &http, ONE, NOW).expect("the skills");
+        assert_eq!(http.calls().len(), 1, "only the skills are asked for");
+
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut auth, auth_calls) = open_auth_with(
+            dir.path(),
+            &[permissions::STANDINGS],
+            &[permissions::STANDINGS],
+        );
+        let http = FakeHttp::replying_with(200, r#"{"skills":[],"total_sp":0}"#);
+        assert_no_permission(
+            read_skills_with(&mut auth, dir.path(), &http, ONE, NOW),
+            "Skills",
+        );
         assert_eq!(http.calls().len(), 0);
         assert_eq!(locked(&auth_calls).len(), 0);
     }

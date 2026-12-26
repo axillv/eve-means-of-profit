@@ -140,6 +140,7 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
         ui,
         cx,
         "invention read character",
+        super::Needs::Skills,
     );
     ui.label(RichText::new(MUTE_LINE).color(style.mute));
     rule_field(ui, &style, panel, cx);

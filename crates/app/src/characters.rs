@@ -2,8 +2,7 @@
 //! fetched once after the saved session loads; after that, the header's `Update`, a finished
 //! login and one character's `Update` are the only things that fetch.
 //!
-//! The page keeps its state in the egui context, under one id, because the app builds it as a
-//! unit value. Jobs on the worker send [`Msg`]s over a channel the page owns; [`show`] takes them
+//! The page keeps its state in one object, held in the egui context under one id. Jobs on the worker send [`Msg`]s over a channel the page owns; [`show`] takes them
 //! in at the start of the frame.
 
 pub mod accounts;

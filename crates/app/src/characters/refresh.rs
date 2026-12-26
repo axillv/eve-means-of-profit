@@ -28,7 +28,7 @@ pub(super) struct Target {
 /// What one character's refresh gives the page to apply.
 pub(super) struct Outcome {
     pub(super) id: u64,
-    /// The new data, when at least one kind was fetched.
+    /// The new data, when at least one kind was fetched or dropped.
     pub(super) data: Option<CharacterData>,
     /// The structure names after naming, when naming ran and EVE answered.
     pub(super) structures: Option<StructureNames>,
@@ -198,6 +198,17 @@ fn job_status_name(status: JobStatus) -> &'static str {
     }
 }
 
+/// Forgets a kind the login may no longer read, so an old amount is never shown or recorded as
+/// today's. Returns whether there was anything to forget.
+fn drop_kind(data: &mut CharacterData, kind: Kind) -> bool {
+    match kind {
+        Kind::Assets => data.assets.take().is_some(),
+        Kind::Orders => data.orders.take().is_some(),
+        Kind::Jobs => data.jobs.take().is_some(),
+        Kind::Wallet => data.wallet.take().is_some(),
+    }
+}
+
 fn refresh_one(
     eve: &mut dyn EveAccess,
     target: Target,
@@ -210,11 +221,12 @@ fn refresh_one(
     let mut notices = Vec::new();
     let mut tally = Tally::default();
     let mut fetched = false;
+    let mut dropped = false;
     let mut expired = false;
     let mut limited: Option<u64> = None;
     for (kind, result) in results {
         match result {
-            Err(EsiError::NoPermission { .. }) => {}
+            Err(EsiError::NoPermission { .. }) => dropped |= drop_kind(&mut data, kind),
             result => {
                 // Cannot saturate: this adds one per kind, and there are only four kinds per target.
                 tally.asked = tally.asked.saturating_add(1);
@@ -265,7 +277,8 @@ fn refresh_one(
             "Could not refresh {name}: login expired, log in again."
         )));
     }
-    if fetched && let Err(error) = eve.save_character(&data) {
+    let changed = fetched || dropped;
+    if changed && let Err(error) = eve.save_character(&data) {
         notices.push(Notice::error(format!(
             "Could not save the data of {name}: {error}"
         )));
@@ -281,7 +294,7 @@ fn refresh_one(
     };
     let outcome = Outcome {
         id,
-        data: fetched.then_some(data),
+        data: changed.then_some(data),
         structures: named,
         notices,
         login,

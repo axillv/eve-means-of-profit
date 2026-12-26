@@ -657,7 +657,8 @@ pub struct Table<'a> {
     columns: &'a [Column],
     selected: Option<u64>,
     fit_rows: Option<usize>,
-    snug: bool,
+    /// The least height of the rows' area, in points.
+    least_height: f32,
     icons: Option<Icon<'a>>,
     no_arrows: bool,
     fill: bool,
@@ -675,7 +676,8 @@ impl<'a> Table<'a> {
             columns,
             selected: None,
             fit_rows: None,
-            snug: false,
+            // The scroll area's own least height.
+            least_height: 64.0,
             icons: None,
             no_arrows: false,
             fill: false,
@@ -758,7 +760,7 @@ impl<'a> Table<'a> {
     /// Lets a table of one or two rows end right under its last row, for a table that closes a
     /// card. Without this the rows take at least 64 points.
     pub fn snug(mut self) -> Self {
-        self.snug = true;
+        self.least_height = 0.0;
         self
     }
 
@@ -923,12 +925,10 @@ impl<'a> Table<'a> {
             let content = f32::from(u16::try_from(wanted).unwrap_or(u16::MAX)) * height;
             body = body.min(content);
         }
-        // 64 is the scroll area's own least height.
-        let min_height = if self.snug { 0.0 } else { 64.0 };
         ScrollArea::vertical()
             .id_salt(self.id)
             .auto_shrink([false, false])
-            .min_scrolled_height(min_height)
+            .min_scrolled_height(self.least_height)
             .max_height(body)
             .show_viewport(ui, |ui, viewport| {
                 let view = span(viewport.min.y, viewport.height(), height, state.shown.len());

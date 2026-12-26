@@ -947,3 +947,50 @@ fn a_refused_account_click_on_another_name_keeps_the_first_field() {
     frames(&mut harness);
     assert!(shown(&harness, "Main acct"));
 }
+
+/// Clicks an empty part of the page, away from every popover.
+fn click_elsewhere(harness: &mut Harness<'_, App>) {
+    harness
+        .get_all_by_label("jEve data")
+        .next()
+        .expect("the jEve card's title")
+        .click();
+    harness.run_steps(3);
+}
+
+#[test]
+fn a_click_elsewhere_keeps_what_was_typed_and_closes_an_empty_popover() {
+    let env = env();
+    let main = seed_account(&env, "Main acct", &[MAIN]);
+    seed_account(&env, "Other", &[]);
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    until(&mut harness, "the account row", |h| shown(h, "Main acct"));
+
+    open_set_plex(&mut harness, "Main acct");
+    click_elsewhere(&mut harness);
+    assert_eq!(field_text(&harness, "PLEX"), None, "an empty one closes");
+
+    open_set_plex(&mut harness, "Main acct");
+    type_into(&mut harness, "PLEX", "1,250");
+    click_elsewhere(&mut harness);
+    open_set_plex(&mut harness, "Other");
+    press_button(&mut harness, "+ Account");
+    assert_eq!(field_text(&harness, "PLEX").as_deref(), Some("1,250"));
+    assert_eq!(field_text(&harness, "Name"), None);
+    // Enter saves it, on the account it was typed for.
+    type_into(&mut harness, "PLEX", "1,250");
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    assert_eq!(plex_counts_in(&mut harness, main), vec![(NOW, 1_250)]);
+    assert_eq!(field_text(&harness, "PLEX"), None);
+
+    open_add_account(&mut harness);
+    type_into(&mut harness, "Name", "Third");
+    click_elsewhere(&mut harness);
+    assert_eq!(field_text(&harness, "Name").as_deref(), Some("Third"));
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+    assert_eq!(field_text(&harness, "Name"), None);
+    assert_eq!(accounts_in(&mut harness).len(), 2, "Escape adds nothing");
+}

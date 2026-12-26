@@ -163,6 +163,7 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
         ui,
         cx,
         "fee read character",
+        super::Needs::SkillsAndStandings,
     );
     ui.label(RichText::new(MUTE_LINE).color(style.mute));
     skill_field(ui, "Accounting", &mut panel.accounting);
