@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -225,6 +226,11 @@ impl LiveEve {
             warning,
             pending: None,
         })
+    }
+
+    /// The switch [`close_logins`](crate::session::close_logins) sets to stop all renewals.
+    pub fn closing_switch(&self) -> Arc<AtomicBool> {
+        self.auth.closing_switch()
     }
 
     /// The start-up notice for the character list, when it could not be opened as it is.
@@ -708,7 +714,7 @@ impl EveAccess for NoEve {
 mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::Ordering;
-    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use mop_core::money::Money;
     use mop_esi::auth::TOKEN_URL;
@@ -898,14 +904,32 @@ mod tests {
         }
     }
 
+    /// Renews once, then is offline: every later step fails before it could reach the network.
+    struct RenewsOnce {
+        login: AuthFake,
+        used: AtomicBool,
+    }
+
+    impl Http for RenewsOnce {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            if self.used.swap(true, Ordering::SeqCst) {
+                return Err(EsiError::Network("offline".to_owned()));
+            }
+            self.login.send(request)
+        }
+    }
+
     /// The real login over fakes, with One's key renewed and refused by the keychain.
     fn live_with_an_unsaved_login(dir: &Path) -> (LiveEve, LockedStore) {
         drop(open_auth(dir));
         let store = LockedStore::default();
         let mut auth = Auth::open(
             dir,
-            Box::new(AuthFake {
-                calls: Arc::default(),
+            Box::new(RenewsOnce {
+                login: AuthFake {
+                    calls: Arc::default(),
+                },
+                used: AtomicBool::new(false),
             }),
             Secrets {
                 store: Box::new(store.clone()),
@@ -941,6 +965,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let (live, store) = live_with_an_unsaved_login(dir.path());
         store.works.store(true, Ordering::SeqCst);
+        let closing = live.closing_switch();
         let eve: Arc<Mutex<Box<dyn EveAccess>>> = Arc::new(Mutex::new(Box::new(live)));
         let job = Arc::clone(&eve);
         let (held, holding) = std::sync::mpsc::channel();
@@ -953,7 +978,7 @@ mod tests {
         });
         holding.recv().expect("the job holds the login");
 
-        let late = close_logins(&eve, Duration::from_millis(50));
+        let late = close_logins(&eve, &closing, Duration::from_millis(50));
         assert_eq!(
             late,
             vec!["The app closed while a login was in use, so a login may not be saved."]
@@ -961,12 +986,51 @@ mod tests {
         assert!(locked(&store.saved).is_empty());
 
         release.send(()).expect("release");
-        assert!(close_logins(&eve, Duration::from_secs(30)).is_empty());
+        assert!(close_logins(&eve, &closing, Duration::from_secs(30)).is_empty());
         assert_eq!(
             *locked(&store.saved),
             vec![(ONE, "refresh-90000001".to_owned())]
         );
         worker.join().expect("the job ends");
+    }
+
+    // A refresh of many characters takes the login again at once after each one. It must stop at
+    // the switch, or the closing app never gets its turn.
+    #[test]
+    fn closing_stops_a_refresh_that_keeps_taking_the_login() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (live, store) = live_with_an_unsaved_login(dir.path());
+        let closing = live.closing_switch();
+        let eve: Arc<Mutex<Box<dyn EveAccess>>> = Arc::new(Mutex::new(Box::new(live)));
+        let job = Arc::clone(&eve);
+        let (started, running) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut started = Some(started);
+            let mut now = NOW;
+            loop {
+                let mut login = lock_eve(&job);
+                if let Some(first) = started.take() {
+                    first.send(()).expect("started");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                // Each round is late enough to need a renewal, which fails offline.
+                now += 7_200;
+                match login.search_structures(ONE, "Perimeter", now) {
+                    Err(EsiError::Cancelled) => return,
+                    Err(EsiError::Network(_)) => {}
+                    other => panic!("nothing may get past the renewal: {other:?}"),
+                }
+            }
+        });
+        running.recv().expect("the refresh runs");
+        store.works.store(true, Ordering::SeqCst);
+
+        assert!(close_logins(&eve, &closing, Duration::from_secs(30)).is_empty());
+        assert_eq!(
+            *locked(&store.saved),
+            vec![(ONE, "refresh-90000001".to_owned())]
+        );
+        worker.join().expect("the refresh stops");
     }
 
     #[test]

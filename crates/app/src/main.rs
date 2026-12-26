@@ -58,6 +58,7 @@ fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
             }
         };
     let eve = LiveEve::open(data_dir)?;
+    let closing = eve.closing_switch();
     if let Some(text) = eve.start_notice() {
         notices.push(Notice::error(text));
     }
@@ -96,7 +97,7 @@ fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
         }),
     )?;
     if let Ok(login) = login_in.try_recv() {
-        for line in close_logins(&login, LOGIN_CLOSE_WAIT) {
+        for line in close_logins(&login, &closing, LOGIN_CLOSE_WAIT) {
             logfile::write("error", &line);
         }
     }

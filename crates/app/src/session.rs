@@ -6,6 +6,7 @@ pub mod eve;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -329,9 +330,14 @@ pub fn try_lock_eve(eve: &Mutex<Box<dyn EveAccess>>) -> Option<MutexGuard<'_, Bo
     }
 }
 
-/// Saves the logins that are not saved yet, before the program ends. Waits up to `wait` for a job
-/// that is using the login. Gives one line per login that may be lost, for the log.
-pub fn close_logins(eve: &Mutex<Box<dyn EveAccess>>, wait: Duration) -> Vec<String> {
+/// Saves the logins that are not saved yet, before the program ends. Sets `closing` first, so a
+/// running refresh renews nothing more and soon lets go, then waits up to `wait` for the login. Gives one line per login that may be lost, for the log.
+pub fn close_logins(
+    eve: &Mutex<Box<dyn EveAccess>>,
+    closing: &AtomicBool,
+    wait: Duration,
+) -> Vec<String> {
+    closing.store(true, Ordering::SeqCst);
     let started = Instant::now();
     loop {
         if let Some(mut login) = try_lock_eve(eve) {

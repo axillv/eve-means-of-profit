@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::characters::{Character, CharacterList, ListProblem, Login};
 use crate::error::EsiError;
@@ -108,6 +110,8 @@ pub struct Auth {
     keys: Option<Jwks>,
     held: BTreeMap<u64, Held>,
     unsaved: BTreeMap<u64, Unsaved>,
+    /// Set, from any thread, when the app is closing: no key is renewed from then on.
+    closing: Arc<AtomicBool>,
     closed: bool,
 }
 
@@ -135,6 +139,7 @@ impl Auth {
             keys: None,
             held: BTreeMap::new(),
             unsaved: BTreeMap::new(),
+            closing: Arc::default(),
             closed: false,
         })
     }
@@ -164,7 +169,7 @@ impl Auth {
         code: &str,
         now: i64,
     ) -> Result<Character, EsiError> {
-        if self.closed {
+        if self.closing.load(Ordering::SeqCst) {
             return Err(EsiError::Cancelled);
         }
         if let Some(error) = self.characters.write_refusal() {
@@ -205,7 +210,7 @@ impl Auth {
 
     /// The character's access token, renewed first when it has less than a minute left.
     pub fn access_token(&mut self, character_id: u64, now: i64) -> Result<AccessToken, EsiError> {
-        if self.closed {
+        if self.closing.load(Ordering::SeqCst) {
             return Err(EsiError::Cancelled);
         }
         if self.characters.get(character_id).is_none() {
@@ -252,9 +257,16 @@ impl Auth {
         fresh
     }
 
+    /// The switch that stops all renewals. It needs no lock on the login, so a closing app can
+    /// stop a running refresh first and then save.
+    pub fn closing_switch(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.closing)
+    }
+
     /// The app is closing: tries once more to save every unsaved key and gives the logins that
     /// stay unsaved. No key is renewed after this, so none can be lost by the exit.
     pub fn close(&mut self) -> Vec<UnsavedLogin> {
+        self.closing.store(true, Ordering::SeqCst);
         self.closed = true;
         let store = &self.secrets.store;
         self.unsaved
