@@ -232,14 +232,9 @@ fn open_app(env: &Env, eve: &FakeEve, hooks: bool) -> Harness<'static, App> {
         eve: Box::new(eve.clone()),
         market: Box::new(NoForge),
     };
-    let mut harness = Harness::builder()
-        .with_size(vec2(1280.0, 800.0))
-        .with_max_steps(crate::SETTLE_STEPS)
-        .build_eframe(move |cc| {
-            let mut app = App::new(&cc.egui_ctx, config).expect("the app starts");
-            crate::ui::wait_for_worker(app.shared_mut());
-            app
-        });
+    let mut harness = crate::ui::start_app(vec2(1280.0, 800.0), config);
+    // The page would fetch portraits from the real image server.
+    crate::ui::no_images(&mut harness);
     // The net worth copy job asks PLEX's market: keep these tests off the real network.
     harness.state_mut().shared_mut().plex_http = Arc::new(NoPlex);
     if hooks {

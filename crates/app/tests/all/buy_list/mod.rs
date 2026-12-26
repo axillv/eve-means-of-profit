@@ -460,14 +460,7 @@ fn start_window(env: &Env, world: &World, size: Vec2) -> Harness<'static, App> {
             state: Arc::clone(&world.forge),
         }),
     };
-    let mut harness = Harness::builder()
-        .with_size(size)
-        .with_max_steps(crate::SETTLE_STEPS)
-        .build_eframe(move |cc| {
-            let mut app = App::new(&cc.egui_ctx, config).expect("the app starts");
-            crate::ui::wait_for_worker(app.shared_mut());
-            app
-        });
+    let mut harness = crate::ui::start_app(size, config);
     crate::ui::no_images(&mut harness);
     harness.state_mut().show_page(Page::Build);
     harness

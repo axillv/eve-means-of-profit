@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, Node};
-use eve_means_of_profit::{App, Shared, images};
+use eve_means_of_profit::rail::Page;
+use eve_means_of_profit::{App, AppConfig, Shared, images};
 
 /// An image server that never answers, so a snapshot does not depend on the network.
 pub(crate) struct NoImages;
@@ -60,6 +61,20 @@ pub(crate) fn wait_for_app(harness: &mut Harness<'_, App>) {
         wait_for_worker(harness.state_mut().shared_mut());
         harness.run_steps(1);
     }
+}
+
+/// The app harness for a test, with Today on show. The start-up reads on the worker finish before
+/// the first frame, so a picture, a counted frame or a service replaced after the start sees the
+/// same state on a slow machine as on a fast one.
+pub(crate) fn start_app(size: egui::Vec2, config: AppConfig) -> Harness<'static, App> {
+    Harness::builder()
+        .with_size(size)
+        .with_max_steps(crate::SETTLE_STEPS)
+        .build_eframe(move |cc| {
+            let mut app = start_on_today(&cc.egui_ctx, config);
+            wait_for_worker(app.shared_mut());
+            app
+        })
 }
 
 /// The first node that shows `text`: labelled with it, or holding it as a value (dropdowns and
