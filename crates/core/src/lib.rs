@@ -12,6 +12,7 @@ pub mod invention;
 pub mod invention_cost;
 pub mod job_cost;
 pub mod job_time;
+pub mod ledger;
 pub mod make_or_buy;
 pub mod market_flags;
 pub mod money;

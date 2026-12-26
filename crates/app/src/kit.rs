@@ -49,6 +49,9 @@ pub mod presets;
 /// The presets list for Settings.
 pub mod preset_list;
 
+/// The Characters filter chip and its popover.
+pub mod character_filter;
+
 /// The kit gallery picture, built only for its picture test.
 #[cfg(test)]
 mod gallery;

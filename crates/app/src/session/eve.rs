@@ -2,6 +2,7 @@
 //! things. [`LiveEve`] is the real one. [`NoEve`] has no characters and no login; the tests use it
 //! where they do not need one.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use mop_esi::error::EsiError;
 use mop_esi::http::{Http, UreqHttp, encode};
 use mop_esi::industry::{self, IndustryData, IndustryKind};
 use mop_esi::layer::Layer;
+use mop_esi::names::{self, NameReport, PartyNames};
 use mop_esi::places::{self, NamingReport, StructureNames};
 use mop_esi::saved;
 use mop_esi::secrets::{fallback_warning, open_secrets};
@@ -183,6 +185,30 @@ pub trait EveAccess: Send {
         ids: &[i64],
         now: i64,
     ) -> Result<NamingReport, EsiError>;
+    /// Asks EVE for the names in `ids` that are due, keeps them, and returns every kept name.
+    /// A failure while asking still returns the names already kept. The default keeps none.
+    fn name_parties(&mut self, _ids: &BTreeSet<i64>, _now: i64) -> Result<PartyNames, EsiError> {
+        Ok(PartyNames::new())
+    }
+    /// Like [`EveAccess::name_parties`], with the report of what the ask did: whether anything was
+    /// learned, whether due ids are left, and why asking failed. The default reports no due ids
+    /// left and no failure.
+    fn name_parties_report(
+        &mut self,
+        ids: &BTreeSet<i64>,
+        now: i64,
+    ) -> Result<(PartyNames, NameReport), EsiError> {
+        let names = self.name_parties(ids, now)?;
+        Ok((
+            names,
+            NameReport {
+                asked: 0,
+                learned: false,
+                due_left: false,
+                failed: None,
+            },
+        ))
+    }
     /// Writes one character's data to its saved file.
     fn save_character(&mut self, data: &CharacterData) -> Result<(), EsiError>;
     /// Removes a character from the login and forgets its saved data.
@@ -466,6 +492,18 @@ impl EveAccess for LiveEve {
         )
     }
 
+    fn name_parties(&mut self, ids: &BTreeSet<i64>, now: i64) -> Result<PartyNames, EsiError> {
+        Ok(name_parties_in(&self.esi_dir, &self.http, ids, now).0)
+    }
+
+    fn name_parties_report(
+        &mut self,
+        ids: &BTreeSet<i64>,
+        now: i64,
+    ) -> Result<(PartyNames, NameReport), EsiError> {
+        Ok(name_parties_in(&self.esi_dir, &self.http, ids, now))
+    }
+
     fn save_character(&mut self, data: &CharacterData) -> Result<(), EsiError> {
         saved::save_character(&self.esi_dir, data)
     }
@@ -654,6 +692,20 @@ pub fn save_fetched(dir: &Path, data: &IndustryData, kind: IndustryKind) -> Resu
         IndustryKind::Prices => saved.prices.clone_from(&data.prices),
     }
     industry::save_industry(dir, &saved)
+}
+
+/// Loads the kept party names from `esi_dir`, asks EVE for the due ones in `ids`, and returns
+/// every kept name with the ask's report. A names file that cannot be read counts as empty. A
+/// failed ask is left in the names it already has.
+fn name_parties_in(
+    esi_dir: &Path,
+    http: &dyn Http,
+    ids: &BTreeSet<i64>,
+    now: i64,
+) -> (PartyNames, NameReport) {
+    let mut names = names::load_names(esi_dir).unwrap_or_default();
+    let report = names::name_parties(esi_dir, &mut names, ids, http, now);
+    (names, report)
 }
 
 /// No characters and no login. Holds nothing and reads nothing.
@@ -1365,5 +1417,67 @@ mod tests {
             orders,
             Err(EsiError::UnknownCharacter(id)) if id == ONE
         ));
+    }
+
+    #[test]
+    fn named_parties_are_kept_and_a_failed_ask_still_returns_them() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ids = BTreeSet::from([123]);
+        let http = FakeHttp::replying_with(
+            200,
+            r#"[{"category":"character","id":123,"name":"Pilot One"}]"#,
+        );
+
+        let (names, report) = name_parties_in(dir.path(), &http, &ids, NOW);
+        assert_eq!(names[&123].name.as_deref(), Some("Pilot One"));
+        assert!(report.learned);
+        assert!(!report.due_left);
+        assert!(report.failed.is_none());
+        assert_eq!(http.calls().len(), 1);
+
+        let cached = FakeHttp::replying(500);
+        let (again, report) = name_parties_in(dir.path(), &cached, &ids, NOW);
+        assert_eq!(again, names);
+        assert!(!report.learned);
+        assert!(!report.due_left);
+        assert!(cached.calls().is_empty());
+
+        let failed = FakeHttp::replying(500);
+        let with_new = BTreeSet::from([123, 456]);
+        let (kept, report) = name_parties_in(dir.path(), &failed, &with_new, NOW);
+        assert_eq!(kept, names);
+        assert!(report.failed.is_some());
+        assert!(report.due_left);
+        assert_eq!(failed.calls().len(), 1);
+    }
+
+    #[test]
+    fn a_damaged_names_file_counts_as_empty_and_is_replaced_by_the_next_save() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("names.json");
+        fs::write(&path, "not json").expect("write");
+        let ids = BTreeSet::from([123]);
+        let http = FakeHttp::replying_with(
+            200,
+            r#"[{"category":"character","id":123,"name":"Pilot One"}]"#,
+        );
+
+        let (names, report) = name_parties_in(dir.path(), &http, &ids, NOW);
+
+        assert_eq!(names[&123].name.as_deref(), Some("Pilot One"));
+        assert!(report.learned);
+        assert_eq!(http.calls().len(), 1);
+        assert_eq!(names::load_names(dir.path()).expect("replaced"), names);
+    }
+
+    #[test]
+    fn no_eve_keeps_no_party_names() {
+        let mut eve = NoEve;
+
+        let names = eve
+            .name_parties(&BTreeSet::from([123]), NOW)
+            .expect("empty names");
+
+        assert!(names.is_empty());
     }
 }

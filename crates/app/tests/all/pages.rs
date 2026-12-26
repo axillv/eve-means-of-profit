@@ -12,6 +12,7 @@ mod markets;
 mod net_worth;
 mod rail;
 mod today;
+mod wallet;
 mod what_to_build;
 
 use std::collections::{BTreeMap, BTreeSet};

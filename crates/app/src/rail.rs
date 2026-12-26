@@ -34,7 +34,7 @@ const SELECTED_BAR: f32 = 3.0;
 
 /// The rail's page groups, top to bottom, with a divider between each pair of groups.
 const GROUPS: [&[Page]; 3] = [
-    &[Page::Markets, Page::Orders],
+    &[Page::Markets, Page::Orders, Page::Wallet],
     &[Page::Stockpiles, Page::Assets, Page::NetWorth],
     &[Page::Jobs],
 ];
@@ -62,13 +62,14 @@ pub enum Page {
     Assets,
     NetWorth,
     Orders,
+    Wallet,
     Jobs,
     Characters,
     Setup,
 }
 
 impl Page {
-    pub const ALL: [Page; 11] = [
+    pub const ALL: [Page; 12] = [
         Page::Today,
         Page::Markets,
         Page::WhatToBuild,
@@ -76,6 +77,7 @@ impl Page {
         Page::Stockpiles,
         Page::Jobs,
         Page::Orders,
+        Page::Wallet,
         Page::Assets,
         Page::NetWorth,
         Page::Characters,
@@ -92,6 +94,7 @@ impl Page {
             Self::Assets => "Assets",
             Self::NetWorth => "Net worth",
             Self::Orders => "Orders",
+            Self::Wallet => "Wallet",
             Self::Jobs => "Industry jobs",
             Self::Characters => "Characters",
             Self::Setup => "Settings",
@@ -109,6 +112,7 @@ impl Page {
             | Self::Assets
             | Self::NetWorth
             | Self::Orders
+            | Self::Wallet
             | Self::Jobs
             | Self::Characters
             | Self::Setup => self.label(),
@@ -126,6 +130,7 @@ impl Page {
             Self::Assets => "assets",
             Self::NetWorth => "net-worth",
             Self::Orders => "orders",
+            Self::Wallet => "wallet",
             Self::Jobs => "jobs",
             Self::Characters => "characters",
             Self::Setup => "settings",
@@ -156,6 +161,7 @@ impl Page {
             Self::Assets => regular::PACKAGE,
             Self::NetWorth => regular::CHART_LINE_UP,
             Self::Orders => regular::STOREFRONT,
+            Self::Wallet => regular::WALLET,
             Self::Jobs => regular::FACTORY,
             Self::Characters => regular::USERS,
             Self::Setup => regular::GEAR,

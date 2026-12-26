@@ -10,6 +10,7 @@ pub mod http;
 pub mod industry;
 pub mod jwt;
 pub mod layer;
+pub mod names;
 pub mod pkce;
 pub mod places;
 pub mod saved;
