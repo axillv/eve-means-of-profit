@@ -93,16 +93,26 @@ impl View {
                 if let Some(error) = &loaded.error {
                     cx.notices.push(Notice::error(error.clone()));
                 }
-                let summary =
-                    match summarise(&loaded.points, loaded.previous_at_latest_prices.as_ref()) {
-                        Ok(summary) => summary,
-                        Err(SummaryError::Overflow) => {
-                            cx.notices.push(Notice::error(
-                                "Could not add up net worth: the sum is too large",
-                            ));
-                            None
-                        }
-                    };
+                let points: Vec<_> = loaded
+                    .points
+                    .iter()
+                    .map(|point| (point.value.at, point.total))
+                    .collect();
+                let summary = match summarise(
+                    &points,
+                    loaded
+                        .previous_at_latest_prices
+                        .as_ref()
+                        .map(|point| point.total),
+                ) {
+                    Ok(summary) => summary,
+                    Err(SummaryError::Overflow) => {
+                        cx.notices.push(Notice::error(
+                            "Could not add up net worth: the sum is too large",
+                        ));
+                        None
+                    }
+                };
                 self.shown = Some(Shown {
                     loaded,
                     summary,

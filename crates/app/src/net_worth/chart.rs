@@ -286,6 +286,8 @@ mod tests {
         ValuedPoint {
             value,
             plex_units: 0,
+            plex_by_account: BTreeMap::new(),
+            plex_price: None,
             plex_value: money(plex),
             total: money(total),
             unpriced: BTreeMap::new(),

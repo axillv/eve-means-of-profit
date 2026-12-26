@@ -195,16 +195,26 @@ fn loaded_body(cx: &mut Shared, loaded: &Loaded, price: PriceRule) -> Body {
     let Some(last) = loaded.points.last() else {
         return Body::Nothing;
     };
-    let summary: Option<Summary> =
-        match summarise(&loaded.points, loaded.previous_at_latest_prices.as_ref()) {
-            Ok(summary) => summary,
-            Err(SummaryError::Overflow) => {
-                cx.notices.push(Notice::error(
-                    "Could not add up net worth: the sum is too large",
-                ));
-                None
-            }
-        };
+    let points: Vec<_> = loaded
+        .points
+        .iter()
+        .map(|point| (point.value.at, point.total))
+        .collect();
+    let summary: Option<Summary> = match summarise(
+        &points,
+        loaded
+            .previous_at_latest_prices
+            .as_ref()
+            .map(|point| point.total),
+    ) {
+        Ok(summary) => summary,
+        Err(SummaryError::Overflow) => {
+            cx.notices.push(Notice::error(
+                "Could not add up net worth: the sum is too large",
+            ));
+            None
+        }
+    };
 
     let total = format!("{} ISK", last.total.format_isk_short());
     let hover = format!(

@@ -513,6 +513,7 @@ mod tests {
             record_at: AT,
             imported,
             unknown: BTreeSet::new(),
+            unpriced: BTreeMap::new(),
         }
     }
 
@@ -545,6 +546,8 @@ mod tests {
                 stale: Vec::new(),
             },
             plex_units: 0,
+            plex_by_account: BTreeMap::new(),
+            plex_price: None,
             plex_value: isk(plex_value),
             total: isk(total),
             unpriced: BTreeMap::new(),
@@ -736,6 +739,7 @@ mod tests {
             record_at: AT,
             imported: false,
             unknown: BTreeSet::new(),
+            unpriced: BTreeMap::new(),
         };
         let members = BTreeMap::from([
             (CharacterKey::Name("ONE".to_owned()), huge.clone()),
