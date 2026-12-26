@@ -168,6 +168,20 @@ pub fn build(
     }
 }
 
+/// One unit's profit and whether the hub holds no sale price for it.
+fn known_profit(
+    book: &Book,
+    hub: &Hub,
+    unit_cost: Money,
+    tax: Rate,
+    sell_fee: BrokerFee,
+) -> Option<(Money, bool)> {
+    match profit(book, hub.sell_style, unit_cost, tax, sell_fee).ok()? {
+        None => Some((Money::ZERO, true)),
+        Some(value) => Some((value, false)),
+    }
+}
+
 /// One item per stock type with a book and a known cost, the stock types with no hub price, and
 /// each kept type's per-unit cost and freight.
 fn stock_items(
@@ -198,18 +212,35 @@ fn stock_items(
             .get(&type_id)
             .copied()
             .unwrap_or(hub.buy_style);
-        let Some(goods) = goods_value(book, style) else {
-            continue;
+        let (goods, unit_cost, sell_orders, mut unit_profit, mut unknown) = match style {
+            BuyStyle::SellOrders => {
+                let mut orders = book.sell.clone();
+                orders.sort_by_key(|order| order.price);
+                match orders.first().map(|order| order.price) {
+                    Some(goods) => {
+                        let Some((profit, unknown)) = known_profit(book, hub, goods, tax, sell_fee)
+                        else {
+                            continue;
+                        };
+                        (goods, goods, Some(orders), profit, unknown)
+                    }
+                    None => (Money::ZERO, Money::ZERO, Some(orders), Money::ZERO, true),
+                }
+            }
+            BuyStyle::BuyOrder => {
+                let Some(goods) = goods_value(book, style) else {
+                    continue;
+                };
+                let Some(unit_cost) = unit_cost(style, goods, buy_fee) else {
+                    continue;
+                };
+                let Some((profit, unknown)) = known_profit(book, hub, unit_cost, tax, sell_fee)
+                else {
+                    continue;
+                };
+                (goods, unit_cost, None, profit, unknown)
+            }
         };
-        let Some(unit_cost) = unit_cost(style, goods, buy_fee) else {
-            continue;
-        };
-        let (mut unit_profit, mut unknown) =
-            match profit(book, hub.sell_style, unit_cost, tax, sell_fee) {
-                Err(_) => continue,
-                Ok(None) => (Money::ZERO, true),
-                Ok(Some(profit)) => (profit, false),
-            };
         let mut unit_freight = Money::ZERO;
         if !unknown && let Some(card) = unit_card.as_ref() {
             match unit_charge(card, type_id, book.unit_volume, goods)
@@ -247,6 +278,7 @@ fn stock_items(
         items.push(RestockItem {
             type_id,
             listed,
+            sell_orders,
             region_sold_a_week,
             your_sold_a_week,
             unit_cost,
@@ -363,7 +395,7 @@ fn cargo_volume(presets: &Presets, choice: Choice) -> Volume {
 mod tests {
     use mop_core::freight::RateCard;
     use mop_core::money::{Money, Rate};
-    use mop_core::restock::{RestockSettings, restock};
+    use mop_core::restock::{CapReason, RestockSettings, restock};
     use mop_core::trade_route::Order;
     use mop_core::volume::Volume;
     use mop_store::FeeSettings;
@@ -498,6 +530,53 @@ mod tests {
         assert_eq!(inputs.items[0].unit_cost, isk("4.00"));
         assert_eq!(inputs.items[1].unit_cost, isk("1,031.03"));
         assert_eq!(inputs.items[1].unit_cost.ten_thousandths(), 10_310_300);
+    }
+
+    #[test]
+    fn sell_order_items_carry_sorted_source_orders_and_keep_an_empty_source() {
+        let mut data = PageData::default();
+        data.stock = BTreeSet::from([34, 35]);
+        let mut listed = book(34);
+        listed.sell = vec![order(isk("5.00"), 20), order(isk("4.00"), 100)];
+        let mut empty = book(35);
+        empty.sell = Vec::new();
+        data.books = vec![listed, empty];
+        data.details.insert(34, detail(Some(240)));
+        data.details.insert(35, detail(Some(70)));
+
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
+        assert_eq!(inputs.left_out, 0);
+        assert_eq!(inputs.items.len(), 2);
+        assert_eq!(
+            inputs.items[0].sell_orders,
+            Some(vec![order(isk("4.00"), 100), order(isk("5.00"), 20)])
+        );
+        assert_eq!(inputs.items[1].sell_orders, Some(Vec::new()));
+        assert!(inputs.unknown_profit.contains(&35));
+        let restocked = restock(&inputs.items, &RestockSettings::default()).expect("a restock");
+        assert_eq!(
+            (
+                restocked.rows[0].to_buy,
+                restocked.rows[0].cost,
+                restocked.rows[0].cap
+            ),
+            (120, isk("500.00"), Some(CapReason::Listed))
+        );
+        assert_eq!(
+            (
+                restocked.rows[1].to_buy,
+                restocked.rows[1].cost,
+                restocked.rows[1].cap
+            ),
+            (0, Money::ZERO, Some(CapReason::Listed))
+        );
     }
 
     #[test]

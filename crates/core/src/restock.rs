@@ -12,6 +12,7 @@ use std::fmt;
 use crate::decimal::div_round;
 use crate::industry::TypeId;
 use crate::money::Money;
+use crate::trade_route::Order;
 use crate::volume::Volume;
 
 /// Days in a week: weekly sales and the stock target meet here.
@@ -41,6 +42,7 @@ pub enum DaysLeft {
 /// What limited an item's final quantity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapReason {
+    Listed,
     StockDays,
     PerItem,
     Budget,
@@ -48,10 +50,13 @@ pub enum CapReason {
 }
 
 /// One stock item's listed count, sales rates, and per-unit values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestockItem {
     pub type_id: TypeId,
     pub listed: u64,
+    /// The source station's sell orders when bought from sell orders, cheapest first; `None`
+    /// when bought with a buy order and worked out at `unit_cost` as before.
+    pub sell_orders: Option<Vec<Order>>,
     /// Units sold in the region over the week.
     pub region_sold_a_week: Option<u64>,
     /// Units the player sold over the week.
@@ -126,12 +131,20 @@ impl fmt::Display for RestockError {
 impl std::error::Error for RestockError {}
 
 /// Precomputed values for one item before allocation.
-#[derive(Clone, Copy)]
 struct Prepared {
     week_units: Option<u64>,
     days_left: DaysLeft,
     base: u64,
     cap: Option<CapReason>,
+    sell: Option<SellPrepared>,
+}
+
+/// A sell-order source's sorted orders and the limits they give.
+struct SellPrepared {
+    orders: Vec<Order>,
+    wanted: u64,
+    listed_units: u64,
+    per_item_units: u64,
 }
 
 /// An item's input index, listed count, and precomputed values, sorted for allocation.
@@ -150,10 +163,75 @@ fn check_settings(settings: &RestockSettings) -> Result<(), RestockError> {
 }
 
 fn check_item(item: &RestockItem) -> Result<(), RestockError> {
-    if item.unit_volume < Volume::default() || item.unit_cost <= Money::ZERO {
+    if item.unit_volume < Volume::default() {
         return Err(RestockError::OutOfRange);
     }
+    match &item.sell_orders {
+        None => {
+            if item.unit_cost <= Money::ZERO {
+                return Err(RestockError::OutOfRange);
+            }
+        }
+        Some(orders) if orders.is_empty() => {
+            if item.unit_cost < Money::ZERO {
+                return Err(RestockError::OutOfRange);
+            }
+        }
+        Some(orders) => {
+            if item.unit_cost < Money::ZERO {
+                return Err(RestockError::OutOfRange);
+            }
+            if orders
+                .iter()
+                .any(|order| order.price <= Money::ZERO || order.units == 0)
+            {
+                return Err(RestockError::OutOfRange);
+            }
+        }
+    }
     Ok(())
+}
+
+/// Copies the source orders and walks them cheapest first, keeping input order on a tie.
+fn sorted_orders(orders: &[Order]) -> Vec<Order> {
+    let mut sorted = orders.to_vec();
+    sorted.sort_by_key(|order| order.price);
+    sorted
+}
+
+/// All units listed across the orders.
+fn listed_units(orders: &[Order]) -> Result<u64, RestockError> {
+    orders.iter().try_fold(0_u64, |sum, order| {
+        sum.checked_add(order.units).ok_or(RestockError::OutOfRange)
+    })
+}
+
+/// Whole units the budget pays for, walking the orders cheapest first and taking the last in part.
+fn max_units_within(orders: &[Order], budget: Money) -> Result<u64, RestockError> {
+    let mut left = budget;
+    let mut units = 0_u64;
+    for order in orders {
+        if left <= Money::ZERO {
+            break;
+        }
+        let price = order.price.ten_thousandths();
+        let affordable = left
+            .ten_thousandths()
+            .checked_div(price)
+            .ok_or(RestockError::OutOfRange)?;
+        let affordable = u64::try_from(affordable).map_err(|_error| RestockError::OutOfRange)?;
+        let take = order.units.min(affordable);
+        if take == 0 {
+            continue;
+        }
+        let spent = order
+            .price
+            .checked_mul_qty(take)
+            .ok_or(RestockError::OutOfRange)?;
+        left = left.checked_sub(spent).ok_or(RestockError::OutOfRange)?;
+        units = units.checked_add(take).ok_or(RestockError::OutOfRange)?;
+    }
+    Ok(units)
 }
 
 /// The chosen source's weekly units sold, only when it has a positive number.
@@ -251,17 +329,37 @@ fn prepare(items: &[RestockItem], settings: &RestockSettings) -> Result<Vec<Entr
             }
             None => 0,
         };
-        let per_item_units = units_in(
-            settings.max_per_item.ten_thousandths(),
-            item.unit_cost.ten_thousandths(),
-        )?;
-        let base = wanted.min(per_item_units);
-        let cap = if week_units.is_some() && wanted == 0 {
-            Some(CapReason::StockDays)
-        } else if per_item_units < wanted {
-            Some(CapReason::PerItem)
-        } else {
-            None
+        let (base, cap, sell) = match &item.sell_orders {
+            Some(orders) => {
+                let orders = sorted_orders(orders);
+                let listed_units = listed_units(&orders)?;
+                let per_item_units = max_units_within(&orders, settings.max_per_item)?;
+                (
+                    0,
+                    None,
+                    Some(SellPrepared {
+                        orders,
+                        wanted,
+                        listed_units,
+                        per_item_units,
+                    }),
+                )
+            }
+            None => {
+                let per_item_units = units_in(
+                    settings.max_per_item.ten_thousandths(),
+                    item.unit_cost.ten_thousandths(),
+                )?;
+                let base = wanted.min(per_item_units);
+                let cap = if week_units.is_some() && wanted == 0 {
+                    Some(CapReason::StockDays)
+                } else if per_item_units < wanted {
+                    Some(CapReason::PerItem)
+                } else {
+                    None
+                };
+                (base, cap, None)
+            }
         };
         entries.push((
             index,
@@ -271,11 +369,106 @@ fn prepare(items: &[RestockItem], settings: &RestockSettings) -> Result<Vec<Entr
                 days_left: days,
                 base,
                 cap,
+                sell,
             },
         ));
     }
     entries.sort_by(compare_order);
     Ok(entries)
+}
+
+/// What the chosen limits allow for one sell-order item, its cap reason, cost and profit.
+struct SellTake {
+    to_buy: u64,
+    cap: Option<CapReason>,
+    cost: Money,
+    profit: Money,
+}
+
+/// Walks the source orders cheapest first, taking `to_buy` units and summing their cost.
+fn sell_take(
+    item: &RestockItem,
+    prepared: &Prepared,
+    sell: &SellPrepared,
+    budget_left: Option<Money>,
+    cargo_left: Option<Volume>,
+) -> Result<SellTake, RestockError> {
+    let budget_units = match budget_left {
+        Some(left) => max_units_within(&sell.orders, left)?,
+        None => u64::MAX,
+    };
+    let cargo_units = match cargo_left {
+        Some(left) if item.unit_volume > Volume::default() => {
+            units_in(left.ten_thousandths(), item.unit_volume.ten_thousandths())?
+        }
+        _ => u64::MAX,
+    };
+    let to_buy = sell
+        .wanted
+        .min(sell.listed_units)
+        .min(sell.per_item_units)
+        .min(budget_units)
+        .min(cargo_units);
+    let cap = if sell.listed_units == 0 {
+        Some(CapReason::Listed)
+    } else if prepared.week_units.is_some() && sell.wanted == 0 {
+        Some(CapReason::StockDays)
+    } else if to_buy < sell.wanted {
+        // The smallest limit is the one that gave the units bought; ties go in the listed order.
+        [
+            (sell.listed_units, CapReason::Listed),
+            (sell.per_item_units, CapReason::PerItem),
+            (budget_units, CapReason::Budget),
+            (cargo_units, CapReason::Cargo),
+        ]
+        .into_iter()
+        .find_map(|(units, reason)| (units == to_buy).then_some(reason))
+    } else {
+        None
+    };
+    let mut remaining = to_buy;
+    let mut cost = Money::ZERO;
+    let mut profit = Money::ZERO;
+    for order in &sell.orders {
+        if remaining == 0 {
+            break;
+        }
+        let take = remaining.min(order.units);
+        if take == 0 {
+            continue;
+        }
+        let spend = order
+            .price
+            .checked_mul_qty(take)
+            .ok_or(RestockError::OutOfRange)?;
+        cost = cost.checked_add(spend).ok_or(RestockError::OutOfRange)?;
+        let above = order
+            .price
+            .checked_sub(item.unit_cost)
+            .ok_or(RestockError::OutOfRange)?;
+        let unit_profit = item
+            .unit_profit
+            .checked_sub(above)
+            .ok_or(RestockError::OutOfRange)?;
+        let slice_profit = unit_profit
+            .checked_mul_qty(take)
+            .ok_or(RestockError::OutOfRange)?;
+        profit = profit
+            .checked_add(slice_profit)
+            .ok_or(RestockError::OutOfRange)?;
+        remaining = remaining
+            .checked_sub(take)
+            .ok_or(RestockError::OutOfRange)?;
+    }
+    if remaining > 0 {
+        return Err(RestockError::OutOfRange);
+    }
+    Ok(SellTake {
+        to_buy,
+        cap,
+        cost,
+        profit,
+    })
 }
 
 fn allocate(
@@ -291,38 +484,50 @@ fn allocate(
     let mut total_cost = Money::ZERO;
     let mut total_profit = Money::ZERO;
 
-    for &(index, _listed, ref prepared) in entries {
+    for (index, _listed, prepared) in entries {
+        let index = *index;
         let item = items.get(index).ok_or(RestockError::OutOfRange)?;
-        let budget_units = match budget_left {
-            Some(left) => units_in(left.ten_thousandths(), item.unit_cost.ten_thousandths())?,
-            None => u64::MAX,
-        };
-        let cargo_units = match cargo_left {
-            Some(left) if item.unit_volume > Volume::default() => {
-                units_in(left.ten_thousandths(), item.unit_volume.ten_thousandths())?
+        let (to_buy, cap, cost, profit) = match &prepared.sell {
+            Some(sell) => {
+                let take = sell_take(item, prepared, sell, budget_left, cargo_left)?;
+                (take.to_buy, take.cap, take.cost, take.profit)
             }
-            _ => u64::MAX,
-        };
-        let to_buy = prepared.base.min(budget_units).min(cargo_units);
-        let cap = if to_buy < prepared.base {
-            if budget_units <= cargo_units {
-                Some(CapReason::Budget)
-            } else {
-                Some(CapReason::Cargo)
+            None => {
+                let budget_units = match budget_left {
+                    Some(left) => {
+                        units_in(left.ten_thousandths(), item.unit_cost.ten_thousandths())?
+                    }
+                    None => u64::MAX,
+                };
+                let cargo_units = match cargo_left {
+                    Some(left) if item.unit_volume > Volume::default() => {
+                        units_in(left.ten_thousandths(), item.unit_volume.ten_thousandths())?
+                    }
+                    _ => u64::MAX,
+                };
+                let to_buy = prepared.base.min(budget_units).min(cargo_units);
+                let cap = if to_buy < prepared.base {
+                    if budget_units <= cargo_units {
+                        Some(CapReason::Budget)
+                    } else {
+                        Some(CapReason::Cargo)
+                    }
+                } else {
+                    prepared.cap
+                };
+                let cost = item
+                    .unit_cost
+                    .checked_mul_qty(to_buy)
+                    .ok_or(RestockError::OutOfRange)?;
+                let profit = item
+                    .unit_profit
+                    .checked_mul_qty(to_buy)
+                    .ok_or(RestockError::OutOfRange)?;
+                (to_buy, cap, cost, profit)
             }
-        } else {
-            prepared.cap
         };
         let volume = item
             .unit_volume
-            .checked_mul_qty(to_buy)
-            .ok_or(RestockError::OutOfRange)?;
-        let cost = item
-            .unit_cost
-            .checked_mul_qty(to_buy)
-            .ok_or(RestockError::OutOfRange)?;
-        let profit = item
-            .unit_profit
             .checked_mul_qty(to_buy)
             .ok_or(RestockError::OutOfRange)?;
         if let Some(left) = budget_left {
@@ -420,6 +625,7 @@ mod tests {
         RestockItem {
             type_id,
             listed,
+            sell_orders: None,
             region_sold_a_week: region_week,
             your_sold_a_week: your_week,
             unit_cost,
@@ -803,6 +1009,243 @@ mod tests {
         };
         assert_eq!(
             restock(&overflowing_target, &settings),
+            Err(RestockError::OutOfRange)
+        );
+    }
+
+    fn sell_item(
+        type_id: u32,
+        listed: u64,
+        week: Option<u64>,
+        orders: Vec<crate::trade_route::Order>,
+        unit_cost: Money,
+        unit_profit: Money,
+        unit_volume: Volume,
+    ) -> RestockItem {
+        RestockItem {
+            type_id,
+            listed,
+            sell_orders: Some(orders),
+            region_sold_a_week: week,
+            your_sold_a_week: None,
+            unit_cost,
+            unit_profit,
+            unit_volume,
+        }
+    }
+
+    fn order(price: Money, units: u64) -> crate::trade_route::Order {
+        crate::trade_route::Order { price, units }
+    }
+
+    fn two_orders() -> Vec<crate::trade_route::Order> {
+        vec![order(isk(800_000), 60), order(isk(762_300), 100)]
+    }
+
+    #[test]
+    fn sell_orders_walk_cheapest_first_up_to_the_units_listed() {
+        let items = [sell_item(
+            30,
+            0,
+            Some(240),
+            two_orders(),
+            isk(762_300),
+            isk(50_000),
+            m3(1),
+        )];
+        let result = restock(&items, &RestockSettings::default()).unwrap();
+        let row = &result.rows[0];
+        assert_eq!(row.to_buy, 160);
+        assert_eq!(row.cost, isk(124_230_000));
+        assert_eq!(row.cap, Some(CapReason::Listed));
+        // 100 units at 762,300 make 50,000 each; 60 at 800,000 make 12,300 less a unit.
+        assert_eq!(row.profit, isk(5_738_000));
+        assert_eq!(row.volume, m3(160));
+        assert_eq!(result.cost, isk(124_230_000));
+    }
+
+    #[test]
+    fn sell_orders_take_the_last_order_in_part_for_per_item_budget_and_cargo() {
+        let items = [sell_item(
+            31,
+            0,
+            Some(240),
+            two_orders(),
+            isk(762_300),
+            isk(50_000),
+            m3(1),
+        )];
+        let per_item = RestockSettings {
+            max_per_item: isk(100_000_000),
+            ..RestockSettings::default()
+        };
+        let result = restock(&items, &per_item).unwrap();
+        assert_eq!(result.rows[0].to_buy, 129);
+        assert_eq!(result.rows[0].cost, isk(99_430_000));
+        assert_eq!(result.rows[0].cap, Some(CapReason::PerItem));
+
+        let budget = RestockSettings {
+            budget: Some(isk(100_000_000)),
+            ..RestockSettings::default()
+        };
+        let result = restock(&items, &budget).unwrap();
+        assert_eq!(result.rows[0].to_buy, 129);
+        assert_eq!(result.rows[0].cost, isk(99_430_000));
+        assert_eq!(result.rows[0].cap, Some(CapReason::Budget));
+
+        let cargo = RestockSettings {
+            cargo: Some(m3(129)),
+            ..RestockSettings::default()
+        };
+        let result = restock(&items, &cargo).unwrap();
+        assert_eq!(result.rows[0].to_buy, 129);
+        assert_eq!(result.rows[0].cost, isk(99_430_000));
+        assert_eq!(result.rows[0].cap, Some(CapReason::Cargo));
+    }
+
+    #[test]
+    fn sell_orders_buy_the_whole_cheapest_order_without_a_cap_when_wanted_is_met() {
+        let items = [sell_item(
+            32,
+            0,
+            Some(80),
+            two_orders(),
+            isk(762_300),
+            isk(50_000),
+            m3(1),
+        )];
+        let result = restock(&items, &RestockSettings::default()).unwrap();
+        assert_eq!(result.rows[0].to_buy, 80);
+        assert_eq!(result.rows[0].cost, isk(60_984_000));
+        assert_eq!(result.rows[0].cap, None);
+        assert_eq!(result.rows[0].profit, isk(4_000_000));
+    }
+
+    #[test]
+    fn nothing_listed_at_the_source_stays_capped_by_listed() {
+        let items = [sell_item(
+            33,
+            0,
+            Some(240),
+            Vec::new(),
+            Money::ZERO,
+            Money::ZERO,
+            m3(1),
+        )];
+        let result = restock(&items, &RestockSettings::default()).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].to_buy, 0);
+        assert_eq!(result.rows[0].cost, Money::ZERO);
+        assert_eq!(result.rows[0].profit, Money::ZERO);
+        assert_eq!(result.rows[0].volume, Volume::default());
+        assert_eq!(result.rows[0].cap, Some(CapReason::Listed));
+        assert_eq!(result.items, 0);
+        assert_eq!(result.cost, Money::ZERO);
+    }
+
+    #[test]
+    fn listed_wins_a_tie_and_smaller_limits_win_over_it() {
+        let tied_limits = [sell_item(
+            34,
+            0,
+            Some(240),
+            two_orders(),
+            isk(762_300),
+            isk(50_000),
+            m3(1),
+        )];
+        // 160 units listed, 100M per item and budget both buy 129: per item comes before budget.
+        let settings = RestockSettings {
+            max_per_item: isk(100_000_000),
+            budget: Some(isk(100_000_000)),
+            ..RestockSettings::default()
+        };
+        let result = restock(&tied_limits, &settings).unwrap();
+        assert_eq!(result.rows[0].to_buy, 129);
+        assert_eq!(result.rows[0].cap, Some(CapReason::PerItem));
+
+        // Enough budget and per-item to take every listed unit: listed wins the 160-unit tie.
+        let settings = RestockSettings {
+            budget: Some(isk(200_000_000)),
+            ..RestockSettings::default()
+        };
+        let result = restock(&tied_limits, &settings).unwrap();
+        assert_eq!(result.rows[0].to_buy, 160);
+        assert_eq!(result.rows[0].cap, Some(CapReason::Listed));
+    }
+
+    #[test]
+    fn sell_orders_keep_the_input_allocation_order_between_items() {
+        let items = [
+            sell_item(
+                35,
+                0,
+                Some(70),
+                two_orders(),
+                isk(762_300),
+                isk(50_000),
+                m3(1),
+            ),
+            sell_item(
+                36,
+                0,
+                Some(70),
+                two_orders(),
+                isk(762_300),
+                isk(50_000),
+                m3(1),
+            ),
+        ];
+        let settings = RestockSettings {
+            budget: Some(isk(80_000_000)),
+            ..RestockSettings::default()
+        };
+        let result = restock(&items, &settings).unwrap();
+        assert_eq!(
+            (
+                result.rows[0].to_buy,
+                result.rows[0].cost,
+                result.rows[0].cap
+            ),
+            (70, isk(53_361_000), None)
+        );
+        assert_eq!(
+            (
+                result.rows[1].to_buy,
+                result.rows[1].cost,
+                result.rows[1].cap
+            ),
+            (34, isk(25_918_200), Some(CapReason::Budget))
+        );
+    }
+
+    #[test]
+    fn overflowing_sell_order_lists_or_profits_are_errors() {
+        let too_many_listed = [sell_item(
+            37,
+            0,
+            Some(1),
+            vec![order(isk(1), u64::MAX), order(isk(1), 1)],
+            isk(1),
+            isk(1),
+            m3(1),
+        )];
+        assert_eq!(
+            restock(&too_many_listed, &RestockSettings::default()),
+            Err(RestockError::OutOfRange)
+        );
+
+        let profit_overflow = [sell_item(
+            38,
+            0,
+            Some(2),
+            vec![order(isk(1), 2)],
+            isk(1),
+            Money::from_ten_thousandths(i64::MAX),
+            m3(1),
+        )];
+        assert_eq!(
+            restock(&profit_overflow, &RestockSettings::default()),
             Err(RestockError::OutOfRange)
         );
     }

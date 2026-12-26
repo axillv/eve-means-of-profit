@@ -2347,10 +2347,10 @@ mod tests {
         let mut harness = harness(shared);
         let loads = with_page(&harness.ctx, |page| {
             let sep = crate::kit::fmt::Separators::CommaDot;
-            assert_eq!(page.shown_rows[0].units, 4_900);
+            assert_eq!(page.shown_rows[0].units, 1_000);
             assert_eq!(
                 footer::totals(&page.shown_rows, sep, &page.inputs.freight).freight,
-                "14,700"
+                "3,000"
             );
             page.data.loads
         });
@@ -2371,10 +2371,10 @@ mod tests {
         with_page(&harness.ctx, |page| {
             let sep = crate::kit::fmt::Separators::CommaDot;
             assert_eq!(page.data.loads, loads + 1);
-            assert_eq!(page.shown_rows[0].units, 4_900);
+            assert_eq!(page.shown_rows[0].units, 1_000);
             assert_eq!(
                 footer::totals(&page.shown_rows, sep, &page.inputs.freight).freight,
-                "29,400"
+                "6,000"
             );
         });
         let after = loads + 1;
@@ -3131,13 +3131,13 @@ mod tests {
         let mut first = harness(seeded);
         with_page(&first.ctx, |page| {
             assert_eq!(page.shown_rows.len(), 1);
-            assert_eq!(page.shown_rows[0].units, 4_900);
+            assert_eq!(page.shown_rows[0].units, 1_000);
             assert_eq!(page.inputs.freight, freight::Freight::NotCounted);
         });
         first.get_by_label("Freight Not counted").click();
         first.run_steps(2);
-        assert!(first.query_by_label("Alliance courier 14,700").is_some());
-        assert!(first.query_by_label("PushX 29,400").is_some());
+        assert!(first.query_by_label("Alliance courier 3,000").is_some());
+        assert!(first.query_by_label("PushX 6,000").is_some());
         first.get_by_label("Alliance courier").click();
         first.run_steps(2);
         assert!(first.query_by_label("Freight Alliance courier").is_some());
@@ -3155,8 +3155,8 @@ mod tests {
             );
             let sep = crate::kit::fmt::Separators::CommaDot;
             let totals = footer::totals(&page.shown_rows, sep, &page.inputs.freight);
-            assert_eq!(totals.volume, "49 m³");
-            assert_eq!(totals.freight, "14,700");
+            assert_eq!(totals.volume, "10 m³");
+            assert_eq!(totals.freight, "3,000");
         });
         let stored = first.state_mut().shared.store.hub(hub).expect("the hub");
         assert_eq!(stored.hauling, mop_store::hubs::Hauling::Service);
@@ -3172,10 +3172,10 @@ mod tests {
         assert!(restarted.query_by_label("Freight PushX").is_some());
         with_page(&restarted.ctx, |page| {
             assert_eq!(page.shown_rows.len(), 1);
-            assert_eq!(page.shown_rows[0].units, 4_900);
+            assert_eq!(page.shown_rows[0].units, 1_000);
             let sep = crate::kit::fmt::Separators::CommaDot;
             let totals = footer::totals(&page.shown_rows, sep, &page.inputs.freight);
-            assert_eq!(totals.freight, "29,400");
+            assert_eq!(totals.freight, "6,000");
         });
     }
 
@@ -3250,12 +3250,12 @@ mod tests {
         let mut harness = harness(shared);
         click_button(&mut harness, "Hub settings");
         harness.run_steps(2);
-        assert_eq!(harness.query_all_by_label("49 m³").count(), 2);
-        assert_eq!(harness.query_all_by_label("14,700").count(), 2);
+        assert_eq!(harness.query_all_by_label("10 m³").count(), 2);
+        assert_eq!(harness.query_all_by_label("3,000").count(), 2);
         type_into(&mut harness, "Rate", 0, "600");
         harness.run_steps(2);
-        assert_eq!(harness.query_all_by_label("29,400").count(), 1);
-        assert_eq!(harness.query_all_by_label("14,700").count(), 1);
+        assert_eq!(harness.query_all_by_label("6,000").count(), 1);
+        assert_eq!(harness.query_all_by_label("3,000").count(), 1);
     }
 
     #[test]
