@@ -166,6 +166,19 @@ impl Sde {
         )
     }
 
+    /// The name of the region with this id, or `None` when there is none.
+    pub fn region_name(&self, id: u32) -> Result<Option<String>, SdeError> {
+        let name = self
+            .conn
+            .query_row(
+                "SELECT name FROM regions WHERE region_id = ?1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(name)
+    }
+
     /// Regions whose name contains `query`, best match first, with their names, at most `limit`
     /// of them. Ranked as [`Sde::search_systems`] ranks systems.
     pub fn search_regions(

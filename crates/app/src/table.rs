@@ -55,6 +55,17 @@ pub fn shown_order(ctx: &egui::Context, id: Id) -> Option<Vec<u64>> {
         .map(|state| state.last)
 }
 
+/// Toggles the fold of the row with `key` in the table with `id`, as its arrow does.
+pub fn toggle_row(ctx: &egui::Context, id: Id, key: u64) {
+    if let Some(mut state) = ctx.data_mut(|data| data.remove_temp::<State>(id)) {
+        if !state.collapsed.remove(&key) {
+            state.collapsed.insert(key);
+        }
+        state.folds = state.folds.saturating_add(1);
+        ctx.data_mut(|data| data.insert_temp(id, state));
+    }
+}
+
 /// The key of the counter that asks every table to sort at once.
 fn resort_all_key() -> Id {
     Id::new("table resort")
@@ -1207,7 +1218,7 @@ fn sort_mark(ui: &Ui, cell: Rect, direction: Direction, color: Color32) {
 }
 
 /// A fold arrow: pointing right when folded, down when unfolded.
-fn fold_mark(ui: &Ui, rect: Rect, collapsed: bool, color: Color32) {
+pub(crate) fn fold_mark(ui: &Ui, rect: Rect, collapsed: bool, color: Color32) {
     let centre = rect.center();
     let points = if collapsed {
         vec![

@@ -315,6 +315,7 @@ mod tests {
             type_id: 2454,
             units: 20,
             ignore_multiplier: false,
+            ..Target::default()
         });
         store.save_stockpile(&kit).expect("save");
         assert_eq!(store.short_mode(1).expect("read"), ShortMode::RightNow);

@@ -244,7 +244,7 @@ mod tests {
         );
         assert_eq!(scalar::<i64>(&path, "SELECT created_at FROM meta"), 1_000);
         assert_eq!(scalar::<u32>(&path, "PRAGMA user_version"), 0);
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_459);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_460);
         assert_eq!(scalar::<i64>(&path, "SELECT count(*) FROM hubs"), 0);
         assert!(!table_exists(&path, "migrations"));
         assert!(!aside_of(&path).exists());
@@ -289,7 +289,7 @@ mod tests {
         drop(opened);
         assert_eq!(scalar::<i64>(&path, "SELECT count(*) FROM plans"), 1);
         assert_eq!(scalar::<i64>(&path, "SELECT created_at FROM meta"), 1_000);
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_459);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_460);
         assert_eq!(scalar::<u32>(&path, "PRAGMA user_version"), 0);
         assert!(dir.path().join("backups/user-step-1-2000.sqlite").exists());
         assert!(!aside_of(&path).exists());
@@ -301,7 +301,7 @@ mod tests {
         let path = dir.path().join("eve.db");
         drop(Store::open(&path, 1_000).expect("open"));
         raw(&path)
-            .pragma_update(None, "application_id", 1_297_043_460)
+            .pragma_update(None, "application_id", 1_297_043_461)
             .expect("mark newer");
         let before = std::fs::read(&path).expect("read");
 
@@ -1364,7 +1364,7 @@ CREATE TABLE order_placements (
     }
 
     #[test]
-    fn a_step_two_file_upgrades_to_step_three_keeping_hubs_stock_and_characters() {
+    fn a_step_two_file_upgrades_to_step_four_keeping_hubs_stock_and_characters() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("eve.db");
         step_two_fixture(&path);
@@ -1379,7 +1379,7 @@ CREATE TABLE order_placements (
             std::fs::read(dir.path().join("backups/user-step-2-3000.sqlite")).expect("backup"),
             before
         );
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_459);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_460);
         assert_eq!(
             hubs(&path),
             vec![HubRow(
@@ -1551,7 +1551,172 @@ CREATE TABLE order_placements (
                 0,
                 "step {step} rows"
             );
-            assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_459);
+            assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_460);
         }
+    }
+
+    const STEP_THREE_LAYOUT: &str = r#"
+ALTER TABLE hubs ADD COLUMN outbid INTEGER NOT NULL DEFAULT 0 CHECK (outbid IN (0, 1));
+ALTER TABLE hubs ADD COLUMN undercut INTEGER NOT NULL DEFAULT 0 CHECK (undercut IN (0, 1));
+ALTER TABLE hubs ADD COLUMN hauling INTEGER NOT NULL DEFAULT 0 CHECK (hauling BETWEEN 0 AND 3);
+ALTER TABLE hubs ADD COLUMN service INTEGER REFERENCES services (id) ON DELETE SET NULL;
+ALTER TABLE hubs ADD COLUMN own_per_m3 INTEGER CHECK (own_per_m3 >= 0);
+ALTER TABLE hubs ADD COLUMN own_per_jump INTEGER CHECK (own_per_jump >= 0);
+ALTER TABLE hubs ADD COLUMN own_per_contract INTEGER CHECK (own_per_contract >= 0);
+ALTER TABLE hubs ADD COLUMN own_collateral_ppm INTEGER CHECK (own_collateral_ppm >= 0);
+ALTER TABLE hubs ADD COLUMN own_minimum INTEGER CHECK (own_minimum >= 0);
+ALTER TABLE hubs ADD COLUMN own_max_m3 INTEGER CHECK (own_max_m3 >= 0);
+ALTER TABLE hubs ADD COLUMN own_max_collateral INTEGER CHECK (own_max_collateral >= 0);
+CREATE TABLE hub_item_sells (
+    hub INTEGER NOT NULL REFERENCES hubs (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    sell_style INTEGER NOT NULL CHECK (sell_style IN (0, 1)),
+    PRIMARY KEY (hub, type_id)
+) WITHOUT ROWID;
+"#;
+
+    /// A real step 3 file: the step 1, 2 and 3 layouts, a hub, a plan with a job assignment,
+    /// two stockpiles with an include, and a stockpile's target and character filter.
+    fn step_three_fixture(path: &Path) {
+        let conn = raw(path);
+        conn.execute_batch(STEP_ONE_LAYOUT)
+            .expect("step one layout");
+        conn.execute_batch(STEP_TWO_LAYOUT)
+            .expect("step two layout");
+        conn.execute_batch(STEP_THREE_LAYOUT)
+            .expect("step three layout");
+        conn.execute(
+            "INSERT INTO meta (id, layout, created_at) VALUES (1, ?1, 1000)",
+            [STEP_ONE_LAYOUT],
+        )
+        .expect("meta");
+        conn.execute(
+            "INSERT INTO hubs (id, name, cargo_m3) VALUES (5, 'Jita to Amarr', 625000000)",
+            [],
+        )
+        .expect("hub");
+        conn.execute(
+            "INSERT INTO plans (id, name, product, quantity, price_rule, packing, pasted_stock, \
+                created_at, updated_at) \
+             VALUES (7, 'Hobgoblin 10', 2456, 10, 0, 0, '', 1000, 1000)",
+            [],
+        )
+        .expect("plan");
+        conn.execute(
+            "INSERT INTO job_assignments (job_id, plan_id, assigned_at) VALUES (501, 7, 2000)",
+            [],
+        )
+        .expect("job assignment");
+        conn.execute(
+            "INSERT INTO stockpiles (id, name, group_name, multiplier, position, short_mode) \
+             VALUES (3, 'Kit', 'Drones', 10, 0, 1)",
+            [],
+        )
+        .expect("parent stockpile");
+        conn.execute(
+            "INSERT INTO stockpiles (id, name, group_name, multiplier, position, short_mode) \
+             VALUES (4, 'Child', NULL, 1, 1, 0)",
+            [],
+        )
+        .expect("child stockpile");
+        conn.execute(
+            "INSERT INTO stockpile_targets (stockpile, type, units, ignore_multiplier) \
+             VALUES (3, 100, 7, 1), (4, 200, 5, 0)",
+            [],
+        )
+        .expect("targets");
+        conn.execute(
+            "INSERT INTO stockpile_includes (parent, child, count) VALUES (3, 4, 2)",
+            [],
+        )
+        .expect("include");
+        conn.execute(
+            "INSERT INTO stockpile_filters (stockpile, position, place_kind, place_id, assets, \
+                sell_orders, buy_orders, jobs) \
+             VALUES (3, 0, 2, 30000142, 1, 0, 0, 0)",
+            [],
+        )
+        .expect("filter");
+        let filter = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO stockpile_filter_characters (filter, character) VALUES (?1, 9001)",
+            [filter],
+        )
+        .expect("filter character");
+        conn.pragma_update(None, "application_id", 1_297_043_459)
+            .expect("mark step 3");
+    }
+
+    /// Every stored row the upgrade must keep: the stockpiles, targets, includes, filters,
+    /// filter characters, hubs, plans and job assignments.
+    fn step_three_rows(path: &Path) -> Vec<Vec<String>> {
+        vec![
+            snapshot(
+                path,
+                "SELECT id, name, group_name, multiplier, position, short_mode \
+                 FROM stockpiles ORDER BY id",
+            ),
+            snapshot(
+                path,
+                "SELECT stockpile, type, units, ignore_multiplier \
+                 FROM stockpile_targets ORDER BY stockpile, type",
+            ),
+            snapshot(path, "SELECT parent, child, count FROM stockpile_includes"),
+            snapshot(
+                path,
+                "SELECT stockpile, position, place_kind, place_id, assets, sell_orders, \
+                        buy_orders, jobs \
+                 FROM stockpile_filters ORDER BY id",
+            ),
+            snapshot(
+                path,
+                "SELECT filter, character FROM stockpile_filter_characters ORDER BY filter, \
+                        character",
+            ),
+            snapshot(path, "SELECT * FROM hubs ORDER BY id"),
+            snapshot(path, "SELECT * FROM plans ORDER BY id"),
+            snapshot(path, "SELECT * FROM job_assignments ORDER BY job_id"),
+        ]
+    }
+
+    #[test]
+    fn a_step_three_file_upgrades_to_step_four_keeping_its_stockpiles_plans_and_jobs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        step_three_fixture(&path);
+        let before = std::fs::read(&path).expect("read before");
+        let rows_before = step_three_rows(&path);
+
+        let opened = Store::open(&path, 3_000).expect("open");
+
+        assert_eq!(opened.started_fresh, None);
+        drop(opened);
+        assert!(dir.path().join("backups/user-step-3-3000.sqlite").exists());
+        assert_eq!(
+            std::fs::read(dir.path().join("backups/user-step-3-3000.sqlite")).expect("backup"),
+            before
+        );
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_460);
+        assert_eq!(step_three_rows(&path), rows_before);
+        assert_eq!(
+            scalar::<i64>(
+                &path,
+                "SELECT count(*) FROM stockpiles \
+                 WHERE warn_under = 50 AND freight IS NULL AND materials_kind = 0 \
+                   AND materials_place IS NULL"
+            ),
+            2
+        );
+        assert_eq!(
+            scalar::<i64>(
+                &path,
+                "SELECT count(*) FROM stockpile_targets WHERE follows IS NULL AND build = 0"
+            ),
+            2
+        );
+        assert_eq!(
+            scalar::<i64>(&path, "SELECT count(*) FROM stockpile_plans"),
+            0
+        );
     }
 }

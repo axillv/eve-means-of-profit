@@ -1,9 +1,8 @@
-//! Acceptance tests for the Stockpiles page: the rail entry, the grouped list, the contents table
-//! with the Short counts choice, the buy window and the delete refusal. The clock is fixed at
-//! 1,000,000 and the game data is the build 3607705 fixture.
+//! Acceptance tests for the Stockpiles page: the rail entry, the groups, the setup card, the
+//! contents table with its hovers, the footer and its buttons, the jEve import and the pictures.
+//! The clock is fixed at 1,000,000 and the game data is the build 3607705 fixture.
 #[cfg(test)]
 mod tests {
-
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::io::Write;
@@ -13,7 +12,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use crate::ui::{click, hover, on_row, shown, snapshot, until};
+    use crate::ui::{click, hover, on_row, picture, shown, snapshot, top, until};
     use egui::vec2;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
@@ -24,7 +23,9 @@ mod tests {
     use mop_core::freight::Packing;
     use mop_core::money::Money;
     use mop_core::stock::{Asset, CharacterAssets, Places, StockScope};
-    use mop_core::stockpile::{Characters, Filter, Include, Place, Source, Stockpile, Target};
+    use mop_core::stockpile::{
+        Characters, DEFAULT_WARN_UNDER, Filter, Place, Source, Stockpile, Target,
+    };
     use mop_esi::character_data::{
         CharacterData, Fetched, Job, JobStatus, Kind, Order, OwnedAssets, Refreshed,
     };
@@ -36,6 +37,9 @@ mod tests {
     use mop_market::error::MarketError;
     use mop_market::fuzzwork::{BytesHttp, BytesResponse};
     use mop_sde::{Fetch, FetchError, import};
+    use mop_store::changes::OrderRow;
+    use mop_store::hub_reads::HubRead;
+    use mop_store::hubs::RateMode;
     use mop_store::reservations::PlanStock;
     use mop_store::{PlanRecord, Store};
     use tempfile::TempDir;
@@ -44,9 +48,20 @@ mod tests {
     const FIXTURE: &str = "../sde/tests/fixtures/sde-3607705";
     const MAIN: u64 = 2_112_000_001;
     const JITA_4_4: i64 = 60_003_760;
+    const HOME_FORT: i64 = 1_035_466_617_946;
     const TRITANIUM: u32 = 34;
+    const PYERITE: u32 = 35;
+    const MEXALLON: u32 = 36;
+    const ISOGEN: u32 = 37;
+    const NOCXIUM: u32 = 38;
+    const RIFTER: u32 = 587;
     const HOBGOBLIN_I: u32 = 2_454;
     const HOBGOBLIN_II: u32 = 2_456;
+    const MORPHITE: u32 = 11_399;
+    const RAM: u32 = 11_481;
+    const PARTICLE_ACCELERATOR: u32 = 11_688;
+    const FULLERIDES: u32 = 16_679;
+    const HYPER: u32 = 16_682;
 
     fn fixture() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE)
@@ -70,18 +85,25 @@ mod tests {
         }
     }
 
-    /// The Forge summary file: Tritanium's five-percent sell price is 5.00, and no row names
-    /// Hobgoblin I.
-    struct Forge;
+    /// A market file made of the given rows, each `type_id` with one five-percent price.
+    struct Priced {
+        rows: Vec<(u32, &'static str)>,
+    }
 
-    impl BytesHttp for Forge {
+    impl BytesHttp for Priced {
         fn get_bytes(
             &self,
             _url: &str,
             _if_none_match: Option<&str>,
         ) -> Result<BytesResponse, MarketError> {
-            let text = "what,weightedaverage,maxval,minval,stddev,median,volume,numorders,fivepercent,orderSet\n\
-                 10000002|34|false,5.20,6.00,4.80,0.0,5.10,5000,10,5.00,175414\n";
+            let mut text = String::from(
+                "what,weightedaverage,maxval,minval,stddev,median,volume,numorders,fivepercent,orderSet\n",
+            );
+            for (type_id, price) in &self.rows {
+                text.push_str(&format!(
+                    "10000002|{type_id}|false,{price},{price},{price},0.0,{price},1000000000,10,{price},175414\n"
+                ));
+            }
             let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
             encoder
                 .write_all(text.as_bytes())
@@ -99,8 +121,39 @@ mod tests {
         }
     }
 
-    /// A data folder with the game data imported and the user's store. The login data is saved by
-    /// each test.
+    /// The Forge summary file: Tritanium's five-percent sell price is 5.00, and no other type
+    /// is listed.
+    fn tritanium_only() -> Box<dyn BytesHttp + Send + Sync> {
+        Box::new(Priced {
+            rows: vec![(TRITANIUM, "5.00")],
+        })
+    }
+
+    /// The Forge summary file with a price for each type the picture stockpile holds.
+    fn all_prices() -> Box<dyn BytesHttp + Send + Sync> {
+        Box::new(Priced {
+            rows: vec![
+                (TRITANIUM, "5.00"),
+                (PYERITE, "12.40"),
+                (MEXALLON, "40.00"),
+                (ISOGEN, "120.00"),
+                (NOCXIUM, "900.00"),
+                (RIFTER, "450000.00"),
+                (HOBGOBLIN_I, "450.00"),
+                (HOBGOBLIN_II, "810.00"),
+                (MORPHITE, "2150.00"),
+                (RAM, "31.20"),
+                (FULLERIDES, "61.20"),
+                (HYPER, "366.80"),
+                (9_834, "123.00"),
+                (9_848, "456.00"),
+                (PARTICLE_ACCELERATOR, "30900.00"),
+            ],
+        })
+    }
+
+    /// A data folder with the game data imported and the user's store. The place list names the
+    /// Home Fort structure Amamake Keepstar for the pictures.
     struct Env {
         _dir: TempDir,
         data: PathBuf,
@@ -119,7 +172,9 @@ mod tests {
         let mut settings = store.settings().expect("settings");
         settings.last_sde_check = Some(NOW);
         store.save_settings(&settings).expect("settings saved");
-        let places = r#"{"version":1,"structures":{"1035466617946":{"name":"Home Fort","system_id":null,"refused":false,"checked_at":900000}}}"#;
+        let places = format!(
+            "{{\"version\":1,\"structures\":{{\"{HOME_FORT}\":{{\"name\":\"Amamake Keepstar\",\"system_id\":null,\"refused\":false,\"checked_at\":900000}}}}}}"
+        );
         fs::write(data.join("esi").join("places.json"), places).expect("places written");
         Env {
             _dir: dir,
@@ -198,49 +253,6 @@ mod tests {
         }
     }
 
-    /// Main's assets: Tritanium 25 and Hobgoblin I 7 in Jita, saved at the clock.
-    fn save_main(env: &Env) {
-        save_main_with(env, Vec::new(), Vec::new());
-    }
-
-    /// Main's assets, open orders and jobs, all fetched at the clock.
-    fn save_main_with(env: &Env, orders: Vec<Order>, jobs: Vec<Job>) {
-        let assets = CharacterAssets {
-            character_id: i64::try_from(MAIN).expect("an id that fits"),
-            updated: Some(NOW),
-            assets: vec![
-                asset(1, TRITANIUM, JITA_4_4, 25),
-                asset(2, HOBGOBLIN_I, JITA_4_4, 7),
-            ],
-        };
-        let data = CharacterData {
-            character_id: MAIN,
-            assets: Some(Fetched {
-                data: OwnedAssets {
-                    assets,
-                    names: BTreeMap::new(),
-                },
-                fetched_at: NOW,
-                last_modified: None,
-                expires: None,
-            }),
-            orders: Some(Fetched {
-                data: orders,
-                fetched_at: NOW,
-                last_modified: None,
-                expires: None,
-            }),
-            jobs: Some(Fetched {
-                data: jobs,
-                fetched_at: NOW,
-                last_modified: None,
-                expires: None,
-            }),
-            wallet: None,
-        };
-        saved::save_character(&esi_dir(env), &data).expect("Main's data saved");
-    }
-
     fn asset(item_id: i64, type_id: u32, place: i64, quantity: u64) -> Asset {
         Asset {
             item_id,
@@ -250,6 +262,61 @@ mod tests {
             quantity,
             singleton: false,
         }
+    }
+
+    /// Saves Main's assets, orders and jobs, all fetched at `fetched`.
+    fn save_main_data(
+        env: &Env,
+        fetched: i64,
+        assets: Vec<Asset>,
+        orders: Vec<Order>,
+        jobs: Vec<Job>,
+    ) {
+        let owned = CharacterAssets {
+            character_id: i64::try_from(MAIN).expect("an id that fits"),
+            updated: Some(fetched),
+            assets,
+        };
+        let data = CharacterData {
+            character_id: MAIN,
+            assets: Some(Fetched {
+                data: OwnedAssets {
+                    assets: owned,
+                    names: BTreeMap::new(),
+                },
+                fetched_at: fetched,
+                last_modified: None,
+                expires: None,
+            }),
+            orders: Some(Fetched {
+                data: orders,
+                fetched_at: fetched,
+                last_modified: None,
+                expires: None,
+            }),
+            jobs: Some(Fetched {
+                data: jobs,
+                fetched_at: fetched,
+                last_modified: None,
+                expires: None,
+            }),
+            wallet: None,
+        };
+        saved::save_character(&esi_dir(env), &data).expect("Main's data saved");
+    }
+
+    /// Main's assets: Tritanium 25 and Hobgoblin I 7 in Jita, saved at the clock.
+    fn save_main(env: &Env) {
+        save_main_data(
+            env,
+            NOW,
+            vec![
+                asset(1, TRITANIUM, JITA_4_4, 25),
+                asset(2, HOBGOBLIN_I, JITA_4_4, 7),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
     }
 
     fn store(env: &Env) -> Store {
@@ -266,52 +333,20 @@ mod tests {
         }
     }
 
-    /// Kit with targets Tritanium 60 and Hobgoblin I 10, counting every character's assets in
-    /// Jita.
-    fn kit(env: &Env) -> i64 {
-        kit_with_filters(env, vec![filter()])
+    fn place_filter(place: i64) -> Filter {
+        Filter {
+            characters: Characters::All,
+            place: Place::Location(place),
+            sources: BTreeSet::from([Source::Assets]),
+        }
     }
 
-    fn kit_with_filters(env: &Env, filters: Vec<Filter>) -> i64 {
-        stockpile(
-            env,
-            "Kit",
-            None,
-            &[(TRITANIUM, 60), (HOBGOBLIN_I, 10)],
-            filters,
-        )
-    }
-
-    fn stockpile(
-        env: &Env,
-        name: &str,
-        group: Option<&str>,
-        targets: &[(u32, u64)],
-        filters: Vec<Filter>,
-    ) -> i64 {
-        let id = store(env)
-            .create_stockpile(name, group)
-            .expect("the stockpile is made");
-        let mut store = store(env);
-        store
-            .save_stockpile(&Stockpile {
-                id,
-                name: name.to_owned(),
-                group: group.map(str::to_owned),
-                multiplier: 1,
-                targets: targets
-                    .iter()
-                    .map(|(type_id, units)| Target {
-                        type_id: *type_id,
-                        units: *units,
-                        ignore_multiplier: false,
-                    })
-                    .collect(),
-                includes: Vec::new(),
-                filters,
-            })
-            .expect("the stockpile is saved");
-        id
+    fn jobs_filter() -> Filter {
+        Filter {
+            characters: Characters::All,
+            place: Place::Everywhere,
+            sources: BTreeSet::from([Source::Jobs]),
+        }
     }
 
     fn main_only(source: Source) -> Filter {
@@ -332,6 +367,98 @@ mod tests {
             place: Place::Everywhere,
             sources: BTreeSet::from([Source::SellOrders, Source::BuyOrders]),
         }
+    }
+
+    fn target(type_id: u32, units: u64, follows: Option<i64>, build: bool) -> Target {
+        Target {
+            type_id,
+            units,
+            ignore_multiplier: false,
+            follows,
+            build,
+        }
+    }
+
+    fn add_stockpile(
+        env: &Env,
+        name: &str,
+        group: Option<&str>,
+        multiplier: u32,
+        targets: Vec<Target>,
+        filters: Vec<Filter>,
+        materials_at: Place,
+    ) -> i64 {
+        let id = store(env)
+            .create_stockpile(name, group)
+            .expect("the stockpile is made");
+        store(env)
+            .save_stockpile(&Stockpile {
+                id,
+                name: name.to_owned(),
+                group: group.map(str::to_owned),
+                multiplier,
+                targets,
+                includes: Vec::new(),
+                filters,
+                warn_under: DEFAULT_WARN_UNDER,
+                freight: None,
+                materials_at,
+            })
+            .expect("the stockpile is saved");
+        id
+    }
+
+    /// Kit with targets Tritanium 60 and Hobgoblin I 10, counting every character's assets in
+    /// Jita.
+    fn kit(env: &Env) -> i64 {
+        add_stockpile(
+            env,
+            "Kit",
+            None,
+            1,
+            vec![
+                target(TRITANIUM, 60, None, false),
+                target(HOBGOBLIN_I, 10, None, false),
+            ],
+            vec![filter()],
+            Place::Everywhere,
+        )
+    }
+
+    /// A hub named Amamake at Jita with 7 stock days, 14 sold a week and 5 listed of `type_id`.
+    fn hub_with_read(env: &Env, type_id: u32, read_at: i64) -> i64 {
+        let hub_id = store(env).add_hub("Amamake").expect("the hub is made");
+        let mut hub = store(env).hub(hub_id).expect("the hub reads");
+        hub.to_station = JITA_4_4;
+        hub.rate_mode = RateMode::Region;
+        hub.stock_days = 7;
+        store(env).save_hub(&hub).expect("the hub is saved");
+        store(env)
+            .record_orders(
+                MAIN,
+                NOW,
+                &[OrderRow {
+                    order_id: 1,
+                    type_id,
+                    location_id: JITA_4_4,
+                    is_buy: false,
+                    price: Money::from_ten_thousandths(50_000),
+                    volume_remain: 5,
+                }],
+            )
+            .expect("the orders are saved");
+        store(env)
+            .save_hub_read(&HubRead {
+                hub: u64::try_from(hub_id).expect("a positive hub id"),
+                type_id,
+                at: read_at,
+                listed_units: 5,
+                seller_count: 1,
+                your_7d_units: 0,
+                region_7d_units: 14,
+            })
+            .expect("the read is saved");
+        hub_id
     }
 
     /// A saved plan of `quantity` of `product`, taking Main's stock everywhere and reserving.
@@ -362,15 +489,13 @@ mod tests {
                 .collect(),
             places: Places::All,
         };
-        let mut store = store(env);
-        store
+        store(env)
             .set_plan_stock(id, &PlanStock::Characters(scope))
             .expect("the plan's stock is saved");
-        store.set_reserve(id, true).expect("the plan reserves");
+        store(env).set_reserve(id, true).expect("the plan reserves");
         id
     }
 
-    /// A job of `runs` of `product` at Jita, with the status the page reads.
     fn job(id: i64, product: u32, runs: u32, status: JobStatus) -> Job {
         Job {
             job_id: id,
@@ -390,7 +515,6 @@ mod tests {
         }
     }
 
-    /// One open order at Jita.
     fn order(id: i64, type_id: u32, buy: bool, remaining: u64) -> Order {
         Order {
             order_id: id,
@@ -410,7 +534,6 @@ mod tests {
         }
     }
 
-    /// Asks the market for the file and waits until the fake's file is held.
     fn fetch_market(harness: &mut Harness<'static, App>) {
         {
             let shared = harness.state_mut().shared_mut();
@@ -434,11 +557,11 @@ mod tests {
         panic!("the market file did not arrive");
     }
 
-    fn start(env: &Env) -> Harness<'static, App> {
-        start_with(env, Box::new(crate::offline::Offline))
-    }
-
-    fn start_with(env: &Env, market: Box<dyn BytesHttp + Send + Sync>) -> Harness<'static, App> {
+    fn start_with(
+        env: &Env,
+        market: Box<dyn BytesHttp + Send + Sync>,
+        size: egui::Vec2,
+    ) -> Harness<'static, App> {
         let config = AppConfig {
             data_dir: env.data.clone(),
             cache_dir: env.cache.clone(),
@@ -450,7 +573,7 @@ mod tests {
             market,
         };
         let mut harness = Harness::builder()
-            .with_size(vec2(1280.0, 800.0))
+            .with_size(size)
             .with_max_steps(crate::SETTLE_STEPS)
             .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
         harness
@@ -459,14 +582,18 @@ mod tests {
         harness
     }
 
-    /// Runs frames until the start-up read has arrived: the loading line is gone.
+    fn start(env: &Env) -> Harness<'static, App> {
+        start_with(env, Box::new(crate::offline::Offline), vec2(1280.0, 720.0))
+    }
+
     fn loaded(harness: &mut Harness<'_, App>) {
         until(harness, "the saved data", |h| {
             !shown(h, "Loading character data…")
+                && !shown(h, "Loading game data.")
+                && shown(h, "Groups")
         });
     }
 
-    /// The text a frame copied to the clipboard.
     fn copied_text(harness: &Harness<'_, App>) -> Option<String> {
         harness
             .output()
@@ -483,18 +610,28 @@ mod tests {
     }
 
     #[test]
-    fn the_rail_lists_stockpiles_and_the_page_shows_its_panels() {
+    fn the_page_shows_its_header_groups_and_contents() {
         let env = env();
         save_main(&env);
+        kit(&env);
         let mut harness = start(&env);
         loaded(&mut harness);
-        for panel in ["Stockpiles", "Contents"] {
-            assert!(shown(&harness, panel), "{panel} is shown");
+        for text in [
+            "Stockpiles",
+            "Updated just now",
+            "Import from jEve",
+            "Update",
+            "Groups",
+            "+ Stockpile",
+            "Contents",
+            "Kit",
+        ] {
+            assert!(shown(&harness, text), "{text} is shown");
         }
     }
 
     #[test]
-    fn kit_lists_as_short_and_its_contents_count_the_holdings() {
+    fn kit_counts_the_holdings_and_groups_show_the_full_percent() {
         let env = env();
         save_main(&env);
         kit(&env);
@@ -502,23 +639,13 @@ mod tests {
         loaded(&mut harness);
 
         assert!(shown(&harness, "Kit"));
-        assert!(shown(&harness, "2 short"));
-        click(&mut harness, "Kit");
-        assert!(shown(&harness, "CONTENTS  Kit"));
-        assert!(shown(&harness, "Full after my plans"));
-        assert!(!shown(
-            &harness,
-            "This stockpile has no filters, so it counts nothing. Edit it to add one."
-        ));
-        assert!(on_row(&harness, "Tritanium", &["60", "25", "35"]));
-        assert!(on_row(&harness, "Hobgoblin I", &["10", "7", "3"]));
-        assert!(shown(&harness, "Free"));
-        let help = hover(&mut harness, "Full after my plans");
-        assert!(
-            help.iter().any(|line| line
-                == "Short counts what is left after plans with Reserve take their part."),
-            "{help:?}"
-        );
+        assert!(shown(&harness, "41%"));
+        assert!(shown(&harness, "All 2"));
+        assert!(shown(&harness, "To buy 2"));
+        assert!(shown(&harness, "Low 1"));
+        assert!(on_row(&harness, "Tritanium", &["60", "25", "41%", "35"]));
+        assert!(on_row(&harness, "Hobgoblin I", &["10", "7", "70%", "3"]));
+        assert!(shown(&harness, "Items"));
     }
 
     #[test]
@@ -526,83 +653,157 @@ mod tests {
         let env = env();
         save_main(&env);
         kit(&env);
+        plan(&env, "Widget A", HOBGOBLIN_II, 8);
         let mut harness = start(&env);
         loaded(&mut harness);
-        click(&mut harness, "Kit");
-        click(&mut harness, "Full after my plans");
-        click(&mut harness, "Full right now");
-        assert!(!shown(&harness, "Free"), "Free leaves the table");
-        drop(harness);
 
+        // After plans: the plan holds all 25 Tritanium, so nothing counts yet.
+        assert!(shown(&harness, "Missing"));
+        click(&mut harness, "Edit");
+        assert!(shown(&harness, "Edit stockpile"));
+        click(&mut harness, "Reserved Left out");
+        click(&mut harness, "Counted");
+        click(&mut harness, "Save");
+        until(&mut harness, "the editor to close", |h| {
+            !shown(h, "Edit stockpile")
+        });
+        assert!(on_row(&harness, "Tritanium", &["60", "25", "41%", "35"]));
+
+        drop(harness);
         let mut again = start(&env);
         loaded(&mut again);
-        click(&mut again, "Kit");
-        assert!(shown(&again, "Full right now"));
-        assert!(!shown(&again, "Free"));
+        assert!(on_row(&again, "Tritanium", &["60", "25", "41%", "35"]));
     }
 
     #[test]
-    fn delete_refuses_a_stockpile_another_one_includes() {
-        let env = env();
-        save_main(&env);
-        let kit = kit(&env);
-        let weekly = store(&env)
-            .create_stockpile("Weekly", Some("Drones"))
-            .expect("Weekly is made");
-        let mut store = store(&env);
-        let record = store.stockpile(weekly).expect("readable").expect("Weekly");
-        store
-            .save_stockpile(&Stockpile {
-                includes: vec![Include {
-                    stockpile_id: kit,
-                    count: 1,
-                }],
-                ..record
-            })
-            .expect("Weekly is saved");
-
-        let mut harness = start(&env);
-        loaded(&mut harness);
-        click(&mut harness, "Kit");
-        click(&mut harness, "Delete");
-        assert!(shown(&harness, "Delete stockpile Kit?"));
-        harness
-            .get_all_by_label("Delete")
-            .last()
-            .expect("the dialog's Delete")
-            .click();
-        harness.run_steps(3);
-        assert!(shown(&harness, "Kit is included in: Weekly"));
-        assert!(shown(&harness, "Kit"));
-    }
-
-    #[test]
-    fn the_buy_window_copies_the_short_rows() {
+    fn the_claims_take_the_stock_and_the_footer_copies_the_multibuy() {
         let env = env();
         save_main(&env);
         kit(&env);
+        let a = plan(&env, "Widget A", HOBGOBLIN_II, 8);
+        let b = plan(&env, "Widget B", HOBGOBLIN_II, 1);
+        assert!(a > 0 && b > a);
+
+        let mut harness = start_with(&env, tritanium_only(), vec2(1280.0, 720.0));
+        loaded(&mut harness);
+        fetch_market(&mut harness);
+        click(&mut harness, "Kit");
+
+        assert!(on_row(
+            &harness,
+            "Tritanium",
+            &["60", "Missing", "0%", "60"]
+        ));
+        assert!(on_row(
+            &harness,
+            "Hobgoblin I",
+            &["10", "Missing", "0%", "10"]
+        ));
+        let receipt = hover(&mut harness, "60");
+        for line in [
+            "Tritanium",
+            "Target",
+            "60",
+            "In assets",
+            "25",
+            "Reserved",
+            "−25",
+            "Widget A",
+            "Short",
+        ] {
+            assert!(
+                receipt.iter().any(|text| text == line),
+                "{line}: {receipt:?}"
+            );
+        }
+        harness.get_by_label("Copy multibuy").click();
+        harness.step();
+        let copied = copied_text(&harness).expect("the multibuy text is copied");
+        assert!(copied.contains("Tritanium\t60"), "{copied:?}");
+        assert!(copied.contains("Hobgoblin I\t10"), "{copied:?}");
+        harness.step();
+        assert!(shown(&harness, "Copied 2 lines for multibuy."));
+    }
+
+    #[test]
+    fn the_have_count_adds_orders_and_only_the_unassigned_jobs() {
+        let env = env();
+        save_main_data(
+            &env,
+            NOW,
+            vec![
+                asset(1, TRITANIUM, JITA_4_4, 25),
+                asset(2, HOBGOBLIN_I, JITA_4_4, 7),
+            ],
+            vec![
+                order(1, HOBGOBLIN_I, false, 4),
+                order(2, TRITANIUM, true, 6),
+            ],
+            vec![
+                job(501, HOBGOBLIN_I, 1, JobStatus::Active),
+                job(503, HOBGOBLIN_I, 5, JobStatus::Ready),
+            ],
+        );
+        add_stockpile(
+            &env,
+            "Kit",
+            None,
+            1,
+            vec![
+                target(TRITANIUM, 60, None, false),
+                target(HOBGOBLIN_I, 10, None, false),
+            ],
+            vec![filter(), main_only(Source::Jobs)],
+            Place::Everywhere,
+        );
+        let a = plan(&env, "Widget A", HOBGOBLIN_II, 8);
+        let b = plan(&env, "Widget B", HOBGOBLIN_II, 1);
+        assert!(a > 0 && b > a);
+        store(&env)
+            .assign_job(501, b, NOW)
+            .expect("job 501 is assigned to B");
+        add_stockpile(
+            &env,
+            "Order pile",
+            None,
+            1,
+            vec![
+                target(HOBGOBLIN_I, 99, None, false),
+                target(TRITANIUM, 88, None, false),
+            ],
+            vec![orders_filter()],
+            Place::Everywhere,
+        );
+
         let mut harness = start(&env);
         loaded(&mut harness);
         click(&mut harness, "Kit");
-        click(&mut harness, "Buy what is short");
-        assert!(shown(&harness, "Buy what is short: Kit"));
-        assert!(shown(&harness, "Copy multibuy"));
-        assert_eq!(harness.get_all_by_label("Tritanium").count(), 2);
-        assert_eq!(
-            harness.get_all_by_label("Buy what is short: Kit").count(),
-            1
+        assert!(on_row(&harness, "Hobgoblin I", &["10", "5", "50%", "5"]));
+        let job_hover = hover(&mut harness, "5");
+        assert!(
+            job_hover.iter().any(|line| line == "In assets")
+                && job_hover.iter().any(|line| line == "In jobs"),
+            "{job_hover:?}"
         );
-        assert_eq!(harness.get_all_by_label("Copy multibuy").count(), 1);
-        harness.get_by_label("Copy multibuy").click_accesskit();
-        harness.step();
-        let first = copied_text(&harness);
-        harness.step();
-        assert!(shown(&harness, "Copied 2 lines for multibuy."));
-        let copied = first
-            .or_else(|| copied_text(&harness))
-            .expect("the multibuy text is copied");
-        assert!(copied.contains("Tritanium\t35"), "{copied:?}");
-        assert!(copied.contains("Hobgoblin I\t3"), "{copied:?}");
+        assert!(job_hover.iter().any(|line| line == "7"), "{job_hover:?}");
+
+        click(&mut harness, "Order pile");
+        harness.run_steps(4);
+        assert!(on_row(&harness, "Hobgoblin I", &["99", "4"]));
+        assert!(on_row(&harness, "Tritanium", &["88", "6"]));
+        let sell_hover = hover(&mut harness, "4");
+        assert!(
+            sell_hover.iter().any(|line| line == "In sell orders")
+                && sell_hover.iter().any(|line| line == "4"),
+            "{sell_hover:?}"
+        );
+        harness.hover_at(egui::pos2(10.0, 10.0));
+        harness.run_steps(2);
+        let buy_hover = hover(&mut harness, "6");
+        assert!(
+            buy_hover.iter().any(|line| line == "In buy orders"),
+            "{buy_hover:?}"
+        );
     }
 
     #[test]
@@ -637,11 +838,9 @@ mod tests {
             harness.state_mut().shared_mut()
         ));
         harness.run_steps(3);
-        assert!(shown(&harness, "Drones"));
-        assert!(shown(&harness, "Kit (2)"));
-        assert!(shown(&harness, "No group"));
-        assert!(shown(&harness, "Weekly"));
-        assert!(shown(&harness, "Half"));
+        for name in ["Drones", "Kit (2)", "No group", "Weekly", "Half"] {
+            assert!(shown(&harness, name), "{name} is shown");
+        }
         let mut store = store(&env);
         let weekly = store
             .stockpiles()
@@ -654,131 +853,448 @@ mod tests {
         snapshot(&mut harness, "stockpiles_import");
     }
 
+    fn following_stockpile(env: &Env) -> i64 {
+        let hub_id = hub_with_read(env, TRITANIUM, NOW - 240);
+        add_stockpile(
+            env,
+            "Amamake builds",
+            Some("Amamake"),
+            1,
+            vec![target(TRITANIUM, 1, Some(hub_id), false)],
+            vec![jobs_filter()],
+            Place::Everywhere,
+        )
+    }
+
     #[test]
-    fn the_claims_price_the_short_rows_and_the_buy_list() {
+    fn a_followed_row_shows_its_shortfall_and_its_receipt() {
         let env = env();
-        save_main(&env);
-        kit(&env);
-        let a = plan(&env, "Widget A", HOBGOBLIN_II, 8);
-        let b = plan(&env, "Widget B", HOBGOBLIN_II, 1);
-        assert!(a > 0 && b > a);
-
-        let mut harness = start_with(&env, Box::new(Forge));
+        save_main_data(&env, NOW - 240, Vec::new(), Vec::new(), Vec::new());
+        following_stockpile(&env);
+        let mut harness = start(&env);
         loaded(&mut harness);
-        fetch_market(&mut harness);
-        click(&mut harness, "Kit");
 
+        assert!(shown(&harness, "Amamake builds"));
+        assert!(shown(&harness, "Amamake"));
+        assert!(shown(&harness, "All 1"));
+        assert!(shown(&harness, "Short 1"));
+        assert!(shown(&harness, "Low 1"));
         assert!(on_row(
             &harness,
             "Tritanium",
-            &["60", "25", "25 · Widget A", "60", "300.00", "short"]
+            &["Amamake", "9", "–", "0%", "9"]
         ));
-        assert!(on_row(
-            &harness,
-            "Hobgoblin I",
-            &["10", "7", "7 · Widget A", "10", "—", "short"]
-        ));
-        assert!(shown(
-            &harness,
-            "Short value 300.00 (incomplete: 1 without price)"
-        ));
-
-        click(&mut harness, "Buy what is short");
-        assert!(shown(&harness, "Buy what is short: Kit"));
-        assert!(on_row(&harness, "Tritanium", &["60", "300.00"]));
-        assert!(on_row(&harness, "Hobgoblin I", &["10", "—"]));
-        harness.get_by_label("Copy multibuy").click_accesskit();
-        harness.step();
-        let first = copied_text(&harness);
-        harness.step();
-        let copied = first
-            .or_else(|| copied_text(&harness))
-            .expect("the multibuy text is copied");
-        assert_eq!(copied, "Hobgoblin I\t10\nTritanium\t60");
+        let receipt = hover(&mut harness, "9");
+        for line in [
+            "Tritanium",
+            "Target",
+            "Sold/day at Amamake",
+            "2.0",
+            "Stock",
+            "7 days",
+            "Wanted",
+            "14",
+            "Listed",
+            "−5",
+            "9",
+            "In jobs",
+            "0",
+            "Short",
+            "Amamake hub, 4 min ago",
+        ] {
+            assert!(
+                receipt.iter().any(|text| text == line),
+                "{line}: {receipt:?}"
+            );
+        }
     }
 
     #[test]
-    fn the_have_column_adds_orders_and_only_the_unassigned_jobs() {
+    fn a_ticked_row_opens_to_its_materials_and_the_footer_holds_them() {
         let env = env();
-        save_main_with(
+        save_main_data(&env, NOW, Vec::new(), Vec::new(), Vec::new());
+        add_stockpile(
             &env,
-            vec![
-                order(1, HOBGOBLIN_I, false, 4),
-                order(2, TRITANIUM, true, 6),
-            ],
-            vec![
-                job(501, HOBGOBLIN_I, 1, JobStatus::Active),
-                job(503, HOBGOBLIN_I, 5, JobStatus::Ready),
-            ],
-        );
-        kit_with_filters(&env, vec![filter(), main_only(Source::Jobs)]);
-        let a = plan(&env, "Widget A", HOBGOBLIN_II, 8);
-        let b = plan(&env, "Widget B", HOBGOBLIN_II, 1);
-        assert!(a > 0 && b > a);
-        store(&env)
-            .assign_job(501, b, NOW)
-            .expect("job 501 is assigned to B");
-        let orders = stockpile(
-            &env,
-            "Order pile",
+            "Kit",
             None,
-            &[(HOBGOBLIN_I, 99), (TRITANIUM, 88)],
-            vec![orders_filter()],
+            1,
+            vec![target(RIFTER, 1, None, true)],
+            vec![jobs_filter()],
+            Place::Everywhere,
         );
-        assert!(orders > 0);
-
         let mut harness = start(&env);
         loaded(&mut harness);
-        click(&mut harness, "Kit");
-        assert!(on_row(&harness, "Hobgoblin I", &["12", "7 · Widget A"]));
-        let job_hover = hover(&mut harness, "12");
-        assert!(
-            job_hover
-                .iter()
-                .any(|line| line == "Assets 7 · Sell orders 0 · Buy orders 0 · Jobs 5"),
-            "{job_hover:?}"
-        );
 
-        click(&mut harness, "Order pile");
-        assert!(on_row(&harness, "Hobgoblin I", &["99", "4"]));
-        assert!(on_row(&harness, "Tritanium", &["88", "6"]));
-        let sell_hover = hover(&mut harness, "4");
-        assert!(
-            sell_hover
-                .iter()
-                .any(|line| line == "Assets 0 · Sell orders 4 · Buy orders 0 · Jobs 0"),
-            "{sell_hover:?}"
-        );
-        let buy_hover = hover(&mut harness, "6");
-        assert!(
-            buy_hover
-                .iter()
-                .any(|line| line == "Assets 0 · Sell orders 0 · Buy orders 6 · Jobs 0"),
-            "{buy_hover:?}"
-        );
+        assert!(!shown(&harness, "Pyerite"));
+        assert!(shown(&harness, "Build"));
+        assert!(shown(&harness, "To buy"));
+        click(&mut harness, "Rifter");
+        for name in ["Tritanium", "Pyerite", "Mexallon", "Isogen"] {
+            assert!(shown(&harness, name), "{name} is shown");
+        }
+        harness.get_by_label("Copy multibuy").click();
+        harness.step();
+        let copied = copied_text(&harness).expect("the multibuy text is copied");
+        for line in [
+            "Tritanium\t32000",
+            "Pyerite\t6000",
+            "Mexallon\t2500",
+            "Isogen\t500",
+        ] {
+            assert!(copied.contains(line), "{copied:?}");
+        }
+        harness.step();
+        assert!(shown(&harness, "Copied 4 lines for multibuy."));
     }
 
     #[test]
-    fn the_after_plans_snapshot_is_taken() {
+    fn the_page_does_not_load_again_while_nothing_changes() {
         let env = env();
         save_main(&env);
         kit(&env);
         let mut harness = start(&env);
         loaded(&mut harness);
-        click(&mut harness, "Kit");
-        snapshot(&mut harness, "stockpiles_after_plans");
+        harness.run_steps(4);
+        crate::ui::wait_for_worker(harness.state_mut().shared_mut());
+        harness.run_steps(4);
+        let loads = harness.state().stockpiles_loads();
+        for _ in 0..6 {
+            harness.run_steps(2);
+        }
+        assert_eq!(harness.state().stockpiles_loads(), loads);
     }
 
     #[test]
-    fn the_right_now_snapshot_is_taken() {
+    fn build_what_is_short_plans_the_ticked_row_and_links_the_stockpile() {
+        let env = env();
+        save_main(&env);
+        let stockpile_id = add_stockpile(
+            &env,
+            "Kit",
+            None,
+            1,
+            vec![
+                target(HOBGOBLIN_II, 1, None, true),
+                target(TRITANIUM, 60, None, false),
+            ],
+            vec![place_filter(HOME_FORT)],
+            Place::Location(JITA_4_4),
+        );
+        let mut harness = start(&env);
+        loaded(&mut harness);
+        click(&mut harness, "Build what is short");
+        let mut db = store(&env);
+        let plans = db.plans().expect("the plans list");
+        assert_eq!(plans.len(), 1);
+        let plan_id = plans.first().expect("one plan").id;
+        assert_eq!(
+            db.plan_products(plan_id).expect("the products read"),
+            vec![mop_core::plan::PlanProduct {
+                type_id: HOBGOBLIN_II,
+                quantity: 1
+            }]
+        );
+        let record = db
+            .plan(plan_id)
+            .expect("the plan reads")
+            .expect("the plan exists");
+        assert_eq!(
+            record.build,
+            BTreeSet::from([PARTICLE_ACCELERATOR]),
+            "a new plan starts with the construction parts ticked"
+        );
+        assert_eq!(
+            db.stockpile_plans().expect("the links read"),
+            BTreeMap::from([(plan_id, stockpile_id)])
+        );
+        assert_eq!(
+            db.plan_stock(plan_id).expect("the stock reads"),
+            PlanStock::Characters(StockScope {
+                characters: BTreeSet::from([i64::try_from(MAIN).expect("an id that fits")]),
+                places: Places::Only(BTreeSet::from([JITA_4_4])),
+            })
+        );
+        assert_eq!(db.reserving_plans().expect("the plans read"), vec![plan_id]);
+
+        // The click opened the plan on Build; come back and press it again.
+        harness
+            .state_mut()
+            .show_page(eve_means_of_profit::rail::Page::Stockpiles);
+        loaded(&mut harness);
+        click(&mut harness, "Build what is short");
+        let mut store = store(&env);
+        assert_eq!(store.plans().expect("the plans list").len(), 1);
+        assert_eq!(
+            store.stockpile_plans().expect("the links read"),
+            BTreeMap::from([(plan_id, stockpile_id)])
+        );
+    }
+
+    #[test]
+    fn the_groups_fold_and_the_typed_columns_sort_by_full_lowest_first() {
         let env = env();
         save_main(&env);
         kit(&env);
         let mut harness = start(&env);
         loaded(&mut harness);
-        click(&mut harness, "Kit");
-        click(&mut harness, "Full after my plans");
-        click(&mut harness, "Full right now");
-        snapshot(&mut harness, "stockpiles_right_now");
+        let rows = harness.query_all_by_label("Kit").count();
+        assert!(rows >= 2, "the list row and the setup card name");
+        click(&mut harness, "No group");
+        assert_eq!(harness.query_all_by_label("Kit").count(), rows - 1);
+        click(&mut harness, "No group");
+        assert_eq!(harness.query_all_by_label("Kit").count(), rows);
+        assert!(top(&harness, "Tritanium") < top(&harness, "Hobgoblin I"));
+    }
+
+    /// Adds the other stockpiles the approved pictures show around the picked one.
+    fn other_stockpiles(env: &Env, picked: &str) {
+        let place = place_filter(HOME_FORT);
+        let entries: Vec<(&str, Option<&str>, u32, u32, u64)> = vec![
+            ("Amamake builds", Some("Amamake"), 1, TRITANIUM, 1),
+            ("Muninn fleet", Some("Amamake"), 10, PYERITE, 5),
+            ("Stabber fleet", Some("Amamake"), 5, MEXALLON, 6),
+            ("Keepstar fuel", Some("Amamake"), 1, ISOGEN, 7),
+            ("Hauling reserve", Some("Jita"), 1, NOCXIUM, 35_000),
+            ("Skill injectors", Some("Jita"), 1, MORPHITE, 100),
+            ("Boosters", None, 1, HOBGOBLIN_I, 26),
+        ];
+        for (name, group, multiplier, type_id, units) in entries {
+            if name == picked {
+                continue;
+            }
+            if store(env)
+                .stockpiles()
+                .expect("the stockpiles")
+                .iter()
+                .any(|stockpile| stockpile.name == name)
+            {
+                continue;
+            }
+            add_stockpile(
+                env,
+                name,
+                group,
+                multiplier,
+                vec![target(type_id, units, None, false)],
+                vec![place.clone()],
+                Place::Everywhere,
+            );
+        }
+    }
+
+    /// Main's assets for the picture pages, all at Amamake Keepstar.
+    fn picture_assets(typed: bool) -> Vec<Asset> {
+        if typed {
+            vec![
+                asset(1, PYERITE, HOME_FORT, 3),
+                asset(2, MEXALLON, HOME_FORT, 6),
+                asset(3, ISOGEN, HOME_FORT, 7),
+                asset(4, NOCXIUM, HOME_FORT, 14_000),
+                asset(5, MORPHITE, HOME_FORT, 41),
+                asset(6, FULLERIDES, HOME_FORT, 12_000),
+                asset(7, HYPER, HOME_FORT, 20),
+                asset(8, RAM, HOME_FORT, 850),
+                asset(9, HOBGOBLIN_I, HOME_FORT, 26),
+                asset(10, HOBGOBLIN_II, HOME_FORT, 10),
+            ]
+        } else {
+            vec![
+                asset(1, TRITANIUM, HOME_FORT, 25),
+                asset(2, HOBGOBLIN_I, HOME_FORT, 7),
+                asset(3, MORPHITE, HOME_FORT, 100),
+                asset(4, FULLERIDES, HOME_FORT, 80),
+                asset(5, HYPER, HOME_FORT, 50),
+                asset(6, RAM, HOME_FORT, 40),
+                asset(7, PYERITE, HOME_FORT, 3),
+                asset(8, MEXALLON, HOME_FORT, 6),
+                asset(9, ISOGEN, HOME_FORT, 7),
+                asset(10, NOCXIUM, HOME_FORT, 14_000),
+            ]
+        }
+    }
+
+    fn follow_picture_env() -> Env {
+        let env = env();
+        save_main_data(
+            &env,
+            NOW - 240,
+            picture_assets(false),
+            Vec::new(),
+            Vec::new(),
+        );
+        let hub_id = hub_with_read(&env, RIFTER, NOW - 240);
+        add_stockpile(
+            &env,
+            "Amamake builds",
+            Some("Amamake"),
+            1,
+            vec![
+                target(RIFTER, 1, Some(hub_id), true),
+                target(HOBGOBLIN_II, 10, None, true),
+                target(MORPHITE, 50, None, false),
+            ],
+            vec![jobs_filter()],
+            Place::Everywhere,
+        );
+        other_stockpiles(&env, "Amamake builds");
+        env
+    }
+
+    fn typed_picture_env() -> Env {
+        let env = env();
+        save_main_data(
+            &env,
+            NOW - 240,
+            picture_assets(true),
+            Vec::new(),
+            Vec::new(),
+        );
+        add_stockpile(
+            &env,
+            "Muninn fleet",
+            Some("Amamake"),
+            10,
+            vec![
+                target(TRITANIUM, 1_000, None, false),
+                target(PYERITE, 1, None, false),
+                target(MEXALLON, 1, None, false),
+                target(ISOGEN, 1, None, false),
+                target(NOCXIUM, 2_000, None, false),
+                target(MORPHITE, 5, None, false),
+                target(FULLERIDES, 1_000, None, false),
+                target(HYPER, 2, None, false),
+                target(RAM, 80, None, false),
+                target(HOBGOBLIN_I, 2, None, false),
+                target(HOBGOBLIN_II, 1, None, false),
+            ],
+            vec![place_filter(HOME_FORT)],
+            Place::Everywhere,
+        );
+        other_stockpiles(&env, "Muninn fleet");
+        env
+    }
+
+    #[test]
+    fn stockpiles_follow_open_picture() {
+        let env = follow_picture_env();
+        let mut harness = start_with(&env, all_prices(), vec2(1280.0, 720.0));
+        loaded(&mut harness);
+        fetch_market(&mut harness);
+        click(&mut harness, "Rifter");
+        assert!(shown(&harness, "Pyerite"));
+        snapshot(&mut harness, "stockpiles_follow_open");
+    }
+
+    #[test]
+    fn stockpiles_typed_picture() {
+        let env = typed_picture_env();
+        let mut harness = start_with(&env, all_prices(), vec2(1280.0, 720.0));
+        loaded(&mut harness);
+        fetch_market(&mut harness);
+        click(&mut harness, "Muninn fleet");
+        harness.run_steps(4);
+        assert!(shown(&harness, "All 11"));
+        assert!(shown(&harness, "To buy 6"));
+        assert!(shown(&harness, "Low 2"));
+        assert!(shown(&harness, "Forge sell 5%"));
+        assert!(top(&harness, "Tritanium") < top(&harness, "Pyerite"));
+        snapshot(&mut harness, "stockpiles_typed");
+    }
+
+    #[test]
+    fn stockpiles_target_hover_picture() {
+        let env = env();
+        save_main_data(&env, NOW - 240, Vec::new(), Vec::new(), Vec::new());
+        let hub_id = hub_with_read(&env, RIFTER, NOW - 240);
+        add_stockpile(
+            &env,
+            "Amamake builds",
+            Some("Amamake"),
+            1,
+            vec![target(RIFTER, 1, Some(hub_id), true)],
+            vec![jobs_filter()],
+            Place::Everywhere,
+        );
+        other_stockpiles(&env, "Amamake builds");
+        let mut harness = start_with(&env, all_prices(), vec2(1280.0, 720.0));
+        loaded(&mut harness);
+        fetch_market(&mut harness);
+        crate::ui::no_images(&mut harness);
+        // Prices that arrive late are marked in the table until it is sorted again.
+        eve_means_of_profit::table::resort_all(&harness.ctx);
+        harness.run_steps(2);
+        let receipt = hover(&mut harness, "9");
+        assert!(
+            receipt.iter().any(|line| line == "Sold/day at Amamake"),
+            "{receipt:?}"
+        );
+        picture(&mut harness, "stockpiles_target_hover");
+    }
+
+    #[test]
+    fn a_hub_picked_in_the_editor_shows_its_shortfall_before_saving() {
+        let env = env();
+        save_main_data(&env, NOW - 240, Vec::new(), Vec::new(), Vec::new());
+        hub_with_read(&env, TRITANIUM, NOW - 240);
+        add_stockpile(
+            &env,
+            "Kit",
+            None,
+            1,
+            vec![target(TRITANIUM, 60, None, false)],
+            vec![jobs_filter()],
+            Place::Everywhere,
+        );
+        let mut harness = start(&env);
+        loaded(&mut harness);
+        click(&mut harness, "Edit");
+        assert!(!shown(&harness, "9"));
+        click(&mut harness, "Target Tritanium Typed");
+        click(&mut harness, "Amamake");
+        harness.run_steps(2);
+        assert!(shown(&harness, "9"), "14 wanted, 5 listed");
+    }
+
+    #[test]
+    fn an_opened_row_stays_open_when_the_page_loads_again() {
+        let env = follow_picture_env();
+        let mut harness = start_with(&env, all_prices(), vec2(1280.0, 720.0));
+        loaded(&mut harness);
+        click(&mut harness, "Rifter");
+        assert!(harness.query_by_label("Pyerite").is_some());
+        let loads = harness.state().stockpiles_loads();
+        add_stockpile(
+            &env,
+            "Spare",
+            None,
+            1,
+            Vec::new(),
+            Vec::new(),
+            Place::Everywhere,
+        );
+        harness.run_steps(4);
+        assert!(harness.state().stockpiles_loads() > loads);
+        assert!(harness.query_by_label("Pyerite").is_some());
+    }
+
+    #[test]
+    fn stockpiles_zoomed_picture() {
+        let env = follow_picture_env();
+        let mut harness = start_with(&env, all_prices(), vec2(840.0, 509.0));
+        loaded(&mut harness);
+        fetch_market(&mut harness);
+        click(&mut harness, "Rifter");
+        for label in ["Update", "Copy multibuy"] {
+            let rect = harness.get_by_label(label).rect();
+            assert!(rect.right() <= 840.0, "{label} {rect:?}");
+        }
+        for label in ["Volume", "Not counted"] {
+            let rect = harness.get_by_label(label).rect();
+            assert!(
+                rect.right() <= 792.0 && rect.bottom() <= 509.0,
+                "{label} {rect:?}"
+            );
+        }
+        snapshot(&mut harness, "stockpiles_zoomed");
     }
 }
