@@ -511,6 +511,7 @@ fn table(
         .no_arrows()
         .fill()
         .fit_rows(lines.len())
+        .snug()
         .show_with(ui, style, density, &rows, None, &mut draw);
     click
 }

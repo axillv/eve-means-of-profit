@@ -565,6 +565,7 @@ fn table(ui: &mut Ui, cx: &Shared) {
         .no_arrows()
         .fill()
         .fit_rows(20)
+        .snug()
         .show_with(ui, &style, density, &rows, None, &mut draw);
     if left_out > 0 {
         let word = if left_out == 1 {
