@@ -301,6 +301,19 @@ pub fn refresh_all(cx: &mut Shared, ctx: &Context, explicit: bool) {
     cx.market.refresh(&cx.worker, now, explicit);
 }
 
+/// Opens the Permissions window, reading the saved ticks once. A failed read becomes an error
+/// notice and leaves the window closed.
+pub fn open_permissions(cx: &mut Shared, ctx: &Context) {
+    let held = handle(ctx);
+    let mut inner = lock(&held.0);
+    match crate::permissions::load(&cx.store) {
+        Ok(ticked) => inner.permissions = Some(permissions::Dialog::new(ticked)),
+        Err(_) => cx
+            .notices
+            .push(Notice::error("Permissions failed to load.")),
+    }
+}
+
 /// Draws the body of one panel of this page.
 pub fn show(_page: &mut CharactersPage, panel: CharactersPanel, ui: &mut Ui, cx: &mut Shared) {
     if !cx.session.loaded() {

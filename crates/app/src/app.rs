@@ -20,6 +20,7 @@ pub mod kit;
 pub mod markets;
 pub mod net_worth;
 pub mod orders;
+pub mod permission_line;
 pub mod permissions;
 pub mod rail;
 pub mod selection;
@@ -1697,6 +1698,10 @@ impl App {
     fn pages(&mut self, ui: &mut Ui) {
         let style = self.shared.style;
         self.rail(ui, &style);
+        if permission_line::show(ui, &self.shared, self.page) {
+            characters::open_permissions(&mut self.shared, ui.ctx());
+            self.go_to(Page::Characters);
+        }
         let frame = page_frame(&style);
         let panel = egui::CentralPanel::default().frame(frame);
         panel.show(ui, |ui| match self.page {
