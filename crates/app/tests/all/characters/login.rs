@@ -355,6 +355,42 @@ fn a_save_the_store_refuses_keeps_the_window_open_with_an_error() {
     assert_eq!(found.map(|notice| notice.level), Some(Level::Error));
 }
 
+/// Presses the first `Remove…` button through its accesskit action: the row's action buttons
+/// sit past the right edge of the window once the Short name column is drawn, and the action
+/// clicks a button that is scrolled out of view.
+fn press_remove(harness: &mut Harness<'_, App>) {
+    harness
+        .get_all_by_label("Remove…")
+        .next()
+        .expect("a Remove… button")
+        .click_accesskit();
+}
+
+#[test]
+fn remove_asks_first_and_forgets_only_that_character() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    press_remove(&mut harness);
+    frames(&mut harness);
+    let ask = "Remove Alt? Its saved data is deleted. Net worth history is kept.";
+    assert!(shown(&harness, ask));
+    harness.get_by_label("Keep").click();
+    frames(&mut harness);
+    assert!(!shown(&harness, ask));
+    assert!(eve.log(|log| log.removed.is_empty()));
+    assert!(shown(&harness, "Alt"));
+
+    press_remove(&mut harness);
+    frames(&mut harness);
+    harness.get_by_label("Remove").click();
+    until(&mut harness, "Alt's row to go", |h| !shown(h, "Alt"));
+    assert_eq!(eve.log(|log| log.removed.clone()), vec![ALT]);
+    let session = &harness.state_mut().shared_mut().session;
+    assert!(session.character_data(MAIN).is_some());
+    assert_eq!(session.characters().len(), 1);
+}
+
 #[test]
 fn the_keychain_warning_is_a_notice_once_and_stays_above_the_table() {
     let env = env();
