@@ -815,3 +815,17 @@ fn both_ways_to_sell_picture_compares_them_on_hover() {
     }
     crate::ui::picture(&mut harness, "markets-sell-ways");
 }
+
+/// A 1470x891 screen at 175% interface size has 840x509 points: the chips and the filters take a
+/// second line instead of running off the page.
+#[test]
+fn a_zoomed_screen_keeps_every_control_on_the_page() {
+    let (_env, mut harness) = market_harness();
+    harness.set_size(vec2(840.0, 509.0));
+    harness.run_steps(4);
+    for label in ["Hub settings", "Update", "Flagged 0", "Copy multibuy"] {
+        let rect = harness.get_by_label(label).rect();
+        assert!(rect.right() <= 840.0, "{label} {rect:?}");
+    }
+    crate::ui::picture(&mut harness, "markets-zoomed");
+}

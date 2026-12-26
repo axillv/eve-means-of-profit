@@ -403,9 +403,28 @@ fn route_and_services(
     (Some(route_id), services)
 }
 
+/// The narrowest the window's body may be and still hold two columns.
+const TWO_COLUMNS_WIDTH: f32 = 880.0;
+
 fn draw_cards(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor, shown: &[footer::Shown]) {
     let style = cx.style;
     ui.spacing_mut().item_spacing.x = space::M;
+    // Two columns need the whole dialog; a narrower one shows the cards under each other.
+    if ui.available_width() < TWO_COLUMNS_WIDTH {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.vertical(|ui| {
+            hub_card(ui, cx, ed);
+            ui.add_space(space::M);
+            buying_card(ui, &style, ed);
+            ui.add_space(space::M);
+            selling_card(ui, &style, ed);
+            ui.add_space(space::M);
+            freight_card(ui, cx, ed, shown);
+            ui.add_space(space::M);
+            limits_card(ui, &style, ed);
+        });
+        return;
+    }
     ui.columns(2, |columns| {
         let [left, right] = columns else {
             return;
@@ -2612,6 +2631,28 @@ mod tests {
         for rect in [delete, cancel, save] {
             assert!(rect.bottom() <= 720.0, "{rect:?}");
         }
+    }
+
+    /// A 1470x891 screen at 175% interface size has 840x509 points.
+    #[test]
+    fn on_a_zoomed_screen_the_window_fits_and_stacks_its_cards() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let mut hub = full_hub();
+        hub.id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let harness = start_at(shared, settings, vec2(840.0, 509.0));
+        let window = window_rect(&harness);
+        let screen = harness.ctx.content_rect();
+        assert!(screen.contains_rect(window), "{window:?} in {screen:?}");
+        for label in ["Hub", "Delete hub", "Cancel", "Save"] {
+            let rect = harness.get_by_label(label).rect();
+            assert!(window.contains_rect(rect), "{label} {rect:?}");
+        }
+        let hub_title = harness.get_by_label("Hub").rect();
+        let freight = harness.get_by_label("Freight").rect();
+        assert!(hub_title.bottom() < freight.top(), "one column");
     }
 
     fn freight_card_with_all_rows() -> RateCard {

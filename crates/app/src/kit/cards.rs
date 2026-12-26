@@ -49,6 +49,10 @@ pub fn table_card<R>(
     // The rows and the line are exact: none of them takes the layout's item spacing.
     let spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing.y = 0.0;
+    // How wide the right content was in the last frame; it is only known once drawn.
+    let width_id = ui.id().with("table card right width");
+    let right_width: f32 = ui.data(|data| data.get_temp(width_id)).unwrap_or(0.0);
+    let mut drawn_width = right_width;
     let result = super::sheet_frame(style)
         .show(ui, |ui| {
             ui.vertical(|ui| {
@@ -56,7 +60,7 @@ pub fn table_card<R>(
                     vec2(ui.available_width(), height::CARD_HEADER),
                     Sense::hover(),
                 );
-                {
+                let below = {
                     let mut row = ui.new_child(
                         UiBuilder::new()
                             .max_rect(rect.shrink2(vec2(space::L, 0.0)))
@@ -64,9 +68,39 @@ pub fn table_card<R>(
                     );
                     row.spacing_mut().item_spacing.x = space::S;
                     left(&mut row);
-                    row.with_layout(Layout::right_to_left(Align::Center), |ui| right(ui));
-                }
+                    let free = rect.right() - space::L - row.min_rect().right() - space::S;
+                    if right_width <= free {
+                        drawn_width = row
+                            .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                right(ui);
+                                ui.min_rect().width()
+                            })
+                            .inner;
+                        None
+                    } else {
+                        Some(right)
+                    }
+                };
                 line(ui, style);
+                // Without room beside the left content, the right content takes a row of its own.
+                if let Some(right) = below {
+                    let (rect, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), height::CARD_HEADER),
+                        Sense::hover(),
+                    );
+                    let mut row = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(rect.shrink2(vec2(space::L, 0.0)))
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    right(&mut row);
+                    drawn_width = row.min_rect().width();
+                    line(ui, style);
+                }
+                if (drawn_width - right_width).abs() > 0.5 {
+                    ui.data_mut(|data| data.insert_temp(width_id, drawn_width));
+                    ui.ctx().request_repaint();
+                }
                 body(ui)
             })
             .inner
@@ -149,8 +183,9 @@ pub fn setup_card(
                     });
                 }
                 ui.add_space(space::M);
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = space::S;
+                // Chips that do not fit in one line go on in the next.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(space::S, space::S);
                     chips(ui);
                 });
             });
@@ -473,7 +508,9 @@ pub fn dialog(
                 }),
         )
         .show(ctx, |ui| {
-            ui.set_width(DIALOG_WIDTH - 2.0 * BORDER);
+            // On a small or zoomed window the dialog is as wide as the screen allows.
+            let width = DIALOG_WIDTH.min(screen.width() - 2.0 * space::M);
+            ui.set_width(width - 2.0 * BORDER);
             ui.spacing_mut().item_spacing.y = 0.0;
             let (rect, _) = ui.allocate_exact_size(
                 vec2(ui.available_width(), height::CARD_HEADER),
