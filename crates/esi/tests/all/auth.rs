@@ -1082,15 +1082,23 @@ mod tests {
             panic!("begin_login should be refused");
         };
         assert!(
-            matches!(&error, EsiError::BadFile { path, reason } if path == &file && reason.contains("newer")),
+            matches!(&error, EsiError::ListRefused { path, reason } if path == &file && reason.contains("newer")),
             "{error:?}"
         );
         let error = auth
             .finish_login(&start(), "code", NOW)
             .expect_err("refused");
         assert!(
-            matches!(&error, EsiError::BadFile { path, reason } if path == &file && reason.contains("newer")),
+            matches!(&error, EsiError::ListRefused { path, reason } if path == &file && reason.contains("newer")),
             "{error:?}"
+        );
+        // The bottom line cuts long messages, so the reason must come before the path.
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "your character list was made by a newer version of the app. Update the app first. File: {}",
+                file.display()
+            )
         );
         assert_eq!(fake.call_count(), 0);
         assert_eq!(store.holds(CHARACTER).as_deref(), Some("R0"));
@@ -1098,11 +1106,11 @@ mod tests {
 
         let mut list = CharacterList::open(dir.path()).expect("open");
         let error = list.upsert(sample_character()).expect_err("refused");
-        assert!(matches!(error, EsiError::BadFile { .. }));
+        assert!(matches!(error, EsiError::ListRefused { .. }));
         let error = list.set_login(CHARACTER, Login::Ok).expect_err("refused");
-        assert!(matches!(error, EsiError::BadFile { .. }));
+        assert!(matches!(error, EsiError::ListRefused { .. }));
         let error = list.remove(CHARACTER).expect_err("refused");
-        assert!(matches!(error, EsiError::BadFile { .. }));
+        assert!(matches!(error, EsiError::ListRefused { .. }));
         assert_eq!(fs::read(&file).expect("file"), bytes);
     }
 
@@ -1129,24 +1137,24 @@ mod tests {
             panic!("begin_login should be refused");
         };
         assert!(
-            matches!(&error, EsiError::BadFile { path, reason } if path == &file && reason.starts_with("the list could not be read and was left unchanged: ")),
+            matches!(&error, EsiError::ListRefused { path, reason } if path == &file && reason.starts_with("your character list could not be read. ")),
             "{error:?}"
         );
         let error = auth
             .finish_login(&start(), "code", NOW)
             .expect_err("refused");
-        assert!(matches!(&error, EsiError::BadFile { path, .. } if path == &file));
+        assert!(matches!(&error, EsiError::ListRefused { path, .. } if path == &file));
         assert_eq!(fake.call_count(), 0);
         assert_eq!(store.holds(CHARACTER).as_deref(), Some("R0"));
         assert!(file.is_dir());
 
         let mut list = CharacterList::open(dir.path()).expect("open");
         let error = list.upsert(sample_character()).expect_err("refused");
-        assert!(matches!(error, EsiError::BadFile { .. }));
+        assert!(matches!(error, EsiError::ListRefused { .. }));
         let error = list.set_login(CHARACTER, Login::Ok).expect_err("refused");
-        assert!(matches!(error, EsiError::BadFile { .. }));
+        assert!(matches!(error, EsiError::ListRefused { .. }));
         let error = list.remove(CHARACTER).expect_err("refused");
-        assert!(matches!(error, EsiError::BadFile { .. }));
+        assert!(matches!(error, EsiError::ListRefused { .. }));
         assert!(file.is_dir());
     }
 
@@ -1174,7 +1182,7 @@ mod tests {
         assert!(!dir.path().join("characters.damaged.json").exists());
         let error = list.upsert(sample_character()).expect_err("refused");
         assert!(
-            matches!(&error, EsiError::BadFile { reason, .. } if reason.starts_with("the list is damaged and could not be set aside: ")),
+            matches!(&error, EsiError::ListRefused { reason, .. } if reason.starts_with("your character list is damaged and could not be set aside. ")),
             "{error:?}"
         );
         assert_eq!(fs::read(&file).expect("file"), bytes);

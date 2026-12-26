@@ -128,18 +128,22 @@ impl CharacterList {
     pub(crate) fn write_refusal(&self) -> Option<EsiError> {
         match &self.problem {
             None | Some(ListProblem::SetAside { .. }) => None,
-            Some(ListProblem::Newer { path }) => Some(EsiError::BadFile {
+            Some(ListProblem::Newer { path }) => Some(EsiError::ListRefused {
                 path: path.clone(),
-                reason: "the list was made by a newer version of the app and was left unchanged"
+                reason: "your character list was made by a newer version of the app. Update the app first."
                     .to_owned(),
             }),
-            Some(ListProblem::Unreadable { path, reason }) => Some(EsiError::BadFile {
+            Some(ListProblem::Unreadable { path, reason }) => Some(EsiError::ListRefused {
                 path: path.clone(),
-                reason: format!("the list could not be read and was left unchanged: {reason}"),
+                reason: format!(
+                    "your character list could not be read. Check that you can open it, then restart the app ({reason})."
+                ),
             }),
-            Some(ListProblem::Stuck { path, reason }) => Some(EsiError::BadFile {
+            Some(ListProblem::Stuck { path, reason }) => Some(EsiError::ListRefused {
                 path: path.clone(),
-                reason: format!("the list is damaged and could not be set aside: {reason}"),
+                reason: format!(
+                    "your character list is damaged and could not be set aside. Check the folder's permissions, then restart the app ({reason})."
+                ),
             }),
         }
     }
