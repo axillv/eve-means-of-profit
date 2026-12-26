@@ -7,7 +7,7 @@ use super::*;
 pub(super) struct NoPlex;
 
 impl Http for NoPlex {
-    fn send(&self, _request: &mop_esi::http::HttpRequest) -> Result<HttpResponse, EsiError> {
+    fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, EsiError> {
         Ok(HttpResponse {
             status: 200,
             headers: Vec::new(),
@@ -112,6 +112,10 @@ pub(super) struct FakeEve {
     /// Set to let the fake's login finish with Gamma.
     pub(super) release: Arc<AtomicBool>,
     pub(super) warning: Option<String>,
+    /// Logins the fake could not save and has not told the app about yet.
+    pub(super) unsaved: Arc<Mutex<Vec<UnsavedLogin>>>,
+    /// Set to have a successful refresh mark the character's login Ok, as a renewal does.
+    pub(super) renew_login_on_refresh: Arc<AtomicBool>,
     pub(super) failed_names: usize,
     /// While set, `refresh_all` waits.
     pub(super) hold: Arc<AtomicBool>,
@@ -132,6 +136,8 @@ impl FakeEve {
             begin: Ok("https://login.example/start".to_owned()),
             release: Arc::new(AtomicBool::new(false)),
             warning: None,
+            unsaved: Arc::default(),
+            renew_login_on_refresh: Arc::new(AtomicBool::new(false)),
             failed_names: 0,
             hold: Arc::new(AtomicBool::new(false)),
             cancels_alone: false,
@@ -191,7 +197,21 @@ impl EveAccess for FakeEve {
         while self.hold.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(5));
         }
-        (self.script)(data)
+        let results = (self.script)(data);
+        if self.renew_login_on_refresh.load(Ordering::Relaxed)
+            && results.iter().any(|(_, result)| result.is_ok())
+            && let Some(held) = self
+                .characters
+                .iter_mut()
+                .find(|held| held.id == data.character_id)
+        {
+            held.login = Login::Ok;
+        }
+        results
+    }
+
+    fn take_unsaved(&mut self) -> Vec<UnsavedLogin> {
+        std::mem::take(&mut *self.unsaved.lock().expect("the unsaved logins"))
     }
 
     fn name_structures(

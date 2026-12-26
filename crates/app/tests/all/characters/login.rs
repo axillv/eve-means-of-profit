@@ -159,6 +159,61 @@ fn the_keychain_warning_is_a_notice_once_and_stays_above_the_table() {
     assert!(shown(&harness, KEYCHAIN));
 }
 
+fn unsaved(name: &str, keychain: bool, reason: &str) -> UnsavedLogin {
+    UnsavedLogin {
+        name: name.to_owned(),
+        reason: reason.to_owned(),
+        keychain,
+    }
+}
+
+#[test]
+fn an_unsaved_login_is_told_once_on_whatever_page_is_open() {
+    // A page may have notices of its own in this empty setup.
+    fn told(harness: &mut Harness<'_, App>) -> Vec<String> {
+        let mut all = notices(harness);
+        all.retain(|notice| notice.contains("could not be saved"));
+        all
+    }
+    for page in [Page::Characters, Page::Markets, Page::Orders] {
+        let env = env();
+        let eve = FakeEve::new(&env, partial);
+        let mut harness = open(&env, &eve);
+        clear_notices(&mut harness);
+        harness.state_mut().show_page(page);
+        frames(&mut harness);
+        assert!(told(&mut harness).is_empty(), "{page:?}");
+
+        eve.unsaved
+            .lock()
+            .expect("the unsaved logins")
+            .push(unsaved("Gamma", true, "the system keychain failed: locked"));
+        frames(&mut harness);
+        assert_eq!(
+            told(&mut harness),
+            vec!["Gamma is logged in, but the login could not be saved. Unlock your keychain, or you may have to log in again after a restart.".to_owned()],
+            "{page:?}"
+        );
+    }
+}
+
+#[test]
+fn a_login_the_disk_refused_gives_the_real_reason() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    clear_notices(&mut harness);
+    eve.unsaved
+        .lock()
+        .expect("the unsaved logins")
+        .push(unsaved("Gamma", false, "the disk is full"));
+    frames(&mut harness);
+    assert_eq!(
+        notices(&mut harness),
+        vec!["Gamma is logged in, but the login could not be saved: the disk is full. You may have to log in again after a restart.".to_owned()]
+    );
+}
+
 #[test]
 fn no_characters_says_how_to_add_one() {
     let env = env();

@@ -33,8 +33,13 @@ pub enum EsiError {
     BadToken(&'static str),
     /// A saved file is unreadable or has a version this app does not know.
     BadFile { path: PathBuf, reason: String },
+    /// The character list on disk must stay as it is, so no login can be added. `reason` says why
+    /// and what to do; it comes before the path, because long messages are cut at the end.
+    ListRefused { path: PathBuf, reason: String },
     /// The system keychain failed.
     Keychain(String),
+    /// This computer offers no keychain service, so nothing can be kept or found there.
+    NoKeychain,
     /// No character with this id is added.
     UnknownCharacter(u64),
     /// The system could not give random bytes for a login.
@@ -98,7 +103,9 @@ impl fmt::Display for EsiError {
             Self::BadFile { path, reason } => {
                 write!(f, "{} cannot be read: {reason}", path.display())
             }
+            Self::ListRefused { path, reason } => write!(f, "{reason} File: {}", path.display()),
             Self::Keychain(reason) => write!(f, "the system keychain failed: {reason}"),
+            Self::NoKeychain => write!(f, "no system keychain was found"),
             Self::UnknownCharacter(id) => write!(f, "no character with id {id} is added"),
             Self::Random(reason) => write!(f, "could not get random bytes: {reason}"),
             Self::Forbidden { route } => write!(
