@@ -451,16 +451,17 @@ fn saved_start(
     Ok((settings, keep_refreshing, saved_window(store)?))
 }
 
-/// The window's current size and position, as the toolkit reports them.
-fn window_geometry(ctx: &Context) -> WindowGeometry {
+/// The window's current size and position, as the toolkit reports them. `None` for a minimised
+/// window, which has neither.
+fn window_geometry(ctx: &Context) -> Option<WindowGeometry> {
     let (inner, outer) = ctx.input(|input| {
         let viewport = input.viewport();
         (viewport.inner_rect, viewport.outer_rect)
     });
-    WindowGeometry {
-        size: inner.map_or_else(|| ctx.viewport_rect().size(), |rect| rect.size()),
+    Some(WindowGeometry {
+        size: inner?.size(),
         position: outer.map(|rect| rect.min),
-    }
+    })
 }
 
 /// The page the last run closed on, or Markets when it has no entry on the rail.
@@ -1539,10 +1540,12 @@ impl App {
         }
     }
 
-    /// Saves the window's current size and position, so the next run opens it there.
+    /// Saves the window's current size and position, so the next run opens it there. A minimised
+    /// window keeps what was saved before.
     fn save_window_now(&mut self, ctx: &Context) {
-        let geometry = window_geometry(ctx);
-        save_window(&mut self.shared.store, &mut self.shared.notices, geometry);
+        if let Some(geometry) = window_geometry(ctx) {
+            save_window(&mut self.shared.store, &mut self.shared.notices, geometry);
+        }
     }
 
     /// Saves the window when the toolkit says it is closing, and hides instead of closing when a
@@ -4293,6 +4296,58 @@ mod tests {
 
         assert_eq!(app.refresh_at, Some(NOW), "the refresh time is unchanged");
         assert!(!app.shared.market.running(), "no refresh starts");
+    }
+
+    #[test]
+    fn a_hidden_frame_asks_to_wake_when_the_next_refresh_is_due() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (ctx, mut app) = loaded_app(&dir);
+        app.shared.refresh_while_open = true;
+        app.refresh_at = Some(NOW + 600);
+        let delays = Arc::new(Mutex::new(Vec::new()));
+        let delays_in_callback = Arc::clone(&delays);
+        ctx.set_request_repaint_callback(move |info| {
+            delays_in_callback
+                .lock()
+                .expect("the delays lock")
+                .push(info.delay);
+        });
+
+        drop(logic_output(&ctx, &mut app, hidden_viewport()));
+
+        let delays = delays.lock().expect("the delays lock");
+        assert!(
+            delays.iter().any(|delay| {
+                (Duration::from_secs(599)..=Duration::from_secs(600)).contains(delay)
+            }),
+            "the frame asks to wake in 600 seconds: {delays:?}"
+        );
+    }
+
+    #[test]
+    fn closing_a_minimised_window_ends_the_app_and_keeps_the_saved_place() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (ctx, mut app) = loaded_app(&dir);
+        app.shared
+            .store
+            .set_setting("window", "1100x700@100,50")
+            .expect("the setting writes");
+        app.shared.refresh_while_open = false;
+        let mut closing = hidden_viewport();
+        closing.events.push(ViewportEvent::Close);
+
+        drop(logic_output(&ctx, &mut app, closing));
+
+        assert!(app.close_handled, "the close is handled while hidden");
+        assert_eq!(
+            app.shared
+                .store
+                .setting("window")
+                .expect("the setting reads")
+                .as_deref(),
+            Some("1100x700@100,50"),
+            "a minimised window has no place of its own to save"
+        );
     }
 
     #[test]
