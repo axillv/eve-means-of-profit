@@ -1554,6 +1554,21 @@ fn at_key<T>(list: &[T], key: u64) -> Option<&T> {
     usize::try_from(key).ok().and_then(|at| list.get(at))
 }
 
+/// The Transactions columns, in the order of the cells of [`transaction_rows`].
+fn transaction_columns(item_width: f32) -> Vec<Column> {
+    vec![
+        column("date", "Date", ColumnKind::Text, TRANSACTIONS_DATE),
+        column("item", "Item", ColumnKind::Text, item_width),
+        column("side", "Side", ColumnKind::Text, 72.0),
+        column("qty", "Qty", ColumnKind::Number, 70.0),
+        column("price", "Price", ColumnKind::Money, 118.0),
+        column("total", "Total", ColumnKind::Money, 130.0),
+        column("client", "Client", ColumnKind::Text, 110.0),
+        column("station", "Station", ColumnKind::Text, 92.0),
+        column("character", "Character", ColumnKind::Text, 106.0),
+    ]
+}
+
 fn show_transactions(
     ui: &mut Ui,
     style: &Style,
@@ -1564,17 +1579,7 @@ fn show_transactions(
 ) -> Option<TypeId> {
     let panel = ui.available_width();
     let item_width = (panel - TRANSACTIONS_DATE - TRANSACTIONS_OTHERS).max(TRANSACTIONS_ITEM_MIN);
-    let columns = vec![
-        column("date", "Date", ColumnKind::Text, TRANSACTIONS_DATE),
-        column("item", "Item", ColumnKind::Text, item_width),
-        column("side", "Side", ColumnKind::Text, 72.0),
-        column("qty", "Qty", ColumnKind::Number, 70.0),
-        column("price", "Price", ColumnKind::Money, 118.0),
-        column("total", "Total", ColumnKind::Money, 130.0),
-        column("client", "Client", ColumnKind::Text, 110.0),
-        column("station", "Station", ColumnKind::Text, 92.0),
-        column("character", "Character", ColumnKind::Text, 106.0),
-    ];
+    let columns = transaction_columns(item_width);
     let table_height = (ui.available_height() - (height::CARD_FOOTER + 1.0)).max(0.0);
     let (rect, _) =
         ui.allocate_exact_size(vec2(ui.available_width(), table_height), Sense::hover());
