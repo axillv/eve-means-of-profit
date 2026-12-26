@@ -308,25 +308,27 @@ fn compare_order(left: &Entry, right: &Entry) -> Ordering {
     })
 }
 
+/// Units to bring so the market holds `stock_days` of sales: the sales of those days, rounded up,
+/// less what is already listed.
+pub fn wanted_units(week_units: u64, stock_days: u64, listed: u64) -> Result<u64, RestockError> {
+    let sales = week_units
+        .checked_mul(stock_days)
+        .ok_or(RestockError::OutOfRange)?;
+    let target = ceil_div(sales, DAYS_PER_WEEK)?;
+    if target > listed {
+        target.checked_sub(listed).ok_or(RestockError::OutOfRange)
+    } else {
+        Ok(0)
+    }
+}
+
 fn prepare(items: &[RestockItem], settings: &RestockSettings) -> Result<Vec<Entry>, RestockError> {
     let mut entries = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let week_units = chosen_week_units(item, settings.rate);
         let days = days_left(item.listed, week_units)?;
         let wanted = match week_units {
-            Some(week_units) => {
-                let sales = week_units
-                    .checked_mul(settings.stock_days)
-                    .ok_or(RestockError::OutOfRange)?;
-                let target = ceil_div(sales, DAYS_PER_WEEK)?;
-                if target > item.listed {
-                    target
-                        .checked_sub(item.listed)
-                        .ok_or(RestockError::OutOfRange)?
-                } else {
-                    0
-                }
-            }
+            Some(week_units) => wanted_units(week_units, settings.stock_days, item.listed)?,
             None => 0,
         };
         let (base, cap, sell) = match &item.sell_orders {

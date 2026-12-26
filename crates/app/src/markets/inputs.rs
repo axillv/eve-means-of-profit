@@ -249,16 +249,7 @@ fn stock_items(
             .details
             .get(&type_id)
             .and_then(|detail| detail.sold_a_week);
-        let your_sold_a_week = if data.sales.sales.is_some() {
-            Some(
-                data.sales
-                    .items
-                    .get(&type_id)
-                    .map_or(0, |sales| sales.units),
-            )
-        } else {
-            None
-        };
+        let your_sold_a_week = your_week(data, type_id);
         items.push(RestockItem {
             type_id,
             listed,
@@ -345,6 +336,17 @@ fn cargo_volume(presets: &Presets, choice: Choice) -> Volume {
     whole
         .and_then(|m3| m3.checked_mul(TEN_THOUSANDTHS_PER_M3))
         .map_or_else(Volume::default, Volume::from_ten_thousandths)
+}
+
+/// The units the player sold of one item over the week. `None` when the wallets were not read.
+pub(super) fn your_week(data: &PageData, type_id: TypeId) -> Option<u64> {
+    data.sales.sales?;
+    Some(
+        data.sales
+            .items
+            .get(&type_id)
+            .map_or(0, |sales| sales.units),
+    )
 }
 
 #[cfg(test)]

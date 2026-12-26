@@ -797,8 +797,8 @@ fn sell_way_hover_shows_the_comparison_card() {
         "Profit",
         "Time",
         "At once",
-        "2,500 wanted",
-        "2,500 to buy",
+        "190 wanted",
+        "190 to buy",
         "300 listed, 70 sold/day. Click a profit to switch.",
     ] {
         assert!(shown(&harness, text), "the comparison card shows {text}");

@@ -14,10 +14,11 @@ use mop_core::market_flags::{self, Limits, Quote};
 use mop_core::money::{Money, Rate};
 use mop_core::price_step::{one_step_over, one_step_under};
 use mop_core::profit::SellMode as RouteSellMode;
+use mop_core::restock::{self, DEFAULT_STOCK_DAYS};
 use mop_core::trade_route::{Order, RouteInput, RouteRow, receipt as route_receipt};
 use mop_core::volume::Volume;
 use mop_store::FeeSettings;
-use mop_store::hubs::{BuyStyle, PriceMode};
+use mop_store::hubs::{BuyStyle, PriceMode, RateMode};
 use mop_store::orders::OwnOrder;
 use mop_store::plans::SellMode;
 use mop_store::trade_routes::{DEFAULT_FROM_STATION, DEFAULT_TO_STATION};
@@ -523,6 +524,60 @@ fn stations(data: &PageData) -> (i64, i64) {
     }
 }
 
+/// How much of one item Explore suggests at most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Wanted {
+    units: u64,
+    max_cost: Option<Money>,
+}
+
+/// The amount Restock would ask for: the hub's stock days of sales, less the units already listed,
+/// for at most its ISK per item. An unsaved pair takes the usual stock days and has no ISK limit.
+/// A hub that goes by the player's own sales has none for a new item, so its region's sales count.
+/// `None` when a number is out of range.
+fn wanted_units(data: &PageData, type_id: TypeId, region_week: Option<u64>) -> Option<Wanted> {
+    let (stock_days, max_cost, rate) = match data.hub.as_ref() {
+        Some(hub) => (
+            u64::from(hub.stock_days),
+            Some(hub.max_per_item),
+            hub.rate_mode,
+        ),
+        None => (DEFAULT_STOCK_DAYS, None, RateMode::Region),
+    };
+    let week = match rate {
+        RateMode::Region => region_week,
+        RateMode::Yours => {
+            let yours = super::inputs::your_week(data, type_id);
+            if data.stock.contains(&type_id) {
+                yours
+            } else {
+                yours.filter(|units| *units > 0).or(region_week)
+            }
+        }
+    };
+    let listed = sell_ways::listed_units(data.dest_orders.sells.get(&type_id).map(Vec::as_slice))?;
+    let units = restock::wanted_units(week.unwrap_or(0), stock_days, listed).ok()?;
+    Some(Wanted { units, max_cost })
+}
+
+/// The cheapest `units` of the orders, the last one in part.
+fn first_units(orders: &[Order], units: u64) -> Vec<Order> {
+    let mut sorted = orders.to_vec();
+    sorted.sort_by_key(|order| order.price);
+    let mut left = units;
+    let mut taken = Vec::new();
+    for order in sorted {
+        let units = order.units.min(left);
+        if units == 0 {
+            break;
+        }
+        // `units` is at most `left`, so this cannot saturate.
+        left = left.saturating_sub(units);
+        taken.push(Order { units, ..order });
+    }
+    taken
+}
+
 /// Works out the columns, rows, counts and footer rows of the Explore view from `data`.
 #[expect(
     clippy::too_many_lines,
@@ -572,7 +627,11 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             SellMode::BuyOrders => PriceMode::SellNow,
             SellMode::SellOrder => PriceMode::List,
         };
-        let receipt = match price_book(book, inputs, style, mode, fees, fill_days, tax) {
+        let Some(wanted) = wanted_units(data, book.type_id, detail.sold_a_week) else {
+            failed = failed.saturating_add(1);
+            continue;
+        };
+        let receipt = match price_book(book, inputs, style, mode, fees, fill_days, tax, wanted) {
             PriceAttempt::Priced(receipt) => receipt,
             PriceAttempt::Missing | PriceAttempt::Failed => {
                 // A failed count cannot overflow: it is bounded by the length of `data.books`.
@@ -1016,6 +1075,10 @@ fn explore_profit(
 }
 
 /// Prices one book under `mode` for `style`, or says why it could not be priced.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one row's price comes from the book, the page inputs, the fees and the units wanted"
+)]
 fn price_book(
     book: &Book,
     inputs: &Inputs<'_>,
@@ -1024,9 +1087,14 @@ fn price_book(
     fees: RouteFees,
     fill_days: Option<u32>,
     tax: Rate,
+    wanted: Wanted,
 ) -> PriceAttempt {
+    let cheapest;
     let source = match style {
-        BuyStyle::SellOrders => Source::SellOrders(&book.sell),
+        BuyStyle::SellOrders => {
+            cheapest = first_units(&book.sell, wanted.units);
+            Source::SellOrders(&cheapest)
+        }
         BuyStyle::BuyOrder => {
             let Some(units) = books::fill_units(book.source_sold_a_day, fill_days) else {
                 return PriceAttempt::Missing;
@@ -1036,7 +1104,7 @@ fn price_book(
             };
             Source::BuyOrder {
                 best_bid,
-                units,
+                units: units.min(wanted.units),
                 fee: fees.buy,
             }
         }
@@ -1053,7 +1121,10 @@ fn price_book(
         hub_best_ask: book.best_ask,
         unit_volume: book.unit_volume,
         cargo: inputs.cargo,
-        budget: inputs.budget,
+        budget: match (inputs.budget, wanted.max_cost) {
+            (Some(budget), Some(max)) => Some(budget.min(max)),
+            (budget, max) => budget.or(max),
+        },
         hub_price,
         list_fee: fees.sell,
         tax,
@@ -1399,7 +1470,7 @@ fn apply_action(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::io::Write;
     use std::ops::ControlFlow;
     use std::sync::{Arc, Mutex};
@@ -1417,6 +1488,7 @@ mod tests {
     use mop_market::error::MarketError;
     use mop_market::fuzzwork::{BytesHttp, BytesResponse};
     use mop_sde::{Fetch, FetchError};
+    use mop_store::hub_sales::ItemSales;
     use mop_store::hubs::{BuyStyle, Hub, PriceMode};
     use mop_store::{Density, Store};
     use tempfile::TempDir;
@@ -1520,7 +1592,7 @@ mod tests {
     fn one_book_shows_the_same_quantity_and_each_modes_profit() {
         let mut data = PageData::default();
         data.books = vec![book(34)];
-        data.details = BTreeMap::from([(34, detail(Some(70)))]);
+        data.details = BTreeMap::from([(34, detail(Some(100_000)))]);
         let names: BTreeMap<TypeId, String> = BTreeMap::from([(34, "Tritanium".to_owned())]);
         let fees = explore_fees();
         let freight = Freight::NotCounted;
@@ -1607,6 +1679,166 @@ mod tests {
             Some(core_list.run_profit)
         );
         assert_eq!(core_list.run_profit, isk("18,085.50"));
+    }
+
+    /// What Restock asks for of one item that sells 431 a week in the region.
+    fn restock_amount(
+        hub: &Hub,
+        book: &Book,
+        listed: u64,
+        yours: Option<u64>,
+        cargo: Volume,
+    ) -> u64 {
+        let item = restock::RestockItem {
+            type_id: book.type_id,
+            listed,
+            sell_orders: Some(book.sell.clone()),
+            region_sold_a_week: Some(431),
+            your_sold_a_week: yours,
+            unit_cost: isk("4.00"),
+            unit_profit: Money::ZERO,
+            unit_volume: book.unit_volume,
+        };
+        let settings = restock::RestockSettings {
+            rate: match hub.rate_mode {
+                RateMode::Region => restock::SalesRate::Region,
+                RateMode::Yours => restock::SalesRate::Yours,
+            },
+            stock_days: u64::from(hub.stock_days),
+            max_per_item: hub.max_per_item,
+            budget: None,
+            cargo: Some(cargo),
+        };
+        let asked = restock::restock(&[item], &settings).expect("the restock");
+        asked.rows[0].to_buy
+    }
+
+    /// One item that sells 431 a week in the region, with the player's own listing and sales.
+    fn amount_data(hub: Option<Hub>, listed: u64, yours: Option<u64>, stocked: bool) -> PageData {
+        let mut data = PageData::default();
+        data.books = vec![book(34)];
+        data.details = BTreeMap::from([(34, detail(Some(431)))]);
+        data.any_sell_mode = SellMode::SellOrder;
+        data.hub = hub;
+        if listed > 0 {
+            let own = OwnOrder {
+                order_id: 11,
+                character_id: 9001,
+                price: isk("6.00"),
+                volume_remain: listed,
+            };
+            data.dest_orders.sells = BTreeMap::from([(34, vec![own])]);
+        }
+        if stocked {
+            data.stock = BTreeSet::from([34]);
+        }
+        if let Some(units) = yours {
+            data.sales.sales = Some(Money::ZERO);
+            let sold = ItemSales {
+                units,
+                region_units: None,
+            };
+            data.sales.items.insert(34, sold);
+        }
+        data
+    }
+
+    #[test]
+    fn explore_asks_for_the_amount_restock_asks_for() {
+        let hub = |stock_days, max: &str, rate_mode| Hub {
+            stock_days,
+            max_per_item: isk(max),
+            rate_mode,
+            ..Hub::default()
+        };
+        // (hub, listed, the player's sales, on the stock list, units)
+        let cases = [
+            (None, 0, None, false, 431),
+            (
+                Some(hub(7, "200000000.00", RateMode::Region)),
+                0,
+                None,
+                true,
+                431,
+            ),
+            (
+                Some(hub(7, "200000000.00", RateMode::Region)),
+                31,
+                None,
+                true,
+                400,
+            ),
+            (
+                Some(hub(14, "200000000.00", RateMode::Region)),
+                0,
+                None,
+                true,
+                862,
+            ),
+            (Some(hub(7, "400.00", RateMode::Region)), 0, None, true, 100),
+            (
+                Some(hub(7, "200000000.00", RateMode::Yours)),
+                0,
+                Some(20),
+                true,
+                20,
+            ),
+            (
+                Some(hub(7, "200000000.00", RateMode::Yours)),
+                0,
+                Some(0),
+                false,
+                431,
+            ),
+        ];
+        let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
+        let fees = explore_fees();
+        let freight = Freight::NotCounted;
+        let inputs = Inputs {
+            names: &names,
+            hub_name: "Amamake",
+            region_name: "Heimatar",
+            source_name: "Jita",
+            fees: &fees,
+            cargo: Volume::from_ten_thousandths(1_000_000),
+            budget: None,
+            freight: &freight,
+            character_id: None,
+            left_out: 0,
+        };
+        for (hub, listed, yours, stocked, units) in cases {
+            let data = amount_data(hub.clone(), listed, yours, stocked);
+            let config = Config {
+                min_sold_per_day: 0,
+                ..base_config()
+            };
+            let built = build(&data, &inputs, config, Separators::CommaDot);
+            let text = built.rows.first().and_then(|row| row.cells.get(6));
+            assert_eq!(
+                text.map(|cell| cell.text.clone()),
+                Some(units.to_string()),
+                "{hub:?}, {listed} listed, {yours:?} sold by the player"
+            );
+            if let Some(hub) = hub.filter(|_| stocked) {
+                let asked = restock_amount(&hub, &data.books[0], listed, yours, inputs.cargo);
+                assert_eq!(asked, units, "Restock's own answer");
+            }
+        }
+    }
+
+    #[test]
+    fn the_cheapest_orders_are_taken_first_and_the_last_in_part() {
+        let order = |price: &str, units| Order {
+            price: isk(price),
+            units,
+        };
+        let orders = [order("5.00", 10), order("4.00", 30), order("6.00", 10)];
+        assert_eq!(
+            first_units(&orders, 35),
+            [order("4.00", 30), order("5.00", 5)]
+        );
+        assert_eq!(first_units(&orders, 30), [order("4.00", 30)]);
+        assert_eq!(first_units(&orders, 0), []);
     }
 
     #[test]
@@ -1961,7 +2193,7 @@ mod tests {
         buy_order_book.source_sold_a_day = Some(10_000);
         data.accept_books(
             vec![book(34), buy_order_book],
-            BTreeMap::from([(34, detail(Some(70))), (35, detail(Some(70)))]),
+            BTreeMap::from([(34, detail(Some(100_000))), (35, detail(Some(100_000)))]),
         );
         let names: BTreeMap<TypeId, String> =
             BTreeMap::from([(34, "Tritanium".to_owned()), (35, "Pyerite".to_owned())]);
@@ -2009,6 +2241,12 @@ mod tests {
             route_fees,
             data.hub.as_ref().and_then(|hub| hub.fill_days),
             books::sales_rate(&fees),
+            wanted_units(
+                &data,
+                data.books[1].type_id,
+                data.details[&data.books[1].type_id].sold_a_week,
+            )
+            .expect("the amount"),
         ) else {
             panic!("the buy-order row prices");
         };
@@ -2463,7 +2701,7 @@ mod tests {
     fn myself_gives_the_same_explore_numbers_as_not_counted() {
         let mut data = PageData::default();
         data.books = vec![book(34)];
-        data.details = BTreeMap::from([(34, detail(Some(70)))]);
+        data.details = BTreeMap::from([(34, detail(Some(100_000)))]);
         let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
         let fees = explore_fees();
         let myself = Freight::Myself;
@@ -2790,7 +3028,7 @@ mod tests {
             }];
             buy_book.best_ask = Some(isk("300.00"));
             data.books = vec![buy_book];
-            data.details = BTreeMap::from([(34, detail(Some(70)))]);
+            data.details = BTreeMap::from([(34, detail(Some(100_000)))]);
             data.hub = Some(Hub {
                 buy_style: BuyStyle::BuyOrder,
                 fill_days,

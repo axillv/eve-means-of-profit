@@ -471,6 +471,10 @@ fn rank(
         let Some(source) = source_prices(request, summary, from_quotes, type_id) else {
             continue;
         };
+        // One unit over the hub's ISK per item means none to buy, so it takes no place.
+        if hub.is_some_and(|hub| source.price > hub.max_per_item) {
+            continue;
+        }
         let Some(destination) = destination_prices(summary, to_quotes, type_id) else {
             continue;
         };
@@ -1478,6 +1482,31 @@ mod tests {
             week_sales: Some(WeekSales {
                 days: 7,
                 units: BTreeMap::from([(TRITANIUM, 35), (MEXALLON, 34)]),
+            }),
+            ..request(&env, JITA, AMARR)
+        };
+        let done = run(&request, &clients).expect("the run answers");
+        let ids: Vec<TypeId> = done.items.iter().map(|item| item.type_id).collect();
+        assert_eq!(ids, vec![TRITANIUM]);
+    }
+
+    #[test]
+    fn an_item_over_the_hubs_isk_per_item_does_not_take_a_place() {
+        let env = env();
+        let summary_text = summary(&[
+            "10000002|34|false,4.00,4.10,3.90,0.0,4.00,100000,3,4.00,1",
+            "10000002|35|false,4.01,4.10,3.90,0.0,4.01,100000,3,4.01,1",
+            "10000043|34|true,5.00,5.10,4.90,0.0,5.00,100000,2,5.00,1",
+            "10000043|35|true,900.00,900.00,900.00,0.0,900.00,100000,2,900.00,1",
+        ]);
+        let (orders, histories) = station_orders();
+        let esi = EsiFake::new(orders, histories);
+        let (clients, _feed) = clients(&summary_text, &esi, &EveFake::default());
+        let request = Request {
+            top_n: 1,
+            hub: Some(Hub {
+                max_per_item: Money::parse_isk("4.00").expect("a price"),
+                ..Hub::default()
             }),
             ..request(&env, JITA, AMARR)
         };
