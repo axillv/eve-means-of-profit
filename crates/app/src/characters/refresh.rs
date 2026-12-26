@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use mop_esi::character_data::{CharacterData, JobStatus, Kind, Refreshed};
+use mop_esi::characters::Login;
 use mop_esi::error::EsiError;
 use mop_esi::places::{FIRST_STRUCTURE_ID, StructureNames};
 use mop_esi::wallet::{JournalEntry, WalletTransaction};
@@ -32,8 +33,8 @@ pub(super) struct Outcome {
     /// The structure names after naming, when naming ran and EVE answered.
     pub(super) structures: Option<StructureNames>,
     pub(super) notices: Vec<Notice>,
-    /// The login turned out to be expired.
-    pub(super) expired: bool,
+    /// The login state to show: expired after a refused kind, otherwise what the login says.
+    pub(super) login: Option<Login>,
 }
 
 /// How many kinds answered and how many of those were not yet due.
@@ -264,12 +265,20 @@ fn refresh_one(
         )));
     }
     let named = name_structures(eve, &data, structures, now, &mut notices);
+    let login = if expired {
+        Some(Login::Expired)
+    } else {
+        eve.characters()
+            .into_iter()
+            .find(|character| character.id == id)
+            .map(|character| character.login)
+    };
     let outcome = Outcome {
         id,
         data: fetched.then_some(data),
         structures: named,
         notices,
-        expired,
+        login,
     };
     (outcome, tally)
 }
@@ -1016,6 +1025,29 @@ mod tests {
                 .iter()
                 .any(|msg| matches!(msg, Msg::Refreshed(_)))
         );
+    }
+
+    #[test]
+    fn a_refresh_outcome_takes_the_listed_login_or_none_when_unlisted() {
+        let (_dir, store) = open_temp();
+        let mut slot = Some(store);
+        let mut eve = FakeEve::new(assets_fetched);
+        let (outcome, _) =
+            refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        assert_eq!(outcome.login, None);
+    }
+
+    #[test]
+    fn a_refresh_outcome_is_expired_when_a_kind_answered_login_expired() {
+        fn login_expired(_data: &mut CharacterData) -> Results {
+            vec![(Kind::Assets, Err(EsiError::LoginExpired))]
+        }
+        let (_dir, store) = open_temp();
+        let mut slot = Some(store);
+        let mut eve = FakeEve::new(login_expired);
+        let (outcome, _) =
+            refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        assert_eq!(outcome.login, Some(Login::Expired));
     }
 
     #[test]

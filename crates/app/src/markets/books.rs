@@ -1,37 +1,25 @@
 //! The order books the Markets page draws from, and the rows worked out from them.
-//!
-//! No book is fetched here: a caller hands the page the books it has, or the page loads the books
-//! the last run saved. Until then the table is empty.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use egui::{Context, Id, Ui};
-use mop_core::fees::{BrokerFee, npc_broker_rate, sales_tax_rate};
-use mop_core::freight::RateCard;
+use mop_core::fees::{
+    BrokerFee, instant_sell, npc_broker_rate, sales_tax_rate, sell_order_per_unit,
+};
 use mop_core::industry::TypeId;
 use mop_core::money::{Money, Rate};
-use mop_core::price_step::one_step_under;
-use mop_core::profit::SellMode;
-use mop_core::route_warnings::{self, BookFacts, Warning, WarningInput};
-use mop_core::trade_route::{self, RouteInput};
+use mop_core::trade_route;
 use mop_core::volume::Volume;
+use mop_esi::places::FIRST_STRUCTURE_ID;
 use mop_market::book::{self, StationRef};
 use mop_market::history::{self, HistoryDay};
 use mop_sde::RouteKind;
 use mop_sde::Sde;
 use mop_sde::map::StarMap;
 use mop_store::FeeSettings;
-use mop_store::freight::ServiceRow;
-use mop_store::plans::SellMode as StoredSellMode;
-use mop_store::trade_routes::TradeRouteSetup;
+use mop_store::hubs::Hub;
 
-use crate::Shared;
-use crate::build::state::type_name;
-use crate::orders::rows::{age_label, grouped};
-use crate::table::model::{Cell, Row};
-
-use super::buy_style::{self, Style};
-use super::picks::Picks;
+use super::flags::{self, Tag};
+use crate::kit::marks::Tone;
 
 /// One item's two books: what the source sells and what the destination bids.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,26 +44,6 @@ pub struct Book {
     pub buy: Vec<trade_route::Order>,
     /// The lowest sell order at the destination station, for the copy-price button.
     pub best_ask: Option<Money>,
-}
-
-fn books_key() -> Id {
-    Id::new("markets books")
-}
-
-/// Hands the page the books to draw. Called by the price update; the page itself never fetches.
-pub fn seed(ctx: &Context, books: &[Book]) {
-    ctx.data_mut(|data| data.insert_temp(books_key(), books.to_vec()));
-}
-
-/// The books held for the page, empty before any were handed over.
-pub fn held(ctx: &Context) -> Vec<Book> {
-    ctx.data(|data| data.get_temp::<Vec<Book>>(books_key()))
-        .unwrap_or_default()
-}
-
-/// The books this frame draws.
-pub(super) fn books(ui: &Ui) -> Vec<Book> {
-    held(ui.ctx())
 }
 
 /// A station as the book code needs it: its id, system and the region its system sits in.
@@ -187,184 +155,6 @@ pub(super) fn book_of(
     }
 }
 
-/// Drops the held books and marks the saved ones loaded, so a station change stays empty until the
-/// player asks for new prices. Also drops the cached setup and route jumps for the old station.
-pub(super) fn clear(ctx: &Context) {
-    ctx.data_mut(|data| {
-        data.remove_temp::<Vec<Book>>(books_key());
-        data.insert_temp(loaded_key(), true);
-        if let Some(mut cached) = data.get_temp::<Cached>(setup_key()) {
-            cached.failed = false;
-            cached.read_at = f64::MIN;
-            data.insert_temp(setup_key(), cached);
-        }
-        data.remove_temp::<CachedJumps>(jumps_key());
-    });
-}
-
-/// Reads the store again on the next frame, so a saved setup change shows at once.
-pub(super) fn clear_cache(ctx: &Context) {
-    ctx.data_mut(|data| {
-        if let Some(mut cached) = data.get_temp::<Cached>(setup_key()) {
-            cached.failed = false;
-            cached.read_at = f64::MIN;
-            data.insert_temp(setup_key(), cached);
-        }
-    });
-}
-
-fn loaded_key() -> Id {
-    Id::new("markets saved books loaded")
-}
-
-fn marked_loaded(ui: &Ui) -> bool {
-    ui.data(|data| data.get_temp::<bool>(loaded_key()))
-        .unwrap_or(false)
-}
-
-fn mark_loaded(ui: &Ui) {
-    ui.data_mut(|data| data.insert_temp(loaded_key(), true));
-}
-
-/// Puts back the saved prices' time, leaving it unset when none was saved or it cannot be read.
-fn restore_prices(ui: &Ui, cx: &Shared) {
-    let at = cx
-        .store
-        .setting("markets.prices_at")
-        .ok()
-        .flatten()
-        .and_then(|text| text.parse::<i64>().ok());
-    crate::markets::update::restore_prices_at(ui.ctx(), at);
-}
-
-/// Loads the books the last run saved, once per run, when this run has none yet.
-pub(super) fn load_saved(ui: &Ui, cx: &mut Shared, setup: &TradeRouteSetup) {
-    if !held(ui.ctx()).is_empty() || marked_loaded(ui) {
-        return;
-    }
-    let Some(sde) = cx.sde.as_ref() else {
-        return;
-    };
-    let prepared = (
-        station_ref(sde, setup.from_station),
-        station_ref(sde, setup.to_station),
-        sde.star_map(),
-    );
-    let (from, to, star) = match prepared {
-        (Ok(from), Ok(to), Ok(star)) => (from, to, star),
-        (Err(text), _, _) | (_, Err(text), _) => {
-            report_error(cx, format!("Could not load the saved market data: {text}"));
-            mark_loaded(ui);
-            return;
-        }
-        (_, _, Err(error)) => {
-            report_error(cx, format!("Could not load the saved market data: {error}"));
-            mark_loaded(ui);
-            return;
-        }
-    };
-    restore_prices(ui, cx);
-    let (from_saved, to_saved) = match (
-        cx.store.order_books(from.region),
-        cx.store.order_books(to.region),
-    ) {
-        (Ok(from_saved), Ok(to_saved)) => (from_saved, to_saved),
-        (Err(error), _) | (_, Err(error)) => {
-            report_error(cx, format!("Could not load the saved market data: {error}"));
-            mark_loaded(ui);
-            return;
-        }
-    };
-    let mut from_by_type = BTreeMap::new();
-    for book in from_saved {
-        from_by_type.insert(book.type_id, book);
-    }
-    let mut pairs: Vec<_> = to_saved
-        .into_iter()
-        .filter_map(|to_book| {
-            from_by_type
-                .remove(&to_book.type_id)
-                .map(|from_book| (from_book, to_book))
-        })
-        .collect();
-    let Some(newest) = pairs.iter().map(|(_, to_book)| to_book.fetched_at).max() else {
-        mark_loaded(ui);
-        return;
-    };
-    pairs.retain(|(_, to_book)| to_book.fetched_at == newest);
-    let mut books = Vec::with_capacity(pairs.len());
-    for (from_book, to_book) in pairs {
-        let volume = {
-            let Some(sde) = cx.sde.as_ref() else { break };
-            let Some(item) = sde.item(to_book.type_id).ok().flatten() else {
-                continue;
-            };
-            item.haul_volume()
-        };
-        let Some(volume) = volume else {
-            continue;
-        };
-        let days = match cx.store.day_history(to_book.type_id, to.region) {
-            Ok(days) => days,
-            Err(error) => {
-                report_error(cx, format!("Could not load the saved market data: {error}"));
-                mark_loaded(ui);
-                return;
-            }
-        };
-        let source_days = match cx.store.day_history(to_book.type_id, from.region) {
-            Ok(days) => days,
-            Err(error) => {
-                report_error(cx, format!("Could not load the saved market data: {error}"));
-                mark_loaded(ui);
-                return;
-            }
-        };
-        books.push(book_of(
-            to_book.type_id,
-            to_book.fetched_at,
-            volume,
-            &from_book.orders,
-            &to_book.orders,
-            from,
-            to,
-            &star,
-            &days,
-            &source_days,
-        ));
-    }
-    seed(ui.ctx(), &books);
-    mark_loaded(ui);
-}
-
-/// The service and the jumps it charges for, when the setup picked one.
-#[derive(Clone)]
-pub(super) struct Freight {
-    name: String,
-    pub(super) card: RateCard,
-    pub(super) jumps: u32,
-}
-
-/// What the page reads from the store: the saved setup and its freight service.
-#[derive(Clone)]
-pub(crate) struct Resolved {
-    pub setup: TradeRouteSetup,
-    pub fees: FeeSettings,
-    pub buy: buy_style::Buy,
-    pub(super) freight: Option<Freight>,
-    /// The chosen service's name when its jumps could not be worked out.
-    unusable_service: Option<String>,
-}
-
-impl Resolved {
-    pub(super) fn freight_name(&self) -> Option<&str> {
-        self.freight
-            .as_ref()
-            .map(|freight| freight.name.as_str())
-            .or(self.unusable_service.as_deref())
-    }
-}
-
 /// The broker fee the player saved: a typed override, else the skill and standing rate.
 pub(super) fn broker_rate(fees: &FeeSettings) -> Rate {
     fees.broker_override.unwrap_or_else(|| {
@@ -385,542 +175,93 @@ pub(super) fn sales_rate(fees: &FeeSettings) -> Rate {
 const DEFAULT_BROKER: Rate = Rate::from_ppm(30_000);
 const DEFAULT_SALES: Rate = Rate::from_ppm(75_000);
 
-fn setup_key() -> Id {
-    Id::new("markets setup")
-}
-
-/// The store is read at most once a second; the frames in between reuse what was read.
-pub(super) fn resolve(ui: &Ui, cx: &mut Shared) -> Resolved {
-    let now = ui.input(|input| input.time);
-    if let Some(kept) = ui.data(|data| data.get_temp::<Cached>(setup_key()))
-        && (kept.failed || now - kept.read_at < SETUP_KEPT_SECS)
+/// The broker fee on a buy order placed at `from_station`: the hub's own structure rate when the
+/// station is a structure and the hub sets one, else the NPC rate.
+pub fn buy_broker(hub: Option<&Hub>, from_station: i64, fees: &FeeSettings) -> BrokerFee {
+    if from_station >= FIRST_STRUCTURE_ID
+        && let Some(owner) = hub.and_then(|hub| hub.buy_structure_fee)
     {
-        return kept.value;
+        return BrokerFee::structure(owner);
     }
-    let mut failed = false;
-    let setup = match cx.store.trade_route_setup("Main run") {
-        Ok(setup) => setup,
-        Err(error) => {
-            failed = true;
-            report_error(cx, format!("Could not read the trade route setup: {error}"));
-            TradeRouteSetup::default()
-        }
-    };
-    let fees = match cx.store.fee_settings() {
-        Ok(fees) => fees,
-        Err(error) => {
-            failed = true;
-            report_error(cx, format!("Could not read the fees: {error}"));
-            FeeSettings::default()
-        }
-    };
-    let (freight, unusable_service) = freight(&setup, cx);
-    failed |= unusable_service.is_some();
-    let buy = buy_style::load(cx, ui.ctx());
-    let value = Resolved {
-        setup,
-        fees,
-        buy,
-        freight,
-        unusable_service,
-    };
-    ui.data_mut(|data| {
-        data.insert_temp(
-            setup_key(),
-            Cached {
-                read_at: now,
-                failed,
-                value: value.clone(),
-            },
-        );
-    });
-    value
+    BrokerFee::Npc(broker_rate(fees))
 }
 
-const SETUP_KEPT_SECS: f64 = 1.0;
-
-#[derive(Clone)]
-struct Cached {
-    read_at: f64,
-    failed: bool,
-    value: Resolved,
-}
-
-/// A notice once is enough: the page keeps drawing with the defaults.
-fn report_error(cx: &mut Shared, text: String) {
-    cx.notices.push(crate::status::Notice::error(text));
-}
-
-/// Finds the saved service by id, then the jumps it charges. A service with no usable jumps is
-/// left out rather than charged for zero jumps; its name is kept so the chip still shows the
-/// player's choice.
-fn freight(setup: &TradeRouteSetup, cx: &mut Shared) -> (Option<Freight>, Option<String>) {
-    let Some(id) = setup.service else {
-        return (None, None);
-    };
-    let routes = match cx.store.routes() {
-        Ok(routes) => routes,
-        Err(error) => {
-            report_error(cx, format!("Could not read the freight routes: {error}"));
-            return (None, None);
-        }
-    };
-    let Some(service) = routes
-        .into_iter()
-        .find_map(|route| match cx.store.services(route.id) {
-            Ok(services) => services.into_iter().find(|service| service.id == id),
-            Err(error) => {
-                report_error(cx, format!("Could not read the freight services: {error}"));
-                None
-            }
-        })
-    else {
-        return (None, None);
-    };
-    let Some(jumps) = jumps(service.jumps_override, setup, &service, cx) else {
-        report_error(
-            cx,
-            format!("Could not work out the jumps for {} freight.", service.name),
-        );
-        return (None, Some(service.name));
-    };
-    (
-        Some(Freight {
-            name: service.name,
-            card: service.card,
-            jumps,
-        }),
-        None,
-    )
-}
-
-/// The service's own count when it has one, else the fewest gate jumps between the two stations.
-fn jumps(
-    override_jumps: Option<u32>,
-    setup: &TradeRouteSetup,
-    service: &ServiceRow,
-    cx: &Shared,
-) -> Option<u32> {
-    if let Some(jumps) = override_jumps {
-        return Some(jumps);
-    }
-    let sde = cx.sde.as_ref()?;
-    let from = station_system(sde, setup.from_station)?;
-    let to = station_system(sde, setup.to_station)?;
-    let star: StarMap = sde.star_map().ok()?;
-    star.jumps(from, to, service.route_kind).ok()?
-}
-
-fn station_system(sde: &Sde, station: i64) -> Option<u32> {
-    sde.station(station).ok()?.map(|station| station.system_id)
-}
-
-fn jumps_key() -> Id {
-    Id::new("markets route jumps")
-}
-
-const JUMPS_KEPT_SECS: f64 = 1.0;
-
-#[derive(Clone, Copy, Default)]
-struct CachedJumps {
-    at: f64,
-    from: i64,
-    to: i64,
-    jumps: Option<u32>,
-}
-
-/// The shortest gate route between the two stations of the setup, when the game data has one.
-/// The star map is walked at most once a second for a station pair, not on every repaint.
-pub(super) fn route_jumps(ui: &Ui, setup: &TradeRouteSetup, cx: &Shared) -> Option<u32> {
-    let now = ui.input(|input| input.time);
-    if let Some(kept) = ui.data(|data| data.get_temp::<CachedJumps>(jumps_key()))
-        && kept.from == setup.from_station
-        && kept.to == setup.to_station
-        && now - kept.at < JUMPS_KEPT_SECS
+/// The broker fee on a sell order placed at `to_station`: the hub's own structure rate when the
+/// station is a structure and the hub sets one, else the NPC rate.
+pub fn sell_broker(hub: Option<&Hub>, to_station: i64, fees: &FeeSettings) -> BrokerFee {
+    if to_station >= FIRST_STRUCTURE_ID
+        && let Some(owner) = hub.and_then(|hub| hub.sell_structure_fee)
     {
-        return kept.jumps;
+        return BrokerFee::structure(owner);
     }
-    let jumps = gate_jumps(setup, cx);
-    ui.data_mut(|data| {
-        data.insert_temp(
-            jumps_key(),
-            CachedJumps {
-                at: now,
-                from: setup.from_station,
-                to: setup.to_station,
-                jumps,
-            },
-        );
-    });
-    jumps
+    BrokerFee::Npc(broker_rate(fees))
 }
 
-fn gate_jumps(setup: &TradeRouteSetup, cx: &Shared) -> Option<u32> {
-    let sde = cx.sde.as_ref()?;
-    let from = station_system(sde, setup.from_station)?;
-    let to = station_system(sde, setup.to_station)?;
-    let star: StarMap = sde.star_map().ok()?;
-    star.jumps(from, to, RouteKind::Shortest).ok().flatten()
-}
-
-/// A side count: `21.0 k` for 21,000 and `3.2 M` for 3,200,000, exact counts below 10,000.
-pub(super) fn short_count(value: u64) -> String {
-    if value >= 1_000_000 {
-        format!("{}.{} M", value / 1_000_000, (value / 100_000) % 10)
-    } else if value >= 10_000 {
-        format!("{}.{} k", value / 1_000, (value / 100) % 10)
-    } else {
-        grouped(value)
-    }
-}
-
-/// The units listed on a book's side of the trade, or `None` when the total is out of range.
-fn listed(orders: &[trade_route::Order]) -> Option<u64> {
-    orders
-        .iter()
-        .try_fold(0_u64, |sum, order| sum.checked_add(order.units))
-}
-
-pub(super) fn sell_mode(stored: StoredSellMode, fees: &FeeSettings) -> SellMode {
-    match stored {
-        StoredSellMode::BuyOrders => SellMode::BuyOrders,
-        // A listed order pays the broker fee saved in Fees, not an assumed rate.
-        StoredSellMode::SellOrder => SellMode::SellOrder(BrokerFee::Npc(broker_rate(fees))),
-    }
-}
-
-/// One drawn row's extra data: the item, whether it is pinned or hidden, the price its copy button
-/// offers, and the warnings its run earned.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DrawnRow {
-    pub type_id: TypeId,
-    pub pinned: bool,
-    pub hidden: bool,
-    pub copy: Option<Money>,
-    /// The bid a buy-order row's copy button offers.
-    pub bid_copy: Option<Money>,
-    pub warnings: Vec<Warning>,
-}
-
-/// One table row per book worth drawing, ordered by profit per m³, with each row's item, pin,
-/// hide and copy data and its route (none for a pinned row without a profit and for a shown hidden
-/// row) in the same order.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the whole table's rows, their extra data and routes are built in one pass"
-)]
-pub(super) fn rows<'a>(
-    cx: &mut Shared,
-    books: &'a [Book],
-    prepared: &'a [Option<Vec<trade_route::Order>>],
-    resolved: &'a Resolved,
-    tax: Rate,
-    picks: &Picks,
-    show_hidden: bool,
-) -> (Vec<Row>, Vec<DrawnRow>, Vec<Option<RouteInput<'a>>>) {
-    let now = (cx.clock)();
-    let card = resolved.freight.as_ref().map(|freight| &freight.card);
-    let jumps = resolved.freight.as_ref().map_or(0, |freight| freight.jumps);
-    let listing = matches!(resolved.setup.sell_mode, StoredSellMode::SellOrder);
-    let buy_order = resolved.buy.style == Style::BuyOrder;
-    let buy_fee = resolved.buy.fee(&resolved.fees);
-    let mut found: Vec<(Option<Money>, Row, Option<RouteInput>, DrawnRow)> = Vec::new();
-    for (index, book) in books.iter().enumerate() {
-        let pinned = picks.pinned.contains(&book.type_id);
-        let hidden = picks.hidden.contains(&book.type_id);
-        if hidden && !show_hidden {
-            continue;
-        }
-        let sell_orders = prepared
-            .get(index)
-            .and_then(|orders| orders.as_deref())
-            .unwrap_or(&book.sell);
-        let input = RouteInput {
-            type_id: book.type_id,
-            sell_orders,
-            buy_orders: &book.buy,
-            unit_volume: book.unit_volume,
-            cargo: resolved.setup.cargo,
-            budget: resolved.setup.budget,
-            mode: sell_mode(resolved.setup.sell_mode, &resolved.fees),
-            tax,
-            buy_fee,
-            min_margin: resolved.setup.min_margin,
-            jumps,
-            freight: card,
-        };
-        let result = trade_route::route(&input);
-        let copy = if listing {
-            book.best_ask.and_then(one_step_under)
-        } else {
-            None
-        };
-        let bid_copy = buy_order.then(|| buy_style::bid(book)).flatten();
-        let (cells, profit, routed, warnings) = match result {
-            Ok(result) if result.units > 0 => (
-                normal_cells(cx, book, &result, now, buy_order),
-                Some(result.profit_per_m3),
-                !hidden,
-                row_warnings(&input, &result, book, resolved, buy_order),
-            ),
-            Ok(_) if pinned || hidden => (
-                held_cells(cx, book, now, buy_order, None),
-                None,
-                false,
-                Vec::new(),
-            ),
-            Ok(_) => continue,
-            Err(_) => (
-                held_cells(cx, book, now, buy_order, Some("Could not price")),
-                None,
-                false,
-                Vec::new(),
-            ),
-        };
-        found.push((
-            profit,
-            Row {
-                key: 0,
-                depth: 0,
-                cells,
-            },
-            routed.then_some(input),
-            DrawnRow {
-                type_id: book.type_id,
-                pinned,
-                hidden,
-                copy,
-                bid_copy,
-                warnings,
-            },
-        ));
-    }
-    // A hidden item the books no longer hold still has a row while hidden rows are shown.
-    if show_hidden {
-        for &type_id in &picks.hidden {
-            if books.iter().any(|book| book.type_id == type_id) {
-                continue;
-            }
-            found.push((
-                None,
-                Row {
-                    key: 0,
-                    depth: 0,
-                    cells: empty_cells(cx, type_id),
-                },
-                None,
-                DrawnRow {
-                    type_id,
-                    pinned: false,
-                    hidden: true,
-                    copy: None,
-                    bid_copy: None,
-                    warnings: Vec::new(),
-                },
-            ));
+/// The percentage shown for a broker fee: a structure's owner rate plus its SCC.
+pub fn broker_percent(fee: BrokerFee) -> Rate {
+    match fee {
+        BrokerFee::Npc(rate) => rate,
+        BrokerFee::Structure { owner, scc } => {
+            // Stored owner rates are at most 50% and the SCC is 0.5%, so the sum cannot reach u32::MAX.
+            Rate::from_ppm(owner.ppm().saturating_add(scc.ppm()))
         }
     }
-    found.sort_by(|left, right| match (&left.0, &right.0) {
-        (Some(a), Some(b)) => b.cmp(a).then_with(|| left.3.type_id.cmp(&right.3.type_id)),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => left.3.type_id.cmp(&right.3.type_id),
-    });
-    let mut rows = Vec::with_capacity(found.len());
-    let mut drawn = Vec::with_capacity(found.len());
-    let mut inputs = Vec::with_capacity(found.len());
-    for (key, (_, mut row, input, extra)) in found.into_iter().enumerate() {
-        row.key = u64::try_from(key).unwrap_or(u64::MAX);
-        rows.push(row);
-        drawn.push(extra);
-        inputs.push(input);
+}
+
+/// `price` times the broker fee, rounded up to a ten-thousandth for each part, so it is never
+/// below the exact fee.
+pub fn fee_up(price: Money, fee: BrokerFee) -> Option<Money> {
+    if price < Money::ZERO {
+        return None;
     }
-    (rows, drawn, inputs)
+    let rates = match fee {
+        BrokerFee::Npc(rate) => [Some(rate), None],
+        BrokerFee::Structure { owner, scc } => [Some(owner), Some(scc)],
+    };
+    let mut total = Money::ZERO;
+    for rate in rates.into_iter().flatten() {
+        let product = i128::from(price.ten_thousandths()).checked_mul(i128::from(rate.ppm()))?;
+        let part = product.checked_add(999_999)?.checked_div(1_000_000)?;
+        total = total.checked_add(Money::from_ten_thousandths(i64::try_from(part).ok()?))?;
+    }
+    Some(total)
 }
 
-/// The warnings one profitable run earns. The other style is rerun only when the row uses a
-/// non-default setting: selling now for a listed run, or buying from the sell orders for a run
-/// that places its own buy order.
-fn row_warnings(
-    input: &RouteInput<'_>,
-    row: &trade_route::RouteRow,
-    book: &Book,
-    resolved: &Resolved,
-    buy_order: bool,
-) -> Vec<Warning> {
-    let sell_now = if resolved.setup.sell_mode == StoredSellMode::SellOrder {
-        trade_route::route(&RouteInput {
-            mode: SellMode::BuyOrders,
-            ..*input
-        })
-        .ok()
-        .filter(|other| other.units > 0)
-    } else {
-        None
-    };
-    let from_sell_orders = if buy_order {
-        trade_route::route(&RouteInput {
-            sell_orders: &book.sell,
-            buy_fee: None,
-            ..*input
-        })
-        .ok()
-        .filter(|other| other.units > 0)
-    } else {
-        None
-    };
-    let facts = BookFacts {
-        sold_a_day: book.sold_a_day,
-        middle: book.middle,
-        out_of_reach: book.out_of_reach,
-    };
-    route_warnings::warnings(&WarningInput {
-        row,
-        input,
-        sell_now: sell_now.as_ref(),
-        from_sell_orders: from_sell_orders.as_ref(),
-        book: facts,
-    })
+/// Units a source buy order can fill: the source's sales a day times the hub's days to fill, one
+/// day when the hub sets none.
+pub fn fill_units(source_sold_a_day: Option<u64>, fill_days: Option<u32>) -> Option<u64> {
+    let days = u64::from(fill_days.unwrap_or(1));
+    source_sold_a_day?.checked_mul(days)
 }
 
-/// The source orders each row walks. A buy-order style replaces every book's asks with the single
-/// bid it will place; an empty list means the book gives no run, leaving only a pinned held row.
-pub(super) fn prepared_orders(
-    books: &[Book],
-    buy: &buy_style::Buy,
-) -> Vec<Option<Vec<trade_route::Order>>> {
-    books
-        .iter()
-        .map(|book| match buy.style {
-            Style::SellOrders => None,
-            Style::BuyOrder => Some(buy_style::prepared_sell(book, buy).unwrap_or_default()),
-        })
-        .collect()
-}
-
-/// The cells of a row whose route makes a profit.
-fn normal_cells(
-    cx: &mut Shared,
-    book: &Book,
-    result: &trade_route::RouteRow,
-    now: i64,
-    buy_order: bool,
-) -> Vec<Cell> {
-    let buy = if buy_order {
-        Cell {
-            note: Some(sold_a_day_note(book.source_sold_a_day)),
-            ..Cell::money(result.avg_buy)
-        }
-    } else {
-        Cell {
-            note: listed(&book.sell).map(short_count),
-            ..Cell::money(result.avg_buy)
-        }
-    };
-    vec![
-        Cell::text(type_name(book.type_id, cx.sde.as_ref(), &mut cx.notices)),
-        buy,
-        Cell {
-            note: Some(sold_a_day_note(book.sold_a_day)),
-            ..Cell::money(result.avg_sell)
-        },
-        Cell::money(result.net_per_unit),
-        Cell::money(result.profit_per_m3),
-        Cell {
-            lead: Some(grouped(result.units)),
-            ..Cell::money(result.run_profit)
-        },
-        risk(book, now),
-    ]
-}
-
-/// The cells of a pinned row without a profit, or a shown hidden one: the prices the books hold,
-/// and dashes for everything the route would have worked out. `item_note` says on the item name
-/// why the route could not be priced.
-fn held_cells(
-    cx: &mut Shared,
-    book: &Book,
-    now: i64,
-    buy_order: bool,
-    item_note: Option<&str>,
-) -> Vec<Cell> {
-    let buy = if buy_order {
-        buy_style::bid(book).map_or_else(Cell::missing, |bid| Cell {
-            note: Some(sold_a_day_note(book.source_sold_a_day)),
-            ..Cell::money(bid)
-        })
-    } else {
-        book.sell
-            .iter()
-            .map(|order| order.price)
-            .min()
-            .map_or_else(Cell::missing, |price| Cell {
-                note: listed(&book.sell).map(short_count),
-                ..Cell::money(price)
-            })
-    };
-    let sell = book
+/// The hub bid/ask tag after fees, priced at the destination's broker fee.
+pub fn bid_tag(book: &Book, hub: Option<&Hub>, to_station: i64, fees: &FeeSettings) -> Option<Tag> {
+    let fee = sell_broker(hub, to_station, fees);
+    if matches!(fee, BrokerFee::Npc(_)) {
+        return flags::bid(book, fees);
+    }
+    let best_bid = book
         .buy
         .iter()
+        .filter(|order| order.units > 0)
         .map(|order| order.price)
-        .max()
-        .map_or_else(Cell::missing, |price| Cell {
-            note: Some(sold_a_day_note(book.sold_a_day)),
-            ..Cell::money(price)
-        });
-    vec![
-        Cell {
-            note: item_note.map(str::to_owned),
-            ..Cell::text(type_name(book.type_id, cx.sde.as_ref(), &mut cx.notices))
-        },
-        buy,
-        sell,
-        Cell::missing(),
-        Cell::missing(),
-        Cell::missing(),
-        risk(book, now),
-    ]
-}
-
-/// The cells of a shown hidden item no book holds: its name and dashes.
-fn empty_cells(cx: &mut Shared, type_id: TypeId) -> Vec<Cell> {
-    vec![
-        Cell::text(type_name(type_id, cx.sde.as_ref(), &mut cx.notices)),
-        Cell::missing(),
-        Cell::missing(),
-        Cell::missing(),
-        Cell::missing(),
-        Cell::missing(),
-        Cell::missing(),
-    ]
-}
-
-/// The sold-a-day note, or a dash when the history is not held.
-fn sold_a_day_note(sold: Option<u64>) -> String {
-    sold.map_or_else(
-        || "—/day".to_owned(),
-        |sold| format!("{}/day", short_count(sold)),
-    )
-}
-
-/// How many buy orders the destination holds for the item, and how old the books are. The count
-/// is the sort key, so clicking the column header actually reorders the bids.
-fn risk(book: &Book, now: i64) -> Cell {
-    // A `Vec` length always fits a `u64` on the platforms the app builds for, so the
-    // fallback can never be reached.
-    let count = u64::try_from(book.buy.len()).unwrap_or(u64::MAX);
-    let bids = if count == 1 {
-        "1 bid".to_owned()
-    } else {
-        format!("{} bids", grouped(count))
-    };
-    Cell {
-        lead: Some(format!(
-            "{bids} · {}",
-            age_label(now.checked_sub(book.fetched_at))
-        )),
-        ..Cell::int(i128::from(count), String::new())
+        .max()?;
+    let ask = book.best_ask?;
+    let tax = sales_rate(fees);
+    let sell_now = instant_sell(best_bid, tax).ok()?.net;
+    let list_net = sell_order_per_unit(ask, fee, tax).ok()?.net;
+    if sell_now < list_net {
+        return None;
     }
+    Some(Tag {
+        word: "Bid",
+        tone: Tone::Good,
+        hover: format!(
+            "Bid: sell now {}, listing {}",
+            sell_now.format_isk(),
+            list_net.format_isk()
+        ),
+    })
 }
 
 /// The extra book data the Markets page draws beside each `Book`.
@@ -974,98 +315,11 @@ fn week_units(days: &[HistoryDay], today: i64) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-    use std::ops::ControlFlow;
-    use std::sync::{Arc, Mutex};
-
+    use mop_core::fees::broker_charge;
     use mop_core::trade_route::Order;
-    use mop_esi::industry::IndustryData;
-    use mop_market::error::MarketError;
-    use mop_market::fuzzwork::{BytesHttp, BytesResponse};
-    use mop_sde::{Fetch, FetchError};
-    use mop_store::{Density, Store};
-    use tempfile::TempDir;
+    use mop_market::book;
 
     use super::*;
-    use crate::Shared;
-    use crate::build::prices::Prices;
-    use crate::claims::ClaimsState;
-    use crate::selection::Selection;
-    use crate::session::{NoEve, Session};
-    use crate::theme::Style as ThemeStyle;
-    use crate::worker::Worker;
-
-    const NOW: i64 = 1_765_450_923;
-
-    struct NoFetch;
-
-    impl Fetch for NoFetch {
-        fn get_text(&self, _url: &str) -> Result<String, FetchError> {
-            Err(FetchError::Http { status: 503 })
-        }
-
-        fn download(
-            &self,
-            _url: &str,
-            _dest: &mut dyn Write,
-            _progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
-        ) -> Result<u64, FetchError> {
-            Err(FetchError::Http { status: 503 })
-        }
-    }
-
-    struct NoHttp;
-
-    impl BytesHttp for NoHttp {
-        fn get_bytes(
-            &self,
-            _url: &str,
-            _if_none_match: Option<&str>,
-        ) -> Result<BytesResponse, MarketError> {
-            Err(MarketError::Network("not in these tests".to_owned()))
-        }
-    }
-
-    fn shared(dir: &TempDir) -> Shared {
-        Shared {
-            sde: None,
-            store: Store::open(&dir.path().join("user.sqlite"), NOW)
-                .expect("the store opens")
-                .store,
-            worker: Worker::spawn(Context::default(), Box::new(NoFetch)),
-            market: Arc::new(Prices::new(Box::new(NoHttp))),
-            plex_http: Arc::new(mop_esi::http::UreqHttp::new()),
-            copy_notices: Arc::new(Mutex::new(Vec::new())),
-            style: ThemeStyle::eve_dense(),
-            density: Density::Normal,
-            rail_icons_only: false,
-            refresh_while_open: false,
-            data_dir: dir.path().to_path_buf(),
-            notices: Vec::new(),
-            clock: Box::new(|| NOW),
-            session: Session::new(Box::new(NoEve)),
-            selection: Selection::default(),
-            industry: IndustryData::default(),
-            claims: ClaimsState::default(),
-        }
-    }
-
-    fn resolved_with_max_m3(max_m3: &str) -> Resolved {
-        Resolved {
-            setup: TradeRouteSetup::default(),
-            fees: FeeSettings::default(),
-            buy: buy_style::Buy::default(),
-            freight: Some(Freight {
-                name: "Hauler".to_owned(),
-                card: RateCard {
-                    max_m3: Some(Volume::parse_decimal(max_m3).expect("a volume")),
-                    ..RateCard::default()
-                },
-                jumps: 0,
-            }),
-            unusable_service: None,
-        }
-    }
 
     fn order(price: &str, units: u64) -> Order {
         Order {
@@ -1093,17 +347,6 @@ mod tests {
             buy: vec![order("5.05", 200_000)],
             best_ask: None,
         }
-    }
-
-    #[test]
-    fn side_counts_shorten_only_past_ten_thousand() {
-        assert_eq!(short_count(999), "999");
-        assert_eq!(short_count(9_999), "9,999");
-        assert_eq!(short_count(10_000), "10.0 k");
-        assert_eq!(short_count(21_000), "21.0 k");
-        assert_eq!(short_count(999_999), "999.9 k");
-        assert_eq!(short_count(1_000_000), "1.0 M");
-        assert_eq!(short_count(3_200_000), "3.2 M");
     }
 
     fn m(value: i64) -> Money {
@@ -1214,12 +457,6 @@ mod tests {
     }
 
     #[test]
-    fn a_side_that_overflows_has_no_count_instead_of_a_huge_one() {
-        assert_eq!(listed(&[order("4.60", 100)]), Some(100));
-        assert_eq!(listed(&[order("4.60", u64::MAX), order("4.50", 1)]), None);
-    }
-
-    #[test]
     fn the_books_keep_the_two_sides_apart() {
         let book = book();
         assert_eq!(book.sell.len(), 3);
@@ -1227,118 +464,122 @@ mod tests {
         assert_eq!(book.sold_a_day, Some(12_000));
     }
 
-    #[test]
-    fn a_listed_order_pays_the_broker_fee_saved_in_fees() {
-        let saved = FeeSettings {
-            broker_override: Some(Rate::from_ppm(15_000)),
-            ..FeeSettings::default()
-        };
-        assert_eq!(
-            sell_mode(StoredSellMode::SellOrder, &saved),
-            SellMode::SellOrder(BrokerFee::Npc(Rate::from_ppm(15_000)))
-        );
-        let run = |fees: &FeeSettings| {
-            let mut book = book();
-            book.sell = vec![order("4.00", 100_000)];
-            book.buy = vec![order("5.05", 200_000)];
-            let input = RouteInput {
-                type_id: book.type_id,
-                sell_orders: &book.sell,
-                buy_orders: &book.buy,
-                unit_volume: book.unit_volume,
-                cargo: trade_route::DEFAULT_CARGO,
-                budget: None,
-                mode: sell_mode(StoredSellMode::SellOrder, fees),
-                tax: sales_rate(fees),
-                buy_fee: None,
-                min_margin: Rate::from_ppm(0),
-                jumps: 0,
-                freight: None,
-            };
-            trade_route::route(&input).expect("a route")
-        };
-        let cheaper = run(&saved);
-        let npc = run(&FeeSettings::default());
-        assert_eq!(cheaper.units, 100_000);
-        assert_eq!(
-            cheaper.run_profit,
-            Money::parse_isk("59,550.00").expect("an exact profit")
-        );
-        assert_eq!(
-            npc.run_profit,
-            Money::parse_isk("51,975.00").expect("an exact profit")
-        );
-        assert!(cheaper.run_profit > npc.run_profit);
-    }
+    const NPC_STATION: i64 = 60_003_760;
+    const STRUCTURE: i64 = FIRST_STRUCTURE_ID + 1;
 
-    #[test]
-    fn a_route_error_keeps_every_ordinary_row_with_the_cause() {
-        let dir = TempDir::new().expect("a temporary directory");
-        let mut cx = shared(&dir);
-        let mut other = book();
-        other.type_id = 35;
-        let books = vec![book(), other];
-        let resolved = resolved_with_max_m3("0.005");
-        let prepared = prepared_orders(&books, &resolved.buy);
-        let (table, drawn, inputs) = rows(
-            &mut cx,
-            &books,
-            &prepared,
-            &resolved,
-            sales_rate(&resolved.fees),
-            &Picks::default(),
-            false,
-        );
-        assert_eq!(table.len(), 2);
-        assert_eq!(inputs, vec![None, None]);
-        for (row, expected_type) in table.iter().zip([34, 35]) {
-            let item = &row.cells[0];
-            assert_eq!(item.text, format!("type {expected_type}"));
-            assert_eq!(item.note.as_deref(), Some("Could not price"));
-            assert_eq!(row.cells[4], Cell::missing());
+    fn structure_hub(buy: Option<&str>, sell: Option<&str>) -> Hub {
+        Hub {
+            buy_structure_fee: buy.map(|text| Rate::parse_percent(text).expect("a rate")),
+            sell_structure_fee: sell.map(|text| Rate::parse_percent(text).expect("a rate")),
+            ..Hub::default()
         }
-        assert!(drawn.iter().all(|row| row.warnings.is_empty()));
+    }
+
+    fn fee_total(fee: BrokerFee) -> Money {
+        broker_charge(Money::parse_isk("10,000,000.00").expect("an amount"), fee)
+            .expect("a charge")
+            .total()
+            .expect("a total")
     }
 
     #[test]
-    fn a_card_keeps_a_good_row_and_a_failed_row_together() {
-        let dir = TempDir::new().expect("a temporary directory");
-        let mut cx = shared(&dir);
-        let mut failing = book();
-        failing.type_id = 35;
-        failing.unit_volume = Volume::parse_decimal("100").expect("a volume");
-        let books = vec![book(), failing];
-        let resolved = resolved_with_max_m3("50");
-        let prepared = prepared_orders(&books, &resolved.buy);
-        let (table, drawn, inputs) = rows(
-            &mut cx,
-            &books,
-            &prepared,
-            &resolved,
-            sales_rate(&resolved.fees),
-            &Picks::default(),
-            false,
-        );
-        assert_eq!(table.len(), 2);
-        let good = drawn
-            .iter()
-            .position(|row| row.type_id == 34)
-            .expect("the good row");
-        let failed = drawn
-            .iter()
-            .position(|row| row.type_id == 35)
-            .expect("the failed row");
-        assert!(inputs[good].is_some());
-        assert!(inputs[failed].is_none());
-        assert_eq!(table[good].cells[0].text, "type 34");
-        assert_eq!(table[good].cells[0].note, None);
-        assert_ne!(table[good].cells[4], Cell::missing());
-        assert_eq!(table[failed].cells[0].text, "type 35");
+    fn a_structure_fee_adds_its_scc_to_the_listing_fee() {
+        let hub = structure_hub(Some("5"), Some("5"));
+        let fees = FeeSettings::default();
+        let structure = sell_broker(Some(&hub), STRUCTURE, &fees);
         assert_eq!(
-            table[failed].cells[0].note.as_deref(),
-            Some("Could not price")
+            structure,
+            BrokerFee::Structure {
+                owner: Rate::from_ppm(50_000),
+                scc: Rate::from_ppm(5_000),
+            }
         );
-        assert_eq!(table[failed].cells[4], Cell::missing());
-        assert!(drawn[failed].warnings.is_empty());
+        assert_eq!(fee_total(structure), m(5_500_000_000));
+        assert_eq!(
+            fee_total(structure),
+            Money::parse_isk("550,000.00").expect("a fee")
+        );
+        assert_eq!(broker_percent(structure).to_percent_string(), "5.5");
+
+        // The same hub at an NPC station pays the NPC rate only, 300,000 on 10M.
+        let npc = sell_broker(Some(&hub), NPC_STATION, &fees);
+        assert_eq!(npc, BrokerFee::Npc(Rate::from_ppm(30_000)));
+        assert_eq!(
+            fee_total(npc),
+            Money::parse_isk("300,000.00").expect("a fee")
+        );
+
+        // A structure with no fee set on the hub also pays the NPC rate.
+        let unset = sell_broker(Some(&structure_hub(None, None)), STRUCTURE, &fees);
+        assert_eq!(unset, BrokerFee::Npc(Rate::from_ppm(30_000)));
+        assert_eq!(
+            fee_total(unset),
+            Money::parse_isk("300,000.00").expect("a fee")
+        );
+    }
+
+    #[test]
+    fn a_buy_order_uses_the_buy_structure_fee_only_at_a_structure() {
+        let hub = structure_hub(Some("5"), None);
+        let fees = FeeSettings::default();
+        let structure = buy_broker(Some(&hub), STRUCTURE, &fees);
+        assert_eq!(
+            structure,
+            BrokerFee::Structure {
+                owner: Rate::from_ppm(50_000),
+                scc: Rate::from_ppm(5_000),
+            }
+        );
+        assert_eq!(
+            fee_total(structure),
+            Money::parse_isk("550,000.00").expect("a fee")
+        );
+        assert_eq!(
+            buy_broker(Some(&hub), NPC_STATION, &fees),
+            BrokerFee::Npc(Rate::from_ppm(30_000))
+        );
+        assert_eq!(
+            buy_broker(None, STRUCTURE, &fees),
+            BrokerFee::Npc(Rate::from_ppm(30_000))
+        );
+    }
+
+    #[test]
+    fn fee_up_rounds_up_each_structure_part_and_fill_days_multiply_sales() {
+        let fee = BrokerFee::structure(Rate::parse_percent("5").expect("a rate"));
+        assert_eq!(
+            fee_up(Money::parse_isk("10,000,000.00").expect("an amount"), fee),
+            Some(Money::parse_isk("550,000.00").expect("a fee"))
+        );
+        assert_eq!(
+            fee_up(Money::parse_isk("-1.00").expect("an amount"), fee),
+            None
+        );
+        assert_eq!(fill_units(Some(1_000), Some(7)), Some(7_000));
+        assert_eq!(fill_units(Some(1_000), Some(1)), Some(1_000));
+        assert_eq!(fill_units(Some(1_000), None), Some(1_000));
+        assert_eq!(fill_units(None, Some(7)), None);
+        assert_eq!(fill_units(Some(u64::MAX), Some(7)), None);
+    }
+
+    #[test]
+    fn bid_tag_uses_the_destination_structure_fee_and_scc() {
+        // Selling now at 96.00 nets 88.80; listing at 100.00 at a 5% + 0.5% structure pays
+        // 5.00 broker, 0.50 SCC and 7.50 tax, netting 87.00, so the bid tag speaks. At an NPC
+        // station the 3% broker and tax net 89.50, so it does not.
+        let mut book = book();
+        book.buy = vec![order("96.00", 10)];
+        book.best_ask = Some(Money::parse_isk("100.00").expect("an ask"));
+        let hub = structure_hub(None, Some("5"));
+        let fees = FeeSettings::default();
+        assert_eq!(
+            bid_tag(&book, Some(&hub), STRUCTURE, &fees),
+            Some(Tag {
+                word: "Bid",
+                tone: Tone::Good,
+                hover: "Bid: sell now 88.80, listing 87.00".to_owned(),
+            })
+        );
+        assert_eq!(bid_tag(&book, Some(&hub), NPC_STATION, &fees), None);
     }
 }

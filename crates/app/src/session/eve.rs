@@ -4,15 +4,16 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mop_core::industry::TypeId;
 use mop_core::stock::CharacterId;
-use mop_esi::auth::{Auth, CLIENT_ID, LoginStart, SCOPES};
+use mop_esi::auth::{Auth, CLIENT_ID, LoginStart, SCOPES, UnsavedLogin};
 use mop_esi::callback;
 use mop_esi::character_data::{self, CharacterData, Kind, Refreshed};
-use mop_esi::characters::Character;
+use mop_esi::characters::{Character, ListProblem};
 use mop_esi::error::EsiError;
 use mop_esi::http::{Http, UreqHttp, encode};
 use mop_esi::industry::{self, IndustryData, IndustryKind};
@@ -77,6 +78,15 @@ pub struct StructureInfo {
 pub trait EveAccess: Send {
     /// The characters added to the login, in the order they were added.
     fn characters(&self) -> Vec<Character>;
+    /// The logins that work but could not be saved, each given once until it is saved.
+    fn take_unsaved(&mut self) -> Vec<UnsavedLogin> {
+        Vec::new()
+    }
+    /// The app is closing: saves what is unsaved and gives the logins that stay unsaved. Nothing
+    /// is renewed after this.
+    fn close(&mut self) -> Vec<UnsavedLogin> {
+        Vec::new()
+    }
     /// Starts a login. The pending login holds the address the browser opens and the wait for the
     /// answer. The text is what the player reads when the login cannot start.
     fn begin_login(&mut self) -> Result<PendingLogin, String>;
@@ -217,11 +227,69 @@ impl LiveEve {
             pending: None,
         })
     }
+
+    /// The switch [`close_logins`](crate::session::close_logins) sets to stop all renewals.
+    pub fn closing_switch(&self) -> Arc<AtomicBool> {
+        self.auth.closing_switch()
+    }
+
+    /// The start-up notice for the character list, when it could not be opened as it is.
+    pub fn start_notice(&self) -> Option<String> {
+        self.auth.list_problem().map(start_notice_text)
+    }
+}
+
+/// What the player reads when a login works but could not be saved.
+pub fn unsaved_text(login: &UnsavedLogin) -> String {
+    let UnsavedLogin {
+        name,
+        reason,
+        keychain,
+    } = login;
+    if *keychain {
+        format!(
+            "{name} is logged in, but the login could not be saved. Unlock your keychain, or you may have to log in again after a restart."
+        )
+    } else {
+        format!(
+            "{name} is logged in, but the login could not be saved: {reason}. You may have to log in again after a restart."
+        )
+    }
+}
+
+/// The start-up text for a character list problem. Pure, so tests need no real keychain.
+pub fn start_notice_text(problem: &ListProblem) -> String {
+    match problem {
+        ListProblem::SetAside { to } => format!(
+            "The list of your logged-in characters was damaged, so the app started without it. Add your characters again on the Characters page. The damaged file was kept: {}",
+            to.display()
+        ),
+        ListProblem::Newer { path } => format!(
+            "The list of your logged-in characters was made by a newer version of the app. Update the app to see them. Nothing was changed: {}",
+            path.display()
+        ),
+        ListProblem::Unreadable { path, reason } => format!(
+            "The list of your logged-in characters could not be read ({reason}), so the app started without it. Check that you can open this file, then restart the app. Nothing was changed: {}",
+            path.display()
+        ),
+        ListProblem::Stuck { path, reason } => format!(
+            "The list of your logged-in characters is damaged and could not be set aside ({reason}), so the app started without it. Check that the app may change files in this folder, then restart the app. Nothing was changed: {}",
+            path.display()
+        ),
+    }
 }
 
 impl EveAccess for LiveEve {
     fn characters(&self) -> Vec<Character> {
         self.auth.characters().to_vec()
+    }
+
+    fn take_unsaved(&mut self) -> Vec<UnsavedLogin> {
+        self.auth.take_unsaved()
+    }
+
+    fn close(&mut self) -> Vec<UnsavedLogin> {
+        self.auth.close()
     }
 
     fn begin_login(&mut self) -> Result<PendingLogin, String> {
@@ -645,14 +713,17 @@ impl EveAccess for NoEve {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use mop_core::money::Money;
     use mop_esi::auth::TOKEN_URL;
     use mop_esi::http::{Http, HttpRequest, HttpResponse, Method};
-    use mop_esi::secrets::{FileStore, Secrets};
+    use mop_esi::secrets::{FileStore, SecretStore, Secrets};
+    use mop_esi::token::RefreshToken;
 
     use super::*;
+    use crate::session::{close_logins, lock_eve};
 
     const NOW: i64 = 1_800_000_000;
     const ONE: u64 = 90_000_001;
@@ -806,6 +877,160 @@ mod tests {
                 .pop_front()
                 .ok_or_else(|| EsiError::Network("no answer in the test".to_owned()))
         }
+    }
+
+    /// Refuses every save until `works` is set, and holds one key per character.
+    #[derive(Clone, Default)]
+    struct LockedStore {
+        works: Arc<AtomicBool>,
+        saved: Arc<Mutex<Vec<(u64, String)>>>,
+    }
+
+    impl SecretStore for LockedStore {
+        fn get(&self, character_id: u64) -> Result<Option<RefreshToken>, EsiError> {
+            Ok(Some(RefreshToken::new(format!("refresh-{character_id}"))))
+        }
+
+        fn set(&self, character_id: u64, token: &RefreshToken) -> Result<(), EsiError> {
+            if !self.works.load(Ordering::SeqCst) {
+                return Err(EsiError::Keychain("locked".to_owned()));
+            }
+            locked(&self.saved).push((character_id, token.as_str().to_owned()));
+            Ok(())
+        }
+
+        fn delete(&self, _character_id: u64) -> Result<(), EsiError> {
+            Ok(())
+        }
+    }
+
+    /// Renews once, then is offline: every later step fails before it could reach the network.
+    struct RenewsOnce {
+        login: AuthFake,
+        used: AtomicBool,
+    }
+
+    impl Http for RenewsOnce {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            if self.used.swap(true, Ordering::SeqCst) {
+                return Err(EsiError::Network("offline".to_owned()));
+            }
+            self.login.send(request)
+        }
+    }
+
+    /// The real login over fakes, with One's key renewed and refused by the keychain.
+    fn live_with_an_unsaved_login(dir: &Path) -> (LiveEve, LockedStore) {
+        drop(open_auth(dir));
+        let store = LockedStore::default();
+        let mut auth = Auth::open(
+            dir,
+            Box::new(RenewsOnce {
+                login: AuthFake {
+                    calls: Arc::default(),
+                },
+                used: AtomicBool::new(false),
+            }),
+            Secrets {
+                store: Box::new(store.clone()),
+                fallback: None,
+            },
+            CLIENT_ID,
+        )
+        .expect("auth");
+        auth.access_token(ONE, NOW).expect("renewed");
+        let live = LiveEve {
+            auth,
+            http: UreqHttp::new(),
+            esi_dir: dir.to_path_buf(),
+            jeve_dir: None,
+            warning: None,
+            pending: None,
+        };
+        (live, store)
+    }
+
+    #[test]
+    fn the_real_login_tells_about_an_unsaved_login() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut live, _store) = live_with_an_unsaved_login(dir.path());
+        let told = live.take_unsaved();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].name, "One");
+        assert!(live.start_notice().is_none());
+    }
+
+    #[test]
+    fn closing_waits_for_a_running_job_and_then_saves_the_login() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (live, store) = live_with_an_unsaved_login(dir.path());
+        store.works.store(true, Ordering::SeqCst);
+        let closing = live.closing_switch();
+        let eve: Arc<Mutex<Box<dyn EveAccess>>> = Arc::new(Mutex::new(Box::new(live)));
+        let job = Arc::clone(&eve);
+        let (held, holding) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let login = lock_eve(&job);
+            held.send(()).expect("held");
+            released.recv().expect("released");
+            drop(login);
+        });
+        holding.recv().expect("the job holds the login");
+
+        let late = close_logins(&eve, &closing, Duration::from_millis(50));
+        assert_eq!(
+            late,
+            vec!["The app closed while a login was in use, so a login may not be saved."]
+        );
+        assert!(locked(&store.saved).is_empty());
+
+        release.send(()).expect("release");
+        assert!(close_logins(&eve, &closing, Duration::from_secs(30)).is_empty());
+        assert_eq!(
+            *locked(&store.saved),
+            vec![(ONE, "refresh-90000001".to_owned())]
+        );
+        worker.join().expect("the job ends");
+    }
+
+    // A refresh of many characters takes the login again at once after each one. It must stop at
+    // the switch, or the closing app never gets its turn.
+    #[test]
+    fn closing_stops_a_refresh_that_keeps_taking_the_login() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (live, store) = live_with_an_unsaved_login(dir.path());
+        let closing = live.closing_switch();
+        let eve: Arc<Mutex<Box<dyn EveAccess>>> = Arc::new(Mutex::new(Box::new(live)));
+        let job = Arc::clone(&eve);
+        let (started, running) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut started = Some(started);
+            let mut now = NOW;
+            loop {
+                let mut login = lock_eve(&job);
+                if let Some(first) = started.take() {
+                    first.send(()).expect("started");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                // Each round is late enough to need a renewal, which fails offline.
+                now += 7_200;
+                match login.search_structures(ONE, "Perimeter", now) {
+                    Err(EsiError::Cancelled) => return,
+                    Err(EsiError::Network(_)) => {}
+                    other => panic!("nothing may get past the renewal: {other:?}"),
+                }
+            }
+        });
+        running.recv().expect("the refresh runs");
+        store.works.store(true, Ordering::SeqCst);
+
+        assert!(close_logins(&eve, &closing, Duration::from_secs(30)).is_empty());
+        assert_eq!(
+            *locked(&store.saved),
+            vec![(ONE, "refresh-90000001".to_owned())]
+        );
+        worker.join().expect("the refresh stops");
     }
 
     #[test]

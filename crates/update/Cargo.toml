@@ -3,6 +3,7 @@ name = "mop-update"
 version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 mop-sde = { version = "0.1.0", path = "../sde" }

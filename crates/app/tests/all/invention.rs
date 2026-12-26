@@ -849,6 +849,9 @@ mod tests {
         let env = make_env(&Setup::standard());
         let mut harness = start(&env);
         open(&mut harness, "46.47%");
+        // On a busy machine values land after the table's first draw, which marks them as changed.
+        eve_means_of_profit::table::resort_all(&harness.ctx);
+        harness.run_steps(2);
         harness.snapshot("steps-invention");
         results.extend_harness(&mut harness);
         results.unwrap();

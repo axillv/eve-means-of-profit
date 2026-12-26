@@ -1,6 +1,6 @@
 //! One-word tags for hub supply, the bid choice and price movements.
 
-use mop_core::fees::{BrokerFee, instant_sell, sell_order};
+use mop_core::fees::{BrokerFee, instant_sell, sell_order_per_unit};
 use mop_core::market_flags::{Flag, Kind};
 use mop_store::FeeSettings;
 use mop_store::hub_reads::{HubRead, NORMAL_READS};
@@ -70,7 +70,7 @@ pub fn bid(book: &Book, fees: &FeeSettings) -> Option<Tag> {
     let tax = sales_rate(fees);
     let broker = BrokerFee::Npc(broker_rate(fees));
     let sell_now = instant_sell(best_bid, tax).ok()?.net;
-    let list_net = sell_order(ask, broker, tax).ok()?.net;
+    let list_net = sell_order_per_unit(ask, broker, tax).ok()?.net;
     if sell_now < list_net {
         return None;
     }
@@ -236,6 +236,22 @@ mod tests {
         let bid_low = Money::from_ten_thousandths(3_599_990_000);
         assert_eq!(bid(&book(Some(bid_low), Some(ask)), &fees), None);
         assert_eq!(bid(&book(Some(bid_high), None), &fees), None);
+    }
+
+    #[test]
+    fn bid_uses_the_broker_rate_not_the_order_minimum() {
+        let fees = FeeSettings {
+            accounting: 5,
+            broker_override: Some(Rate::from_ppm(10_000)),
+            ..FeeSettings::default()
+        };
+        // Selling now at 12.00 nets 11.60; listing at 12.50 pays 0.13 broker and 0.42 tax,
+        // netting 11.95, so there is no bid hint. A 100.00 ISK order minimum would have
+        // made listing look like a loss and wrongly tagged it.
+        assert_eq!(
+            bid(&book(Some(isk("12.00")), Some(isk("12.50"))), &fees),
+            None
+        );
     }
 
     #[test]

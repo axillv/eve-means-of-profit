@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mop_core::freight::RateCard;
 use mop_core::industry::TypeId;
 use mop_core::money::{Money, Rate};
 use mop_core::stock::CharacterId;
@@ -13,12 +14,13 @@ use crate::error::{Result, StoreError};
 use crate::migrate::Store;
 use crate::plans::SellMode;
 use crate::trade_routes::{DEFAULT_FROM_STATION, DEFAULT_TO_STATION};
-use crate::{bad_code, clean_name, ensure_free, from_stored, id_names};
+use crate::{bad_code, clean_name, ensure_free, from_stored, id_names, missing_reference};
 
 const TABLE: &str = "hubs";
 const STOCK: &str = "hub_stock_items";
 const HIDDEN: &str = "hub_hidden";
 const ITEM_STYLES: &str = "hub_item_styles";
+const ITEM_SELLS: &str = "hub_item_sells";
 
 /// How a hub buys its stock: from sell orders, or by placing buy orders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -44,6 +46,24 @@ pub enum PriceMode {
     List,
 }
 
+/// Which market a hub compares its prices with: the whole market, or its region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Reach {
+    #[default]
+    Market,
+    Region,
+}
+
+/// How a hub's hauling is treated when working out profit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Hauling {
+    #[default]
+    NotCounted,
+    Service,
+    OwnRates,
+    Myself,
+}
+
 /// What one hub is set to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hub {
@@ -64,12 +84,20 @@ pub struct Hub {
     pub top_n: u32,
     pub cargo: Volume,
     pub budget: Option<Money>,
+    pub outbid: Reach,
+    pub undercut: Reach,
+    pub hauling: Hauling,
+    /// The freight service a hub hauls with. Deleting that service sets this to `None` while
+    /// `hauling` stays [`Hauling::Service`]; callers treat that as not counted.
+    pub service: Option<i64>,
+    pub own_rates: RateCard,
 }
 
 impl Default for Hub {
     /// Jita IV-4 to Amarr VIII with a freighter's hold, no budget, buying from sell orders and
     /// selling into buy orders, seven stock days up to 200M ISK per item, five sold a day, the
-    /// region's sales rate, selling now, the top 50 items.
+    /// region's sales rate, selling now, the top 50 items, both price limits at the market, and
+    /// hauling not counted.
     fn default() -> Self {
         Self {
             id: 0,
@@ -89,7 +117,46 @@ impl Default for Hub {
             top_n: 50,
             cargo: DEFAULT_CARGO,
             budget: None,
+            outbid: Reach::Market,
+            undercut: Reach::Market,
+            hauling: Hauling::NotCounted,
+            service: None,
+            own_rates: RateCard::default(),
         }
+    }
+}
+
+fn reach_code(reach: Reach) -> i64 {
+    match reach {
+        Reach::Market => 0,
+        Reach::Region => 1,
+    }
+}
+
+fn reach_from_code(code: i64) -> Option<Reach> {
+    match code {
+        0 => Some(Reach::Market),
+        1 => Some(Reach::Region),
+        _ => None,
+    }
+}
+
+fn hauling_code(hauling: Hauling) -> i64 {
+    match hauling {
+        Hauling::NotCounted => 0,
+        Hauling::Service => 1,
+        Hauling::OwnRates => 2,
+        Hauling::Myself => 3,
+    }
+}
+
+fn hauling_from_code(code: i64) -> Option<Hauling> {
+    match code {
+        0 => Some(Hauling::NotCounted),
+        1 => Some(Hauling::Service),
+        2 => Some(Hauling::OwnRates),
+        3 => Some(Hauling::Myself),
+        _ => None,
     }
 }
 
@@ -172,7 +239,24 @@ struct RawHub {
     top_n: i64,
     cargo_m3: i64,
     budget: Option<i64>,
+    outbid: i64,
+    undercut: i64,
+    hauling: i64,
+    service: Option<i64>,
+    own_per_m3: Option<i64>,
+    own_per_jump: Option<i64>,
+    own_per_contract: Option<i64>,
+    own_collateral_ppm: Option<i64>,
+    own_minimum: Option<i64>,
+    own_max_m3: Option<i64>,
+    own_max_collateral: Option<i64>,
 }
+
+const HUB_COLUMNS: &str = "id, name, from_station, to_station, buy_style, sell_style, fill_days, \
+    buy_structure_fee, sell_structure_fee, stock_days, max_per_item, min_sold_day, rate_mode, \
+    price_mode, top_n, cargo_m3, budget, outbid, undercut, hauling, service, own_per_m3, \
+    own_per_jump, own_per_contract, own_collateral_ppm, own_minimum, own_max_m3, \
+    own_max_collateral";
 
 fn raw_hub(row: &Row<'_>) -> rusqlite::Result<RawHub> {
     Ok(RawHub {
@@ -193,6 +277,17 @@ fn raw_hub(row: &Row<'_>) -> rusqlite::Result<RawHub> {
         top_n: row.get(14)?,
         cargo_m3: row.get(15)?,
         budget: row.get(16)?,
+        outbid: row.get(17)?,
+        undercut: row.get(18)?,
+        hauling: row.get(19)?,
+        service: row.get(20)?,
+        own_per_m3: row.get(21)?,
+        own_per_jump: row.get(22)?,
+        own_per_contract: row.get(23)?,
+        own_collateral_ppm: row.get(24)?,
+        own_minimum: row.get(25)?,
+        own_max_m3: row.get(26)?,
+        own_max_collateral: row.get(27)?,
     })
 }
 
@@ -207,6 +302,12 @@ impl RawHub {
             .ok_or_else(|| bad_code(TABLE, id, "rate_mode", self.rate_mode))?;
         let price_mode = price_mode_from_code(self.price_mode)
             .ok_or_else(|| bad_code(TABLE, id, "price_mode", self.price_mode))?;
+        let outbid = reach_from_code(self.outbid)
+            .ok_or_else(|| bad_code(TABLE, id, "outbid", self.outbid))?;
+        let undercut = reach_from_code(self.undercut)
+            .ok_or_else(|| bad_code(TABLE, id, "undercut", self.undercut))?;
+        let hauling = hauling_from_code(self.hauling)
+            .ok_or_else(|| bad_code(TABLE, id, "hauling", self.hauling))?;
         let fill_days = self
             .fill_days
             .map(|value| from_stored::<u32>(value, TABLE, id, "fill_days"))
@@ -221,6 +322,12 @@ impl RawHub {
             .sell_structure_fee
             .map(|value| {
                 from_stored::<u32>(value, TABLE, id, "sell_structure_fee").map(Rate::from_ppm)
+            })
+            .transpose()?;
+        let own_collateral = self
+            .own_collateral_ppm
+            .map(|value| {
+                from_stored::<u32>(value, TABLE, id, "own_collateral_ppm").map(Rate::from_ppm)
             })
             .transpose()?;
         Ok(Hub {
@@ -241,6 +348,19 @@ impl RawHub {
             top_n: from_stored::<u32>(self.top_n, TABLE, id, "top_n")?,
             cargo: Volume::from_ten_thousandths(self.cargo_m3),
             budget: self.budget.map(Money::from_ten_thousandths),
+            outbid,
+            undercut,
+            hauling,
+            service: self.service,
+            own_rates: RateCard {
+                per_m3: self.own_per_m3.map(Money::from_ten_thousandths),
+                per_jump: self.own_per_jump.map(Money::from_ten_thousandths),
+                per_contract: self.own_per_contract.map(Money::from_ten_thousandths),
+                collateral: own_collateral,
+                minimum: self.own_minimum.map(Money::from_ten_thousandths),
+                max_m3: self.own_max_m3.map(Volume::from_ten_thousandths),
+                max_collateral: self.own_max_collateral.map(Money::from_ten_thousandths),
+            },
         })
     }
 }
@@ -272,12 +392,7 @@ impl Store {
     /// Every hub, ordered by name and then id.
     pub fn hubs(&mut self) -> Result<Vec<Hub>> {
         let tx = self.read_tx()?;
-        let mut stmt = tx.prepare(
-            "SELECT id, name, from_station, to_station, buy_style, sell_style, fill_days, \
-                buy_structure_fee, sell_structure_fee, stock_days, max_per_item, min_sold_day, \
-                rate_mode, price_mode, top_n, cargo_m3, budget \
-             FROM hubs ORDER BY name, id",
-        )?;
+        let mut stmt = tx.prepare(&format!("SELECT {HUB_COLUMNS} FROM hubs ORDER BY name, id"))?;
         let raws = stmt
             .query_map([], raw_hub)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -295,10 +410,7 @@ impl Store {
         let tx = self.read_tx()?;
         let raw = tx
             .query_row(
-                "SELECT id, name, from_station, to_station, buy_style, sell_style, fill_days, \
-                    buy_structure_fee, sell_structure_fee, stock_days, max_per_item, \
-                    min_sold_day, rate_mode, price_mode, top_n, cargo_m3, budget \
-                 FROM hubs WHERE id = ?1",
+                &format!("SELECT {HUB_COLUMNS} FROM hubs WHERE id = ?1"),
                 params![id],
                 raw_hub,
             )
@@ -325,8 +437,11 @@ impl Store {
             "INSERT INTO hubs \
                 (name, from_station, to_station, buy_style, sell_style, fill_days, \
                     buy_structure_fee, sell_structure_fee, stock_days, max_per_item, \
-                    min_sold_day, rate_mode, price_mode, top_n, cargo_m3, budget) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    min_sold_day, rate_mode, price_mode, top_n, cargo_m3, budget, outbid, \
+                    undercut, hauling, service, own_per_m3, own_per_jump, own_per_contract, \
+                    own_collateral_ppm, own_minimum, own_max_m3, own_max_collateral) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
+                    ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
             params![
                 hub.name,
                 hub.from_station,
@@ -344,8 +459,20 @@ impl Store {
                 i64::from(hub.top_n),
                 hub.cargo.ten_thousandths(),
                 hub.budget.map(Money::ten_thousandths),
+                reach_code(hub.outbid),
+                reach_code(hub.undercut),
+                hauling_code(hub.hauling),
+                hub.service,
+                hub.own_rates.per_m3.map(Money::ten_thousandths),
+                hub.own_rates.per_jump.map(Money::ten_thousandths),
+                hub.own_rates.per_contract.map(Money::ten_thousandths),
+                hub.own_rates.collateral.map(|rate| i64::from(rate.ppm())),
+                hub.own_rates.minimum.map(Money::ten_thousandths),
+                hub.own_rates.max_m3.map(Volume::ten_thousandths),
+                hub.own_rates.max_collateral.map(Money::ten_thousandths),
             ],
-        )?;
+        )
+        .map_err(missing_reference)?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
         Ok(id)
@@ -357,33 +484,49 @@ impl Store {
         let tx = self.conn.transaction()?;
         let taken = id_names(&tx, "SELECT id, name FROM hubs", [])?;
         ensure_free(&taken, &name, Some(hub.id))?;
-        let changed = tx.execute(
-            "UPDATE hubs SET name = ?1, from_station = ?2, to_station = ?3, buy_style = ?4, \
-                sell_style = ?5, fill_days = ?6, buy_structure_fee = ?7, \
-                sell_structure_fee = ?8, stock_days = ?9, max_per_item = ?10, \
-                min_sold_day = ?11, rate_mode = ?12, price_mode = ?13, top_n = ?14, \
-                cargo_m3 = ?15, budget = ?16 \
-             WHERE id = ?17",
-            params![
-                name,
-                hub.from_station,
-                hub.to_station,
-                buy_style_code(hub.buy_style),
-                sell_style_code(hub.sell_style),
-                hub.fill_days.map(i64::from),
-                hub.buy_structure_fee.map(|fee| i64::from(fee.ppm())),
-                hub.sell_structure_fee.map(|fee| i64::from(fee.ppm())),
-                i64::from(hub.stock_days),
-                hub.max_per_item.ten_thousandths(),
-                i64::from(hub.min_sold_per_day),
-                rate_mode_code(hub.rate_mode),
-                price_mode_code(hub.price_mode),
-                i64::from(hub.top_n),
-                hub.cargo.ten_thousandths(),
-                hub.budget.map(Money::ten_thousandths),
-                hub.id,
-            ],
-        )?;
+        let changed = tx
+            .execute(
+                "UPDATE hubs SET name = ?1, from_station = ?2, to_station = ?3, buy_style = ?4, \
+                    sell_style = ?5, fill_days = ?6, buy_structure_fee = ?7, \
+                    sell_structure_fee = ?8, stock_days = ?9, max_per_item = ?10, \
+                    min_sold_day = ?11, rate_mode = ?12, price_mode = ?13, top_n = ?14, \
+                    cargo_m3 = ?15, budget = ?16, outbid = ?17, undercut = ?18, hauling = ?19, \
+                    service = ?20, own_per_m3 = ?21, own_per_jump = ?22, \
+                    own_per_contract = ?23, own_collateral_ppm = ?24, own_minimum = ?25, \
+                    own_max_m3 = ?26, own_max_collateral = ?27 \
+                 WHERE id = ?28",
+                params![
+                    name,
+                    hub.from_station,
+                    hub.to_station,
+                    buy_style_code(hub.buy_style),
+                    sell_style_code(hub.sell_style),
+                    hub.fill_days.map(i64::from),
+                    hub.buy_structure_fee.map(|fee| i64::from(fee.ppm())),
+                    hub.sell_structure_fee.map(|fee| i64::from(fee.ppm())),
+                    i64::from(hub.stock_days),
+                    hub.max_per_item.ten_thousandths(),
+                    i64::from(hub.min_sold_per_day),
+                    rate_mode_code(hub.rate_mode),
+                    price_mode_code(hub.price_mode),
+                    i64::from(hub.top_n),
+                    hub.cargo.ten_thousandths(),
+                    hub.budget.map(Money::ten_thousandths),
+                    reach_code(hub.outbid),
+                    reach_code(hub.undercut),
+                    hauling_code(hub.hauling),
+                    hub.service,
+                    hub.own_rates.per_m3.map(Money::ten_thousandths),
+                    hub.own_rates.per_jump.map(Money::ten_thousandths),
+                    hub.own_rates.per_contract.map(Money::ten_thousandths),
+                    hub.own_rates.collateral.map(|rate| i64::from(rate.ppm())),
+                    hub.own_rates.minimum.map(Money::ten_thousandths),
+                    hub.own_rates.max_m3.map(Volume::ten_thousandths),
+                    hub.own_rates.max_collateral.map(Money::ten_thousandths),
+                    hub.id,
+                ],
+            )
+            .map_err(missing_reference)?;
         if changed == 0 {
             return Err(StoreError::NotFound);
         }
@@ -615,6 +758,58 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+
+    /// Every sell style choice of a hub, ascending by item; not found when the hub is missing.
+    pub fn hub_item_sells(&mut self, hub: i64) -> Result<BTreeMap<TypeId, SellMode>> {
+        let tx = self.read_tx()?;
+        ensure_hub(&tx, hub)?;
+        let mut stmt = tx.prepare(
+            "SELECT type_id, sell_style FROM hub_item_sells WHERE hub = ?1 ORDER BY type_id",
+        )?;
+        let rows = stmt
+            .query_map(params![hub], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        let mut styles = BTreeMap::new();
+        for (raw_type_id, code) in rows {
+            let type_id: TypeId = from_stored(raw_type_id, ITEM_SELLS, hub, "type_id")?;
+            let style = sell_style_from_code(code).ok_or_else(|| {
+                StoreError::BadData(format!(
+                    "{ITEM_SELLS} row {hub}/{type_id}, column sell_style: unknown code {code}"
+                ))
+            })?;
+            styles.insert(type_id, style);
+        }
+        tx.commit()?;
+        Ok(styles)
+    }
+
+    /// Saves an item's sell style choice for a hub.
+    pub fn set_item_sell(&mut self, hub: i64, type_id: TypeId, style: SellMode) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        ensure_hub(&tx, hub)?;
+        tx.execute(
+            "INSERT INTO hub_item_sells (hub, type_id, sell_style) VALUES (?1, ?2, ?3) \
+             ON CONFLICT (hub, type_id) DO UPDATE SET sell_style = excluded.sell_style",
+            params![hub, i64::from(type_id), sell_style_code(style)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Clears an item's sell style choice for a hub; clearing an absent choice succeeds.
+    pub fn clear_item_sell(&mut self, hub: i64, type_id: TypeId) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        ensure_hub(&tx, hub)?;
+        tx.execute(
+            "DELETE FROM hub_item_sells WHERE hub = ?1 AND type_id = ?2",
+            params![hub, i64::from(type_id)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -643,6 +838,12 @@ mod tests {
         };
         assert_eq!(store.hub(id).expect("read"), expected);
         assert_eq!(store.hubs().expect("list"), vec![expected]);
+        let read = store.hub(id).expect("read");
+        assert_eq!(read.outbid, Reach::Market);
+        assert_eq!(read.undercut, Reach::Market);
+        assert_eq!(read.hauling, Hauling::NotCounted);
+        assert_eq!(read.service, None);
+        assert_eq!(read.own_rates, RateCard::default());
         assert!(matches!(
             store.add_hub(" jita to amarr "),
             Err(StoreError::NameTaken(_))
@@ -653,7 +854,19 @@ mod tests {
 
     #[test]
     fn every_field_round_trips_and_survives_reopen() {
+        use mop_sde::RouteKind;
+
         let (_dir, path, mut store) = open_temp();
+        let route = store.add_route(60_003_760, 60_008_494).expect("add route");
+        let service = store
+            .add_service(
+                route,
+                "Alliance",
+                &RateCard::default(),
+                RouteKind::Shortest,
+                None,
+            )
+            .expect("add service");
         let id = store.add_hub("Main").expect("add");
         let hub = Hub {
             id,
@@ -673,6 +886,19 @@ mod tests {
             top_n: 10,
             cargo: Volume::from_ten_thousandths(950_000_000),
             budget: Some(Money::from_ten_thousandths(5_000_000_000_000)),
+            outbid: Reach::Region,
+            undercut: Reach::Region,
+            hauling: Hauling::OwnRates,
+            service: Some(service),
+            own_rates: RateCard {
+                per_m3: Some(Money::from_ten_thousandths(8_500_000)),
+                per_jump: Some(Money::from_ten_thousandths(1_200_000)),
+                per_contract: Some(Money::from_ten_thousandths(50_000_000_000)),
+                collateral: Some(Rate::from_ppm(12_500)),
+                minimum: Some(Money::from_ten_thousandths(3_000_000)),
+                max_m3: Some(Volume::from_ten_thousandths(60_000_000)),
+                max_collateral: Some(Money::from_ten_thousandths(9_000_000_000_000)),
+            },
         };
         store.save_hub(&hub).expect("save");
         assert_eq!(store.hub(id).expect("read"), hub);
@@ -692,7 +918,7 @@ mod tests {
         assert!(matches!(
             store.save_hub(&Hub {
                 name: "Second".to_owned(),
-                ..hub
+                ..hub.clone()
             }),
             Err(StoreError::NameTaken(_))
         ));
@@ -703,6 +929,103 @@ mod tests {
             }),
             Err(StoreError::NotFound)
         ));
+    }
+
+    #[test]
+    fn own_rates_stay_saved_while_another_hauling_choice_is_active() {
+        let (_dir, _path, mut store) = open_temp();
+        let id = store.add_hub("Main").expect("add");
+        let rates = RateCard {
+            per_m3: Some(Money::from_ten_thousandths(8_500_000)),
+            per_jump: Some(Money::from_ten_thousandths(1_200_000)),
+            per_contract: Some(Money::from_ten_thousandths(50_000_000_000)),
+            collateral: Some(Rate::from_ppm(12_500)),
+            minimum: Some(Money::from_ten_thousandths(3_000_000)),
+            max_m3: Some(Volume::from_ten_thousandths(60_000_000)),
+            max_collateral: Some(Money::from_ten_thousandths(9_000_000_000_000)),
+        };
+        let mut hub = store.hub(id).expect("read");
+        hub.hauling = Hauling::OwnRates;
+        hub.own_rates = rates.clone();
+        store.save_hub(&hub).expect("save own rates");
+
+        for hauling in [Hauling::Myself, Hauling::NotCounted, Hauling::Service] {
+            hub.hauling = hauling;
+            store.save_hub(&hub).expect("save other hauling");
+            let read = store.hub(id).expect("read");
+            assert_eq!(read.hauling, hauling);
+            assert_eq!(read.own_rates, rates);
+        }
+    }
+
+    #[test]
+    fn deleting_a_service_in_use_clears_the_hub_service_and_keeps_hauling() {
+        use mop_sde::RouteKind;
+
+        let (_dir, _path, mut store) = open_temp();
+        let route = store.add_route(60_003_760, 60_008_494).expect("add route");
+        let service = store
+            .add_service(
+                route,
+                "Alliance",
+                &RateCard::default(),
+                RouteKind::Shortest,
+                None,
+            )
+            .expect("add service");
+        let id = store.add_hub("Main").expect("add");
+        let mut hub = store.hub(id).expect("read");
+        hub.hauling = Hauling::Service;
+        hub.service = Some(service);
+        store.save_hub(&hub).expect("save");
+
+        store.delete_service(service).expect("delete service");
+        let read = store.hub(id).expect("read");
+        assert_eq!(read.service, None);
+        assert_eq!(read.hauling, Hauling::Service);
+    }
+
+    #[test]
+    fn a_missing_service_is_refused_and_an_unknown_code_is_bad_data() {
+        let (_dir, _path, mut store) = open_temp();
+        let id = store.add_hub("Main").expect("add");
+        let saved = store.hub(id).expect("read");
+        assert!(matches!(
+            store.save_hub(&Hub {
+                hauling: Hauling::Service,
+                service: Some(999),
+                ..saved.clone()
+            }),
+            Err(StoreError::NotFound)
+        ));
+        assert_eq!(store.hub(id).expect("read"), saved);
+
+        store
+            .conn
+            .execute("PRAGMA ignore_check_constraints = ON", [])
+            .expect("ignore checks");
+        for (column, code) in [("outbid", 2), ("undercut", 2), ("hauling", 4)] {
+            store
+                .conn
+                .execute(
+                    &format!("UPDATE hubs SET {column} = {code} WHERE id = ?1"),
+                    params![id],
+                )
+                .expect("break code");
+            let err = store.hub(id).expect_err("bad code");
+            let StoreError::BadData(what) = err else {
+                panic!("expected BadData, got {err:?}");
+            };
+            assert!(what.contains(column), "{what}");
+            assert!(what.contains(&code.to_string()), "{what}");
+            store
+                .conn
+                .execute(
+                    &format!("UPDATE hubs SET {column} = 0 WHERE id = ?1"),
+                    params![id],
+                )
+                .expect("restore code");
+        }
     }
 
     #[test]
@@ -784,6 +1107,24 @@ mod tests {
             },
             Hub {
                 budget: Some(Money::from_ten_thousandths(-1)),
+                ..saved.clone()
+            },
+            Hub {
+                own_rates: RateCard {
+                    per_m3: Some(Money::from_ten_thousandths(-1)),
+                    ..RateCard::default()
+                },
+                ..saved.clone()
+            },
+            Hub {
+                own_rates: RateCard {
+                    per_jump: Some(Money::from_ten_thousandths(-1)),
+                    per_contract: Some(Money::from_ten_thousandths(-1)),
+                    minimum: Some(Money::from_ten_thousandths(-1)),
+                    max_m3: Some(Volume::from_ten_thousandths(-1)),
+                    max_collateral: Some(Money::from_ten_thousandths(-1)),
+                    ..RateCard::default()
+                },
                 ..saved.clone()
             },
         ] {
@@ -997,5 +1338,125 @@ mod tests {
         };
         assert!(what.contains("hub_stock_items"), "{what}");
         assert!(what.contains("type_id"), "{what}");
+    }
+
+    #[test]
+    fn item_sell_choices_save_change_clear_and_survive_reopen() {
+        let (_dir, path, mut store) = open_temp();
+        let hub = store.add_hub("Jita").expect("add");
+        let other = store.add_hub("Amarr").expect("add");
+        assert_eq!(store.hub_item_sells(hub).expect("sells"), BTreeMap::new());
+        store
+            .set_item_sell(hub, 35, SellMode::SellOrder)
+            .expect("save 35");
+        store
+            .set_item_sell(hub, 34, SellMode::BuyOrders)
+            .expect("save 34");
+        store
+            .set_item_sell(other, 34, SellMode::SellOrder)
+            .expect("save other");
+        assert_eq!(
+            store.hub_item_sells(hub).expect("sells"),
+            BTreeMap::from([(34, SellMode::BuyOrders), (35, SellMode::SellOrder)])
+        );
+        assert_eq!(
+            store.hub_item_sells(other).expect("other sells"),
+            BTreeMap::from([(34, SellMode::SellOrder)])
+        );
+        store
+            .set_item_sell(hub, 34, SellMode::SellOrder)
+            .expect("change 34");
+        assert_eq!(
+            store.hub_item_sells(hub).expect("sells"),
+            BTreeMap::from([(34, SellMode::SellOrder), (35, SellMode::SellOrder)])
+        );
+        drop(store);
+
+        let mut store = Store::open(&path, NOW + 1).expect("reopen").store;
+        assert_eq!(
+            store.hub_item_sells(hub).expect("sells"),
+            BTreeMap::from([(34, SellMode::SellOrder), (35, SellMode::SellOrder)])
+        );
+        assert_eq!(
+            store.hub_item_sells(other).expect("other sells"),
+            BTreeMap::from([(34, SellMode::SellOrder)])
+        );
+        store.clear_item_sell(hub, 34).expect("clear 34");
+        store.clear_item_sell(hub, 34).expect("clear absent");
+        assert_eq!(
+            store.hub_item_sells(hub).expect("sells"),
+            BTreeMap::from([(35, SellMode::SellOrder)])
+        );
+    }
+
+    #[test]
+    fn a_missing_hub_has_no_item_sells_and_refuses_item_sell_writes() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Jita").expect("add");
+        store
+            .set_item_sell(hub, 34, SellMode::SellOrder)
+            .expect("sell");
+        assert!(matches!(
+            store.hub_item_sells(hub + 1),
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            store.set_item_sell(hub + 1, 34, SellMode::BuyOrders),
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            store.clear_item_sell(hub + 1, 34),
+            Err(StoreError::NotFound)
+        ));
+        assert_eq!(
+            store.hub_item_sells(hub).expect("sells"),
+            BTreeMap::from([(34, SellMode::SellOrder)])
+        );
+    }
+
+    #[test]
+    fn deleting_a_hub_removes_its_item_sells() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Jita").expect("add");
+        store
+            .set_item_sell(hub, 34, SellMode::SellOrder)
+            .expect("sell");
+        store.delete_hub(hub).expect("delete");
+        let rows: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM hub_item_sells", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(rows, 0);
+        assert!(matches!(
+            store.hub_item_sells(hub),
+            Err(StoreError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn a_stored_item_sell_with_an_unknown_code_is_bad_data() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Jita").expect("add");
+        store
+            .set_item_sell(hub, 34, SellMode::BuyOrders)
+            .expect("sell");
+        store
+            .conn
+            .execute("PRAGMA ignore_check_constraints = ON", [])
+            .expect("ignore checks");
+        store
+            .conn
+            .execute(
+                "UPDATE hub_item_sells SET sell_style = 5 WHERE hub = ?1 AND type_id = 34",
+                params![hub],
+            )
+            .expect("break style");
+        let err = store.hub_item_sells(hub).expect_err("bad style");
+        let StoreError::BadData(what) = err else {
+            panic!("expected BadData, got {err:?}");
+        };
+        assert!(what.contains("hub_item_sells"), "{what}");
+        assert!(what.contains("sell_style"), "{what}");
+        assert!(what.contains('5'), "{what}");
     }
 }

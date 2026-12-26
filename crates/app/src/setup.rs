@@ -136,9 +136,23 @@ pub fn request_markets_section(ctx: &Context) {
     ctx.data_mut(|d| d.insert_temp(Id::new("settings markets section asked"), true));
 }
 
+/// Asks the Settings page to open `panel` on its next frame.
+pub fn request_section(ctx: &Context, panel: SetupPanel) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("settings section asked"), panel));
+}
+
 /// Draws the Settings page: the section list on the left and the chosen section's body on the right,
 /// both in one vertical scroll.
 pub fn show_page(page: &mut SetupPage, ui: &mut Ui, cx: &mut Shared) {
+    let asked_section = ui
+        .ctx()
+        .data_mut(|data| data.remove_temp::<SetupPanel>(Id::new("settings section asked")));
+    if let Some(section) = asked_section {
+        if section == SetupPanel::Markets {
+            markets::forget_panel(ui.ctx());
+        }
+        page.selected = section;
+    }
     let asked = ui
         .ctx()
         .data_mut(|data| data.remove_temp::<bool>(Id::new("settings markets section asked")));

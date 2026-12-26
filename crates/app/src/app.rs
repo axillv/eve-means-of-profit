@@ -1508,8 +1508,8 @@ impl App {
             self.check_for_new_version(true);
         }
         characters::tick(&mut self.shared, &self.ctx);
-        markets::update::tick(&mut self.shared, &self.ctx);
         markets::history_import::tick(&mut self.shared, &self.ctx);
+        markets::hub_update::tick(&mut self.shared, &self.ctx);
         // The keep-refreshing setting's own tick: one quiet refresh each time its gap runs out.
         self.refresh_when_due();
         self.refresh_industry_when_due();
@@ -1671,7 +1671,7 @@ impl App {
                     self.go_to(page);
                 }
             }
-            Page::Markets => markets::show(ui, &mut self.shared),
+            Page::Markets => markets::page::show(ui, &mut self.shared),
             Page::WhatToBuild => self.show_what_to_build(ui),
             Page::Build => {
                 let text = dock::show_page(
@@ -2994,11 +2994,15 @@ mod tests {
         app.start_version_update(release(""));
         run_until_version_update_answered(&ctx, &mut app);
 
+        let reason = match Platform::current() {
+            Some(_) => "this copy was not started from a release file, so it cannot update itself",
+            None => "there is no build of the app for this system",
+        };
         assert_eq!(
             app.shared.notices,
-            vec![Notice::error(
-                "Could not update to 0.2.0: this copy was not started from a release file, so it cannot update itself"
-            )]
+            vec![Notice::error(format!(
+                "Could not update to 0.2.0: {reason}"
+            ))]
         );
         assert!(
             !app.shared

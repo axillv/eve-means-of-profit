@@ -15,16 +15,18 @@ use mop_esi::error::EsiError;
 use mop_esi::http::Http;
 use mop_esi::layer::Layer;
 use mop_market::book::{self, StationRef};
+use mop_market::error::MarketError;
 use mop_market::fuzzwork::{BytesHttp, BytesResponse, FuzzworkMarket, Side, Stat, SummaryRow};
 use mop_market::history::{History, HistoryDay};
 use mop_sde::RouteKind;
 use mop_sde::Sde;
 use mop_sde::map::StarMap;
 use mop_store::FeeSettings;
-use mop_store::hubs::{BuyStyle, PriceMode};
+use mop_store::hubs::{BuyStyle, Hub, PriceMode};
 
 use crate::build::buy_list::too_soon_notice;
 use crate::markets::books::{self, Book, BookDetail};
+use crate::markets::week_sales::{self, WeekSales};
 use crate::session::{EveAccess, lock_eve};
 
 /// One end of the trade as the player picked it: a station or a player structure, by id.
@@ -42,6 +44,13 @@ pub struct Request {
     pub stock: BTreeSet<TypeId>,
     /// The characters to try at a structure, in order.
     pub characters: Vec<u64>,
+    /// The saved hub the update is for; `None` for an unsaved pair.
+    pub hub: Option<Hub>,
+    /// The fewest units the destination region must sell a day for an item to be picked.
+    pub min_sold_per_day: u32,
+    /// The destination region's week of sales when the saved history holds it; otherwise the run
+    /// downloads it.
+    pub week_sales: Option<WeekSales>,
     pub now: i64,
     pub data_dir: PathBuf,
 }
@@ -71,6 +80,8 @@ pub struct Done {
     pub books: Vec<Book>,
     pub details: BTreeMap<TypeId, BookDetail>,
     pub items: Vec<Fetched>,
+    /// Items whose order book or history failed this run; they keep their earlier saved data.
+    pub skipped: Vec<TypeId>,
     pub from: StationRef,
     pub to: StationRef,
     pub prices_at: Option<i64>,
@@ -87,7 +98,7 @@ impl BytesHttp for Feed {
         &self,
         url: &str,
         if_none_match: Option<&str>,
-    ) -> Result<BytesResponse, mop_market::error::MarketError> {
+    ) -> Result<BytesResponse, MarketError> {
         self.0.get_bytes(url, if_none_match)
     }
 }
@@ -100,6 +111,8 @@ pub struct Markets {
     to_region: u32,
     from: FuzzworkMarket<Feed>,
     to: FuzzworkMarket<Feed>,
+    /// The last downloaded week of sales, with its region and the day it was read.
+    week: Option<(u32, i64, WeekSales)>,
 }
 
 impl Markets {
@@ -110,6 +123,7 @@ impl Markets {
             from: FuzzworkMarket::new(Feed(Arc::clone(&bytes)), from),
             to: FuzzworkMarket::new(Feed(Arc::clone(&bytes)), to),
             bytes,
+            week: None,
         }
     }
 
@@ -160,10 +174,12 @@ pub fn run(request: &Request, clients: &Clients) -> Result<Done, String> {
     let summary = refresh(request, clients, from.station.region, to.station.region)?;
     let from_quotes = quotes_for(&from, &structures)?;
     let to_quotes = quotes_for(&to, &structures)?;
+    let sales = week_sales(request, clients, to.station.region);
     let ranked = rank(
         request,
         &sde,
         &summary,
+        sales.as_ref(),
         from_quotes.as_ref(),
         to_quotes.as_ref(),
     );
@@ -172,6 +188,7 @@ pub fn run(request: &Request, clients: &Clients) -> Result<Done, String> {
         books: fetched.books,
         details: fetched.details,
         items: fetched.items,
+        skipped: fetched.skipped,
         from: from.station,
         to: to.station,
         prices_at: summary.prices_at,
@@ -335,6 +352,26 @@ fn refresh(
     })
 }
 
+/// The destination region's week of sales: the saved one, else this run's download, kept for the
+/// rest of the day. `None` when neither can be had; the prices alone rank the items then.
+fn week_sales(request: &Request, clients: &Clients, region: u32) -> Option<WeekSales> {
+    if let Some(held) = &request.week_sales {
+        return Some(held.clone());
+    }
+    let today = request.now.checked_div(86_400)?;
+    if let Some(markets) = lock(&clients.markets).as_ref()
+        && let Some((held_region, day, sales)) = &markets.week
+        && (*held_region, *day) == (region, today)
+    {
+        return Some(sales.clone());
+    }
+    let sales = week_sales::download(&clients.bytes, region, request.now)?;
+    if let Some(markets) = lock(&clients.markets).as_mut() {
+        markets.week = Some((region, today, sales.clone()));
+    }
+    Some(sales)
+}
+
 fn rows_of<'a>(rows: impl Iterator<Item = (TypeId, Side, &'a SummaryRow)>, side: Side) -> Rows {
     rows.filter(|(_, held_side, _)| *held_side == side)
         .map(|(type_id, _, row)| (type_id, row.clone()))
@@ -409,47 +446,65 @@ struct DestinationPrices {
     best_ask: Option<Money>,
 }
 
-/// Ranks the items to fetch: profitable ones by profit per m³, then the stock list.
+/// Ranks the items to fetch: profitable ones that sell at the destination, by the better of both
+/// ways' profit per m³, then the stock list.
 fn rank(
     request: &Request,
     sde: &Sde,
     summary: &Summary,
+    sales: Option<&WeekSales>,
     from_quotes: Option<&BTreeMap<TypeId, StructureQuote>>,
     to_quotes: Option<&BTreeMap<TypeId, StructureQuote>>,
 ) -> Vec<(TypeId, Volume)> {
-    let broker = BrokerFee::Npc(books::broker_rate(&request.fees));
+    let hub = request.hub.as_ref();
+    let buy_fee = books::buy_broker(hub, request.from, &request.fees);
+    let list_fee = books::sell_broker(hub, request.to, &request.fees);
     let tax = books::sales_rate(&request.fees);
-    let hub_price = match request.price_mode {
-        PriceMode::SellNow => HubPrice::SellNow,
-        PriceMode::List => HubPrice::List,
-    };
     let mut found: Vec<(TypeId, Money, Volume)> = Vec::new();
     for type_id in source_candidates(request, summary, from_quotes) {
+        if sales.is_some_and(|week| !week.sells(type_id, request.min_sold_per_day)) {
+            continue;
+        }
         let Some(volume) = volume_of(sde, type_id) else {
             continue;
         };
         let Some(source) = source_prices(request, summary, from_quotes, type_id) else {
             continue;
         };
-        let Some(destination) = destination_prices(request, summary, to_quotes, type_id) else {
-            continue;
-        };
-        let Some(row) = price_row(
-            request,
-            type_id,
-            volume,
-            source,
-            destination,
-            broker,
-            tax,
-            hub_price,
-        ) else {
-            continue;
-        };
-        if row.units == 0 || row.run_profit <= Money::ZERO {
+        // One unit over the hub's ISK per item means none to buy, so it takes no place.
+        if hub.is_some_and(|hub| source.price > hub.max_per_item) {
             continue;
         }
-        found.push((type_id, row.profit_per_m3, volume));
+        let Some(destination) = destination_prices(summary, to_quotes, type_id) else {
+            continue;
+        };
+        let mut best: Option<Money> = None;
+        for hub_price in [HubPrice::SellNow, HubPrice::List] {
+            let Some(row) = price_row(
+                request,
+                type_id,
+                volume,
+                source,
+                destination,
+                buy_fee,
+                list_fee,
+                tax,
+                hub_price,
+            ) else {
+                continue;
+            };
+            if row.units == 0 || row.run_profit <= Money::ZERO {
+                continue;
+            }
+            best = Some(match best {
+                Some(held) if held >= row.profit_per_m3 => held,
+                _ => row.profit_per_m3,
+            });
+        }
+        let Some(profit_per_m3) = best else {
+            continue;
+        };
+        found.push((type_id, profit_per_m3, volume));
     }
     found.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
     found.retain(|(type_id, _, _)| !request.hidden.contains(type_id));
@@ -499,6 +554,7 @@ fn source_prices(
     from_quotes: Option<&BTreeMap<TypeId, StructureQuote>>,
     type_id: TypeId,
 ) -> Option<SourcePrices> {
+    let fill_days = request.hub.as_ref().and_then(|hub| hub.fill_days);
     if let Some(quotes) = from_quotes {
         let quote = quotes.get(&type_id)?;
         return match request.buy_style {
@@ -508,7 +564,7 @@ fn source_prices(
             }),
             BuyStyle::BuyOrder => Some(SourcePrices {
                 price: quote.best_buy?,
-                units: quote.buy_units,
+                units: books::fill_units(Some(quote.buy_units), fill_days)?,
             }),
         };
     }
@@ -524,14 +580,13 @@ fn source_prices(
             let row = summary.from_buy.get(&type_id)?;
             Some(SourcePrices {
                 price: row.price(Side::Buy, Stat::Best),
-                units: row.volume,
+                units: books::fill_units(Some(row.volume), fill_days)?,
             })
         }
     }
 }
 
 fn destination_prices(
-    request: &Request,
     summary: &Summary,
     to_quotes: Option<&BTreeMap<TypeId, StructureQuote>>,
     type_id: TypeId,
@@ -556,10 +611,7 @@ fn destination_prices(
             .map(|row| row.price(Side::Sell, Stat::Best));
         DestinationPrices { buy, best_ask }
     };
-    match request.price_mode {
-        PriceMode::SellNow => destination.buy.is_some().then_some(destination),
-        PriceMode::List => destination.best_ask.is_some().then_some(destination),
-    }
+    (destination.buy.is_some() || destination.best_ask.is_some()).then_some(destination)
 }
 
 #[expect(
@@ -572,7 +624,8 @@ fn price_row(
     volume: Volume,
     source: SourcePrices,
     destination: DestinationPrices,
-    fee: BrokerFee,
+    buy_fee: BrokerFee,
+    list_fee: BrokerFee,
     tax: Rate,
     hub_price: HubPrice,
 ) -> Option<mop_core::trade_route::RouteRow> {
@@ -585,7 +638,7 @@ fn price_row(
         BuyStyle::BuyOrder => Source::BuyOrder {
             best_bid: source.price,
             units: source.units,
-            fee,
+            fee: buy_fee,
         },
     };
     let hub_buy_orders: Vec<TradeOrder> = destination.buy.into_iter().collect();
@@ -598,7 +651,7 @@ fn price_row(
         cargo: request.cargo,
         budget: request.budget,
         hub_price,
-        list_fee: fee,
+        list_fee,
         tax,
         min_margin: Rate::from_ppm(0),
         jumps: 0,
@@ -619,6 +672,24 @@ struct FetchedBooks {
     books: Vec<Book>,
     details: BTreeMap<TypeId, BookDetail>,
     items: Vec<Fetched>,
+    skipped: Vec<TypeId>,
+}
+
+/// How many items in a row may fail before the app treats EVE as down and stops asking.
+const FAILED_ITEMS_TO_STOP: usize = 5;
+
+/// One item's orders and history as fetched for this run.
+struct ItemData {
+    source: Vec<book::Order>,
+    destination: Vec<book::Order>,
+    days: Vec<HistoryDay>,
+    source_days: Vec<HistoryDay>,
+}
+
+/// Why one item's fetch failed: skip it, or stop the whole update because EVE asked us to.
+enum FetchFailure {
+    Skipped(String),
+    Stopped(String),
 }
 
 /// Fetches each ranked item's books and history, builds its book and detail, and keeps the raw data.
@@ -639,39 +710,46 @@ fn fetch_books(
         .ok_or_else(|| "The clock is outside the supported range.".to_owned())?;
     let from_orders = structure_orders_for(from, structures);
     let to_orders = structure_orders_for(to, structures);
-    let same_region = from.station.region == to.station.region;
     let mut books = Vec::with_capacity(ranked.len());
     let mut details = BTreeMap::new();
     let mut items = Vec::with_capacity(ranked.len());
+    let mut skipped = Vec::new();
+    let mut failed_in_a_row: usize = 0;
+    let mut last_failure = None;
     for (type_id, volume) in ranked {
-        let (source, destination, days, source_days) = if same_region {
-            let mut orders =
-                region_orders(&mut layer, request.now, from.station.region, type_id)
-                    .map_err(|error| format!("Could not read the source order book: {error}"))?;
-            add_structure_orders(&mut orders, from_orders, type_id);
-            add_structure_orders(&mut orders, to_orders, type_id);
-            let history = History::new(from.station.region)
-                .fetch(&mut layer, request.now, type_id)
-                .map_err(|error| format!("Could not read the sales history: {error}"))?;
-            (orders.clone(), orders, history.clone(), history)
-        } else {
-            let mut source =
-                region_orders(&mut layer, request.now, from.station.region, type_id)
-                    .map_err(|error| format!("Could not read the source order book: {error}"))?;
-            add_structure_orders(&mut source, from_orders, type_id);
-            let mut destination =
-                region_orders(&mut layer, request.now, to.station.region, type_id).map_err(
-                    |error| format!("Could not read the destination order book: {error}"),
-                )?;
-            add_structure_orders(&mut destination, to_orders, type_id);
-            let days = History::new(to.station.region)
-                .fetch(&mut layer, request.now, type_id)
-                .map_err(|error| format!("Could not read the sales history: {error}"))?;
-            let source_days = History::new(from.station.region)
-                .fetch(&mut layer, request.now, type_id)
-                .map_err(|error| format!("Could not read the sales history: {error}"))?;
-            (source, destination, days, source_days)
+        let item = match fetch_item(
+            &mut layer,
+            request,
+            from,
+            to,
+            from_orders,
+            to_orders,
+            type_id,
+        ) {
+            Ok(item) => {
+                failed_in_a_row = 0;
+                item
+            }
+            Err(FetchFailure::Stopped(message)) => return Err(message),
+            Err(FetchFailure::Skipped(message)) => {
+                skipped.push(type_id);
+                let Some(failures) = failed_in_a_row.checked_add(1) else {
+                    return Err(message);
+                };
+                failed_in_a_row = failures;
+                if failed_in_a_row >= FAILED_ITEMS_TO_STOP {
+                    return Err(message);
+                }
+                last_failure = Some(message);
+                continue;
+            }
         };
+        let ItemData {
+            source,
+            destination,
+            days,
+            source_days,
+        } = item;
         let book = books::book_of(
             type_id,
             request.now,
@@ -701,11 +779,107 @@ fn fetch_books(
             source_days,
         });
     }
+    // A short list can fail whole without five failures in a row; that is a failed update too.
+    if let Some(message) = last_failure
+        && items.is_empty()
+    {
+        return Err(message);
+    }
     Ok(FetchedBooks {
         books,
         details,
         items,
+        skipped,
     })
+}
+
+/// Fetches one item's orders and history, keeping the request order the app has always used.
+fn fetch_item(
+    layer: &mut Layer<'_>,
+    request: &Request,
+    from: &Place,
+    to: &Place,
+    from_orders: Option<&[book::Order]>,
+    to_orders: Option<&[book::Order]>,
+    type_id: TypeId,
+) -> Result<ItemData, FetchFailure> {
+    if from.station.region == to.station.region {
+        let mut orders = region_orders(layer, request.now, from.station.region, type_id)
+            .map_err(|error| order_failure("Could not read the source order book", &error))?;
+        add_structure_orders(&mut orders, from_orders, type_id);
+        add_structure_orders(&mut orders, to_orders, type_id);
+        let history = History::new(from.station.region)
+            .fetch(layer, request.now, type_id)
+            .map_err(|error| history_failure("Could not read the sales history", &error))?;
+        return Ok(ItemData {
+            destination: orders.clone(),
+            source: orders,
+            source_days: history.clone(),
+            days: history,
+        });
+    }
+    let mut source = region_orders(layer, request.now, from.station.region, type_id)
+        .map_err(|error| order_failure("Could not read the source order book", &error))?;
+    add_structure_orders(&mut source, from_orders, type_id);
+    let mut destination = region_orders(layer, request.now, to.station.region, type_id)
+        .map_err(|error| order_failure("Could not read the destination order book", &error))?;
+    add_structure_orders(&mut destination, to_orders, type_id);
+    let days = History::new(to.station.region)
+        .fetch(layer, request.now, type_id)
+        .map_err(|error| history_failure("Could not read the sales history", &error))?;
+    let source_days = History::new(from.station.region)
+        .fetch(layer, request.now, type_id)
+        .map_err(|error| history_failure("Could not read the sales history", &error))?;
+    Ok(ItemData {
+        source,
+        destination,
+        days,
+        source_days,
+    })
+}
+
+/// Whether an ESI answer means asking for more items would only fail too.
+fn stops_item_requests(error: &EsiError) -> bool {
+    matches!(
+        error,
+        EsiError::ErrorLimited { .. }
+            | EsiError::RateLimited { .. }
+            | EsiError::Forbidden { .. }
+            | EsiError::LoginExpired
+    )
+}
+
+fn order_failure(context: &str, error: &EsiError) -> FetchFailure {
+    let message = format!("{context}: {error}");
+    if stops_item_requests(error) {
+        FetchFailure::Stopped(message)
+    } else {
+        FetchFailure::Skipped(message)
+    }
+}
+
+fn history_failure(context: &str, error: &MarketError) -> FetchFailure {
+    let message = format!("{context}: {error}");
+    let stop = match error {
+        MarketError::RateLimited { .. } => true,
+        MarketError::Http { status } => *status == 401 || *status == 403,
+        MarketError::Network(_)
+        | MarketError::Json(_)
+        | MarketError::BadPrice { .. }
+        | MarketError::BadRange { .. }
+        | MarketError::BadHeader { .. }
+        | MarketError::Overflow
+        | MarketError::Gzip(_)
+        | MarketError::Bzip2(_)
+        | MarketError::BadRow { .. }
+        | MarketError::TooLarge
+        | MarketError::SummaryRule => false,
+    };
+    if stop {
+        FetchFailure::Stopped(message)
+    } else {
+        FetchFailure::Skipped(message)
+    }
 }
 
 fn region_orders(
@@ -1115,6 +1289,57 @@ mod tests {
         format!("[{}]", orders.join(","))
     }
 
+    /// A summary where each item is profitable on both ends with the same margin.
+    fn profitable_summary(types: &[u32]) -> String {
+        let mut rows = Vec::new();
+        for &type_id in types {
+            rows.push(format!(
+                "10000002|{type_id}|false,4.00,4.10,3.90,0.0,4.00,100000,3,4.00,1"
+            ));
+            rows.push(format!(
+                "10000043|{type_id}|true,5.00,5.10,4.90,0.0,5.00,100000,2,5.00,1"
+            ));
+        }
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        summary(&rows)
+    }
+
+    /// An HTTP fake that answers every request with one status and headers.
+    #[derive(Clone)]
+    struct StatusHttp {
+        status: u16,
+        headers: Vec<(String, String)>,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    impl StatusHttp {
+        fn new(status: u16, headers: &[(&str, &str)]) -> Self {
+            Self {
+                status,
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+                calls: Arc::default(),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            *locked(&self.calls)
+        }
+    }
+
+    impl Http for StatusHttp {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            *locked(&self.calls) += 1;
+            Ok(HttpResponse {
+                status: self.status,
+                headers: self.headers.clone(),
+                body: Vec::new(),
+            })
+        }
+    }
+
     fn station_orders() -> (MarketBodies, MarketBodies) {
         let mut orders = BTreeMap::new();
         let mut histories = BTreeMap::new();
@@ -1162,6 +1387,14 @@ mod tests {
             hidden: BTreeSet::new(),
             stock: BTreeSet::new(),
             characters: Vec::new(),
+            hub: None,
+            min_sold_per_day: 5,
+            week_sales: Some(WeekSales {
+                days: 7,
+                units: [TRITANIUM, PYERITE, MEXALLON, ISOGEN]
+                    .map(|type_id| (type_id, 7_000))
+                    .into(),
+            }),
             now: NOW,
             data_dir: env.data.clone(),
         }
@@ -1207,6 +1440,10 @@ mod tests {
         request.top_n = 2;
         request.hidden = BTreeSet::from([TRITANIUM]);
         request.stock = BTreeSet::from([ISOGEN]);
+        // The stock item is read even when nobody bought one all week.
+        if let Some(week) = request.week_sales.as_mut() {
+            week.units.remove(&ISOGEN);
+        }
         let done = run(&request, &clients).expect("the run answers");
         let ids: Vec<TypeId> = done.items.iter().map(|item| item.type_id).collect();
         assert_eq!(ids, vec![PYERITE, MEXALLON, ISOGEN]);
@@ -1224,6 +1461,58 @@ mod tests {
             urls.iter().all(|url| market_key(url).1 != TRITANIUM),
             "the hidden item was never asked for: {urls:?}"
         );
+    }
+
+    #[test]
+    fn an_item_nobody_buys_does_not_take_a_place_however_good_its_price() {
+        let env = env();
+        let summary_text = summary(&[
+            "10000002|34|false,4.00,4.10,3.90,0.0,4.00,100000,3,4.00,1",
+            "10000002|35|false,4.00,4.10,3.90,0.0,4.00,100000,3,4.00,1",
+            "10000002|36|false,4.00,4.10,3.90,0.0,4.00,100000,3,4.00,1",
+            "10000043|34|true,5.00,5.10,4.90,0.0,5.00,100000,2,5.00,1",
+            "10000043|35|true,900.00,900.00,900.00,0.0,900.00,100000,2,900.00,1",
+            "10000043|36|true,800.00,800.00,800.00,0.0,800.00,100000,2,800.00,1",
+        ]);
+        let (orders, histories) = station_orders();
+        let esi = EsiFake::new(orders, histories);
+        let (clients, _feed) = clients(&summary_text, &esi, &EveFake::default());
+        let request = Request {
+            top_n: 1,
+            week_sales: Some(WeekSales {
+                days: 7,
+                units: BTreeMap::from([(TRITANIUM, 35), (MEXALLON, 34)]),
+            }),
+            ..request(&env, JITA, AMARR)
+        };
+        let done = run(&request, &clients).expect("the run answers");
+        let ids: Vec<TypeId> = done.items.iter().map(|item| item.type_id).collect();
+        assert_eq!(ids, vec![TRITANIUM]);
+    }
+
+    #[test]
+    fn an_item_over_the_hubs_isk_per_item_does_not_take_a_place() {
+        let env = env();
+        let summary_text = summary(&[
+            "10000002|34|false,4.00,4.10,3.90,0.0,4.00,100000,3,4.00,1",
+            "10000002|35|false,4.01,4.10,3.90,0.0,4.01,100000,3,4.01,1",
+            "10000043|34|true,5.00,5.10,4.90,0.0,5.00,100000,2,5.00,1",
+            "10000043|35|true,900.00,900.00,900.00,0.0,900.00,100000,2,900.00,1",
+        ]);
+        let (orders, histories) = station_orders();
+        let esi = EsiFake::new(orders, histories);
+        let (clients, _feed) = clients(&summary_text, &esi, &EveFake::default());
+        let request = Request {
+            top_n: 1,
+            hub: Some(Hub {
+                max_per_item: Money::parse_isk("4.00").expect("a price"),
+                ..Hub::default()
+            }),
+            ..request(&env, JITA, AMARR)
+        };
+        let done = run(&request, &clients).expect("the run answers");
+        let ids: Vec<TypeId> = done.items.iter().map(|item| item.type_id).collect();
+        assert_eq!(ids, vec![TRITANIUM]);
     }
 
     #[test]
@@ -1414,14 +1703,17 @@ mod tests {
     }
 
     #[test]
-    fn list_and_sell_now_rank_the_same_two_items_in_opposite_order() {
+    fn both_price_modes_rank_by_the_better_way_and_fetch_an_item_only_one_way_earns() {
         let env = env();
+        // PYERITE earns more when listed: 8.10 less tax and broker against a 4.00 source beats
+        // its 4.55 buy order. TRITANIUM earns only into the buy order: its 4.60 ask loses money
+        // against 4.00, so ranking must still fetch it.
         let summary_text = summary(&[
             "10000002|34|false,4.00,4.10,3.90,0.0,4.00,100000,3,4.00,1",
             "10000002|35|false,4.00,4.10,3.90,0.0,4.00,100000,3,4.00,1",
-            "10000043|34|true,6.05,6.10,5.90,0.0,6.05,100000,2,6.00,1",
+            "10000043|34|true,4.10,4.20,4.00,0.0,4.10,100000,2,4.10,1",
+            "10000043|34|false,4.60,4.70,4.50,0.0,4.60,100000,2,4.60,1",
             "10000043|35|true,4.55,4.60,4.40,0.0,4.55,100000,2,4.50,1",
-            "10000043|34|false,4.60,4.70,4.50,0.0,4.60,100000,2,4.55,1",
             "10000043|35|false,8.10,8.20,8.00,0.0,8.10,100000,2,8.05,1",
         ]);
         let (orders, histories) = station_orders();
@@ -1432,7 +1724,7 @@ mod tests {
         let (clients_now, _feed_now) = clients(&summary_text, &esi, &eve);
         let done_now = run(&sell_now, &clients_now).expect("sell now answers");
         let ids_now: Vec<TypeId> = done_now.items.iter().map(|item| item.type_id).collect();
-        assert_eq!(ids_now, vec![TRITANIUM, PYERITE]);
+        assert_eq!(ids_now, vec![PYERITE, TRITANIUM]);
 
         let mut list = request(&env, JITA, AMARR);
         list.price_mode = PriceMode::List;
@@ -1440,5 +1732,137 @@ mod tests {
         let done_list = run(&list, &clients_list).expect("list answers");
         let ids_list: Vec<TypeId> = done_list.items.iter().map(|item| item.type_id).collect();
         assert_eq!(ids_list, vec![PYERITE, TRITANIUM]);
+        assert!(done_list.items.iter().any(|item| item.type_id == TRITANIUM));
+    }
+
+    #[test]
+    fn one_failed_item_is_skipped_and_the_rest_are_fetched() {
+        let env = env();
+        let summary_text = profitable_summary(&[TRITANIUM, PYERITE, MEXALLON]);
+        let (mut orders, histories) = station_orders();
+        orders.remove(&(FORGE, PYERITE));
+        let esi = EsiFake::new(orders, histories);
+        let eve = EveFake::default();
+        let (clients, _feed) = clients(&summary_text, &esi, &eve);
+        let request = request(&env, JITA, AMARR);
+        let done = run(&request, &clients).expect("the update answers");
+        let mut ids: Vec<TypeId> = done.items.iter().map(|item| item.type_id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![TRITANIUM, MEXALLON]);
+        assert_eq!(done.skipped, vec![PYERITE]);
+        assert_eq!(done.books.len(), 2);
+        let urls = esi.calls();
+        assert_eq!(
+            urls.len(),
+            9,
+            "four requests for each good item and one for the failed item: {urls:?}"
+        );
+        let pyerite_requests = urls
+            .iter()
+            .filter(|url| market_key(url).1 == PYERITE)
+            .count();
+        assert_eq!(
+            pyerite_requests, 1,
+            "the failed item's history is not asked for after its orders fail"
+        );
+    }
+
+    #[test]
+    fn five_failed_items_in_a_row_stop_asking() {
+        let env = env();
+        let summary_text =
+            profitable_summary(&[TRITANIUM, PYERITE, MEXALLON, ISOGEN, 38, 39, 40, 2456]);
+        let esi = EsiFake::new(BTreeMap::new(), BTreeMap::new());
+        let eve = EveFake::default();
+        let (clients, _feed) = clients(&summary_text, &esi, &eve);
+        let mut request = request(&env, JITA, AMARR);
+        request.week_sales = Some(WeekSales {
+            days: 7,
+            units: [TRITANIUM, PYERITE, MEXALLON, ISOGEN, 38, 39, 40, 2456]
+                .map(|type_id| (type_id, 7_000))
+                .into(),
+        });
+        let error = run(&request, &clients).expect_err("five failures stop the update");
+        assert!(
+            error.starts_with("Could not read the source order book: "),
+            "{error}"
+        );
+        assert_eq!(
+            esi.calls().len(),
+            5,
+            "no request is made after the fifth failed item"
+        );
+    }
+
+    #[test]
+    fn an_error_limit_answer_stops_at_once() {
+        let env = env();
+        let summary_text = profitable_summary(&[TRITANIUM, PYERITE, MEXALLON]);
+        let feed = SummaryFeed::new(&summary_text);
+        let http = StatusHttp::new(420, &[("x-esi-error-limit-reset", "41")]);
+        let clients = Clients {
+            markets: Arc::new(Mutex::new(None)),
+            bytes: Arc::new(feed),
+            http: Arc::new(http.clone()),
+            eve: Arc::new(Mutex::new(Box::new(EveFake::default()))),
+        };
+        let request = request(&env, JITA, AMARR);
+        let error = run(&request, &clients).expect_err("the error limit stops the update");
+        assert_eq!(
+            error,
+            "Could not read the source order book: EVE asked the app to stop for 41 s after too many failed requests"
+        );
+        assert_eq!(http.calls(), 1, "no further item is asked for");
+    }
+
+    #[test]
+    fn a_refused_login_answer_stops_at_once() {
+        let env = env();
+        let summary_text = profitable_summary(&[TRITANIUM, PYERITE, MEXALLON]);
+        let feed = SummaryFeed::new(&summary_text);
+        let http = StatusHttp::new(403, &[]);
+        let clients = Clients {
+            markets: Arc::new(Mutex::new(None)),
+            bytes: Arc::new(feed),
+            http: Arc::new(http.clone()),
+            eve: Arc::new(Mutex::new(Box::new(EveFake::default()))),
+        };
+        let request = request(&env, JITA, AMARR);
+        let error = run(&request, &clients).expect_err("the refused login stops the update");
+        assert!(
+            error.starts_with("Could not read the source order book: EVE refused "),
+            "{error}"
+        );
+        assert_eq!(http.calls(), 1, "no further item is asked for");
+    }
+
+    #[test]
+    fn a_structure_order_list_failure_stops_before_price_files_and_item_requests() {
+        let env = env();
+        let esi = EsiFake::new(BTreeMap::new(), BTreeMap::new());
+        let eve = EveFake::default();
+        eve.set_info(111, STRUCTURE, Ok(Some(structure_info())));
+        eve.set_orders(
+            111,
+            id_u64(STRUCTURE),
+            Err("structure orders down".to_owned()),
+        );
+        let (clients, feed) = clients(&summary(&[]), &esi, &eve);
+        let request = Request {
+            to: STRUCTURE,
+            characters: vec![111],
+            ..request(&env, JITA, STRUCTURE)
+        };
+        let error = run(&request, &clients).expect_err("the structure list fails the update");
+        assert_eq!(
+            error,
+            "could not reach EVE's servers: structure orders down"
+        );
+        assert_eq!(
+            eve.order_calls(),
+            vec![(111, id_u64(STRUCTURE), JITA_SYSTEM)]
+        );
+        assert!(esi.calls().is_empty());
+        assert_eq!(feed.calls(), 0);
     }
 }

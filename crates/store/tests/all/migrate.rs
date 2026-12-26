@@ -135,6 +135,17 @@ mod tests {
         i64,
         i64,
         Option<i64>,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
     );
 
     fn hubs(path: &Path) -> Vec<HubRow> {
@@ -144,7 +155,9 @@ mod tests {
                 "SELECT id, name, from_station, to_station, buy_style, sell_style,
                         fill_days, buy_structure_fee, sell_structure_fee, stock_days,
                         max_per_item, min_sold_day, rate_mode, price_mode, top_n,
-                        cargo_m3, budget
+                        cargo_m3, budget, outbid, undercut, hauling, service, own_per_m3,
+                        own_per_jump, own_per_contract, own_collateral_ppm, own_minimum,
+                        own_max_m3, own_max_collateral
                  FROM hubs ORDER BY id",
             )
             .expect("prepare");
@@ -168,6 +181,17 @@ mod tests {
                     row.get(14)?,
                     row.get(15)?,
                     row.get(16)?,
+                    row.get(17)?,
+                    row.get(18)?,
+                    row.get(19)?,
+                    row.get(20)?,
+                    row.get(21)?,
+                    row.get(22)?,
+                    row.get(23)?,
+                    row.get(24)?,
+                    row.get(25)?,
+                    row.get(26)?,
+                    row.get(27)?,
                 ))
             })
             .expect("query");
@@ -220,7 +244,7 @@ mod tests {
         );
         assert_eq!(scalar::<i64>(&path, "SELECT created_at FROM meta"), 1_000);
         assert_eq!(scalar::<u32>(&path, "PRAGMA user_version"), 0);
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_458);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_459);
         assert_eq!(scalar::<i64>(&path, "SELECT count(*) FROM hubs"), 0);
         assert!(!table_exists(&path, "migrations"));
         assert!(!aside_of(&path).exists());
@@ -265,7 +289,7 @@ mod tests {
         drop(opened);
         assert_eq!(scalar::<i64>(&path, "SELECT count(*) FROM plans"), 1);
         assert_eq!(scalar::<i64>(&path, "SELECT created_at FROM meta"), 1_000);
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_458);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_459);
         assert_eq!(scalar::<u32>(&path, "PRAGMA user_version"), 0);
         assert!(dir.path().join("backups/user-step-1-2000.sqlite").exists());
         assert!(!aside_of(&path).exists());
@@ -277,7 +301,7 @@ mod tests {
         let path = dir.path().join("eve.db");
         drop(Store::open(&path, 1_000).expect("open"));
         raw(&path)
-            .pragma_update(None, "application_id", 1_297_043_459)
+            .pragma_update(None, "application_id", 1_297_043_460)
             .expect("mark newer");
         let before = std::fs::read(&path).expect("read");
 
@@ -461,6 +485,17 @@ mod tests {
                     50,
                     9_500_000_000,
                     Some(5_000_000_000_000),
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
                 ),
                 HubRow(
                     2,
@@ -479,6 +514,17 @@ mod tests {
                     0,
                     50,
                     625_000_000,
+                    None,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
                     None,
                 ),
             ]
@@ -547,6 +593,17 @@ mod tests {
                 0,
                 50,
                 625_000_000,
+                None,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
                 None,
             )]
         );
@@ -1170,8 +1227,331 @@ CREATE INDEX change_list_by_kind_id_time ON change_list (kind, entity_id, at);
         assert!(temporary.is_dir(), "the obstacle folder is left alone");
     }
 
+    const STEP_TWO_LAYOUT: &str = r#"
+CREATE TABLE hubs (
+    id INTEGER PRIMARY KEY,
+    name TEXT COLLATE NOCASE NOT NULL UNIQUE CHECK (length(name) > 0),
+    from_station INTEGER NOT NULL DEFAULT 60003760,
+    to_station INTEGER NOT NULL DEFAULT 60008494,
+    buy_style INTEGER NOT NULL DEFAULT 0 CHECK (buy_style IN (0, 1)),
+    sell_style INTEGER NOT NULL DEFAULT 1 CHECK (sell_style IN (0, 1)),
+    fill_days INTEGER CHECK (fill_days BETWEEN 1 AND 365),
+    buy_structure_fee INTEGER CHECK (buy_structure_fee BETWEEN 0 AND 500000),
+    sell_structure_fee INTEGER CHECK (sell_structure_fee BETWEEN 0 AND 500000),
+    stock_days INTEGER NOT NULL DEFAULT 7,
+    max_per_item INTEGER NOT NULL DEFAULT 2000000000000,
+    min_sold_day INTEGER NOT NULL DEFAULT 5,
+    rate_mode INTEGER NOT NULL DEFAULT 0 CHECK (rate_mode IN (0, 1)),
+    price_mode INTEGER NOT NULL DEFAULT 0 CHECK (price_mode IN (0, 1)),
+    top_n INTEGER NOT NULL DEFAULT 50,
+    cargo_m3 INTEGER NOT NULL CHECK (cargo_m3 >= 0),
+    budget INTEGER CHECK (budget >= 0)
+);
+CREATE TABLE hub_stock_items (
+    hub INTEGER NOT NULL REFERENCES hubs (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    PRIMARY KEY (hub, type_id)
+) WITHOUT ROWID;
+CREATE TABLE hub_hidden (
+    hub INTEGER NOT NULL REFERENCES hubs (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    PRIMARY KEY (hub, type_id)
+) WITHOUT ROWID;
+CREATE TABLE hub_item_styles (
+    hub INTEGER NOT NULL REFERENCES hubs (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    buy_style INTEGER NOT NULL CHECK (buy_style IN (0, 1)),
+    PRIMARY KEY (hub, type_id)
+) WITHOUT ROWID;
+CREATE TABLE hub_characters (
+    hub INTEGER NOT NULL REFERENCES hubs (id) ON DELETE CASCADE,
+    character_id INTEGER NOT NULL CHECK (character_id > 0),
+    PRIMARY KEY (hub, character_id)
+) WITHOUT ROWID;
+CREATE TABLE hub_reads (
+    hub INTEGER NOT NULL REFERENCES hubs (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    at INTEGER NOT NULL,
+    listed_units INTEGER NOT NULL CHECK (listed_units >= 0),
+    seller_count INTEGER NOT NULL CHECK (seller_count >= 0),
+    your_7d_units INTEGER NOT NULL CHECK (your_7d_units >= 0),
+    region_7d_units INTEGER NOT NULL CHECK (region_7d_units >= 0),
+    PRIMARY KEY (hub, type_id, at)
+) WITHOUT ROWID;
+CREATE TABLE order_placements (
+    character_id INTEGER NOT NULL CHECK (character_id >= 0),
+    order_id INTEGER NOT NULL CHECK (order_id >= 1),
+    issued INTEGER NOT NULL,
+    location_id INTEGER NOT NULL CHECK (location_id >= 1),
+    PRIMARY KEY (character_id, order_id, issued)
+) WITHOUT ROWID;
+"#;
+
+    /// Adds one freight route and a service with this id.
+    fn add_service(conn: &Connection, service: i64) {
+        conn.execute(
+            "INSERT INTO routes (id, from_system, to_system) VALUES (1, 30000142, 30002187)",
+            [],
+        )
+        .expect("route");
+        conn.execute(
+            "INSERT INTO services (id, route_id, name, route_kind)
+             VALUES (?1, 1, 'Freight', 0)",
+            [service],
+        )
+        .expect("service");
+    }
+
+    /// Adds a trade-route setup row with these stations and service.
+    fn insert_setup(
+        conn: &Connection,
+        name: &str,
+        from_station: i64,
+        to_station: i64,
+        service: Option<i64>,
+    ) {
+        conn.execute(
+            "INSERT INTO trade_route_setups
+                (id, name, from_station, to_station, cargo_m3, budget, sell_mode,
+                    min_margin_ppm, service)
+             VALUES (100, ?1, ?2, ?3, 625000000, NULL, 1, 0, ?4)",
+            params![name, from_station, to_station, service],
+        )
+        .expect("setup");
+    }
+
+    /// A real step 2 file: the step 1 layout, the hub tables, and one hub with stock items,
+    /// hidden items, an item style override and characters.
+    fn step_two_fixture(path: &Path) {
+        let conn = raw(path);
+        conn.execute_batch(STEP_ONE_LAYOUT)
+            .expect("step one layout");
+        conn.execute_batch(STEP_TWO_LAYOUT)
+            .expect("step two layout");
+        conn.execute(
+            "INSERT INTO meta (id, layout, created_at) VALUES (1, ?1, 1000)",
+            [STEP_ONE_LAYOUT],
+        )
+        .expect("meta");
+        conn.execute(
+            "INSERT INTO hubs (id, name, from_station, to_station, buy_style, sell_style,
+                fill_days, buy_structure_fee, sell_structure_fee, stock_days, max_per_item,
+                min_sold_day, rate_mode, price_mode, top_n, cargo_m3, budget)
+             VALUES (5, 'Jita to Amarr', 60003760, 60008494, 1, 0, 14, 25000, 15000, 10,
+                1500000000000, 9, 1, 1, 10, 950000000, 5000000000000)",
+            [],
+        )
+        .expect("hub");
+        conn.execute(
+            "INSERT INTO hub_stock_items (hub, type_id) VALUES (5, 34), (5, 36)",
+            [],
+        )
+        .expect("stock items");
+        conn.execute("INSERT INTO hub_hidden (hub, type_id) VALUES (5, 35)", [])
+            .expect("hidden item");
+        conn.execute(
+            "INSERT INTO hub_item_styles (hub, type_id, buy_style) VALUES (5, 34, 1)",
+            [],
+        )
+        .expect("item style");
+        conn.execute(
+            "INSERT INTO hub_characters (hub, character_id) VALUES (5, 9001), (5, 9002)",
+            [],
+        )
+        .expect("characters");
+        conn.pragma_update(None, "application_id", 1_297_043_458)
+            .expect("mark step 2");
+    }
+
+    #[test]
+    fn a_step_two_file_upgrades_to_step_three_keeping_hubs_stock_and_characters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        step_two_fixture(&path);
+        let before = std::fs::read(&path).expect("read before");
+
+        let opened = Store::open(&path, 3_000).expect("open");
+
+        assert_eq!(opened.started_fresh, None);
+        drop(opened);
+        assert!(dir.path().join("backups/user-step-2-3000.sqlite").exists());
+        assert_eq!(
+            std::fs::read(dir.path().join("backups/user-step-2-3000.sqlite")).expect("backup"),
+            before
+        );
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_459);
+        assert_eq!(
+            hubs(&path),
+            vec![HubRow(
+                5,
+                "Jita to Amarr".to_owned(),
+                60_003_760,
+                60_008_494,
+                1,
+                0,
+                Some(14),
+                Some(25_000),
+                Some(15_000),
+                10,
+                1_500_000_000_000,
+                9,
+                1,
+                1,
+                10,
+                950_000_000,
+                Some(5_000_000_000_000),
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )]
+        );
+        assert_eq!(child_ids(&path, "hub_stock_items", "type_id", 5), [34, 36]);
+        assert_eq!(child_ids(&path, "hub_hidden", "type_id", 5), [35]);
+        assert_eq!(child_ids(&path, "hub_item_styles", "type_id", 5), [34]);
+        assert_eq!(
+            child_ids(&path, "hub_characters", "character_id", 5),
+            [9001, 9002]
+        );
+    }
+
+    #[test]
+    fn a_step_one_setup_with_a_service_gives_its_hub_the_service_and_hauling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        legacy_fixture(&path, "pinned:34,36;hidden:35");
+        {
+            let conn = raw(&path);
+            add_service(&conn, 7);
+            conn.execute(
+                "UPDATE trade_route_setups SET service = 7 WHERE name = 'Jita to Amarr'",
+                [],
+            )
+            .expect("setup service");
+        }
+
+        drop(Store::open(&path, 2_000).expect("open"));
+
+        let rows = hubs(&path);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].19, rows[0].20), (1, Some(7)));
+        assert_eq!((rows[1].19, rows[1].20), (0, None));
+    }
+
+    #[test]
+    fn a_step_two_hub_matching_a_setup_takes_its_service_and_hauling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        step_two_fixture(&path);
+        {
+            let conn = raw(&path);
+            add_service(&conn, 8);
+            insert_setup(&conn, "Jita to Amarr", 60_003_760, 60_008_494, Some(8));
+        }
+
+        drop(Store::open(&path, 3_000).expect("open"));
+
+        let rows = hubs(&path);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].19, rows[0].20), (1, Some(8)));
+    }
+
+    #[test]
+    fn a_hub_stays_unhauled_when_its_setup_has_no_service() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        step_two_fixture(&path);
+        insert_setup(&raw(&path), "Jita to Amarr", 60_003_760, 60_008_494, None);
+
+        drop(Store::open(&path, 3_000).expect("open"));
+
+        let rows = hubs(&path);
+        assert_eq!((rows[0].19, rows[0].20), (0, None));
+    }
+
+    #[test]
+    fn a_hub_stays_unhauled_when_its_setups_stations_differ_from_the_hub() {
+        for (from_station, to_station) in [(60_008_494, 60_008_494), (60_003_760, 60_003_760)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("eve.db");
+            step_two_fixture(&path);
+            {
+                let conn = raw(&path);
+                add_service(&conn, 8);
+                insert_setup(&conn, "Jita to Amarr", from_station, to_station, Some(8));
+            }
+
+            drop(Store::open(&path, 3_000).expect("open"));
+
+            let rows = hubs(&path);
+            assert_eq!(
+                (rows[0].19, rows[0].20),
+                (0, None),
+                "stations {from_station} to {to_station}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hub_stays_unhauled_when_its_setups_service_was_deleted() {
+        for foreign_keys in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("eve.db");
+            step_two_fixture(&path);
+            {
+                let conn = raw(&path);
+                conn.pragma_update(None, "foreign_keys", foreign_keys)
+                    .expect("foreign keys");
+                add_service(&conn, 8);
+                insert_setup(&conn, "Jita to Amarr", 60_003_760, 60_008_494, Some(8));
+                conn.execute("DELETE FROM services WHERE id = 8", [])
+                    .expect("delete service");
+            }
+
+            drop(Store::open(&path, 3_000).expect("open"));
+
+            let rows = hubs(&path);
+            assert_eq!(
+                (rows[0].19, rows[0].20),
+                (0, None),
+                "foreign keys {foreign_keys}"
+            );
+        }
+    }
+
     #[test]
     fn a_new_file_stores_the_frozen_step_one_layout_text() {
         assert_eq!(layout_of_a_new_file(), STEP_ONE_LAYOUT);
+    }
+
+    #[test]
+    fn step_one_and_step_two_files_upgrade_with_no_item_sells() {
+        for step in [1, 2] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("eve.db");
+            if step == 1 {
+                legacy_fixture(&path, "pinned:34;hidden:35");
+            } else {
+                step_two_fixture(&path);
+            }
+            assert!(!table_exists(&path, "hub_item_sells"), "step {step} before");
+
+            drop(Store::open(&path, 4_000).expect("open"));
+
+            assert!(table_exists(&path, "hub_item_sells"), "step {step} after");
+            assert_eq!(
+                scalar::<i64>(&path, "SELECT count(*) FROM hub_item_sells"),
+                0,
+                "step {step} rows"
+            );
+            assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_459);
+        }
     }
 }

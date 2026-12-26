@@ -1,16 +1,20 @@
 //! The hub card: one trade hub's seven-day sales, fees and net, its settings button and its
 //! Buy, Sell, Budget and Cargo chips.
 
-use egui::{FontId, Rect, Sense, TextStyle, Ui, pos2, vec2};
+use egui::{Context, FontId, Rect, Sense, TextStyle, Ui, pos2, vec2};
 use mop_core::money::Money;
+use mop_core::volume::Volume;
 
 use crate::kit::cards::{Setup, setup_card};
 use crate::kit::controls::{ChipState, chip};
-use crate::kit::fmt::{Separators, short};
+use crate::kit::fmt::{self, Separators, short};
 use crate::kit::frame::{Pair, ValueTone};
 use crate::kit::numbers;
-use crate::kit::presets::{PresetEvent, Presets, preset_chip};
+use crate::kit::presets::{PresetEvent, Presets, preset_chip_showing};
 use crate::theme::{Style, height, space, text};
+
+/// Ten-thousandths in one whole m³ or ISK.
+const TEN_THOUSANDTHS_PER_UNIT: i64 = 10_000;
 
 /// What the player did on the hub card this frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -106,11 +110,15 @@ pub struct Card<'a> {
     pub buy: &'a str,
     /// The Sell chip's value.
     pub sell: &'a str,
+    /// The cargo as text when it is not a whole number of m³, which no preset can show.
+    pub cargo_exact: Option<&'a str>,
+    /// The budget as text when it is not a whole number of ISK.
+    pub budget_exact: Option<&'a str>,
 }
 
 /// A pending amount as short text, or an em dash when the wallets were not all read.
 fn amount_text(amount: Option<Money>, sep: Separators) -> String {
-    amount.map_or_else(|| "—".to_owned(), |amount| short(amount, sep))
+    amount.map_or_else(|| fmt::MISSING.to_owned(), |amount| short(amount, sep))
 }
 
 /// The width of `text` in `font`.
@@ -130,6 +138,56 @@ fn preset_action(event: PresetEvent) -> Option<Action> {
     }
 }
 
+/// The exact cargo text when the volume is not a whole m³, else `None`.
+pub fn cargo_exact(volume: Volume, ctx: &Context) -> Option<String> {
+    if volume
+        .ten_thousandths()
+        .checked_rem(TEN_THOUSANDTHS_PER_UNIT)
+        == Some(0)
+    {
+        return None;
+    }
+    let sep = numbers::style(ctx).separators;
+    Some(format!("{} m³", grouped_plain(&volume.to_plain(), sep)))
+}
+
+/// The exact budget text when the budget is not a whole number of ISK, else `None`.
+pub fn budget_exact(budget: Option<Money>, ctx: &Context) -> Option<String> {
+    let budget = budget?;
+    if budget
+        .ten_thousandths()
+        .checked_rem(TEN_THOUSANDTHS_PER_UNIT)
+        == Some(0)
+    {
+        return None;
+    }
+    let sep = numbers::style(ctx).separators;
+    Some(grouped_plain(&budget.to_plain(), sep))
+}
+
+/// Writes an ungrouped exact decimal with the player's separators.
+fn grouped_plain(plain: &str, sep: Separators) -> String {
+    let (whole, fraction) = plain.split_once('.').unwrap_or((plain, ""));
+    let negative = whole.starts_with('-');
+    let digits = whole.strip_prefix('-').unwrap_or(whole);
+    let len = digits.len();
+    let mut out = String::with_capacity(plain.len() + len / 3 + 1);
+    if negative {
+        out.push('-');
+    }
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (len - index).is_multiple_of(3) {
+            out.push(sep.group());
+        }
+        out.push(digit);
+    }
+    if !fraction.is_empty() {
+        out.push(sep.decimal());
+        out.push_str(fraction);
+    }
+    out
+}
+
 /// Draws the hub card: the hub's name and source, its three seven-day numbers, the Hub settings
 /// button and the Buy, Sell, Budget and Cargo chips. Returns what the player clicked.
 pub fn show(
@@ -138,6 +196,7 @@ pub fn show(
     card: &Card<'_>,
     budget: &mut Presets,
     cargo: &mut Presets,
+    freight: &mut dyn FnMut(&mut Ui),
 ) -> Action {
     let sep = numbers::style(ui.ctx()).separators;
     let top = ui.cursor().min;
@@ -181,12 +240,25 @@ pub fn show(
             if chip(ui, style, "Sell", card.sell, ChipState::Plain).clicked() {
                 action = Action::Sell;
             }
-            if let Some(next) = preset_action(preset_chip(ui, style, "Budget", budget)) {
+            if let Some(next) = preset_action(preset_chip_showing(
+                ui,
+                style,
+                "Budget",
+                budget,
+                card.budget_exact,
+            )) {
                 action = next;
             }
-            if let Some(next) = preset_action(preset_chip(ui, style, "Cargo", cargo)) {
+            if let Some(next) = preset_action(preset_chip_showing(
+                ui,
+                style,
+                "Cargo",
+                cargo,
+                card.cargo_exact,
+            )) {
                 action = next;
             }
+            freight(ui);
         },
     );
     let body = text::BODY.font();
@@ -314,6 +386,8 @@ mod tests {
             characters: &[],
             buy: "Sell orders",
             sell: "into buy orders",
+            cargo_exact: None,
+            budget_exact: None,
         }
     }
 
@@ -375,7 +449,7 @@ mod tests {
                 let card = sample_card();
                 let mut budget = budget_out.borrow_mut();
                 let mut cargo = cargo_out.borrow_mut();
-                show(ui, &style, &card, &mut budget, &mut cargo);
+                show(ui, &style, &card, &mut budget, &mut cargo, &mut |_| {});
             });
         harness.run_steps(2);
         for label in [
@@ -425,13 +499,20 @@ mod tests {
                 let first = sample_card();
                 let mut budget = budget_out.borrow_mut();
                 let mut cargo = cargo_out.borrow_mut();
-                let first_action = show(ui, &style, &first, &mut budget, &mut cargo);
+                let first_action = show(ui, &style, &first, &mut budget, &mut cargo, &mut |_| {});
                 let second = Card {
                     name: "Rens",
                     ..first
                 };
                 let mut second_cargo = second_out.borrow_mut();
-                let second_action = show(ui, &style, &second, &mut budget, &mut second_cargo);
+                let second_action = show(
+                    ui,
+                    &style,
+                    &second,
+                    &mut budget,
+                    &mut second_cargo,
+                    &mut |_| {},
+                );
                 let next = if first_action == Action::None {
                     second_action
                 } else {
@@ -473,7 +554,7 @@ mod tests {
                 let card = sample_card();
                 let mut budget = budget_presets();
                 let mut cargo = cargo_presets();
-                let next = show(ui, &style, &card, &mut budget, &mut cargo);
+                let next = show(ui, &style, &card, &mut budget, &mut cargo, &mut |_| {});
                 if next != Action::None {
                     action_out.set(next);
                 }
@@ -532,10 +613,10 @@ mod tests {
                 }
                 let mut budget = budget_presets();
                 let mut cargo = cargo_presets();
-                show(ui, &style, &card, &mut budget, &mut cargo);
+                show(ui, &style, &card, &mut budget, &mut cargo, &mut |_| {});
             });
         harness.run_steps(2);
-        assert_eq!(harness.query_all_by_label("—").count(), 1);
+        assert_eq!(harness.query_all_by_label("–").count(), 1);
         let at = harness.get_by_label("7d sales").rect().center();
         let tips = hover_tip(&mut harness, at);
         assert!(
@@ -584,7 +665,7 @@ mod tests {
                 }
                 let mut budget = budget_presets();
                 let mut cargo = cargo_presets();
-                show(ui, &style, &card, &mut budget, &mut cargo);
+                show(ui, &style, &card, &mut budget, &mut cargo, &mut |_| {});
             });
         harness.run_steps(2);
         let at = harness.get_by_label("7d fees").rect().center();

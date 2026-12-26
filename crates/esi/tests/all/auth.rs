@@ -3,7 +3,7 @@
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, VecDeque};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::fs;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -18,7 +18,7 @@ mod tests {
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use mop_esi::auth::{Auth, LoginStart, REVOKE_URL, SCOPES, TOKEN_URL, authorize_url};
     use mop_esi::callback::wait_for_code;
-    use mop_esi::characters::Login;
+    use mop_esi::characters::{Character, CharacterList, ListProblem, Login};
     use mop_esi::error::EsiError;
     use mop_esi::http::{Http, HttpRequest, HttpResponse, Method};
     use mop_esi::jwt::{self, Jwks};
@@ -132,6 +132,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct Memory {
         tokens: Arc<Mutex<BTreeMap<u64, String>>>,
+        refuse_get: Arc<AtomicBool>,
         refuse_set: Arc<AtomicBool>,
     }
 
@@ -139,10 +140,17 @@ mod tests {
         fn holds(&self, id: u64) -> Option<String> {
             locked(&self.tokens).get(&id).cloned()
         }
+
+        fn seed(&self, id: u64, token: &str) {
+            locked(&self.tokens).insert(id, token.to_owned());
+        }
     }
 
     impl SecretStore for Memory {
         fn get(&self, character_id: u64) -> Result<Option<RefreshToken>, EsiError> {
+            if self.refuse_get.load(Ordering::SeqCst) {
+                return Err(EsiError::Keychain("unavailable".to_owned()));
+            }
             Ok(self
                 .holds(character_id)
                 .map(|text| RefreshToken::new(text.as_str())))
@@ -162,11 +170,62 @@ mod tests {
         }
     }
 
+    fn keychain_first(
+        keychain: Box<dyn SecretStore>,
+        file: Box<dyn SecretStore>,
+        keychain_worked: bool,
+    ) -> KeychainFirst {
+        KeychainFirst {
+            keychain,
+            file,
+            keychain_worked,
+        }
+    }
+
+    fn unsaved_reason(auth: &Auth, character_id: u64) -> Option<&str> {
+        auth.unsaved_reason(character_id)
+    }
+
+    fn seed_character(dir: &Path, login: &str) {
+        let rows = json!({
+            "version": 1,
+            "characters": [{
+                "id": CHARACTER,
+                "name": "Test Pilot",
+                "scopes": SCOPES,
+                "added_at": NOW,
+                "login": login,
+            }]
+        });
+        fs::write(dir.join("characters.json"), rows.to_string()).expect("write characters");
+    }
+
     struct Setup {
         dir: TempDir,
         fake: Fake,
         store: Memory,
         auth: Auth,
+    }
+
+    fn open_scripted(dir: &Path, replies: Vec<HttpResponse>) -> (Auth, Fake, Memory) {
+        let fake = Fake::with(replies);
+        let store = Memory::default();
+        let secrets = Secrets {
+            store: Box::new(store.clone()),
+            fallback: None,
+        };
+        let auth = Auth::open(dir, Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        (auth, fake, store)
+    }
+
+    fn sample_character() -> Character {
+        Character {
+            id: CHARACTER,
+            name: "Test Pilot".to_owned(),
+            scopes: BTreeSet::new(),
+            added_at: NOW,
+            login: Login::Ok,
+        }
     }
 
     fn setup(replies: Vec<HttpResponse>) -> Setup {
@@ -536,7 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_store_write_returns_the_error_and_keeps_the_old_token() {
+    fn a_failed_store_write_keeps_the_new_token_unsaved_and_returns_the_access() {
         let mut setup = setup(vec![
             token_reply(&character_token(), "R1"),
             jwks_reply(),
@@ -548,11 +607,14 @@ mod tests {
             .expect("login");
         setup.store.refuse_set.store(true, Ordering::SeqCst);
 
-        let result = setup.auth.access_token(CHARACTER, 1_792_405_140);
-        let error = result.expect_err("refused");
-        assert!(matches!(error, EsiError::Keychain(_)));
+        let access = setup
+            .auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect("access even when the save fails");
+        assert_eq!(access.as_str(), "fresh-access");
         assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R1"));
-        let text = format!("{error:?} {error}");
+        let reason = unsaved_reason(&setup.auth, CHARACTER).expect("unsaved reason");
+        let text = format!("{:?} {reason:?} {reason}", setup.auth);
         assert!(!text.contains("R1") && !text.contains("R2") && !text.contains("fresh-access"));
     }
 
@@ -703,10 +765,7 @@ mod tests {
         let keychain = Memory::default();
         let file = Memory::default();
         file.set(CHARACTER, &RefreshToken::new("R1")).expect("seed");
-        let store = KeychainFirst {
-            keychain: Box::new(keychain.clone()),
-            file: Box::new(file.clone()),
-        };
+        let store = keychain_first(Box::new(keychain.clone()), Box::new(file.clone()), true);
         assert_eq!(
             store
                 .get(CHARACTER)
@@ -720,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn reading_a_keychain_token_removes_an_old_copy_left_in_the_file() {
+    fn reading_prefers_the_file_copy_and_leaves_both_copies() {
         let keychain = Memory::default();
         let file = Memory::default();
         keychain
@@ -728,13 +787,11 @@ mod tests {
             .expect("seed keychain");
         file.set(CHARACTER, &RefreshToken::new("R1"))
             .expect("seed file");
-        let store = KeychainFirst {
-            keychain: Box::new(keychain),
-            file: Box::new(file.clone()),
-        };
+        let store = keychain_first(Box::new(keychain.clone()), Box::new(file.clone()), true);
         let read = store.get(CHARACTER).expect("get").expect("a token");
-        assert_eq!(read.as_str(), "R2");
-        assert_eq!(file.holds(CHARACTER), None);
+        assert_eq!(read.as_str(), "R1");
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R2"));
+        assert_eq!(file.holds(CHARACTER).as_deref(), Some("R1"));
     }
 
     #[test]
@@ -743,10 +800,11 @@ mod tests {
         FileStore::new(dir.path())
             .set(CHARACTER, &RefreshToken::new("R1"))
             .expect("seed");
-        let store = KeychainFirst {
-            keychain: Box::new(Memory::default()),
-            file: Box::new(FileStore::new(dir.path())),
-        };
+        let store = keychain_first(
+            Box::new(Memory::default()),
+            Box::new(FileStore::new(dir.path())),
+            true,
+        );
         store.set(CHARACTER, &RefreshToken::new("R2")).expect("set");
         assert!(!dir.path().join("tokens.json").exists());
     }
@@ -832,8 +890,14 @@ mod tests {
             store: Box::new(Memory::default()),
             fallback: None,
         };
-        let opened = Auth::open(dir.path(), Box::new(Fake::default()), secrets, CLIENT);
-        assert!(matches!(opened, Err(EsiError::BadFile { .. })));
+        let opened = Auth::open(dir.path(), Box::new(Fake::default()), secrets, CLIENT)
+            .expect("opens without the list");
+        assert!(opened.characters().is_empty());
+        assert!(matches!(
+            opened.list_problem(),
+            Some(ListProblem::Unreadable { path, .. }) if path == &dir.path().join("characters.json")
+        ));
+        assert!(dir.path().join("characters.json").is_dir());
 
         let versioned = TempDir::new().expect("temp dir");
         let file = versioned.path().join("characters.json");
@@ -842,12 +906,447 @@ mod tests {
             store: Box::new(Memory::default()),
             fallback: None,
         };
-        let opened = Auth::open(versioned.path(), Box::new(Fake::default()), secrets, CLIENT);
-        assert!(matches!(opened, Err(EsiError::BadFile { .. })));
+        let opened = Auth::open(versioned.path(), Box::new(Fake::default()), secrets, CLIENT)
+            .expect("opens without the list");
+        assert!(opened.characters().is_empty());
+        assert!(matches!(
+            opened.list_problem(),
+            Some(ListProblem::Newer { path }) if path == &file
+        ));
         assert_eq!(
             fs::read_to_string(&file).expect("file"),
             r#"{"version":2,"characters":[]}"#
         );
+    }
+
+    #[test]
+    fn a_missing_or_good_list_has_no_problem() {
+        let dir = TempDir::new().expect("temp dir");
+        let mut list = CharacterList::open(dir.path()).expect("open");
+        assert!(list.all().is_empty());
+        assert!(list.problem().is_none());
+        list.upsert(sample_character()).expect("write");
+        let reopened = CharacterList::open(dir.path()).expect("reopen");
+        assert_eq!(reopened.all().len(), 1);
+        assert_eq!(reopened.all()[0], sample_character());
+        assert!(reopened.problem().is_none());
+        assert_eq!(read_rows(dir.path())["version"], 1);
+
+        let (auth, _fake, _store) = open_scripted(dir.path(), Vec::new());
+        assert!(auth.list_problem().is_none());
+    }
+
+    #[test]
+    fn damaged_character_files_are_set_aside_byte_for_byte() {
+        let cases: &[(&str, &[u8])] = &[
+            ("not json", b"{not json"),
+            (
+                "version 1 with unreadable rows",
+                br#"{"version":1,"characters":[{"id":"not a number"}]}"#,
+            ),
+            ("version zero", br#"{"version":0,"characters":[]}"#),
+            ("no version", br#"{"characters":[]}"#),
+        ];
+        for (label, bytes) in cases.iter().copied() {
+            let dir = TempDir::new().expect("temp dir");
+            let file = dir.path().join("characters.json");
+            fs::write(&file, bytes).expect("write damaged");
+            let list = CharacterList::open(dir.path()).expect("open always gives a list");
+            assert!(list.all().is_empty(), "{label}");
+            let expected = dir.path().join("characters.damaged.json");
+            match list.problem() {
+                Some(ListProblem::SetAside { to }) => assert_eq!(to, &expected, "{label}"),
+                other => panic!("{label}: unexpected problem {other:?}"),
+            }
+            assert!(!file.exists(), "{label}: original moved");
+            assert_eq!(
+                fs::read(&expected).expect("kept damaged file"),
+                bytes,
+                "{label}: exact bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn two_damaged_files_in_a_row_keep_both_and_never_replace_an_existing_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let file = dir.path().join("characters.json");
+        let first = b"first damaged bytes";
+        fs::write(&file, first).expect("first damaged");
+        let opened = CharacterList::open(dir.path()).expect("open");
+        assert!(matches!(
+            opened.problem(),
+            Some(ListProblem::SetAside { to }) if to == &dir.path().join("characters.damaged.json")
+        ));
+        assert_eq!(
+            fs::read(dir.path().join("characters.damaged.json")).expect("first kept"),
+            first
+        );
+
+        let second = b"second damaged bytes";
+        fs::write(&file, second).expect("second damaged");
+        let opened = CharacterList::open(dir.path()).expect("open");
+        assert!(matches!(
+            opened.problem(),
+            Some(ListProblem::SetAside { to }) if to == &dir.path().join("characters.damaged-2.json")
+        ));
+        assert_eq!(
+            fs::read(dir.path().join("characters.damaged.json")).expect("first still kept"),
+            first
+        );
+        assert_eq!(
+            fs::read(dir.path().join("characters.damaged-2.json")).expect("second kept"),
+            second
+        );
+
+        let taken = b"already there, never replaced";
+        fs::write(dir.path().join("characters.damaged-3.json"), taken).expect("taken name");
+        let third = b"third damaged bytes";
+        fs::write(&file, third).expect("third damaged");
+        let opened = CharacterList::open(dir.path()).expect("open");
+        assert!(matches!(
+            opened.problem(),
+            Some(ListProblem::SetAside { to }) if to == &dir.path().join("characters.damaged-4.json")
+        ));
+        assert_eq!(
+            fs::read(dir.path().join("characters.damaged-3.json")).expect("existing kept"),
+            taken
+        );
+        assert_eq!(
+            fs::read(dir.path().join("characters.damaged-4.json")).expect("third kept"),
+            third
+        );
+    }
+
+    #[test]
+    fn a_damaged_list_is_set_aside_and_logins_write_a_good_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let file = dir.path().join("characters.json");
+        let damaged = b"not a character list";
+        fs::write(&file, damaged).expect("damaged file");
+        let (mut auth, fake, store) = open_scripted(
+            dir.path(),
+            vec![
+                token_reply(&character_token(), "R1"),
+                jwks_reply(),
+                token_reply(&character_token(), "R2"),
+            ],
+        );
+        assert!(matches!(
+            auth.list_problem(),
+            Some(ListProblem::SetAside { to }) if to == &dir.path().join("characters.damaged.json")
+        ));
+
+        let start = auth
+            .begin_login_with(&["esi-assets.read_assets.v1"])
+            .expect("login starts");
+        let first = auth.finish_login(&start, "code", NOW).expect("login");
+        assert_eq!(first.id, CHARACTER);
+        assert_eq!(store.holds(CHARACTER).as_deref(), Some("R1"));
+        let rows = read_rows(dir.path());
+        assert_eq!(rows["version"], 1);
+        assert_eq!(rows["characters"].as_array().map(Vec::len), Some(1));
+        assert_eq!(rows["characters"][0]["id"], CHARACTER);
+        assert_eq!(
+            fs::read(dir.path().join("characters.damaged.json")).expect("kept"),
+            damaged
+        );
+
+        let second = auth.finish_login(&start, "code", NOW + 1).expect("re-add");
+        assert_eq!(second.id, CHARACTER);
+        assert_eq!(store.holds(CHARACTER).as_deref(), Some("R2"));
+        assert_eq!(auth.characters().len(), 1);
+        let rows = read_rows(dir.path());
+        assert_eq!(rows["characters"].as_array().map(Vec::len), Some(1));
+        assert_eq!(fake.calls_to(TOKEN_URL).len(), 2);
+    }
+
+    #[test]
+    fn a_newer_list_is_left_untouched_and_refuses_logins_and_writes() {
+        let dir = TempDir::new().expect("temp dir");
+        let file = dir.path().join("characters.json");
+        let bytes: &[u8] = br#"{"version":2,"characters":[]}"#;
+        fs::write(&file, bytes).expect("newer file");
+        let (mut auth, fake, store) = open_scripted(
+            dir.path(),
+            vec![token_reply(&character_token(), "R1"), jwks_reply()],
+        );
+        store.seed(CHARACTER, "R0");
+        assert!(auth.characters().is_empty());
+        assert!(matches!(
+            auth.list_problem(),
+            Some(ListProblem::Newer { path }) if path == &file
+        ));
+
+        let Err(error) = auth.begin_login_with(&["esi-assets.read_assets.v1"]) else {
+            panic!("begin_login should be refused");
+        };
+        assert!(
+            matches!(&error, EsiError::ListRefused { path, reason } if path == &file && reason.contains("newer")),
+            "{error:?}"
+        );
+        let error = auth
+            .finish_login(&start(), "code", NOW)
+            .expect_err("refused");
+        assert!(
+            matches!(&error, EsiError::ListRefused { path, reason } if path == &file && reason.contains("newer")),
+            "{error:?}"
+        );
+        // The bottom line cuts long messages, so the reason must come before the path.
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "your character list was made by a newer version of the app. Update the app first. File: {}",
+                file.display()
+            )
+        );
+        assert_eq!(fake.call_count(), 0);
+        assert_eq!(store.holds(CHARACTER).as_deref(), Some("R0"));
+        assert_eq!(fs::read(&file).expect("file"), bytes);
+
+        let mut list = CharacterList::open(dir.path()).expect("open");
+        let error = list.upsert(sample_character()).expect_err("refused");
+        assert!(matches!(error, EsiError::ListRefused { .. }));
+        let error = list.set_login(CHARACTER, Login::Ok).expect_err("refused");
+        assert!(matches!(error, EsiError::ListRefused { .. }));
+        let error = list.remove(CHARACTER).expect_err("refused");
+        assert!(matches!(error, EsiError::ListRefused { .. }));
+        assert_eq!(fs::read(&file).expect("file"), bytes);
+    }
+
+    #[test]
+    fn an_unreadable_list_starts_empty_refuses_writes_and_leaves_the_store_alone() {
+        let dir = TempDir::new().expect("temp dir");
+        let file = dir.path().join("characters.json");
+        fs::create_dir(&file).expect("folder in place of the list");
+        let (mut auth, fake, store) = open_scripted(
+            dir.path(),
+            vec![token_reply(&character_token(), "R1"), jwks_reply()],
+        );
+        store.seed(CHARACTER, "R0");
+        assert!(auth.characters().is_empty());
+        match auth.list_problem() {
+            Some(ListProblem::Unreadable { path, reason }) => {
+                assert_eq!(path, &file);
+                assert!(!reason.is_empty());
+            }
+            other => panic!("unexpected problem {other:?}"),
+        }
+
+        let Err(error) = auth.begin_login_with(&["esi-assets.read_assets.v1"]) else {
+            panic!("begin_login should be refused");
+        };
+        assert!(
+            matches!(&error, EsiError::ListRefused { path, reason } if path == &file && reason.starts_with("your character list could not be read. ")),
+            "{error:?}"
+        );
+        let error = auth
+            .finish_login(&start(), "code", NOW)
+            .expect_err("refused");
+        assert!(matches!(&error, EsiError::ListRefused { path, .. } if path == &file));
+        assert_eq!(fake.call_count(), 0);
+        assert_eq!(store.holds(CHARACTER).as_deref(), Some("R0"));
+        assert!(file.is_dir());
+
+        let mut list = CharacterList::open(dir.path()).expect("open");
+        let error = list.upsert(sample_character()).expect_err("refused");
+        assert!(matches!(error, EsiError::ListRefused { .. }));
+        let error = list.set_login(CHARACTER, Login::Ok).expect_err("refused");
+        assert!(matches!(error, EsiError::ListRefused { .. }));
+        let error = list.remove(CHARACTER).expect_err("refused");
+        assert!(matches!(error, EsiError::ListRefused { .. }));
+        assert!(file.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_list_that_cannot_be_set_aside_is_left_and_refuses_writes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().expect("temp dir");
+        let file = dir.path().join("characters.json");
+        let bytes: &[u8] = b"damaged and cannot move";
+        fs::write(&file, bytes).expect("damaged file");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555))
+            .expect("lock the folder");
+        let mut list = CharacterList::open(dir.path()).expect("open");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))
+            .expect("unlock the folder");
+        match list.problem() {
+            Some(ListProblem::Stuck { path, reason }) => {
+                assert_eq!(path, &file);
+                assert!(!reason.is_empty());
+            }
+            other => panic!("unexpected problem {other:?}"),
+        }
+        assert_eq!(fs::read(&file).expect("file"), bytes);
+        assert!(!dir.path().join("characters.damaged.json").exists());
+        let error = list.upsert(sample_character()).expect_err("refused");
+        assert!(
+            matches!(&error, EsiError::ListRefused { reason, .. } if reason.starts_with("your character list is damaged and could not be set aside. ")),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(&file).expect("file"), bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_missing_list_is_never_replaced() {
+        let dir = TempDir::new().expect("temp dir");
+        let file = dir.path().join("characters.json");
+        let target = dir.path().join("another-disk/characters.json");
+        std::os::unix::fs::symlink(&target, &file).expect("link");
+        let (auth, fake, _store) = open_scripted(dir.path(), Vec::new());
+        assert!(matches!(
+            auth.list_problem(),
+            Some(ListProblem::Unreadable { path, .. }) if path == &file
+        ));
+        assert!(
+            auth.begin_login_with(&["esi-assets.read_assets.v1"])
+                .is_err()
+        );
+        assert_eq!(fake.call_count(), 0);
+        assert_eq!(fs::read_link(&file).expect("still a link"), target);
+    }
+
+    #[test]
+    fn an_unsaved_login_is_told_once_until_it_is_saved() {
+        let mut setup = setup(vec![
+            token_reply(&character_token(), "R1"),
+            jwks_reply(),
+            token_reply("access-2", "R2"),
+            token_reply("access-3", "R3"),
+            token_reply("access-4", "R4"),
+        ]);
+        setup.store.refuse_set.store(true, Ordering::SeqCst);
+        let character = setup
+            .auth
+            .finish_login(&start(), "code", NOW)
+            .expect("login");
+        let told = setup.auth.take_unsaved();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].name, character.name);
+        assert!(told[0].keychain);
+        assert_eq!(told[0].reason, "the system keychain failed: refused");
+        assert!(setup.auth.take_unsaved().is_empty());
+
+        // Still refused at the next renewal: not told again.
+        setup.auth.access_token(CHARACTER, NOW + 1_200).expect("R2");
+        assert!(setup.auth.take_unsaved().is_empty());
+
+        // Saved, then refused again: that is news.
+        setup.store.refuse_set.store(false, Ordering::SeqCst);
+        setup.auth.access_token(CHARACTER, NOW + 2_400).expect("R3");
+        assert!(setup.auth.take_unsaved().is_empty());
+        setup.store.refuse_set.store(true, Ordering::SeqCst);
+        setup.auth.access_token(CHARACTER, NOW + 3_600).expect("R4");
+        assert_eq!(setup.auth.take_unsaved().len(), 1);
+    }
+
+    #[test]
+    fn a_login_the_plain_file_cannot_take_names_the_file() {
+        let dir = TempDir::new().expect("temp dir");
+        fs::write(dir.path().join("tokens.json"), b"not json").expect("damaged file");
+        let keychain = Memory::default();
+        keychain.refuse_get.store(true, Ordering::SeqCst);
+        keychain.refuse_set.store(true, Ordering::SeqCst);
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain),
+                Box::new(FileStore::new(dir.path())),
+                false,
+            )),
+            fallback: Some("no keychain".to_owned()),
+        };
+        let fake = Fake::with(vec![token_reply(&character_token(), "R1"), jwks_reply()]);
+        let mut auth = Auth::open(dir.path(), Box::new(fake), secrets, CLIENT).expect("open");
+        auth.finish_login(&start(), "code", NOW).expect("login");
+        let told = auth.take_unsaved();
+        assert_eq!(told.len(), 1);
+        assert!(!told[0].keychain);
+        assert!(told[0].reason.contains("tokens.json"), "{}", told[0].reason);
+        assert_eq!(
+            fs::read(dir.path().join("tokens.json")).expect("file"),
+            b"not json"
+        );
+    }
+
+    /// The app starts closing while EVE is answering a renewal.
+    struct ClosesDuringRenewal {
+        answers: Fake,
+        switch: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    }
+
+    impl Http for ClosesDuringRenewal {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            if let Some(switch) = locked(&self.switch).as_ref() {
+                switch.store(true, Ordering::SeqCst);
+            }
+            self.answers.send(request)
+        }
+    }
+
+    #[test]
+    fn a_key_renewed_while_the_app_closes_is_saved() {
+        // The keychain takes the key at once, or only at the last try on exit.
+        for refused_at_first in [false, true] {
+            let dir = TempDir::new().expect("temp dir");
+            seed_character(dir.path(), "ok");
+            let store = Memory::default();
+            store.seed(CHARACTER, "R1");
+            store.refuse_set.store(refused_at_first, Ordering::SeqCst);
+            let fake = Fake::with(vec![token_reply("access-2", "R2")]);
+            let switch = Arc::new(Mutex::new(None));
+            let http = ClosesDuringRenewal {
+                answers: fake.clone(),
+                switch: Arc::clone(&switch),
+            };
+            let secrets = Secrets {
+                store: Box::new(store.clone()),
+                fallback: None,
+            };
+            let mut auth = Auth::open(dir.path(), Box::new(http), secrets, CLIENT).expect("open");
+            *locked(&switch) = Some(auth.closing_switch());
+
+            auth.access_token(CHARACTER, NOW).expect("the renewal ends");
+            assert!(matches!(
+                auth.access_token(CHARACTER, NOW),
+                Err(EsiError::Cancelled)
+            ));
+            store.refuse_set.store(false, Ordering::SeqCst);
+            assert!(auth.close().is_empty());
+            assert_eq!(store.holds(CHARACTER).as_deref(), Some("R2"));
+            assert_eq!(fake.call_count(), 1);
+        }
+    }
+
+    #[test]
+    fn closing_saves_the_key_and_renews_nothing_afterwards() {
+        let mut setup = setup(vec![token_reply(&character_token(), "R1"), jwks_reply()]);
+        setup.store.refuse_set.store(true, Ordering::SeqCst);
+        setup
+            .auth
+            .finish_login(&start(), "code", NOW)
+            .expect("login");
+        assert_eq!(setup.auth.take_unsaved().len(), 1);
+        assert_eq!(setup.auth.close().len(), 1);
+        assert_eq!(setup.store.holds(CHARACTER), None);
+
+        setup.store.refuse_set.store(false, Ordering::SeqCst);
+        assert!(setup.auth.close().is_empty());
+        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R1"));
+
+        let calls = setup.fake.call_count();
+        for now in [NOW, NOW + 1_200] {
+            assert!(matches!(
+                setup.auth.access_token(CHARACTER, now),
+                Err(EsiError::Cancelled)
+            ));
+        }
+        assert!(matches!(
+            setup.auth.finish_login(&start(), "code", NOW),
+            Err(EsiError::Cancelled)
+        ));
+        assert_eq!(setup.fake.call_count(), calls);
     }
 
     #[test]
@@ -858,13 +1357,434 @@ mod tests {
             .set(CHARACTER, &RefreshToken::new("R1"))
             .expect("seed");
         file.set(CHARACTER, &RefreshToken::new("R0")).expect("seed");
-        let store = KeychainFirst {
-            keychain: Box::new(keychain.clone()),
-            file: Box::new(file.clone()),
-        };
+        let store = keychain_first(Box::new(keychain.clone()), Box::new(file.clone()), true);
         store.delete(CHARACTER).expect("delete");
         assert_eq!(keychain.holds(CHARACTER), None);
         assert_eq!(file.holds(CHARACTER), None);
+    }
+
+    #[test]
+    fn a_keychain_that_stays_unreadable_leaves_the_login_ok_and_untouched() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "ok");
+        let keychain = Memory::default();
+        keychain.seed(CHARACTER, "R1");
+        keychain.refuse_get.store(true, Ordering::SeqCst);
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(FileStore::new(dir.path())),
+                false,
+            )),
+            fallback: Some("no keychain".to_owned()),
+        };
+        let fake = Fake::with(Vec::new());
+        let mut auth =
+            Auth::open(dir.path(), Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        let error = auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect_err("keychain unreadable");
+        assert!(matches!(error, EsiError::Keychain(_)));
+        assert_eq!(read_rows(dir.path())["characters"][0]["login"], "ok");
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R1"));
+        assert_eq!(fake.call_count(), 0);
+    }
+
+    #[test]
+    fn a_keychain_that_works_again_saves_the_renewed_key_without_a_file() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "ok");
+        let keychain = Memory::default();
+        keychain.seed(CHARACTER, "R1");
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(FileStore::new(dir.path())),
+                false,
+            )),
+            fallback: Some("no keychain".to_owned()),
+        };
+        let fake = Fake::with(vec![token_reply("fresh-access", "R2")]);
+        let mut auth =
+            Auth::open(dir.path(), Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        let access = auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect("renewed");
+        assert_eq!(access.as_str(), "fresh-access");
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R2"));
+        assert!(!dir.path().join("tokens.json").exists());
+        let refresh = fake.posts_to(TOKEN_URL);
+        assert_eq!(refresh.len(), 1);
+        assert!(body_text(&refresh[0]).contains("refresh_token=R1"));
+    }
+
+    #[test]
+    fn an_expired_character_whose_renewal_succeeds_is_ok_again() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "expired");
+        let store = Memory::default();
+        store.seed(CHARACTER, "R1");
+        let secrets = Secrets {
+            store: Box::new(store.clone()),
+            fallback: None,
+        };
+        let fake = Fake::with(vec![token_reply("fresh-access", "R2")]);
+        let mut auth = Auth::open(dir.path(), Box::new(fake), secrets, CLIENT).expect("open");
+        let access = auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect("renewed");
+        assert_eq!(access.as_str(), "fresh-access");
+        assert_eq!(read_rows(dir.path())["characters"][0]["login"], "ok");
+        assert_eq!(store.holds(CHARACTER).as_deref(), Some("R2"));
+    }
+
+    #[test]
+    fn a_file_token_added_while_away_is_renewed_before_an_old_keychain_token() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "ok");
+        let keychain = Memory::default();
+        keychain.seed(CHARACTER, "R1");
+        FileStore::new(dir.path())
+            .set(CHARACTER, &RefreshToken::new("R2"))
+            .expect("seed file");
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(FileStore::new(dir.path())),
+                true,
+            )),
+            fallback: None,
+        };
+        let fake = Fake::with(vec![token_reply("fresh-access", "R3")]);
+        let mut auth =
+            Auth::open(dir.path(), Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        let access = auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect("renewed");
+        assert_eq!(access.as_str(), "fresh-access");
+        let refresh = fake.posts_to(TOKEN_URL);
+        assert_eq!(refresh.len(), 1);
+        assert!(body_text(&refresh[0]).contains("refresh_token=R2"));
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R3"));
+        assert!(!dir.path().join("tokens.json").exists());
+    }
+
+    #[test]
+    fn a_refused_file_copy_falls_back_to_the_keychain_copy() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "ok");
+        let keychain = Memory::default();
+        keychain.seed(CHARACTER, "R_key");
+        let file = Memory::default();
+        file.seed(CHARACTER, "R_file");
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(file.clone()),
+                true,
+            )),
+            fallback: None,
+        };
+        let fake = Fake::with(vec![
+            reply(
+                400,
+                r#"{"error":"invalid_grant","error_description":"expired"}"#,
+            ),
+            token_reply("fresh-access", "R_new"),
+        ]);
+        let mut auth =
+            Auth::open(dir.path(), Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        let access = auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect("renewed from keychain");
+        assert_eq!(access.as_str(), "fresh-access");
+        assert_eq!(read_rows(dir.path())["characters"][0]["login"], "ok");
+        let refresh = fake.posts_to(TOKEN_URL);
+        assert_eq!(refresh.len(), 2);
+        assert!(body_text(&refresh[0]).contains("refresh_token=R_file"));
+        assert!(body_text(&refresh[1]).contains("refresh_token=R_key"));
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R_new"));
+        assert_eq!(file.holds(CHARACTER), None);
+    }
+
+    #[test]
+    fn both_refused_copies_expire_and_are_deleted() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "ok");
+        let keychain = Memory::default();
+        keychain.seed(CHARACTER, "R_key");
+        let file = Memory::default();
+        file.seed(CHARACTER, "R_file");
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(file.clone()),
+                true,
+            )),
+            fallback: None,
+        };
+        let refused = || {
+            reply(
+                400,
+                r#"{"error":"invalid_grant","error_description":"expired"}"#,
+            )
+        };
+        let fake = Fake::with(vec![refused(), refused()]);
+        let mut auth =
+            Auth::open(dir.path(), Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        let error = auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect_err("expired");
+        assert!(matches!(error, EsiError::LoginExpired));
+        assert_eq!(read_rows(dir.path())["characters"][0]["login"], "expired");
+        assert_eq!(keychain.holds(CHARACTER), None);
+        assert_eq!(file.holds(CHARACTER), None);
+        let refresh = fake.posts_to(TOKEN_URL);
+        assert_eq!(refresh.len(), 2);
+        assert!(body_text(&refresh[0]).contains("refresh_token=R_file"));
+        assert!(body_text(&refresh[1]).contains("refresh_token=R_key"));
+    }
+
+    #[test]
+    fn a_refused_keychain_save_keeps_the_new_key_for_the_next_renewal_and_retries_at_300_seconds() {
+        let mut setup = setup(vec![
+            token_reply(&character_token(), "R1"),
+            jwks_reply(),
+            token_reply("fresh-access", "R2"),
+            token_reply("fresh-access-2", "R3"),
+        ]);
+        setup
+            .auth
+            .finish_login(&start(), "code", NOW)
+            .expect("login");
+        setup.store.refuse_set.store(true, Ordering::SeqCst);
+        let t1 = 1_792_405_140;
+        let first = setup
+            .auth
+            .access_token(CHARACTER, t1)
+            .expect("renewal returns access");
+        assert_eq!(first.as_str(), "fresh-access");
+        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R1"));
+        assert!(unsaved_reason(&setup.auth, CHARACTER).is_some());
+
+        let t2 = t1 + 1200;
+        let second = setup
+            .auth
+            .access_token(CHARACTER, t2)
+            .expect("next renewal");
+        assert_eq!(second.as_str(), "fresh-access-2");
+        assert!(unsaved_reason(&setup.auth, CHARACTER).is_some());
+        let refresh = setup.fake.posts_to(TOKEN_URL);
+        assert_eq!(refresh.len(), 3);
+        assert!(body_text(&refresh[1]).contains("refresh_token=R1"));
+        assert!(body_text(&refresh[2]).contains("refresh_token=R2"));
+        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R1"));
+
+        setup.store.refuse_set.store(false, Ordering::SeqCst);
+        let held_299 = setup.auth.access_token(CHARACTER, t2 + 299).expect("held");
+        assert_eq!(held_299.as_str(), "fresh-access-2");
+        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R1"));
+        assert!(unsaved_reason(&setup.auth, CHARACTER).is_some());
+
+        let held_300 = setup.auth.access_token(CHARACTER, t2 + 300).expect("held");
+        assert_eq!(held_300.as_str(), "fresh-access-2");
+        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R3"));
+        assert!(unsaved_reason(&setup.auth, CHARACTER).is_none());
+    }
+
+    #[test]
+    fn a_failed_new_login_save_keeps_the_key_unsaved_and_never_writes_tokens_json() {
+        let dir = TempDir::new().expect("temp dir");
+        let keychain = Memory::default();
+        keychain.refuse_set.store(true, Ordering::SeqCst);
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(FileStore::new(dir.path())),
+                true,
+            )),
+            fallback: None,
+        };
+        let fake = Fake::with(vec![token_reply(&character_token(), "R1"), jwks_reply()]);
+        let mut auth = Auth::open(dir.path(), Box::new(fake), secrets, CLIENT).expect("open");
+        let character = auth
+            .finish_login(&start(), "code", NOW)
+            .expect("login goes on");
+        assert_eq!(character.login, Login::Ok);
+        assert!(unsaved_reason(&auth, CHARACTER).is_some());
+        assert_eq!(read_rows(dir.path())["characters"][0]["login"], "ok");
+        assert!(!dir.path().join("tokens.json").exists());
+        let held = auth.access_token(CHARACTER, NOW).expect("held access");
+        assert_eq!(held.as_str(), character_token());
+
+        keychain.refuse_set.store(false, Ordering::SeqCst);
+        let held_300 = auth.access_token(CHARACTER, NOW + 300).expect("held");
+        assert_eq!(held_300.as_str(), character_token());
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R1"));
+        assert!(unsaved_reason(&auth, CHARACTER).is_none());
+        assert!(!dir.path().join("tokens.json").exists());
+    }
+
+    #[test]
+    fn dropping_auth_saves_an_unsaved_key_once_the_store_works() {
+        let dir = TempDir::new().expect("temp dir");
+        let keychain = Memory::default();
+        keychain.refuse_set.store(true, Ordering::SeqCst);
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(FileStore::new(dir.path())),
+                true,
+            )),
+            fallback: None,
+        };
+        let fake = Fake::with(vec![token_reply(&character_token(), "R1"), jwks_reply()]);
+        let mut auth = Auth::open(dir.path(), Box::new(fake), secrets, CLIENT).expect("open");
+        auth.finish_login(&start(), "code", NOW)
+            .expect("login goes on");
+        assert!(unsaved_reason(&auth, CHARACTER).is_some());
+        assert_eq!(keychain.holds(CHARACTER), None);
+        keychain.refuse_set.store(false, Ordering::SeqCst);
+        drop(auth);
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R1"));
+    }
+
+    #[test]
+    fn with_no_keychain_add_renew_and_remove_use_tokens_json_and_a_refused_key_expires() {
+        let dir = TempDir::new().expect("temp dir");
+        let keychain = Memory::default();
+        keychain.refuse_get.store(true, Ordering::SeqCst);
+        keychain.refuse_set.store(true, Ordering::SeqCst);
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain),
+                Box::new(FileStore::new(dir.path())),
+                false,
+            )),
+            fallback: Some("no keychain".to_owned()),
+        };
+        let fake = Fake::with(vec![
+            token_reply(&character_token(), "R1"),
+            jwks_reply(),
+            token_reply("fresh-access", "R2"),
+            reply(200, ""),
+            token_reply(&character_token(), "R3"),
+            reply(
+                400,
+                r#"{"error":"invalid_grant","error_description":"expired"}"#,
+            ),
+        ]);
+        let mut auth =
+            Auth::open(dir.path(), Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        let file_path = dir.path().join("tokens.json");
+
+        auth.finish_login(&start(), "code", NOW).expect("add");
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("tokens.json"),
+            r#"{"version":1,"tokens":{"2112625428":"R1"}}"#
+        );
+
+        let renewed = auth.access_token(CHARACTER, 1_792_405_140).expect("renew");
+        assert_eq!(renewed.as_str(), "fresh-access");
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("tokens.json"),
+            r#"{"version":1,"tokens":{"2112625428":"R2"}}"#
+        );
+
+        auth.remove(CHARACTER).expect("remove");
+        let revokes = fake.posts_to(REVOKE_URL);
+        assert_eq!(revokes.len(), 1);
+        assert!(body_text(&revokes[0]).contains("token=R2"));
+        assert!(!file_path.exists());
+        assert!(auth.characters().is_empty());
+
+        auth.finish_login(&start(), "code", NOW).expect("add again");
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("tokens.json"),
+            r#"{"version":1,"tokens":{"2112625428":"R3"}}"#
+        );
+        let error = auth
+            .access_token(CHARACTER, 1_792_406_340)
+            .expect_err("refused");
+        assert!(matches!(error, EsiError::LoginExpired));
+        assert_eq!(read_rows(dir.path())["characters"][0]["login"], "expired");
+        assert!(!file_path.exists());
+    }
+
+    #[test]
+    fn a_readable_but_unwritable_keychain_keeps_the_renewed_key_out_of_tokens_json() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "ok");
+        let keychain = Memory::default();
+        keychain.seed(CHARACTER, "R1");
+        keychain.refuse_set.store(true, Ordering::SeqCst);
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(FileStore::new(dir.path())),
+                false,
+            )),
+            fallback: Some("read only".to_owned()),
+        };
+        let fake = Fake::with(vec![token_reply("fresh-access", "R2")]);
+        let mut auth =
+            Auth::open(dir.path(), Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        let access = auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect("renewed");
+        assert_eq!(access.as_str(), "fresh-access");
+        assert!(unsaved_reason(&auth, CHARACTER).is_some());
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R1"));
+        assert!(!dir.path().join("tokens.json").exists());
+        let refresh = fake.posts_to(TOKEN_URL);
+        assert_eq!(refresh.len(), 1);
+        assert!(body_text(&refresh[0]).contains("refresh_token=R1"));
+    }
+
+    #[test]
+    fn a_refused_unsaved_key_does_not_expire_a_login_the_keychain_may_still_hold() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "ok");
+        let keychain = Memory::default();
+        keychain.seed(CHARACTER, "R1");
+        keychain.refuse_set.store(true, Ordering::SeqCst);
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain.clone()),
+                Box::new(FileStore::new(dir.path())),
+                false,
+            )),
+            fallback: Some("read only".to_owned()),
+        };
+        let refused = || reply(400, r#"{"error":"invalid_grant"}"#);
+        let fake = Fake::with(vec![
+            token_reply("access-2", "R2"),
+            refused(),
+            refused(),
+            token_reply("access-3", "R3"),
+        ]);
+        let mut auth =
+            Auth::open(dir.path(), Box::new(fake.clone()), secrets, CLIENT).expect("open");
+        auth.access_token(CHARACTER, NOW).expect("renewed, unsaved");
+
+        keychain.refuse_get.store(true, Ordering::SeqCst);
+        let error = auth
+            .access_token(CHARACTER, NOW + 1_200)
+            .expect_err("the keychain copy cannot be read");
+        assert!(matches!(error, EsiError::Keychain(_)));
+        assert_eq!(read_rows(dir.path())["characters"][0]["login"], "ok");
+        assert_eq!(keychain.holds(CHARACTER).as_deref(), Some("R1"));
+
+        keychain.refuse_get.store(false, Ordering::SeqCst);
+        let access = auth
+            .access_token(CHARACTER, NOW + 1_201)
+            .expect("the keychain copy still works");
+        assert_eq!(access.as_str(), "access-3");
+        let sent: Vec<String> = fake.posts_to(TOKEN_URL).iter().map(body_text).collect();
+        assert_eq!(sent.len(), 4);
+        for (body, key) in sent.iter().zip(["R1", "R2", "R2", "R1"]) {
+            assert!(body.contains(&format!("refresh_token={key}&")), "{body}");
+        }
     }
 
     #[test]

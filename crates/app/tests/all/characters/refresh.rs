@@ -22,6 +22,17 @@ fn limited(data: &mut CharacterData) -> Results {
     ]
 }
 
+fn login_of(harness: &mut Harness<'_, App>, id: u64) -> Option<Login> {
+    harness
+        .state_mut()
+        .shared_mut()
+        .session
+        .characters()
+        .iter()
+        .find(|character| character.id == id)
+        .map(|character| character.login)
+}
+
 /// Like [`open`], but saves no character file: the session holds only what the fake's login
 /// lists.
 fn open_without_saved(env: &Env, eve: &FakeEve) -> Harness<'static, App> {
@@ -235,6 +246,42 @@ fn an_expired_login_found_on_refresh_is_marked() {
     until(&mut harness, "Main's login", |h| {
         count(h, "Log in again") == 2
     });
+}
+
+#[test]
+fn an_expired_login_stays_expired_when_nothing_was_due() {
+    fn not_yet(_data: &mut CharacterData) -> Results {
+        vec![(Kind::Assets, Ok(Refreshed::NotYet { until: i64::MAX }))]
+    }
+    let env = env();
+    let eve = FakeEve::new(&env, not_yet);
+    let mut harness = open(&env, &eve);
+    assert_eq!(login_of(&mut harness, ALT), Some(Login::Expired));
+    press(&mut harness, "Refresh all", 0);
+    assert_eq!(login_of(&mut harness, ALT), Some(Login::Expired));
+}
+
+#[test]
+fn an_expired_login_clears_after_a_good_refresh_without_a_restart() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    assert_eq!(login_of(&mut harness, ALT), Some(Login::Expired));
+    clear_notices(&mut harness);
+    eve.renew_login_on_refresh.store(true, Ordering::Relaxed);
+    press(&mut harness, "Refresh all", 0);
+    assert_eq!(login_of(&mut harness, ALT), Some(Login::Ok));
+}
+
+#[test]
+fn a_still_expired_login_stays_expired_after_a_refresh() {
+    let env = env();
+    let eve = FakeEve::new(&env, expired);
+    let mut harness = open(&env, &eve);
+    assert_eq!(login_of(&mut harness, ALT), Some(Login::Expired));
+    clear_notices(&mut harness);
+    press(&mut harness, "Refresh all", 0);
+    assert_eq!(login_of(&mut harness, ALT), Some(Login::Expired));
 }
 
 #[test]

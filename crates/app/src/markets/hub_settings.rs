@@ -2,23 +2,30 @@
 
 use std::collections::BTreeSet;
 
-use egui::{Key, Modifiers, TextEdit, Ui, WidgetInfo, WidgetType, Window};
+use egui::{Align, Area, Id, Key, Layout, Modifiers, Order, Rect, RichText, Ui, pos2, vec2};
+use mop_core::freight::RateCard;
 use mop_core::money::{Money, Rate};
 use mop_core::stock::CharacterId;
+use mop_core::volume::Volume;
 use mop_esi::places::FIRST_STRUCTURE_ID;
 use mop_store::Store;
-use mop_store::hubs::{BuyStyle, Hub};
+use mop_store::hubs::{BuyStyle, Hauling, Hub, Reach};
 use mop_store::plans::SellMode;
 
 use super::books::{broker_rate, sales_rate};
 use super::buy_style;
+use super::footer;
+use super::freight::{self, Freight};
 use super::place::PlaceSearch;
 use crate::Shared;
-use crate::kit::cards::{form_card, form_row};
-use crate::kit::tabs::view_tabs;
-use crate::kit::{ButtonKind, add_button};
+use crate::kit::cards::{FormRows, dialog, dialog_form_card, dialog_form_card_with};
+use crate::kit::controls::{self, FIELD_WIDTH};
+use crate::kit::fmt;
+use crate::kit::numbers;
+use crate::kit::{ButtonKind, add_button, add_small_button};
+use crate::setup::freight::{parse_isk, parse_m3, parse_percent};
 use crate::status::Notice;
-use crate::theme::{Style, space, width};
+use crate::theme::{Style, space, text, width};
 
 /// What the player did with the window this frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +48,19 @@ struct Place {
     search: PlaceSearch,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaceSide {
+    From,
+    To,
+}
+
+#[derive(Debug)]
+struct PlacePopup {
+    open: Option<PlaceSide>,
+    rect: Rect,
+    anchors: [Rect; 2],
+}
+
 #[derive(Debug)]
 struct Editor {
     base: Hub,
@@ -48,7 +68,9 @@ struct Editor {
     from: Place,
     to: Place,
     buy_style: BuyStyle,
+    outbid: Reach,
     sell_style: SellMode,
+    undercut: Reach,
     fill_days: String,
     buy_fee: String,
     sell_fee: String,
@@ -56,10 +78,53 @@ struct Editor {
     max_per_item: String,
     min_sold_per_day: String,
     top_n: String,
+    hauling: Hauling,
+    service: Option<i64>,
+    own_rate: String,
+    own_jump: String,
+    own_contract: String,
+    own_collateral: String,
+    own_minimum: String,
+    own_max_contract: String,
+    services: Vec<mop_store::ServiceRow>,
+    route_id: Option<i64>,
+    from_system: Option<u32>,
+    to_system: Option<u32>,
+    service_name: Option<String>,
+    service_open: bool,
+    service_popup_rect: Rect,
+    place_popup: PlacePopup,
+    broker_fee: String,
+    sales_tax: String,
     all: bool,
     picked: BTreeSet<CharacterId>,
     confirm_delete: bool,
     error: Option<String>,
+    preview: PreviewCache,
+}
+
+/// The last `To buy` preview the Freight card drew and the values it was worked out from.
+#[derive(Debug, Default)]
+struct PreviewCache {
+    rows: Vec<footer::Shown>,
+    choice: Option<PreviewChoice>,
+    sep: Option<fmt::Separators>,
+    totals: Option<footer::Totals>,
+}
+
+/// The freight choice an unsaved edit asks the preview to count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreviewChoice {
+    Own {
+        card: Result<RateCard, String>,
+        from_system: Option<u32>,
+        to_system: Option<u32>,
+    },
+    Service {
+        service: Option<mop_store::ServiceRow>,
+        from_system: Option<u32>,
+        to_system: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,11 +144,12 @@ impl HubSettings {
 
     /// `hub.id == 0` creates a new hub on save; any other id edits that hub. An empty `characters`
     /// set means all.
-    pub fn open(&mut self, hub: Hub, characters: &BTreeSet<CharacterId>, cx: &Shared) {
+    pub fn open(&mut self, hub: Hub, characters: &BTreeSet<CharacterId>, cx: &mut Shared) {
         let sde = cx.sde.as_ref();
         let from_name = cx.session.place_label(hub.from_station, sde);
         let to_name = cx.session.place_label(hub.to_station, sde);
-        let editor = Editor {
+        let (broker_fee, sales_tax) = fee_labels(cx);
+        let mut editor = Editor {
             name: hub.name.clone(),
             from: Place {
                 id: hub.from_station,
@@ -96,7 +162,9 @@ impl HubSettings {
                 search: PlaceSearch::default(),
             },
             buy_style: hub.buy_style,
+            outbid: hub.outbid,
             sell_style: hub.sell_style,
+            undercut: hub.undercut,
             fill_days: hub
                 .fill_days
                 .map(|days| days.to_string())
@@ -113,12 +181,44 @@ impl HubSettings {
             max_per_item: money_text(hub.max_per_item),
             min_sold_per_day: hub.min_sold_per_day.to_string(),
             top_n: hub.top_n.to_string(),
+            hauling: hub.hauling,
+            service: hub.service,
+            own_rate: hub.own_rates.per_m3.map(money_text).unwrap_or_default(),
+            own_jump: hub.own_rates.per_jump.map(money_text).unwrap_or_default(),
+            own_contract: hub
+                .own_rates
+                .per_contract
+                .map(money_text)
+                .unwrap_or_default(),
+            own_collateral: hub
+                .own_rates
+                .collateral
+                .map(Rate::to_percent_string)
+                .unwrap_or_default(),
+            own_minimum: hub.own_rates.minimum.map(money_text).unwrap_or_default(),
+            own_max_contract: hub.own_rates.max_m3.map(volume_text).unwrap_or_default(),
+            services: Vec::new(),
+            route_id: None,
+            from_system: None,
+            to_system: None,
+            service_name: None,
+            service_open: false,
+            service_popup_rect: Rect::NOTHING,
+            place_popup: PlacePopup {
+                open: None,
+                rect: Rect::NOTHING,
+                anchors: [Rect::NOTHING; 2],
+            },
+            broker_fee,
+            sales_tax,
             all: characters.is_empty(),
             picked: characters.clone(),
             confirm_delete: false,
             error: None,
+            preview: PreviewCache::default(),
             base: hub,
         };
+        refresh_route(&mut editor, cx, false);
         self.editor = Some(editor);
     }
 
@@ -127,7 +227,7 @@ impl HubSettings {
         self.editor = None;
     }
 
-    pub fn show(&mut self, ui: &mut Ui, cx: &mut Shared) -> Outcome {
+    pub fn show(&mut self, ui: &mut Ui, cx: &mut Shared, shown: &[footer::Shown]) -> Outcome {
         let editor = &mut self.editor;
         if editor.is_none() {
             return Outcome::None;
@@ -141,22 +241,57 @@ impl HubSettings {
         } else {
             "Hub settings"
         };
-        let mut open = true;
-        let mut action = ButtonAction::None;
-        Window::new(title)
-            .collapsible(false)
-            .default_width(width::FORM_LABEL + width::POPOVER + width::RAIL)
-            .open(&mut open)
-            .show(ui.ctx(), |ui| {
-                egui::ScrollArea::vertical().animated(false).show(ui, |ui| {
-                    let Some(ed) = editor.as_mut() else {
-                        return;
-                    };
-                    draw_cards(ui, cx, ed);
-                    action = draw_buttons(ui, cx.style, ed);
-                });
-            });
-        if !open || action == ButtonAction::Cancel {
+        let style = cx.style;
+        let confirm_delete = editor.as_ref().is_some_and(|ed| ed.confirm_delete);
+        let saved = editor.as_ref().is_some_and(|ed| ed.base.id != 0);
+        let mut left_action = ButtonAction::None;
+        let mut right_action = ButtonAction::None;
+        let close = dialog(
+            ui.ctx(),
+            &style,
+            Id::new("hub settings"),
+            title,
+            |ui| {
+                let Some(ed) = editor.as_mut() else {
+                    return;
+                };
+                draw_cards(ui, cx, ed, shown);
+                if let Some(error) = &ed.error {
+                    ui.add_space(space::M);
+                    ui.colored_label(style.neg, error.as_str());
+                }
+            },
+            |ui| {
+                if confirm_delete {
+                    ui.label("Delete this hub?");
+                    if add_button(ui, &style, "Delete", ButtonKind::Plain).clicked() {
+                        left_action = ButtonAction::ConfirmDelete;
+                    }
+                    if add_button(ui, &style, "Keep", ButtonKind::Plain).clicked() {
+                        left_action = ButtonAction::Keep;
+                    }
+                } else if saved && add_button(ui, &style, "Delete hub", ButtonKind::Plain).clicked()
+                {
+                    left_action = ButtonAction::StartDelete;
+                }
+            },
+            |ui| {
+                if !confirm_delete {
+                    if add_button(ui, &style, "Save", ButtonKind::Primary).clicked() {
+                        right_action = ButtonAction::Save;
+                    }
+                    if add_button(ui, &style, "Cancel", ButtonKind::Plain).clicked() {
+                        right_action = ButtonAction::Cancel;
+                    }
+                }
+            },
+        );
+        let action = if left_action != ButtonAction::None {
+            left_action
+        } else {
+            right_action
+        };
+        if close || action == ButtonAction::Cancel {
             *editor = None;
             return Outcome::None;
         }
@@ -180,119 +315,20 @@ impl HubSettings {
     }
 }
 
-fn money_text(amount: Money) -> String {
+pub(super) fn money_text(amount: Money) -> String {
     let raw = amount.ten_thousandths();
     match (raw.checked_rem(10_000), raw.checked_div(10_000)) {
-        (Some(0), Some(whole)) => whole.to_string(),
+        (Some(0), Some(whole)) => mop_core::format::group_thousands(whole),
         _ => amount.to_plain(),
     }
 }
 
-fn draw_cards(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
-    hub_card(ui, cx, ed);
-    ui.add_space(space::M);
-    buying_card(ui, &cx.style, ed);
-    ui.add_space(space::M);
-    selling_card(ui, cx, ed);
-    ui.add_space(space::M);
-    limits_card(ui, &cx.style, ed);
-    ui.add_space(space::M);
-}
-
-fn text_field(ui: &mut Ui, text: &mut String, label: &str) {
-    let response = ui.add(TextEdit::singleline(text));
-    let current = text.clone();
-    response.widget_info(|| {
-        let mut info = WidgetInfo::labeled(WidgetType::TextEdit, ui.is_enabled(), label);
-        info.current_text_value = Some(current.clone());
-        info
-    });
-}
-
-fn place_row(ui: &mut Ui, style: &Style, cx: &mut Shared, place: &mut Place, label: &str) {
-    form_row(ui, style, label, |ui| {
-        ui.label(place.name.as_str());
-        ui.add_space(space::S);
-        place.search.field(ui, label);
-    });
-    if let Some((id, name)) = place.search.results(ui, cx) {
-        place.id = id;
-        place.name = name;
+fn volume_text(volume: Volume) -> String {
+    let raw = volume.ten_thousandths();
+    match (raw.checked_rem(10_000), raw.checked_div(10_000)) {
+        (Some(0), Some(whole)) => mop_core::format::group_thousands(whole),
+        _ => volume.to_plain(),
     }
-}
-
-fn hub_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
-    let style = cx.style;
-    form_card(ui, &style, "Hub", |ui| {
-        form_row(ui, &style, "Name", |ui| {
-            text_field(ui, &mut ed.name, "Name");
-        });
-        place_row(ui, &style, cx, &mut ed.from, "From");
-        place_row(ui, &style, cx, &mut ed.to, "To");
-        let characters: Vec<(CharacterId, String)> = cx
-            .session
-            .characters()
-            .iter()
-            .filter_map(|character| {
-                i64::try_from(character.id)
-                    .ok()
-                    .map(|id| (id, character.name.clone()))
-            })
-            .collect();
-        form_row(ui, &style, "Characters", |ui| {
-            let mut all = ed.all;
-            if ui.checkbox(&mut all, "All characters").changed() {
-                ed.all = all;
-                if all {
-                    ed.picked.clear();
-                } else {
-                    ed.picked = characters.iter().map(|(id, _)| *id).collect();
-                }
-            }
-        });
-        if !ed.all {
-            for (id, name) in &characters {
-                form_row(ui, &style, "", |ui| {
-                    let mut ticked = ed.picked.contains(id);
-                    if ui.checkbox(&mut ticked, name.as_str()).changed() {
-                        if ticked {
-                            ed.picked.insert(*id);
-                        } else {
-                            ed.picked.remove(id);
-                        }
-                    }
-                });
-            }
-        }
-    });
-}
-
-fn buying_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
-    form_card(ui, style, "Buying", |ui| {
-        form_row(ui, style, "Buy from", |ui| {
-            let selected = match ed.buy_style {
-                BuyStyle::SellOrders => 0,
-                BuyStyle::BuyOrder => 1,
-            };
-            if let Some(index) = view_tabs(ui, style, &["Sell orders", "Buy order"], selected) {
-                ed.buy_style = if index == 0 {
-                    BuyStyle::SellOrders
-                } else {
-                    BuyStyle::BuyOrder
-                };
-            }
-        });
-        if ed.buy_style == BuyStyle::BuyOrder {
-            form_row(ui, style, "Days to fill", |ui| {
-                text_field(ui, &mut ed.fill_days, "Days to fill");
-            });
-            if ed.from.id >= FIRST_STRUCTURE_ID {
-                form_row(ui, style, "Structure broker fee %", |ui| {
-                    text_field(ui, &mut ed.buy_fee, "Structure broker fee %");
-                });
-            }
-        }
-    });
 }
 
 fn fee_labels(cx: &mut Shared) -> (String, String) {
@@ -310,16 +346,336 @@ fn fee_labels(cx: &mut Shared) -> (String, String) {
     }
 }
 
-fn selling_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
+fn place_system(cx: &Shared, id: i64) -> Option<u32> {
+    freight::place_system(id, cx.sde.as_ref(), &cx.session)
+}
+
+/// Re-reads the route between the two places and its services from the store. With
+/// `clear_on_change`, a moved route drops the service that belonged to the old one.
+fn refresh_route(ed: &mut Editor, cx: &mut Shared, clear_on_change: bool) {
+    let from_system = place_system(cx, ed.from.id);
+    let to_system = place_system(cx, ed.to.id);
+    let (route_id, services) = route_and_services(cx, from_system, to_system);
+    let route_changed = ed.route_id != route_id;
+    ed.from_system = from_system;
+    ed.to_system = to_system;
+    ed.route_id = route_id;
+    ed.services = services;
+    if clear_on_change && route_changed {
+        ed.service = None;
+        ed.service_open = false;
+        ed.service_name = None;
+    }
+}
+
+fn route_and_services(
+    cx: &mut Shared,
+    from: Option<u32>,
+    to: Option<u32>,
+) -> (Option<i64>, Vec<mop_store::ServiceRow>) {
+    let (Some(from), Some(to)) = (from, to) else {
+        return (None, Vec::new());
+    };
+    let route = match cx.store.routes() {
+        Ok(routes) => routes
+            .into_iter()
+            .find(|route| route.from_system == from && route.to_system == to)
+            .map(|route| route.id),
+        Err(error) => {
+            cx.notices.push(Notice::error(format!(
+                "Could not read the freight routes: {error}"
+            )));
+            return (None, Vec::new());
+        }
+    };
+    let Some(route_id) = route else {
+        return (None, Vec::new());
+    };
+    let services = match cx.store.services(route_id) {
+        Ok(services) => services,
+        Err(error) => {
+            cx.notices.push(Notice::error(format!(
+                "Could not read the freight services: {error}"
+            )));
+            Vec::new()
+        }
+    };
+    (Some(route_id), services)
+}
+
+/// The narrowest the window's body may be and still hold two columns.
+const TWO_COLUMNS_WIDTH: f32 = 880.0;
+
+fn draw_cards(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor, shown: &[footer::Shown]) {
     let style = cx.style;
-    let (broker, sales) = fee_labels(cx);
-    form_card(ui, &style, "Selling", |ui| {
-        form_row(ui, &style, "Sell to", |ui| {
+    ui.spacing_mut().item_spacing.x = space::M;
+    // Two columns need the whole dialog; a narrower one shows the cards under each other.
+    if ui.available_width() < TWO_COLUMNS_WIDTH {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.vertical(|ui| {
+            hub_card(ui, cx, ed);
+            ui.add_space(space::M);
+            buying_card(ui, &style, ed);
+            ui.add_space(space::M);
+            selling_card(ui, &style, ed);
+            ui.add_space(space::M);
+            freight_card(ui, cx, ed, shown);
+            ui.add_space(space::M);
+            limits_card(ui, &style, ed);
+        });
+        return;
+    }
+    ui.columns(2, |columns| {
+        let [left, right] = columns else {
+            return;
+        };
+        left.spacing_mut().item_spacing.y = 0.0;
+        right.spacing_mut().item_spacing.y = 0.0;
+        hub_card(left, cx, ed);
+        left.add_space(space::M);
+        buying_card(left, &style, ed);
+        left.add_space(space::M);
+        selling_card(left, &style, ed);
+        freight_card(right, cx, ed, shown);
+        right.add_space(space::M);
+        limits_card(right, &style, ed);
+    });
+}
+
+fn place_row(
+    rows: &mut FormRows<'_>,
+    style: &Style,
+    cx: &mut Shared,
+    place: &mut Place,
+    label: &str,
+    side: PlaceSide,
+    popup: &mut PlacePopup,
+) -> bool {
+    let mut anchor = Rect::NOTHING;
+    let mut field_clicked = false;
+    let shown_name = super::short_station(&place.name);
+    rows.narrow(label, |ui| {
+        let accessible = format!("{label} {shown_name}");
+        let width = ui.available_width();
+        let response = controls::dropdown_field(
+            ui,
+            style,
+            &accessible,
+            &shown_name,
+            width,
+            popup.open == Some(side),
+        );
+        anchor = response.rect;
+        if response.clicked() {
+            field_clicked = true;
+        }
+    });
+    let index = match side {
+        PlaceSide::From => 0,
+        PlaceSide::To => 1,
+    };
+    if let Some(slot) = popup.anchors.get_mut(index) {
+        *slot = anchor;
+    }
+    if field_clicked {
+        if popup.open == Some(side) {
+            popup.open = None;
+        } else {
+            popup.open = Some(side);
+        }
+        place.search = PlaceSearch::default();
+    }
+    if popup.open != Some(side) {
+        return false;
+    }
+    let ui = rows.ui();
+    if !field_clicked {
+        let clicked = ui.input(|input| input.pointer.primary_clicked());
+        let at = ui.input(|input| input.pointer.interact_pos());
+        if clicked
+            && at.is_some_and(|at| {
+                !popup.anchors.iter().any(|rect| rect.contains(at)) && !popup.rect.contains(at)
+            })
+        {
+            popup.open = None;
+            place.search = PlaceSearch::default();
+            return false;
+        }
+    }
+    let mut picked = None;
+    let shown = Area::new(Id::new(("hub settings place popup", label)))
+        .order(Order::Foreground)
+        .fixed_pos(pos2(anchor.left(), anchor.bottom() + space::XS))
+        .show(ui.ctx(), |ui| {
+            crate::kit::sheet_body(ui, style, vec2(space::XS, space::XS), |ui| {
+                ui.set_width(width::POPOVER);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                picked = place.search.show(ui, cx, label);
+            });
+        });
+    popup.rect = shown.response.rect;
+    if let Some((id, name)) = picked {
+        place.id = id;
+        place.name = name;
+        popup.open = None;
+        place.search = PlaceSearch::default();
+        return true;
+    }
+    false
+}
+
+fn text_row(
+    rows: &mut FormRows<'_>,
+    style: &Style,
+    label: &str,
+    field: &mut String,
+    unit: Option<&str>,
+) {
+    rows.narrow(label, |ui| {
+        controls::text_input(ui, style, field, label, FIELD_WIDTH, Align::Max);
+        if let Some(unit) = unit {
+            ui.add_space(space::M);
+            controls::unit(ui, style, unit);
+        }
+    });
+}
+
+fn read_only_row(rows: &mut FormRows<'_>, style: &Style, label: &str, value: &str) {
+    rows.narrow(label, |ui| {
+        ui.label(
+            RichText::new(value)
+                .font(text::BODY.font())
+                .color(style.text),
+        );
+    });
+}
+
+fn hub_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
+    let style = cx.style;
+    let mut place_changed = false;
+    dialog_form_card(ui, &style, "Hub", |rows| {
+        rows.narrow("Name", |ui| {
+            let width = ui.available_width();
+            controls::text_input(ui, &style, &mut ed.name, "Name", width, Align::Min);
+        });
+        if place_row(
+            rows,
+            &style,
+            cx,
+            &mut ed.from,
+            "From",
+            PlaceSide::From,
+            &mut ed.place_popup,
+        ) {
+            place_changed = true;
+        }
+        if place_row(
+            rows,
+            &style,
+            cx,
+            &mut ed.to,
+            "To",
+            PlaceSide::To,
+            &mut ed.place_popup,
+        ) {
+            place_changed = true;
+        }
+        let characters: Vec<(CharacterId, String)> = cx
+            .session
+            .characters()
+            .iter()
+            .filter_map(|character| {
+                i64::try_from(character.id)
+                    .ok()
+                    .map(|id| (id, character.name.clone()))
+            })
+            .collect();
+        rows.narrow("Characters", |ui| {
+            let mut all = ed.all;
+            if ui.checkbox(&mut all, "All characters").changed() {
+                ed.all = all;
+                if all {
+                    ed.picked.clear();
+                } else {
+                    ed.picked = characters.iter().map(|(id, _)| *id).collect();
+                }
+            }
+        });
+        if !ed.all {
+            for (id, name) in &characters {
+                rows.narrow("", |ui| {
+                    let mut ticked = ed.picked.contains(id);
+                    if ui.checkbox(&mut ticked, name.as_str()).changed() {
+                        if ticked {
+                            ed.picked.insert(*id);
+                        } else {
+                            ed.picked.remove(id);
+                        }
+                    }
+                });
+            }
+        }
+    });
+    if place_changed {
+        refresh_route(ed, cx, true);
+    }
+}
+
+fn buying_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
+    dialog_form_card(ui, style, "Buying", |rows| {
+        rows.narrow("Buy from", |ui| {
+            let selected = match ed.buy_style {
+                BuyStyle::SellOrders => 0,
+                BuyStyle::BuyOrder => 1,
+            };
+            if let Some(index) =
+                controls::choices(ui, style, &["Sell orders", "Buy order"], selected)
+            {
+                ed.buy_style = if index == 0 {
+                    BuyStyle::SellOrders
+                } else {
+                    BuyStyle::BuyOrder
+                };
+            }
+        });
+        rows.narrow("Outbid", |ui| {
+            let selected = match ed.outbid {
+                Reach::Market => 0,
+                Reach::Region => 1,
+            };
+            if let Some(index) = controls::choices(ui, style, &["Market", "Region"], selected) {
+                ed.outbid = if index == 0 {
+                    Reach::Market
+                } else {
+                    Reach::Region
+                };
+            }
+        });
+        if ed.buy_style == BuyStyle::BuyOrder {
+            text_row(rows, style, "Days to fill", &mut ed.fill_days, None);
+        }
+        if ed.from.id >= FIRST_STRUCTURE_ID {
+            text_row(
+                rows,
+                style,
+                "Structure broker fee",
+                &mut ed.buy_fee,
+                Some("%"),
+            );
+        }
+    });
+}
+
+fn selling_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
+    dialog_form_card(ui, style, "Selling", |rows| {
+        rows.narrow("Sell to", |ui| {
             let selected = match ed.sell_style {
                 SellMode::SellOrder => 0,
                 SellMode::BuyOrders => 1,
             };
-            if let Some(index) = view_tabs(ui, &style, &["Sell order", "Buy orders"], selected) {
+            if let Some(index) =
+                controls::choices(ui, style, &["List sell orders", "Buy orders"], selected)
+            {
                 ed.sell_style = if index == 0 {
                     SellMode::SellOrder
                 } else {
@@ -327,65 +683,378 @@ fn selling_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
                 };
             }
         });
-        if ed.sell_style == SellMode::SellOrder && ed.to.id >= FIRST_STRUCTURE_ID {
-            form_row(ui, &style, "Structure broker fee %", |ui| {
-                text_field(ui, &mut ed.sell_fee, "Structure broker fee %");
+        rows.narrow("Undercut", |ui| {
+            let selected = match ed.undercut {
+                Reach::Market => 0,
+                Reach::Region => 1,
+            };
+            if let Some(index) = controls::choices(ui, style, &["Market", "Region"], selected) {
+                ed.undercut = if index == 0 {
+                    Reach::Market
+                } else {
+                    Reach::Region
+                };
+            }
+        });
+        if ed.to.id >= FIRST_STRUCTURE_ID {
+            text_row(
+                rows,
+                style,
+                "Structure broker fee",
+                &mut ed.sell_fee,
+                Some("%"),
+            );
+        } else {
+            read_only_row(rows, style, "Broker fee", ed.broker_fee.as_str());
+        }
+        read_only_row(rows, style, "Sales tax", ed.sales_tax.as_str());
+    });
+}
+
+fn freight_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor, shown: &[footer::Shown]) {
+    let style = cx.style;
+    let mut start_service = false;
+    let mut edit_services = false;
+    let mut pick_service = None;
+    let mut save_service = false;
+    let mut discard_service = false;
+    let known_systems = ed.from_system.is_some() && ed.to_system.is_some();
+    let own_rates_active = ed.hauling == Hauling::OwnRates;
+    dialog_form_card_with(
+        ui,
+        &style,
+        "Freight",
+        |ui| {
+            if own_rates_active {
+                let response = ui
+                    .add_enabled_ui(known_systems, |ui| {
+                        add_small_button(ui, &style, "Save as service", ButtonKind::Plain)
+                    })
+                    .inner;
+                let response = if known_systems {
+                    response
+                } else {
+                    response.on_disabled_hover_text("From and To must both be in a known system.")
+                };
+                if response.clicked() {
+                    start_service = true;
+                }
+            }
+        },
+        |rows| {
+            hauling_row(rows, &style, ed);
+            if ed.hauling == Hauling::Service {
+                service_rows(rows, &style, ed, &mut edit_services, &mut pick_service);
+            } else if ed.hauling == Hauling::OwnRates {
+                own_rates_rows(rows, &style, ed, &mut save_service, &mut discard_service);
+            }
+            refresh_preview(ed, cx, shown, rows.ui());
+            if let Some(totals) = &ed.preview.totals {
+                preview_row(rows, &style, totals);
+            }
+        },
+    );
+    if start_service {
+        ed.service_name = Some(String::new());
+        ed.service_open = false;
+        ed.error = None;
+    }
+    if discard_service {
+        ed.service_name = None;
+    }
+    if let Some(id) = pick_service {
+        ed.service = Some(id);
+        ed.service_open = false;
+    }
+    if save_service {
+        save_service_as(ed, cx);
+        ui.ctx().request_repaint();
+    }
+    if edit_services {
+        open_freight_services(ui.ctx());
+    }
+}
+
+fn hauling_row(rows: &mut FormRows<'_>, style: &Style, ed: &mut Editor) {
+    let mut changed = None;
+    rows.thin("Hauling", |ui| {
+        let selected = match ed.hauling {
+            Hauling::NotCounted => 0,
+            Hauling::Service => 1,
+            Hauling::OwnRates => 2,
+            Hauling::Myself => 3,
+        };
+        if let Some(index) = controls::choices(
+            ui,
+            style,
+            &["Not counted", "Service", "Own rates", "Self"],
+            selected,
+        ) {
+            changed = Some(match index {
+                0 => Hauling::NotCounted,
+                1 => Hauling::Service,
+                2 => Hauling::OwnRates,
+                _ => Hauling::Myself,
             });
         }
-        form_row(ui, &style, "Broker fee", |ui| {
-            ui.label(broker.as_str());
+    });
+    if let Some(hauling) = changed {
+        ed.hauling = hauling;
+        ed.service_open = false;
+        if hauling != Hauling::OwnRates {
+            ed.service_name = None;
+        }
+    }
+}
+
+fn own_rates_rows(
+    rows: &mut FormRows<'_>,
+    style: &Style,
+    ed: &mut Editor,
+    save_service: &mut bool,
+    discard_service: &mut bool,
+) {
+    if ed.service_name.is_some()
+        && service_name_rows(rows, style, ed, save_service, discard_service)
+    {
+        *save_service = true;
+    }
+    text_row(rows, style, "Rate", &mut ed.own_rate, Some("ISK/m³"));
+    text_row(rows, style, "Jump rate", &mut ed.own_jump, Some("ISK/jump"));
+    text_row(
+        rows,
+        style,
+        "Contract rate",
+        &mut ed.own_contract,
+        Some("ISK/contract"),
+    );
+    text_row(
+        rows,
+        style,
+        "Collateral",
+        &mut ed.own_collateral,
+        Some("% of cost"),
+    );
+    text_row(
+        rows,
+        style,
+        "Minimum",
+        &mut ed.own_minimum,
+        Some("ISK/contract"),
+    );
+    text_row(
+        rows,
+        style,
+        "Max contract",
+        &mut ed.own_max_contract,
+        Some("m³"),
+    );
+}
+
+fn service_rows(
+    rows: &mut FormRows<'_>,
+    style: &Style,
+    ed: &mut Editor,
+    edit_services: &mut bool,
+    pick_service: &mut Option<i64>,
+) {
+    if ed.services.is_empty() {
+        rows.narrow("Service", |ui| {
+            ui.label(
+                RichText::new("No services for this route")
+                    .font(text::BODY.font())
+                    .color(style.mute),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if add_small_button(ui, style, "Edit", ButtonKind::Plain).clicked() {
+                    *edit_services = true;
+                }
+            });
         });
-        form_row(ui, &style, "Sales tax", |ui| {
-            ui.label(sales.as_str());
+        return;
+    }
+    let selected_name = ed
+        .service
+        .and_then(|id| {
+            ed.services
+                .iter()
+                .find(|service| service.id == id)
+                .map(|service| service.name.clone())
+        })
+        .unwrap_or_else(|| "Pick a service".to_owned());
+    let mut anchor = Rect::NOTHING;
+    let mut field_clicked = false;
+    rows.narrow("Service", |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if add_small_button(ui, style, "Edit", ButtonKind::Plain).clicked() {
+                *edit_services = true;
+            }
+            ui.add_space(space::M);
+            let width = ui.available_width();
+            let accessible = format!("Service {selected_name}");
+            let response = controls::dropdown_field(
+                ui,
+                style,
+                &accessible,
+                &selected_name,
+                width,
+                ed.service_open,
+            );
+            anchor = response.rect;
+            if response.clicked() {
+                field_clicked = true;
+            }
         });
     });
+    if field_clicked {
+        ed.service_open = !ed.service_open;
+    }
+    {
+        let ui = rows.ui();
+        if ed.service_open && !field_clicked {
+            let clicked = ui.input(|input| input.pointer.primary_clicked());
+            let at = ui.input(|input| input.pointer.interact_pos());
+            if clicked
+                && at.is_some_and(|at| !anchor.contains(at) && !ed.service_popup_rect.contains(at))
+            {
+                ed.service_open = false;
+            }
+        }
+        if ed.service_open {
+            let services = &ed.services;
+            let selected_id = ed.service;
+            let shown = Area::new(Id::new("hub settings service popup"))
+                .order(Order::Foreground)
+                .fixed_pos(pos2(anchor.left(), anchor.bottom() + space::XS))
+                .show(ui.ctx(), |ui| {
+                    crate::kit::sheet_body(ui, style, vec2(space::XS, space::XS), |ui| {
+                        ui.set_width(anchor.width());
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for service in services {
+                            if ui
+                                .selectable_label(
+                                    selected_id == Some(service.id),
+                                    service.name.as_str(),
+                                )
+                                .clicked()
+                            {
+                                *pick_service = Some(service.id);
+                            }
+                        }
+                    });
+                });
+            ed.service_popup_rect = shown.response.rect;
+        }
+    }
+    if let Some(card) = ed
+        .service
+        .and_then(|id| ed.services.iter().find(|service| service.id == id))
+        .map(|service| service.card.clone())
+    {
+        read_only_card(rows, style, &card);
+    }
+}
+
+fn service_name_rows(
+    rows: &mut FormRows<'_>,
+    style: &Style,
+    ed: &mut Editor,
+    save_service: &mut bool,
+    discard_service: &mut bool,
+) -> bool {
+    let Some(name) = ed.service_name.as_mut() else {
+        return false;
+    };
+    let mut enter = false;
+    rows.narrow("Service name", |ui| {
+        let width = ui.available_width();
+        let response = controls::text_input(ui, style, name, "Service name", width, Align::Min);
+        if response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
+            enter = true;
+        }
+    });
+    rows.thin("", |ui| {
+        if add_small_button(ui, style, "Save service", ButtonKind::Plain).clicked() {
+            *save_service = true;
+        }
+        ui.add_space(space::S);
+        if add_small_button(ui, style, "Discard", ButtonKind::Plain).clicked() {
+            *discard_service = true;
+        }
+    });
+    enter
+}
+
+fn contract_amount_text(amount: Money) -> String {
+    amount.format_isk_short().replace(' ', "")
+}
+
+fn read_only_card(rows: &mut FormRows<'_>, style: &Style, card: &RateCard) {
+    let sep = numbers::style(rows.ui().ctx()).separators;
+    if let Some(amount) = card.per_m3 {
+        read_only_row(
+            rows,
+            style,
+            "Rate",
+            &format!("{} ISK/m³", fmt::isk(amount, sep)),
+        );
+    }
+    if let Some(amount) = card.per_jump {
+        read_only_row(
+            rows,
+            style,
+            "Jump rate",
+            &format!("{} ISK/jump", fmt::isk(amount, sep)),
+        );
+    }
+    if let Some(amount) = card.per_contract {
+        read_only_row(
+            rows,
+            style,
+            "Contract rate",
+            &format!("{} ISK/contract", fmt::isk(amount, sep)),
+        );
+    }
+    if let Some(rate) = card.collateral {
+        read_only_row(
+            rows,
+            style,
+            "Collateral",
+            &format!("{}%", rate.to_percent_string()),
+        );
+    }
+    if let Some(amount) = card.minimum {
+        read_only_row(
+            rows,
+            style,
+            "Minimum",
+            &format!("{} ISK", fmt::isk(amount, sep)),
+        );
+    }
+    let mut contract = Vec::new();
+    if let Some(volume) = card.max_m3 {
+        contract.push(format!("{} m³", volume_text(volume)));
+    }
+    if let Some(amount) = card.max_collateral {
+        contract.push(contract_amount_text(amount));
+    }
+    if !contract.is_empty() {
+        read_only_row(rows, style, "Max contract", &contract.join(", "));
+    }
 }
 
 fn limits_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
-    form_card(ui, style, "Limits", |ui| {
-        form_row(ui, style, "Stock days", |ui| {
-            text_field(ui, &mut ed.stock_days, "Stock days");
-        });
-        form_row(ui, style, "Max per item (ISK)", |ui| {
-            text_field(ui, &mut ed.max_per_item, "Max per item (ISK)");
-        });
-        form_row(ui, style, "Min sold/day", |ui| {
-            text_field(ui, &mut ed.min_sold_per_day, "Min sold/day");
-        });
-        form_row(ui, style, "Items to check", |ui| {
-            text_field(ui, &mut ed.top_n, "Items to check");
-        });
+    dialog_form_card(ui, style, "Limits", |rows| {
+        text_row(rows, style, "Stock", &mut ed.stock_days, Some("days"));
+        text_row(rows, style, "Max/item", &mut ed.max_per_item, Some("ISK"));
+        text_row(rows, style, "Min sold/day", &mut ed.min_sold_per_day, None);
+        text_row(rows, style, "Explore items", &mut ed.top_n, None);
     });
 }
 
-fn draw_buttons(ui: &mut Ui, style: Style, ed: &Editor) -> ButtonAction {
-    if let Some(error) = &ed.error {
-        ui.colored_label(style.neg, error.as_str());
-    }
-    let mut action = ButtonAction::None;
-    ui.horizontal(|ui| {
-        if ed.confirm_delete {
-            ui.label("Delete this hub?");
-            if add_button(ui, &style, "Delete", ButtonKind::Plain).clicked() {
-                action = ButtonAction::ConfirmDelete;
-            }
-            if add_button(ui, &style, "Keep", ButtonKind::Plain).clicked() {
-                action = ButtonAction::Keep;
-            }
-        } else {
-            if add_button(ui, &style, "Save", ButtonKind::Primary).clicked() {
-                action = ButtonAction::Save;
-            }
-            if add_button(ui, &style, "Cancel", ButtonKind::Plain).clicked() {
-                action = ButtonAction::Cancel;
-            }
-            if ed.base.id != 0 && add_button(ui, &style, "Delete hub", ButtonKind::Plain).clicked()
-            {
-                action = ButtonAction::StartDelete;
-            }
-        }
-    });
-    action
+pub(super) fn open_freight_services(ctx: &egui::Context) {
+    crate::setup::request_section(ctx, crate::setup::SetupPanel::FreightServices);
+    crate::empty::request(ctx, crate::rail::Page::Setup);
 }
 
 fn parse_fee(text: &str) -> Result<Option<Rate>, String> {
@@ -398,6 +1067,156 @@ fn parse_fee(text: &str) -> Result<Option<Rate>, String> {
     }
 }
 
+fn parse_own_rates(editor: &Editor) -> Result<RateCard, String> {
+    Ok(RateCard {
+        per_m3: parse_isk("Rate", editor.own_rate.trim())?,
+        per_jump: parse_isk("Jump rate", editor.own_jump.trim())?,
+        per_contract: parse_isk("Contract rate", editor.own_contract.trim())?,
+        collateral: parse_percent("Collateral", editor.own_collateral.trim())?,
+        minimum: parse_isk("Minimum", editor.own_minimum.trim())?,
+        max_m3: parse_m3("Max contract", editor.own_max_contract.trim())?,
+        max_collateral: editor.base.own_rates.max_collateral,
+    })
+}
+
+fn save_service_as(ed: &mut Editor, cx: &mut Shared) {
+    let Some(name) = ed.service_name.as_deref().map(str::trim).map(str::to_owned) else {
+        return;
+    };
+    if name.is_empty() {
+        ed.error = Some("Give the service a name.".to_owned());
+        return;
+    }
+    if ed.from_system.is_none() || ed.to_system.is_none() {
+        ed.error = Some("From and To must both be in a known system.".to_owned());
+        return;
+    }
+    let card = match parse_own_rates(ed) {
+        Ok(card) => card,
+        Err(error) => {
+            ed.error = Some(error);
+            return;
+        }
+    };
+    let service = match freight::save_service(
+        &mut cx.store,
+        cx.sde.as_ref(),
+        &cx.session,
+        ed.from.id,
+        ed.to.id,
+        &name,
+        &card,
+    ) {
+        Ok(service) => service,
+        Err(error) => {
+            ed.error = Some(error);
+            return;
+        }
+    };
+    refresh_route(ed, cx, false);
+    ed.hauling = Hauling::Service;
+    ed.service = Some(service);
+    ed.service_name = None;
+    ed.service_open = false;
+    ed.error = None;
+}
+
+/// The preview choice of the hauling choice being edited, or `None` when no preview applies.
+fn preview_choice(ed: &Editor) -> Option<PreviewChoice> {
+    match ed.hauling {
+        Hauling::OwnRates => Some(PreviewChoice::Own {
+            card: parse_own_rates(ed),
+            from_system: ed.from_system,
+            to_system: ed.to_system,
+        }),
+        Hauling::Service => {
+            let service = ed
+                .service
+                .and_then(|id| ed.services.iter().find(|service| service.id == id).cloned());
+            Some(PreviewChoice::Service {
+                service,
+                from_system: ed.from_system,
+                to_system: ed.to_system,
+            })
+        }
+        Hauling::NotCounted | Hauling::Myself => None,
+    }
+}
+
+/// Works out the Freight card's last row for the edited choice, keeping the last result until the
+/// rows, the choice or the separators change.
+fn refresh_preview(ed: &mut Editor, cx: &Shared, shown: &[footer::Shown], ui: &Ui) {
+    let choice = preview_choice(ed);
+    let Some(choice) = choice else {
+        ed.preview.totals = None;
+        ed.preview.rows.clear();
+        ed.preview.choice = None;
+        ed.preview.sep = None;
+        return;
+    };
+    if ed.base.id == 0 || shown.is_empty() {
+        ed.preview.totals = None;
+        ed.preview.rows.clear();
+        ed.preview.choice = None;
+        ed.preview.sep = None;
+        return;
+    }
+    let sep = numbers::style(ui.ctx()).separators;
+    let same = ed.preview.rows.as_slice() == shown
+        && ed.preview.choice.as_ref() == Some(&choice)
+        && ed.preview.sep == Some(sep);
+    if same {
+        return;
+    }
+    let freight = match &choice {
+        PreviewChoice::Own {
+            card: Ok(card),
+            from_system,
+            to_system,
+        } => freight::own_rates_at(cx.sde.as_ref(), *from_system, *to_system, card),
+        PreviewChoice::Own {
+            card: Err(reason), ..
+        } => Freight::Unknown(reason.clone()),
+        PreviewChoice::Service {
+            service: Some(service),
+            from_system: Some(from),
+            to_system: Some(to),
+        } => freight::service_freight_for(cx.sde.as_ref(), *from, *to, service),
+        PreviewChoice::Service {
+            service: Some(_), ..
+        } => Freight::Unknown("From and To must both be in a known system.".to_owned()),
+        PreviewChoice::Service { service: None, .. } => Freight::NotCounted,
+    };
+    ed.preview.totals = Some(footer::totals(shown, sep, &freight));
+    ed.preview.rows = shown.to_vec();
+    ed.preview.choice = Some(choice);
+    ed.preview.sep = Some(sep);
+}
+
+/// The Freight card's last row: the cargo volume and what the edited choice would charge for it.
+fn preview_row(rows: &mut FormRows<'_>, style: &Style, totals: &footer::Totals) {
+    rows.narrow("To buy", |ui| {
+        ui.label(
+            RichText::new(totals.volume.as_str())
+                .font(text::BODY.font())
+                .color(style.text),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(totals.freight.as_str())
+                    .font(text::BODY.font())
+                    .color(style.text),
+            );
+            ui.add_space(space::S);
+            ui.label(
+                RichText::new("Freight")
+                    .font(text::BODY.font())
+                    .color(style.mute),
+            );
+        });
+    });
+}
+
 fn build(editor: &Editor) -> Result<(Hub, BTreeSet<CharacterId>), String> {
     if editor.name.trim().is_empty() {
         return Err("Give the hub a name.".to_owned());
@@ -405,9 +1224,7 @@ fn build(editor: &Editor) -> Result<(Hub, BTreeSet<CharacterId>), String> {
     if editor.from.id == editor.to.id {
         return Err("From and To are the same place.".to_owned());
     }
-    let buy_order = editor.buy_style == BuyStyle::BuyOrder;
-    let sell_order = editor.sell_style == SellMode::SellOrder;
-    let fill_days = if buy_order {
+    let fill_days = {
         let text = editor.fill_days.trim();
         if text.is_empty() {
             None
@@ -417,19 +1234,18 @@ fn build(editor: &Editor) -> Result<(Hub, BTreeSet<CharacterId>), String> {
                 _ => return Err("Days to fill must be 1 to 365.".to_owned()),
             }
         }
-    } else {
-        None
     };
-    let buy_fee = if buy_order && editor.from.id >= FIRST_STRUCTURE_ID {
+    let buy_fee = if editor.from.id >= FIRST_STRUCTURE_ID {
         parse_fee(editor.buy_fee.trim())?
     } else {
-        None
+        editor.base.buy_structure_fee
     };
-    let sell_fee = if sell_order && editor.to.id >= FIRST_STRUCTURE_ID {
+    let sell_fee = if editor.to.id >= FIRST_STRUCTURE_ID {
         parse_fee(editor.sell_fee.trim())?
     } else {
-        None
+        editor.base.sell_structure_fee
     };
+    let own_rates = parse_own_rates(editor)?;
     let stock_days = match editor.stock_days.trim().parse::<u32>() {
         Ok(days) if days >= 1 => days,
         _ => return Err("Stock days must be at least 1.".to_owned()),
@@ -465,6 +1281,11 @@ fn build(editor: &Editor) -> Result<(Hub, BTreeSet<CharacterId>), String> {
     hub.max_per_item = max_per_item;
     hub.min_sold_per_day = min_sold_per_day;
     hub.top_n = top_n;
+    hub.outbid = editor.outbid;
+    hub.undercut = editor.undercut;
+    hub.hauling = editor.hauling;
+    hub.service = editor.service;
+    hub.own_rates = own_rates;
     Ok((hub, characters))
 }
 
@@ -594,9 +1415,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use egui::accesskit::Role;
-    use egui::{Key, Modifiers, pos2, vec2};
+    use egui::{Id, Key, Modifiers, Rect, Shape, Vec2, pos2, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
+    use mop_core::freight::RateCard;
     use mop_core::money::{Money, Rate};
     use mop_core::volume::Volume;
     use mop_esi::character_data::{CharacterData, Kind, Refreshed};
@@ -606,8 +1428,8 @@ mod tests {
     use mop_esi::places::{NamingReport, StructureNames};
     use mop_market::error::MarketError;
     use mop_market::fuzzwork::{BytesHttp, BytesResponse};
-    use mop_sde::{Fetch, FetchError, Sde};
-    use mop_store::hubs::{BuyStyle, Hub, PriceMode, RateMode};
+    use mop_sde::{Fetch, FetchError, RouteKind, Sde};
+    use mop_store::hubs::{BuyStyle, Hauling, Hub, PriceMode, RateMode, Reach};
     use mop_store::plans::SellMode;
     use mop_store::{Density, Store, StoreError};
     use rusqlite::{Connection, params};
@@ -617,6 +1439,7 @@ mod tests {
     use crate::Shared;
     use crate::build::prices::Prices;
     use crate::claims::ClaimsState;
+    use crate::kit::{ButtonKind, add_button};
     use crate::markets::place::{PlaceSearch, place_chip};
     use crate::selection::Selection;
     use crate::session::eve::StructureInfo;
@@ -631,6 +1454,10 @@ mod tests {
     const STRUCT_NAME: &str = "Jita Trade Fort";
     const AMARR_STATION: i64 = 60_008_494;
     const AMARR_NAME: &str = "Amarr VIII (FromOris) - Emperor Family Academy";
+    const OTHER_STATION: i64 = 60_008_500;
+    const OTHER_NAME: &str = "Rens VI - Moon 8 - Brutor Tribe Treasury";
+    const JITA_SYSTEM: u32 = 30_000_142;
+    const AMARR_SYSTEM: u32 = 30_002_187;
     const JITA_STATION_NAME: &str = "Jita IV - Moon 4 - Caldari Navy Assembly Plant";
 
     struct NoFetch;
@@ -869,6 +1696,7 @@ mod tests {
             top_n: 25,
             cargo: Volume::from_ten_thousandths(800_000_000),
             budget: Some(Money::from_ten_thousandths(7_500_000_000_000)),
+            ..Hub::default()
         }
     }
 
@@ -887,7 +1715,7 @@ mod tests {
         id
     }
 
-    fn valid_editor(shared: &Shared) -> Editor {
+    fn valid_editor(shared: &mut Shared) -> Editor {
         let mut settings = HubSettings::default();
         settings.open(full_hub(), &BTreeSet::new(), shared);
         settings.editor.take().expect("an editor")
@@ -899,31 +1727,70 @@ mod tests {
         outcomes: Vec<Outcome>,
     }
 
-    fn start(shared: Shared, settings: HubSettings) -> Harness<'static, Bench> {
+    fn start_at(shared: Shared, settings: HubSettings, size: Vec2) -> Harness<'static, Bench> {
         let style = shared.style;
         let ready = Rc::new(Cell::new(false));
         let ready_out = Rc::clone(&ready);
-        let mut harness = Harness::builder()
-            .with_size(vec2(900.0, 1100.0))
-            .build_ui_state(
-                move |ui, state: &mut Bench| {
-                    style.apply(ui.ctx());
-                    if !ready_out.replace(true) {
-                        return;
-                    }
-                    let outcome = state.settings.show(ui, &mut state.cx);
-                    if outcome != Outcome::None {
-                        state.outcomes.push(outcome);
-                    }
-                },
-                Bench {
-                    settings,
-                    cx: shared,
-                    outcomes: Vec::new(),
-                },
-            );
+        let mut harness = Harness::builder().with_size(size).build_ui_state(
+            move |ui, state: &mut Bench| {
+                style.apply(ui.ctx());
+                if !ready_out.replace(true) {
+                    return;
+                }
+                let outcome = state.settings.show(ui, &mut state.cx, &[]);
+                if outcome != Outcome::None {
+                    state.outcomes.push(outcome);
+                }
+            },
+            Bench {
+                settings,
+                cx: shared,
+                outcomes: Vec::new(),
+            },
+        );
         harness.run_steps(2);
         harness
+    }
+
+    fn start(shared: Shared, settings: HubSettings) -> Harness<'static, Bench> {
+        start_at(shared, settings, vec2(1280.0, 720.0))
+    }
+
+    fn window_rect(harness: &Harness<'static, Bench>) -> Rect {
+        harness
+            .ctx
+            .memory(|memory| memory.area_rect(Id::new("hub settings")))
+            .expect("the dialog window has a rect")
+    }
+
+    fn assert_inside_window(harness: &Harness<'static, Bench>, labels: &[&str]) {
+        let window = window_rect(harness);
+        let screen = harness.ctx.content_rect();
+        assert!(
+            (window.width() - crate::kit::cards::DIALOG_WIDTH).abs() < 1.0,
+            "the window {window:?} is the dialog width"
+        );
+        assert!(
+            screen.contains_rect(window),
+            "the window {window:?} sits inside the screen {screen:?}"
+        );
+        for label in labels {
+            let nodes: Vec<Rect> = harness
+                .query_all_by_label(label)
+                .map(|node| node.rect())
+                .collect();
+            assert!(!nodes.is_empty(), "{label} is drawn");
+            for rect in nodes {
+                assert!(
+                    window.contains_rect(rect),
+                    "{label} {rect:?} sits inside the window {window:?}"
+                );
+                assert!(
+                    screen.contains_rect(rect),
+                    "{label} {rect:?} sits inside the screen {screen:?}"
+                );
+            }
+        }
     }
 
     fn click(harness: &mut Harness<'static, Bench>, label: &str) {
@@ -976,6 +1843,50 @@ mod tests {
         harness.run_steps(3);
     }
 
+    fn click_role(harness: &mut Harness<'static, Bench>, label: &str) {
+        {
+            let node = harness.get_by_role_and_label(Role::Button, label);
+            node.scroll_to_me();
+        }
+        harness.run_steps(2);
+        harness.get_by_role_and_label(Role::Button, label).click();
+        harness.run_steps(3);
+    }
+
+    fn click_button_nth(harness: &mut Harness<'static, Bench>, label: &str, nth: usize) {
+        {
+            let node = harness
+                .query_all_by_label(label)
+                .filter(|node| node.accesskit_node().role() == Role::Button)
+                .nth(nth)
+                .unwrap_or_else(|| panic!("no button {nth} named {label}"));
+            node.scroll_to_me();
+        }
+        harness.run_steps(2);
+        harness
+            .query_all_by_label(label)
+            .filter(|node| node.accesskit_node().role() == Role::Button)
+            .nth(nth)
+            .unwrap_or_else(|| panic!("no button {nth} named {label}"))
+            .click();
+        harness.run_steps(3);
+    }
+
+    fn wait_for_label(harness: &mut Harness<'static, Bench>, label: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            harness.run_steps(1);
+            if harness.query_by_label(label).is_some() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the label {label} never appeared"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn a_saved_hub_round_trips_unchanged_through_the_window() {
         let dir = TempDir::new().expect("a temporary directory");
@@ -985,7 +1896,7 @@ mod tests {
         let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::from([9001]));
         hub.id = id;
         let mut settings = HubSettings::default();
-        settings.open(hub.clone(), &BTreeSet::from([9001]), &shared);
+        settings.open(hub.clone(), &BTreeSet::from([9001]), &mut shared);
         let mut harness = start(shared, settings);
         click(&mut harness, "Save");
         assert_eq!(harness.state().outcomes, vec![Outcome::Saved(id)]);
@@ -1001,38 +1912,38 @@ mod tests {
     #[test]
     fn each_refused_setting_names_what_is_wrong() {
         let dir = TempDir::new().expect("a temporary directory");
-        let shared = shared(&dir);
-        let mut ed = valid_editor(&shared);
+        let mut shared = shared(&dir);
+        let mut ed = valid_editor(&mut shared);
         ed.name = "   ".to_owned();
         assert_eq!(build(&ed).unwrap_err(), "Give the hub a name.");
-        let mut ed = valid_editor(&shared);
+        let mut ed = valid_editor(&mut shared);
         ed.to.id = ed.from.id;
         assert_eq!(build(&ed).unwrap_err(), "From and To are the same place.");
-        let mut ed = valid_editor(&shared);
+        let mut ed = valid_editor(&mut shared);
         ed.fill_days = "0".to_owned();
         assert_eq!(build(&ed).unwrap_err(), "Days to fill must be 1 to 365.");
-        let mut ed = valid_editor(&shared);
+        let mut ed = valid_editor(&mut shared);
         ed.buy_fee = "50.01".to_owned();
         assert_eq!(build(&ed).unwrap_err(), "The broker fee must be 0 to 50%.");
-        let mut ed = valid_editor(&shared);
+        let mut ed = valid_editor(&mut shared);
         ed.stock_days = "0".to_owned();
         assert_eq!(build(&ed).unwrap_err(), "Stock days must be at least 1.");
-        let mut ed = valid_editor(&shared);
+        let mut ed = valid_editor(&mut shared);
         ed.max_per_item = "0".to_owned();
         assert_eq!(
             build(&ed).unwrap_err(),
             "Max per item must be more than 0 ISK."
         );
-        let mut ed = valid_editor(&shared);
+        let mut ed = valid_editor(&mut shared);
         ed.min_sold_per_day = "1.5".to_owned();
         assert_eq!(
             build(&ed).unwrap_err(),
             "Min sold/day must be a whole number."
         );
-        let mut ed = valid_editor(&shared);
+        let mut ed = valid_editor(&mut shared);
         ed.top_n = "0".to_owned();
         assert_eq!(build(&ed).unwrap_err(), "Items to check must be 1 to 500.");
-        let mut ed = valid_editor(&shared);
+        let mut ed = valid_editor(&mut shared);
         ed.all = false;
         ed.picked.clear();
         assert_eq!(build(&ed).unwrap_err(), "Pick at least one character.");
@@ -1047,7 +1958,7 @@ mod tests {
         let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::from([9001]));
         hub.id = id;
         let mut settings = HubSettings::default();
-        settings.open(hub.clone(), &BTreeSet::from([9001]), &shared);
+        settings.open(hub.clone(), &BTreeSet::from([9001]), &mut shared);
         let mut harness = start(shared, settings);
         harness
             .state_mut()
@@ -1076,50 +1987,117 @@ mod tests {
     }
 
     #[test]
-    fn hidden_fee_fields_are_saved_as_none() {
+    fn fees_and_days_stay_saved_when_the_hub_styles_change() {
         let dir = TempDir::new().expect("a temporary directory");
         let mut shared = shared(&dir);
         let mut hub = full_hub();
         let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
         hub.id = id;
         let mut settings = HubSettings::default();
-        settings.open(hub, &BTreeSet::new(), &shared);
+        settings.open(hub, &BTreeSet::new(), &mut shared);
         let mut harness = start(shared, settings);
         click(&mut harness, "Sell orders");
         click(&mut harness, "Buy orders");
+        let fee_fields = harness
+            .query_all_by_label("Structure broker fee")
+            .filter(|node| node.accesskit_node().role() == Role::TextInput)
+            .count();
+        assert_eq!(fee_fields, 2, "both structure fees stay on screen");
+        let day_fields = harness
+            .query_all_by_label("Days to fill")
+            .filter(|node| node.accesskit_node().role() == Role::TextInput)
+            .count();
+        assert_eq!(day_fields, 0, "Days to fill is shown only for Buy order");
         click(&mut harness, "Save");
         let state = harness.state_mut();
         let saved = state.cx.store.hub(id).expect("the hub");
-        assert_eq!(saved.fill_days, None);
-        assert_eq!(saved.buy_structure_fee, None);
-        assert_eq!(saved.sell_structure_fee, None);
+        assert_eq!(saved.fill_days, Some(3));
+        assert_eq!(saved.buy_structure_fee, Some(Rate::from_ppm(20_000)));
+        assert_eq!(saved.sell_structure_fee, Some(Rate::from_ppm(15_000)));
     }
 
     #[test]
-    fn a_station_destination_hides_its_structure_fee() {
+    fn a_station_end_keeps_its_saved_structure_fee_untouched() {
         let dir = TempDir::new().expect("a temporary directory");
         let mut shared = shared(&dir);
         let mut hub = full_hub();
-        hub.to_station = STATION;
-        hub.sell_style = SellMode::SellOrder;
+        hub.from_station = STATION;
+        hub.to_station = AMARR_STATION;
+        hub.buy_structure_fee = Some(Rate::from_ppm(20_000));
         hub.sell_structure_fee = Some(Rate::from_ppm(15_000));
         let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
         hub.id = id;
         let mut settings = HubSettings::default();
-        settings.open(hub, &BTreeSet::new(), &shared);
+        settings.open(hub, &BTreeSet::new(), &mut shared);
         let mut harness = start(shared, settings);
+        let fee_fields = harness
+            .query_all_by_label("Structure broker fee")
+            .filter(|node| node.accesskit_node().role() == Role::TextInput)
+            .count();
+        assert_eq!(fee_fields, 0, "stations show the NPC broker fee");
         click(&mut harness, "Save");
         let state = harness.state_mut();
+        let saved = state.cx.store.hub(id).expect("the hub");
+        assert_eq!(saved.buy_structure_fee, Some(Rate::from_ppm(20_000)));
+        assert_eq!(saved.sell_structure_fee, Some(Rate::from_ppm(15_000)));
+    }
+
+    #[test]
+    fn save_with_buy_orders_keeps_the_five_percent_fee_and_seven_days() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let mut hub = full_hub();
+        hub.from_station = STATION;
+        hub.to_station = STRUCT_B;
+        hub.buy_style = BuyStyle::SellOrders;
+        hub.sell_style = SellMode::BuyOrders;
+        hub.fill_days = Some(7);
+        hub.buy_structure_fee = None;
+        hub.sell_structure_fee = Some(Rate::parse_percent("5").expect("a rate"));
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        let fee_fields = harness
+            .query_all_by_label("Structure broker fee")
+            .filter(|node| node.accesskit_node().role() == Role::TextInput)
+            .count();
         assert_eq!(
-            state.cx.store.hub(id).expect("the hub").sell_structure_fee,
-            None
+            fee_fields, 1,
+            "the destination structure shows its broker fee while selling to buy orders"
+        );
+        click(&mut harness, "Save");
+        assert_eq!(harness.state().outcomes, vec![Outcome::Saved(id)]);
+        let state = harness.state_mut();
+        let saved = state.cx.store.hub(id).expect("the hub");
+        assert_eq!(
+            saved.sell_structure_fee,
+            Some(Rate::parse_percent("5").expect("a rate"))
+        );
+        assert_eq!(saved.fill_days, Some(7));
+        let fee = crate::markets::books::sell_broker(
+            Some(&saved),
+            STRUCT_B,
+            &mop_store::FeeSettings::default(),
+        );
+        let charge = mop_core::fees::broker_charge(
+            Money::parse_isk("10,000,000.00").expect("an order value"),
+            fee,
+        )
+        .expect("a charge")
+        .total()
+        .expect("a total");
+        assert_eq!(
+            charge,
+            Money::parse_isk("550,000.00").expect("the structure broker and SCC")
         );
     }
 
     #[test]
     fn a_new_hub_saves_the_typed_name_and_keeps_cargo_and_budget() {
         let dir = TempDir::new().expect("a temporary directory");
-        let shared = shared(&dir);
+        let mut shared = shared(&dir);
         let cargo = Volume::from_ten_thousandths(800_000_000);
         let budget = Some(Money::from_ten_thousandths(7_500_000_000_000));
         let hub = Hub {
@@ -1129,7 +2107,7 @@ mod tests {
             ..Hub::default()
         };
         let mut settings = HubSettings::default();
-        settings.open(hub, &BTreeSet::new(), &shared);
+        settings.open(hub, &BTreeSet::new(), &mut shared);
         let mut harness = start(shared, settings);
         type_into(&mut harness, "Name", 0, "Fresh Hub");
         click(&mut harness, "Save");
@@ -1163,7 +2141,7 @@ mod tests {
                 ..Hub::default()
             },
             &BTreeSet::new(),
-            &shared,
+            &mut shared,
         );
         let mut harness = start(shared, settings);
         type_into(&mut harness, "Name", 0, "Taken");
@@ -1193,7 +2171,7 @@ mod tests {
         let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
         hub.id = id;
         let mut settings = HubSettings::default();
-        settings.open(hub, &BTreeSet::new(), &shared);
+        settings.open(hub, &BTreeSet::new(), &mut shared);
         let mut harness = start(shared, settings);
         click(&mut harness, "Delete hub");
         assert_eq!(
@@ -1226,7 +2204,7 @@ mod tests {
         let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
         hub.id = id;
         let mut settings = HubSettings::default();
-        settings.open(hub, &BTreeSet::new(), &shared);
+        settings.open(hub, &BTreeSet::new(), &mut shared);
         let mut harness = start(shared, settings);
         click(&mut harness, "All characters");
         {
@@ -1255,8 +2233,13 @@ mod tests {
         let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
         hub.id = id;
         let mut settings = HubSettings::default();
-        settings.open(hub, &BTreeSet::new(), &shared);
+        settings.open(hub, &BTreeSet::new(), &mut shared);
         let mut harness = start(shared, settings);
+        let from_label = {
+            let ed = harness.state().settings.editor.as_ref().expect("an editor");
+            format!("From {}", crate::markets::short_station(&ed.from.name))
+        };
+        click_role(&mut harness, &from_label);
         type_into(&mut harness, "From", 0, "Ji");
         assert!(locked(&fake.searches).is_empty());
         type_into(&mut harness, "From", 0, "Jit");
@@ -1302,7 +2285,7 @@ mod tests {
         let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
         hub.id = id;
         let mut settings = HubSettings::default();
-        settings.open(hub.clone(), &BTreeSet::new(), &shared);
+        settings.open(hub.clone(), &BTreeSet::new(), &mut shared);
         let mut harness = start(shared, settings);
         harness.key_press(Key::Escape);
         harness.run_steps(2);
@@ -1315,7 +2298,8 @@ mod tests {
         {
             let bench = harness.state_mut();
             let characters = BTreeSet::new();
-            bench.settings.open(hub.clone(), &characters, &bench.cx);
+            let cx = &mut bench.cx;
+            bench.settings.open(hub.clone(), &characters, cx);
         }
         harness.run_steps(2);
         click(&mut harness, "Cancel");
@@ -1336,9 +2320,14 @@ mod tests {
         let conn = Connection::open(&db).expect("the game data opens");
         conn.execute(
             "INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, ?3)",
-            params![AMARR_STATION, AMARR_NAME, 30_002_187_i64],
+            params![AMARR_STATION, AMARR_NAME, i64::from(AMARR_SYSTEM)],
         )
         .expect("the station is named");
+        conn.execute(
+            "INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, ?3)",
+            params![OTHER_STATION, OTHER_NAME, i64::from(JITA_SYSTEM)],
+        )
+        .expect("the other station is named");
         drop(conn);
         Sde::open(&db).expect("the fixture opens")
     }
@@ -1592,5 +2581,877 @@ mod tests {
             harness.state().from.structures,
             vec![(STRUCT_B, "Amam Fort".to_owned())]
         );
+    }
+
+    #[test]
+    fn the_window_fits_720_and_lays_out_its_two_columns_and_footer() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let mut hub = full_hub();
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let harness = start(shared, settings);
+        for label in [
+            "Hub",
+            "Buying",
+            "Selling",
+            "Freight",
+            "Limits",
+            "Hauling",
+            "Outbid",
+            "Undercut",
+            "Stock",
+            "Max/item",
+            "Min sold/day",
+            "Explore items",
+            "Delete hub",
+            "Cancel",
+            "Save",
+        ] {
+            assert!(
+                harness.query_all_by_label(label).next().is_some(),
+                "{label}"
+            );
+        }
+        let hub_title = harness.get_by_label("Hub").rect();
+        let buying = harness.get_by_label("Buying").rect();
+        let selling = harness.get_by_label("Selling").rect();
+        let freight = harness.get_by_label("Freight").rect();
+        let limits = harness.get_by_label("Limits").rect();
+        assert!(hub_title.right() < freight.left(), "two columns");
+        assert!(hub_title.top() < buying.top() && buying.top() < selling.top());
+        assert!(freight.top() < limits.top());
+        let delete = harness.get_by_label("Delete hub").rect();
+        let cancel = harness.get_by_label("Cancel").rect();
+        let save = harness.get_by_label("Save").rect();
+        assert!(delete.right() < cancel.left());
+        assert!(cancel.right() < save.left());
+        for rect in [delete, cancel, save] {
+            assert!(rect.bottom() <= 720.0, "{rect:?}");
+        }
+    }
+
+    /// A 1470x891 screen at 175% interface size has 840x509 points.
+    #[test]
+    fn on_a_zoomed_screen_the_window_fits_and_stacks_its_cards() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let mut hub = full_hub();
+        hub.id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let harness = start_at(shared, settings, vec2(840.0, 509.0));
+        let window = window_rect(&harness);
+        let screen = harness.ctx.content_rect();
+        assert!(screen.contains_rect(window), "{window:?} in {screen:?}");
+        for label in ["Hub", "Delete hub", "Cancel", "Save"] {
+            let rect = harness.get_by_label(label).rect();
+            assert!(window.contains_rect(rect), "{label} {rect:?}");
+        }
+        let hub_title = harness.get_by_label("Hub").rect();
+        let freight = harness.get_by_label("Freight").rect();
+        assert!(hub_title.bottom() < freight.top(), "one column");
+    }
+
+    fn freight_card_with_all_rows() -> RateCard {
+        RateCard {
+            per_m3: Some(Money::parse_isk("50.00").expect("a rate")),
+            collateral: Some(Rate::parse_percent("0.5").expect("a share")),
+            minimum: Some(Money::parse_isk("1,000,000.00").expect("a minimum")),
+            max_m3: Some(Volume::parse_decimal("360000").expect("a volume")),
+            max_collateral: Some(Money::parse_isk("3,000,000,000.00").expect("a value")),
+            ..RateCard::default()
+        }
+    }
+
+    fn full_hub_with_service_or_own_rates(dir: &TempDir, hauling: Hauling) -> (Shared, Hub) {
+        let mut shared = shared_with(dir, Box::new(NoEve), vec![character(9001, "Pilot")]);
+        shared.sde = Some(amarr_sde(dir));
+        let card = freight_card_with_all_rows();
+        let service = if hauling == Hauling::Service {
+            let route = shared
+                .store
+                .add_route(JITA_SYSTEM, AMARR_SYSTEM)
+                .expect("the route saves");
+            Some(
+                shared
+                    .store
+                    .add_service(route, "Alliance courier", &card, RouteKind::Shortest, None)
+                    .expect("the service saves"),
+            )
+        } else {
+            None
+        };
+        let hub = Hub {
+            id: 1,
+            name: "Amarr".to_owned(),
+            from_station: STATION,
+            to_station: AMARR_STATION,
+            buy_style: BuyStyle::SellOrders,
+            sell_style: SellMode::SellOrder,
+            hauling,
+            service,
+            own_rates: card,
+            ..Hub::default()
+        };
+        (shared, hub)
+    }
+
+    #[test]
+    fn the_window_fits_720_with_both_ends_structures() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let mut hub = full_hub();
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        harness.run_steps(10);
+        assert_inside_window(
+            &harness,
+            &[
+                "Structure broker fee",
+                "Days to fill",
+                "Sales tax",
+                "Explore items",
+                "Save",
+                "Cancel",
+                "Delete hub",
+            ],
+        );
+        let sales_tax = harness.get_by_label("Sales tax").rect();
+        let delete = harness.get_by_label("Delete hub").rect();
+        assert!(
+            sales_tax.bottom() < delete.top(),
+            "the whole form stays above the footer without scrolling: {sales_tax:?} vs {delete:?}"
+        );
+    }
+
+    #[test]
+    fn the_window_fits_720_with_service_and_own_rates_and_one_character() {
+        for hauling in [Hauling::Service, Hauling::OwnRates] {
+            let dir = TempDir::new().expect("a temporary directory");
+            let (mut shared, hub) = full_hub_with_service_or_own_rates(&dir, hauling);
+            let characters = BTreeSet::from([9001]);
+            let mut settings = HubSettings::default();
+            settings.open(hub, &characters, &mut shared);
+            let harness = start(shared, settings);
+            assert_inside_window(&harness, &["Save", "Cancel", "Delete hub", "Explore items"]);
+        }
+    }
+
+    #[test]
+    fn the_button_row_stays_visible_and_inside_the_screen_at_1024x640() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let (mut shared, hub) = full_hub_with_service_or_own_rates(&dir, Hauling::OwnRates);
+        let characters = BTreeSet::from([9001]);
+        let mut settings = HubSettings::default();
+        settings.open(hub, &characters, &mut shared);
+        let harness = start_at(shared, settings, vec2(1024.0, 640.0));
+        assert_inside_window(&harness, &["Save", "Cancel", "Delete hub"]);
+    }
+
+    #[test]
+    fn a_long_structure_name_ends_in_an_ellipsis_inside_its_box() {
+        const LONG: &str =
+            "Jita Trade Fortress of the Caldari Navy Assembly Plant and Shipyard Number One";
+        fn collect(shape: &Shape, text: &str, found: &mut Vec<(Rect, bool, String)>) {
+            match shape {
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, text, found);
+                    }
+                }
+                Shape::Text(shown) => {
+                    if shown.galley.text() == text {
+                        found.push((
+                            Rect::from_min_size(shown.pos, shown.galley.size()),
+                            shown.galley.elided,
+                            shown.galley.rows[0].text(),
+                        ));
+                    }
+                }
+                Shape::Noop
+                | Shape::Circle(_)
+                | Shape::Ellipse(_)
+                | Shape::LineSegment { .. }
+                | Shape::Path(_)
+                | Shape::Rect(_)
+                | Shape::Mesh(_)
+                | Shape::QuadraticBezier(_)
+                | Shape::CubicBezier(_)
+                | Shape::Callback(_) => {}
+            }
+        }
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared
+            .session
+            .set_typed_names(std::collections::BTreeMap::from([(
+                STRUCT_A,
+                LONG.to_owned(),
+            )]));
+        let hub = Hub {
+            name: "Main".to_owned(),
+            from_station: STRUCT_A,
+            to_station: STRUCT_B,
+            ..Hub::default()
+        };
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let harness = start(shared, settings);
+        let accessible = format!("From {LONG}");
+        let field = harness
+            .get_by_role_and_label(Role::Button, accessible.as_str())
+            .rect();
+        let mut found = Vec::new();
+        for clipped in &harness.output().shapes {
+            collect(&clipped.shape, LONG, &mut found);
+        }
+        assert_eq!(found.len(), 1, "the dropdown draws the long name once");
+        let (text_rect, elided, row) = &found[0];
+        assert!(*elided, "the long name is truncated");
+        assert!(
+            row.ends_with('…'),
+            "the truncated text ends in an ellipsis: {row}"
+        );
+        assert!(
+            field.contains_rect(*text_rect),
+            "the text {text_rect:?} stays inside its box {field:?}"
+        );
+    }
+
+    #[test]
+    fn from_and_to_show_the_short_station_name() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.sde = Some(amarr_sde(&dir));
+        let hub = Hub {
+            name: "Main".to_owned(),
+            from_station: STATION,
+            to_station: AMARR_STATION,
+            ..Hub::default()
+        };
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let harness = start(shared, settings);
+        assert!(
+            harness.query_by_label("To Amarr VIII").is_some(),
+            "the To box shows the short station name"
+        );
+        assert!(
+            harness
+                .query_by_label(&format!("To {AMARR_NAME}"))
+                .is_none(),
+            "the full station name is not shown"
+        );
+    }
+
+    struct PageBench {
+        settings: HubSettings,
+        cx: Shared,
+        clicks: usize,
+    }
+
+    #[test]
+    fn a_click_beside_the_window_changes_nothing_on_the_page() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let mut hub = full_hub();
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub.clone(), &BTreeSet::new(), &mut shared);
+        let style = shared.style;
+        let ready = Rc::new(Cell::new(false));
+        let ready_out = Rc::clone(&ready);
+        let mut harness = Harness::builder()
+            .with_size(vec2(1280.0, 720.0))
+            .build_ui_state(
+                move |ui, state: &mut PageBench| {
+                    style.apply(ui.ctx());
+                    if !ready_out.replace(true) {
+                        return;
+                    }
+                    if add_button(ui, &style, "Behind", ButtonKind::Plain).clicked() {
+                        state.clicks += 1;
+                    }
+                    state.settings.show(ui, &mut state.cx, &[]);
+                },
+                PageBench {
+                    settings,
+                    cx: shared,
+                    clicks: 0,
+                },
+            );
+        harness.run_steps(2);
+        let before = harness
+            .state()
+            .settings
+            .editor
+            .as_ref()
+            .expect("an editor")
+            .name
+            .clone();
+        harness.get_by_label("Behind").click();
+        harness.run_steps(3);
+        {
+            let state = harness.state();
+            assert_eq!(state.clicks, 0, "the page did not take the click");
+            assert!(state.settings.is_open(), "the window stays open");
+            assert_eq!(
+                state.settings.editor.as_ref().expect("an editor").name,
+                before,
+                "nothing on the page changed"
+            );
+        }
+        assert_eq!(
+            harness.state_mut().cx.store.hub(id).expect("the hub"),
+            hub,
+            "the stored hub is unchanged"
+        );
+    }
+
+    #[test]
+    fn the_close_box_closes_without_saving() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let mut hub = full_hub();
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub.clone(), &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        click(&mut harness, "Close");
+        let state = harness.state();
+        assert!(!state.settings.is_open());
+        assert!(state.settings.editor.is_none());
+        assert!(state.outcomes.is_empty());
+        assert_eq!(harness.state_mut().cx.store.hub(id).expect("the hub"), hub);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one window pass covers every choice and field before saving it"
+    )]
+    fn every_choice_and_field_saves_and_reopens_with_exact_values() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let hub = Hub {
+            name: "Main".to_owned(),
+            from_station: STRUCT_A,
+            to_station: STRUCT_B,
+            ..Hub::default()
+        };
+        let mut settings = HubSettings::default();
+        settings.open(hub.clone(), &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        click_role(&mut harness, "Buy order");
+        click_role(&mut harness, "Sell orders");
+        click_role(&mut harness, "Buy order");
+        type_into(&mut harness, "Days to fill", 0, "7");
+        type_into(&mut harness, "Structure broker fee", 0, "0.5");
+        click_button_nth(&mut harness, "Region", 0);
+        assert_eq!(
+            harness
+                .state()
+                .settings
+                .editor
+                .as_ref()
+                .expect("editor")
+                .outbid,
+            Reach::Region
+        );
+        click_button_nth(&mut harness, "Region", 1);
+        assert_eq!(
+            harness
+                .state()
+                .settings
+                .editor
+                .as_ref()
+                .expect("editor")
+                .undercut,
+            Reach::Region
+        );
+        click_button_nth(&mut harness, "Market", 1);
+        assert_eq!(
+            harness
+                .state()
+                .settings
+                .editor
+                .as_ref()
+                .expect("editor")
+                .undercut,
+            Reach::Market
+        );
+        click_role(&mut harness, "Buy orders");
+        click_role(&mut harness, "List sell orders");
+        type_into(&mut harness, "Structure broker fee", 1, "1.5");
+        click_role(&mut harness, "Service");
+        click_role(&mut harness, "Self");
+        click_role(&mut harness, "Not counted");
+        click_role(&mut harness, "Own rates");
+        type_into(&mut harness, "Rate", 0, "300");
+        type_into(&mut harness, "Jump rate", 0, "10");
+        type_into(&mut harness, "Contract rate", 0, "500000");
+        type_into(&mut harness, "Collateral", 0, "1.5");
+        type_into(&mut harness, "Minimum", 0, "5,000,000");
+        type_into(&mut harness, "Max contract", 0, "360,000");
+        type_into(&mut harness, "Stock", 0, "9");
+        type_into(&mut harness, "Max/item", 0, "300,000,000");
+        type_into(&mut harness, "Min sold/day", 0, "11");
+        type_into(&mut harness, "Explore items", 0, "25");
+        click(&mut harness, "Save");
+        let Outcome::Saved(id) = harness.state().outcomes[0] else {
+            panic!("the hub did not save");
+        };
+        let expected = Hub {
+            id,
+            name: "Main".to_owned(),
+            from_station: STRUCT_A,
+            to_station: STRUCT_B,
+            buy_style: BuyStyle::BuyOrder,
+            sell_style: SellMode::SellOrder,
+            fill_days: Some(7),
+            buy_structure_fee: Some(Rate::parse_percent("0.5").expect("a rate")),
+            sell_structure_fee: Some(Rate::parse_percent("1.5").expect("a rate")),
+            stock_days: 9,
+            max_per_item: Money::parse_isk("300,000,000").expect("an amount"),
+            min_sold_per_day: 11,
+            top_n: 25,
+            outbid: Reach::Region,
+            undercut: Reach::Market,
+            hauling: Hauling::OwnRates,
+            own_rates: RateCard {
+                per_m3: Some(Money::parse_isk("300").expect("an amount")),
+                per_jump: Some(Money::parse_isk("10").expect("an amount")),
+                per_contract: Some(Money::parse_isk("500000").expect("an amount")),
+                collateral: Some(Rate::parse_percent("1.5").expect("a rate")),
+                minimum: Some(Money::parse_isk("5,000,000").expect("an amount")),
+                max_m3: Some(Volume::parse_decimal("360000").expect("a volume")),
+                max_collateral: None,
+            },
+            ..hub
+        };
+        let state = harness.state_mut();
+        assert_eq!(state.cx.store.hub(id).expect("the saved hub"), expected);
+        let mut again = HubSettings::default();
+        again.open(expected, &BTreeSet::new(), &mut state.cx);
+        let ed = again.editor.as_ref().expect("an editor");
+        assert_eq!(ed.buy_style, BuyStyle::BuyOrder);
+        assert_eq!(ed.outbid, Reach::Region);
+        assert_eq!(ed.sell_style, SellMode::SellOrder);
+        assert_eq!(ed.undercut, Reach::Market);
+        assert_eq!(ed.hauling, Hauling::OwnRates);
+        assert_eq!(ed.fill_days, "7");
+        assert_eq!(ed.buy_fee, "0.50");
+        assert_eq!(ed.sell_fee, "1.50");
+        assert_eq!(ed.own_rate, "300");
+        assert_eq!(ed.own_jump, "10");
+        assert_eq!(ed.own_contract, "500,000");
+        assert_eq!(ed.own_collateral, "1.5");
+        assert_eq!(ed.own_minimum, "5,000,000");
+        assert_eq!(ed.own_max_contract, "360,000");
+        assert_eq!(ed.stock_days, "9");
+        assert_eq!(ed.max_per_item, "300,000,000");
+        assert_eq!(ed.min_sold_per_day, "11");
+        assert_eq!(ed.top_n, "25");
+    }
+
+    #[test]
+    fn a_bad_own_rate_saves_nothing_and_shows_the_error_line() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let mut hub = full_hub();
+        hub.hauling = Hauling::OwnRates;
+        hub.own_rates = RateCard::default();
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub.clone(), &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        type_into(&mut harness, "Rate", 0, "oops");
+        click(&mut harness, "Save");
+        let (open, outcomes, error, stored) = {
+            let state = harness.state_mut();
+            (
+                state.settings.is_open(),
+                state.outcomes.clone(),
+                state
+                    .settings
+                    .editor
+                    .as_ref()
+                    .expect("an editor")
+                    .error
+                    .clone(),
+                state.cx.store.hub(id).expect("the hub"),
+            )
+        };
+        assert!(open);
+        assert!(outcomes.is_empty());
+        let error = error.expect("an error line");
+        assert!(error.starts_with("Rate:"), "{error}");
+        assert!(harness.query_by_label(&error).is_some());
+        assert_eq!(stored, hub);
+    }
+
+    #[test]
+    fn typed_own_rates_stay_and_save_under_another_hauling_choice() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let hub = Hub {
+            name: "Main".to_owned(),
+            ..Hub::default()
+        };
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        click_role(&mut harness, "Own rates");
+        type_into(&mut harness, "Rate", 0, "150");
+        type_into(&mut harness, "Collateral", 0, "0.5");
+        click_role(&mut harness, "Self");
+        assert_eq!(
+            harness
+                .state()
+                .settings
+                .editor
+                .as_ref()
+                .expect("editor")
+                .own_rate,
+            "150"
+        );
+        click(&mut harness, "Save");
+        let Outcome::Saved(id) = harness.state().outcomes[0] else {
+            panic!("the hub did not save");
+        };
+        let saved = harness.state_mut().cx.store.hub(id).expect("the hub");
+        assert_eq!(saved.hauling, Hauling::Myself);
+        assert_eq!(
+            saved.own_rates,
+            RateCard {
+                per_m3: Some(Money::parse_isk("150").expect("an amount")),
+                collateral: Some(Rate::parse_percent("0.5").expect("a rate")),
+                ..RateCard::default()
+            }
+        );
+    }
+
+    #[test]
+    fn outbid_and_undercut_save_independently() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let hub = Hub {
+            name: "Main".to_owned(),
+            ..Hub::default()
+        };
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        click_button_nth(&mut harness, "Region", 0);
+        click_button_nth(&mut harness, "Region", 1);
+        click(&mut harness, "Save");
+        let Outcome::Saved(id) = harness.state().outcomes[0] else {
+            panic!("the hub did not save");
+        };
+        let state = harness.state_mut();
+        let saved = state.cx.store.hub(id).expect("the hub");
+        assert_eq!(saved.outbid, Reach::Region);
+        assert_eq!(saved.undercut, Reach::Region);
+        let mut again = HubSettings::default();
+        again.open(saved, &BTreeSet::new(), &mut state.cx);
+        state.settings = again;
+        harness.run_steps(3);
+        click_button_nth(&mut harness, "Market", 1);
+        click(&mut harness, "Save");
+        let saved = harness.state_mut().cx.store.hub(id).expect("the hub");
+        assert_eq!(saved.outbid, Reach::Region);
+        assert_eq!(saved.undercut, Reach::Market);
+    }
+
+    #[test]
+    fn save_as_service_creates_the_route_and_service_with_the_exact_card() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.sde = Some(amarr_sde(&dir));
+        let card = RateCard {
+            per_m3: Some(Money::parse_isk("300").expect("an amount")),
+            per_jump: Some(Money::parse_isk("10").expect("an amount")),
+            per_contract: Some(Money::parse_isk("500000").expect("an amount")),
+            collateral: Some(Rate::parse_percent("1").expect("a rate")),
+            minimum: Some(Money::parse_isk("5,000,000").expect("an amount")),
+            max_m3: Some(Volume::parse_decimal("360000").expect("a volume")),
+            max_collateral: Some(Money::parse_isk("3,000,000,000").expect("an amount")),
+        };
+        let hub = Hub {
+            name: "Main".to_owned(),
+            from_station: STATION,
+            to_station: AMARR_STATION,
+            hauling: Hauling::OwnRates,
+            own_rates: card.clone(),
+            ..Hub::default()
+        };
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Save as service")
+                .accesskit_node()
+                .is_disabled()
+        );
+        click_role(&mut harness, "Save as service");
+        type_into(&mut harness, "Service name", 0, "Alliance courier");
+        click_role(&mut harness, "Save service");
+        let (routes, services, hauling, service, error) = {
+            let state = harness.state_mut();
+            let routes = state.cx.store.routes().expect("routes");
+            let services = routes
+                .first()
+                .map(|route| state.cx.store.services(route.id).expect("services"))
+                .unwrap_or_default();
+            let ed = state.settings.editor.as_ref().expect("an editor");
+            (routes, services, ed.hauling, ed.service, ed.error.clone())
+        };
+        assert_eq!(error, None);
+        assert_eq!(
+            routes
+                .iter()
+                .map(|route| (route.from_system, route.to_system))
+                .collect::<Vec<_>>(),
+            vec![(JITA_SYSTEM, AMARR_SYSTEM)]
+        );
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].name, "Alliance courier");
+        assert_eq!(services[0].card, card);
+        assert_eq!(services[0].route_kind, RouteKind::Shortest);
+        assert_eq!(services[0].jumps_override, None);
+        assert_eq!(hauling, Hauling::Service);
+        assert_eq!(service, Some(services[0].id));
+        assert!(harness.query_by_label("300.00 ISK/m³").is_some());
+        assert!(harness.query_by_label("1%").is_some());
+        assert!(harness.query_by_label("5,000,000.00 ISK").is_some());
+        assert!(harness.query_by_label("360,000 m³, 3.00B").is_some());
+        click(&mut harness, "Save");
+        let Outcome::Saved(id) = harness.state().outcomes[0] else {
+            panic!("the hub did not save");
+        };
+        let saved = harness.state_mut().cx.store.hub(id).expect("the hub");
+        assert_eq!(saved.hauling, Hauling::Service);
+        assert_eq!(saved.service, Some(services[0].id));
+        assert_eq!(saved.own_rates, card);
+    }
+
+    #[test]
+    fn save_as_service_with_a_bad_rate_adds_no_route_or_service() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.sde = Some(amarr_sde(&dir));
+        let hub = Hub {
+            name: "Main".to_owned(),
+            from_station: STATION,
+            to_station: AMARR_STATION,
+            hauling: Hauling::OwnRates,
+            ..Hub::default()
+        };
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        click_role(&mut harness, "Save as service");
+        type_into(&mut harness, "Service name", 0, "Alliance courier");
+        type_into(&mut harness, "Rate", 0, "oops");
+        click_role(&mut harness, "Save service");
+        let state = harness.state_mut();
+        assert!(state.cx.store.routes().expect("routes").is_empty());
+        let ed = state.settings.editor.as_ref().expect("an editor");
+        assert_eq!(ed.hauling, Hauling::OwnRates);
+        assert_eq!(ed.service, None);
+        let error = ed.error.clone().expect("an error line");
+        assert!(error.starts_with("Rate:"), "{error}");
+    }
+
+    #[test]
+    fn save_as_service_is_disabled_when_a_place_is_not_in_a_known_system() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let hub = Hub {
+            name: "Main".to_owned(),
+            from_station: STRUCT_A,
+            to_station: STRUCT_B,
+            hauling: Hauling::OwnRates,
+            ..Hub::default()
+        };
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let harness = start(shared, settings);
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Save as service")
+                .accesskit_node()
+                .is_disabled()
+        );
+    }
+
+    #[test]
+    fn changing_to_to_another_route_drops_the_picked_service() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.sde = Some(amarr_sde(&dir));
+        let route = shared
+            .store
+            .add_route(JITA_SYSTEM, AMARR_SYSTEM)
+            .expect("a route");
+        let service = shared
+            .store
+            .add_service(
+                route,
+                "Alliance courier",
+                &RateCard::default(),
+                RouteKind::Shortest,
+                None,
+            )
+            .expect("a service");
+        let mut hub = Hub {
+            name: "Main".to_owned(),
+            from_station: STATION,
+            to_station: AMARR_STATION,
+            hauling: Hauling::Service,
+            service: Some(service),
+            ..Hub::default()
+        };
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        assert_eq!(
+            harness
+                .state()
+                .settings
+                .editor
+                .as_ref()
+                .expect("editor")
+                .service,
+            Some(service)
+        );
+        assert!(harness.query_by_label("Service Alliance courier").is_some());
+        let to_label = {
+            let ed = harness.state().settings.editor.as_ref().expect("editor");
+            format!("To {}", crate::markets::short_station(&ed.to.name))
+        };
+        click_role(&mut harness, &to_label);
+        type_into(&mut harness, "To", 0, "Rens");
+        wait_for_label(&mut harness, OTHER_NAME);
+        click(&mut harness, OTHER_NAME);
+        {
+            let ed = harness.state().settings.editor.as_ref().expect("editor");
+            assert_eq!(ed.service, None);
+            assert_eq!(ed.route_id, None);
+            assert!(ed.services.is_empty());
+        }
+        assert!(
+            harness
+                .query_by_label("No services for this route")
+                .is_some()
+        );
+        click(&mut harness, "Save");
+        assert_eq!(harness.state().outcomes, vec![Outcome::Saved(id)]);
+        let state = harness.state_mut();
+        let saved = state.cx.store.hub(id).expect("the hub");
+        assert_eq!(saved.to_station, OTHER_STATION);
+        assert_eq!(saved.service, None);
+        assert_eq!(saved.hauling, Hauling::Service);
+    }
+
+    #[test]
+    fn the_service_picker_selects_a_service_from_the_route() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.sde = Some(amarr_sde(&dir));
+        let route = shared
+            .store
+            .add_route(JITA_SYSTEM, AMARR_SYSTEM)
+            .expect("a route");
+        let first = shared
+            .store
+            .add_service(
+                route,
+                "Alliance courier",
+                &RateCard::default(),
+                RouteKind::Shortest,
+                None,
+            )
+            .expect("a service");
+        let second = shared
+            .store
+            .add_service(
+                route,
+                "PushX",
+                &RateCard {
+                    per_m3: Some(Money::parse_isk("300").expect("an amount")),
+                    ..RateCard::default()
+                },
+                RouteKind::Shortest,
+                None,
+            )
+            .expect("a service");
+        let mut hub = Hub {
+            name: "Main".to_owned(),
+            from_station: STATION,
+            to_station: AMARR_STATION,
+            hauling: Hauling::Service,
+            service: Some(first),
+            ..Hub::default()
+        };
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        click_role(&mut harness, "Service Alliance courier");
+        click(&mut harness, "PushX");
+        assert_eq!(
+            harness
+                .state()
+                .settings
+                .editor
+                .as_ref()
+                .expect("editor")
+                .service,
+            Some(second)
+        );
+        assert!(harness.query_by_label("300.00 ISK/m³").is_some());
+        click(&mut harness, "Save");
+        let saved = harness.state_mut().cx.store.hub(id).expect("the hub");
+        assert_eq!(saved.service, Some(second));
+        assert_eq!(saved.hauling, Hauling::Service);
+    }
+
+    #[test]
+    fn edit_asks_for_the_freight_services_section_in_settings() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let hub = Hub {
+            name: "Main".to_owned(),
+            from_station: STATION,
+            to_station: AMARR_STATION,
+            hauling: Hauling::Service,
+            ..Hub::default()
+        };
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        click_role(&mut harness, "Edit");
+        let asked = harness.ctx.data(|data| {
+            data.get_temp::<crate::setup::SetupPanel>(Id::new("settings section asked"))
+        });
+        assert_eq!(asked, Some(crate::setup::SetupPanel::FreightServices));
+        assert!(matches!(
+            crate::empty::take(&harness.ctx),
+            Some(crate::rail::Page::Setup)
+        ));
     }
 }

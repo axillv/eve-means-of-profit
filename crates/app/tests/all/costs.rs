@@ -922,6 +922,12 @@ mod tests {
         let mut harness = start(&env);
         open_with(&mut harness, II_COST);
         settle_cell(&mut harness, "Hobgoblin I", I_BUILD);
+        wait_for(&mut harness, "the total line", |harness| {
+            total_line(harness).is_some_and(|line| {
+                line == "Job cost 125,587.00 · cost indices 0s · adjusted prices 0s incomplete"
+            })
+        });
+        eve_means_of_profit::table::resort_all(&harness.ctx);
         scroll_steps(&mut harness, -600.0);
         harness.snapshot("costs-steps");
         results.extend_harness(&mut harness);

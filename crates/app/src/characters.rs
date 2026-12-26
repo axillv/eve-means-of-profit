@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use egui::{Context, Id, Ui};
 use mop_esi::auth::CLIENT_ID;
 use mop_esi::character_data::CharacterData;
-use mop_esi::characters::{Character, Login};
+use mop_esi::characters::Character;
 use mop_esi::error::EsiError;
 use mop_esi::places::StructureNames;
 use mop_jeve::JeveData;
@@ -29,7 +29,8 @@ use mop_jeve::JeveData;
 use crate::Shared;
 use crate::build::prices::age_text;
 use crate::dock;
-use crate::session::{EveAccess, lock_eve};
+use crate::session::eve::unsaved_text;
+use crate::session::{EveAccess, lock_eve, try_lock_eve};
 use crate::status::Notice;
 
 #[derive(Debug, Default)]
@@ -224,6 +225,12 @@ pub fn tick(cx: &mut Shared, ctx: &Context) {
     let held = handle(ctx);
     let mut inner = lock(&held.0);
     drain(&mut inner, cx, ctx);
+    // Any page can renew a login. A job that is using it now asks for a repaint when it ends.
+    let unsaved =
+        try_lock_eve(&cx.session.eve()).map_or_else(Vec::new, |mut login| login.take_unsaved());
+    for login in &unsaved {
+        cx.notices.push(Notice::error(unsaved_text(login)));
+    }
 }
 
 /// What the prices part of a player's refresh will do.
@@ -583,16 +590,19 @@ fn apply_outcome(cx: &mut Shared, outcome: refresh::Outcome) {
     if let Some(names) = outcome.structures {
         cx.session.set_structures(names);
     }
-    if outcome.expired
-        && let Some(held) = cx
+    if let Some(login) = outcome.login {
+        let held = cx
             .session
             .characters()
             .iter()
             .find(|character| character.id == outcome.id)
-    {
-        let mut expired = held.clone();
-        expired.login = Login::Expired;
-        cx.session.put_character(expired);
+            .cloned();
+        if let Some(mut updated) = held
+            && updated.login != login
+        {
+            updated.login = login;
+            cx.session.put_character(updated);
+        }
     }
     cx.notices.extend(outcome.notices);
 }

@@ -3,6 +3,7 @@ name = "mop-market"
 version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 bzip2 = "0.6.1"

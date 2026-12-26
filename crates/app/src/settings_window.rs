@@ -6,7 +6,7 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
-use egui::{Label, RichText, Ui};
+use egui::{Label, RichText, TextStyle, TextWrapMode, Ui, WidgetText};
 use mop_store::{Density, InterfaceSize, Store};
 
 use crate::Shared;
@@ -83,11 +83,33 @@ pub fn show(ui: &mut Ui, shared: &mut Shared, data_dir: &Path) {
         shared.refresh_while_open = keep;
     }
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.label(format!("Data folder: {}", data_dir.display()));
-        if ui.button("Copy path").clicked() {
-            ui.ctx().copy_text(data_dir.display().to_string());
-        }
+    // Keep the row within the visible part of the page: at a larger interface size the body is
+    // wider than the window, and a wrapped row must not place the button past the edge. A short
+    // path stays one line, exactly as before; a long one wraps and the button drops below it.
+    let visible = (ui.clip_rect().max.x - ui.cursor().min.x).max(0.0);
+    ui.scope(|ui| {
+        ui.set_max_width(ui.available_width().min(visible));
+        ui.horizontal_wrapped(|ui| {
+            let text = format!("Data folder: {}", data_dir.display());
+            let width = WidgetText::from(text.as_str())
+                .into_galley(
+                    ui,
+                    Some(TextWrapMode::Extend),
+                    f32::INFINITY,
+                    TextStyle::Body,
+                )
+                .size()
+                .x;
+            let label = Label::new(text);
+            ui.add(if width > ui.available_width() {
+                label.wrap()
+            } else {
+                label.extend()
+            });
+            if ui.button("Copy path").clicked() {
+                ui.ctx().copy_text(data_dir.display().to_string());
+            }
+        });
     });
     data_rows(ui, shared, data_dir);
     ui.add_space(8.0);

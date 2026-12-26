@@ -533,6 +533,28 @@ CREATE TABLE order_placements (
 ) WITHOUT ROWID;
 ";
 
+/// Step 3 of the user database layout: a hub's pricing reach, hauling choice, own freight rates
+/// and per-item selling choices.
+const HUB_SETTINGS_LAYOUT: &str = "
+ALTER TABLE hubs ADD COLUMN outbid INTEGER NOT NULL DEFAULT 0 CHECK (outbid IN (0, 1));
+ALTER TABLE hubs ADD COLUMN undercut INTEGER NOT NULL DEFAULT 0 CHECK (undercut IN (0, 1));
+ALTER TABLE hubs ADD COLUMN hauling INTEGER NOT NULL DEFAULT 0 CHECK (hauling BETWEEN 0 AND 3);
+ALTER TABLE hubs ADD COLUMN service INTEGER REFERENCES services (id) ON DELETE SET NULL;
+ALTER TABLE hubs ADD COLUMN own_per_m3 INTEGER CHECK (own_per_m3 >= 0);
+ALTER TABLE hubs ADD COLUMN own_per_jump INTEGER CHECK (own_per_jump >= 0);
+ALTER TABLE hubs ADD COLUMN own_per_contract INTEGER CHECK (own_per_contract >= 0);
+ALTER TABLE hubs ADD COLUMN own_collateral_ppm INTEGER CHECK (own_collateral_ppm >= 0);
+ALTER TABLE hubs ADD COLUMN own_minimum INTEGER CHECK (own_minimum >= 0);
+ALTER TABLE hubs ADD COLUMN own_max_m3 INTEGER CHECK (own_max_m3 >= 0);
+ALTER TABLE hubs ADD COLUMN own_max_collateral INTEGER CHECK (own_max_collateral >= 0);
+CREATE TABLE hub_item_sells (
+    hub INTEGER NOT NULL REFERENCES hubs (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    sell_style INTEGER NOT NULL CHECK (sell_style IN (0, 1)),
+    PRIMARY KEY (hub, type_id)
+) WITHOUT ROWID;
+";
+
 /// One layout step: the SQL that builds it and, optionally, the data it copies after that SQL.
 struct Step {
     sql: &'static str,
@@ -549,6 +571,10 @@ const STEPS: &[Step] = &[
     Step {
         sql: HUB_LAYOUT,
         after: Some(copy_legacy),
+    },
+    Step {
+        sql: HUB_SETTINGS_LAYOUT,
+        after: Some(copy_legacy_hauling),
     },
 ];
 
@@ -1026,6 +1052,23 @@ fn copy_legacy(conn: &Connection) -> Result<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+/// Gives a hub the old setup's freight service and hauling choice when the setup still has the same
+/// name and stations and its service still exists. Other hubs stay with hauling not counted.
+fn copy_legacy_hauling(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "UPDATE hubs AS hub
+         SET service = setup.service, hauling = 1
+         FROM trade_route_setups AS setup
+         WHERE setup.name = hub.name
+           AND setup.from_station = hub.from_station
+           AND setup.to_station = hub.to_station
+           AND setup.service IS NOT NULL
+           AND EXISTS (SELECT 1 FROM services WHERE services.id = setup.service)",
+        [],
+    )?;
     Ok(())
 }
 
