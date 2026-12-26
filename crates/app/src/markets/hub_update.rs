@@ -239,6 +239,13 @@ fn build_request(
             }
         };
     let now = (cx.clock)();
+    let min_sold_per_day = hub
+        .as_ref()
+        .map_or(super::explore_view::UNSAVED_MIN_SOLD, |hub| {
+            hub.min_sold_per_day
+        });
+    let week_sales =
+        place_region(cx, to).and_then(|region| super::week_sales::held(cx, region, now));
     let request = Request {
         from,
         to,
@@ -252,10 +259,19 @@ fn build_request(
         stock,
         characters,
         hub,
+        min_sold_per_day,
+        week_sales,
         now,
         data_dir: cx.data_dir.clone(),
     };
     Some((target, from_id, to_id, request))
+}
+
+/// The region a station or a known structure sits in.
+fn place_region(cx: &Shared, place: i64) -> Option<u32> {
+    let sde = cx.sde.as_ref()?;
+    let system = super::freight::place_system(place, Some(sde), &cx.session)?;
+    Some(sde.system(system).ok()??.region_id)
 }
 
 /// Starts one job for the route on screen. A press while one runs does nothing.

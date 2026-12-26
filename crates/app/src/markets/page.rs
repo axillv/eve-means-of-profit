@@ -1987,7 +1987,11 @@ mod tests {
         wait_idle(&mut harness);
         assert!(harness.query_by_label("Tritanium").is_some());
         assert!(harness.query_by_label("Updated just now").is_some());
-        assert_eq!(feed.calls(), 2);
+        assert_eq!(
+            feed.calls(),
+            3,
+            "two price files and one try at the week's sales"
+        );
         assert_eq!(esi.calls().len(), 4);
 
         let hold = Arc::new((Mutex::new(false), Condvar::new()));
@@ -2010,7 +2014,7 @@ mod tests {
         }
         wait_idle(&mut harness);
         assert!(harness.query_by_label("Tritanium").is_some());
-        assert_eq!(held_feed.calls(), 2);
+        assert_eq!(held_feed.calls(), 3);
         assert!(harness.state().shared.notices.is_empty());
 
         harness.state_mut().shared.notices.clear();

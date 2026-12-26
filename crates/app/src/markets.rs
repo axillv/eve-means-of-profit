@@ -22,6 +22,7 @@ pub mod place;
 pub mod restock_view;
 pub mod sell_ways;
 pub mod settings_store;
+pub mod week_sales;
 
 /// The words for an age and whether it is past its limit.
 pub fn header_age(age: i64, limit: i64) -> (String, bool) {

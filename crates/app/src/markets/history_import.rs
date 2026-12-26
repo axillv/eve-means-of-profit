@@ -47,7 +47,7 @@ const OUT_OF_RANGE: &str = "The sales history day is out of range.";
 /// The client the days are read through. A local wrapper lets an `Arc` implement the feed trait,
 /// so the state and the worker can share one client.
 #[derive(Clone)]
-struct Client(Arc<dyn BytesHttp + Send + Sync>);
+pub(super) struct Client(pub(super) Arc<dyn BytesHttp + Send + Sync>);
 
 impl BytesHttp for Client {
     fn get_bytes(
@@ -792,7 +792,7 @@ impl Job {
 }
 
 /// A day as `YYYY-MM-DD`, as EVE Ref's files are named.
-fn day_text(day: i64) -> Option<String> {
+pub(super) fn day_text(day: i64) -> Option<String> {
     let seconds = day.checked_mul(DAY_SECS)?;
     let text = crate::orders::rows::utc_text(seconds);
     text.split_once(' ').map(|(date, _)| date.to_owned())
@@ -950,6 +950,19 @@ fn end_run(held: &Handle, now: i64, failure: Option<String>) {
 
 fn save_error(error: &mop_store::StoreError) -> String {
     format!("Could not save the sales history: {error}")
+}
+
+/// The first and last day the saved history holds for a region. `None` when it does not cover it.
+pub(super) fn held_days(cx: &Shared, region: u32) -> Option<(i64, i64)> {
+    let marker = read_text(cx, KEY_HAVE_REGIONS).ok()??;
+    let regions = held_regions(&marker)?;
+    // An empty list is every region.
+    if !regions.is_empty() && !regions.contains(&region) {
+        return None;
+    }
+    let from = read_day(cx, KEY_HAVE_FROM).ok()??;
+    let to = read_day(cx, KEY_HAVE_TO).ok()??;
+    Some((from, to))
 }
 
 fn read_text(cx: &Shared, key: &str) -> Result<Option<String>, String> {
@@ -1255,6 +1268,47 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         panic!("{what} did not finish");
+    }
+
+    #[test]
+    fn the_saved_week_counts_only_a_covered_region_with_enough_days() {
+        use super::super::week_sales::{WeekSales, held};
+        const DOMAIN: u32 = 10_000_043;
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let mut cx = shared(&dir, Context::default(), &clock);
+        let today = NOW.div_euclid(DAY_SECS);
+        let rows: Vec<(TypeId, HistoryDay)> = (1..=8)
+            .map(|ago| {
+                let price = Money::from_ten_thousandths(50_000);
+                let day = HistoryDay {
+                    day: today - ago,
+                    average: price,
+                    highest: price,
+                    lowest: price,
+                    volume: 10,
+                    orders: 1,
+                };
+                (34, day)
+            })
+            .collect();
+        cx.store.add_day_history(DOMAIN, &rows).expect("the days");
+        assert_eq!(held(&cx, DOMAIN, NOW), None, "nothing is marked as held");
+
+        save_held(&mut cx, today - 8, today - 1, "10000043").expect("held");
+        let week = |days, units| {
+            Some(WeekSales {
+                days,
+                units: BTreeMap::from([(34, units)]),
+            })
+        };
+        assert_eq!(held(&cx, DOMAIN, NOW), week(7, 70));
+        assert_eq!(held(&cx, 10_000_002, NOW), None, "another region");
+
+        save_held(&mut cx, today - 8, today - 3, "all").expect("held");
+        assert_eq!(held(&cx, DOMAIN, NOW), week(5, 50));
+        save_held(&mut cx, today - 8, today - 4, "all").expect("held");
+        assert_eq!(held(&cx, DOMAIN, NOW), None, "four days are too few");
     }
 
     #[test]

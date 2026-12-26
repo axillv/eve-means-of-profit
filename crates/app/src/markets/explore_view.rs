@@ -46,7 +46,7 @@ use super::sell_ways::{self, Comparison};
 /// Days in a week: the sales history is kept by the week and shown by the day.
 const DAYS_PER_WEEK: u64 = 7;
 /// The sold-a-day minimum of an unsaved pair.
-const UNSAVED_MIN_SOLD: u32 = 5;
+pub(super) const UNSAVED_MIN_SOLD: u32 = 5;
 /// The default number of rows of an unsaved pair.
 const DEFAULT_TOP_N: u32 = 50;
 

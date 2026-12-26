@@ -26,6 +26,7 @@ use mop_store::hubs::{BuyStyle, Hub, PriceMode};
 
 use crate::build::buy_list::too_soon_notice;
 use crate::markets::books::{self, Book, BookDetail};
+use crate::markets::week_sales::{self, WeekSales};
 use crate::session::{EveAccess, lock_eve};
 
 /// One end of the trade as the player picked it: a station or a player structure, by id.
@@ -45,6 +46,11 @@ pub struct Request {
     pub characters: Vec<u64>,
     /// The saved hub the update is for; `None` for an unsaved pair.
     pub hub: Option<Hub>,
+    /// The fewest units the destination region must sell a day for an item to be picked.
+    pub min_sold_per_day: u32,
+    /// The destination region's week of sales when the saved history holds it; otherwise the run
+    /// downloads it.
+    pub week_sales: Option<WeekSales>,
     pub now: i64,
     pub data_dir: PathBuf,
 }
@@ -105,6 +111,8 @@ pub struct Markets {
     to_region: u32,
     from: FuzzworkMarket<Feed>,
     to: FuzzworkMarket<Feed>,
+    /// The last downloaded week of sales, with its region and the day it was read.
+    week: Option<(u32, i64, WeekSales)>,
 }
 
 impl Markets {
@@ -115,6 +123,7 @@ impl Markets {
             from: FuzzworkMarket::new(Feed(Arc::clone(&bytes)), from),
             to: FuzzworkMarket::new(Feed(Arc::clone(&bytes)), to),
             bytes,
+            week: None,
         }
     }
 
@@ -165,10 +174,12 @@ pub fn run(request: &Request, clients: &Clients) -> Result<Done, String> {
     let summary = refresh(request, clients, from.station.region, to.station.region)?;
     let from_quotes = quotes_for(&from, &structures)?;
     let to_quotes = quotes_for(&to, &structures)?;
+    let sales = week_sales(request, clients, to.station.region);
     let ranked = rank(
         request,
         &sde,
         &summary,
+        sales.as_ref(),
         from_quotes.as_ref(),
         to_quotes.as_ref(),
     );
@@ -341,6 +352,26 @@ fn refresh(
     })
 }
 
+/// The destination region's week of sales: the saved one, else this run's download, kept for the
+/// rest of the day. `None` when neither can be had; the prices alone rank the items then.
+fn week_sales(request: &Request, clients: &Clients, region: u32) -> Option<WeekSales> {
+    if let Some(held) = &request.week_sales {
+        return Some(held.clone());
+    }
+    let today = request.now.checked_div(86_400)?;
+    if let Some(markets) = lock(&clients.markets).as_ref()
+        && let Some((held_region, day, sales)) = &markets.week
+        && (*held_region, *day) == (region, today)
+    {
+        return Some(sales.clone());
+    }
+    let sales = week_sales::download(&clients.bytes, region, request.now)?;
+    if let Some(markets) = lock(&clients.markets).as_mut() {
+        markets.week = Some((region, today, sales.clone()));
+    }
+    Some(sales)
+}
+
 fn rows_of<'a>(rows: impl Iterator<Item = (TypeId, Side, &'a SummaryRow)>, side: Side) -> Rows {
     rows.filter(|(_, held_side, _)| *held_side == side)
         .map(|(type_id, _, row)| (type_id, row.clone()))
@@ -415,12 +446,13 @@ struct DestinationPrices {
     best_ask: Option<Money>,
 }
 
-/// Ranks the items to fetch: profitable ones by the better of both ways' profit per m³, then
-/// the stock list.
+/// Ranks the items to fetch: profitable ones that sell at the destination, by the better of both
+/// ways' profit per m³, then the stock list.
 fn rank(
     request: &Request,
     sde: &Sde,
     summary: &Summary,
+    sales: Option<&WeekSales>,
     from_quotes: Option<&BTreeMap<TypeId, StructureQuote>>,
     to_quotes: Option<&BTreeMap<TypeId, StructureQuote>>,
 ) -> Vec<(TypeId, Volume)> {
@@ -430,6 +462,9 @@ fn rank(
     let tax = books::sales_rate(&request.fees);
     let mut found: Vec<(TypeId, Money, Volume)> = Vec::new();
     for type_id in source_candidates(request, summary, from_quotes) {
+        if sales.is_some_and(|week| !week.sells(type_id, request.min_sold_per_day)) {
+            continue;
+        }
         let Some(volume) = volume_of(sde, type_id) else {
             continue;
         };
@@ -1349,6 +1384,13 @@ mod tests {
             stock: BTreeSet::new(),
             characters: Vec::new(),
             hub: None,
+            min_sold_per_day: 5,
+            week_sales: Some(WeekSales {
+                days: 7,
+                units: [TRITANIUM, PYERITE, MEXALLON, ISOGEN]
+                    .map(|type_id| (type_id, 7_000))
+                    .into(),
+            }),
             now: NOW,
             data_dir: env.data.clone(),
         }
@@ -1394,6 +1436,10 @@ mod tests {
         request.top_n = 2;
         request.hidden = BTreeSet::from([TRITANIUM]);
         request.stock = BTreeSet::from([ISOGEN]);
+        // The stock item is read even when nobody bought one all week.
+        if let Some(week) = request.week_sales.as_mut() {
+            week.units.remove(&ISOGEN);
+        }
         let done = run(&request, &clients).expect("the run answers");
         let ids: Vec<TypeId> = done.items.iter().map(|item| item.type_id).collect();
         assert_eq!(ids, vec![PYERITE, MEXALLON, ISOGEN]);
@@ -1411,6 +1457,33 @@ mod tests {
             urls.iter().all(|url| market_key(url).1 != TRITANIUM),
             "the hidden item was never asked for: {urls:?}"
         );
+    }
+
+    #[test]
+    fn an_item_nobody_buys_does_not_take_a_place_however_good_its_price() {
+        let env = env();
+        let summary_text = summary(&[
+            "10000002|34|false,4.00,4.10,3.90,0.0,4.00,100000,3,4.00,1",
+            "10000002|35|false,4.00,4.10,3.90,0.0,4.00,100000,3,4.00,1",
+            "10000002|36|false,4.00,4.10,3.90,0.0,4.00,100000,3,4.00,1",
+            "10000043|34|true,5.00,5.10,4.90,0.0,5.00,100000,2,5.00,1",
+            "10000043|35|true,900.00,900.00,900.00,0.0,900.00,100000,2,900.00,1",
+            "10000043|36|true,800.00,800.00,800.00,0.0,800.00,100000,2,800.00,1",
+        ]);
+        let (orders, histories) = station_orders();
+        let esi = EsiFake::new(orders, histories);
+        let (clients, _feed) = clients(&summary_text, &esi, &EveFake::default());
+        let request = Request {
+            top_n: 1,
+            week_sales: Some(WeekSales {
+                days: 7,
+                units: BTreeMap::from([(TRITANIUM, 35), (MEXALLON, 34)]),
+            }),
+            ..request(&env, JITA, AMARR)
+        };
+        let done = run(&request, &clients).expect("the run answers");
+        let ids: Vec<TypeId> = done.items.iter().map(|item| item.type_id).collect();
+        assert_eq!(ids, vec![TRITANIUM]);
     }
 
     #[test]
@@ -1673,7 +1746,13 @@ mod tests {
         let esi = EsiFake::new(BTreeMap::new(), BTreeMap::new());
         let eve = EveFake::default();
         let (clients, _feed) = clients(&summary_text, &esi, &eve);
-        let request = request(&env, JITA, AMARR);
+        let mut request = request(&env, JITA, AMARR);
+        request.week_sales = Some(WeekSales {
+            days: 7,
+            units: [TRITANIUM, PYERITE, MEXALLON, ISOGEN, 38, 39, 40, 2456]
+                .map(|type_id| (type_id, 7_000))
+                .into(),
+        });
         let error = run(&request, &clients).expect_err("five failures stop the update");
         assert!(
             error.starts_with("Could not read the source order book: "),

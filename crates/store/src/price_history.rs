@@ -721,6 +721,28 @@ impl Store {
         u64::try_from(rows).ok().ok_or(StoreError::TooLarge)
     }
 
+    /// The units each type sold in one region from day `first` to day `last`, both included. A type
+    /// with no saved day in the range is left out.
+    pub fn units_sold(&self, region: u32, first: i64, last: i64) -> Result<BTreeMap<TypeId, u64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT type_id, SUM(volume) FROM market_history \
+             WHERE region = ?1 AND day BETWEEN ?2 AND ?3 GROUP BY type_id",
+        )?;
+        let rows = stmt
+            .query_map(params![i64::from(region), first, last], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(type_id, units)| {
+                Ok((
+                    TypeId::try_from(type_id).map_err(|_outside| StoreError::TooLarge)?,
+                    u64::try_from(units).map_err(|_outside| StoreError::TooLarge)?,
+                ))
+            })
+            .collect()
+    }
+
     /// One type's saved sales history in one region, oldest day first.
     pub fn day_history(&self, type_id: TypeId, region: u32) -> Result<Vec<HistoryDay>> {
         let mut stmt = self.conn.prepare(
@@ -1376,6 +1398,33 @@ mod tests {
             volume,
             orders: 1,
         }
+    }
+
+    #[test]
+    fn units_sold_adds_up_one_region_between_both_days() {
+        let (_dir, _path, mut store) = open_temp();
+        let days = [
+            history_day(20_455, 100_000, 1_000),
+            history_day(20_456, 100_000, 10),
+            history_day(20_458, 100_000, 5),
+            history_day(20_459, 100_000, 2_000),
+        ];
+        store
+            .save_day_history(34, FORGE_REGION, &days)
+            .expect("one type");
+        store
+            .save_day_history(35, FORGE_REGION, &[history_day(20_459, 100_000, 7)])
+            .expect("a type outside the days");
+        store
+            .save_day_history(34, FORGE_REGION + 1, &[history_day(20_456, 100_000, 99)])
+            .expect("another region");
+
+        assert_eq!(
+            store
+                .units_sold(FORGE_REGION, 20_456, 20_458)
+                .expect("the sum"),
+            BTreeMap::from([(34, 15)])
+        );
     }
 
     #[test]
