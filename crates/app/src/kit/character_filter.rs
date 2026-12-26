@@ -307,7 +307,7 @@ fn row(ui: &mut Ui, style: &Style, name: &str, value: Option<&str>, ticked: bool
         pos2(rect.left() + TICK_LEFT, middle - TICK_SIZE / 2.0),
         vec2(TICK_SIZE, TICK_SIZE),
     );
-    let outline = if ticked { style.accent } else { style.line };
+    let outline = if ticked { style.accent } else { style.tick };
     ui.painter().rect(
         tick,
         CornerRadius::same(style.icon_radius),

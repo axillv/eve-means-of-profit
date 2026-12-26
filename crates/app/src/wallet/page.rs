@@ -733,6 +733,7 @@ fn draw(ui: &mut Ui, cx: &mut Shared, page: &mut WalletPage, listed: &[Listed], 
         page.error_line = false;
         page.read_key = None;
     }
+    ui.add_space(space::M);
     draw_tables(ui, cx, page, &mut actions);
     apply_actions(cx, &ctx, page, actions);
 }
@@ -1475,6 +1476,7 @@ fn show_ledger(
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
                 Table::new(Id::new("Wallet ledger"), &columns)
+                    .no_arrows()
                     .show_with(ui, style, density, &rows, None, &mut draw);
             },
         );
@@ -1636,6 +1638,7 @@ fn show_transactions(
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
                 Table::new(Id::new("Wallet transactions"), &columns)
+                    .no_arrows()
                     .start(BTreeSet::new(), Some((0, Direction::Descending)))
                     .show_with(ui, style, density, rows, None, &mut draw)
             },
@@ -1772,6 +1775,7 @@ fn show_journal(
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
                 Table::new(Id::new("Wallet journal"), &columns)
+                    .no_arrows()
                     .start(BTreeSet::new(), Some((0, Direction::Descending)))
                     .show_with(ui, style, density, rows, None, &mut draw);
             },

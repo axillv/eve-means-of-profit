@@ -13,6 +13,7 @@ mod net_worth;
 mod rail;
 mod today;
 mod what_to_build;
+mod wallet;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
