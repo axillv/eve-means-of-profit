@@ -102,6 +102,7 @@ fn needed(page: Page) -> &'static [&'static str] {
             scopes::JOBS,
             scopes::WALLET,
         ],
+        Page::Wallet => &[scopes::STRUCTURE_NAMES, scopes::WALLET],
         Page::Jobs => &[scopes::STRUCTURE_NAMES, scopes::JOBS],
         Page::Setup => &[scopes::STRUCTURE_NAMES, scopes::SKILLS, scopes::STANDINGS],
         Page::Characters => &[],
@@ -237,7 +238,7 @@ mod tests {
     #[test]
     fn missing_for_every_page_with_only_item_windows() {
         let login = [character("Kessa Dorn", &[scopes::ITEM_WINDOWS])];
-        let expected: [(Page, &[&str]); 11] = [
+        let expected: [(Page, &[&str]); 12] = [
             (
                 Page::Markets,
                 &[
@@ -272,6 +273,7 @@ mod tests {
                 Page::NetWorth,
                 &["Assets", "Market orders", "Jobs", "Wallet"],
             ),
+            (Page::Wallet, &["Structure names", "Wallet"]),
             (Page::Jobs, &["Structure names", "Jobs"]),
             (Page::Setup, &["Structure names", "Skills", "Standings"]),
             (

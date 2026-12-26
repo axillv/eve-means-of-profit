@@ -312,7 +312,7 @@ struct Case {
     marker: &'static str,
 }
 
-const CASES: [Case; 12] = [
+const CASES: [Case; 13] = [
     Case {
         page: Page::Orders,
         missing: scopes::MARKET_ORDERS,
@@ -385,6 +385,12 @@ const CASES: [Case; 12] = [
         line: "Not permitted: Structure names (Kessa Dorn)",
         marker: "No orders yet.",
     },
+    Case {
+        page: Page::Wallet,
+        missing: scopes::WALLET,
+        line: "Not permitted: Wallet (Kessa Dorn)",
+        marker: "No wallet history yet.",
+    },
 ];
 
 #[test]
@@ -398,7 +404,14 @@ fn each_page_names_the_permission_its_character_lacks() {
         loaded(&mut harness);
         settle_start(&mut harness, &refreshes);
         harness.state_mut().show_page(case.page);
-        harness.run();
+        // Wallet reads its history on the worker before it draws its message.
+        for _ in 0..500 {
+            harness.step();
+            if shown(&harness, case.marker) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
 
         assert!(
             shown(&harness, case.line),
