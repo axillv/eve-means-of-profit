@@ -1575,9 +1575,7 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         self.remember_window_if_closing(&ctx);
-        let linux_quit =
-            ui.input_mut(|input| linux_quit_shortcut(cfg!(target_os = "linux"), input));
-        if linux_quit {
+        if ui.input_mut(|input| quit_shortcut(cfg!(target_os = "linux"), input)) {
             self.quitting = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
@@ -2532,11 +2530,12 @@ impl eframe::App for App {
     }
 }
 
-/// Whether this frame's input asks Linux to quit with Ctrl+W or Ctrl+Q.
-fn linux_quit_shortcut(linux: bool, input: &mut InputState) -> bool {
-    linux
-        && (input.consume_key(Modifiers::CTRL, Key::W)
-            || input.consume_key(Modifiers::CTRL, Key::Q))
+/// Whether this frame's input asks to quit: Cmd+Q on the Mac, Ctrl+Q elsewhere, and Ctrl+W on
+/// Linux too. egui closes the window on the Q shortcut by itself, which would only hide the app on
+/// the Mac, so the key is taken here first.
+fn quit_shortcut(linux: bool, input: &mut InputState) -> bool {
+    input.consume_key(Modifiers::COMMAND, Key::Q)
+        || (linux && input.consume_key(Modifiers::CTRL, Key::W))
 }
 
 /// The interface size `steps` places from `size` in [`InterfaceSize::ALL`], or `None` past either
@@ -3637,19 +3636,22 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_w_and_ctrl_q_close_the_window_only_on_linux() {
-        for key in [Key::W, Key::Q] {
+    fn the_q_shortcut_quits_everywhere_and_ctrl_w_only_on_linux() {
+        let linux = cfg!(target_os = "linux");
+        for (key, modifiers, quits) in [
+            (Key::Q, mac_cmd(), true),
+            (Key::Q, ctrl(), true),
+            (Key::W, ctrl(), linux),
+        ] {
             let dir = TempDir::new().expect("a temp folder");
             let fake = FakeGithub::new(GithubAnswer::Text(SAME));
             let (ctx, mut app) = app_with_fake(&dir, &fake);
 
-            let output = run_frame_key(&ctx, &mut app, key, ctrl());
-            assert_eq!(
-                asked_to_close(&output),
-                cfg!(target_os = "linux"),
-                "Ctrl+{key:?} closes the window on Linux and nowhere else"
-            );
+            let output = run_frame_key(&ctx, &mut app, key, modifiers);
+            let closes = asked_to_close(&output);
             output.drop_without_applying_deltas();
+            assert_eq!(closes, quits, "{modifiers:?} {key:?} closes the window");
+            assert_eq!(app.quitting, quits, "{modifiers:?} {key:?} really quits");
         }
     }
 
@@ -3932,27 +3934,27 @@ mod tests {
             physical_key: Some(key),
             pressed: true,
             repeat: false,
-            modifiers: Modifiers::CTRL,
+            modifiers: ctrl(),
         });
         input
     }
 
     #[test]
-    fn linux_quit_shortcut_takes_ctrl_w_and_ctrl_q_only_on_linux() {
+    fn quit_shortcut_takes_q_everywhere_and_ctrl_w_only_on_linux() {
         let mut w = ctrl_key(Key::W);
-        assert!(linux_quit_shortcut(true, &mut w), "Ctrl+W quits Linux");
+        assert!(quit_shortcut(true, &mut w), "Ctrl+W quits Linux");
         assert!(w.events.is_empty(), "the key is consumed");
         assert!(
-            linux_quit_shortcut(true, &mut ctrl_key(Key::Q)),
+            quit_shortcut(true, &mut ctrl_key(Key::Q)),
             "Ctrl+Q quits Linux"
         );
         assert!(
-            !linux_quit_shortcut(false, &mut ctrl_key(Key::W)),
+            !quit_shortcut(false, &mut ctrl_key(Key::W)),
             "Ctrl+W does nothing elsewhere"
         );
         assert!(
-            !linux_quit_shortcut(false, &mut ctrl_key(Key::Q)),
-            "Ctrl+Q does nothing elsewhere"
+            quit_shortcut(false, &mut ctrl_key(Key::Q)),
+            "Ctrl+Q quits elsewhere too"
         );
         let mut plain = InputState::default();
         plain.events.push(egui::Event::Key {
@@ -3962,7 +3964,7 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         });
-        assert!(!linux_quit_shortcut(true, &mut plain), "plain W is text");
+        assert!(!quit_shortcut(true, &mut plain), "plain W is text");
     }
 
     #[test]
@@ -4002,7 +4004,7 @@ mod tests {
         let mut focused_before = false;
         ctx.run_ui(raw, |ui| {
             focused_before = ui.ctx().memory(|memory| memory.focused().is_some());
-            quit = ui.input_mut(|input| linux_quit_shortcut(true, input));
+            quit = ui.input_mut(|input| quit_shortcut(true, input));
             ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::new("focused")));
         })
         .drop_without_applying_deltas();
