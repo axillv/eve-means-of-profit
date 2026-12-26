@@ -91,7 +91,7 @@ fn rows_are_sorted_by_name_with_the_login_and_the_age_of_each_kind() {
     });
     assert!(row_y(&harness, "Alt") < row_y(&harness, "Main"));
     assert!(shown(&harness, "ok"));
-    assert!(shown(&harness, "Log in again"));
+    assert!(!shown(&harness, "Log in again"));
     for age in ["1h", "5m", "30s"] {
         assert_eq!(count(&harness, age), 1, "{age}");
     }

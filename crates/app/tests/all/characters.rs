@@ -59,6 +59,9 @@ const ALT: u64 = 2_112_000_002;
 const GAMMA: u64 = 2_112_000_004;
 const HOME_FORT: i64 = 1_035_466_617_946;
 
+/// The login control's label while no login picture is on disk.
+const LOGIN: &str = "Log in with EVE Online";
+
 const RAM: u32 = 11_481;
 const KEYCHAIN: &str = "No system keychain found (no backend). Tokens are kept in a file.";
 /// The steps any wait in this file may run before it gives up. The app's jobs arrive in
@@ -200,6 +203,7 @@ fn clear_log(harness: &mut Harness<'_, App>, eve: &FakeEve) {
         log.removed.clear();
         log.opened.clear();
         log.begun = 0;
+        log.scopes.clear();
     });
     drop(harness.state_mut().shared_mut().market.take_outcomes());
 }

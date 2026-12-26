@@ -244,7 +244,7 @@ fn an_expired_login_found_on_refresh_is_marked() {
         vec!["Could not refresh Main: login expired, log in again.".to_owned()]
     );
     until(&mut harness, "Main's login", |h| {
-        count(h, "Log in again") == 2
+        count(h, "login expired: log in again") == 2
     });
 }
 

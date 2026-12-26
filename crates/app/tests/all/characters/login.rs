@@ -1,13 +1,88 @@
+use egui::accesskit::Toggled;
+
 use super::*;
 
+/// The 10 scopes a first login asks for, in order.
+const DEFAULT_SCOPES: [&str; 10] = [
+    "esi-assets.read_assets.v1",
+    "esi-universe.read_structures.v1",
+    "esi-markets.read_character_orders.v1",
+    "esi-markets.structure_markets.v1",
+    "esi-search.search_structures.v1",
+    "esi-industry.read_character_jobs.v1",
+    "esi-wallet.read_character_wallet.v1",
+    "esi-skills.read_skills.v1",
+    "esi-characters.read_standings.v1",
+    "esi-ui.open_window.v1",
+];
+
+/// The 9 default scopes left once Market orders is unticked, in order.
+const WITHOUT_MARKET_ORDERS: [&str; 9] = [
+    "esi-assets.read_assets.v1",
+    "esi-universe.read_structures.v1",
+    "esi-markets.structure_markets.v1",
+    "esi-search.search_structures.v1",
+    "esi-industry.read_character_jobs.v1",
+    "esi-wallet.read_character_wallet.v1",
+    "esi-skills.read_skills.v1",
+    "esi-characters.read_standings.v1",
+    "esi-ui.open_window.v1",
+];
+
+const SAVED_NOTICE: &str = "Permissions saved. They count from the next login.";
+const LOAD_ERROR: &str = "Permissions failed to load.";
+
+fn click_permissions(harness: &mut Harness<'_, App>) {
+    harness
+        .get_all_by_label("Permissions")
+        .find(|node| node.accesskit_node().role() == Role::Button)
+        .expect("the Permissions button")
+        .click();
+    frames(harness);
+    assert!(shown(harness, "Reset"), "the Permissions window opens");
+}
+
+fn ticked(harness: &Harness<'_, App>, label: &str) -> Option<Toggled> {
+    harness
+        .get_all_by_label(label)
+        .find(|node| node.accesskit_node().role() == Role::CheckBox)
+        .unwrap_or_else(|| panic!("a tick named {label:?}"))
+        .accesskit_node()
+        .toggled()
+}
+
+fn click_tick(harness: &mut Harness<'_, App>, label: &str) {
+    harness
+        .get_all_by_label(label)
+        .find(|node| node.accesskit_node().role() == Role::CheckBox)
+        .unwrap_or_else(|| panic!("a tick named {label:?}"))
+        .click();
+    frames(harness);
+}
+
+fn saved_setting(harness: &mut Harness<'_, App>) -> Option<String> {
+    harness
+        .state_mut()
+        .shared_mut()
+        .store
+        .setting("login.permissions")
+        .expect("the saved permissions read")
+}
+
+/// Deletes the settings table from the app's database, so every setting read or write fails.
+fn break_settings(env: &Env) {
+    let connection = Connection::open(env.data.join("user.sqlite")).expect("the database");
+    connection
+        .execute_batch("DROP TABLE app_settings")
+        .expect("the settings table drops");
+}
+
 #[test]
-fn add_character_opens_the_browser_and_adds_the_character_that_logs_in() {
+fn the_login_button_opens_the_browser_and_adds_the_character_that_logs_in() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
-    harness.get_by_label("Add character").click();
-    frames(&mut harness);
-    harness.get_by_label("LOG IN with EVE Online").click();
+    harness.get_by_label(LOGIN).click();
     until(&mut harness, "the waiting text", |h| {
         shown(h, "Waiting for the EVE login in your browser…")
     });
@@ -15,8 +90,8 @@ fn add_character_opens_the_browser_and_adds_the_character_that_logs_in() {
         eve.log(|log| log.opened.clone()),
         vec!["https://login.example/start".to_owned()]
     );
-    assert!(disabled(&harness, "Add character"));
-    harness.get_by_label("Add character").hover();
+    assert!(disabled(&harness, LOGIN));
+    harness.get_by_label(LOGIN).hover();
     frames(&mut harness);
     assert!(shown(&harness, "Busy: waiting for the EVE login"));
     eve.release.store(true, Ordering::Relaxed);
@@ -32,13 +107,28 @@ fn add_character_opens_the_browser_and_adds_the_character_that_logs_in() {
 }
 
 #[test]
+fn a_first_login_asks_for_exactly_the_ten_default_scopes_in_order() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    harness.get_by_label(LOGIN).click();
+    until(&mut harness, "the waiting text", |h| {
+        shown(h, "Waiting for the EVE login in your browser…")
+    });
+    let expected = vec![DEFAULT_SCOPES.map(str::to_owned).to_vec()];
+    assert_eq!(eve.log(|log| log.scopes.clone()), expected);
+    harness.get_by_label("Cancel").click();
+    until(&mut harness, "the end of the wait", |h| {
+        !shown(h, "Waiting for the EVE login in your browser…")
+    });
+}
+
+#[test]
 fn cancel_while_waiting_is_a_notice_and_not_an_error() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
-    harness.get_by_label("Add character").click();
-    frames(&mut harness);
-    harness.get_by_label("LOG IN with EVE Online").click();
+    harness.get_by_label(LOGIN).click();
     until(&mut harness, "the waiting text", |h| shown(h, "Cancel"));
     harness.get_by_label("Cancel").click();
     until_notice(&mut harness);
@@ -58,9 +148,7 @@ fn a_login_that_cannot_start_is_an_error() {
     let mut eve = FakeEve::new(&env, partial);
     eve.begin = Err("This build has no EVE login yet.".to_owned());
     let mut harness = open(&env, &eve);
-    harness.get_by_label("Add character").click();
-    frames(&mut harness);
-    harness.get_by_label("LOG IN with EVE Online").click();
+    harness.get_by_label(LOGIN).click();
     until_notice(&mut harness);
     let held = &harness.state_mut().shared_mut().notices;
     assert_eq!(
@@ -71,7 +159,7 @@ fn a_login_that_cannot_start_is_an_error() {
 }
 
 #[test]
-fn without_a_client_id_both_login_buttons_are_disabled() {
+fn without_a_client_id_the_login_is_disabled_and_permissions_stays_on() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
@@ -82,48 +170,189 @@ fn without_a_client_id_both_login_buttons_are_disabled() {
     assert!(shown(&harness, "This build has no EVE login yet."));
     assert!(!shown(&harness, "New account"));
     assert!(!shown(&harness, "Add account"));
-    assert!(disabled(&harness, "Add character"));
-    assert!(disabled(&harness, "Log in again"));
+    assert!(disabled(&harness, LOGIN));
+    assert!(!disabled(&harness, "Permissions"));
     assert!(!disabled(&harness, "Refresh all"));
-    harness.get_by_label("Add character").hover();
+    harness.get_by_label(LOGIN).hover();
     frames(&mut harness);
     assert!(shown(&harness, "This build has no EVE login yet."));
 }
 
-/// Presses the first `Remove…` button through its accesskit action: the row's action buttons
-/// sit past the right edge of the window once the Short name column is drawn, and the action
-/// clicks a button that is scrolled out of view.
-fn press_remove(harness: &mut Harness<'_, App>) {
-    harness
-        .get_all_by_label("Remove…")
-        .next()
-        .expect("a Remove… button")
-        .click_accesskit();
-}
-
 #[test]
-fn remove_asks_first_and_forgets_only_that_character() {
+fn unticking_a_permission_changes_the_next_login_and_sticks_in_a_new_app() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
-    press_remove(&mut harness);
-    frames(&mut harness);
-    let ask = "Remove Alt? Its saved data is deleted. Net worth history is kept.";
-    assert!(shown(&harness, ask));
-    harness.get_by_label("Keep").click();
-    frames(&mut harness);
-    assert!(!shown(&harness, ask));
-    assert!(eve.log(|log| log.removed.is_empty()));
-    assert!(shown(&harness, "Alt"));
+    click_permissions(&mut harness);
+    assert_eq!(ticked(&harness, "Market orders"), Some(Toggled::True));
+    click_tick(&mut harness, "Market orders");
+    assert_eq!(ticked(&harness, "Market orders"), Some(Toggled::False));
+    harness.get_by_label("Save").click();
+    until(&mut harness, "the saved notice", |h| shown(h, SAVED_NOTICE));
+    let saved = harness.state_mut().shared_mut().notices.clone();
+    let last = saved.last().expect("the saved notice");
+    assert_eq!(last.text, SAVED_NOTICE);
+    assert_eq!(last.level, Level::Notice);
+    until(&mut harness, "the window to close", |h| !shown(h, "Reset"));
 
-    press_remove(&mut harness);
+    harness.get_by_label(LOGIN).click();
+    until(&mut harness, "the waiting text", |h| {
+        shown(h, "Waiting for the EVE login in your browser…")
+    });
+    let expected = vec![WITHOUT_MARKET_ORDERS.map(str::to_owned).to_vec()];
+    assert_eq!(eve.log(|log| log.scopes.clone()), expected);
+    harness.get_by_label("Cancel").click();
+    until(&mut harness, "the end of the wait", |h| {
+        !shown(h, "Waiting for the EVE login in your browser…")
+    });
+    drop(harness);
+
+    let mut again = open(&env, &eve);
+    click_permissions(&mut again);
+    assert_eq!(ticked(&again, "Market orders"), Some(Toggled::False));
+    assert_eq!(ticked(&again, "Assets"), Some(Toggled::True));
+    assert_eq!(
+        saved_setting(&mut again),
+        Some(WITHOUT_MARKET_ORDERS.join("\n"))
+    );
+}
+
+#[test]
+fn reset_then_cancel_or_close_keeps_the_saved_ticks_and_reset_then_save_restores_defaults() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    click_permissions(&mut harness);
+    click_tick(&mut harness, "Market orders");
+    harness.get_by_label("Save").click();
+    until(&mut harness, "the saved notice", |h| shown(h, SAVED_NOTICE));
+    until(&mut harness, "the window to close", |h| !shown(h, "Reset"));
+    let saved = WITHOUT_MARKET_ORDERS.join("\n");
+    assert_eq!(saved_setting(&mut harness), Some(saved.clone()));
+
+    // Reset then Cancel keeps the saved ticks.
+    click_permissions(&mut harness);
+    harness.get_by_label("Reset").click();
     frames(&mut harness);
-    harness.get_by_label("Remove").click();
-    until(&mut harness, "Alt's row to go", |h| !shown(h, "Alt"));
-    assert_eq!(eve.log(|log| log.removed.clone()), vec![ALT]);
-    let session = &harness.state_mut().shared_mut().session;
-    assert!(session.character_data(MAIN).is_some());
-    assert_eq!(session.characters().len(), 1);
+    assert_eq!(ticked(&harness, "Market orders"), Some(Toggled::True));
+    harness.get_by_label("Cancel").click();
+    until(&mut harness, "the window to close", |h| !shown(h, "Reset"));
+    assert_eq!(saved_setting(&mut harness), Some(saved.clone()));
+
+    click_permissions(&mut harness);
+    assert_eq!(ticked(&harness, "Market orders"), Some(Toggled::False));
+
+    // Reset then Escape saves nothing.
+    harness.get_by_label("Reset").click();
+    frames(&mut harness);
+    harness.key_press(Key::Escape);
+    frames(&mut harness);
+    until(&mut harness, "the window to close", |h| !shown(h, "Reset"));
+    assert_eq!(saved_setting(&mut harness), Some(saved.clone()));
+
+    click_permissions(&mut harness);
+    assert_eq!(ticked(&harness, "Market orders"), Some(Toggled::False));
+
+    // Reset then the X saves nothing.
+    harness.get_by_label("Reset").click();
+    frames(&mut harness);
+    harness.get_by_label("Close").click();
+    until(&mut harness, "the window to close", |h| !shown(h, "Reset"));
+    assert_eq!(saved_setting(&mut harness), Some(saved));
+
+    click_permissions(&mut harness);
+    assert_eq!(ticked(&harness, "Market orders"), Some(Toggled::False));
+
+    // Reset then Save brings the 10 defaults back.
+    harness.get_by_label("Reset").click();
+    frames(&mut harness);
+    assert_eq!(ticked(&harness, "Market orders"), Some(Toggled::True));
+    harness.get_by_label("Save").click();
+    until(&mut harness, "the window to close", |h| !shown(h, "Reset"));
+    assert_eq!(saved_setting(&mut harness), Some(DEFAULT_SCOPES.join("\n")));
+    harness.get_by_label(LOGIN).click();
+    until(&mut harness, "the waiting text", |h| {
+        shown(h, "Waiting for the EVE login in your browser…")
+    });
+    let expected = vec![DEFAULT_SCOPES.map(str::to_owned).to_vec()];
+    assert_eq!(eve.log(|log| log.scopes.clone()), expected);
+    harness.get_by_label("Cancel").click();
+    until(&mut harness, "the end of the wait", |h| {
+        !shown(h, "Waiting for the EVE login in your browser…")
+    });
+}
+
+#[test]
+fn nothing_ticked_turns_save_off() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    click_permissions(&mut harness);
+    for label in [
+        "Assets",
+        "Structure names",
+        "Market orders",
+        "Structure markets",
+        "Structure search",
+        "Jobs",
+        "Wallet",
+        "Skills",
+        "Standings",
+        "Item windows",
+    ] {
+        click_tick(&mut harness, label);
+    }
+    assert!(disabled(&harness, "Save"));
+    let tip = hover(&mut harness, "Save");
+    assert!(
+        tip.iter().any(|line| line == "Tick at least one."),
+        "{tip:?}"
+    );
+    harness.get_by_label("Reset").click();
+    frames(&mut harness);
+    assert!(!disabled(&harness, "Save"));
+}
+
+#[test]
+fn a_store_that_cannot_be_read_shows_a_notice_and_starts_nothing() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    clear_notices(&mut harness);
+    break_settings(&env);
+    harness.get_by_label(LOGIN).click();
+    frames(&mut harness);
+    let held = &harness.state_mut().shared_mut().notices;
+    let found = held.iter().find(|notice| notice.text == LOAD_ERROR);
+    assert!(found.is_some(), "{held:?}");
+    assert_eq!(found.map(|notice| notice.level), Some(Level::Error));
+    assert!(eve.log(|log| log.opened.is_empty()));
+    assert_eq!(eve.log(|log| log.begun), 0);
+    assert!(eve.log(|log| log.scopes.is_empty()));
+    assert!(!shown(
+        &harness,
+        "Waiting for the EVE login in your browser…"
+    ));
+    assert!(!disabled(&harness, LOGIN));
+}
+
+#[test]
+fn a_save_the_store_refuses_keeps_the_window_open_with_an_error() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    click_permissions(&mut harness);
+    click_tick(&mut harness, "Market orders");
+    break_settings(&env);
+    harness.get_by_label("Save").click();
+    frames(&mut harness);
+    assert!(shown(&harness, "Reset"), "the window stays open");
+    let held = &harness.state_mut().shared_mut().notices;
+    let found = held
+        .iter()
+        .find(|notice| notice.text == "Permissions failed to save.");
+    assert!(found.is_some(), "{held:?}");
+    assert_eq!(found.map(|notice| notice.level), Some(Level::Error));
 }
 
 #[test]

@@ -159,7 +159,8 @@ impl<'a> View<'a> {
 /// What the player pressed.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Click {
-    Add,
+    Login,
+    Permissions,
     RefreshAll,
     Refresh(u64),
     Remove(u64),
@@ -255,7 +256,7 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Shared, view: &View) -> Option<Click> {
         .clone()
         .or_else(|| (!view.login_possible).then(|| NO_CLIENT_ID.to_owned()));
     let gates = Gates { busy, login };
-    let mut click = top(ui, view, &gates);
+    let mut click = top(ui, view, &gates, &style);
     let accounts = match cx.store.accounts() {
         Ok(held) => Some(held),
         Err(error) => {
@@ -599,15 +600,27 @@ fn new_account_key() -> Id {
     Id::new("characters new account")
 }
 
-/// The buttons above the table, and the wait for the browser.
-fn top(ui: &mut Ui, view: &View, gates: &Gates) -> Option<Click> {
+/// The login image, the Permissions button, the refresh button, and the wait for the browser.
+fn top(ui: &mut Ui, view: &View, gates: &Gates, style: &Style) -> Option<Click> {
     let mut click = None;
     ui.horizontal(|ui| {
-        if gated(ui, "Add character", gates.login.as_deref()) {
-            click = Some(Click::Add);
+        let enabled = gates.login.is_none();
+        let response = ui
+            .add_enabled_ui(enabled, |ui| crate::kit::login::eve_login(ui, style))
+            .inner;
+        let response = match &gates.login {
+            Some(text) if !enabled => response.on_disabled_hover_text(text.as_str()),
+            _ => response,
+        };
+        if response.clicked() {
+            click = Some(Click::Login);
         }
         if !view.login_possible {
             ui.label(NO_CLIENT_ID);
+        }
+        if crate::kit::add_button(ui, style, "Permissions", crate::kit::ButtonKind::Plain).clicked()
+        {
+            click = Some(Click::Permissions);
         }
         if gated(ui, "Refresh all", gates.busy.as_deref()) {
             click = Some(Click::RefreshAll);
@@ -719,9 +732,6 @@ fn table(
                 true
             }
             "actions" => {
-                if line.expired && gated(ui, "Log in again", gates.login.as_deref()) {
-                    click = Some(Click::Add);
-                }
                 if gated(ui, "Refresh", gates.busy.as_deref()) {
                     click = Some(Click::Refresh(line.id));
                 }

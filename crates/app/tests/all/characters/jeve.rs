@@ -119,9 +119,7 @@ fn a_jeve_read_during_a_login_wait_does_not_wait_for_the_login() {
     eve.jeve = Some(jeve.path().to_path_buf());
     let mut harness = open(&env, &eve);
     until(&mut harness, "the jEve rows", |h| shown(h, "Hauler"));
-    harness.get_by_label("Add character").click();
-    frames(&mut harness);
-    harness.get_by_label("LOG IN with EVE Online").click();
+    harness.get_by_label(LOGIN).click();
     until(&mut harness, "the waiting text", |h| {
         shown(h, "Waiting for the EVE login in your browser…")
     });
@@ -199,9 +197,7 @@ fn a_cancel_the_player_did_not_cause_is_an_error() {
     eve.cancels_alone = true;
     let mut harness = open(&env, &eve);
     harness.state_mut().shared_mut().notices.clear();
-    harness.get_by_label("Add character").click();
-    frames(&mut harness);
-    harness.get_by_label("LOG IN with EVE Online").click();
+    harness.get_by_label(LOGIN).click();
     let expected = format!("Could not log in: {}", EsiError::Cancelled);
     until_notice_text(&mut harness, &expected);
     let held = &harness.state_mut().shared_mut().notices;
@@ -222,9 +218,7 @@ fn a_browser_that_will_not_open_is_an_error_and_the_login_goes_on() {
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
     set_opener(&harness.ctx, Arc::new(|_| Err("no browser".to_owned())));
-    harness.get_by_label("Add character").click();
-    frames(&mut harness);
-    harness.get_by_label("LOG IN with EVE Online").click();
+    harness.get_by_label(LOGIN).click();
     until_notice(&mut harness);
     let held = &harness.state_mut().shared_mut().notices;
     assert_eq!(
@@ -274,13 +268,16 @@ fn this_build_has_an_eve_login_and_the_page_knows_it_without_a_hook() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open_with(&env, &eve, false);
-    until(&mut harness, "the login buttons", |h| {
-        !disabled(h, "Add character") && !disabled(h, "Log in again")
+    until(&mut harness, "the login button", |h| {
+        !disabled(h, LOGIN) && !shown(h, "This build has no EVE login yet.")
     });
-    assert!(!disabled(&harness, "Add character"));
-    assert!(!disabled(&harness, "Log in again"));
-    harness.get_by_label("Add character").hover();
-    frames(&mut harness);
+    assert!(!disabled(&harness, LOGIN));
+    assert!(!shown(&harness, "This build has no EVE login yet."));
+    harness.get_by_label(LOGIN).hover();
+    until(&mut harness, "the login hover", |h| {
+        !disabled(h, LOGIN) && !shown(h, "This build has no EVE login yet.")
+    });
+    assert!(!disabled(&harness, LOGIN));
     assert!(!shown(&harness, "This build has no EVE login yet."));
     assert_eq!(eve.log(|log| log.begun), 0);
 }
@@ -352,9 +349,7 @@ fn first_show_during_a_login(eve: &FakeEve, env: &Env) -> Harness<'static, App> 
         // The start-up ask may still be on its way; let it land before the state is forgotten.
         until(&mut harness, "the keychain notice", |h| shown(h, KEYCHAIN));
     }
-    harness.get_by_label("Add character").click();
-    frames(&mut harness);
-    harness.get_by_label("LOG IN with EVE Online").click();
+    harness.get_by_label(LOGIN).click();
     until(&mut harness, "the waiting text", |h| {
         shown(h, "Waiting for the EVE login in your browser…")
     });
@@ -414,9 +409,7 @@ fn a_login_that_panics_ends_the_wait_with_an_error() {
     let mut eve = FakeEve::new(&env, partial);
     eve.panics = true;
     let mut harness = open(&env, &eve);
-    harness.get_by_label("Add character").click();
-    frames(&mut harness);
-    harness.get_by_label("LOG IN with EVE Online").click();
+    harness.get_by_label(LOGIN).click();
     until_notice(&mut harness);
     frames(&mut harness);
     let held = &harness.state_mut().shared_mut().notices;
@@ -430,7 +423,7 @@ fn a_login_that_panics_ends_the_wait_with_an_error() {
         "Waiting for the EVE login in your browser…"
     ));
     assert!(!shown(&harness, "Cancel"));
-    assert!(!disabled(&harness, "Add character"));
+    assert!(!disabled(&harness, LOGIN));
     assert!(!disabled(&harness, "Refresh all"));
 }
 

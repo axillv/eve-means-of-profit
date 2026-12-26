@@ -319,12 +319,23 @@ pub fn show(_page: &mut CharactersPage, panel: CharactersPanel, ui: &mut Ui, cx:
                 act(&mut inner, cx, &ctx, click);
             }
             if let Some(dialog) = inner.permissions.as_mut() {
-                match permissions::show(&ctx, dialog) {
+                let outcome = permissions::show(&ctx, &cx.style, dialog);
+                match outcome {
                     permissions::Outcome::None => {}
-                    permissions::Outcome::Cancel => inner.permissions = None,
-                    permissions::Outcome::Login(scopes) => {
-                        inner.permissions = None;
-                        start_login(&mut inner, cx, &ctx, scopes);
+                    permissions::Outcome::Close => inner.permissions = None,
+                    permissions::Outcome::Save(ticked) => {
+                        match crate::permissions::save(&mut cx.store, &ticked) {
+                            Ok(()) => {
+                                inner.permissions = None;
+                                cx.notices.push(Notice::info(
+                                    "Permissions saved. They count from the next login.",
+                                ));
+                            }
+                            Err(_) => {
+                                cx.notices
+                                    .push(Notice::error("Permissions failed to save."));
+                            }
+                        }
                     }
                 }
             }
@@ -361,7 +372,18 @@ fn queue(inner: &mut Inner, cx: &mut Shared, job: impl FnOnce() + Send + 'static
 
 fn act(inner: &mut Inner, cx: &mut Shared, ctx: &Context, click: list::Click) {
     match click {
-        list::Click::Add => inner.permissions = Some(permissions::Dialog::new()),
+        list::Click::Login => match crate::permissions::load(&cx.store) {
+            Ok(ticked) => start_login(inner, cx, ctx, crate::permissions::in_order(&ticked)),
+            Err(_) => cx
+                .notices
+                .push(Notice::error("Permissions failed to load.")),
+        },
+        list::Click::Permissions => match crate::permissions::load(&cx.store) {
+            Ok(ticked) => inner.permissions = Some(permissions::Dialog::new(ticked)),
+            Err(_) => cx
+                .notices
+                .push(Notice::error("Permissions failed to load.")),
+        },
         list::Click::RefreshAll => {
             // The player started this refresh, so the tables sort at once with the new values.
             crate::table::resort_all(ctx);
