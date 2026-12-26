@@ -1270,6 +1270,55 @@ mod tests {
         );
     }
 
+    /// The app starts closing while EVE is answering a renewal.
+    struct ClosesDuringRenewal {
+        answers: Fake,
+        switch: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    }
+
+    impl Http for ClosesDuringRenewal {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            if let Some(switch) = locked(&self.switch).as_ref() {
+                switch.store(true, Ordering::SeqCst);
+            }
+            self.answers.send(request)
+        }
+    }
+
+    #[test]
+    fn a_key_renewed_while_the_app_closes_is_saved() {
+        // The keychain takes the key at once, or only at the last try on exit.
+        for refused_at_first in [false, true] {
+            let dir = TempDir::new().expect("temp dir");
+            seed_character(dir.path(), "ok");
+            let store = Memory::default();
+            store.seed(CHARACTER, "R1");
+            store.refuse_set.store(refused_at_first, Ordering::SeqCst);
+            let fake = Fake::with(vec![token_reply("access-2", "R2")]);
+            let switch = Arc::new(Mutex::new(None));
+            let http = ClosesDuringRenewal {
+                answers: fake.clone(),
+                switch: Arc::clone(&switch),
+            };
+            let secrets = Secrets {
+                store: Box::new(store.clone()),
+                fallback: None,
+            };
+            let mut auth = Auth::open(dir.path(), Box::new(http), secrets, CLIENT).expect("open");
+            *locked(&switch) = Some(auth.closing_switch());
+
+            auth.access_token(CHARACTER, NOW).expect("the renewal ends");
+            assert!(matches!(
+                auth.access_token(CHARACTER, NOW),
+                Err(EsiError::Cancelled)
+            ));
+            store.refuse_set.store(false, Ordering::SeqCst);
+            assert!(auth.close().is_empty());
+            assert_eq!(store.holds(CHARACTER).as_deref(), Some("R2"));
+            assert_eq!(fake.call_count(), 1);
+        }
+    }
+
     #[test]
     fn closing_saves_the_key_and_renews_nothing_afterwards() {
         let mut setup = setup(vec![token_reply(&character_token(), "R1"), jwks_reply()]);
