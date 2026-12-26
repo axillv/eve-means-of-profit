@@ -308,7 +308,10 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Shared, inner: &mut Inner, ctx: &Contex
     }
     if cx.session.jeve().is_none() {
         let text = match &listing.folder {
-            Some(folder) => format!("No jEve data file found at {}.", folder.display()),
+            Some(folder) => format!(
+                "No jEve data file found at {}.",
+                crate::shown_path_text(ui, folder)
+            ),
             None => "No jEve data file found.".to_owned(),
         };
         ui.label(RichText::new(text).color(cx.style.mute));
@@ -332,7 +335,7 @@ fn controls(
         if cx.session.jeve().is_some()
             && let Some(file) = &listing.file
         {
-            ui.label(format!("File: {}", file.display()));
+            ui.label(format!("File: {}", crate::shown_path_text(ui, file)));
         }
         if listing.names.len() > 1 {
             let shown = listing.chosen.clone().unwrap_or_default();

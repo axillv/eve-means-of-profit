@@ -57,6 +57,8 @@ fn the_characters_page_matches_its_snapshot() {
     eve.jeve = Some(jeve.clone());
     eve.warning = Some(KEYCHAIN.to_owned());
     let mut harness = open(&env, &eve);
+    // The reference picture shows the `/tmp/...` path, so every system shows that text.
+    crate::ui::set_shown_path(&harness, "/tmp/mop-characters-snapshot/#Default.db");
     until(&mut harness, "the jEve rows", |h| shown(h, "Hauler"));
     // The first draw can see Main's saved values before the start-up refresh lands, which marks
     // the Assets and Jobs cells as changed; re-sort so the table clears those marks.

@@ -246,6 +246,17 @@ pub(crate) fn hide_database_size<S>(harness: &Harness<'_, S>) {
     });
 }
 
+/// Shows `text` in place of a folder or file path in a picture, so the reference picture does not
+/// hold the path of the machine that took it.
+pub(crate) fn set_shown_path<S>(harness: &Harness<'_, S>, text: &str) {
+    harness.ctx.data_mut(|data| {
+        data.insert_temp(
+            egui::Id::NULL,
+            eve_means_of_profit::ShownPath(text.to_owned()),
+        );
+    });
+}
+
 /// Takes a picture named `name` of the harness as it is, with the database file size left out of
 /// the price history footer: the size changes with every table and row, so it must never be in a
 /// picture. Every picture goes through here.

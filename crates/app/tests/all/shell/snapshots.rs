@@ -59,6 +59,8 @@ fn the_snapshots_for_the_owner_are_taken() {
     crate::ui::picture(&mut harness, "shell-setup-empty");
     harness.state_mut().show_page(Page::Build);
     until(&mut harness, "the build pages again", build_page_shown);
+    // The reference picture shows the `/tmp/...` data folder, so every system shows that text.
+    crate::ui::set_shown_path(&harness, "/tmp/eve-means-of-profit-shell-snapshots/data");
     settings::open_display(&mut harness);
     settle(&mut harness);
     assert_eq!(

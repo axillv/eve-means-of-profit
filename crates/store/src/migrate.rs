@@ -1145,9 +1145,14 @@ mod tests {
     #[test]
     fn a_metadata_error_that_is_not_not_found_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let plain = dir.path().join("plain");
-        std::fs::write(&plain, b"hello").unwrap();
-        let path = plain.join("eve.db");
+        #[cfg(windows)]
+        let path = dir.path().join("bad<name");
+        #[cfg(not(windows))]
+        let path = {
+            let plain = dir.path().join("plain");
+            std::fs::write(&plain, b"hello").unwrap();
+            plain.join("eve.db")
+        };
         match exists_with_content(&path) {
             Err(StoreError::Io { source, .. }) => {
                 assert_ne!(source.kind(), io::ErrorKind::NotFound);

@@ -811,12 +811,13 @@ mod tests {
 
     #[test]
     fn fallback_warning_has_the_exact_wording() {
+        let dir = Path::new("/home/a/.local/share/eve-means-of-profit/esi");
         assert_eq!(
-            fallback_warning(
-                "/home/a/.local/share/eve-means-of-profit/esi",
-                "no secret service"
-            ),
-            "No system keychain found (no secret service). Logins are kept in a plain file: /home/a/.local/share/eve-means-of-profit/esi/tokens.json. Anyone who can read this file can read these characters' data."
+            fallback_warning(dir, "no secret service"),
+            format!(
+                "No system keychain found (no secret service). Logins are kept in a plain file: {}. Anyone who can read this file can read these characters' data.",
+                dir.join("tokens.json").display()
+            )
         );
     }
 

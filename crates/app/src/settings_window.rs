@@ -90,7 +90,7 @@ pub fn show(ui: &mut Ui, shared: &mut Shared, data_dir: &Path) {
     ui.scope(|ui| {
         ui.set_max_width(ui.available_width().min(visible));
         ui.horizontal_wrapped(|ui| {
-            let text = format!("Data folder: {}", data_dir.display());
+            let text = format!("Data folder: {}", crate::shown_path_text(ui, data_dir));
             let width = WidgetText::from(text.as_str())
                 .into_galley(
                     ui,

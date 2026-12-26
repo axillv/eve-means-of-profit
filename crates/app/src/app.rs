@@ -106,6 +106,17 @@ const STALE_DATA_SECS: i64 = 86_400;
 /// Unix seconds, from the system or a fixed value in tests.
 pub type Clock = Box<dyn Fn() -> i64 + Send>;
 
+/// Put in the egui context's temporary memory (under `Id::NULL`) to show this text in place of a
+/// folder or file path in a picture. A normal start never sets it, so the real path shows.
+#[derive(Debug, Clone)]
+pub struct ShownPath(pub String);
+
+/// The text a label shows for `path`: the [`ShownPath`] set by a picture, or the real path.
+pub(crate) fn shown_path_text(ui: &Ui, path: &Path) -> String {
+    ui.data(|data| data.get_temp::<ShownPath>(egui::Id::NULL))
+        .map_or_else(|| path.display().to_string(), |shown| shown.0)
+}
+
 /// Where the app keeps its files, and the network and the clock it uses.
 pub struct AppConfig {
     /// Holds `sde.sqlite` (the game data) and `user.sqlite` (the user's own data).
@@ -4066,7 +4077,14 @@ mod tests {
                 if fs::metadata(&path).expect("the metadata").is_dir() {
                     walk(&path, out);
                 } else {
-                    out.push((path.clone(), fs::read(&path).expect("the file bytes")));
+                    // A held update lock blocks reading starting.lock through a second handle on
+                    // Windows, so record that file without reading its bytes on every system.
+                    let bytes = if path.ends_with(STARTING_LOCK) {
+                        Vec::new()
+                    } else {
+                        fs::read(&path).expect("the file bytes")
+                    };
+                    out.push((path.clone(), bytes));
                 }
             }
         }
