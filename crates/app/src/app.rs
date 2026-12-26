@@ -44,7 +44,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use egui::{Context, Key, Modifiers, Ui, ViewportCommand, vec2};
+use egui::{Context, InputState, Key, Modifiers, Ui, ViewportCommand, vec2};
 use egui_dock::DockState;
 use mop_esi::character_data::Refreshed;
 use mop_esi::error::EsiError;
@@ -452,16 +452,22 @@ fn saved_start(
     Ok((settings, keep_refreshing, saved_window(store)?))
 }
 
-/// The window's current size and position, as the toolkit reports them.
-fn window_geometry(ctx: &Context) -> WindowGeometry {
-    let (inner, outer) = ctx.input(|input| {
+/// The window's current size and position, as the toolkit reports them. `None` for a minimised
+/// window, which has neither.
+fn window_geometry(ctx: &Context, mac: bool) -> Option<WindowGeometry> {
+    let (inner, outer, minimized) = ctx.input(|input| {
         let viewport = input.viewport();
-        (viewport.inner_rect, viewport.outer_rect)
+        (viewport.inner_rect, viewport.outer_rect, viewport.minimized)
     });
-    WindowGeometry {
+    // Wayland never reports a place, so a missing one does not mean minimised there. The Mac
+    // always reports one unless minimised, and does not keep the minimised flag up to date.
+    if inner.is_none() && (mac || minimized == Some(true)) {
+        return None;
+    }
+    Some(WindowGeometry {
         size: inner.map_or_else(|| ctx.viewport_rect().size(), |rect| rect.size()),
         position: outer.map(|rect| rect.min),
-    }
+    })
 }
 
 /// The page the last run closed on, or Markets when it has no entry on the rail.
@@ -1166,17 +1172,30 @@ fn store_update_error(error: &mop_store::StoreError) -> UpdateError {
 }
 
 /// Returns the program a restart-for-update note names, once the note no longer asks for one.
-/// No note, no restart flag, an unreadable note or a failed rewrite all give `None`.
+/// No note, no restart flag, a note another copy is changing, or an unreadable note all give
+/// `None`. The flag is cleared under the update lock before the program is returned.
 pub fn after_window(data_dir: &Path) -> Option<PathBuf> {
     let folder = update_folder(data_dir);
-    let note = pending::read(&folder).ok()??;
-    if !note.restart {
-        return None;
+    match pending::read(&folder) {
+        Ok(Some(note)) if note.restart => {}
+        _ => return None,
     }
+    let lock = match lock_update(&folder) {
+        LockAttempt::Held(lock) => Some(lock),
+        LockAttempt::WouldBlock => return None,
+        LockAttempt::NotHeld => None,
+    };
+    let note = match pending::read(&folder) {
+        Ok(Some(note)) if note.restart && note.stage == pending::Stage::Installed => note,
+        _ => return None,
+    };
     let program = note.program.clone();
     let mut kept = note;
     kept.restart = false;
-    pending::write(&folder, &kept).ok()?;
+    if pending::write(&folder, &kept).is_err() {
+        return None;
+    }
+    drop(lock);
     Some(program)
 }
 
@@ -1189,6 +1208,10 @@ fn start_images(ctx: &Context, data_dir: &Path) {
     images::init(ctx, data_dir.join("images"), Arc::new(images::Ureq::new()));
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "these flags each record a separate fact about the app"
+)]
 pub struct App {
     ctx: Context,
     shared: Shared,
@@ -1248,6 +1271,14 @@ pub struct App {
     clear_update_note: NoteClear,
     /// Holds the update lock while the note is still there for this start to clear.
     update_lock: Option<UpdateLock>,
+    /// Whether the player asked to quit or restart, so the next close really ends the app.
+    quitting: bool,
+    /// Whether a close that really ends the app was seen.
+    close_handled: bool,
+    /// Hides the app instead of closing it; returns false when hiding is not possible.
+    hide: Option<Box<dyn Fn() -> bool>>,
+    /// Steps run once when the system ends the app without a close the app handled.
+    end_steps: Option<Box<dyn FnOnce()>>,
 }
 
 /// How far clearing the update note after the first frame has got.
@@ -1407,6 +1438,10 @@ impl App {
             window_restore,
             clear_update_note: NoteClear::Done,
             update_lock: None,
+            quitting: false,
+            close_handled: false,
+            hide: None,
+            end_steps: None,
         };
         app.begin(settings.last_sde_check, now);
         Ok(app)
@@ -1432,6 +1467,16 @@ impl App {
     /// Makes `page` the page on show, for code that drives the app from outside.
     pub fn show_page(&mut self, page: Page) {
         self.go_to(page);
+    }
+
+    /// Sets what hides the app on a close request; returning false lets the close go through.
+    pub fn hide_on_close(&mut self, hide: impl Fn() -> bool + 'static) {
+        self.hide = Some(Box::new(hide));
+    }
+
+    /// Sets the steps that run once when the system ends the app without a close it handled.
+    pub fn on_system_quit(&mut self, end_steps: impl FnOnce() + 'static) {
+        self.end_steps = Some(Box::new(end_steps));
     }
 
     /// Asks the window to clear the update note from the end of its first frame, trying again on
@@ -1504,21 +1549,33 @@ impl App {
         }
     }
 
-    /// Saves the window's current size and position, so the next run opens it there.
+    /// Saves the window's current size and position, so the next run opens it there. A minimised
+    /// window keeps what was saved before.
     fn save_window_now(&mut self, ctx: &Context) {
-        let geometry = window_geometry(ctx);
-        save_window(&mut self.shared.store, &mut self.shared.notices, geometry);
+        if let Some(geometry) = window_geometry(ctx, cfg!(target_os = "macos")) {
+            save_window(&mut self.shared.store, &mut self.shared.notices, geometry);
+        }
     }
 
-    /// Saves the window when the toolkit says it is closing.
+    /// Saves the window when the toolkit says it is closing, and hides instead of closing when a
+    /// hide is set and the player did not ask to quit.
     fn remember_window_if_closing(&mut self, ctx: &Context) {
-        if ctx.input(|input| input.viewport().close_requested()) {
-            self.save_window_now(ctx);
-            if self.clear_update_note != NoteClear::Done {
-                self.clear_note_after_first_frame();
-            }
-            self.update_lock = None;
+        if !ctx.input(|input| input.viewport().close_requested()) {
+            return;
         }
+        self.save_window_now(ctx);
+        if !self.quitting
+            && let Some(hide) = self.hide.as_deref()
+            && hide()
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            return;
+        }
+        if self.clear_update_note != NoteClear::Done {
+            self.clear_note_after_first_frame();
+        }
+        self.update_lock = None;
+        self.close_handled = true;
     }
 
     /// One frame: take the worker's results, then draw.
@@ -1530,7 +1587,11 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         self.remember_window_if_closing(&ctx);
-        self.drain_events();
+        if ui.input_mut(|input| quit_shortcut(cfg!(target_os = "linux"), input)) {
+            self.quitting = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        self.background();
         // A player's Settings button leaves this flag for the frame after the click.
         let asked = self
             .ctx
@@ -1538,20 +1599,6 @@ impl App {
             .unwrap_or(false);
         if asked {
             self.check_for_new_version(true);
-        }
-        characters::tick(&mut self.shared, &self.ctx);
-        markets::history_import::tick(&mut self.shared, &self.ctx);
-        markets::hub_update::tick(&mut self.shared, &self.ctx);
-        // The keep-refreshing setting's own tick: one quiet refresh each time its gap runs out.
-        self.refresh_when_due();
-        self.refresh_industry_when_due();
-        net_worth::record::tick(
-            &mut self.shared,
-            &mut self.net_worth_seen,
-            &mut self.net_worth_started,
-        );
-        for error in self.recorder.take_errors() {
-            self.shared.notices.push(Notice::error(error));
         }
         if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Comma)) {
             self.go_to(Page::Setup);
@@ -1630,6 +1677,7 @@ impl App {
                 ui.menu_button("File", |ui| {
                     if ui.button("Quit").clicked() {
                         let ctx = ui.ctx().clone();
+                        self.quitting = true;
                         self.save_window_now(&ctx);
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                         ui.close();
@@ -1673,7 +1721,10 @@ impl App {
             Ok(Some(mut note)) => {
                 note.restart = true;
                 match pending::write(&dir, &note) {
-                    Ok(()) => self.ctx.send_viewport_cmd(ViewportCommand::Close),
+                    Ok(()) => {
+                        self.quitting = true;
+                        self.ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
                     Err(error) => self
                         .shared
                         .notices
@@ -1892,6 +1943,34 @@ impl App {
     fn drain_events(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             self.apply(event);
+        }
+    }
+
+    /// One frame of background work: takes the worker's results and runs every timer. Shown frames
+    /// call it in `show`; hidden frames call it from `eframe::App::logic` while the keep-refreshing
+    /// setting is on.
+    fn background(&mut self) {
+        self.drain_events();
+        characters::tick(&mut self.shared, &self.ctx);
+        markets::history_import::tick(&mut self.shared, &self.ctx);
+        markets::hub_update::tick(&mut self.shared, &self.ctx);
+        // The keep-refreshing setting's own tick: one quiet refresh each time its gap runs out.
+        self.refresh_when_due();
+        self.refresh_industry_when_due();
+        net_worth::record::tick(
+            &mut self.shared,
+            &mut self.net_worth_seen,
+            &mut self.net_worth_started,
+        );
+        for error in self.recorder.take_errors() {
+            self.shared.notices.push(Notice::error(error));
+        }
+        if self.shared.refresh_while_open
+            && let Some(at) = self.refresh_at
+        {
+            let left = at.saturating_sub((self.shared.clock)());
+            let seconds = u64::try_from(left).unwrap_or(1).max(1);
+            self.ctx.request_repaint_after(Duration::from_secs(seconds));
         }
     }
 
@@ -2435,9 +2514,43 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|input| input.viewport().visible()) != Some(false) {
+            return;
+        }
+        self.remember_window_if_closing(ctx);
+        if self.shared.refresh_while_open {
+            self.background();
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }
+
+    fn on_exit(&mut self) {
+        if self.close_handled {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        self.save_window_now(&ctx);
+        if self.clear_update_note != NoteClear::Done {
+            self.clear_note_after_first_frame();
+        }
+        self.update_lock = None;
+        self.close_handled = true;
+        if let Some(steps) = self.end_steps.take() {
+            steps();
+        }
+    }
+}
+
+/// Whether this frame's input asks to quit: Cmd+Q on the Mac, Ctrl+Q elsewhere, and Ctrl+W on
+/// Linux too. egui closes the window on the Q shortcut by itself, which would only hide the app on
+/// the Mac, so the key is taken here first.
+fn quit_shortcut(linux: bool, input: &mut InputState) -> bool {
+    input.consume_key(Modifiers::COMMAND, Key::Q)
+        || (linux && input.consume_key(Modifiers::CTRL, Key::W))
 }
 
 /// The interface size `steps` places from `size` in [`InterfaceSize::ALL`], or `None` past either
@@ -2556,6 +2669,7 @@ mod tests {
     use std::io::Write;
     use std::ops::ControlFlow;
     use std::sync::Condvar;
+    use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
 
     use egui::{RawInput, ViewportEvent, ViewportId, ViewportInfo};
@@ -2600,6 +2714,22 @@ mod tests {
             _if_none_match: Option<&str>,
         ) -> Result<BytesResponse, MarketError> {
             Err(MarketError::Network("not in these tests".to_owned()))
+        }
+    }
+
+    /// A market that stops inside a price download until its gate is opened.
+    struct GatedHttp {
+        gate: Arc<Gate>,
+    }
+
+    impl BytesHttp for GatedHttp {
+        fn get_bytes(
+            &self,
+            _url: &str,
+            _if_none_match: Option<&str>,
+        ) -> Result<BytesResponse, MarketError> {
+            self.gate.enter();
+            Err(MarketError::Network("the gate opened".to_owned()))
         }
     }
 
@@ -2784,6 +2914,14 @@ mod tests {
             .any(|viewport| viewport.commands.contains(&ViewportCommand::Close))
     }
 
+    /// Whether the frame asked the toolkit to cancel a close request.
+    fn asked_to_cancel(output: &egui::FullOutput) -> bool {
+        output
+            .viewport_output
+            .values()
+            .any(|viewport| viewport.commands.contains(&ViewportCommand::CancelClose))
+    }
+
     /// An app on `dir` whose worker asks `fake`, with the start-up jobs already answered and the
     /// notice list cleared. The first-run game data check fails on this fake, which is harmless.
     fn app_with_fake(dir: &TempDir, fake: &FakeGithub) -> (Context, App) {
@@ -2799,6 +2937,22 @@ mod tests {
         }
         app.shared.notices.clear();
         app.startup = Startup::Ready;
+        (ctx, app)
+    }
+
+    /// An app whose session load has arrived, with its start-up events drained.
+    fn loaded_app(dir: &TempDir) -> (Context, App) {
+        let fake = FakeGithub::new(GithubAnswer::Text(SAME));
+        let (ctx, mut app) = app_with_fake(dir, &fake);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !app.shared.session.loaded() {
+            assert!(Instant::now() < deadline, "the session loads in time");
+            run_frame(&ctx, &mut app);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..4 {
+            run_frame(&ctx, &mut app);
+        }
         (ctx, app)
     }
 
@@ -3111,6 +3265,88 @@ mod tests {
     }
 
     #[test]
+    fn file_quit_really_closes_even_with_a_hide() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut harness = pages_harness(dir.path().join("data"), dir.path().join("cache"));
+        let hides = Arc::new(AtomicUsize::new(0));
+        let hides_in_app = Arc::clone(&hides);
+        harness.state_mut().hide_on_close(move || {
+            hides_in_app.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        harness.get_by_label("File").click();
+        harness.run_steps(2);
+        harness.get_by_label("Quit").click();
+        harness.run_steps(2);
+        assert!(harness.state().quitting, "File > Quit asks to quit");
+        assert_eq!(hides.load(Ordering::SeqCst), 0, "no hide yet");
+
+        let ctx = harness.ctx.clone();
+        let output = closing_frame_output(&ctx, harness.state_mut(), true);
+        assert!(!asked_to_cancel(&output), "no close is cancelled");
+        output.drop_without_applying_deltas();
+        assert_eq!(hides.load(Ordering::SeqCst), 0, "the hide is never called");
+        assert!(harness.state().close_handled, "the close goes through");
+    }
+
+    #[test]
+    fn update_restart_really_closes_even_with_a_hide() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+        let update_dir = app.shared.data_dir.join("update");
+        let note = pending::Pending {
+            from: Version::parse("0.1.0").expect("the version parses"),
+            to: Version::parse("0.2.0").expect("the version parses"),
+            program: PathBuf::from("/opt/eve-means-of-profit.AppImage"),
+            stage: pending::Stage::Installed,
+            restart: false,
+        };
+        pending::write(&update_dir, &note).expect("the note writes");
+        let hides = Arc::new(AtomicUsize::new(0));
+        let hides_in_app = Arc::clone(&hides);
+        app.hide_on_close(move || {
+            hides_in_app.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+
+        app.restart_for_update();
+        assert!(app.quitting, "the restart asks to quit");
+        assert_eq!(hides.load(Ordering::SeqCst), 0, "no hide yet");
+        let output = closing_frame_output(&ctx, &mut app, true);
+        assert!(!asked_to_cancel(&output), "no close is cancelled");
+        output.drop_without_applying_deltas();
+        assert_eq!(hides.load(Ordering::SeqCst), 0, "the hide is never called");
+        assert!(app.close_handled, "the close goes through");
+    }
+
+    #[test]
+    fn a_failed_update_restart_still_hides_on_close() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+        let hides = Arc::new(AtomicUsize::new(0));
+        let hides_in_app = Arc::clone(&hides);
+        app.hide_on_close(move || {
+            hides_in_app.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+
+        app.restart_for_update();
+        assert!(!app.quitting, "a failed restart does not ask to quit");
+        assert_eq!(
+            app.shared.notices,
+            vec![Notice::error(
+                "Could not restart: the update note is missing"
+            )]
+        );
+        let output = closing_frame_output(&ctx, &mut app, true);
+        assert!(asked_to_cancel(&output), "the close is cancelled");
+        output.drop_without_applying_deltas();
+        assert_eq!(hides.load(Ordering::SeqCst), 1, "the close hides");
+    }
+
+    #[test]
     fn a_running_release_update_shows_its_progress_on_the_activity_line() {
         let dir = TempDir::new().expect("a temp folder");
         let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
@@ -3347,6 +3583,42 @@ mod tests {
         }
     }
 
+    /// Runs one frame where the viewport requests a close, or does not, and takes the close step.
+    fn closing_frame_output(ctx: &Context, app: &mut App, close: bool) -> egui::FullOutput {
+        let raw = RawInput {
+            viewports: std::iter::once((ViewportId::ROOT, closing_viewport(close))).collect(),
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| app.remember_window_if_closing(ui.ctx()))
+    }
+
+    fn hidden_viewport() -> ViewportInfo {
+        ViewportInfo {
+            minimized: Some(true),
+            ..Default::default()
+        }
+    }
+
+    fn visible_viewport() -> ViewportInfo {
+        ViewportInfo {
+            minimized: Some(false),
+            occluded: Some(false),
+            ..Default::default()
+        }
+    }
+
+    /// Runs `eframe::App::logic` for one frame with the given viewport state.
+    fn logic_output(ctx: &Context, app: &mut App, info: ViewportInfo) -> egui::LogicOutput {
+        let raw = RawInput {
+            viewports: std::iter::once((ViewportId::ROOT, info)).collect(),
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        ctx.run_logic(&raw, |ctx| {
+            eframe::App::logic(app, ctx, &mut frame);
+        })
+    }
+
     #[test]
     fn a_close_request_saves_the_window_size_and_position() {
         let dir = TempDir::new().expect("a temp folder");
@@ -3384,17 +3656,23 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_w_does_not_close_the_window_off_the_mac() {
-        let dir = TempDir::new().expect("a temp folder");
-        let fake = FakeGithub::new(GithubAnswer::Text(SAME));
-        let (ctx, mut app) = app_with_fake(&dir, &fake);
+    fn the_q_shortcut_quits_everywhere_and_ctrl_w_only_on_linux() {
+        let linux = cfg!(target_os = "linux");
+        for (key, modifiers, quits) in [
+            (Key::Q, mac_cmd(), true),
+            (Key::Q, ctrl(), true),
+            (Key::W, ctrl(), linux),
+        ] {
+            let dir = TempDir::new().expect("a temp folder");
+            let fake = FakeGithub::new(GithubAnswer::Text(SAME));
+            let (ctx, mut app) = app_with_fake(&dir, &fake);
 
-        let output = run_frame_key(&ctx, &mut app, Key::W, ctrl());
-        assert!(
-            !asked_to_close(&output),
-            "Ctrl+W leaves the window open off the Mac"
-        );
-        output.drop_without_applying_deltas();
+            let output = run_frame_key(&ctx, &mut app, key, modifiers);
+            let closes = asked_to_close(&output);
+            output.drop_without_applying_deltas();
+            assert_eq!(closes, quits, "{modifiers:?} {key:?} closes the window");
+            assert_eq!(app.quitting, quits, "{modifiers:?} {key:?} really quits");
+        }
     }
 
     #[test]
@@ -3455,6 +3733,306 @@ mod tests {
                 .expect("the setting reads"),
             None
         );
+    }
+
+    #[test]
+    fn a_close_with_a_hide_saves_the_window_and_cancels_the_close() {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).expect("the data folder");
+        let ctx = Context::default();
+        let mut app =
+            App::new(&ctx, config(data.clone(), dir.path().join("cache"))).expect("the app starts");
+        let hides = Arc::new(AtomicUsize::new(0));
+        let hides_in_app = Arc::clone(&hides);
+        app.hide_on_close(move || {
+            hides_in_app.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        let ends = Arc::new(AtomicUsize::new(0));
+        let ends_in_app = Arc::clone(&ends);
+        app.on_system_quit(move || {
+            ends_in_app.fetch_add(1, Ordering::SeqCst);
+        });
+        fs::create_dir_all(update_folder(&data)).expect("the update folder");
+        let LockAttempt::Held(lock) = lock_update(&update_folder(&data)) else {
+            panic!("the update lock is taken");
+        };
+        app.clear_update_note_after_first_frame(Some(lock));
+
+        let output = closing_frame_output(&ctx, &mut app, true);
+        assert!(asked_to_cancel(&output), "the close is cancelled");
+        assert!(!asked_to_close(&output), "the window is not sent a close");
+        output.drop_without_applying_deltas();
+
+        assert_eq!(hides.load(Ordering::SeqCst), 1, "the app hides once");
+        assert_eq!(
+            app.shared
+                .store
+                .setting("window")
+                .expect("the setting reads")
+                .as_deref(),
+            Some("1280x800@100,50"),
+            "the window is saved"
+        );
+        assert_eq!(
+            app.clear_update_note,
+            NoteClear::Pending,
+            "the update note is left for a later frame"
+        );
+        assert!(app.update_lock.is_some(), "the update lock is kept");
+        assert!(!app.close_handled, "no real close was handled");
+        assert_eq!(ends.load(Ordering::SeqCst), 0, "the end steps do not run");
+    }
+
+    #[test]
+    fn a_close_with_a_failing_hide_really_closes() {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).expect("the data folder");
+        let ctx = Context::default();
+        let mut app =
+            App::new(&ctx, config(data, dir.path().join("cache"))).expect("the app starts");
+        let hides = Arc::new(AtomicUsize::new(0));
+        let hides_in_app = Arc::clone(&hides);
+        app.hide_on_close(move || {
+            hides_in_app.fetch_add(1, Ordering::SeqCst);
+            false
+        });
+        let ends = Arc::new(AtomicUsize::new(0));
+        let ends_in_app = Arc::clone(&ends);
+        app.on_system_quit(move || {
+            ends_in_app.fetch_add(1, Ordering::SeqCst);
+        });
+        app.clear_update_note_after_first_frame(None);
+
+        let output = closing_frame_output(&ctx, &mut app, true);
+        assert!(!asked_to_cancel(&output), "the close is not cancelled");
+        output.drop_without_applying_deltas();
+
+        assert_eq!(hides.load(Ordering::SeqCst), 1, "hiding was tried once");
+        assert!(app.close_handled, "the close is handled");
+        assert_eq!(app.clear_update_note, NoteClear::Done);
+        assert_eq!(
+            app.shared
+                .store
+                .setting("window")
+                .expect("the setting reads")
+                .as_deref(),
+            Some("1280x800@100,50")
+        );
+        assert_eq!(ends.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_close_without_a_hide_really_closes() {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).expect("the data folder");
+        let ctx = Context::default();
+        let mut app =
+            App::new(&ctx, config(data.clone(), dir.path().join("cache"))).expect("the app starts");
+        let ends = Arc::new(AtomicUsize::new(0));
+        let ends_in_app = Arc::clone(&ends);
+        app.on_system_quit(move || {
+            ends_in_app.fetch_add(1, Ordering::SeqCst);
+        });
+        fs::create_dir_all(update_folder(&data)).expect("the update folder");
+        let LockAttempt::Held(lock) = lock_update(&update_folder(&data)) else {
+            panic!("the update lock is taken");
+        };
+        app.clear_update_note_after_first_frame(Some(lock));
+
+        let output = closing_frame_output(&ctx, &mut app, true);
+        assert!(!asked_to_cancel(&output), "the close is not cancelled");
+        output.drop_without_applying_deltas();
+
+        assert!(app.close_handled, "the close is handled");
+        assert_eq!(app.clear_update_note, NoteClear::Done);
+        assert!(app.update_lock.is_none(), "the update lock is released");
+        assert_eq!(
+            app.shared
+                .store
+                .setting("window")
+                .expect("the setting reads")
+                .as_deref(),
+            Some("1280x800@100,50")
+        );
+        assert_eq!(ends.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn on_exit_without_a_close_saves_the_window_and_runs_the_end_steps_once() {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).expect("the data folder");
+        let ctx = Context::default();
+        let mut app =
+            App::new(&ctx, config(data.clone(), dir.path().join("cache"))).expect("the app starts");
+        let ends = Arc::new(AtomicUsize::new(0));
+        let ends_in_app = Arc::clone(&ends);
+        app.on_system_quit(move || {
+            ends_in_app.fetch_add(1, Ordering::SeqCst);
+        });
+        fs::create_dir_all(update_folder(&data)).expect("the update folder");
+        let LockAttempt::Held(lock) = lock_update(&update_folder(&data)) else {
+            panic!("the update lock is taken");
+        };
+        app.clear_update_note_after_first_frame(Some(lock));
+        show_viewport(&ctx, closing_viewport(false));
+
+        eframe::App::on_exit(&mut app);
+        eframe::App::on_exit(&mut app);
+
+        assert_eq!(ends.load(Ordering::SeqCst), 1, "the end steps run once");
+        assert_eq!(app.clear_update_note, NoteClear::Done);
+        assert!(app.update_lock.is_none());
+        assert_eq!(
+            app.shared
+                .store
+                .setting("window")
+                .expect("the setting reads")
+                .as_deref(),
+            Some("1280x800@100,50")
+        );
+    }
+
+    #[test]
+    fn on_exit_after_a_handled_close_runs_no_end_steps() {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).expect("the data folder");
+        let ctx = Context::default();
+        let mut app =
+            App::new(&ctx, config(data, dir.path().join("cache"))).expect("the app starts");
+        let ends = Arc::new(AtomicUsize::new(0));
+        let ends_in_app = Arc::clone(&ends);
+        app.on_system_quit(move || {
+            ends_in_app.fetch_add(1, Ordering::SeqCst);
+        });
+        let output = closing_frame_output(&ctx, &mut app, true);
+        output.drop_without_applying_deltas();
+        assert!(app.close_handled);
+
+        eframe::App::on_exit(&mut app);
+        assert_eq!(ends.load(Ordering::SeqCst), 0, "the close kept the steps");
+    }
+
+    #[test]
+    fn on_exit_after_a_hide_runs_the_end_steps_once() {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).expect("the data folder");
+        let ctx = Context::default();
+        let mut app =
+            App::new(&ctx, config(data, dir.path().join("cache"))).expect("the app starts");
+        let hides = Arc::new(AtomicUsize::new(0));
+        let hides_in_app = Arc::clone(&hides);
+        app.hide_on_close(move || {
+            hides_in_app.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        let ends = Arc::new(AtomicUsize::new(0));
+        let ends_in_app = Arc::clone(&ends);
+        app.on_system_quit(move || {
+            ends_in_app.fetch_add(1, Ordering::SeqCst);
+        });
+        let output = closing_frame_output(&ctx, &mut app, true);
+        output.drop_without_applying_deltas();
+        assert_eq!(hides.load(Ordering::SeqCst), 1);
+        assert!(!app.close_handled);
+        assert_eq!(ends.load(Ordering::SeqCst), 0);
+
+        eframe::App::on_exit(&mut app);
+        eframe::App::on_exit(&mut app);
+        assert_eq!(ends.load(Ordering::SeqCst), 1, "the end steps run once");
+    }
+
+    fn ctrl_key(key: Key) -> InputState {
+        let mut input = InputState::default();
+        input.events.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl(),
+        });
+        input
+    }
+
+    #[test]
+    fn quit_shortcut_takes_q_everywhere_and_ctrl_w_only_on_linux() {
+        let mut w = ctrl_key(Key::W);
+        assert!(quit_shortcut(true, &mut w), "Ctrl+W quits Linux");
+        assert!(w.events.is_empty(), "the key is consumed");
+        assert!(
+            quit_shortcut(true, &mut ctrl_key(Key::Q)),
+            "Ctrl+Q quits Linux"
+        );
+        assert!(
+            !quit_shortcut(false, &mut ctrl_key(Key::W)),
+            "Ctrl+W does nothing elsewhere"
+        );
+        assert!(
+            quit_shortcut(false, &mut ctrl_key(Key::Q)),
+            "Ctrl+Q quits elsewhere too"
+        );
+        let mut plain = InputState::default();
+        plain.events.push(egui::Event::Key {
+            key: Key::W,
+            physical_key: Some(Key::W),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        assert!(!quit_shortcut(true, &mut plain), "plain W is text");
+    }
+
+    #[test]
+    fn ctrl_w_quits_with_a_focused_text_box() {
+        let ctx = Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        let mut text = "hello world".to_owned();
+        let raw = RawInput {
+            screen_rect: Some(screen),
+            focused: true,
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| {
+            let response =
+                ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::new("focused")));
+            response.request_focus();
+        })
+        .drop_without_applying_deltas();
+        assert!(
+            ctx.memory(|memory| memory.focused().is_some()),
+            "the text box has focus"
+        );
+
+        let raw = RawInput {
+            screen_rect: Some(screen),
+            focused: true,
+            events: vec![egui::Event::Key {
+                key: Key::W,
+                physical_key: Some(Key::W),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        let mut quit = false;
+        let mut focused_before = false;
+        ctx.run_ui(raw, |ui| {
+            focused_before = ui.ctx().memory(|memory| memory.focused().is_some());
+            quit = ui.input_mut(|input| quit_shortcut(true, input));
+            ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::new("focused")));
+        })
+        .drop_without_applying_deltas();
+
+        assert!(focused_before, "the text box still has focus");
+        assert!(quit, "Ctrl+W quits before the text box sees the key");
+        assert_eq!(text, "hello world", "the text box deletes nothing");
     }
 
     #[test]
@@ -3697,6 +4275,150 @@ mod tests {
 
         app.refresh_when_due();
         assert_eq!(app.refresh_at, Some(NOW + MIN_GAP_SECS));
+    }
+
+    #[test]
+    fn a_hidden_frame_with_the_setting_on_and_a_due_refresh_starts_one() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (ctx, mut app) = loaded_app(&dir);
+        let gate = Arc::new(Gate::default());
+        app.shared.market = Arc::new(build::prices::Prices::new(Box::new(GatedHttp {
+            gate: Arc::clone(&gate),
+        })));
+        app.shared.refresh_while_open = true;
+        app.refresh_at = Some(NOW);
+
+        drop(logic_output(&ctx, &mut app, hidden_viewport()));
+
+        assert_eq!(
+            app.refresh_at,
+            Some(NOW + MIN_GAP_SECS),
+            "the refresh gap starts again"
+        );
+        assert!(app.shared.market.running(), "a refresh started");
+        gate.open();
+    }
+
+    #[test]
+    fn a_hidden_frame_with_the_setting_off_changes_nothing() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (ctx, mut app) = loaded_app(&dir);
+        let gate = Arc::new(Gate::default());
+        app.shared.market = Arc::new(build::prices::Prices::new(Box::new(GatedHttp {
+            gate: Arc::clone(&gate),
+        })));
+        app.shared.refresh_while_open = false;
+        app.refresh_at = Some(NOW);
+
+        drop(logic_output(&ctx, &mut app, hidden_viewport()));
+
+        assert_eq!(app.refresh_at, Some(NOW), "the refresh time is unchanged");
+        assert!(!app.shared.market.running(), "no refresh starts");
+    }
+
+    #[test]
+    fn a_hidden_frame_asks_to_wake_when_the_next_refresh_is_due() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (ctx, mut app) = loaded_app(&dir);
+        app.shared.refresh_while_open = true;
+        app.refresh_at = Some(NOW + 600);
+        let delays = Arc::new(Mutex::new(Vec::new()));
+        let delays_in_callback = Arc::clone(&delays);
+        ctx.set_request_repaint_callback(move |info| {
+            delays_in_callback
+                .lock()
+                .expect("the delays lock")
+                .push(info.delay);
+        });
+
+        drop(logic_output(&ctx, &mut app, hidden_viewport()));
+
+        let delays = delays.lock().expect("the delays lock");
+        assert!(
+            delays.iter().any(|delay| {
+                (Duration::from_secs(599)..=Duration::from_secs(600)).contains(delay)
+            }),
+            "the frame asks to wake in 600 seconds: {delays:?}"
+        );
+    }
+
+    #[test]
+    fn closing_a_minimised_window_ends_the_app_and_keeps_the_saved_place() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (ctx, mut app) = loaded_app(&dir);
+        app.shared
+            .store
+            .set_setting("window", "1100x700@100,50")
+            .expect("the setting writes");
+        app.shared.refresh_while_open = false;
+        let mut closing = hidden_viewport();
+        closing.events.push(ViewportEvent::Close);
+
+        drop(logic_output(&ctx, &mut app, closing));
+
+        assert!(app.close_handled, "the close is handled while hidden");
+        assert_eq!(
+            app.shared
+                .store
+                .setting("window")
+                .expect("the setting reads")
+                .as_deref(),
+            Some("1100x700@100,50"),
+            "a minimised window has no place of its own to save"
+        );
+    }
+
+    #[test]
+    fn only_a_minimised_window_has_no_geometry() {
+        let geometry = |minimized: bool, mac: bool| {
+            let ctx = Context::default();
+            let raw = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1100.0, 700.0),
+                )),
+                viewports: std::iter::once((
+                    ViewportId::ROOT,
+                    ViewportInfo {
+                        minimized: Some(minimized),
+                        ..Default::default()
+                    },
+                ))
+                .collect(),
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+            window_geometry(&ctx, mac).map(|geometry| geometry.text())
+        };
+
+        assert_eq!(
+            geometry(false, false).as_deref(),
+            Some("1100x700"),
+            "a Wayland window reports no place, and its size is still saved"
+        );
+        assert_eq!(geometry(true, false), None, "minimised on Windows or X11");
+        assert_eq!(geometry(false, true), None, "minimised on the Mac");
+    }
+
+    #[test]
+    fn a_visible_logic_frame_does_nothing() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (ctx, mut app) = loaded_app(&dir);
+        let gate = Arc::new(Gate::default());
+        app.shared.market = Arc::new(build::prices::Prices::new(Box::new(GatedHttp {
+            gate: Arc::clone(&gate),
+        })));
+        app.shared.refresh_while_open = true;
+        app.refresh_at = Some(NOW);
+
+        drop(logic_output(&ctx, &mut app, visible_viewport()));
+
+        assert_eq!(
+            app.refresh_at,
+            Some(NOW),
+            "logic leaves the refresh for the shown frame"
+        );
+        assert!(!app.shared.market.running(), "no refresh starts");
     }
 
     #[test]
@@ -4367,7 +5089,7 @@ mod tests {
     fn after_window_asks_for_the_restart_once() {
         let (_dir, data, program) = update_folder_with_a_kept_program();
         let update = data.join("update");
-        pending::write(&update, &note(&program, pending::Stage::Starting, true))
+        pending::write(&update, &note(&program, pending::Stage::Installed, true))
             .expect("the note is written");
 
         assert_eq!(after_window(&data), Some(program));
@@ -4378,6 +5100,115 @@ mod tests {
                 .restart
         );
         assert_eq!(after_window(&data), None);
+    }
+
+    #[test]
+    fn after_window_leaves_a_note_alone_when_another_copy_holds_the_lock() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::Installed, true))
+            .expect("the note is written");
+        let held = hold_update_lock(&data);
+        let before = fs::read(update.join(pending::PENDING_FILE)).expect("the note bytes");
+
+        assert_eq!(after_window(&data), None);
+        assert_eq!(
+            fs::read(update.join(pending::PENDING_FILE)).expect("the note bytes"),
+            before,
+            "the note is unchanged"
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn after_window_does_nothing_when_the_note_was_cleared() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::Installed, true))
+            .expect("the note is written");
+        pending::clear(&update).expect("the note is cleared");
+
+        assert_eq!(after_window(&data), None);
+        assert!(!update.join(STARTING_LOCK).exists(), "no lock file is made");
+    }
+
+    #[test]
+    fn after_window_leaves_other_stages_alone() {
+        for stage in [
+            pending::Stage::Starting,
+            pending::Stage::GoingBack,
+            pending::Stage::RolledBack,
+        ] {
+            let (_dir, data, program) = update_folder_with_a_kept_program();
+            let update = data.join("update");
+            pending::write(&update, &note(&program, stage, true)).expect("the note is written");
+            let before = fs::read(update.join(pending::PENDING_FILE)).expect("the note bytes");
+
+            assert_eq!(after_window(&data), None, "{stage:?} does not restart");
+            assert_eq!(
+                fs::read(update.join(pending::PENDING_FILE)).expect("the note bytes"),
+                before,
+                "{stage:?} leaves the note unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn after_window_without_a_note_makes_no_lock_file() {
+        let (_dir, data, _program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+
+        assert_eq!(after_window(&data), None);
+        assert!(!update.join(STARTING_LOCK).exists(), "no lock file is made");
+    }
+
+    #[test]
+    fn after_window_does_nothing_when_the_restart_flag_is_cleared() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::Installed, false))
+            .expect("the note is written");
+        let before = fs::read(update.join(pending::PENDING_FILE)).expect("the note bytes");
+
+        assert_eq!(after_window(&data), None);
+        assert_eq!(
+            fs::read(update.join(pending::PENDING_FILE)).expect("the note bytes"),
+            before,
+            "the note is unchanged"
+        );
+        assert!(!update.join(STARTING_LOCK).exists(), "no lock file is made");
+    }
+
+    #[test]
+    fn on_exit_releases_a_held_update_lock_before_the_end_steps() {
+        let (dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(
+            &update,
+            &startup_note(&program, pending::Stage::Installed, true),
+        )
+        .expect("the note is written");
+        let ctx = Context::default();
+        let mut app =
+            App::new(&ctx, config(data.clone(), dir.path().join("cache"))).expect("the app starts");
+        let LockAttempt::Held(lock) = lock_update(&update) else {
+            panic!("the update lock is taken");
+        };
+        app.clear_update_note_after_first_frame(Some(lock));
+        let got = Arc::new(Mutex::new(None));
+        let got_in_steps = Arc::clone(&got);
+        app.on_system_quit(move || {
+            *got_in_steps.lock().expect("the result lock") = after_window(&data);
+        });
+
+        eframe::App::on_exit(&mut app);
+
+        assert_eq!(
+            *got.lock().expect("the result lock"),
+            Some(program),
+            "the end steps get the program while the lock is free"
+        );
+        assert!(app.update_lock.is_none());
     }
 
     #[test]
