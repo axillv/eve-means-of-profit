@@ -405,7 +405,13 @@ fn editor_card(
     let used_by = form
         .editing
         .and_then(|id| data.used_by.get(&id))
-        .map(|names| format!("Used by {}", names.join(", ")));
+        .map(|names| match kept_route(data, form) {
+            Some(kept) => {
+                let verb = if names.len() == 1 { "keeps" } else { "keep" };
+                format!("{} {verb} {}", names.join(", "), kept.route_label())
+            }
+            None => format!("Used by {}", names.join(", ")),
+        });
     let numbers = form_numbers(form, sep);
     ui.push_id(("freight editor", form.editing), |ui| {
         table_card(
@@ -470,7 +476,14 @@ fn editor_card(
                 let save = values(&numbers, form.route_kind).filter(|_| form_ready(form));
                 let can_save = save.is_some();
                 let can_delete = form.editing.is_some();
-                draw_footer(ui, style, width, can_delete, can_save, save, error)
+                let save_word = if kept_route(data, form).is_some() {
+                    "Save as new"
+                } else {
+                    "Save"
+                };
+                draw_footer(
+                    ui, style, width, can_delete, can_save, save_word, save, error,
+                )
             },
         )
     })
@@ -509,6 +522,10 @@ fn left_rows(
         );
     });
     if let Some((id, name)) = picked_from {
+        if form.from != Some(id) {
+            // Typed jumps belong to the old route; the map counts the new one.
+            form.jumps.clear();
+        }
         form.from = Some(id);
         form.from_name = name;
     }
@@ -528,6 +545,9 @@ fn left_rows(
         );
     });
     if let Some((id, name)) = picked_to {
+        if form.to != Some(id) {
+            form.jumps.clear();
+        }
         form.to = Some(id);
         form.to_name = name;
     }
@@ -615,12 +635,28 @@ fn right_rows(rows: &mut FormRows<'_>, style: &Style, form: &mut ServiceForm, nu
     );
 }
 
+/// The saved service that stays as it is when `form` is saved: a hub hauls with it and the form has
+/// another From or To, so saving adds a second service and the hub keeps its freight.
+fn kept_route<'a>(data: &'a Data, form: &ServiceForm) -> Option<&'a ServiceEntry> {
+    let id = form.editing?;
+    let entry = data.services.iter().find(|entry| entry.service.id == id)?;
+    let hauled = data.used_by.get(&id).is_some_and(|hubs| !hubs.is_empty());
+    let moved =
+        form.from != Some(entry.route.from_system) || form.to != Some(entry.route.to_system);
+    (hauled && moved).then_some(entry)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the footer's buttons, what each needs to be on, and the error between them"
+)]
 fn draw_footer(
     ui: &mut Ui,
     style: &Style,
     width: f32,
     can_delete: bool,
     can_save: bool,
+    save_word: &str,
     save: Option<ServiceValues>,
     error: Option<&str>,
 ) -> Option<Action> {
@@ -650,7 +686,7 @@ fn draw_footer(
             }
         },
         |ui| {
-            if add_enabled_button(ui, style, can_save, "Save", ButtonKind::Primary).clicked() {
+            if add_enabled_button(ui, style, can_save, save_word, ButtonKind::Primary).clicked() {
                 right_action = save.map(Action::Save);
             }
             if add_button(ui, style, "Cancel", ButtonKind::Plain).clicked() {
@@ -890,8 +926,13 @@ fn save_service(panel: &mut Panel, cx: &mut Shared, values: &ServiceValues) {
             return;
         }
     };
-    let old_route = form.editing.and_then(|id| old_route_of(panel, id));
-    let saved_id = match form.editing {
+    let copy = panel
+        .data
+        .as_ref()
+        .is_some_and(|data| kept_route(data, &form).is_some());
+    let editing = form.editing.filter(|_| !copy);
+    let old_route = editing.and_then(|id| old_route_of(panel, id));
+    let saved_id = match editing {
         Some(id) => match save_existing(cx, id, &form, values, route_id, new_route, old_route) {
             Ok(()) => id,
             Err(message) => {

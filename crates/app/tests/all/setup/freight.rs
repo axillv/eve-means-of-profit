@@ -377,7 +377,6 @@ fn changing_a_route_keeps_the_service_id_and_removes_an_empty_route() {
         ..RateCard::default()
     };
     let id = service(&folders, route, "Alliance", &card);
-    hub_using(&folders, "Amamake", id);
     let mut harness = start(&folders);
     open_section(&mut harness, "Freight services");
     ui::click(&mut harness, "Alliance");
@@ -393,10 +392,60 @@ fn changing_a_route_keeps_the_service_id_and_removes_an_empty_route() {
     assert_eq!(services.len(), 1);
     assert_eq!(services[0].id, id, "the service keeps its id");
     assert_eq!(services[0].card, card);
-    let hub = store.hubs().unwrap().into_iter().next().unwrap();
-    assert_eq!(hub.service, Some(id));
     assert!(ui::on_row(&harness, "Alliance", &["Jita → Obe"]));
+}
+
+#[test]
+fn another_destination_for_a_hubs_service_is_saved_as_a_new_one() {
+    let folders = Folders::new();
+    let kiainti = route(&folders, 30_000_142, 30_000_189);
+    let card = RateCard {
+        per_m3: Some(Money::from_ten_thousandths(3_000_000)),
+        collateral: Some(Rate::from_ppm(10_000)),
+        ..RateCard::default()
+    };
+    let id = folders
+        .store()
+        .add_service(kiainti, "Alliance", &card, RouteKind::Shortest, Some(15))
+        .expect("a service");
+    hub_using(&folders, "Amamake", id);
+    let mut harness = start(&folders);
+    open_section(&mut harness, "Freight services");
+    ui::click(&mut harness, "Alliance");
     assert!(ui::shown(&harness, "Used by Amamake"));
+    assert!(!ui::shown(&harness, "Save as new"));
+    choose_system(&mut harness, "To", "Search To", "obe", "Obe");
+    assert!(ui::shown(&harness, "Amamake keeps Jita → Kiainti"));
+    assert_eq!(
+        field_text(&harness, "Jumps"),
+        "",
+        "the map counts the jumps"
+    );
+    harness.set_size(vec2(1280.0, 720.0));
+    ui::snapshot(&mut harness, "settings-freight-new-route");
+    ui::click(&mut harness, "Save as new");
+
+    let mut store = folders.store();
+    let kept = store.services(kiainti).unwrap();
+    assert_eq!(kept.len(), 1, "the hub's service is still there");
+    assert_eq!((kept[0].id, &kept[0].card), (id, &card));
+    assert_eq!(kept[0].jumps_override, Some(15));
+    let hub = store.hubs().unwrap().into_iter().next().unwrap();
+    assert_eq!(hub.service, Some(id), "the hub keeps its freight");
+    let obe = store
+        .routes()
+        .unwrap()
+        .into_iter()
+        .find(|route| route.to_system == 30_000_205)
+        .expect("the new route");
+    let added = store.services(obe.id).unwrap();
+    assert_eq!(added.len(), 1);
+    assert_ne!(added[0].id, id);
+    assert_eq!(
+        (added[0].name.as_str(), &added[0].card),
+        ("Alliance", &card)
+    );
+    assert_eq!(added[0].jumps_override, None);
 }
 
 #[test]
