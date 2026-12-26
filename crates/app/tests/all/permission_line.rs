@@ -490,3 +490,41 @@ fn the_permissions_button_opens_characters_with_the_window() {
         "Characters needs no permission"
     );
 }
+
+/// The line is the first thing right of the rail and pushes the page down; the rail and the
+/// bottom line keep their places. In a narrow window the line is cut before the button.
+#[test]
+fn the_line_sits_above_the_page_and_is_cut_before_the_button() {
+    fn at(harness: &Harness<'_, App>, label: &str) -> egui::Rect {
+        harness
+            .get_all_by_label(label)
+            .next()
+            .expect("a drawn label")
+            .rect()
+    }
+    fn orders(scopes: &[&str]) -> (Env, Harness<'static, App>) {
+        let env = env();
+        let eve = FakeEve::new(vec![character(1, "Kessa Dorn", scopes)]);
+        let mut harness = start(&env, eve);
+        loaded(&mut harness);
+        harness.state_mut().show_page(Page::Orders);
+        harness.run_steps(3);
+        (env, harness)
+    }
+    let (_all_env, all) = orders(&TEN);
+    let (_env, mut harness) = orders(&all_but(scopes::MARKET_ORDERS));
+    let line = at(&harness, "Not permitted: Market orders (Kessa Dorn)");
+    let empty = at(&harness, "No orders yet.");
+    assert!(line.bottom() < empty.top(), "{line:?} above {empty:?}");
+    assert!(empty.top() > at(&all, "No orders yet.").top());
+    for label in ["Markets", "Settings", "Refresh all"] {
+        assert_eq!(at(&harness, label), at(&all, label), "{label} moved");
+    }
+
+    harness.set_size(vec2(420.0, 509.0));
+    harness.run_steps(3);
+    let line = at(&harness, "Not permitted: Market orders (Kessa Dorn)");
+    let button = at(&harness, "Permissions");
+    assert!(line.right() <= button.left(), "{line:?} before {button:?}");
+    assert!(button.right() <= 420.0, "{button:?} inside the window");
+}

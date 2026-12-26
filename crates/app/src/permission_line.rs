@@ -38,19 +38,11 @@ pub fn show(ui: &mut Ui, cx: &Shared, page: Page) -> bool {
                         if available.is_finite() {
                             ui.set_min_width(available);
                         }
-                        let font = theme::text::BODY.font();
-                        let full = ui
-                            .painter()
-                            .layout_no_wrap(text.clone(), font.clone(), style.stale)
-                            .size()
-                            .x;
-                        let response = ui.add(
-                            Label::new(RichText::new(&text).font(font).color(style.stale))
-                                .truncate(),
-                        );
-                        if full > available {
-                            response.on_hover_text(&text);
-                        }
+                        // A line too long for the window ends in … and shows whole on hover.
+                        let words = RichText::new(&text)
+                            .font(theme::text::BODY.font())
+                            .color(style.stale);
+                        ui.add(Label::new(words).truncate());
                     });
                 });
             });
