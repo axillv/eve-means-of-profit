@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod tests {
     use mop_store::{Store, StoreError};
-    use rusqlite::Connection;
-    use rusqlite::types::FromSql;
+    use rusqlite::types::{FromSql, Value};
+    use rusqlite::{Connection, params};
     use std::path::{Path, PathBuf};
 
     fn raw(path: &Path) -> Connection {
@@ -52,6 +52,163 @@ mod tests {
             .expect("earlier file");
     }
 
+    fn settings_fixture(path: &Path, picks: &str) -> Connection {
+        let layout = layout_of_a_new_file();
+        unmarked_current_file(path, &layout);
+        let conn = raw(path);
+        for (key, value) in [
+            ("trade_routes.picks", picks),
+            ("trade_routes.buy_style", "buy_order"),
+            ("trade_routes.fill_days", "14"),
+            ("trade_routes.buy_structure_fee", "25000"),
+        ] {
+            conn.execute(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .expect("setting");
+        }
+        conn
+    }
+
+    /// A file at step 1 with the usual settings and trade-route setups, marked as step 1.
+    fn legacy_fixture(path: &Path, picks: &str) {
+        let conn = settings_fixture(path, picks);
+        conn.execute(
+            "INSERT INTO trade_route_setups
+                (id, name, from_station, to_station, cargo_m3, budget, sell_mode, min_margin_ppm)
+             VALUES (10, 'Jita to Amarr', 60003760, 60008494, 9500000000, 5000000000000, 1, 0)",
+            [],
+        )
+        .expect("first setup");
+        conn.execute(
+            "INSERT INTO trade_route_setups
+                (id, name, from_station, to_station, cargo_m3, budget, sell_mode, min_margin_ppm)
+             VALUES (20, 'Amarr to Jita', 60008494, 60003760, 625000000, NULL, 0, 0)",
+            [],
+        )
+        .expect("second setup");
+        conn.pragma_update(None, "application_id", 1_297_043_457)
+            .expect("mark step 1");
+    }
+
+    /// A file at step 1 with the usual settings and no trade-route setups, marked as step 1.
+    fn picks_only_fixture(path: &Path, picks: &str) {
+        let conn = settings_fixture(path, picks);
+        conn.pragma_update(None, "application_id", 1_297_043_457)
+            .expect("mark step 1");
+    }
+
+    fn snapshot(path: &Path, sql: &str) -> Vec<String> {
+        let conn = raw(path);
+        let mut stmt = conn.prepare(sql).expect("prepare");
+        let columns = stmt.column_count();
+        let rows = stmt
+            .query_map([], |row| {
+                let mut parts = Vec::with_capacity(columns);
+                for index in 0..columns {
+                    let value: Value = row.get(index)?;
+                    parts.push(format!("{value:?}"));
+                }
+                Ok(parts.join("|"))
+            })
+            .expect("query");
+        rows.collect::<rusqlite::Result<Vec<_>>>().expect("rows")
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct HubRow(
+        i64,
+        String,
+        i64,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    );
+
+    fn hubs(path: &Path) -> Vec<HubRow> {
+        let conn = raw(path);
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, from_station, to_station, buy_style, sell_style,
+                        fill_days, buy_structure_fee, sell_structure_fee, stock_days,
+                        max_per_item, min_sold_day, rate_mode, price_mode, top_n,
+                        cargo_m3, budget, outbid, undercut, hauling, service, own_per_m3,
+                        own_per_jump, own_per_contract, own_collateral_ppm, own_minimum,
+                        own_max_m3, own_max_collateral
+                 FROM hubs ORDER BY id",
+            )
+            .expect("prepare");
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(HubRow(
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                    row.get(12)?,
+                    row.get(13)?,
+                    row.get(14)?,
+                    row.get(15)?,
+                    row.get(16)?,
+                    row.get(17)?,
+                    row.get(18)?,
+                    row.get(19)?,
+                    row.get(20)?,
+                    row.get(21)?,
+                    row.get(22)?,
+                    row.get(23)?,
+                    row.get(24)?,
+                    row.get(25)?,
+                    row.get(26)?,
+                    row.get(27)?,
+                ))
+            })
+            .expect("query");
+        rows.collect::<rusqlite::Result<Vec<_>>>().expect("rows")
+    }
+
+    fn child_ids(path: &Path, table: &str, column: &str, hub: i64) -> Vec<i64> {
+        let conn = raw(path);
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {column} FROM {table} WHERE hub = ?1 ORDER BY {column}"
+            ))
+            .expect("prepare");
+        let rows = stmt.query_map([hub], |row| row.get(0)).expect("query");
+        rows.collect::<rusqlite::Result<Vec<_>>>().expect("rows")
+    }
+
     /// A file as today's code makes it but without the marker: step 1's layout text, the `meta` row,
     /// `user_version` 0 and one plan.
     fn unmarked_current_file(path: &Path, layout: &str) {
@@ -87,9 +244,11 @@ mod tests {
         );
         assert_eq!(scalar::<i64>(&path, "SELECT created_at FROM meta"), 1_000);
         assert_eq!(scalar::<u32>(&path, "PRAGMA user_version"), 0);
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_457);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_459);
+        assert_eq!(scalar::<i64>(&path, "SELECT count(*) FROM hubs"), 0);
         assert!(!table_exists(&path, "migrations"));
         assert!(!aside_of(&path).exists());
+        assert!(!dir.path().join("backups").exists());
         assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 1);
     }
 
@@ -130,9 +289,9 @@ mod tests {
         drop(opened);
         assert_eq!(scalar::<i64>(&path, "SELECT count(*) FROM plans"), 1);
         assert_eq!(scalar::<i64>(&path, "SELECT created_at FROM meta"), 1_000);
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_457);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_459);
         assert_eq!(scalar::<u32>(&path, "PRAGMA user_version"), 0);
-        assert!(!dir.path().join("backups").exists());
+        assert!(dir.path().join("backups/user-step-1-2000.sqlite").exists());
         assert!(!aside_of(&path).exists());
     }
 
@@ -142,7 +301,7 @@ mod tests {
         let path = dir.path().join("eve.db");
         drop(Store::open(&path, 1_000).expect("open"));
         raw(&path)
-            .pragma_update(None, "application_id", 1_297_043_458)
+            .pragma_update(None, "application_id", 1_297_043_460)
             .expect("mark newer");
         let before = std::fs::read(&path).expect("read");
 
@@ -277,5 +436,1009 @@ mod tests {
 
         assert!(matches!(err, StoreError::Io { .. }), "{err}");
         assert_eq!(std::fs::read(&file).expect("read"), b"hello");
+    }
+
+    #[test]
+    fn a_step_one_file_upgrades_and_copies_hubs_settings_and_picks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        legacy_fixture(&path, "pinned:34,36;hidden:35");
+        let plans_before = snapshot(&path, "SELECT * FROM plans ORDER BY id");
+        let settings_before = snapshot(&path, "SELECT * FROM app_settings ORDER BY key");
+        let setups_before = snapshot(&path, "SELECT * FROM trade_route_setups ORDER BY id");
+
+        let opened = Store::open(&path, 2_000).expect("open");
+
+        assert_eq!(opened.started_fresh, None);
+        drop(opened);
+        assert!(dir.path().join("backups/user-step-1-2000.sqlite").exists());
+        assert_eq!(
+            snapshot(&path, "SELECT * FROM plans ORDER BY id"),
+            plans_before
+        );
+        assert_eq!(
+            snapshot(&path, "SELECT * FROM app_settings ORDER BY key"),
+            settings_before
+        );
+        assert_eq!(
+            snapshot(&path, "SELECT * FROM trade_route_setups ORDER BY id"),
+            setups_before
+        );
+        assert_eq!(
+            hubs(&path),
+            vec![
+                HubRow(
+                    1,
+                    "Jita to Amarr".to_owned(),
+                    60_003_760,
+                    60_008_494,
+                    1,
+                    1,
+                    Some(14),
+                    Some(25_000),
+                    None,
+                    7,
+                    2_000_000_000_000,
+                    5,
+                    0,
+                    0,
+                    50,
+                    9_500_000_000,
+                    Some(5_000_000_000_000),
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                HubRow(
+                    2,
+                    "Amarr to Jita".to_owned(),
+                    60_008_494,
+                    60_003_760,
+                    0,
+                    0,
+                    None,
+                    None,
+                    None,
+                    7,
+                    2_000_000_000_000,
+                    5,
+                    0,
+                    0,
+                    50,
+                    625_000_000,
+                    None,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            ]
+        );
+        assert_eq!(child_ids(&path, "hub_stock_items", "type_id", 1), [34, 36]);
+        assert_eq!(child_ids(&path, "hub_hidden", "type_id", 1), [35]);
+        assert!(child_ids(&path, "hub_stock_items", "type_id", 2).is_empty());
+        assert!(child_ids(&path, "hub_hidden", "type_id", 2).is_empty());
+    }
+
+    #[test]
+    fn picks_with_an_empty_hidden_list_copy_only_the_pinned_items() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        legacy_fixture(&path, "pinned:34;hidden:");
+
+        drop(Store::open(&path, 2_000).expect("open"));
+
+        assert_eq!(child_ids(&path, "hub_stock_items", "type_id", 1), [34]);
+        assert!(child_ids(&path, "hub_hidden", "type_id", 1).is_empty());
+    }
+
+    #[test]
+    fn invalid_picks_copy_no_items_and_leave_the_setting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        legacy_fixture(&path, "pinned:1,2,");
+
+        drop(Store::open(&path, 2_000).expect("open"));
+
+        assert!(child_ids(&path, "hub_stock_items", "type_id", 1).is_empty());
+        assert!(child_ids(&path, "hub_hidden", "type_id", 1).is_empty());
+        assert_eq!(
+            scalar::<String>(
+                &path,
+                "SELECT value FROM app_settings WHERE key = 'trade_routes.picks'"
+            ),
+            "pinned:1,2,"
+        );
+    }
+
+    #[test]
+    fn picks_without_setups_still_make_one_default_hub() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        picks_only_fixture(&path, "pinned:34;hidden:35");
+
+        drop(Store::open(&path, 2_000).expect("open"));
+
+        assert_eq!(
+            hubs(&path),
+            vec![HubRow(
+                1,
+                "Jita to Amarr".to_owned(),
+                60_003_760,
+                60_008_494,
+                1,
+                1,
+                Some(14),
+                Some(25_000),
+                None,
+                7,
+                2_000_000_000_000,
+                5,
+                0,
+                0,
+                50,
+                625_000_000,
+                None,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )]
+        );
+        assert_eq!(child_ids(&path, "hub_stock_items", "type_id", 1), [34]);
+        assert_eq!(child_ids(&path, "hub_hidden", "type_id", 1), [35]);
+    }
+
+    #[test]
+    fn picks_without_items_or_invalid_do_not_make_a_hub() {
+        for picks in ["pinned:;hidden:", "pinned:1,2,"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("eve.db");
+            picks_only_fixture(&path, picks);
+
+            drop(Store::open(&path, 2_000).expect("open"));
+
+            assert_eq!(scalar::<i64>(&path, "SELECT count(*) FROM hubs"), 0);
+        }
+    }
+
+    #[test]
+    fn hub_reads_keep_history_and_go_with_the_hub() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        drop(Store::open(&path, 1_000).expect("open"));
+        let conn = raw(&path);
+        conn.pragma_update(None, "foreign_keys", true)
+            .expect("foreign keys");
+        conn.execute(
+            "INSERT INTO hubs (id, name, cargo_m3) VALUES (1, 'Jita to Amarr', 1000)",
+            [],
+        )
+        .expect("hub");
+        let insert = "INSERT INTO hub_reads
+            (hub, type_id, at, listed_units, seller_count, your_7d_units, region_7d_units)
+            VALUES (1, 34, ?1, 0, 0, 0, 0)";
+        conn.execute(insert, [1_000_i64]).expect("first read");
+        conn.execute(insert, [2_000_i64]).expect("second read");
+        match conn.execute(insert, [1_000_i64]) {
+            Err(rusqlite::Error::SqliteFailure(..)) => {}
+            other => panic!("expected the duplicate read to be refused, got {other:?}"),
+        }
+        let reads: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM hub_reads WHERE hub = 1 AND type_id = 34",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(reads, 2);
+        conn.execute("DELETE FROM hubs WHERE id = 1", [])
+            .expect("delete hub");
+        let reads: i64 = conn
+            .query_row("SELECT count(*) FROM hub_reads", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(reads, 0);
+    }
+
+    const STEP_ONE_LAYOUT: &str = r#"
+CREATE TABLE meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    layout TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE facilities (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL CHECK (length(name) > 0),
+    structure INTEGER CHECK (structure >= 0),
+    security INTEGER NOT NULL,
+    system INTEGER CHECK (system IS NULL OR system > 0),
+    tax_ppm INTEGER CHECK (tax_ppm IS NULL OR tax_ppm BETWEEN 0 AND 1000000)
+);
+CREATE TABLE facility_rigs (
+    facility_id INTEGER NOT NULL REFERENCES facilities (id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    PRIMARY KEY (facility_id, position)
+);
+CREATE TABLE routes (
+    id INTEGER PRIMARY KEY,
+    from_system INTEGER NOT NULL CHECK (from_system >= 0),
+    to_system INTEGER NOT NULL CHECK (to_system >= 0),
+    UNIQUE (from_system, to_system)
+);
+CREATE TABLE services (
+    id INTEGER PRIMARY KEY,
+    route_id INTEGER NOT NULL REFERENCES routes (id) ON DELETE CASCADE,
+    name TEXT NOT NULL CHECK (length(name) > 0),
+    per_m3 INTEGER CHECK (per_m3 >= 0),
+    per_jump INTEGER CHECK (per_jump >= 0),
+    per_contract INTEGER CHECK (per_contract >= 0),
+    collateral_ppm INTEGER CHECK (collateral_ppm >= 0),
+    minimum INTEGER CHECK (minimum >= 0),
+    max_m3 INTEGER CHECK (max_m3 >= 0),
+    max_collateral INTEGER CHECK (max_collateral >= 0),
+    route_kind INTEGER NOT NULL,
+    jumps_override INTEGER CHECK (jumps_override >= 0)
+);
+CREATE TABLE trade_route_setups (
+    id INTEGER PRIMARY KEY,
+    name TEXT COLLATE NOCASE NOT NULL UNIQUE CHECK (length(name) > 0),
+    from_station INTEGER NOT NULL CHECK (from_station >= 0),
+    to_station INTEGER NOT NULL CHECK (to_station >= 0),
+    cargo_m3 INTEGER NOT NULL CHECK (cargo_m3 >= 0),
+    budget INTEGER CHECK (budget >= 0),
+    sell_mode INTEGER NOT NULL CHECK (sell_mode IN (0, 1)),
+    min_margin_ppm INTEGER NOT NULL CHECK (min_margin_ppm BETWEEN 0 AND 1000000),
+    service INTEGER REFERENCES services (id) ON DELETE SET NULL
+);
+CREATE TABLE plans (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL CHECK (length(name) > 0),
+    product INTEGER NOT NULL CHECK (product >= 0),
+    quantity INTEGER NOT NULL CHECK (quantity >= 1),
+    manufacturing INTEGER REFERENCES facilities (id),
+    reactions INTEGER REFERENCES facilities (id),
+    price_rule INTEGER NOT NULL,
+    route INTEGER REFERENCES routes (id),
+    service INTEGER REFERENCES services (id) ON DELETE SET NULL,
+    packing INTEGER NOT NULL,
+    pasted_stock TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0,
+    reserve INTEGER NOT NULL DEFAULT 0 CHECK (reserve IN (0, 1)),
+    stock_source INTEGER NOT NULL DEFAULT 0 CHECK (stock_source IN (0, 1)),
+    sell_mode INTEGER NOT NULL DEFAULT 0 CHECK (sell_mode IN (0, 1)),
+    stage INTEGER NOT NULL DEFAULT 0 CHECK (stage BETWEEN 0 AND 4),
+    stage_override INTEGER CHECK (stage_override IS NULL OR stage_override BETWEEN 0 AND 4)
+);
+CREATE TABLE plan_build (
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    PRIMARY KEY (plan_id, type_id)
+);
+CREATE TABLE plan_products (
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    quantity INTEGER NOT NULL CHECK (quantity >= 1),
+    PRIMARY KEY (plan_id, position),
+    UNIQUE (plan_id, type_id)
+);
+CREATE TABLE plan_me (
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    me INTEGER NOT NULL CHECK (me BETWEEN 0 AND 10),
+    PRIMARY KEY (plan_id, type_id)
+);
+CREATE TABLE plan_stock_characters (
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    character_id INTEGER NOT NULL CHECK (character_id > 0),
+    PRIMARY KEY (plan_id, character_id)
+) WITHOUT ROWID;
+CREATE TABLE plan_stock_places (
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    location_id INTEGER NOT NULL,
+    PRIMARY KEY (plan_id, location_id)
+) WITHOUT ROWID;
+CREATE TABLE plan_manual_prices (
+    plan INTEGER NOT NULL REFERENCES plans (id),
+    type_id INTEGER NOT NULL,
+    per_unit INTEGER NOT NULL,
+    set_at INTEGER NOT NULL,
+    PRIMARY KEY (plan, type_id)
+) WITHOUT ROWID;
+CREATE TABLE plan_invention (
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL,
+    invent INTEGER NOT NULL CHECK (invent IN (0, 1)),
+    decryptor INTEGER,
+    PRIMARY KEY (plan_id, type_id)
+) WITHOUT ROWID;
+CREATE TABLE job_assignments (
+    job_id INTEGER PRIMARY KEY,
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    assigned_at INTEGER NOT NULL
+);
+CREATE TABLE app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE item_sets (
+    id INTEGER PRIMARY KEY
+);
+CREATE TABLE item_set_items (
+    set_id INTEGER NOT NULL REFERENCES item_sets (id),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    units INTEGER NOT NULL CHECK (units >= 0),
+    PRIMARY KEY (set_id, type_id)
+);
+CREATE TABLE net_worth_records (
+    id INTEGER PRIMARY KEY,
+    character_id INTEGER CHECK (character_id >= 0),
+    character_name TEXT CHECK (length(character_name) > 0),
+    at INTEGER NOT NULL,
+    kind INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 2),
+    wallet INTEGER CHECK (wallet >= 0),
+    sell_orders INTEGER CHECK (sell_orders >= 0),
+    buy_escrow INTEGER CHECK (buy_escrow >= 0),
+    assets_set INTEGER REFERENCES item_sets (id),
+    jobs_set INTEGER REFERENCES item_sets (id),
+    CHECK ((character_id IS NULL) <> (character_name IS NULL))
+);
+CREATE INDEX net_worth_records_by_at ON net_worth_records (at);
+CREATE INDEX net_worth_records_by_character ON net_worth_records (character_id, character_name, at);
+CREATE TABLE net_worth_imported (
+    record_id INTEGER NOT NULL REFERENCES net_worth_records (id),
+    part INTEGER NOT NULL CHECK (part BETWEEN 0 AND 7),
+    amount INTEGER NOT NULL CHECK (amount >= 0),
+    PRIMARY KEY (record_id, part)
+) WITHOUT ROWID;
+CREATE TABLE item_prices (
+    day INTEGER NOT NULL,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    lowest_sell INTEGER CHECK (lowest_sell >= 0),
+    highest_buy INTEGER CHECK (highest_buy >= 0),
+    average INTEGER CHECK (average >= 0),
+    PRIMARY KEY (day, type_id)
+) WITHOUT ROWID;
+CREATE INDEX item_prices_by_type ON item_prices (type_id, day);
+CREATE TABLE net_worth_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    basis INTEGER NOT NULL CHECK (basis BETWEEN 0 AND 3)
+);
+CREATE TABLE net_worth_shown (
+    id INTEGER PRIMARY KEY,
+    part INTEGER NOT NULL UNIQUE CHECK (part BETWEEN 0 AND 7)
+);
+CREATE TABLE structure_names (
+    structure_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    set_at INTEGER NOT NULL
+);
+CREATE TABLE stockpiles (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL CHECK (length(name) > 0),
+    group_name TEXT,
+    multiplier INTEGER NOT NULL CHECK (multiplier >= 1),
+    position INTEGER NOT NULL CHECK (position >= 0),
+    short_mode INTEGER NOT NULL DEFAULT 0 CHECK (short_mode IN (0, 1))
+);
+CREATE TABLE stockpile_targets (
+    stockpile INTEGER NOT NULL REFERENCES stockpiles (id) ON DELETE CASCADE,
+    type INTEGER NOT NULL CHECK (type >= 0),
+    units INTEGER NOT NULL CHECK (units >= 1),
+    ignore_multiplier INTEGER NOT NULL CHECK (ignore_multiplier IN (0, 1)),
+    PRIMARY KEY (stockpile, type)
+) WITHOUT ROWID;
+CREATE TABLE stockpile_includes (
+    parent INTEGER NOT NULL REFERENCES stockpiles (id) ON DELETE CASCADE,
+    child INTEGER NOT NULL REFERENCES stockpiles (id) ON DELETE RESTRICT,
+    count INTEGER NOT NULL CHECK (count >= 1),
+    PRIMARY KEY (parent, child),
+    CHECK (parent <> child)
+) WITHOUT ROWID;
+CREATE TABLE stockpile_filters (
+    id INTEGER PRIMARY KEY,
+    stockpile INTEGER NOT NULL REFERENCES stockpiles (id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    place_kind INTEGER NOT NULL CHECK (place_kind BETWEEN 0 AND 3),
+    place_id INTEGER CHECK (place_id >= 0),
+    assets INTEGER NOT NULL CHECK (assets IN (0, 1)),
+    sell_orders INTEGER NOT NULL CHECK (sell_orders IN (0, 1)),
+    buy_orders INTEGER NOT NULL CHECK (buy_orders IN (0, 1)),
+    jobs INTEGER NOT NULL CHECK (jobs IN (0, 1)),
+    CHECK ((place_kind = 0) = (place_id IS NULL)),
+    CHECK (assets + sell_orders + buy_orders + jobs >= 1)
+);
+CREATE TABLE stockpile_filter_characters (
+    filter INTEGER NOT NULL REFERENCES stockpile_filters (id) ON DELETE CASCADE,
+    character INTEGER NOT NULL CHECK (character >= 0),
+    PRIMARY KEY (filter, character)
+) WITHOUT ROWID;
+CREATE TABLE fee_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    accounting INTEGER NOT NULL CHECK (accounting BETWEEN 0 AND 5),
+    broker_relations INTEGER NOT NULL CHECK (broker_relations BETWEEN 0 AND 5),
+    faction_standing INTEGER NOT NULL CHECK (faction_standing BETWEEN -1000 AND 1000),
+    corporation_standing INTEGER NOT NULL CHECK (corporation_standing BETWEEN -1000 AND 1000),
+    broker_override_ppm INTEGER CHECK (broker_override_ppm IS NULL OR broker_override_ppm BETWEEN 0 AND 1000000)
+);
+CREATE TABLE history_markets (
+    id INTEGER PRIMARY KEY,
+    kind INTEGER NOT NULL,
+    place INTEGER NOT NULL,
+    daily_days INTEGER NOT NULL,
+    total_days INTEGER,
+    enabled INTEGER NOT NULL,
+    UNIQUE (kind, place)
+);
+INSERT INTO history_markets (kind, place, daily_days, total_days, enabled)
+    VALUES (0, 10000002, 90, NULL, 1);
+CREATE TABLE price_history (
+    market INTEGER NOT NULL REFERENCES history_markets (id),
+    type_id INTEGER NOT NULL,
+    side INTEGER NOT NULL,
+    day INTEGER NOT NULL,
+    min INTEGER NOT NULL,
+    max INTEGER NOT NULL,
+    weighted_average INTEGER NOT NULL,
+    median INTEGER NOT NULL,
+    five_percent INTEGER NOT NULL,
+    volume INTEGER NOT NULL,
+    orders INTEGER NOT NULL,
+    PRIMARY KEY (market, type_id, side, day)
+) WITHOUT ROWID;
+CREATE TABLE market_history (
+    type_id INTEGER CHECK (type_id >= 0),
+    region INTEGER NOT NULL CHECK (region >= 0),
+    day INTEGER CHECK (day >= 0),
+    average INTEGER CHECK (average >= 0),
+    highest INTEGER CHECK (highest >= 0),
+    lowest INTEGER CHECK (lowest >= 0),
+    volume INTEGER CHECK (volume >= 0),
+    orders INTEGER CHECK (orders >= 0),
+    PRIMARY KEY (type_id, region, day)
+) WITHOUT ROWID;
+CREATE TABLE point_prices (
+    at INTEGER PRIMARY KEY,
+    published_at INTEGER
+);
+CREATE TABLE point_price_rows (
+    at INTEGER NOT NULL REFERENCES point_prices (at),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    side INTEGER NOT NULL CHECK (side IN (0, 1)),
+    min INTEGER NOT NULL CHECK (min >= 0),
+    max INTEGER NOT NULL CHECK (max >= 0),
+    weighted_average INTEGER NOT NULL CHECK (weighted_average >= 0),
+    median INTEGER NOT NULL CHECK (median >= 0),
+    five_percent INTEGER NOT NULL CHECK (five_percent >= 0),
+    volume INTEGER NOT NULL CHECK (volume >= 0),
+    orders INTEGER NOT NULL CHECK (orders >= 0),
+    PRIMARY KEY (at, type_id, side)
+) WITHOUT ROWID;
+CREATE TABLE point_price_gone (
+    at INTEGER NOT NULL REFERENCES point_prices (at),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    side INTEGER NOT NULL CHECK (side IN (0, 1)),
+    PRIMARY KEY (at, type_id, side)
+) WITHOUT ROWID;
+CREATE TABLE history_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    limit_bytes INTEGER,
+    auto_refresh INTEGER NOT NULL
+);
+INSERT INTO history_settings (id, limit_bytes, auto_refresh) VALUES (1, NULL, 1);
+CREATE TABLE order_books (
+    region INTEGER NOT NULL CHECK (region >= 0),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    fetched_at INTEGER NOT NULL,
+    PRIMARY KEY (region, type_id)
+) WITHOUT ROWID;
+CREATE TABLE order_book_orders (
+    region INTEGER NOT NULL CHECK (region >= 0),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    order_id INTEGER NOT NULL CHECK (order_id >= 0),
+    location_id INTEGER NOT NULL CHECK (location_id >= 0),
+    system_id INTEGER NOT NULL CHECK (system_id >= 0),
+    is_buy INTEGER NOT NULL CHECK (is_buy IN (0, 1)),
+    price INTEGER NOT NULL CHECK (price >= 0),
+    volume_remain INTEGER NOT NULL CHECK (volume_remain >= 0),
+    range TEXT NOT NULL,
+    PRIMARY KEY (region, type_id, order_id),
+    FOREIGN KEY (region, type_id) REFERENCES order_books (region, type_id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE TABLE accounts (
+    id INTEGER PRIMARY KEY,
+    name TEXT COLLATE NOCASE NOT NULL UNIQUE CHECK (length(name) > 0)
+);
+CREATE TABLE account_characters (
+    character_id INTEGER PRIMARY KEY CHECK (character_id >= 0),
+    account_id INTEGER NOT NULL REFERENCES accounts (id)
+);
+CREATE TABLE plex_counts (
+    account_id INTEGER NOT NULL REFERENCES accounts (id),
+    at INTEGER NOT NULL,
+    count INTEGER NOT NULL CHECK (count >= 0),
+    PRIMARY KEY (account_id, at)
+) WITHOUT ROWID;
+CREATE TABLE price_rule_changes (
+    target_kind INTEGER NOT NULL CHECK (target_kind BETWEEN 0 AND 2),
+    target_id INTEGER NOT NULL CHECK (target_id >= 0),
+    at INTEGER NOT NULL,
+    kind INTEGER CHECK (kind IN (0, 1)),
+    market_rule INTEGER,
+    fixed INTEGER CHECK (fixed >= 0),
+    PRIMARY KEY (target_kind, target_id, at)
+) WITHOUT ROWID;
+CREATE TABLE blueprint_fetches (
+    character_id INTEGER PRIMARY KEY,
+    fetched_at INTEGER NOT NULL
+);
+CREATE TABLE blueprints (
+    character_id INTEGER NOT NULL,
+    item_id INTEGER NOT NULL,
+    type_id INTEGER NOT NULL,
+    location_id INTEGER NOT NULL,
+    flag TEXT,
+    stack INTEGER NOT NULL CHECK (stack >= 1),
+    runs INTEGER CHECK (runs IS NULL OR (runs >= 1 AND stack = 1)),
+    me INTEGER NOT NULL CHECK (me BETWEEN 0 AND 10),
+    te INTEGER NOT NULL CHECK (te BETWEEN 0 AND 20),
+    PRIMARY KEY (character_id, item_id)
+) WITHOUT ROWID;
+CREATE TABLE blueprint_overrides (
+    blueprint_id INTEGER PRIMARY KEY,
+    me INTEGER NOT NULL CHECK (me BETWEEN 0 AND 10),
+    te INTEGER NOT NULL CHECK (te BETWEEN 0 AND 20),
+    price_paid INTEGER CHECK (price_paid IS NULL OR price_paid >= 0),
+    set_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE plan_blueprints (
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    blueprint_id INTEGER NOT NULL,
+    me INTEGER NOT NULL CHECK (me BETWEEN 0 AND 10),
+    te INTEGER NOT NULL CHECK (te BETWEEN 0 AND 20),
+    price_paid INTEGER CHECK (price_paid IS NULL OR price_paid >= 0),
+    set_at INTEGER NOT NULL,
+    PRIMARY KEY (plan_id, blueprint_id)
+) WITHOUT ROWID;
+CREATE TABLE wallet_journal_fetches (
+    character_id INTEGER PRIMARY KEY,
+    fetched_at INTEGER NOT NULL
+);
+CREATE TABLE wallet_journal (
+    character_id INTEGER NOT NULL,
+    id INTEGER NOT NULL CHECK (id >= 0),
+    at INTEGER NOT NULL,
+    ref_type TEXT NOT NULL CHECK (length(ref_type) > 0),
+    ref_id INTEGER,
+    first_party_id INTEGER,
+    second_party_id INTEGER,
+    amount INTEGER,
+    balance INTEGER,
+    reason TEXT,
+    tax INTEGER,
+    tax_receiver_id INTEGER,
+    context_id INTEGER,
+    context_id_type TEXT,
+    description TEXT NOT NULL,
+    PRIMARY KEY (character_id, id)
+) WITHOUT ROWID;
+CREATE INDEX wallet_journal_by_at ON wallet_journal (character_id, at);
+CREATE TABLE wallet_transactions_fetches (
+    character_id INTEGER PRIMARY KEY,
+    fetched_at INTEGER NOT NULL
+);
+CREATE TABLE wallet_transactions (
+    character_id INTEGER NOT NULL,
+    transaction_id INTEGER NOT NULL CHECK (transaction_id >= 0),
+    at INTEGER NOT NULL,
+    client_id INTEGER NOT NULL,
+    is_buy INTEGER NOT NULL CHECK (is_buy IN (0, 1)),
+    is_personal INTEGER NOT NULL CHECK (is_personal IN (0, 1)),
+    journal_ref_id INTEGER NOT NULL,
+    location_id INTEGER NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity >= 1),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    unit_price INTEGER NOT NULL CHECK (unit_price >= 0),
+    PRIMARY KEY (character_id, transaction_id)
+) WITHOUT ROWID;
+CREATE INDEX wallet_transactions_by_at ON wallet_transactions (character_id, at);
+CREATE TABLE asset_state (
+    character_id INTEGER NOT NULL CHECK (character_id >= 0),
+    item_id INTEGER NOT NULL CHECK (item_id >= 1),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    quantity INTEGER NOT NULL CHECK (quantity >= 0),
+    location_id INTEGER NOT NULL CHECK (location_id >= 1),
+    flag TEXT,
+    singleton INTEGER NOT NULL CHECK (singleton IN (0, 1)),
+    PRIMARY KEY (character_id, item_id)
+) WITHOUT ROWID;
+CREATE TABLE order_state (
+    character_id INTEGER NOT NULL CHECK (character_id >= 0),
+    order_id INTEGER NOT NULL CHECK (order_id >= 1),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    location_id INTEGER NOT NULL CHECK (location_id >= 1),
+    is_buy INTEGER NOT NULL CHECK (is_buy IN (0, 1)),
+    price INTEGER NOT NULL CHECK (price >= 0),
+    volume_remain INTEGER NOT NULL CHECK (volume_remain >= 0),
+    PRIMARY KEY (character_id, order_id)
+) WITHOUT ROWID;
+CREATE TABLE job_state (
+    character_id INTEGER NOT NULL CHECK (character_id >= 0),
+    job_id INTEGER NOT NULL CHECK (job_id >= 1),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    runs INTEGER NOT NULL CHECK (runs >= 0),
+    facility_id INTEGER NOT NULL CHECK (facility_id >= 1),
+    state TEXT NOT NULL,
+    cost INTEGER CHECK (cost IS NULL OR cost >= 0),
+    PRIMARY KEY (character_id, job_id)
+) WITHOUT ROWID;
+CREATE TABLE change_list (
+    seq INTEGER PRIMARY KEY,
+    character_id INTEGER NOT NULL CHECK (character_id >= 0),
+    kind INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 2),
+    entity_id INTEGER NOT NULL CHECK (entity_id >= 1),
+    at INTEGER NOT NULL CHECK (at >= 0),
+    event INTEGER NOT NULL CHECK (event BETWEEN 0 AND 2),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    quantity INTEGER NOT NULL CHECK (quantity >= 0),
+    place INTEGER NOT NULL CHECK (place >= 0),
+    price INTEGER CHECK (price IS NULL OR price >= 0),
+    state TEXT
+);
+CREATE INDEX change_list_by_character_time ON change_list (character_id, at);
+CREATE INDEX change_list_by_kind_id_time ON change_list (kind, entity_id, at);
+"#;
+
+    const STEP_TWO_LAYOUT: &str = r#"
+CREATE TABLE hubs (
+    id INTEGER PRIMARY KEY,
+    name TEXT COLLATE NOCASE NOT NULL UNIQUE CHECK (length(name) > 0),
+    from_station INTEGER NOT NULL DEFAULT 60003760,
+    to_station INTEGER NOT NULL DEFAULT 60008494,
+    buy_style INTEGER NOT NULL DEFAULT 0 CHECK (buy_style IN (0, 1)),
+    sell_style INTEGER NOT NULL DEFAULT 1 CHECK (sell_style IN (0, 1)),
+    fill_days INTEGER CHECK (fill_days BETWEEN 1 AND 365),
+    buy_structure_fee INTEGER CHECK (buy_structure_fee BETWEEN 0 AND 500000),
+    sell_structure_fee INTEGER CHECK (sell_structure_fee BETWEEN 0 AND 500000),
+    stock_days INTEGER NOT NULL DEFAULT 7,
+    max_per_item INTEGER NOT NULL DEFAULT 2000000000000,
+    min_sold_day INTEGER NOT NULL DEFAULT 5,
+    rate_mode INTEGER NOT NULL DEFAULT 0 CHECK (rate_mode IN (0, 1)),
+    price_mode INTEGER NOT NULL DEFAULT 0 CHECK (price_mode IN (0, 1)),
+    top_n INTEGER NOT NULL DEFAULT 50,
+    cargo_m3 INTEGER NOT NULL CHECK (cargo_m3 >= 0),
+    budget INTEGER CHECK (budget >= 0)
+);
+CREATE TABLE hub_stock_items (
+    hub INTEGER NOT NULL REFERENCES hubs (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    PRIMARY KEY (hub, type_id)
+) WITHOUT ROWID;
+CREATE TABLE hub_hidden (
+    hub INTEGER NOT NULL REFERENCES hubs (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    PRIMARY KEY (hub, type_id)
+) WITHOUT ROWID;
+CREATE TABLE hub_item_styles (
+    hub INTEGER NOT NULL REFERENCES hubs (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    buy_style INTEGER NOT NULL CHECK (buy_style IN (0, 1)),
+    PRIMARY KEY (hub, type_id)
+) WITHOUT ROWID;
+CREATE TABLE hub_characters (
+    hub INTEGER NOT NULL REFERENCES hubs (id) ON DELETE CASCADE,
+    character_id INTEGER NOT NULL CHECK (character_id > 0),
+    PRIMARY KEY (hub, character_id)
+) WITHOUT ROWID;
+CREATE TABLE hub_reads (
+    hub INTEGER NOT NULL REFERENCES hubs (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    at INTEGER NOT NULL,
+    listed_units INTEGER NOT NULL CHECK (listed_units >= 0),
+    seller_count INTEGER NOT NULL CHECK (seller_count >= 0),
+    your_7d_units INTEGER NOT NULL CHECK (your_7d_units >= 0),
+    region_7d_units INTEGER NOT NULL CHECK (region_7d_units >= 0),
+    PRIMARY KEY (hub, type_id, at)
+) WITHOUT ROWID;
+CREATE TABLE order_placements (
+    character_id INTEGER NOT NULL CHECK (character_id >= 0),
+    order_id INTEGER NOT NULL CHECK (order_id >= 1),
+    issued INTEGER NOT NULL,
+    location_id INTEGER NOT NULL CHECK (location_id >= 1),
+    PRIMARY KEY (character_id, order_id, issued)
+) WITHOUT ROWID;
+"#;
+
+    /// Adds one freight route and a service with this id.
+    fn add_service(conn: &Connection, service: i64) {
+        conn.execute(
+            "INSERT INTO routes (id, from_system, to_system) VALUES (1, 30000142, 30002187)",
+            [],
+        )
+        .expect("route");
+        conn.execute(
+            "INSERT INTO services (id, route_id, name, route_kind)
+             VALUES (?1, 1, 'Freight', 0)",
+            [service],
+        )
+        .expect("service");
+    }
+
+    /// Adds a trade-route setup row with these stations and service.
+    fn insert_setup(
+        conn: &Connection,
+        name: &str,
+        from_station: i64,
+        to_station: i64,
+        service: Option<i64>,
+    ) {
+        conn.execute(
+            "INSERT INTO trade_route_setups
+                (id, name, from_station, to_station, cargo_m3, budget, sell_mode,
+                    min_margin_ppm, service)
+             VALUES (100, ?1, ?2, ?3, 625000000, NULL, 1, 0, ?4)",
+            params![name, from_station, to_station, service],
+        )
+        .expect("setup");
+    }
+
+    /// A real step 2 file: the step 1 layout, the hub tables, and one hub with stock items,
+    /// hidden items, an item style override and characters.
+    fn step_two_fixture(path: &Path) {
+        let conn = raw(path);
+        conn.execute_batch(STEP_ONE_LAYOUT)
+            .expect("step one layout");
+        conn.execute_batch(STEP_TWO_LAYOUT)
+            .expect("step two layout");
+        conn.execute(
+            "INSERT INTO meta (id, layout, created_at) VALUES (1, ?1, 1000)",
+            [STEP_ONE_LAYOUT],
+        )
+        .expect("meta");
+        conn.execute(
+            "INSERT INTO hubs (id, name, from_station, to_station, buy_style, sell_style,
+                fill_days, buy_structure_fee, sell_structure_fee, stock_days, max_per_item,
+                min_sold_day, rate_mode, price_mode, top_n, cargo_m3, budget)
+             VALUES (5, 'Jita to Amarr', 60003760, 60008494, 1, 0, 14, 25000, 15000, 10,
+                1500000000000, 9, 1, 1, 10, 950000000, 5000000000000)",
+            [],
+        )
+        .expect("hub");
+        conn.execute(
+            "INSERT INTO hub_stock_items (hub, type_id) VALUES (5, 34), (5, 36)",
+            [],
+        )
+        .expect("stock items");
+        conn.execute("INSERT INTO hub_hidden (hub, type_id) VALUES (5, 35)", [])
+            .expect("hidden item");
+        conn.execute(
+            "INSERT INTO hub_item_styles (hub, type_id, buy_style) VALUES (5, 34, 1)",
+            [],
+        )
+        .expect("item style");
+        conn.execute(
+            "INSERT INTO hub_characters (hub, character_id) VALUES (5, 9001), (5, 9002)",
+            [],
+        )
+        .expect("characters");
+        conn.pragma_update(None, "application_id", 1_297_043_458)
+            .expect("mark step 2");
+    }
+
+    #[test]
+    fn a_step_two_file_upgrades_to_step_three_keeping_hubs_stock_and_characters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        step_two_fixture(&path);
+        let before = std::fs::read(&path).expect("read before");
+
+        let opened = Store::open(&path, 3_000).expect("open");
+
+        assert_eq!(opened.started_fresh, None);
+        drop(opened);
+        assert!(dir.path().join("backups/user-step-2-3000.sqlite").exists());
+        assert_eq!(
+            std::fs::read(dir.path().join("backups/user-step-2-3000.sqlite")).expect("backup"),
+            before
+        );
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_459);
+        assert_eq!(
+            hubs(&path),
+            vec![HubRow(
+                5,
+                "Jita to Amarr".to_owned(),
+                60_003_760,
+                60_008_494,
+                1,
+                0,
+                Some(14),
+                Some(25_000),
+                Some(15_000),
+                10,
+                1_500_000_000_000,
+                9,
+                1,
+                1,
+                10,
+                950_000_000,
+                Some(5_000_000_000_000),
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )]
+        );
+        assert_eq!(child_ids(&path, "hub_stock_items", "type_id", 5), [34, 36]);
+        assert_eq!(child_ids(&path, "hub_hidden", "type_id", 5), [35]);
+        assert_eq!(child_ids(&path, "hub_item_styles", "type_id", 5), [34]);
+        assert_eq!(
+            child_ids(&path, "hub_characters", "character_id", 5),
+            [9001, 9002]
+        );
+    }
+
+    #[test]
+    fn a_step_one_setup_with_a_service_gives_its_hub_the_service_and_hauling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        legacy_fixture(&path, "pinned:34,36;hidden:35");
+        {
+            let conn = raw(&path);
+            add_service(&conn, 7);
+            conn.execute(
+                "UPDATE trade_route_setups SET service = 7 WHERE name = 'Jita to Amarr'",
+                [],
+            )
+            .expect("setup service");
+        }
+
+        drop(Store::open(&path, 2_000).expect("open"));
+
+        let rows = hubs(&path);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].19, rows[0].20), (1, Some(7)));
+        assert_eq!((rows[1].19, rows[1].20), (0, None));
+    }
+
+    #[test]
+    fn a_step_two_hub_matching_a_setup_takes_its_service_and_hauling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        step_two_fixture(&path);
+        {
+            let conn = raw(&path);
+            add_service(&conn, 8);
+            insert_setup(&conn, "Jita to Amarr", 60_003_760, 60_008_494, Some(8));
+        }
+
+        drop(Store::open(&path, 3_000).expect("open"));
+
+        let rows = hubs(&path);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].19, rows[0].20), (1, Some(8)));
+    }
+
+    #[test]
+    fn a_hub_stays_unhauled_when_its_setup_has_no_service() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        step_two_fixture(&path);
+        insert_setup(&raw(&path), "Jita to Amarr", 60_003_760, 60_008_494, None);
+
+        drop(Store::open(&path, 3_000).expect("open"));
+
+        let rows = hubs(&path);
+        assert_eq!((rows[0].19, rows[0].20), (0, None));
+    }
+
+    #[test]
+    fn a_hub_stays_unhauled_when_its_setups_stations_differ_from_the_hub() {
+        for (from_station, to_station) in [(60_008_494, 60_008_494), (60_003_760, 60_003_760)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("eve.db");
+            step_two_fixture(&path);
+            {
+                let conn = raw(&path);
+                add_service(&conn, 8);
+                insert_setup(&conn, "Jita to Amarr", from_station, to_station, Some(8));
+            }
+
+            drop(Store::open(&path, 3_000).expect("open"));
+
+            let rows = hubs(&path);
+            assert_eq!(
+                (rows[0].19, rows[0].20),
+                (0, None),
+                "stations {from_station} to {to_station}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hub_stays_unhauled_when_its_setups_service_was_deleted() {
+        for foreign_keys in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("eve.db");
+            step_two_fixture(&path);
+            {
+                let conn = raw(&path);
+                conn.pragma_update(None, "foreign_keys", foreign_keys)
+                    .expect("foreign keys");
+                add_service(&conn, 8);
+                insert_setup(&conn, "Jita to Amarr", 60_003_760, 60_008_494, Some(8));
+                conn.execute("DELETE FROM services WHERE id = 8", [])
+                    .expect("delete service");
+            }
+
+            drop(Store::open(&path, 3_000).expect("open"));
+
+            let rows = hubs(&path);
+            assert_eq!(
+                (rows[0].19, rows[0].20),
+                (0, None),
+                "foreign keys {foreign_keys}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_file_stores_the_frozen_step_one_layout_text() {
+        assert_eq!(layout_of_a_new_file(), STEP_ONE_LAYOUT);
+    }
+
+    #[test]
+    fn step_one_and_step_two_files_upgrade_with_no_item_sells() {
+        for step in [1, 2] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("eve.db");
+            if step == 1 {
+                legacy_fixture(&path, "pinned:34;hidden:35");
+            } else {
+                step_two_fixture(&path);
+            }
+            assert!(!table_exists(&path, "hub_item_sells"), "step {step} before");
+
+            drop(Store::open(&path, 4_000).expect("open"));
+
+            assert!(table_exists(&path, "hub_item_sells"), "step {step} after");
+            assert_eq!(
+                scalar::<i64>(&path, "SELECT count(*) FROM hub_item_sells"),
+                0,
+                "step {step} rows"
+            );
+            assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_459);
+        }
     }
 }

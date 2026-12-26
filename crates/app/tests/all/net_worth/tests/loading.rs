@@ -49,10 +49,10 @@ pub(super) fn load_seen(
 ) -> Snapshot {
     Snapshot::Seen(Holdings {
         wallet: wallet.map(isk),
-        assets: assets.iter().copied().collect(),
+        assets: Some(assets.iter().copied().collect()),
         sell_orders: sell_orders.map(isk),
         buy_escrow: buy_escrow.map(isk),
-        jobs_output: jobs.iter().copied().collect(),
+        jobs_output: Some(jobs.iter().copied().collect()),
     })
 }
 

@@ -339,7 +339,7 @@ impl Store {
     /// The saved settings, or the defaults when none were ever saved. The default density is
     /// [`Density::Sparse`] (Roomy); a saved density, even [`Density::Normal`], wins over it.
     pub fn settings(&mut self) -> Result<Settings> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let default_price_rule = match read_setting(&tx, KEY_PRICE_RULE)? {
             None => PriceRule::SellFivePercent,
             Some(text) => {

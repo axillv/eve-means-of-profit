@@ -23,9 +23,7 @@ mod tests {
     use mop_esi::http::{Http, HttpRequest, HttpResponse, Method};
     use mop_esi::jwt::{self, Jwks};
     use mop_esi::pkce::Pkce;
-    use mop_esi::secrets::{
-        FileStore, KeychainFirst, SecretStore, Secrets, fallback_warning, open_secrets,
-    };
+    use mop_esi::secrets::{FileStore, KeychainFirst, SecretStore, Secrets, fallback_warning};
     use mop_esi::token::{AccessToken, RefreshToken};
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -765,27 +763,40 @@ mod tests {
     }
 
     #[test]
-    fn the_keychain_probe_leaves_a_usable_store_or_a_reason() {
+    fn the_login_file_keeps_each_character_apart() {
         let dir = TempDir::new().expect("temp dir");
-        let secrets = open_secrets(dir.path());
-        if let Some(reason) = &secrets.fallback {
-            assert!(!reason.is_empty());
-        }
-        // Whichever store was picked must hold a token and give it back.
-        secrets
-            .store
-            .set(OTHER, &RefreshToken::new("probe-check"))
-            .expect("set");
-        // The plain file is written only when the keychain is missing.
+        let file = FileStore::new(dir.path());
+        file.set(CHARACTER, &RefreshToken::new("R1")).expect("set");
+        file.set(OTHER, &RefreshToken::new("R2")).expect("set");
+
+        let reopened = FileStore::new(dir.path());
         assert_eq!(
-            dir.path().join("tokens.json").exists(),
-            secrets.fallback.is_some()
+            reopened
+                .get(CHARACTER)
+                .expect("get")
+                .map(|token| token.as_str().to_owned()),
+            Some("R1".to_owned())
         );
-        let read = secrets.store.get(OTHER).expect("get").expect("a token");
-        assert_eq!(read.as_str(), "probe-check");
-        secrets.store.delete(OTHER).expect("delete");
-        assert!(secrets.store.get(OTHER).expect("get").is_none());
-        // Either store leaves nothing behind once the token is deleted.
+        assert_eq!(
+            reopened
+                .get(OTHER)
+                .expect("get")
+                .map(|token| token.as_str().to_owned()),
+            Some("R2".to_owned())
+        );
+
+        reopened.delete(CHARACTER).expect("delete");
+        assert!(reopened.get(CHARACTER).expect("get").is_none());
+        assert_eq!(
+            reopened
+                .get(OTHER)
+                .expect("get")
+                .map(|token| token.as_str().to_owned()),
+            Some("R2".to_owned())
+        );
+        assert!(dir.path().join("tokens.json").exists());
+
+        reopened.delete(OTHER).expect("delete");
         assert!(!dir.path().join("tokens.json").exists());
     }
 

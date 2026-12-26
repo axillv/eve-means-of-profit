@@ -22,7 +22,7 @@ pub struct ManualPrice {
 impl Store {
     /// The prices typed for a plan, by item id.
     pub fn manual_prices(&mut self, plan: i64) -> Result<Vec<ManualPrice>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let raw = {
             let mut stmt = tx.prepare(
                 "SELECT type_id, per_unit, set_at FROM plan_manual_prices \

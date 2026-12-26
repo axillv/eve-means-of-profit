@@ -10,7 +10,7 @@ use mop_core::money::Money;
 use mop_core::plan::Plan;
 use mop_sde::Sde;
 use mop_sde::map::StarMap;
-use mop_store::PlanRecord;
+use mop_store::{PlanRecord, RouteRow, ServiceRow};
 
 use super::prices::Held;
 use super::{Edit, Offer, buy_inputs, chosen, contract_line, offers};
@@ -95,13 +95,7 @@ fn read_legs(route_id: i64, star: Option<&StarMap>, cx: &mut Shared) -> Vec<Leg>
     services
         .into_iter()
         .map(|service| {
-            let jumps = match (service.jumps_override, star) {
-                (Some(jumps), _) => Ok(Some(jumps)),
-                (None, Some(star)) => star
-                    .jumps(route.from_system, route.to_system, service.route_kind)
-                    .map_err(|error| error.to_string()),
-                (None, None) => Ok(None),
-            };
+            let jumps = service_jumps(&service, &route, star);
             Leg {
                 id: service.id,
                 name: service.name,
@@ -112,8 +106,24 @@ fn read_legs(route_id: i64, star: Option<&StarMap>, cx: &mut Shared) -> Vec<Leg>
         .collect()
 }
 
+/// The jumps a service charges for: its own count when set, else the map's jumps between the
+/// route's two systems. `Ok(None)` when there is no map, or no route between the systems.
+pub(crate) fn service_jumps(
+    service: &ServiceRow,
+    route: &RouteRow,
+    star: Option<&StarMap>,
+) -> Result<Option<u32>, String> {
+    match (service.jumps_override, star) {
+        (Some(jumps), _) => Ok(Some(jumps)),
+        (None, Some(star)) => star
+            .jumps(route.from_system, route.to_system, service.route_kind)
+            .map_err(|error| error.to_string()),
+        (None, None) => Ok(None),
+    }
+}
+
 /// The star map of the game data, read at most once a minute.
-fn star_map(ctx: &Context, now: f64, cx: &mut Shared) -> Option<Arc<StarMap>> {
+pub(crate) fn star_map(ctx: &Context, now: f64, cx: &mut Shared) -> Option<Arc<StarMap>> {
     let kept = ctx.data(|data| data.get_temp::<Map>(map_key()));
     if let Some(kept) = kept
         && now - kept.read_at < MAP_KEPT_SECS

@@ -1,0 +1,4 @@
+# Graphics cards draw letter edges slightly differently: between Linux and a Mac no measured pixel
+# differed by 2.0 or more. A changed digit differs by far more, so it still fails.
+threshold = 2.0
+max_failed_pixels = 0

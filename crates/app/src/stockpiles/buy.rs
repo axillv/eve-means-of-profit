@@ -6,14 +6,21 @@ use mop_core::freight::{FreightQuote, Packing, quote};
 use mop_core::money::Money;
 use mop_core::reserve::ShortMode;
 use mop_core::stockpile::Status;
+use mop_sde::StarMap;
 use mop_store::{RouteRow, ServiceRow};
 
 use super::{Snapshot, claimed_lines, count_text, live_price, snapshot};
 use crate::Shared;
+use crate::build::buy_list::freight;
 use crate::build::state::{report, type_name};
 use crate::status::Notice;
 use crate::table::Table;
 use crate::table::model::{Cell, Column, ColumnKind, Row};
+use crate::theme::Style;
+
+/// Shown when the jumps a freight service charges for cannot be worked out.
+const UNKNOWN_JUMPS: &str =
+    "Freight: the jumps between these two systems are not known. Set them on the service.";
 
 /// The buy window's state: which stockpile it shows, and the freight picked in it.
 #[derive(Debug, Default)]
@@ -75,8 +82,15 @@ impl State {
             .show(ui.ctx(), |ui| {
                 freight_choices(ui, &routes, &services, &mut route, &mut service);
                 table(ui, cx, &buy);
-                let delivered = delivered(&buy, &services, service, route);
-                footer(ui, cx, &buy, &delivered);
+                let star = if route.is_some() && service.is_some() {
+                    let now = ui.input(|input| input.time);
+                    freight::star_map(ui.ctx(), now, cx)
+                } else {
+                    None
+                };
+                let delivered =
+                    delivered(&buy, &routes, &services, service, route, star.as_deref());
+                footer(ui, &cx.style, &buy, &delivered);
                 copy_button(ui, &buy, cx);
             });
         self.route = route;
@@ -264,16 +278,24 @@ fn column(id: &'static str, label: &str, kind: ColumnKind, width: f32) -> Column
 
 fn delivered(
     buy: &BuyList,
+    routes: &[RouteRow],
     services: &[ServiceRow],
     service: Option<i64>,
     route: Option<i64>,
+    star: Option<&StarMap>,
 ) -> Result<Option<mop_core::buylist::Delivered>, String> {
     let quote = match (route, service) {
-        (Some(_), Some(service)) => services
+        (Some(route_id), Some(service)) => services
             .iter()
             .find(|candidate| candidate.id == service)
             .map(|service| {
-                let jumps = service.jumps_override.unwrap_or(0);
+                let route_row = routes
+                    .iter()
+                    .find(|candidate| candidate.id == route_id)
+                    .ok_or_else(|| UNKNOWN_JUMPS.to_owned())?;
+                let jumps = freight::service_jumps(service, route_row, star)
+                    .map_err(|error| format!("Freight: {error}"))?
+                    .ok_or_else(|| UNKNOWN_JUMPS.to_owned())?;
                 let cargo = buy.cargo();
                 quote(&service.card, jumps, &cargo, Packing::TopUp)
                     .map_err(|error| format!("Freight: {error}"))
@@ -295,7 +317,7 @@ fn delivered(
 
 fn footer(
     ui: &mut Ui,
-    cx: &Shared,
+    style: &Style,
     buy: &BuyList,
     delivered: &Result<Option<mop_core::buylist::Delivered>, String>,
 ) {
@@ -314,14 +336,14 @@ fn footer(
                     delivered.total.format_isk()
                 ));
                 if delivered.incomplete {
-                    ui.colored_label(cx.style.stale, " incomplete");
+                    ui.colored_label(style.stale, " incomplete");
                 }
             }
             Ok(None) => {
                 ui.label(" · no freight service picked");
             }
             Err(error) => {
-                ui.colored_label(cx.style.neg, error.as_str());
+                ui.colored_label(style.neg, error.as_str());
             }
         }
     });
@@ -343,7 +365,107 @@ fn copy_button(ui: &mut Ui, buy: &BuyList, cx: &mut Shared) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use egui::{Color32, Shape, vec2};
+    use egui_kittest::Harness;
+    use mop_core::freight::RateCard;
+    use mop_core::volume::Volume;
+    use mop_sde::RouteKind;
+    use tempfile::TempDir;
+
     use super::*;
+
+    fn isk(text: &str) -> Money {
+        Money::parse_isk(text).expect("a price")
+    }
+
+    fn fixture_star() -> StarMap {
+        let dir = TempDir::new().expect("a temp folder");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../sde/tests/fixtures/sde-3607705");
+        let db = dir.path().join("sde.sqlite");
+        mop_sde::import(&source, &db).expect("the fixture imports");
+        mop_sde::Sde::open(&db)
+            .expect("the fixture opens")
+            .star_map()
+            .expect("the map reads")
+    }
+
+    fn cargo_list() -> BuyList {
+        buy_list(vec![BuyInput {
+            type_id: 34,
+            name: "Tritanium".to_owned(),
+            needed: 10,
+            from_stock: 0,
+            to_buy: 10,
+            unit_volume: Some(Volume::parse_decimal("1.00").expect("a volume")),
+            price: LinePrice::Priced {
+                total: isk("1,000.00"),
+                per_unit: isk("100.00"),
+                priced_at: 0,
+            },
+        }])
+        .expect("the list adds up")
+    }
+
+    fn route(from_system: u32, to_system: u32) -> RouteRow {
+        RouteRow {
+            id: 1,
+            from_system,
+            to_system,
+        }
+    }
+
+    fn service(route_id: i64, route_kind: RouteKind, jumps_override: Option<u32>) -> ServiceRow {
+        ServiceRow {
+            id: 7,
+            route_id,
+            name: "Freight".to_owned(),
+            card: RateCard {
+                per_jump: Some(isk("1,000,000.00")),
+                ..RateCard::default()
+            },
+            route_kind,
+            jumps_override,
+        }
+    }
+
+    fn drawn_text(harness: &Harness<'static>) -> Vec<(String, Color32)> {
+        fn collect(shape: &Shape, out: &mut Vec<(String, Color32)>) {
+            match shape {
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, out);
+                    }
+                }
+                Shape::Text(text) => {
+                    let color = text
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map_or(text.fallback_color, |section| section.format.color);
+                    out.push((text.galley.text().to_owned(), color));
+                }
+                Shape::Noop
+                | Shape::Circle(_)
+                | Shape::Ellipse(_)
+                | Shape::LineSegment { .. }
+                | Shape::Path(_)
+                | Shape::Rect(_)
+                | Shape::Mesh(_)
+                | Shape::QuadraticBezier(_)
+                | Shape::CubicBezier(_)
+                | Shape::Callback(_) => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &harness.output().shapes {
+            collect(&clipped.shape, &mut out);
+        }
+        out
+    }
 
     #[test]
     fn a_missing_price_is_a_dash() {
@@ -366,5 +488,130 @@ mod tests {
             to_system: 30_000_144,
         };
         assert_eq!(route_name(&route), "30000142 → 30000144");
+    }
+
+    #[test]
+    fn freight_charges_for_the_route_jumps_when_there_is_no_override() {
+        let star = fixture_star();
+        let route = route(30_000_119, 30_000_130);
+        let service = service(route.id, RouteKind::Shortest, None);
+        let buy = cargo_list();
+        let delivered = delivered(
+            &buy,
+            std::slice::from_ref(&route),
+            std::slice::from_ref(&service),
+            Some(service.id),
+            Some(route.id),
+            Some(&star),
+        )
+        .expect("the freight is priced")
+        .expect("a freight service is picked");
+        let cargo = buy.cargo();
+        let five = quote(&service.card, 5, &cargo, Packing::TopUp).expect("a quote");
+        let zero = quote(&service.card, 0, &cargo, Packing::TopUp).expect("a quote");
+        assert_eq!(delivered.freight, five.total);
+        assert_eq!(delivered.freight, isk("5,000,000.00"));
+        assert_eq!(zero.total, isk("0.00"));
+        assert_ne!(delivered.freight, zero.total);
+    }
+
+    #[test]
+    fn a_jump_override_is_used_and_zero_stays_zero() {
+        let star = fixture_star();
+        let route = route(30_000_119, 30_000_130);
+        let buy = cargo_list();
+        let three = service(route.id, RouteKind::Shortest, Some(3));
+        let priced = delivered(
+            &buy,
+            std::slice::from_ref(&route),
+            std::slice::from_ref(&three),
+            Some(three.id),
+            Some(route.id),
+            Some(&star),
+        )
+        .expect("the freight is priced")
+        .expect("a freight service is picked");
+        assert_eq!(priced.freight, isk("3,000,000.00"));
+
+        let zero = service(route.id, RouteKind::Shortest, Some(0));
+        let priced = delivered(
+            &buy,
+            std::slice::from_ref(&route),
+            std::slice::from_ref(&zero),
+            Some(zero.id),
+            Some(route.id),
+            Some(&star),
+        )
+        .expect("the freight is priced")
+        .expect("a freight service is picked");
+        assert_eq!(priced.freight, isk("0.00"));
+    }
+
+    #[test]
+    fn unknown_jumps_show_the_message_and_no_delivered_total() {
+        let star = fixture_star();
+        let route = route(30_000_119, 30_000_162);
+        let service = service(route.id, RouteKind::HighSecOnly, None);
+        let buy = cargo_list();
+        let error = delivered(
+            &buy,
+            std::slice::from_ref(&route),
+            std::slice::from_ref(&service),
+            Some(service.id),
+            Some(route.id),
+            Some(&star),
+        )
+        .expect_err("the jumps are not known");
+        assert_eq!(
+            error,
+            "Freight: the jumps between these two systems are not known. Set them on the service."
+        );
+        assert_eq!(
+            delivered(
+                &buy,
+                std::slice::from_ref(&route),
+                std::slice::from_ref(&service),
+                Some(service.id),
+                Some(route.id),
+                None,
+            ),
+            Err(error.clone())
+        );
+
+        let style = Style::eve_dense();
+        let shown = error.clone();
+        let mut harness = Harness::builder()
+            .with_size(vec2(800.0, 120.0))
+            .build_ui(move |ui| {
+                style.apply(ui.ctx());
+                footer(ui, &style, &buy, &Err(shown.clone()));
+            });
+        harness.run_steps(2);
+        let texts = drawn_text(&harness);
+        assert!(
+            texts
+                .iter()
+                .any(|(text, color)| text.as_str() == error && *color == style.neg),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|(text, _)| text.contains("delivered")));
+    }
+
+    #[test]
+    fn a_map_error_shows_the_map_message() {
+        let star = fixture_star();
+        let route = route(30_000_119, 30_009_999);
+        let service = service(route.id, RouteKind::Shortest, None);
+        let buy = cargo_list();
+        let error = delivered(
+            &buy,
+            std::slice::from_ref(&route),
+            std::slice::from_ref(&service),
+            Some(service.id),
+            Some(route.id),
+            Some(&star),
+        )
+        .expect_err("the system is not in the map");
+        assert_eq!(error, "Freight: system 30009999 is not in the map");
     }
 }

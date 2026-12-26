@@ -287,7 +287,7 @@ fn with_another_page_open_no_timer_request_runs() {
     }
     // Only the start download asked, whatever page is open.
     assert_eq!(world.requests(), 1);
-    click(&mut harness, "Build");
+    harness.state_mut().show_page(Page::Build);
     harness.run();
     assert_eq!(world.requests(), 1);
     assert!(!shown(&harness, "Next refresh in 15m"));

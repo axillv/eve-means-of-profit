@@ -70,6 +70,7 @@ struct MoneyColumn {
     id: &'static str,
     label: String,
     parts: Vec<Part>,
+    own: bool,
 }
 
 /// The By character table of the latest point.
@@ -102,13 +103,31 @@ pub fn by_character(
     let mut rows = Vec::with_capacity(last.members.len());
     let mut stale = BTreeMap::new();
     let mut sums = vec![Money::ZERO; money.len()];
+    let mut incomplete = vec![false; money.len()];
     for (index, (key, member)) in last.members.iter().enumerate() {
         let mut cells = Vec::with_capacity(columns.len());
         cells.push(Cell::text(character_name(key, login)));
-        for (section, sum) in money.iter().zip(sums.iter_mut()) {
+        for ((section, sum), incomplete) in
+            money.iter().zip(sums.iter_mut()).zip(incomplete.iter_mut())
+        {
             let amount = member_amount(member, &section.parts)?;
             *sum = sum.checked_add(amount).ok_or(TableError::Overflow)?;
-            cells.push(Cell::money(amount));
+            let unknown = section
+                .parts
+                .iter()
+                .any(|part| member.unknown.contains(part));
+            if unknown {
+                *incomplete = true;
+            }
+            if section.own && unknown {
+                cells.push(Cell::missing());
+            } else {
+                let mut cell = Cell::money(amount);
+                if unknown {
+                    cell.note = Some("incomplete".to_owned());
+                }
+                cells.push(cell);
+            }
         }
         let age = now.saturating_sub(member.record_at);
         if age > STALE_AFTER {
@@ -125,7 +144,13 @@ pub fn by_character(
 
     let mut footer = Vec::with_capacity(money.len() + 1);
     footer.push(Cell::text("Total"));
-    footer.extend(sums.into_iter().map(Cell::money));
+    for (sum, unknown) in sums.into_iter().zip(incomplete) {
+        let mut cell = Cell::money(sum);
+        if unknown {
+            cell.note = Some("incomplete".to_owned());
+        }
+        footer.push(cell);
+    }
     Ok(Built {
         columns,
         rows,
@@ -174,14 +199,19 @@ pub fn right_now(last: &ValuedPoint, choices: &Choices, now: i64) -> Result<Buil
         if !choices.shown.contains(&part) {
             continue;
         }
+        let unknown = last
+            .value
+            .unknown
+            .get(&part)
+            .is_some_and(|keys| !keys.is_empty());
         let value = last.value.by_part.get(&part).copied().unwrap_or_default();
-        if value == Money::ZERO {
+        if value == Money::ZERO && !unknown {
             continue;
         }
         let share = share(value, last.total)?;
         let cells = vec![
             Cell::text(Layer::Part(part).label()),
-            Cell::money(value),
+            right_now_value(value, unknown),
             Cell::int(i128::from(share), percent_text(share, false)),
             Cell::text(basis(part, last, choices)),
             age_cell(oldest),
@@ -207,17 +237,46 @@ pub fn right_now(last: &ValuedPoint, choices: &Choices, now: i64) -> Result<Buil
             cells,
         });
     }
-    let footer = vec![
-        Cell::text("Total"),
-        Cell::money(last.total),
-        Cell::int(10_000, percent_text(10_000, false)),
-    ];
+    let footer = right_now_footer(last, choices);
     Ok(Built {
         columns,
         rows,
         footer,
         stale: BTreeMap::new(),
     })
+}
+
+/// The Right now table's Value cell: a dash for a zero value, with the incomplete note when the
+/// part's amount is not known.
+fn right_now_value(value: Money, unknown: bool) -> Cell {
+    let mut cell = if value == Money::ZERO {
+        Cell::missing()
+    } else {
+        Cell::money(value)
+    };
+    if unknown {
+        cell.note = Some("incomplete".to_owned());
+    }
+    cell
+}
+
+/// The Right now table's footer: the total and its share, marked incomplete when any shown part
+/// is unknown.
+fn right_now_footer(last: &ValuedPoint, choices: &Choices) -> Vec<Cell> {
+    let any_unknown = last
+        .value
+        .unknown
+        .keys()
+        .any(|part| choices.shown.contains(part));
+    let mut total = Cell::money(last.total);
+    if any_unknown {
+        total.note = Some("incomplete".to_owned());
+    }
+    vec![
+        Cell::text("Total"),
+        total,
+        Cell::int(10_000, percent_text(10_000, false)),
+    ]
 }
 
 /// The money columns of the By character table, in part order: the shown parts with their own
@@ -230,6 +289,7 @@ fn money_columns(choices: &Choices) -> Vec<MoneyColumn> {
             id: part_id(part),
             label: Layer::Part(part).label().to_owned(),
             parts: vec![part],
+            own: true,
         })
         .collect();
     let other: Vec<Part> = OTHER_PARTS
@@ -241,6 +301,7 @@ fn money_columns(choices: &Choices) -> Vec<MoneyColumn> {
             id: "other",
             label: "Other".to_owned(),
             parts: other,
+            own: false,
         });
     }
     columns.push(MoneyColumn {
@@ -250,6 +311,7 @@ fn money_columns(choices: &Choices) -> Vec<MoneyColumn> {
             .into_iter()
             .filter(|part| choices.shown.contains(part))
             .collect(),
+        own: false,
     });
     columns
 }
@@ -424,6 +486,8 @@ fn notice(cx: &mut Shared, error: TableError) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use mop_core::net_worth::{CharacterKey, PointValue};
 
@@ -448,6 +512,7 @@ mod tests {
                 .collect(),
             record_at: AT,
             imported,
+            unknown: BTreeSet::new(),
         }
     }
 
@@ -475,6 +540,7 @@ mod tests {
                 by_part,
                 by_character: BTreeMap::new(),
                 total: Money::ZERO,
+                unknown: BTreeMap::new(),
                 unpriced: BTreeMap::new(),
                 stale: Vec::new(),
             },
@@ -669,6 +735,7 @@ mod tests {
                 .collect(),
             record_at: AT,
             imported: false,
+            unknown: BTreeSet::new(),
         };
         let members = BTreeMap::from([
             (CharacterKey::Name("ONE".to_owned()), huge.clone()),
@@ -689,5 +756,71 @@ mod tests {
         let last = point(BTreeMap::from([(key, old)]), "0.00", "1.00");
         let table = by_character(&last, &Choices::default(), NOW, &[]).expect("the table builds");
         assert_eq!(table.stale.get(&0), Some(&90_000));
+    }
+
+    #[test]
+    fn an_unknown_wallet_in_one_character_shows_a_dash_and_marks_the_total_incomplete() {
+        let first = CharacterKey::Name("FIRST".to_owned());
+        let second = CharacterKey::Name("SECOND".to_owned());
+        let known = member(&[(Part::Wallet, "100.00"), (Part::Assets, "9.00")], false);
+        let mut missing_wallet = member(&[(Part::Wallet, "0.00"), (Part::Assets, "4.00")], false);
+        missing_wallet.unknown.insert(Part::Wallet);
+        let last = point(
+            BTreeMap::from([(first, known), (second, missing_wallet)]),
+            "0.00",
+            "113.00",
+        );
+        let table = by_character(&last, &Choices::default(), NOW, &[]).expect("the table builds");
+        let second_row = table
+            .rows
+            .iter()
+            .find(|row| row.cells[0].text == "SECOND")
+            .expect("the second character's row");
+        assert_eq!(second_row.cells[1], Cell::missing());
+        assert_eq!(second_row.cells[7].text, "4.00");
+        assert_eq!(second_row.cells[7].note.as_deref(), Some("incomplete"));
+        assert_eq!(table.footer[1].text, "100.00");
+        assert_eq!(table.footer[1].note.as_deref(), Some("incomplete"));
+        assert_eq!(table.footer[2].text, "13.00");
+        assert_eq!(table.footer[2].note, None);
+        assert_eq!(table.footer[7].text, "113.00");
+        assert_eq!(table.footer[7].note.as_deref(), Some("incomplete"));
+
+        let known =
+            by_character(&the_member(), &Choices::default(), NOW, &[]).expect("the table builds");
+        let notes: Vec<Option<&str>> = known
+            .rows
+            .iter()
+            .flat_map(|row| row.cells.iter())
+            .chain(known.footer.iter())
+            .map(|cell| cell.note.as_deref())
+            .collect();
+        assert!(notes.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn right_now_draws_a_zero_unknown_part_as_a_dash_and_marks_the_footer_incomplete() {
+        let key = CharacterKey::Name("TEST-NAME".to_owned());
+        let mut last = point(
+            BTreeMap::from([(
+                key.clone(),
+                member(&[(Part::Wallet, "10.00"), (Part::BuyEscrow, "0.00")], false),
+            )]),
+            "0.00",
+            "10.00",
+        );
+        last.value
+            .unknown
+            .insert(Part::BuyEscrow, BTreeSet::from([key]));
+        let table = right_now(&last, &Choices::default(), NOW).expect("the table builds");
+        let row = table
+            .rows
+            .iter()
+            .find(|row| row.cells[0].text == "Buy escrow")
+            .expect("the Buy escrow row");
+        assert_eq!(row.cells[1].text, "—");
+        assert_eq!(row.cells[1].note.as_deref(), Some("incomplete"));
+        assert_eq!(table.footer[1].text, "10.00");
+        assert_eq!(table.footer[1].note.as_deref(), Some("incomplete"));
     }
 }

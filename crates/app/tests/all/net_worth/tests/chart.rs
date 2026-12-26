@@ -22,10 +22,10 @@ fn add_thirty_days(store: &mut Store) {
                 NOW - k * 86_400,
                 Snapshot::Seen(Holdings {
                     wallet: Some(wallet),
-                    assets: BTreeMap::from([(LOAD_PAU, 160)]),
+                    assets: Some(BTreeMap::from([(LOAD_PAU, 160)])),
                     sell_orders: None,
                     buy_escrow: None,
-                    jobs_output: BTreeMap::new(),
+                    jobs_output: Some(BTreeMap::new()),
                 }),
             ))
             .expect("a day's record is written");
@@ -285,10 +285,10 @@ fn a_lone_point_draws_a_chart_and_an_empty_range_draws_none() {
                 NOW,
                 Snapshot::Seen(Holdings {
                     wallet: Some(isk("2,450,000.00")),
-                    assets: BTreeMap::from([(LOAD_PAU, 160)]),
+                    assets: Some(BTreeMap::from([(LOAD_PAU, 160)])),
                     sell_orders: None,
                     buy_escrow: None,
-                    jobs_output: BTreeMap::new(),
+                    jobs_output: Some(BTreeMap::new()),
                 }),
             ))
             .expect("the only record is written");

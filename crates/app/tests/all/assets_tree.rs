@@ -14,9 +14,9 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use crate::ui::{click, find, hover, shown, snapshot, top, until};
+    use crate::ui::{click, find, hover, shown, snapshot, top, until, wait_for_worker};
     use egui::{Event, Key, Modifiers, PointerButton, pos2, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
@@ -339,13 +339,16 @@ mod tests {
             .expect("the price rule saved");
     }
 
-    /// Asks the market for the file and waits until the fake's file is held.
+    /// Asks the market for the file and waits until the fake's file is held. On giving up, the
+    /// panic says what the refresh was doing: queued or running, stopped with the worker, or
+    /// failed with its answer, and how long the wait lasted.
     fn fetch_market(harness: &mut Harness<'static, App>) {
         {
             let shared = harness.state_mut().shared_mut();
             let market = Arc::clone(&shared.market);
             market.refresh(&shared.worker, NOW, true);
         }
+        let waited = Instant::now();
         for _ in 0..500 {
             harness.run();
             if harness.state_mut().shared_mut().market.held().published_at == Some(PUBLISHED_AT) {
@@ -353,7 +356,15 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        panic!("the market file did not arrive");
+        let market = Arc::clone(&harness.state_mut().shared_mut().market);
+        panic!(
+            "the market file did not arrive: waited {:.1} s, running {}, stopped {}, \
+             last failure {:?}",
+            waited.elapsed().as_secs_f32(),
+            market.running(),
+            market.stopped(),
+            market.last_failure()
+        );
     }
 
     /// Opens the app on the Assets page with the login and jEve data the tests above describe.
@@ -381,7 +392,14 @@ mod tests {
         let mut harness = Harness::builder()
             .with_size(vec2(1280.0, 800.0))
             .with_max_steps(crate::SETTLE_STEPS)
-            .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
+            .build_eframe(move |cc| {
+                let mut app = App::new(&cc.egui_ctx, config).expect("the app starts");
+                // Waits for the start-up reads before the first frame, so the first frame records
+                // the net worth baseline and queues no price-copy job on the worker ahead of the
+                // market download below.
+                wait_for_worker(app.shared_mut());
+                app
+            });
         crate::ui::no_images(&mut harness);
         harness.state_mut().shared_mut().market = Arc::new(Prices::new(Box::new(forge)));
         until(&mut harness, "the saved data", |h| {

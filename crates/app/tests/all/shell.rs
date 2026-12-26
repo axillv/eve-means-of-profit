@@ -199,7 +199,13 @@ impl Folders {
     /// A folder with the same name every run, for the screenshots: the data folder shows in the
     /// settings page, so a random name would change the picture.
     fn fixed() -> Self {
-        let root = std::env::temp_dir().join("eve-means-of-profit-shell-snapshots");
+        // The reference pictures show `/tmp/...`; unix uses `/tmp` itself, other systems their temp folder.
+        let base = if cfg!(unix) {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base.join("eve-means-of-profit-shell-snapshots");
         drop(fs::remove_dir_all(&root));
         Self {
             _dir: None,

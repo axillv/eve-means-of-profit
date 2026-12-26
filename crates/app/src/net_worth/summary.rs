@@ -168,6 +168,7 @@ mod tests {
                 by_part: BTreeMap::new(),
                 by_character: BTreeMap::new(),
                 total: Money::ZERO,
+                unknown: BTreeMap::new(),
                 unpriced: BTreeMap::new(),
                 stale: Vec::new(),
             },

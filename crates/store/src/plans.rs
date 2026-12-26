@@ -447,7 +447,7 @@ impl Store {
     /// plan, its `product` and `quantity` columns stand in as one product. An unknown plan is
     /// `NotFound`.
     pub fn plan_products(&mut self, id: i64) -> Result<Vec<PlanProduct>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let columns: Option<(i64, i64)> = tx
             .query_row(
                 "SELECT product, quantity FROM plans WHERE id = ?1",
@@ -510,7 +510,7 @@ impl Store {
     }
 
     pub fn plan(&mut self, id: i64) -> Result<Option<PlanRecord>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let plan = read_plan(&tx, id)?;
         tx.commit()?;
         Ok(plan)
@@ -518,7 +518,7 @@ impl Store {
 
     /// All plans, in list order: by position, then id.
     pub fn plans(&mut self) -> Result<Vec<PlanSummary>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let raw = {
             let mut stmt = tx.prepare(
                 "SELECT id, name, product, quantity, updated_at, stage, stage_override \
@@ -625,7 +625,7 @@ impl Store {
     }
 
     pub fn plan_sell_mode(&mut self, id: i64) -> Result<SellMode> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let code: i64 = tx
             .query_row(
                 "SELECT sell_mode FROM plans WHERE id = ?1",

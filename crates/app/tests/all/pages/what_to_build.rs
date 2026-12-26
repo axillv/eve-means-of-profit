@@ -30,8 +30,8 @@ fn what_to_build_offers_a_character_when_empty() {
     harness.state_mut().show_page(Page::WhatToBuild);
     harness.run();
     assert!(shown(&harness, Page::WhatToBuild.title()));
-    // The snapshot expects the pointer resting on the rail entry, not on the button just clicked.
-    harness.get_by_label(Page::WhatToBuild.label()).click();
+    // The snapshot expects the pointer away from the button just clicked.
+    harness.remove_cursor();
     harness.set_size(vec2(1280.0, 800.0));
     harness.run();
     harness.snapshot("what-to-build-empty");

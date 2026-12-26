@@ -78,16 +78,13 @@ fn counts() -> BTreeMap<String, usize> {
 
 // Each page rebuild lowers its own entry to zero and removes it. Never raise a number.
 const ALLOWED: &[(&str, usize)] = &[
-    ("app.rs", 4),
+    ("app.rs", 1),
     ("card_page.rs", 1),
     ("characters/list.rs", 1),
     ("characters/permissions.rs", 1),
     ("dock.rs", 1),
     ("first_run.rs", 4),
     ("jobs.rs", 1),
-    ("markets.rs", 7),
-    ("markets/menu.rs", 16),
-    ("markets/receipt.rs", 13),
     ("net_worth/plot.rs", 2),
     ("net_worth/today.rs", 1),
     ("rail.rs", 1),

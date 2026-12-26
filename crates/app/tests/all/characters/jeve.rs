@@ -274,7 +274,9 @@ fn this_build_has_an_eve_login_and_the_page_knows_it_without_a_hook() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open_with(&env, &eve, false);
-    frames(&mut harness);
+    until(&mut harness, "the login buttons", |h| {
+        !disabled(h, "Add character") && !disabled(h, "Log in again")
+    });
     assert!(!disabled(&harness, "Add character"));
     assert!(!disabled(&harness, "Log in again"));
     harness.get_by_label("Add character").hover();

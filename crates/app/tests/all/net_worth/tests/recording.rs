@@ -44,10 +44,10 @@ fn a_wallet_alone_records_only_the_wallet() {
     match &records[0].snapshot {
         Snapshot::Seen(holdings) => {
             assert_eq!(holdings.wallet, Some(Money::from_ten_thousandths(50_000)));
-            assert!(holdings.assets.is_empty());
+            assert_eq!(holdings.assets, None);
             assert_eq!(holdings.sell_orders, None);
             assert_eq!(holdings.buy_escrow, None);
-            assert!(holdings.jobs_output.is_empty());
+            assert_eq!(holdings.jobs_output, None);
         }
         Snapshot::Imported(_) | Snapshot::Removed => {
             panic!("expected a seen record")
@@ -91,7 +91,7 @@ fn a_job_of_another_activity_than_its_recipe_adds_nothing_and_is_an_error() {
         .expect("records read");
     assert_eq!(records.len(), 1);
     match &records[0].snapshot {
-        Snapshot::Seen(holdings) => assert!(holdings.jobs_output.is_empty()),
+        Snapshot::Seen(holdings) => assert_eq!(holdings.jobs_output, Some(BTreeMap::new())),
         Snapshot::Imported(_) | Snapshot::Removed => {
             panic!("expected a seen record")
         }
@@ -122,7 +122,7 @@ fn a_job_without_a_recipe_adds_nothing_and_the_rest_of_the_record_is_kept() {
     match &records[0].snapshot {
         Snapshot::Seen(holdings) => {
             assert_eq!(holdings.wallet, Some(Money::from_ten_thousandths(50_000)));
-            assert_eq!(holdings.jobs_output, BTreeMap::from([(PAU, 10)]));
+            assert_eq!(holdings.jobs_output, Some(BTreeMap::from([(PAU, 10)])));
         }
         Snapshot::Imported(_) | Snapshot::Removed => {
             panic!("expected a seen record")
@@ -279,7 +279,10 @@ fn assets_count_units_by_type() {
         .expect("records read");
     match &records[0].snapshot {
         Snapshot::Seen(holdings) => {
-            assert_eq!(holdings.assets.get(&PAU), Some(&160));
+            assert_eq!(
+                holdings.assets.as_ref().and_then(|assets| assets.get(&PAU)),
+                Some(&160)
+            );
         }
         Snapshot::Imported(_) | Snapshot::Removed => {
             panic!("expected a seen record")
@@ -308,7 +311,7 @@ fn a_refresh_records_the_scenario_and_copies_the_prices_of_pau() {
                 holdings.wallet,
                 Some(Money::from_ten_thousandths(12_345_678_900))
             );
-            assert_eq!(holdings.assets, BTreeMap::from([(PAU, 160)]));
+            assert_eq!(holdings.assets, Some(BTreeMap::from([(PAU, 160)])));
             assert_eq!(
                 holdings.sell_orders,
                 Some(Money::from_ten_thousandths(61_200_000_000))
@@ -317,7 +320,7 @@ fn a_refresh_records_the_scenario_and_copies_the_prices_of_pau() {
                 holdings.buy_escrow,
                 Some(Money::from_ten_thousandths(5_501_000_000))
             );
-            assert_eq!(holdings.jobs_output, BTreeMap::from([(PAU, 10)]));
+            assert_eq!(holdings.jobs_output, Some(BTreeMap::from([(PAU, 10)])));
         }
         Snapshot::Imported(_) | Snapshot::Removed => panic!("expected a seen record"),
     }
@@ -353,10 +356,10 @@ fn a_carried_alt_keeps_its_tritanium_price_in_the_copy() {
         at: NOW - 90_000,
         snapshot: Snapshot::Seen(Holdings {
             wallet: None,
-            assets: BTreeMap::from([(TRITANIUM, 1_000)]),
+            assets: Some(BTreeMap::from([(TRITANIUM, 1_000)])),
             sell_orders: None,
             buy_escrow: None,
-            jobs_output: BTreeMap::new(),
+            jobs_output: Some(BTreeMap::new()),
         }),
     };
     store_of(&dir.path().join("data"))
@@ -595,4 +598,71 @@ fn without_a_download_a_failed_plex_fetch_saves_no_copy_and_says_so() {
     assert_eq!(plex.asked(), vec![PLEX_URL.to_owned()]);
     assert_eq!(stored_records(&dir), 1);
     assert!(copies(&dir).is_empty());
+}
+
+#[test]
+fn wallet_only_data_shows_assets_and_jobs_as_incomplete_dashes() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    harness
+        .state_mut()
+        .shared_mut()
+        .session
+        .replace(main_with_wallet(Money::from_ten_thousandths(50_000)));
+    harness.run();
+    let records = store_of(&dir.path().join("data"))
+        .records(0, NOW)
+        .expect("records read");
+    match &records[0].snapshot {
+        Snapshot::Seen(holdings) => {
+            assert_eq!(holdings.assets, None);
+            assert_eq!(holdings.jobs_output, None);
+        }
+        Snapshot::Imported(_) | Snapshot::Removed => {
+            panic!("expected a seen record")
+        }
+    }
+    open_net_worth(&mut harness);
+    harness.run();
+    assert!(on_row(&harness, "Assets", &["— · incomplete"]));
+    assert!(on_row(&harness, "Industry jobs", &["— · incomplete"]));
+}
+
+#[test]
+fn fetched_empty_assets_and_jobs_are_known_zero_with_no_incomplete_note() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    let mut data = main_with_wallet(Money::from_ten_thousandths(50_000));
+    data.assets = Some(fetched(OwnedAssets {
+        assets: CharacterAssets {
+            character_id: i64::try_from(MAIN).expect("an id that fits"),
+            updated: Some(990_000),
+            assets: Vec::new(),
+        },
+        names: Default::default(),
+    }));
+    data.orders = Some(fetched(Vec::new()));
+    data.jobs = Some(fetched(Vec::new()));
+    harness.state_mut().shared_mut().session.replace(data);
+    harness.run();
+    let records = store_of(&dir.path().join("data"))
+        .records(0, NOW)
+        .expect("records read");
+    match &records[0].snapshot {
+        Snapshot::Seen(holdings) => {
+            assert_eq!(holdings.assets, Some(BTreeMap::new()));
+            assert_eq!(holdings.jobs_output, Some(BTreeMap::new()));
+        }
+        Snapshot::Imported(_) | Snapshot::Removed => {
+            panic!("expected a seen record")
+        }
+    }
+    open_net_worth(&mut harness);
+    harness.run();
+    assert!(
+        harness
+            .query_all_by_label_contains("incomplete")
+            .next()
+            .is_none()
+    );
 }

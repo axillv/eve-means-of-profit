@@ -7,13 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mop_core::industry::TypeId;
 use mop_core::stock::CharacterId;
 use mop_esi::auth::{Auth, CLIENT_ID, LoginStart, SCOPES};
 use mop_esi::callback;
 use mop_esi::character_data::{self, CharacterData, Kind, Refreshed};
 use mop_esi::characters::Character;
 use mop_esi::error::EsiError;
-use mop_esi::http::UreqHttp;
+use mop_esi::http::{Http, UreqHttp, encode};
 use mop_esi::industry::{self, IndustryData, IndustryKind};
 use mop_esi::layer::Layer;
 use mop_esi::places::{self, NamingReport, StructureNames};
@@ -22,9 +23,12 @@ use mop_esi::secrets::{fallback_warning, open_secrets};
 use mop_esi::skills::{self, CharacterSkills, NpcStanding};
 use mop_esi::wallet::{self, JournalEntry, WalletTransaction};
 use mop_jeve::profiles_dir;
+use serde_json::json;
 
 /// How long the browser has to answer a login.
 const LOGIN_WAIT: Duration = Duration::from_secs(300);
+/// The ESI route that opens the market details window for an item.
+const MARKET_DETAILS_PATH: &str = "/ui/openwindow/marketdetails/";
 /// The text the login button shows when this build has no EVE client id.
 pub(crate) const NO_CLIENT_ID: &str = "This build has no EVE login yet.";
 
@@ -57,6 +61,15 @@ impl PendingLogin {
     pub fn wait(self, cancel: &AtomicBool) -> Result<String, EsiError> {
         (self.wait)(cancel)
     }
+}
+
+/// A player structure's name, solar system and type as EVE reports them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructureInfo {
+    pub name: String,
+    pub system_id: u32,
+    /// EVE may leave the type out.
+    pub type_id: Option<TypeId>,
 }
 
 /// What the app needs from EVE and from the files next to it. The worker runs the calls that touch
@@ -92,6 +105,48 @@ pub trait EveAccess: Send {
         now: i64,
     ) -> Result<Refreshed, EsiError> {
         Ok(Refreshed::NotYet { until: now })
+    }
+    /// Asks EVE to open the market details window for `type_id` as `character_id`. The default
+    /// holds no login, so no character can be asked.
+    fn open_market(
+        &mut self,
+        character_id: u64,
+        _type_id: TypeId,
+        _now: i64,
+    ) -> Result<(), EsiError> {
+        Err(EsiError::UnknownCharacter(character_id))
+    }
+    /// Finds the player structures whose names match `text` as `character_id`. The default holds
+    /// no login, so no character can be searched.
+    fn search_structures(
+        &mut self,
+        character_id: u64,
+        _text: &str,
+        _now: i64,
+    ) -> Result<Vec<i64>, EsiError> {
+        Err(EsiError::UnknownCharacter(character_id))
+    }
+    /// Reads `structure_id`'s name, solar system and type as `character_id`. The default holds no
+    /// login, so no structure can be read.
+    fn structure_info(
+        &mut self,
+        character_id: u64,
+        _structure_id: i64,
+        _now: i64,
+    ) -> Result<Option<StructureInfo>, EsiError> {
+        Err(EsiError::UnknownCharacter(character_id))
+    }
+    /// Reads every order at `structure_id`, which lies in `system`, as `character_id`. `None`
+    /// means this character may not dock there. The default holds no login, so no structure can
+    /// be read.
+    fn structure_orders(
+        &mut self,
+        character_id: u64,
+        _structure_id: u64,
+        _system: u32,
+        _now: i64,
+    ) -> Result<Option<Vec<mop_market::book::Order>>, EsiError> {
+        Err(EsiError::UnknownCharacter(character_id))
     }
     /// Reads one character's fee skills and standings with one token. Quick; call it on the
     /// worker. The default holds no login, so no character can be read.
@@ -200,6 +255,72 @@ impl EveAccess for LiveEve {
         self.auth.finish_login(&start, code, now)
     }
 
+    fn open_market(
+        &mut self,
+        character_id: u64,
+        type_id: TypeId,
+        now: i64,
+    ) -> Result<(), EsiError> {
+        open_market_with(
+            &mut self.auth,
+            &self.esi_dir,
+            &self.http,
+            character_id,
+            type_id,
+            now,
+        )
+    }
+
+    fn search_structures(
+        &mut self,
+        character_id: u64,
+        text: &str,
+        now: i64,
+    ) -> Result<Vec<i64>, EsiError> {
+        search_structures_with(
+            &mut self.auth,
+            &self.esi_dir,
+            &self.http,
+            character_id,
+            text,
+            now,
+        )
+    }
+
+    fn structure_info(
+        &mut self,
+        character_id: u64,
+        structure_id: i64,
+        now: i64,
+    ) -> Result<Option<StructureInfo>, EsiError> {
+        structure_info_with(
+            &mut self.auth,
+            &self.esi_dir,
+            &self.http,
+            character_id,
+            structure_id,
+            now,
+        )
+    }
+
+    fn structure_orders(
+        &mut self,
+        character_id: u64,
+        structure_id: u64,
+        system: u32,
+        now: i64,
+    ) -> Result<Option<Vec<mop_market::book::Order>>, EsiError> {
+        structure_orders_with(
+            &mut self.auth,
+            &self.esi_dir,
+            &self.http,
+            character_id,
+            structure_id,
+            system,
+            now,
+        )
+    }
+
     fn refresh_all(
         &mut self,
         data: &mut CharacterData,
@@ -295,6 +416,162 @@ impl EveAccess for LiveEve {
     }
 }
 
+/// Opens the market details window as `character_id` through the shared ESI layer.
+fn open_market_with(
+    auth: &mut Auth,
+    esi_dir: &Path,
+    http: &dyn Http,
+    character_id: u64,
+    type_id: TypeId,
+    now: i64,
+) -> Result<(), EsiError> {
+    let token = auth.access_token(character_id, now)?;
+    let mut layer = Layer::open(esi_dir, http)?;
+    let group = format!("{character_id}/ui");
+    let path = format!("{MARKET_DETAILS_PATH}?type_id={type_id}");
+    match layer.post_json(now, &path, Some(&token), &group, &json!({})) {
+        Ok(_) | Err(EsiError::Unexpected { status: 204, .. }) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Searches player structures by name as `character_id` through the shared ESI layer.
+fn search_structures_with(
+    auth: &mut Auth,
+    esi_dir: &Path,
+    http: &dyn Http,
+    character_id: u64,
+    text: &str,
+    now: i64,
+) -> Result<Vec<i64>, EsiError> {
+    if text.chars().count() < 3 {
+        return Ok(Vec::new());
+    }
+    let Ok(character) = u32::try_from(character_id) else {
+        return Err(EsiError::UnknownCharacter(character_id));
+    };
+    let token = auth.access_token(character_id, now)?;
+    let mut layer = Layer::open(esi_dir, http)?;
+    let route = format!("/characters/{character}/search/");
+    let path = format!("{route}?categories=structure&search={}", encode(text));
+    let group = format!("{character}/search");
+    let answer = match layer.get(now, &path, Some(&token), &group) {
+        Ok(answer) => answer,
+        Err(EsiError::Forbidden { .. }) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let Some(value) = answer.body.get("structure") else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err(EsiError::BadData {
+            route,
+            field: "structure",
+            text: value.to_string(),
+        });
+    };
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item.as_i64() else {
+            return Err(EsiError::BadData {
+                route,
+                field: "structure",
+                text: item.to_string(),
+            });
+        };
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// Reads `structure_id`'s name, solar system and type as `character_id` through the shared ESI
+/// layer.
+fn structure_info_with(
+    auth: &mut Auth,
+    esi_dir: &Path,
+    http: &dyn Http,
+    character_id: u64,
+    structure_id: i64,
+    now: i64,
+) -> Result<Option<StructureInfo>, EsiError> {
+    let Ok(character) = u32::try_from(character_id) else {
+        return Err(EsiError::UnknownCharacter(character_id));
+    };
+    let token = auth.access_token(character_id, now)?;
+    let mut layer = Layer::open(esi_dir, http)?;
+    let route = format!("/universe/structures/{structure_id}/");
+    let group = format!("{character}/structures");
+    let answer = match layer.get(now, &route, Some(&token), &group) {
+        Ok(answer) => answer,
+        Err(EsiError::Forbidden { .. }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let bad = |field: &'static str, text: String| EsiError::BadData {
+        route: route.clone(),
+        field,
+        text,
+    };
+    let name = match answer.body.get("name") {
+        Some(serde_json::Value::String(name)) if !name.is_empty() => name.clone(),
+        Some(value) => return Err(bad("name", value.to_string())),
+        None => return Err(bad("name", String::new())),
+    };
+    let system_id = match answer.body.get("solar_system_id") {
+        Some(value) => value
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .ok_or_else(|| bad("solar_system_id", value.to_string()))?,
+        None => return Err(bad("solar_system_id", String::new())),
+    };
+    let type_id = match answer.body.get("type_id") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or_else(|| bad("type_id", value.to_string()))?,
+        ),
+    };
+    Ok(Some(StructureInfo {
+        name,
+        system_id,
+        type_id,
+    }))
+}
+
+/// Reads every order at `structure_id`, which lies in `system`, as `character_id` through the
+/// shared ESI layer.
+fn structure_orders_with(
+    auth: &mut Auth,
+    esi_dir: &Path,
+    http: &dyn Http,
+    character_id: u64,
+    structure_id: u64,
+    system: u32,
+    now: i64,
+) -> Result<Option<Vec<mop_market::book::Order>>, EsiError> {
+    let token = auth.access_token(character_id, now)?;
+    let mut layer = Layer::open(esi_dir, http)?;
+    match mop_market::structure::fetch_structure_orders(
+        &mut layer,
+        now,
+        structure_id,
+        system,
+        &token,
+    ) {
+        Ok(orders) => Ok(Some(orders)),
+        Err(mop_market::structure::StructureError::NoAccess { .. }) => Ok(None),
+        Err(mop_market::structure::StructureError::Esi(error)) => Err(error),
+        Err(error @ mop_market::structure::StructureError::BadPage { .. }) => {
+            Err(EsiError::BadData {
+                route: "/markets/structures/{id}/".to_owned(),
+                field: "orders",
+                text: error.to_string(),
+            })
+        }
+    }
+}
+
 /// Saves the `kind` just fetched into `data` to the industry file in `dir`. Only that kind is
 /// merged into what is on disk, so a job that started earlier with an older copy of the other
 /// kind cannot write that copy back over a newer file. A saved file that cannot be read is
@@ -362,5 +639,506 @@ impl EveAccess for NoEve {
 
     fn jeve_folder(&self) -> Option<PathBuf> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+    use mop_core::money::Money;
+    use mop_esi::auth::TOKEN_URL;
+    use mop_esi::http::{Http, HttpRequest, HttpResponse, Method};
+    use mop_esi::secrets::{FileStore, Secrets};
+
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+    const ONE: u64 = 90_000_001;
+    const TWO: u64 = 90_000_002;
+
+    fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Answers token refreshes with an access token named after the refresh token's character,
+    /// recording every request it receives.
+    struct AuthFake {
+        calls: Arc<Mutex<Vec<HttpRequest>>>,
+    }
+
+    impl Http for AuthFake {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            locked(&self.calls).push(request.clone());
+            if request.method != Method::Post || request.url != TOKEN_URL {
+                return Err(EsiError::Network("unexpected auth request".to_owned()));
+            }
+            let body = String::from_utf8_lossy(request.body.as_deref().unwrap_or_default());
+            let Some(refresh) = body
+                .split('&')
+                .find_map(|field| field.strip_prefix("refresh_token="))
+            else {
+                return Err(EsiError::Network("missing refresh token".to_owned()));
+            };
+            let id = refresh.strip_prefix("refresh-").unwrap_or(refresh);
+            let reply = json!({
+                "access_token": format!("access-{id}"),
+                "expires_in": 3600,
+                "refresh_token": format!("refresh-{id}"),
+            });
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&reply)
+                    .map_err(|error| EsiError::Network(error.to_string()))?,
+            })
+        }
+    }
+
+    fn open_auth(dir: &Path) -> Auth {
+        open_auth_recording(dir).0
+    }
+
+    fn open_auth_recording(dir: &Path) -> (Auth, Arc<Mutex<Vec<HttpRequest>>>) {
+        let characters = json!({
+            "version": 1,
+            "characters": [
+                {"id": ONE, "name": "One", "scopes": ["esi-ui.open_window.v1"], "added_at": 1, "login": "ok"},
+                {"id": TWO, "name": "Two", "scopes": ["esi-ui.open_window.v1"], "added_at": 1, "login": "ok"},
+            ],
+        });
+        let tokens = json!({
+            "version": 1,
+            "tokens": {
+                "90000001": "refresh-90000001",
+                "90000002": "refresh-90000002",
+            },
+        });
+        fs::write(dir.join("characters.json"), characters.to_string()).expect("characters");
+        fs::write(dir.join("tokens.json"), tokens.to_string()).expect("tokens");
+        let calls: Arc<Mutex<Vec<HttpRequest>>> = Arc::default();
+        let auth = Auth::open(
+            dir,
+            Box::new(AuthFake {
+                calls: Arc::clone(&calls),
+            }),
+            Secrets {
+                store: Box::new(FileStore::new(dir)),
+                fallback: None,
+            },
+            CLIENT_ID,
+        )
+        .expect("auth");
+        (auth, calls)
+    }
+
+    /// Records every ESI request and answers each with one canned status and body.
+    struct FakeHttp {
+        status: u16,
+        body: Vec<u8>,
+        calls: Arc<Mutex<Vec<HttpRequest>>>,
+    }
+
+    impl FakeHttp {
+        fn replying(status: u16) -> Self {
+            Self::replying_with(status, "")
+        }
+
+        fn replying_with(status: u16, body: &str) -> Self {
+            Self {
+                status,
+                body: body.as_bytes().to_vec(),
+                calls: Arc::default(),
+            }
+        }
+
+        fn calls(&self) -> Vec<HttpRequest> {
+            locked(&self.calls).clone()
+        }
+    }
+
+    impl Http for FakeHttp {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            locked(&self.calls).push(request.clone());
+            Ok(HttpResponse {
+                status: self.status,
+                headers: Vec::new(),
+                body: self.body.clone(),
+            })
+        }
+    }
+
+    /// Records every ESI request and answers each from a queue of canned responses.
+    struct ScriptedHttp {
+        replies: Arc<Mutex<VecDeque<HttpResponse>>>,
+        calls: Arc<Mutex<Vec<HttpRequest>>>,
+    }
+
+    impl ScriptedHttp {
+        fn new(replies: Vec<HttpResponse>) -> Self {
+            Self {
+                replies: Arc::new(Mutex::new(replies.into())),
+                calls: Arc::default(),
+            }
+        }
+
+        fn reply(status: u16, headers: &[(&str, &str)], body: &str) -> HttpResponse {
+            HttpResponse {
+                status,
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+                body: body.as_bytes().to_vec(),
+            }
+        }
+
+        fn calls(&self) -> Vec<HttpRequest> {
+            locked(&self.calls).clone()
+        }
+    }
+
+    impl Http for ScriptedHttp {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            locked(&self.calls).push(request.clone());
+            locked(&self.replies)
+                .pop_front()
+                .ok_or_else(|| EsiError::Network("no answer in the test".to_owned()))
+        }
+    }
+
+    #[test]
+    fn no_eve_has_no_character_to_open_the_market_for() {
+        let mut eve = NoEve;
+
+        let result = eve.open_market(ONE, 34, NOW);
+
+        assert!(matches!(
+            result,
+            Err(EsiError::UnknownCharacter(id)) if id == ONE
+        ));
+    }
+
+    #[test]
+    fn opening_the_market_posts_the_type_in_the_query_with_an_empty_object() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying(204);
+
+        open_market_with(&mut auth, dir.path(), &http, ONE, 34, NOW).expect("open");
+
+        let calls = http.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].method, Method::Post);
+        assert_eq!(
+            calls[0].url,
+            "https://esi.evetech.net/ui/openwindow/marketdetails/?type_id=34"
+        );
+        assert_eq!(calls[0].body.as_deref(), Some(&b"{}"[..]));
+    }
+
+    #[test]
+    fn opening_the_market_uses_the_chosen_characters_token() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying(204);
+
+        open_market_with(&mut auth, dir.path(), &http, TWO, 34, NOW).expect("open");
+
+        let calls = http.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            calls[0]
+                .headers
+                .iter()
+                .any(|(name, value)| name == "Authorization" && value == "Bearer access-90000002")
+        );
+        assert!(
+            !calls[0]
+                .headers
+                .iter()
+                .any(|(_, value)| value == "Bearer access-90000001")
+        );
+    }
+
+    #[test]
+    fn a_forbidden_market_open_returns_the_route_without_the_query() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying(403);
+
+        let result = open_market_with(&mut auth, dir.path(), &http, ONE, 34, NOW);
+
+        assert!(matches!(
+            result,
+            Err(EsiError::Forbidden { route }) if route == "/ui/openwindow/marketdetails/"
+        ));
+        assert_eq!(http.calls().len(), 1);
+    }
+
+    #[test]
+    fn a_no_content_answer_means_the_market_window_opened() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying(204);
+
+        open_market_with(&mut auth, dir.path(), &http, ONE, 34, NOW).expect("opened");
+    }
+
+    #[test]
+    fn no_eve_has_no_character_to_search_structures_or_read_structure_info() {
+        let mut eve = NoEve;
+
+        let search = eve.search_structures(ONE, "Jita", NOW);
+        assert!(matches!(
+            search,
+            Err(EsiError::UnknownCharacter(id)) if id == ONE
+        ));
+
+        let info = eve.structure_info(ONE, 1_028_858_195_912, NOW);
+        assert!(matches!(
+            info,
+            Err(EsiError::UnknownCharacter(id)) if id == ONE
+        ));
+    }
+
+    #[test]
+    fn a_short_structure_search_asks_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut auth, auth_calls) = open_auth_recording(dir.path());
+        let http = FakeHttp::replying(200);
+
+        let ids =
+            search_structures_with(&mut auth, dir.path(), &http, ONE, "Ji", NOW).expect("search");
+
+        assert!(ids.is_empty());
+        assert_eq!(http.calls().len(), 0);
+        assert_eq!(locked(&auth_calls).len(), 0);
+    }
+
+    #[test]
+    fn searching_structures_asks_with_the_chosen_characters_token() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying_with(200, r#"{"structure":[1028858195912]}"#);
+
+        let ids = search_structures_with(&mut auth, dir.path(), &http, TWO, "Jita Hub", NOW)
+            .expect("search");
+
+        let calls = http.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].method, Method::Get);
+        assert_eq!(
+            calls[0].url,
+            "https://esi.evetech.net/characters/90000002/search/?categories=structure&search=Jita%20Hub"
+        );
+        assert!(
+            calls[0]
+                .headers
+                .iter()
+                .any(|(name, value)| name == "Authorization" && value == "Bearer access-90000002")
+        );
+        assert!(
+            !calls[0]
+                .headers
+                .iter()
+                .any(|(_, value)| value == "Bearer access-90000001")
+        );
+        assert_eq!(ids, vec![1_028_858_195_912]);
+    }
+
+    #[test]
+    fn a_forbidden_structure_search_returns_no_ids() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying(403);
+
+        let ids =
+            search_structures_with(&mut auth, dir.path(), &http, ONE, "Jita", NOW).expect("search");
+
+        assert!(ids.is_empty());
+        assert_eq!(http.calls().len(), 1);
+    }
+
+    #[test]
+    fn reading_a_structure_returns_its_name_system_and_type() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying_with(
+            200,
+            r#"{"name":"Jita Trade Hub","solar_system_id":30000142,"type_id":35832}"#,
+        );
+
+        let info = structure_info_with(&mut auth, dir.path(), &http, ONE, 1_028_858_195_912, NOW)
+            .expect("info");
+
+        assert_eq!(
+            info,
+            Some(StructureInfo {
+                name: "Jita Trade Hub".into(),
+                system_id: 30_000_142,
+                type_id: Some(35_832),
+            })
+        );
+        let calls = http.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].method, Method::Get);
+        assert_eq!(
+            calls[0].url,
+            "https://esi.evetech.net/universe/structures/1028858195912/"
+        );
+        assert!(
+            calls[0]
+                .headers
+                .iter()
+                .any(|(name, value)| name == "Authorization" && value == "Bearer access-90000001")
+        );
+    }
+
+    #[test]
+    fn reading_a_structure_without_a_type_leaves_the_type_out() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying_with(
+            200,
+            r#"{"name":"Jita Trade Hub","solar_system_id":30000142}"#,
+        );
+
+        let info = structure_info_with(&mut auth, dir.path(), &http, ONE, 1_028_858_195_912, NOW)
+            .expect("info");
+
+        assert_eq!(
+            info,
+            Some(StructureInfo {
+                name: "Jita Trade Hub".into(),
+                system_id: 30_000_142,
+                type_id: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_forbidden_structure_read_returns_none() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying(403);
+
+        let info = structure_info_with(&mut auth, dir.path(), &http, ONE, 1_028_858_195_912, NOW)
+            .expect("info");
+
+        assert_eq!(info, None);
+        assert_eq!(http.calls().len(), 1);
+    }
+
+    const STRUCTURE: u64 = 1_028_858_195_912;
+    const SYSTEM: u32 = 30_000_142;
+    const PAGE_1: &str = r#"[{"duration":90,"is_buy_order":false,"issued":"2026-12-19T10:00:00Z","location_id":1028858195912,"min_volume":1,"order_id":11,"price":5.50,"range":"station","type_id":34,"volume_remain":100,"volume_total":500}]"#;
+    const PAGE_2: &str = r#"[{"duration":90,"is_buy_order":true,"issued":"2026-12-19T10:00:00Z","location_id":1028858195912,"min_volume":1,"order_id":12,"price":4.25,"range":"region","type_id":35,"volume_remain":250,"volume_total":400}]"#;
+
+    #[test]
+    fn structure_orders_reads_every_page_with_the_characters_token() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = ScriptedHttp::new(vec![
+            ScriptedHttp::reply(200, &[("x-pages", "2")], PAGE_1),
+            ScriptedHttp::reply(200, &[], PAGE_2),
+        ]);
+
+        let orders =
+            structure_orders_with(&mut auth, dir.path(), &http, TWO, STRUCTURE, SYSTEM, NOW)
+                .expect("orders")
+                .expect("some orders");
+
+        assert_eq!(orders.len(), 2);
+        assert_eq!(orders[0].order_id, 11);
+        assert_eq!(orders[0].system_id, SYSTEM);
+        assert_eq!(orders[0].price, Money::parse_isk("5.50").expect("price"));
+        assert_eq!(orders[1].order_id, 12);
+        assert_eq!(orders[1].system_id, SYSTEM);
+        assert_eq!(orders[1].price, Money::parse_isk("4.25").expect("price"));
+        let calls = http.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].url,
+            "https://esi.evetech.net/markets/structures/1028858195912/?page=1"
+        );
+        assert_eq!(
+            calls[1].url,
+            "https://esi.evetech.net/markets/structures/1028858195912/?page=2"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.headers.iter().any(|(name, value)| {
+                    name == "Authorization" && value == "Bearer access-90000002"
+                }))
+        );
+        assert!(calls.iter().all(|call| {
+            !call
+                .headers
+                .iter()
+                .any(|(_, value)| value == "Bearer access-90000001")
+        }));
+    }
+
+    #[test]
+    fn a_forbidden_structure_orders_read_returns_none() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying(403);
+
+        let orders =
+            structure_orders_with(&mut auth, dir.path(), &http, ONE, STRUCTURE, SYSTEM, NOW)
+                .expect("orders");
+
+        assert_eq!(orders, None);
+        assert_eq!(http.calls().len(), 1);
+    }
+
+    #[test]
+    fn a_server_error_reading_structure_orders_is_an_error() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying(500);
+
+        let result =
+            structure_orders_with(&mut auth, dir.path(), &http, ONE, STRUCTURE, SYSTEM, NOW);
+
+        assert!(matches!(result, Err(EsiError::Server(500))));
+    }
+
+    #[test]
+    fn a_structure_order_without_a_price_is_bad_data() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut auth = open_auth(dir.path());
+        let http = FakeHttp::replying_with(
+            200,
+            r#"[{"duration":90,"is_buy_order":false,"issued":"2026-12-19T10:00:00Z","location_id":1028858195912,"min_volume":1,"order_id":42,"range":"region","type_id":34,"volume_remain":5,"volume_total":500}]"#,
+        );
+
+        let result =
+            structure_orders_with(&mut auth, dir.path(), &http, ONE, STRUCTURE, SYSTEM, NOW);
+
+        assert!(matches!(
+            result,
+            Err(EsiError::BadData { route, field, text })
+                if route == "/markets/structures/{id}/"
+                    && field == "orders"
+                    && text.contains("order page 1 is unreadable")
+                    && text.contains("price")
+        ));
+    }
+
+    #[test]
+    fn no_eve_has_no_character_to_read_structure_orders() {
+        let mut eve = NoEve;
+
+        let orders = eve.structure_orders(ONE, STRUCTURE, SYSTEM, NOW);
+
+        assert!(matches!(
+            orders,
+            Err(EsiError::UnknownCharacter(id)) if id == ONE
+        ));
     }
 }

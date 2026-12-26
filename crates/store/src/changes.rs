@@ -414,7 +414,7 @@ impl Store {
     /// The changes appended for one character and kind, oldest first.
     pub fn changes(&mut self, character_id: u64, kind: Kind) -> Result<Vec<ChangeRow>> {
         let character = to_stored_u64(character_id)?;
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let mut changes = Vec::new();
         {
             let mut stmt = tx.prepare(

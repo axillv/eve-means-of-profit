@@ -162,6 +162,7 @@ fn keep_level(ui: &Ui, id: Id, state: &mut State, start: Option<Level>) -> Level
     let level = kept.unwrap_or(start.unwrap_or(Level::Technical));
     if kept.is_some_and(|previous| previous != level) {
         state.sort = None;
+        state.kept_sort = None;
     }
     ui.data_mut(|data| data.insert_temp(level_key(id), level));
     level
@@ -175,7 +176,43 @@ fn drop_hidden_sort(state: &mut State, level: Level, drawn: usize) {
         && state.sort.is_some_and(|(position, _)| position >= drawn)
     {
         state.sort = None;
+        state.kept_sort = None;
     }
+}
+
+/// Moves the sort to the new position of its column when the column ids change, and parks its id
+/// and direction while that column is hidden so showing it again brings the sort back. Returns
+/// whether the column ids changed.
+fn move_sort(state: &mut State, columns: &[Column]) -> bool {
+    let column_ids: Vec<&'static str> = columns.iter().map(|column| column.id).collect();
+    let first_frame = state.built.is_none();
+    if !first_frame && state.column_ids == column_ids {
+        return false;
+    }
+    if first_frame {
+        // On the first frame the sort already points into these columns.
+        if let Some((position, direction)) = state.sort
+            && let Some(column) = columns.get(position)
+        {
+            state.kept_sort = Some((column.id, direction));
+        }
+    } else {
+        // Remember which column the visible sort belongs to before moving it. A parked sort keeps
+        // its column id until the player picks another sort.
+        if let Some((position, direction)) = state.sort
+            && let Some(&column_id) = state.column_ids.get(position)
+        {
+            state.kept_sort = Some((column_id, direction));
+        }
+        state.sort = state.kept_sort.and_then(|(column_id, direction)| {
+            column_ids
+                .iter()
+                .position(|&id| id == column_id)
+                .map(|position| (position, direction))
+        });
+    }
+    state.column_ids = column_ids;
+    true
 }
 
 /// Applies a header click and reports whether the sort may be saved.
@@ -197,11 +234,22 @@ fn apply_header_click(
         Some(HeaderClick::More) => {
             // The player asked for the hidden columns: raise the level and redraw at once.
             state.sort = None;
+            state.kept_sort = None;
             ui.data_mut(|data| data.insert_temp(level_key(id), level.next()));
             ui.ctx().request_repaint();
             false
         }
         None => true,
+    }
+}
+
+/// Records the column id and direction of a sort the player picked by clicking a header.
+fn remember_clicked_sort(state: &mut State, click: Option<HeaderClick>, columns: &[Column]) {
+    if click == Some(HeaderClick::Sort)
+        && let Some((position, direction)) = state.sort
+        && let Some(column) = columns.get(position)
+    {
+        state.kept_sort = Some((column.id, direction));
     }
 }
 
@@ -357,6 +405,9 @@ pub struct TableResponse {
 #[derive(Debug, Default, Clone)]
 struct State {
     sort: Option<(usize, Direction)>,
+    /// The column id and direction of the sort while its column is hidden, so showing it again
+    /// brings the sort back.
+    kept_sort: Option<(&'static str, Direction)>,
     /// Whether the sort is the player's or the saved one: until then a table waits for its answer.
     sort_loaded: bool,
     /// Whether the start fields have been applied.
@@ -431,9 +482,7 @@ fn load_sort(ui: &Ui, columns: &[Column], id: Id, state: &mut State) {
 fn notice_changes(ui: &Ui, columns: &[Column], panel: Id, state: &mut State) -> bool {
     let mut resort = false;
     // A hidden or restored column shifts every cell position, so the old values mean nothing.
-    let column_ids: Vec<&'static str> = columns.iter().map(|column| column.id).collect();
-    if state.column_ids != column_ids {
-        state.column_ids = column_ids;
+    if move_sort(state, columns) {
         state.seen.clear();
         state.changed.clear();
         resort = true;
@@ -610,6 +659,7 @@ pub struct Table<'a> {
     fit_rows: Option<usize>,
     icons: Option<Icon<'a>>,
     no_arrows: bool,
+    fill: bool,
     start_folded: BTreeSet<u64>,
     start_sort: Option<(usize, Direction)>,
     expanded: bool,
@@ -626,6 +676,7 @@ impl<'a> Table<'a> {
             fit_rows: None,
             icons: None,
             no_arrows: false,
+            fill: false,
             start_folded: BTreeSet::new(),
             start_sort: None,
             expanded: false,
@@ -677,6 +728,13 @@ impl<'a> Table<'a> {
     /// the cell's left edge. The Markets routes table uses it; other tables keep their arrows.
     pub fn no_arrows(mut self) -> Self {
         self.no_arrows = true;
+        self
+    }
+
+    /// Stretches the first column to take whatever width the other columns leave, so the table
+    /// ends at the panel's right edge instead of leaving a gap or cutting a column off.
+    pub fn fill(mut self) -> Self {
+        self.fill = true;
         self
     }
 
@@ -759,6 +817,10 @@ impl<'a> Table<'a> {
         clippy::too_many_arguments,
         reason = "the arguments of `show_with`, plus the panel size taken before the scroll area"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one table frame: header, body rows, footer and the state it keeps"
+    )]
     fn show_inner(
         self,
         ui: &mut Ui,
@@ -781,15 +843,28 @@ impl<'a> Table<'a> {
         let height = row_height(density);
         let mut response = TableResponse::default();
 
-        let (columns, width, more) = visible_columns(self.columns, level, panel_width);
-        // A saved or start sort may name a column the level hides.
+        let filled;
+        let (columns, width, more) = if self.fill {
+            let mut columns = self.columns.to_vec();
+            let min_total: f32 = columns.iter().map(|column| column.width).sum();
+            if let Some(first) = columns.first_mut() {
+                first.width += (panel_width - min_total).max(0.0);
+            }
+            let width = min_total.max(panel_width);
+            filled = columns;
+            (filled.as_slice(), width, None)
+        } else {
+            visible_columns(self.columns, level, panel_width)
+        };
+        // Move the sort to its column's new position first, then drop it if the level hides it.
+        let resort = notice_changes(ui, self.columns, self.panel, &mut state);
         drop_hidden_sort(&mut state, level, columns.len());
         let sort_before = state.sort;
-        let resort = notice_changes(ui, self.columns, self.panel, &mut state);
 
         let (header, _) = ui.allocate_exact_size(vec2(width, HEADER_HEIGHT), Sense::hover());
         let click = draw_header(ui, self.id, columns, more, header, style, &mut state.sort);
         let save_sort = apply_header_click(&mut state, click, level, self.id, ui);
+        remember_clicked_sort(&mut state, click, columns);
         // The hairline under the header takes its own point, so no data row loses one.
         horizontal(ui, header.min.x, header.max.x, header.max.y, style.line);
         // The header allocation already left the item spacing after it: take it back, then leave
@@ -928,46 +1003,76 @@ fn cell_rects(columns: &[Column], rect: Rect) -> Vec<Rect> {
         .collect()
 }
 
+/// Draws one row's item picture before its cell text: `height` is the row's height, so the
+/// picture is 4 points shorter, and a 4 point gap follows it.
+pub(crate) fn cell_icon(ui: &mut Ui, height: f32, type_id: u32) {
+    crate::images::show(
+        ui,
+        crate::images::Picture::Type(type_id),
+        (height - 4.0).max(8.0),
+    );
+    ui.add_space(4.0);
+}
+
 /// A label that takes no clicks, so the click area under it still gets the click.
 fn plain_label(ui: &mut Ui, text: impl Into<WidgetText>) {
     ui.add(Label::new(text).selectable(false));
 }
 
-/// A cell's shown text: its `lead` and `note` in mute, before and after the value with a dot.
+/// A cell's shown text: its `lead` in small mute type before the value, and its `note` in mute
+/// after a dot.
 fn cell_label(ui: &Ui, cell: &Cell, style: &Style) -> WidgetText {
     let font = TextStyle::Body.resolve(ui.style());
+    let small = TextStyle::Small.resolve(ui.style());
     let mut job = LayoutJob::default();
-    let mut part = |text: &str, color: Color32| {
-        if text.is_empty() {
-            return;
-        }
-        if !job.is_empty() {
-            job.append(
-                " · ",
-                0.0,
-                TextFormat {
-                    font_id: font.clone(),
-                    color: style.mute,
-                    ..TextFormat::default()
-                },
-            );
-        }
+    if let Some(lead) = &cell.lead {
         job.append(
-            text,
+            lead,
             0.0,
             TextFormat {
-                font_id: font.clone(),
-                color,
+                font_id: small.clone(),
+                color: style.mute,
                 ..TextFormat::default()
             },
         );
-    };
-    if let Some(lead) = &cell.lead {
-        part(lead, style.mute);
+        job.append(
+            " ",
+            0.0,
+            TextFormat {
+                font_id: small,
+                color: style.mute,
+                ..TextFormat::default()
+            },
+        );
     }
-    part(&cell.text, style.text);
+    job.append(
+        &cell.text,
+        0.0,
+        TextFormat {
+            font_id: font.clone(),
+            color: style.text,
+            ..TextFormat::default()
+        },
+    );
     if let Some(note) = &cell.note {
-        part(note, style.mute);
+        job.append(
+            " · ",
+            0.0,
+            TextFormat {
+                font_id: font.clone(),
+                color: style.mute,
+                ..TextFormat::default()
+            },
+        );
+        job.append(
+            note,
+            0.0,
+            TextFormat {
+                font_id: font,
+                color: style.mute,
+                ..TextFormat::default()
+            },
+        );
     }
     WidgetText::from(job)
 }
@@ -1244,12 +1349,7 @@ fn draw_row(
                         .filter(|(id, _)| *id == column.id)
                         .and_then(|(_, icon)| icon(row.key));
                     if let Some(id) = icon {
-                        crate::images::show(
-                            ui,
-                            crate::images::Picture::Type(id),
-                            (look.height - 4.0).max(8.0),
-                        );
-                        ui.add_space(4.0);
+                        cell_icon(ui, look.height, id);
                     }
                     if let Some(cell) = row.cells.get(position) {
                         plain_label(ui, cell_label(ui, cell, look.style));
@@ -1375,13 +1475,16 @@ mod tests {
             .build_ui(move |ui| {
                 show_locked(ui, &style, &mut state, resort_title, |ui, _| {
                     let mut columns = columns();
+                    let mut rows = rows.lock().unwrap().clone();
                     if hidden
                         .as_ref()
                         .is_some_and(|hidden| *hidden.lock().unwrap())
                     {
                         columns.retain(|column| column.id != "need");
+                        for row in &mut rows {
+                            row.cells.remove(1);
+                        }
                     }
-                    let rows = rows.lock().unwrap().clone();
                     let mut order = Vec::new();
                     let mut draw = |_ui: &mut Ui, key: u64, column: &'static str| -> bool {
                         if column == "item" {
@@ -1545,6 +1648,148 @@ mod tests {
             0
         );
         assert!(!marked_cell(&mut harness, "B", &style));
+    }
+
+    /// A table at `level` whose columns `hidden` removes stay gone between frames, with rows
+    /// rebuilt to match.
+    fn hide_harness(
+        hidden: &Arc<Mutex<BTreeSet<&'static str>>>,
+        id: Id,
+        level: Option<Level>,
+    ) -> Harness<'static> {
+        let hidden = Arc::clone(hidden);
+        let style = Style::eve_dense();
+        Harness::builder()
+            .with_size(vec2(800.0, 400.0))
+            .build_ui(move |ui| {
+                style.apply(ui.ctx());
+                let hidden = hidden.lock().unwrap().clone();
+                let columns: Vec<Column> = columns()
+                    .into_iter()
+                    .filter(|column| !hidden.contains(column.id))
+                    .collect();
+                let data = [
+                    (1u64, "A", 1i128, 300i128),
+                    (2, "B", 3, 100),
+                    (3, "C", 2, 200),
+                ];
+                let rows: Vec<Row> = data
+                    .iter()
+                    .map(|&(key, item, need, value)| Row {
+                        key,
+                        depth: 0,
+                        cells: columns
+                            .iter()
+                            .map(|column| match column.id {
+                                "item" => Cell::text(item),
+                                "need" => Cell::int(need, need.to_string()),
+                                "value" => Cell::int(value, value.to_string()),
+                                _ => Cell::missing(),
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                let table = Table::new(id, &columns);
+                let table = match level {
+                    Some(level) => table.level(level),
+                    None => table,
+                };
+                table.show(ui, &style, Density::Normal, &rows, None);
+            })
+    }
+
+    #[test]
+    fn the_sort_follows_its_column_when_another_hides_and_returns_when_shown() {
+        let style = Style::eve_dense();
+        for level in [None, Some(Level::Standard)] {
+            let hidden = Arc::new(Mutex::new(BTreeSet::new()));
+            let id = Id::new("column hide sort test");
+            let mut harness = hide_harness(&hidden, id, level);
+            harness.run_steps(2);
+            harness.get_by_label("Value").click();
+            harness.run_steps(2);
+            assert_eq!(shown_order(&harness.ctx, id), Some(vec![1, 3, 2]));
+            assert_eq!(
+                state_of(&harness, id).sort,
+                Some((2, Direction::Descending))
+            );
+            harness
+                .ctx
+                .data_mut(|data| data.insert_temp(mailbox_key(), SortMailbox::default()));
+
+            // Hiding the column left of the sort keeps the same column sorted at its new position.
+            hidden.lock().unwrap().insert("item");
+            harness.run_steps(2);
+            assert_eq!(shown_order(&harness.ctx, id), Some(vec![1, 3, 2]));
+            let state = state_of(&harness, id);
+            assert_eq!(state.sort, Some((1, Direction::Descending)));
+            let label = harness.get_by_label("Value").rect();
+            let mark = pos2(label.max.x + 8.0, label.center().y);
+            assert_eq!(
+                colour_at(&mut harness, mark),
+                style.text,
+                "the sort mark is on Value"
+            );
+            let mailbox = harness
+                .ctx
+                .data(|data| data.get_temp::<SortMailbox>(mailbox_key()))
+                .unwrap_or_default();
+            assert!(
+                mailbox.changed.is_empty(),
+                "hiding another column saves nothing"
+            );
+
+            // Hiding the sorted column leaves the given order and the saved text alone.
+            hidden.lock().unwrap().insert("value");
+            harness.run_steps(2);
+            assert_eq!(shown_order(&harness.ctx, id), Some(vec![1, 2, 3]));
+            assert_eq!(state_of(&harness, id).sort, None);
+            let mailbox = harness
+                .ctx
+                .data(|data| data.get_temp::<SortMailbox>(mailbox_key()))
+                .unwrap_or_default();
+            assert!(mailbox.changed.is_empty(), "the saved sort is untouched");
+
+            // Showing the sorted column again brings the sort back without saving it anew.
+            hidden.lock().unwrap().remove("value");
+            harness.run_steps(2);
+            assert_eq!(shown_order(&harness.ctx, id), Some(vec![1, 3, 2]));
+            assert_eq!(
+                state_of(&harness, id).sort,
+                Some((1, Direction::Descending))
+            );
+            let mailbox = harness
+                .ctx
+                .data(|data| data.get_temp::<SortMailbox>(mailbox_key()))
+                .unwrap_or_default();
+            assert!(mailbox.changed.is_empty(), "showing it saves nothing");
+        }
+    }
+
+    #[test]
+    fn another_sort_picked_while_the_sorted_column_is_hidden_wins() {
+        let hidden = Arc::new(Mutex::new(BTreeSet::new()));
+        let id = Id::new("hidden sort replaced test");
+        let mut harness = hide_harness(&hidden, id, None);
+        harness.run_steps(2);
+        harness.get_by_label("Value").click();
+        harness.run_steps(2);
+        assert_eq!(shown_order(&harness.ctx, id), Some(vec![1, 3, 2]));
+
+        hidden.lock().unwrap().insert("value");
+        harness.run_steps(2);
+        assert_eq!(shown_order(&harness.ctx, id), Some(vec![1, 2, 3]));
+        harness.get_by_label("Need").click();
+        harness.run_steps(2);
+        assert_eq!(shown_order(&harness.ctx, id), Some(vec![2, 3, 1]));
+
+        hidden.lock().unwrap().remove("value");
+        harness.run_steps(2);
+        assert_eq!(shown_order(&harness.ctx, id), Some(vec![2, 3, 1]));
+        assert_eq!(
+            state_of(&harness, id).sort,
+            Some((1, Direction::Descending))
+        );
     }
 
     /// A row of the small tree the start tests fold.

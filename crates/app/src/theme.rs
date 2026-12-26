@@ -251,16 +251,24 @@ pub fn fonts() -> FontDefinitions {
         let icons = proportional.remove(at);
         proportional.push(icons);
     }
-    fonts.families.insert(
-        FontFamily::Name(SEMIBOLD.into()),
-        vec![
-            OPEN_SANS_SEMIBOLD.into(),
-            "Ubuntu-Light".into(),
-            "NotoEmoji-Regular".into(),
-            "emoji-icon-font".into(),
-            "phosphor".into(),
-        ],
-    );
+    // Hack carries glyphs the text faces lack, such as the arrow between two stations.
+    if let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional) {
+        let at = proportional
+            .iter()
+            .position(|name| name == "phosphor")
+            .unwrap_or(proportional.len());
+        proportional.insert(at, "Hack".into());
+    }
+    // The semibold family uses the same fallback chain as the regular face, under its own face.
+    if let Some(proportional) = fonts.families.get(&FontFamily::Proportional).cloned() {
+        let mut semibold = proportional;
+        if let Some(first) = semibold.first_mut() {
+            *first = OPEN_SANS_SEMIBOLD.into();
+        }
+        fonts
+            .families
+            .insert(FontFamily::Name(SEMIBOLD.into()), semibold);
+    }
     fonts
 }
 
@@ -418,6 +426,7 @@ mod tests {
         let proportional = &fonts.families[&FontFamily::Proportional];
         assert_eq!(proportional.first().map(String::as_str), Some(OPEN_SANS));
         assert_eq!(proportional.last().map(String::as_str), Some("phosphor"));
+        assert!(proportional.iter().any(|name| name == "Hack"));
         assert_eq!(
             fonts.families[&FontFamily::Monospace],
             default.families[&FontFamily::Monospace]
@@ -427,6 +436,20 @@ mod tests {
             semibold.first().map(String::as_str),
             Some(OPEN_SANS_SEMIBOLD)
         );
+        assert_eq!(&semibold[1..], &proportional[1..]);
+    }
+
+    #[test]
+    fn the_semibold_family_can_draw_the_arrow_glyph() {
+        let style = Style::eve_dense();
+        let mut harness = egui_kittest::Harness::builder().build_ui(move |ui| {
+            style.apply(ui.ctx());
+        });
+        harness.run_steps(2);
+        let has_glyph = harness
+            .ctx
+            .fonts_mut(|fonts| fonts.has_glyph(&text::TITLE.font(), '\u{2192}'));
+        assert!(has_glyph, "the semibold face has no arrow glyph");
     }
 
     #[test]

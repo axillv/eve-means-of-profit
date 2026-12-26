@@ -42,11 +42,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-use egui::{
-    Context, Key, Modifiers, Sense, Stroke, Ui, ViewportCommand, WidgetInfo, WidgetType, vec2,
-};
+use egui::{Context, Key, Modifiers, Ui, ViewportCommand, vec2};
 use egui_dock::DockState;
-use egui_phosphor::regular;
 use mop_esi::character_data::Refreshed;
 use mop_esi::error::EsiError;
 use mop_esi::http::Http;
@@ -332,28 +329,6 @@ fn new_version_check_id() -> egui::Id {
     egui::Id::new("new version check asked")
 }
 
-/// The icon a page entry shows in the icons-only rail.
-fn page_icon(page: Page) -> &'static str {
-    match page {
-        Page::Today => regular::SUN,
-        Page::Markets => regular::SHOPPING_CART,
-        Page::WhatToBuild => regular::COMPASS,
-        Page::Build => regular::HAMMER,
-        Page::Stockpiles => regular::STACK,
-        Page::Assets => regular::PACKAGE,
-        Page::NetWorth => regular::CHART_LINE_UP,
-        Page::Orders => regular::STOREFRONT,
-        Page::Jobs => regular::FACTORY,
-        Page::Characters => regular::USERS,
-        Page::Setup => regular::GEAR,
-    }
-}
-
-/// Whether a page entry starts a group, and so has a line above it.
-fn page_starts_group(page: Page) -> bool {
-    matches!(page, Page::WhatToBuild | Page::Assets | Page::Characters)
-}
-
 /// Whether the rail shows icons alone: when the player asked for it, or when the window is
 /// narrower than 1,280 points, where the labelled rail no longer leaves the page its room.
 fn rail_icons_only(setting: bool, width: f32) -> bool {
@@ -375,48 +350,6 @@ fn page_frame(style: &Style) -> egui::Frame {
             top: style.sizes.page_margin_y as i8,
             bottom: style.sizes.page_margin_y as i8,
         })
-}
-
-/// Draws the line between groups of rail entries, with space above and below.
-fn rail_divider(ui: &mut Ui, style: &Style) {
-    ui.add_space(7.0);
-    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().hline(
-        line.x_range(),
-        line.center().y,
-        Stroke::new(1.0, style.line),
-    );
-    ui.add_space(7.0);
-}
-
-/// Draws one icon-only rail entry, with the page on show's bar when it is selected, and its label
-/// as hover text and as its widget label.
-fn icon_entry(
-    ui: &mut Ui,
-    style: &Style,
-    content_width: f32,
-    icon: &str,
-    label: &str,
-    hover: &str,
-    selected: bool,
-) -> egui::Response {
-    let size = vec2(content_width, style.sizes.rail_row);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let (fill, text) = rail::entry_colors(style, selected, response.hovered());
-    let painter = ui.painter();
-    painter.rect_filled(rect, style.control_radius, fill);
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        icon,
-        egui::FontId::proportional(style.sizes.rail_icon),
-        text,
-    );
-    if selected {
-        rail::selected_bar(ui, style, rect);
-    }
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
-    response.on_hover_text(hover)
 }
 
 /// The size and position of the main window, saved as `"1280x800"` or `"1280x800@100,50"`.
@@ -960,8 +893,8 @@ impl App {
             self.check_for_new_version(true);
         }
         characters::tick(&mut self.shared, &self.ctx);
-        markets::update::tick(&mut self.shared, &self.ctx);
         markets::history_import::tick(&mut self.shared, &self.ctx);
+        markets::hub_update::tick(&mut self.shared, &self.ctx);
         // The keep-refreshing setting's own tick: one quiet refresh each time its gap runs out.
         self.refresh_when_due();
         self.refresh_industry_when_due();
@@ -1108,48 +1041,8 @@ impl App {
     /// Draws the rail and takes the page the player picked.
     fn rail(&mut self, ui: &mut Ui, style: &Style) {
         let width = ui.ctx().content_rect().width();
-        if rail_icons_only(self.shared.rail_icons_only, width) {
-            self.icons_only_rail(ui, style);
-            return;
-        }
-        rail::show_with(ui, style, &mut self.page, false);
-    }
-
-    /// Draws the icons-only rail: every page as an icon, with its label on hover.
-    fn icons_only_rail(&mut self, ui: &mut Ui, style: &Style) {
-        if let Some(page) = empty::take(ui.ctx()) {
-            self.go_to(page);
-        }
-        let width = style.rail_narrow;
-        let content_width = width
-            - egui::Frame::side_top_panel(ui.style())
-                .total_margin()
-                .sum()
-                .x;
-        egui::Panel::left("rail")
-            .exact_size(width)
-            .resizable(false)
-            .show(ui, |ui| {
-                ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                    for entry in Page::ALL {
-                        if page_starts_group(entry) {
-                            rail_divider(ui, style);
-                        }
-                        let response = icon_entry(
-                            ui,
-                            style,
-                            content_width,
-                            page_icon(entry),
-                            entry.label(),
-                            entry.title(),
-                            self.page == entry,
-                        );
-                        if response.clicked() {
-                            self.page = entry;
-                        }
-                    }
-                });
-            });
+        let icons_only = rail_icons_only(self.shared.rail_icons_only, width);
+        rail::show_with(ui, style, &mut self.page, icons_only);
     }
 
     fn pages(&mut self, ui: &mut Ui) {
@@ -1163,7 +1056,7 @@ impl App {
                     self.go_to(page);
                 }
             }
-            Page::Markets => markets::show(ui, &mut self.shared),
+            Page::Markets => markets::page::show(ui, &mut self.shared),
             Page::WhatToBuild => self.show_what_to_build(ui),
             Page::Build => {
                 let text = dock::show_page(
@@ -2485,11 +2378,15 @@ mod tests {
         app.start_version_update(release(""));
         run_until_version_update_answered(&ctx, &mut app);
 
+        let reason = match Platform::current() {
+            Some(_) => "this copy was not started from a release file, so it cannot update itself",
+            None => "there is no build of the app for this system",
+        };
         assert_eq!(
             app.shared.notices,
-            vec![Notice::error(
-                "Could not update to 0.2.0: this copy was not started from a release file, so it cannot update itself"
-            )]
+            vec![Notice::error(format!(
+                "Could not update to 0.2.0: {reason}"
+            ))]
         );
         assert!(
             !app.shared
@@ -3045,33 +2942,6 @@ mod tests {
         assert_eq!(frame.fill, style.bg);
     }
 
-    /// A harness drawing one icon-only rail entry for Build, with the theme applied.
-    fn icons_only_entry(selected: bool) -> egui_kittest::Harness<'static, ()> {
-        let style = Style::eve_dense();
-        egui_kittest::Harness::builder()
-            .with_size(vec2(400.0, 120.0))
-            .build_ui_state(
-                move |ui, _: &mut ()| {
-                    style.apply(ui.ctx());
-                    let content_width = style.rail_narrow
-                        - egui::Frame::side_top_panel(ui.style())
-                            .total_margin()
-                            .sum()
-                            .x;
-                    icon_entry(
-                        ui,
-                        &style,
-                        content_width,
-                        regular::HAMMER,
-                        Page::Build.label(),
-                        Page::Build.title(),
-                        selected,
-                    );
-                },
-                (),
-            )
-    }
-
     /// The rects painted with `fill`.
     fn filled_rects<S>(
         harness: &egui_kittest::Harness<'_, S>,
@@ -3097,18 +2967,22 @@ mod tests {
     }
 
     #[test]
-    fn an_icons_only_entry_is_34_tall_and_the_selected_one_carries_the_bar() {
-        use egui_kittest::kittest::Queryable;
-
-        let style = Style::eve_dense();
-        let mut harness = icons_only_entry(true);
+    fn the_real_icons_only_rail_entry_is_34_tall_and_the_selected_one_carries_the_bar() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut harness = pages_harness(dir.path().join("data"), dir.path().join("cache"));
+        harness.state_mut().shared_mut().rail_icons_only = true;
+        harness.state_mut().show_page(Page::Orders);
         harness.run_steps(2);
-        let entry = harness.get_by_label(Page::Build.label()).rect();
+        let style = Style::eve_dense();
+        let entry = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, Page::Orders.label())
+            .rect();
         assert!(
             (entry.height() - 34.0).abs() < 0.01,
             "{} tall",
             entry.height()
         );
+        assert!(entry.width() <= style.rail_narrow, "{} wide", entry.width());
 
         let accent = filled_rects(&harness, style.accent);
         let bars: Vec<egui::Rect> = accent
@@ -3122,9 +2996,64 @@ mod tests {
             (bars[0].height() - entry.height()).abs() < 0.01,
             "as tall as the entry"
         );
+    }
+
+    #[test]
+    fn the_app_icons_only_rail_lines_up_with_the_labelled_rail() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut labelled = pages_harness(
+            dir.path().join("labelled-data"),
+            dir.path().join("labelled-cache"),
+        );
+        labelled.state_mut().show_page(Page::Orders);
+        labelled.run_steps(2);
+        let mut icons = pages_harness(
+            dir.path().join("icons-data"),
+            dir.path().join("icons-cache"),
+        );
+        icons.state_mut().shared_mut().rail_icons_only = true;
+        icons.state_mut().show_page(Page::Orders);
+        icons.run_steps(2);
+        let style = Style::eve_dense();
+        for page in [
+            Page::Markets,
+            Page::Orders,
+            Page::Stockpiles,
+            Page::Assets,
+            Page::NetWorth,
+            Page::Jobs,
+            Page::Characters,
+            Page::Setup,
+        ] {
+            let wide = labelled
+                .get_by_role_and_label(egui::accesskit::Role::Button, page.label())
+                .rect();
+            let narrow = icons
+                .get_by_role_and_label(egui::accesskit::Role::Button, page.label())
+                .rect();
+            assert!(
+                (wide.top() - narrow.top()).abs() < 0.01,
+                "{} has the same top: {} vs {}",
+                page.label(),
+                wide.top(),
+                narrow.top()
+            );
+            assert!(
+                (wide.bottom() - narrow.bottom()).abs() < 0.01,
+                "{} has the same bottom: {} vs {}",
+                page.label(),
+                wide.bottom(),
+                narrow.bottom()
+            );
+        }
+        let settings = icons
+            .get_by_role_and_label(egui::accesskit::Role::Button, Page::Setup.label())
+            .rect();
         assert!(
-            accent.iter().all(|rect| rect.width() < entry.width() / 2.0),
-            "no accent fill covers the entry"
+            settings.bottom() > icons.ctx.content_rect().bottom() - style.sizes.rail_row,
+            "Settings is anchored at the bottom: {} of {}",
+            settings.bottom(),
+            icons.ctx.content_rect().bottom()
         );
     }
 

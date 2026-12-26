@@ -125,7 +125,7 @@ impl Store {
 
     /// All facilities, ordered by name ignoring case, then id.
     pub fn facilities(&mut self) -> Result<Vec<FacilityRow>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let raw = {
             let mut stmt = tx.prepare("SELECT id, name, structure, security FROM facilities")?;
             let rows = stmt.query_map([], |row| {

@@ -110,7 +110,7 @@ impl Store {
     /// The setup kept under `name`, or the defaults when none was ever saved under it.
     pub fn trade_route_setup(&mut self, name: &str) -> Result<TradeRouteSetup> {
         let name = clean_name(name)?;
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let raw = tx
             .query_row(
                 "SELECT id, from_station, to_station, cargo_m3, budget, sell_mode, \

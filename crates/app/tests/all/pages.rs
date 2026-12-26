@@ -545,7 +545,11 @@ fn start(env: &Env, eve: FakeEve, clock: i64) -> Harness<'static, App> {
     let mut harness = Harness::builder()
         .with_size(vec2(1280.0, 800.0))
         .with_max_steps(crate::SETTLE_STEPS)
-        .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
+        .build_eframe(move |cc| {
+            let mut app = App::new(&cc.egui_ctx, config).expect("the app starts");
+            crate::ui::wait_for_worker(app.shared_mut());
+            app
+        });
     crate::ui::no_images(&mut harness);
     harness.state_mut().shared_mut().market = Arc::new(Prices::new(Box::new(EmptyForge)));
     harness
@@ -657,9 +661,20 @@ fn loaded(harness: &mut Harness<'_, App>) {
     });
 }
 
-/// Clicks the rail entry `label`. The rail is drawn first, so its entry is the first node with
-/// that label.
+/// Opens `label` the way the rail does: a visible page by clicking its rail entry, and a hidden
+/// page directly, since it has no rail entry.
 fn rail(harness: &mut Harness<'_, App>, label: &str) {
+    let hidden = match label {
+        "Today" => Some(Page::Today),
+        "What to build" => Some(Page::WhatToBuild),
+        "Build" => Some(Page::Build),
+        _ => None,
+    };
+    if let Some(page) = hidden {
+        harness.state_mut().show_page(page);
+        harness.run();
+        return;
+    }
     harness
         .get_all_by_label(label)
         .next()

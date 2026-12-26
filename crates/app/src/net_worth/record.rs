@@ -76,7 +76,7 @@ pub fn tick(shared: &mut Shared, seen: &mut BTreeMap<u64, u64>, started: &mut bo
     let mut recorded = Vec::new();
     for id in changed {
         let snapshot = match holdings(shared.session.character_data(id), sde, &recipes) {
-            Ok((holdings, missing_recipe)) => {
+            Ok(Some((holdings, missing_recipe))) => {
                 if missing_recipe {
                     shared.notices.push(Notice::error(concat!(
                         "Could not record net worth: a job's product has no recipe ",
@@ -85,6 +85,7 @@ pub fn tick(shared: &mut Shared, seen: &mut BTreeMap<u64, u64>, started: &mut bo
                 }
                 Snapshot::Seen(holdings)
             }
+            Ok(None) => continue,
             Err(message) => {
                 shared.notices.push(Notice::error(format!(
                     "Could not record net worth: {message}"
@@ -109,30 +110,27 @@ pub fn tick(shared: &mut Shared, seen: &mut BTreeMap<u64, u64>, started: &mut bo
     }
 }
 
-/// The holdings of a character, and whether a job had no recipe for its activity.
+/// The holdings of a character, and whether a job had no recipe for its activity. `None` when the
+/// session holds no data at all for the character.
 fn holdings(
     data: Option<&CharacterData>,
     sde: &Sde,
     recipes: &RecipeBook,
-) -> Result<(Holdings, bool), String> {
+) -> Result<Option<(Holdings, bool)>, String> {
     let Some(data) = data else {
-        let holdings = Holdings {
-            wallet: None,
-            assets: BTreeMap::new(),
-            sell_orders: None,
-            buy_escrow: None,
-            jobs_output: BTreeMap::new(),
-        };
-        return Ok((holdings, false));
+        return Ok(None);
     };
     let orders = data.orders.as_ref().map(|fetched| fetched.data.as_slice());
     let assets = match data.assets.as_ref() {
-        Some(fetched) => asset_units(&fetched.data.assets.assets, sde)?,
-        None => BTreeMap::new(),
+        Some(fetched) => Some(asset_units(&fetched.data.assets.assets, sde)?),
+        None => None,
     };
     let (jobs_output, missing_recipe) = match data.jobs.as_ref() {
-        Some(fetched) => jobs_output(&fetched.data, recipes)?,
-        None => (BTreeMap::new(), false),
+        Some(fetched) => {
+            let (output, missing_recipe) = jobs_output(&fetched.data, recipes)?;
+            (Some(output), missing_recipe)
+        }
+        None => (None, false),
     };
     let holdings = Holdings {
         wallet: data.wallet.as_ref().map(|fetched| fetched.data),
@@ -141,7 +139,7 @@ fn holdings(
         buy_escrow: orders.map(escrow_total).transpose()?,
         jobs_output,
     };
-    Ok((holdings, missing_recipe))
+    Ok(Some((holdings, missing_recipe)))
 }
 
 /// The units held by type, blueprints left out. A failed SDE lookup is an error, since the
@@ -252,8 +250,12 @@ fn latest_types(store: &mut Store, now: i64) -> Result<BTreeSet<TypeId>, String>
     };
     for member in point.members.values() {
         if let Snapshot::Seen(holdings) = &member.snapshot {
-            types.extend(holdings.assets.keys().copied());
-            types.extend(holdings.jobs_output.keys().copied());
+            if let Some(assets) = &holdings.assets {
+                types.extend(assets.keys().copied());
+            }
+            if let Some(jobs) = &holdings.jobs_output {
+                types.extend(jobs.keys().copied());
+            }
         }
     }
     Ok(types)
@@ -378,4 +380,239 @@ impl CopyJob {
 /// still used.
 fn lock(notices: &Mutex<Vec<Notice>>) -> MutexGuard<'_, Vec<Notice>> {
     notices.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::Write;
+    use std::ops::ControlFlow;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use egui::Context;
+    use mop_core::money::Money;
+    use mop_core::net_worth::{CharacterKey, Holdings, Part, Record, Snapshot, points, value_with};
+    use mop_esi::character_data::{CharacterData, Fetched};
+    use mop_esi::characters::{Character, Login};
+    use mop_esi::error::EsiError;
+    use mop_esi::http::{Http, HttpRequest, HttpResponse};
+    use mop_esi::industry::IndustryData;
+    use mop_market::error::MarketError;
+    use mop_market::fuzzwork::{BytesHttp, BytesResponse};
+    use mop_sde::{Fetch, FetchError, Sde, import};
+    use mop_store::{Density, Store};
+    use tempfile::TempDir;
+
+    use crate::Shared;
+    use crate::build::prices::Prices;
+    use crate::claims::ClaimsState;
+    use crate::selection::Selection;
+    use crate::session::{NoEve, Session};
+    use crate::theme::Style;
+    use crate::worker::Worker;
+
+    use super::tick;
+
+    const NOW: i64 = 1_000_000_000;
+    const MAIN: u64 = 2_112_000_001;
+    const FIXTURE: &str = "../sde/tests/fixtures/sde-3607705";
+
+    struct NoNetwork;
+
+    impl Fetch for NoNetwork {
+        fn get_text(&self, _url: &str) -> Result<String, FetchError> {
+            Err(FetchError::Http { status: 503 })
+        }
+
+        fn download(
+            &self,
+            _url: &str,
+            _dest: &mut dyn Write,
+            _progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
+        ) -> Result<u64, FetchError> {
+            Err(FetchError::Http { status: 503 })
+        }
+    }
+
+    struct NoHttp;
+
+    impl BytesHttp for NoHttp {
+        fn get_bytes(
+            &self,
+            _url: &str,
+            _if_none_match: Option<&str>,
+        ) -> Result<BytesResponse, MarketError> {
+            Err(MarketError::Network("not in these tests".to_owned()))
+        }
+    }
+
+    struct NoPlex;
+
+    impl Http for NoPlex {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            Err(EsiError::Network("not in these tests".to_owned()))
+        }
+    }
+
+    fn isk(text: &str) -> Money {
+        Money::parse_isk(text).expect("a test amount")
+    }
+
+    fn character(id: u64) -> Character {
+        Character {
+            id,
+            name: format!("Character {id}"),
+            scopes: BTreeSet::new(),
+            added_at: NOW,
+            login: Login::Ok,
+        }
+    }
+
+    fn wallet_data(wallet: &str) -> CharacterData {
+        let mut data = CharacterData::new(MAIN);
+        data.wallet = Some(Fetched {
+            data: isk(wallet),
+            fetched_at: 990_000,
+            last_modified: None,
+            expires: None,
+        });
+        data
+    }
+
+    fn shared(dir: &TempDir, clock: Arc<AtomicI64>) -> Shared {
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("the data folder");
+        let sde_path = root.join("sde.sqlite");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+        import(&fixture, &sde_path).expect("the fixture imports");
+        let sde = Sde::open(&sde_path).expect("the game data opens");
+        let store = Store::open(&root.join("user.sqlite"), NOW)
+            .expect("the store opens")
+            .store;
+        let clock: crate::Clock = Box::new(move || clock.load(Ordering::SeqCst));
+        Shared {
+            sde: Some(sde),
+            store,
+            worker: Worker::spawn(Context::default(), Box::new(NoNetwork)),
+            market: Arc::new(Prices::new(Box::new(NoHttp))),
+            plex_http: Arc::new(NoPlex),
+            copy_notices: Arc::new(Mutex::new(Vec::new())),
+            style: Style::eve_dense(),
+            density: Density::Normal,
+            rail_icons_only: false,
+            refresh_while_open: false,
+            data_dir: root,
+            notices: Vec::new(),
+            clock,
+            session: Session::new(Box::new(NoEve)),
+            selection: Selection::default(),
+            industry: IndustryData::default(),
+            claims: ClaimsState::default(),
+        }
+    }
+
+    #[test]
+    fn a_removed_character_leaves_later_points_but_not_earlier_ones() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut store = Store::open(&dir.path().join("user.sqlite"), 0)
+            .expect("the store opens")
+            .store;
+        let key = CharacterKey::Id(MAIN);
+        let holdings = Holdings {
+            wallet: Some(isk("100.00")),
+            assets: Some(BTreeMap::new()),
+            sell_orders: Some(Money::ZERO),
+            buy_escrow: Some(Money::ZERO),
+            jobs_output: Some(BTreeMap::new()),
+        };
+        store
+            .add_record(&Record {
+                character: key.clone(),
+                at: 10,
+                snapshot: Snapshot::Seen(holdings),
+            })
+            .expect("the seen record is written");
+        store
+            .add_record(&Record {
+                character: key.clone(),
+                at: 20,
+                snapshot: Snapshot::Removed,
+            })
+            .expect("the removal record is written");
+        let records = store.records(0, 30).expect("records read");
+        let built = points(&records).points;
+        let at_10 = built
+            .iter()
+            .find(|point| point.at == 10)
+            .expect("the point at 10");
+        let at_20 = built
+            .iter()
+            .find(|point| point.at == 20)
+            .expect("the point at 20");
+        assert!(at_10.members.contains_key(&key));
+        assert!(!at_20.members.contains_key(&key));
+        let shown: BTreeSet<Part> = Part::ALL.iter().copied().collect();
+        assert_eq!(
+            value_with(at_10, &|_, _| None, &shown)
+                .expect("the point values")
+                .total,
+            isk("100.00")
+        );
+        assert_eq!(
+            value_with(at_20, &|_, _| None, &shown)
+                .expect("the point values")
+                .total,
+            Money::ZERO
+        );
+    }
+
+    #[test]
+    fn a_character_without_data_writes_no_record_and_is_recorded_once_data_arrives() {
+        let dir = TempDir::new().expect("a temp folder");
+        let clock = Arc::new(AtomicI64::new(10));
+        let mut shared = shared(&dir, Arc::clone(&clock));
+        let mut seen = BTreeMap::new();
+        let mut started = false;
+        tick(&mut shared, &mut seen, &mut started);
+
+        shared.session.put_character(character(MAIN));
+        tick(&mut shared, &mut seen, &mut started);
+        assert_eq!(shared.store.records(0, 100).expect("records read").len(), 0);
+
+        clock.store(20, Ordering::SeqCst);
+        shared.session.replace(wallet_data("100.00"));
+        tick(&mut shared, &mut seen, &mut started);
+        let records = shared.store.records(0, 100).expect("records read");
+        assert_eq!(records.len(), 1);
+        match &records[0].snapshot {
+            Snapshot::Seen(holdings) => assert_eq!(holdings.wallet, Some(isk("100.00"))),
+            Snapshot::Imported(_) | Snapshot::Removed => panic!("expected a seen record"),
+        }
+
+        clock.store(30, Ordering::SeqCst);
+        shared.session.remove_character(MAIN);
+        shared
+            .store
+            .add_record(&Record {
+                character: CharacterKey::Id(MAIN),
+                at: 30,
+                snapshot: Snapshot::Removed,
+            })
+            .expect("the removal record is written");
+        clock.store(40, Ordering::SeqCst);
+        shared.session.put_character(character(MAIN));
+        tick(&mut shared, &mut seen, &mut started);
+        clock.store(50, Ordering::SeqCst);
+        shared.session.replace(wallet_data("120.00"));
+        tick(&mut shared, &mut seen, &mut started);
+        let records = shared.store.records(0, 100).expect("records read");
+        assert_eq!(records.len(), 3);
+        assert!(matches!(records[1].snapshot, Snapshot::Removed));
+        match &records[2].snapshot {
+            Snapshot::Seen(holdings) => assert_eq!(holdings.wallet, Some(isk("120.00"))),
+            Snapshot::Imported(_) | Snapshot::Removed => panic!("expected a seen record"),
+        }
+    }
 }

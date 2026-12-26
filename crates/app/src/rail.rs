@@ -27,10 +27,30 @@ const ENTRY_PAD: f32 = 10.0;
 const ENTRY_GAP: f32 = 10.0;
 
 /// The space between two entries.
-const ENTRY_SPACE: f32 = 2.0;
+pub(crate) const ENTRY_SPACE: f32 = 2.0;
 
 /// The width of the selected entry's bar on its left edge.
 const SELECTED_BAR: f32 = 3.0;
+
+/// The rail's page groups, top to bottom, with a divider between each pair of groups.
+const GROUPS: [&[Page]; 3] = [
+    &[Page::Markets, Page::Orders],
+    &[Page::Stockpiles, Page::Assets, Page::NetWorth],
+    &[Page::Jobs],
+];
+
+/// The pages anchored to the bottom of the rail, top to bottom.
+const BOTTOM: [Page; 2] = [Page::Characters, Page::Setup];
+
+/// The rail's page groups, top to bottom, with a divider between each pair of groups.
+pub(crate) fn groups() -> &'static [&'static [Page]] {
+    &GROUPS
+}
+
+/// The pages anchored to the bottom of the rail, top to bottom.
+pub(crate) fn bottom() -> &'static [Page] {
+    &BOTTOM
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -96,7 +116,7 @@ impl Page {
     }
 
     /// The icon that sits before the label.
-    fn icon(self) -> &'static str {
+    pub(crate) fn icon(self) -> &'static str {
         match self {
             Self::Today => regular::SUN,
             Self::Markets => regular::SHOPPING_CART,
@@ -110,11 +130,6 @@ impl Page {
             Self::Characters => regular::USERS,
             Self::Setup => regular::GEAR,
         }
-    }
-
-    /// Whether an entry starts a group, and so has a line above it.
-    fn starts_group(self) -> bool {
-        matches!(self, Self::WhatToBuild | Self::Assets | Self::Characters)
     }
 }
 
@@ -301,27 +316,51 @@ fn entry_button(
     }
 }
 
-/// Draws one entry per page in [`Page::ALL`] order, with a group line above the entries that start
-/// a group, and returns the page clicked, if any.
+/// Draws one entry per rail page in [`groups`] order with a line between groups, then the pages
+/// in [`bottom`] anchored to the panel's bottom. Returns the page clicked, if any.
 fn entries(ui: &mut Ui, style: &Style, page: Page, metrics: Metrics) -> Option<Page> {
     let mut clicked = None;
-    for entry in Page::ALL {
-        if entry.starts_group() {
+    for (index, group) in groups().iter().enumerate() {
+        if index > 0 {
             divider(ui, style);
         }
-        let response = entry_button(
-            ui,
-            style,
-            metrics,
-            entry.icon(),
-            entry.label(),
-            entry.title(),
-            page == entry,
-        );
-        if response.clicked() {
-            clicked = Some(entry);
+        for &entry in *group {
+            let response = entry_button(
+                ui,
+                style,
+                metrics,
+                entry.icon(),
+                entry.label(),
+                entry.title(),
+                page == entry,
+            );
+            if response.clicked() {
+                clicked = Some(entry);
+            }
         }
     }
+    let align = if metrics.icons_only {
+        egui::Align::Center
+    } else {
+        egui::Align::LEFT
+    };
+    ui.with_layout(egui::Layout::bottom_up(align), |ui| {
+        ui.spacing_mut().item_spacing.y = ENTRY_SPACE;
+        for &entry in bottom().iter().rev() {
+            let response = entry_button(
+                ui,
+                style,
+                metrics,
+                entry.icon(),
+                entry.label(),
+                entry.title(),
+                page == entry,
+            );
+            if response.clicked() {
+                clicked = Some(entry);
+            }
+        }
+    });
     clicked
 }
 
@@ -344,6 +383,40 @@ mod tests {
                 },
                 page,
             )
+    }
+
+    /// The pages the rail lists, top to bottom.
+    fn rail_pages() -> Vec<Page> {
+        groups()
+            .iter()
+            .flat_map(|group| group.iter().copied())
+            .chain(bottom().iter().copied())
+            .collect()
+    }
+
+    /// The pages the rail hides.
+    const HIDDEN: [Page; 3] = [Page::Today, Page::WhatToBuild, Page::Build];
+
+    /// The horizontal divider lines' y positions, top to bottom.
+    fn divider_ys(harness: &Harness<'_, Page>) -> Vec<f32> {
+        fn collect(shape: &egui::Shape, ys: &mut Vec<f32>) {
+            if let egui::Shape::Vec(shapes) = shape {
+                for shape in shapes {
+                    collect(shape, ys);
+                }
+            }
+            if let egui::Shape::LineSegment { points, .. } = shape
+                && near(points[0].y, points[1].y)
+            {
+                ys.push(points[0].y);
+            }
+        }
+        let mut ys = Vec::new();
+        for clipped in &harness.output().shapes {
+            collect(&clipped.shape, &mut ys);
+        }
+        ys.sort_by(|a, b| a.total_cmp(b));
+        ys
     }
 
     /// Whether two lengths are the same to within a fraction of a pixel.
@@ -386,9 +459,9 @@ mod tests {
 
     #[test]
     fn a_rail_entry_is_34_tall_and_156_wide() {
-        let mut harness = rail(Page::Build, false);
+        let mut harness = rail(Page::Orders, false);
         harness.run_steps(2);
-        let rect = harness.get_by_label(Page::Build.label()).rect();
+        let rect = harness.get_by_label(Page::Orders.label()).rect();
         assert!(near(rect.height(), 34.0), "{} tall", rect.height());
         assert!(near(rect.width(), 156.0), "{} wide", rect.width());
     }
@@ -396,10 +469,10 @@ mod tests {
     #[test]
     fn the_page_on_show_has_a_thin_amber_bar_on_the_left_of_its_entry() {
         let style = Style::eve_dense();
-        let mut build = rail(Page::Build, false);
-        build.run_steps(2);
-        let entry = build.get_by_label(Page::Build.label()).rect();
-        let bars = filled_rects(&build, style.accent);
+        let mut shown = rail(Page::Orders, false);
+        shown.run_steps(2);
+        let entry = shown.get_by_label(Page::Orders.label()).rect();
+        let bars = filled_rects(&shown, style.accent);
         assert_eq!(bars.len(), 1, "one amber bar on the rail");
         let bar = bars[0];
         assert!(near(bar.width(), 3.0), "{} wide", bar.width());
@@ -407,14 +480,14 @@ mod tests {
         assert!(near(bar.left(), entry.left()), "on the entry's left edge");
         assert!(near(bar.top(), entry.top()), "on the entry's top edge");
 
-        let mut today = rail(Page::Today, false);
-        today.run_steps(2);
-        let build_entry = today.get_by_label(Page::Build.label()).rect();
+        let mut other = rail(Page::Markets, false);
+        other.run_steps(2);
+        let orders_entry = other.get_by_label(Page::Orders.label()).rect();
         assert!(
-            !filled_rects(&today, style.accent)
+            !filled_rects(&other, style.accent)
                 .iter()
-                .any(|bar| near(bar.top(), build_entry.top())),
-            "Build has no amber bar while Today is on show"
+                .any(|bar| near(bar.top(), orders_entry.top())),
+            "Orders has no amber bar while Markets is on show"
         );
     }
 
@@ -444,14 +517,22 @@ mod tests {
     }
 
     #[test]
-    fn the_rail_holds_one_entry_per_page() {
-        let mut harness = rail(Page::Build, false);
+    fn the_rail_holds_one_entry_per_rail_page() {
+        let mut harness = rail(Page::Markets, false);
         harness.run_steps(2);
-        for page in Page::ALL {
+        for page in rail_pages() {
             assert_eq!(
                 harness.query_all_by_label(page.label()).count(),
                 1,
                 "one entry for {}",
+                page.label()
+            );
+        }
+        for page in HIDDEN {
+            assert_eq!(
+                harness.query_all_by_label(page.label()).count(),
+                0,
+                "no entry for {}",
                 page.label()
             );
         }
@@ -465,6 +546,113 @@ mod tests {
             assert!(
                 harness.query_by_label(label).is_none(),
                 "no menu item {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_rail_orders_pages_in_groups_with_bottom_items_anchored_in_both_modes() {
+        let style = Style::eve_dense();
+        for icons_only in [false, true] {
+            let mut harness = rail(Page::Markets, icons_only);
+            harness.run_steps(2);
+            let pages = rail_pages();
+            let rects: Vec<Rect> = pages
+                .iter()
+                .map(|page| harness.get_by_label(page.label()).rect())
+                .collect();
+            for pair in rects.windows(2) {
+                assert!(
+                    pair[1].top() > pair[0].bottom(),
+                    "each rail entry is below the one before it"
+                );
+            }
+            for page in HIDDEN {
+                assert!(
+                    harness.query_by_label(page.label()).is_none(),
+                    "{} has no rail entry",
+                    page.label()
+                );
+            }
+            let lines = divider_ys(&harness);
+            assert_eq!(lines.len(), 2, "two group dividers");
+            let order = harness.get_by_label(Page::Orders.label()).rect();
+            let stockpiles = harness.get_by_label(Page::Stockpiles.label()).rect();
+            let net_worth = harness.get_by_label(Page::NetWorth.label()).rect();
+            let jobs = harness.get_by_label(Page::Jobs.label()).rect();
+            assert!(lines[0] > order.bottom() && lines[0] < stockpiles.top());
+            assert!(lines[1] > net_worth.bottom() && lines[1] < jobs.top());
+
+            let ordinary = pages
+                .windows(2)
+                .map(|pair| {
+                    let above = harness.get_by_label(pair[0].label()).rect();
+                    let below = harness.get_by_label(pair[1].label()).rect();
+                    below.top() - above.bottom()
+                })
+                .fold(f32::MAX, f32::min);
+            let settings = harness.get_by_label(Page::Setup.label()).rect();
+            let characters = harness.get_by_label(Page::Characters.label()).rect();
+            assert!(
+                settings.bottom() > harness.ctx.content_rect().bottom() - style.sizes.rail_row,
+                "Settings sits at the bottom of the rail"
+            );
+            let group_gap = stockpiles.top() - order.bottom();
+            assert!(
+                characters.top() - jobs.bottom() > group_gap + style.sizes.rail_row,
+                "the bottom items are pushed down away from Jobs"
+            );
+            assert!(
+                near(settings.top() - characters.bottom(), ordinary),
+                "the bottom entries keep the ordinary gap"
+            );
+        }
+    }
+
+    #[test]
+    fn clicking_each_rail_page_changes_to_it_and_hidden_pages_have_no_entry() {
+        for icons_only in [false, true] {
+            let mut harness = rail(Page::Today, icons_only);
+            harness.run_steps(2);
+            for page in HIDDEN {
+                assert!(
+                    harness.query_by_label(page.label()).is_none(),
+                    "{} has no rail entry",
+                    page.label()
+                );
+            }
+            for page in rail_pages() {
+                harness.get_by_label(page.label()).click();
+                harness.run();
+                assert_eq!(*harness.state(), page, "{} is shown", page.label());
+            }
+        }
+    }
+
+    #[test]
+    fn the_icons_only_rail_draws_the_same_groups_and_bottom_as_labelled() {
+        let mut labelled = rail(Page::Orders, false);
+        labelled.run_steps(2);
+        let mut icons = rail(Page::Orders, true);
+        icons.run_steps(2);
+        let labelled_lines = divider_ys(&labelled);
+        let icon_lines = divider_ys(&icons);
+        assert_eq!(labelled_lines.len(), icon_lines.len(), "same dividers");
+        for (left, right) in labelled_lines.iter().zip(&icon_lines) {
+            assert!(near(*left, *right), "divider at the same height");
+        }
+        for page in rail_pages() {
+            let wide = labelled.get_by_label(page.label()).rect();
+            let narrow = icons.get_by_label(page.label()).rect();
+            assert!(
+                near(wide.top(), narrow.top()),
+                "{} has the same top",
+                page.label()
+            );
+            assert!(
+                near(wide.bottom(), narrow.bottom()),
+                "{} has the same bottom",
+                page.label()
             );
         }
     }

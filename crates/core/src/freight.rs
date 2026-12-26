@@ -12,6 +12,9 @@ use crate::industry::TypeId;
 use crate::money::{Money, Rate};
 use crate::volume::Volume;
 
+pub mod share;
+pub use share::{LineShare, SharedQuote, UnitCharge, shared_quote, unit_charge};
+
 /// What a freight service charges. Every part is optional: `None` means "not charged" or "no limit".
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RateCard {

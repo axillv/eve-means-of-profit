@@ -44,7 +44,7 @@ impl Store {
 
     /// The name the user typed for a structure, or `None` when there is none.
     pub fn structure_name(&mut self, id: i64) -> Result<Option<String>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let name = tx
             .query_row(
                 "SELECT name FROM structure_names WHERE structure_id = ?1",
@@ -58,7 +58,7 @@ impl Store {
 
     /// Every name the user typed, by structure id.
     pub fn structure_names(&mut self) -> Result<BTreeMap<i64, String>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let names = {
             let mut stmt =
                 tx.prepare("SELECT structure_id, name FROM structure_names ORDER BY structure_id")?;

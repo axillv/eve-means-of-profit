@@ -81,7 +81,7 @@ fn standing_from_stored(value: i64, column: &str) -> Result<Standing> {
 
 impl Store {
     pub fn facility_costs(&mut self, id: i64) -> Result<FacilityCosts> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let costs = read_facility_costs(&tx, id)?.ok_or(StoreError::NotFound)?;
         tx.commit()?;
         Ok(costs)
@@ -89,7 +89,7 @@ impl Store {
 
     /// Every facility's costs, by facility id.
     pub fn all_facility_costs(&mut self) -> Result<BTreeMap<i64, FacilityCosts>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let raw = {
             let mut stmt = tx.prepare("SELECT id, system, tax_ppm FROM facilities")?;
             let rows = stmt.query_map([], |row| {
@@ -131,7 +131,7 @@ impl Store {
     }
 
     pub fn fee_settings(&mut self) -> Result<FeeSettings> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let raw = tx
             .query_row(
                 "SELECT accounting, broker_relations, faction_standing, corporation_standing, \

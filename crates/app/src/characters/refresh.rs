@@ -8,6 +8,7 @@ use mop_esi::error::EsiError;
 use mop_esi::places::{FIRST_STRUCTURE_ID, StructureNames};
 use mop_esi::wallet::{JournalEntry, WalletTransaction};
 use mop_store::changes::{AssetRow, JobRow, OrderRow};
+use mop_store::hub_sales::Placement;
 use mop_store::wallet::{JournalRow, TransactionRow};
 use mop_store::{Store, StoreError};
 
@@ -148,7 +149,19 @@ fn record_fetched(
                     volume_remain: order.volume_remain,
                 })
                 .collect();
-            store.record_orders(data.character_id, held.fetched_at, &rows)
+            let recorded = store.record_orders(data.character_id, held.fetched_at, &rows)?;
+            let placements: Vec<Placement> = held
+                .data
+                .iter()
+                .filter(|order| !order.is_corporation)
+                .map(|order| Placement {
+                    order_id: order.order_id,
+                    location_id: order.location_id,
+                    issued: order.issued,
+                })
+                .collect();
+            store.record_placements(data.character_id, &placements)?;
+            Ok(recorded)
         }
         Kind::Jobs => {
             let Some(held) = &data.jobs else {
@@ -484,6 +497,91 @@ mod tests {
             cost: cost.map(Money::from_ten_thousandths),
             licensed_runs: None,
         }
+    }
+
+    #[test]
+    fn an_order_refresh_keeps_each_character_placements_and_leaves_out_corporation_orders() {
+        let (_dir, mut store) = open_temp();
+        let now = 1_800_000_000;
+        let first_station = 60_000_001;
+        let second_station = 60_000_002;
+        let corp_station = 60_000_003;
+        let mut first = order(7001, false, 57_500, 10);
+        first.location_id = first_station;
+        first.issued = now - 300;
+        let mut second = order(7002, true, 50_000, 5);
+        second.location_id = second_station;
+        second.issued = now - 200;
+        let mut corporation = order(7003, false, 57_500, 10);
+        corporation.location_id = corp_station;
+        corporation.issued = now - 100;
+        corporation.is_corporation = true;
+        let mut data = assets_data();
+        data.orders = Some(held(vec![first, second, corporation], now - 1_000));
+        assert_eq!(
+            record_fetched(&mut store, &data, Kind::Orders).expect("orders"),
+            3
+        );
+        let fee = |id, at, amount| JournalRow {
+            id,
+            at,
+            ref_type: "brokers_fee".to_owned(),
+            ref_id: None,
+            first_party_id: None,
+            second_party_id: None,
+            amount: Some(Money::from_ten_thousandths(amount)),
+            balance: None,
+            reason: None,
+            tax: None,
+            tax_receiver_id: None,
+            context_id: None,
+            context_id_type: None,
+            description: String::new(),
+        };
+        store
+            .save_journal(
+                CHARACTER,
+                now,
+                &[
+                    fee(1, now - 300, -100_000),
+                    fee(2, now - 200, -200_000),
+                    fee(3, now - 100, -300_000),
+                ],
+            )
+            .expect("journal");
+        let sales = store
+            .hub_sales(first_station, second_station, &[CHARACTER], 10_000_002, now)
+            .expect("sales");
+        assert_eq!(sales.fees, Some(Money::from_ten_thousandths(100_000)));
+        assert_eq!(
+            sales.unmatched_fees,
+            Some(Money::from_ten_thousandths(300_000))
+        );
+        let swapped = store
+            .hub_sales(second_station, first_station, &[CHARACTER], 10_000_002, now)
+            .expect("sales");
+        assert_eq!(swapped.fees, Some(Money::from_ten_thousandths(200_000)));
+        assert_eq!(
+            swapped.unmatched_fees,
+            Some(Money::from_ten_thousandths(300_000))
+        );
+
+        assert_eq!(
+            record_fetched(&mut store, &data, Kind::Orders).expect("orders again"),
+            0
+        );
+        assert_eq!(
+            store
+                .hub_sales(first_station, second_station, &[CHARACTER], 10_000_002, now)
+                .expect("sales again"),
+            sales
+        );
+        assert_eq!(
+            store
+                .hub_sales(second_station, first_station, &[CHARACTER], 10_000_002, now)
+                .expect("swapped again"),
+            swapped
+        );
     }
 
     #[test]

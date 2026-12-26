@@ -140,7 +140,7 @@ impl Store {
     /// The rows come by item id.
     pub fn blueprints(&mut self, character_id: u64) -> Result<Option<StoredBlueprints>> {
         let character = to_stored_u64(character_id)?;
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let fetched_at: Option<i64> = tx
             .query_row(
                 "SELECT fetched_at FROM blueprint_fetches WHERE character_id = ?1",
@@ -162,7 +162,7 @@ impl Store {
 
     /// Every character's saved blueprints, by character id; each's rows by item id.
     pub fn all_blueprints(&mut self) -> Result<Vec<StoredBlueprints>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let mut all = Vec::new();
         {
             let mut stmt = tx.prepare(
@@ -203,7 +203,7 @@ impl Store {
 
     /// Every blueprint's override, by blueprint id.
     pub fn overrides(&mut self) -> Result<Vec<BlueprintOverride>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let found = read_overrides(&tx)?;
         tx.commit()?;
         Ok(found)
@@ -211,7 +211,7 @@ impl Store {
 
     /// One blueprint's override, or `None` when it has none.
     pub fn override_for(&mut self, blueprint: TypeId) -> Result<Option<BlueprintOverride>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let found = read_override(&tx, blueprint)?;
         tx.commit()?;
         Ok(found)
@@ -254,7 +254,7 @@ impl Store {
 
     /// A plan's saved blueprint copies, by blueprint id.
     pub fn plan_blueprints(&mut self, plan: i64) -> Result<Vec<BlueprintCopy>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let found = read_plan_blueprints(&tx, plan)?;
         tx.commit()?;
         Ok(found)

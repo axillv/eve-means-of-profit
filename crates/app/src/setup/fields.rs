@@ -60,17 +60,17 @@ pub(super) fn text_field(
 }
 
 /// An optional amount of ISK: empty is `None`.
-pub(super) fn isk(label: &str, text: &str) -> Result<Option<Money>, String> {
+pub(crate) fn isk(label: &str, text: &str) -> Result<Option<Money>, String> {
     optional(label, text, Money::parse_isk)
 }
 
 /// An optional percentage such as `0.5`: empty is `None`.
-pub(super) fn percent(label: &str, text: &str) -> Result<Option<Rate>, String> {
+pub(crate) fn percent(label: &str, text: &str) -> Result<Option<Rate>, String> {
     optional(label, text, Rate::parse_percent)
 }
 
 /// An optional volume in m³, with the grouping of [`Money::parse_isk`] (`360,000.5`): empty is `None`.
-pub(super) fn m3(label: &str, text: &str) -> Result<Option<Volume>, String> {
+pub(crate) fn m3(label: &str, text: &str) -> Result<Option<Volume>, String> {
     optional(label, text, |text| Volume::parse_decimal(&ungroup(text)?))
 }
 

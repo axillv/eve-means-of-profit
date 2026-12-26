@@ -122,7 +122,7 @@ impl Store {
     /// The stock source of a plan: pasted, or the characters and places it reads. Reading a scope
     /// with no place rows gives all places.
     pub fn plan_stock(&mut self, id: i64) -> Result<PlanStock> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let stock = match source_of(&tx, id)?.ok_or(StoreError::NotFound)? {
             0 => PlanStock::Pasted,
             1 => PlanStock::Characters(StockScope {
@@ -196,7 +196,7 @@ impl Store {
 
     /// The plans with Reserve on, in Plans list order.
     pub fn reserving_plans(&mut self) -> Result<Vec<i64>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let ids = {
             let mut stmt =
                 tx.prepare("SELECT id FROM plans WHERE reserve = 1 ORDER BY position, id")?;
@@ -233,7 +233,7 @@ impl Store {
 
     /// Every assignment: the running job, then the plan it is assigned to.
     pub fn job_assignments(&mut self) -> Result<BTreeMap<i64, i64>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.read_tx()?;
         let rows = {
             let mut stmt = tx.prepare("SELECT job_id, plan_id FROM job_assignments")?;
             stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?

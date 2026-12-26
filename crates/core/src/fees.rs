@@ -160,10 +160,8 @@ impl BrokerCharge {
     }
 }
 
-/// The broker and SCC on an order worth `order_value`.
-///
-/// The broker part is at least 100.00 ISK; the SCC part has no minimum. Both are rounded to 0.01 ISK.
-pub fn broker_charge(order_value: Money, fee: BrokerFee) -> Result<BrokerCharge, FeeError> {
+/// The broker and SCC on an order worth `order_value`, at the rates without the broker minimum.
+fn broker_at_rates(order_value: Money, fee: BrokerFee) -> Result<BrokerCharge, FeeError> {
     if order_value < Money::ZERO {
         return Err(FeeError::Negative);
     }
@@ -171,12 +169,23 @@ pub fn broker_charge(order_value: Money, fee: BrokerFee) -> Result<BrokerCharge,
         BrokerFee::Npc(rate) => (rate, None),
         BrokerFee::Structure { owner, scc } => (owner, Some(scc)),
     };
-    let broker = round_to_cents(order_value, broker_rate)?.max(MINIMUM_BROKER_FEE);
+    let broker = round_to_cents(order_value, broker_rate)?;
     let scc = match scc_rate {
         Some(rate) => round_to_cents(order_value, rate)?,
         None => Money::ZERO,
     };
     Ok(BrokerCharge { broker, scc })
+}
+
+/// The broker and SCC on an order worth `order_value`.
+///
+/// The broker part is at least 100.00 ISK; the SCC part has no minimum. Both are rounded to 0.01 ISK.
+pub fn broker_charge(order_value: Money, fee: BrokerFee) -> Result<BrokerCharge, FeeError> {
+    let charge = broker_at_rates(order_value, fee)?;
+    Ok(BrokerCharge {
+        broker: charge.broker.max(MINIMUM_BROKER_FEE),
+        scc: charge.scc,
+    })
 }
 
 /// The sales tax on a sale worth `gross`, rounded to 0.0001 ISK.
@@ -197,9 +206,8 @@ pub struct SellFees {
     pub net: Money,
 }
 
-/// A sell order: the broker fee when placed, sales tax when it sells.
-pub fn sell_order(gross: Money, fee: BrokerFee, tax: Rate) -> Result<SellFees, FeeError> {
-    let charge = broker_charge(gross, fee)?;
+/// The fees of a sale worth `gross` on which `charge` was taken.
+fn sell_fees(gross: Money, charge: BrokerCharge, tax: Rate) -> Result<SellFees, FeeError> {
     let tax = sales_tax(gross, tax)?;
     let net = gross
         .checked_sub(charge.broker)
@@ -212,6 +220,21 @@ pub fn sell_order(gross: Money, fee: BrokerFee, tax: Rate) -> Result<SellFees, F
         tax,
         net,
     })
+}
+
+/// A sell order: the broker fee when placed, sales tax when it sells.
+pub fn sell_order(gross: Money, fee: BrokerFee, tax: Rate) -> Result<SellFees, FeeError> {
+    let charge = broker_charge(gross, fee)?;
+    sell_fees(gross, charge, tax)
+}
+
+/// One unit's share of a sell order: the broker rate and structure SCC on the price, with no
+/// 100.00 ISK per-order broker minimum, and sales tax.
+///
+/// Profit per unit uses this; the whole order is still charged `sell_order`.
+pub fn sell_order_per_unit(gross: Money, fee: BrokerFee, tax: Rate) -> Result<SellFees, FeeError> {
+    let charge = broker_at_rates(gross, fee)?;
+    sell_fees(gross, charge, tax)
 }
 
 /// An instant sell into a buy order: sales tax only.
@@ -495,6 +518,47 @@ mod tests {
                 tax: isk("3.75"),
                 net: isk("-53.75"),
             })
+        );
+    }
+
+    #[test]
+    fn sell_order_per_unit_charges_the_rates_without_the_minimum() {
+        let fee = BrokerFee::Npc(ppm(10_000));
+        let tax = ppm(33_700);
+        assert_eq!(
+            super::sell_order_per_unit(isk("12.40"), fee, tax),
+            Ok(SellFees {
+                broker: isk("0.12"),
+                scc: Money::ZERO,
+                tax: Money::from_ten_thousandths(4_179),
+                net: Money::from_ten_thousandths(118_621),
+            })
+        );
+        let structure = BrokerFee::Structure {
+            owner: ppm(10_000),
+            scc: ppm(5_000),
+        };
+        assert_eq!(
+            super::sell_order_per_unit(isk("12.40"), structure, tax),
+            Ok(SellFees {
+                broker: isk("0.12"),
+                scc: isk("0.06"),
+                tax: Money::from_ten_thousandths(4_179),
+                net: Money::from_ten_thousandths(118_021),
+            })
+        );
+        assert_eq!(
+            super::sell_order_per_unit(isk("1,089,000.00"), fee, tax),
+            Ok(SellFees {
+                broker: isk("10,890.00"),
+                scc: Money::ZERO,
+                tax: isk("36,699.30"),
+                net: isk("1,041,410.70"),
+            })
+        );
+        assert_eq!(
+            super::sell_order_per_unit(isk("-1.00"), fee, tax),
+            Err(FeeError::Negative)
         );
     }
 
