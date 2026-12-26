@@ -4,7 +4,7 @@
 
 A desktop app for EVE Online traders and industrialists, for Windows, Linux and macOS. It shows what to haul between two markets, what to restock, and what your characters own. Your data stays on your computer. There is no server behind the app.
 
-Need help or have feedback? [Join the Discord](https://discord.gg/dsj7DNgw4R).
+Need help or have feedback? [Join the Discord](https://discord.gg/YTbCbuYGR5).
 
 ## What it does
 
