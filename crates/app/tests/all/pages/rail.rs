@@ -3,10 +3,11 @@ use super::*;
 use eve_means_of_profit::rail;
 
 /// The pages on the rail, top to bottom, with Characters and Settings at the bottom.
-fn rail_pages() -> [Page; 8] {
+fn rail_pages() -> [Page; 9] {
     [
         Page::Markets,
         Page::Orders,
+        Page::Wallet,
         Page::Stockpiles,
         Page::Assets,
         Page::NetWorth,
@@ -23,7 +24,7 @@ const HIDDEN: [Page; 3] = [Page::Today, Page::WhatToBuild, Page::Build];
 fn page_panels(page: Page) -> &'static [&'static str] {
     match page {
         Page::Today => &["Today"],
-        Page::Markets => &[],
+        Page::Markets | Page::Wallet => &[],
         Page::WhatToBuild => &["What could I build?"],
         Page::Build => &["Plans", "Plan", "Steps", "Buy list"],
         Page::Stockpiles => &["Stockpiles", "Contents"],
@@ -32,7 +33,7 @@ fn page_panels(page: Page) -> &'static [&'static str] {
         Page::Assets => &["Places", "Assets"],
         Page::NetWorth => &["Net worth", "By character", "Right now"],
         Page::Characters => &["Characters", "jEve data"],
-        Page::Setup => &["Facilities", "Freight services", "Price rule"],
+        Page::Setup => &["Facilities", "Freight services", "Price rules"],
     }
 }
 
@@ -81,7 +82,7 @@ fn the_settings_entry_is_on_the_rail_once_and_shows_the_settings_panels() {
 
     harness.state_mut().show_page(Page::Setup);
     harness.run();
-    for panel in ["Facilities", "Freight services", "Price rule"] {
+    for panel in ["Facilities", "Freight services", "Price rules"] {
         assert!(shown(&harness, panel), "{panel} is shown");
     }
 }
