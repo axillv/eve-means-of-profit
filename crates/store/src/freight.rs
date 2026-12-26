@@ -296,6 +296,81 @@ impl Store {
         Ok(())
     }
 
+    /// Moves a service to another route and saves its name and rates in the same step, keeping its
+    /// id. Refused when the name is taken on the new route, when the service or route is unknown, or
+    /// when a plan that picked the service has a route that would no longer match.
+    pub fn move_service(
+        &mut self,
+        id: i64,
+        route_id: i64,
+        name: &str,
+        card: &RateCard,
+        kind: RouteKind,
+        jumps_override: Option<u32>,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let name = clean_name(name)?;
+        let known: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM services WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if known.is_none() {
+            return Err(StoreError::NotFound);
+        }
+        let taken = id_names(
+            &tx,
+            "SELECT id, name FROM services WHERE route_id = ?1",
+            params![route_id],
+        )?;
+        ensure_free(&taken, &name, Some(id))?;
+        let mut users = id_names(
+            &tx,
+            "SELECT id, name FROM plans WHERE service = ?1 AND (route IS NULL OR route <> ?2)",
+            params![id, route_id],
+        )?;
+        if !users.is_empty() {
+            users.sort_by_cached_key(|(plan, name)| (name.to_lowercase(), *plan));
+            return Err(StoreError::InUse {
+                plans: users.into_iter().map(|(_, name)| name).collect(),
+            });
+        }
+        let [
+            per_m3,
+            per_jump,
+            per_contract,
+            collateral,
+            minimum,
+            max_m3,
+            max_collateral,
+        ] = card_values(card);
+        tx.execute(
+            "UPDATE services SET route_id = ?2, name = ?3, per_m3 = ?4, per_jump = ?5, \
+                per_contract = ?6, collateral_ppm = ?7, minimum = ?8, max_m3 = ?9, \
+                max_collateral = ?10, route_kind = ?11, jumps_override = ?12 \
+             WHERE id = ?1",
+            params![
+                id,
+                route_id,
+                name,
+                per_m3,
+                per_jump,
+                per_contract,
+                collateral,
+                minimum,
+                max_m3,
+                max_collateral,
+                route_kind_code(kind),
+                jumps_override.map(i64::from)
+            ],
+        )
+        .map_err(missing_reference)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Deletes a service. A plan that picked it goes back to "cheapest".
     pub fn delete_service(&mut self, id: i64) -> Result<()> {
         let tx = self.conn.transaction()?;
@@ -331,7 +406,10 @@ impl Store {
 mod tests {
     use std::path::PathBuf;
 
+    use mop_core::freight::Packing;
+
     use super::*;
+    use crate::plans::PlanRecord;
 
     fn open_temp() -> (tempfile::TempDir, PathBuf, Store) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -382,5 +460,191 @@ mod tests {
             Err(StoreError::Sqlite(_))
         ));
         assert_eq!(store.services(route).expect("services").len(), 1);
+    }
+
+    #[test]
+    fn a_service_moved_to_another_route_keeps_its_id_and_every_rate() {
+        let (_dir, _path, mut store) = open_temp();
+        let first = store.add_route(1, 2).expect("first route");
+        let second = store.add_route(3, 4).expect("second route");
+        let card = RateCard {
+            per_m3: Some(Money::from_ten_thousandths(8_500_000)),
+            per_jump: Some(Money::from_ten_thousandths(3_000_000)),
+            per_contract: Some(Money::from_ten_thousandths(50_000_000_000)),
+            collateral: Some(Rate::from_ppm(10_000)),
+            minimum: Some(Money::from_ten_thousandths(50_000_000_000)),
+            max_m3: Some(Volume::from_ten_thousandths(3_600_000_000)),
+            max_collateral: Some(Money::from_ten_thousandths(30_000_000_000_000)),
+        };
+        let id = store
+            .add_service(first, "Alliance", &card, RouteKind::HighSecOnly, Some(9))
+            .expect("service");
+        let before = store.services(first).expect("services")[0].clone();
+
+        move_to(&mut store, id, second).expect("move");
+
+        assert!(store.services(first).expect("first").is_empty());
+        let moved = store.services(second).expect("second");
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].id, id);
+        assert_eq!(moved[0].route_id, second);
+        assert_eq!(moved[0].name, before.name);
+        assert_eq!(moved[0].card, before.card);
+        assert_eq!(moved[0].route_kind, RouteKind::HighSecOnly);
+        assert_eq!(moved[0].jumps_override, Some(9));
+    }
+
+    #[test]
+    fn moving_a_service_refuses_a_name_taken_on_the_new_route() {
+        let (_dir, _path, mut store) = open_temp();
+        let first = store.add_route(1, 2).expect("first route");
+        let second = store.add_route(3, 4).expect("second route");
+        let card = alliance_card();
+        let id = store
+            .add_service(first, "Alliance", &card, RouteKind::Shortest, None)
+            .expect("service");
+        store
+            .add_service(second, "alliance", &card, RouteKind::Shortest, None)
+            .expect("taken name");
+
+        assert!(matches!(
+            move_to(&mut store, id, second),
+            Err(StoreError::NameTaken(name)) if name == "Alliance"
+        ));
+        assert_eq!(store.services(first).expect("first").len(), 1);
+        assert_eq!(store.services(second).expect("second").len(), 1);
+    }
+
+    #[test]
+    fn moving_an_unknown_service_or_to_an_unknown_route_is_not_found() {
+        let (_dir, _path, mut store) = open_temp();
+        let first = store.add_route(1, 2).expect("first route");
+        let id = store
+            .add_service(
+                first,
+                "Alliance",
+                &alliance_card(),
+                RouteKind::Shortest,
+                None,
+            )
+            .expect("service");
+
+        assert!(matches!(
+            move_to(&mut store, 999, first),
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            move_to(&mut store, id, 999),
+            Err(StoreError::NotFound)
+        ));
+        let same = &store.services(first).expect("services")[0];
+        assert_eq!(same.id, id);
+        assert_eq!(same.route_id, first);
+        assert_eq!(same.card, alliance_card());
+    }
+
+    #[test]
+    fn moving_a_service_refuses_a_plan_on_its_old_route() {
+        let (_dir, _path, mut store) = open_temp();
+        let first = store.add_route(1, 2).expect("first route");
+        let second = store.add_route(3, 4).expect("second route");
+        let id = store
+            .add_service(
+                first,
+                "Alliance",
+                &alliance_card(),
+                RouteKind::Shortest,
+                None,
+            )
+            .expect("service");
+        let plan = PlanRecord {
+            id: 0,
+            name: "Hobgoblin 10".to_owned(),
+            product: 0,
+            quantity: 1,
+            build: Default::default(),
+            me: Default::default(),
+            manufacturing: None,
+            reactions: None,
+            price_rule: mop_market::book::PriceRule::WalkSell,
+            route: Some(first),
+            service: Some(id),
+            packing: Packing::TopUp,
+            pasted_stock: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        store.create_plan(&plan, 1_000).expect("plan");
+
+        assert!(matches!(
+            move_to(&mut store, id, second),
+            Err(StoreError::InUse { plans }) if plans == vec!["Hobgoblin 10".to_owned()]
+        ));
+        let unchanged = &store.services(first).expect("services")[0];
+        assert_eq!(unchanged.id, id);
+        assert_eq!(unchanged.route_id, first);
+        assert_eq!(unchanged.card, alliance_card());
+        assert_eq!(store.services(second).expect("second").len(), 0);
+    }
+
+    /// Moves a service with its name and rates as they are.
+    fn move_to(store: &mut Store, id: i64, route: i64) -> Result<()> {
+        let routes = store.routes()?;
+        let mut held = None;
+        for row in &routes {
+            held = held.or(store.services(row.id)?.into_iter().find(|row| row.id == id));
+        }
+        let (name, card, kind, jumps) = held.map_or_else(
+            || {
+                (
+                    "Alliance".to_owned(),
+                    alliance_card(),
+                    RouteKind::Shortest,
+                    None,
+                )
+            },
+            |row| (row.name, row.card, row.route_kind, row.jumps_override),
+        );
+        store.move_service(id, route, &name, &card, kind, jumps)
+    }
+
+    #[test]
+    fn a_service_renamed_while_it_moves_may_leave_a_taken_name_behind() {
+        let (_dir, _path, mut store) = open_temp();
+        let first = store.add_route(1, 2).expect("first route");
+        let second = store.add_route(3, 4).expect("second route");
+        let card = alliance_card();
+        let id = store
+            .add_service(first, "PushX", &card, RouteKind::Shortest, None)
+            .expect("service");
+        store
+            .add_service(second, "PushX", &card, RouteKind::Shortest, None)
+            .expect("the other service");
+        store
+            .move_service(
+                id,
+                second,
+                "PushX 2",
+                &card,
+                RouteKind::HighSecOnly,
+                Some(9),
+            )
+            .expect("the new name is free");
+        let names: Vec<String> = store
+            .services(second)
+            .expect("services")
+            .into_iter()
+            .map(|row| row.name)
+            .collect();
+        assert_eq!(names, ["PushX", "PushX 2"]);
+    }
+
+    fn alliance_card() -> RateCard {
+        RateCard {
+            per_m3: Some(Money::from_ten_thousandths(8_500_000)),
+            collateral: Some(Rate::from_ppm(5_000)),
+            minimum: Some(Money::from_ten_thousandths(50_000_000_000)),
+            ..RateCard::default()
+        }
     }
 }

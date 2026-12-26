@@ -110,6 +110,8 @@ struct QuoteKey {
 
 #[derive(Debug, Default)]
 struct OwnFields {
+    /// The separators the fields are written with.
+    sep: Separators,
     card: RateCard,
     rate: String,
     collateral: String,
@@ -120,18 +122,31 @@ struct OwnFields {
 }
 
 impl OwnFields {
+    /// Writes the fields with the player's separators, which is also how they are read back.
+    fn use_separators(&mut self, sep: Separators) {
+        let from = std::mem::replace(&mut self.sep, sep);
+        for text in [&mut self.rate, &mut self.collateral, &mut self.minimum] {
+            *text = fmt::restyle(text, from, sep);
+        }
+    }
+
     fn reset(&mut self, card: RateCard) {
+        let sep = self.sep;
         self.rate = card
             .per_m3
-            .map(hub_settings::money_text)
+            .map(|amount| {
+                fmt::restyle(&hub_settings::money_text(amount), Separators::CommaDot, sep)
+            })
             .unwrap_or_default();
         self.collateral = card
             .collateral
-            .map(|rate| rate.to_percent_string())
+            .map(|rate| fmt::field(&rate.to_percent_string(), sep))
             .unwrap_or_default();
         self.minimum = card
             .minimum
-            .map(hub_settings::money_text)
+            .map(|amount| {
+                fmt::restyle(&hub_settings::money_text(amount), Separators::CommaDot, sep)
+            })
             .unwrap_or_default();
         self.rate_error = None;
         self.collateral_error = None;
@@ -173,6 +188,12 @@ struct BodyResult {
 }
 
 impl Menu {
+    /// Whether the menu is open, with its fields written in the player's separators.
+    fn opened(&mut self, sep: Separators) -> bool {
+        self.fields.use_separators(sep);
+        self.open
+    }
+
     fn begin(&mut self, view: &View<'_>) {
         self.fields.reset(view.choice.own_rates.clone());
         self.save.close();
@@ -289,7 +310,7 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, menu: &mut Menu, view: &View<'_>) -> O
     let style = cx.style;
     let sep = numbers::style(ui.ctx()).separators;
     let (value, warn, reason) = freight_chip_text(view.freight);
-    let was_open = menu.open;
+    let was_open = menu.opened(sep);
     let state = if was_open {
         ChipState::Open
     } else if warn {
@@ -645,7 +666,7 @@ fn committed(ui: &Ui, response: &Response) -> bool {
 }
 
 fn commit_rate(fields: &mut OwnFields) -> bool {
-    match parse_isk("Rate", fields.rate.trim()) {
+    match parse_isk("Rate", &fmt::typed(fields.rate.trim(), fields.sep)) {
         Ok(parsed) => {
             fields.rate_error = None;
             if fields.card.per_m3 != parsed {
@@ -659,7 +680,10 @@ fn commit_rate(fields: &mut OwnFields) -> bool {
 }
 
 fn commit_collateral(fields: &mut OwnFields) -> bool {
-    match parse_percent("Collateral", fields.collateral.trim()) {
+    match parse_percent(
+        "Collateral",
+        &fmt::typed(fields.collateral.trim(), fields.sep),
+    ) {
         Ok(parsed) => {
             fields.collateral_error = None;
             if fields.card.collateral != parsed {
@@ -673,7 +697,7 @@ fn commit_collateral(fields: &mut OwnFields) -> bool {
 }
 
 fn commit_minimum(fields: &mut OwnFields) -> bool {
-    match parse_isk("Minimum", fields.minimum.trim()) {
+    match parse_isk("Minimum", &fmt::typed(fields.minimum.trim(), fields.sep)) {
         Ok(parsed) => {
             fields.minimum_error = None;
             if fields.card.minimum != parsed {

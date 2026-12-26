@@ -32,7 +32,7 @@ fn page_panels(page: Page) -> &'static [&'static str] {
         Page::Assets => &["Places", "Assets"],
         Page::NetWorth => &["Net worth", "By character", "Right now"],
         Page::Characters => &["Characters", "jEve data"],
-        Page::Setup => &["Facilities", "Freight services", "Price rule"],
+        Page::Setup => &["Facilities", "Freight services", "Price rules"],
     }
 }
 
@@ -81,7 +81,7 @@ fn the_settings_entry_is_on_the_rail_once_and_shows_the_settings_panels() {
 
     harness.state_mut().show_page(Page::Setup);
     harness.run();
-    for panel in ["Facilities", "Freight services", "Price rule"] {
+    for panel in ["Facilities", "Freight services", "Price rules"] {
         assert!(shown(&harness, panel), "{panel} is shown");
     }
 }

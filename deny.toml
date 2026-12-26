@@ -1,0 +1,44 @@
+# Checks on the libraries the app uses, run by .github/workflows/libraries.yml.
+# To run them here: cargo deny check licenses sources advisories
+
+# Only what the three released programs use.
+[graph]
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+]
+all-features = true
+
+# The app is GPL-3.0-or-later, so every licence here must allow use in a GPL-3.0 program.
+[licenses]
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "GPL-3.0-or-later",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Zlib",
+    "bzip2-1.0.6",
+]
+confidence-threshold = 0.9
+
+# Libraries come from crates.io only.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+# An accepted notice is listed under `ignore` with its id and a reason.
+[advisories]
+yanked = "warn"
+unmaintained = "all"
+ignore = []
