@@ -51,8 +51,8 @@ use mop_esi::http::Http;
 use mop_esi::industry::{self as esi_industry, IndustryData, IndustryKind};
 use mop_market::fuzzwork::MIN_GAP_SECS;
 use mop_sde::{
-    Fetch, FetchError, ImportReport, Sde, SdeBuild, SdeError, download_and_import, latest_build,
-    needs_update, update_due,
+    Fetch, FetchError, ImportReport, Sde, SdeBuild, SdeError, download_and_prepare,
+    install as install_sde, latest_build, needs_update, update_due,
 };
 use mop_store::{Density, InterfaceSize, Settings, Store};
 use mop_update::github::{self, Check};
@@ -91,6 +91,9 @@ const DATABASE_SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// How long a copy waits for the update lock before it stops; this many retries of the delay.
 const LOCK_RETRIES: u32 = 20;
+/// How long the download job waits for the UI thread to put the new game data in place. A
+/// minimised window may draw no frames, but the next job must not wait forever.
+const SWAP_WAIT: Duration = Duration::from_secs(10);
 /// The message shown when another copy still holds the update lock.
 const UPDATE_STILL_FINISHING: &str =
     "EVE Means of Profit is still finishing an update. Wait for its window.";
@@ -156,11 +159,13 @@ pub enum Event {
         result: Result<Refreshed, EsiError>,
         unreadable: bool,
     },
-    /// A download, check and import finished, or failed.
+    /// A download, check and import finished, or failed. On success, `answer` is held until the
+    /// UI thread has put the new file in place, so the worker waits before running its next job.
     Finished {
         update: bool,
         build: u64,
         result: Result<ImportReport, FetchError>,
+        answer: Option<Sender<()>>,
     },
     /// The version check finished; `manual` is true when the player asked for it.
     NewVersion {
@@ -1919,7 +1924,8 @@ impl App {
                 update,
                 build,
                 result,
-            } => self.finished(update, build, result),
+                answer,
+            } => self.finished(update, build, result, answer),
             Event::NewVersion { manual, result } => self.new_version(manual, result),
             Event::VersionProgress { done, total } => self.version_progress(done, total),
             Event::VersionFinished(result) => self.version_finished(result),
@@ -2023,32 +2029,62 @@ impl App {
         }
     }
 
-    fn finished(&mut self, update: bool, build: u64, result: Result<ImportReport, FetchError>) {
+    fn finished(
+        &mut self,
+        update: bool,
+        build: u64,
+        result: Result<ImportReport, FetchError>,
+        answer: Option<Sender<()>>,
+    ) {
         if update {
             self.update = None;
         }
         match result {
-            Ok(_) => match Sde::open(&self.sde_path) {
-                Ok(sde) => {
-                    self.shared.sde = Some(sde);
-                    self.installed = Some(build);
-                    if update {
-                        self.shared
-                            .notices
-                            .push(Notice::info(format!("Game data updated to build {build}.")));
-                    } else {
-                        self.startup = Startup::Welcome;
+            Ok(_) => {
+                // Close the old connection before putting the new file in place, so no other
+                // handle keeps it open: Windows refuses to rename over it.
+                self.shared.sde = None;
+                match install_sde(&self.sde_path) {
+                    Ok(()) => match Sde::open(&self.sde_path) {
+                        Ok(sde) => {
+                            self.shared.sde = Some(sde);
+                            self.installed = Some(build);
+                            if update {
+                                self.shared.notices.push(Notice::info(format!(
+                                    "Game data updated to build {build}."
+                                )));
+                            } else {
+                                self.startup = Startup::Welcome;
+                            }
+                        }
+                        Err(error) if update => {
+                            self.shared.notices.push(Notice::error(format!(
+                                "Could not open the game data: {error}"
+                            )));
+                        }
+                        Err(error) => {
+                            self.fail(format!("Could not open the game data: {error}"));
+                        }
+                    },
+                    Err(error) => {
+                        if update {
+                            match Sde::open(&self.sde_path) {
+                                Ok(old) => self.shared.sde = Some(old),
+                                Err(reopen) => {
+                                    self.shared.notices.push(Notice::error(format!(
+                                        "Could not open the game data: {reopen}"
+                                    )));
+                                }
+                            }
+                            self.shared.notices.push(Notice::error(format!(
+                                "Could not update the game data: {error}"
+                            )));
+                        } else {
+                            self.fail(format!("Could not get the game data: {error}"));
+                        }
                     }
                 }
-                Err(error) if update => {
-                    self.shared.notices.push(Notice::error(format!(
-                        "Could not open the game data: {error}"
-                    )));
-                }
-                Err(error) => {
-                    self.fail(format!("Could not open the game data: {error}"));
-                }
-            },
+            }
             Err(FetchError::Cancelled) if !update => self.startup = Startup::Cancelled,
             Err(error) if update => {
                 self.shared.notices.push(Notice::error(format!(
@@ -2057,6 +2093,8 @@ impl App {
             }
             Err(error) => self.fail(format!("Could not get the game data: {error}")),
         }
+        // Let the worker run its next job only now, after the swap and the new connection are done.
+        drop(answer);
     }
 
     /// The first-run screen shows the error, and the status line shows it as an error too.
@@ -2406,24 +2444,32 @@ impl App {
         let (tx, ctx) = (self.events_tx.clone(), self.ctx.clone());
         let (work, db) = (self.cache_dir.clone(), self.sde_path.clone());
         let job: Job = Box::new(move || {
-            let guard = lock(&fetch);
-            let mut progress = |done: u64, total: Option<u64>| {
-                notify(
-                    &tx,
-                    &ctx,
-                    Event::Progress {
-                        update,
-                        done,
-                        total,
-                    },
-                );
-                if cancel.load(Ordering::Relaxed) {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
+            let result = {
+                let guard = lock(&fetch);
+                let mut progress = |done: u64, total: Option<u64>| {
+                    notify(
+                        &tx,
+                        &ctx,
+                        Event::Progress {
+                            update,
+                            done,
+                            total,
+                        },
+                    );
+                    if cancel.load(Ordering::Relaxed) {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                };
+                download_and_prepare(&**guard, build, &work, &db, &mut progress)
             };
-            let result = download_and_import(&**guard, build, &work, &db, &mut progress);
+            let (answer, wait) = if result.is_ok() {
+                let (answer, wait) = mpsc::channel();
+                (Some(answer), Some(wait))
+            } else {
+                (None, None)
+            };
             notify(
                 &tx,
                 &ctx,
@@ -2431,8 +2477,16 @@ impl App {
                     update,
                     build,
                     result,
+                    answer,
                 },
             );
+            if let Some(wait) = wait {
+                match wait.recv_timeout(SWAP_WAIT) {
+                    Ok(())
+                    | Err(mpsc::RecvTimeoutError::Timeout)
+                    | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+                }
+            }
         });
         self.shared.worker.run(job);
     }

@@ -5,7 +5,7 @@
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -30,6 +30,7 @@ mod refresh;
 mod settings;
 mod snapshots;
 mod theme;
+mod update;
 mod zoom;
 
 const NOW: i64 = 1_000_000;
@@ -50,14 +51,26 @@ fn fixture() -> PathBuf {
 
 /// The fixture files, zipped with them at the root, as the server sends them.
 fn fixture_zip() -> Vec<u8> {
+    fixture_zip_of(BUILD)
+}
+
+/// The fixture files zipped with `_sde.jsonl` naming `build`, as the server sends them.
+fn fixture_zip_of(build: u64) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for entry in fs::read_dir(fixture()).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name().to_string_lossy().into_owned();
+        let mut content = fs::read(entry.path()).unwrap();
+        if name == "_sde.jsonl" {
+            content = format!(
+                "{{\"_key\": \"sde\", \"buildNumber\": {build}, \"releaseDate\": \"2026-10-01T00:00:00Z\"}}\n"
+            )
+            .into_bytes();
+        }
         writer
             .start_file(name, zip::write::SimpleFileOptions::default())
             .unwrap();
-        writer.write_all(&fs::read(entry.path()).unwrap()).unwrap();
+        writer.write_all(&content).unwrap();
     }
     writer.finish().unwrap().into_inner()
 }
@@ -79,6 +92,8 @@ struct Fake {
     hold: Option<(usize, Mutex<Receiver<()>>)>,
     /// When set, the download fails with this network error before sending anything.
     fail_download: Option<String>,
+    /// Set when this fake is dropped, so a test can tell the worker job has ended.
+    dropped: Option<Arc<AtomicBool>>,
 }
 
 impl Fake {
@@ -90,11 +105,24 @@ impl Fake {
             asked: Arc::new(Mutex::new(Vec::new())),
             hold: None,
             fail_download: None,
+            dropped: None,
         }
     }
 
     fn failing_download(mut self, reason: &str) -> Self {
         self.fail_download = Some(reason.to_owned());
+        self
+    }
+
+    /// Serves the fixture zip with `_sde.jsonl` naming `build`.
+    fn serving_build(mut self, build: u64) -> Self {
+        self.zip = fixture_zip_of(build);
+        self
+    }
+
+    /// Sets `dropped` when this fake is dropped.
+    fn reporting_drop(mut self, dropped: Arc<AtomicBool>) -> Self {
+        self.dropped = Some(dropped);
         self
     }
 
@@ -110,6 +138,14 @@ impl Fake {
 
     fn asked(&self) -> Arc<Mutex<Vec<String>>> {
         Arc::clone(&self.asked)
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        if let Some(dropped) = &self.dropped {
+            dropped.store(true, Ordering::SeqCst);
+        }
     }
 }
 
