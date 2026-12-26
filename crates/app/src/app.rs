@@ -51,8 +51,8 @@ use mop_esi::http::Http;
 use mop_esi::industry::{self as esi_industry, IndustryData, IndustryKind};
 use mop_market::fuzzwork::MIN_GAP_SECS;
 use mop_sde::{
-    Fetch, FetchError, ImportReport, Sde, SdeBuild, SdeError, download_and_prepare,
-    install as install_sde, latest_build, needs_update, update_due,
+    Fetch, FetchError, ImportReport, Sde, SdeBuild, SdeError, download_and_import,
+    download_and_prepare, install as install_sde, latest_build, needs_update, update_due,
 };
 use mop_store::{Density, InterfaceSize, Settings, Store};
 use mop_update::github::{self, Check};
@@ -91,8 +91,8 @@ const DATABASE_SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// How long a copy waits for the update lock before it stops; this many retries of the delay.
 const LOCK_RETRIES: u32 = 20;
-/// How long the download job waits for the UI thread to put the new game data in place. A
-/// minimised window may draw no frames, but the next job must not wait forever.
+/// How long the download job waits for the UI thread to put the new game data in place, so the
+/// next job does not wait forever if that thread is stuck.
 const SWAP_WAIT: Duration = Duration::from_secs(10);
 /// The message shown when another copy still holds the update lock.
 const UPDATE_STILL_FINISHING: &str =
@@ -159,8 +159,8 @@ pub enum Event {
         result: Result<Refreshed, EsiError>,
         unreadable: bool,
     },
-    /// A download, check and import finished, or failed. On success, `answer` is held until the
-    /// UI thread has put the new file in place, so the worker waits before running its next job.
+    /// A download, check and import finished, or failed. When an update is ready, `answer` is held
+    /// until the UI thread has put the new file in place, so the worker waits before its next job.
     Finished {
         update: bool,
         build: u64,
@@ -2041,10 +2041,16 @@ impl App {
         }
         match result {
             Ok(_) => {
-                // Close the old connection before putting the new file in place, so no other
-                // handle keeps it open: Windows refuses to rename over it.
-                self.shared.sde = None;
-                match install_sde(&self.sde_path) {
+                // An update is only prepared so far. Close the old connection before putting the
+                // new file in place: Windows refuses to rename over an open file. A first download
+                // is already in place, because nothing was open.
+                let placed = if update {
+                    self.shared.sde = None;
+                    install_sde(&self.sde_path)
+                } else {
+                    Ok(())
+                };
+                match placed {
                     Ok(()) => match Sde::open(&self.sde_path) {
                         Ok(sde) => {
                             self.shared.sde = Some(sde);
@@ -2067,21 +2073,17 @@ impl App {
                         }
                     },
                     Err(error) => {
-                        if update {
-                            match Sde::open(&self.sde_path) {
-                                Ok(old) => self.shared.sde = Some(old),
-                                Err(reopen) => {
-                                    self.shared.notices.push(Notice::error(format!(
-                                        "Could not open the game data: {reopen}"
-                                    )));
-                                }
+                        match Sde::open(&self.sde_path) {
+                            Ok(old) => self.shared.sde = Some(old),
+                            Err(reopen) => {
+                                self.shared.notices.push(Notice::error(format!(
+                                    "Could not open the game data: {reopen}"
+                                )));
                             }
-                            self.shared.notices.push(Notice::error(format!(
-                                "Could not update the game data: {error}"
-                            )));
-                        } else {
-                            self.fail(format!("Could not get the game data: {error}"));
                         }
+                        self.shared.notices.push(Notice::error(format!(
+                            "Could not update the game data: {error}"
+                        )));
                     }
                 }
             }
@@ -2462,9 +2464,13 @@ impl App {
                         ControlFlow::Continue(())
                     }
                 };
-                download_and_prepare(&**guard, build, &work, &db, &mut progress)
+                if update {
+                    download_and_prepare(&**guard, build, &work, &db, &mut progress)
+                } else {
+                    download_and_import(&**guard, build, &work, &db, &mut progress)
+                }
             };
-            let (answer, wait) = if result.is_ok() {
+            let (answer, wait) = if update && result.is_ok() {
                 let (answer, wait) = mpsc::channel();
                 (Some(answer), Some(wait))
             } else {
@@ -2493,6 +2499,12 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Also runs while the window is minimised or covered, when no frame is drawn, so a finished
+    /// job is taken in and the worker is not held up.
+    fn logic(&mut self, _ctx: &Context, _frame: &mut eframe::Frame) {
+        self.drain_events();
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }

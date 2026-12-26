@@ -205,3 +205,78 @@ fn closing_the_app_after_the_download_does_not_wait_for_the_timeout() {
         thread::sleep(Duration::from_millis(5));
     }
 }
+
+#[test]
+fn a_hidden_window_still_puts_the_new_game_data_in_place() {
+    let folders = Folders::new();
+    folders.install_game_data();
+    folders.set_last_check(900_000);
+    let (release, gate) = mpsc::channel();
+    let fake = Fake::new(Latest::Body(latest_body(NEW_BUILD)))
+        .serving_build(NEW_BUILD)
+        .held(4, gate);
+    let mut harness = start(fake, &folders);
+    until(&mut harness, "the update notice", |h| {
+        shown(h, "Game data build 3607800 is available.")
+    });
+    harness.get_by_label("Update").click();
+    until(&mut harness, "the update progress", |h| {
+        h.query_all_by_label_contains("Updating game data:")
+            .next()
+            .is_some()
+    });
+    release
+        .send(())
+        .expect("the download is waiting for the release");
+
+    // A hidden window draws no frame: only `logic` runs.
+    let ctx = harness.ctx.clone();
+    let mut frame = eframe::Frame::_new_kittest();
+    let started = Instant::now();
+    loop {
+        let app = harness.state_mut();
+        eframe::App::logic(app, &ctx, &mut frame);
+        let sde = app
+            .shared_mut()
+            .sde
+            .as_ref()
+            .expect("the game data is open");
+        if sde.build().expect("the build reads").number == NEW_BUILD {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "timed out waiting for the new game data"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!folders.data.join("sde.sqlite.new").exists());
+}
+
+#[test]
+fn a_first_download_is_kept_when_the_app_closes_before_showing_it() {
+    let folders = Folders::new();
+    let (release, gate) = mpsc::channel();
+    let fake = Fake::new(Latest::Body(latest_body(BUILD))).held(2, gate);
+    let mut harness = start(fake, &folders);
+    until(&mut harness, "half the download", |h| {
+        h.query_all_by_label_contains("Build 3607705 · ")
+            .next()
+            .is_some()
+    });
+    release
+        .send(())
+        .expect("the download is waiting for the release");
+
+    let started = Instant::now();
+    while !folders.sde_db().is_file() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "timed out waiting for the game data"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(harness);
+    let sde = mop_sde::Sde::open(&folders.sde_db()).expect("the game data opens");
+    assert_eq!(sde.build().expect("the build reads").number, BUILD);
+}
