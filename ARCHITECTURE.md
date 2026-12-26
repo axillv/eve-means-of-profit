@@ -24,7 +24,7 @@ Every crate except `app` is plain Rust with no UI. `core` depends on nothing; th
 |---|---|---|
 | `core` | `mop-core` | The calculations: money and rates as exact integers, build and invention costs, job time, fees, freight, make-or-buy, profit, buy lists, stock and stockpiles, reservations, net worth. No files, no network. |
 | `esi` | `mop-esi` | EVE's single sign-on (login page, PKCE, tokens) and the character calls: assets, blueprints, industry jobs, skills, wallet, places. Long-lived login keys go to the system keychain, or a plain file when there is none. |
-| `market` | `mop-market` | Prices. Jita order books and quotes from ESI, cached by ESI's own cache and rate-limit headers. The Forge's whole-region summary from Fuzzwork. The Forge's daily sales history from ESI. No clock inside: callers pass the time in. |
+| `market` | `mop-market` | Prices. Order books and quotes from ESI, cached by ESI's own cache and rate-limit headers. A region's summary prices from Fuzzwork. Daily sales history per item from ESI, and per day for whole regions from EVE Ref. No clock inside: callers pass the time in. |
 | `sde` | `mop-sde` | The game's static data (item names, volumes, recipes, invention, structures and rigs, the map), downloaded from EVE's developer site and imported into a local database. |
 | `jeve` | `mop-jeve` | Reads a jEveAssets profile file: its characters, assets, blueprints and stockpiles. Read-only. The file also holds login tokens; the reader never selects them. |
 | `store` | `mop-store` | Everything the user owns or set up: plans, facilities, freight routes, settings, stockpiles, reservations, blueprints, wallet journal and transactions, the change log, net worth history and price history. One SQLite file, one transaction per method. |
@@ -36,13 +36,14 @@ Every crate except `app` is plain Rust with no UI. `core` depends on nothing; th
 | Source | What | Crate |
 |---|---|---|
 | ESI (CCP's API), after login | Your characters' assets, orders, jobs, blueprints, skills, wallet | `esi` |
-| ESI, public | Jita order books, The Forge's daily history | `market` |
-| Fuzzwork (`market.fuzzwork.co.uk`) | The Forge's summary prices for every item | `market` |
+| ESI, public | Order books and daily sales history of the regions you trade in | `market` |
+| Fuzzwork (`market.fuzzwork.co.uk`) | Summary prices for every item in a region | `market` |
+| EVE Ref (`data.everef.net`) | Daily sales of every item in the regions you trade in, one file a day | `market` |
 | EVE developer site (static data export) | Items, recipes, map, structures | `sde` |
 | jEveAssets on the same machine | An existing profile, so you don't start from nothing | `jeve` |
 | GitHub (`api.github.com`) | Whether a newer version of the app is out, and its download, once at start (can be turned off in Settings) and when you click Check now | `update` |
 
-Apart from that check, nothing is sent anywhere else. There is no server: all data stays on your machine.
+The app talks to no other data source. There is no server of its own: your data stays on your machine.
 
 ## Where it lives on disk
 
@@ -57,7 +58,7 @@ In the system's data folder for `eve-means-of-profit` (on Linux `~/.local/share/
 | `layouts.txt` | Your saved page layouts. |
 | `update/` | A downloaded new version while it is checked, the previous program and a copy of `user.sqlite` from just before the new version's first start, and a short note (`pending.txt`) about an update in progress. |
 
-Until the first release, `user.sqlite` has no upgrade steps: when its stored layout differs from the one the program expects, the old file is set aside and a fresh one is made. Numbered upgrade steps start at the first release.
+The layout of `user.sqlite` is numbered in steps. A file from an older step is upgraded in place after a backup, and a file from a newer step is refused untouched. Until the first release, a file made with an earlier version of step 1 is set aside and a fresh one is made.
 
 ## How a refresh flows
 
