@@ -8,6 +8,7 @@ use crate::empty::{self, Fill};
 use crate::item_panel;
 use crate::rail::Page;
 
+mod model;
 mod name_dialog;
 mod table;
 mod tree;
