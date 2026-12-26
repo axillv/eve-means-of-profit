@@ -166,6 +166,10 @@ enum Msg {
     },
     JeveListed(jeve::Listing),
     JeveRead(Result<Option<JeveData>, String>),
+    JeveImported {
+        imported: Option<jeve::ImportedFile>,
+        notice: Notice,
+    },
 }
 
 struct Inner {
@@ -299,6 +303,45 @@ pub fn refresh_all(cx: &mut Shared, ctx: &Context, explicit: bool) {
         cx.notices.push(Notice::info(answer));
     }
     cx.market.refresh(&cx.worker, now, explicit);
+}
+
+/// What the Wallet page's jEve import button shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JeveWallet {
+    /// jEve's file is not found yet, or it was imported already.
+    None,
+    /// jEve's file is found and was not imported yet.
+    Ready,
+    /// The import is running on the worker.
+    Importing,
+}
+
+/// Whether a character job is running.
+pub fn refreshing(ctx: &Context) -> bool {
+    let held = handle(ctx);
+    let inner = lock(&held.0);
+    inner.busy.is_some()
+}
+
+/// The state of jEve's wallet history for the Wallet page; starts the folder listing once by itself.
+pub fn jeve_wallet(cx: &mut Shared, ctx: &Context) -> JeveWallet {
+    let held = handle(ctx);
+    let mut inner = lock(&held.0);
+    jeve::wallet_state(&mut inner, cx, ctx)
+}
+
+/// Imports the wallet history of the listed jEve file.
+pub fn import_jeve_wallet(cx: &mut Shared, ctx: &Context) {
+    let held = handle(ctx);
+    let mut inner = lock(&held.0);
+    jeve::import_wallet_now(&mut inner, cx, ctx);
+}
+
+/// How many jEve wallet imports finished this run.
+pub fn wallet_imports(ctx: &Context) -> u64 {
+    let held = handle(ctx);
+    let inner = lock(&held.0);
+    inner.jeve.wallet_imports
 }
 
 /// Draws the body of one panel of this page.
@@ -580,6 +623,20 @@ fn apply(inner: &mut Inner, cx: &mut Shared, ctx: &Context, msg: Msg) {
                 "Could not read jEve's data file: {error}"
             ))),
         },
+        Msg::JeveImported { imported, notice } => {
+            cx.notices.push(notice);
+            // The count rises by one per finished import, far from the top of u64.
+            inner.jeve.wallet_imports = inner.jeve.wallet_imports.saturating_add(1);
+            if let Some(imported) = imported {
+                let text = imported.to_text();
+                inner.jeve.wallet_imported = Some(imported);
+                if let Err(error) = cx.store.set_setting(jeve::WALLET_IMPORTED, &text) {
+                    cx.notices.push(Notice::error(format!(
+                        "Could not save the settings: {error}"
+                    )));
+                }
+            }
+        }
     }
 }
 
