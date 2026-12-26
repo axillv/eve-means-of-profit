@@ -277,7 +277,7 @@ mod tests {
         let odd = AttemptRule::Confidence(Rate::from_ppm(900_001));
         match store.set_attempt_rule(odd) {
             Err(StoreError::InvalidCosts(reason)) => {
-                assert_eq!(reason, "attempts are expected, 90%, 95% or 99% sure");
+                assert_eq!(reason, "attempts are expected, 80%, 90%, 95% or 99% sure");
             }
             other => panic!("expected invalid costs, got {other:?}"),
         }
@@ -289,6 +289,7 @@ mod tests {
         let (_dir, path, mut store) = fresh();
         let cases = [
             (AttemptRule::Expected, "expected"),
+            (AttemptRule::Confidence(Rate::from_ppm(800_000)), "80"),
             (AttemptRule::Confidence(Rate::from_ppm(900_000)), "90"),
             (AttemptRule::Confidence(Rate::from_ppm(950_000)), "95"),
             (AttemptRule::Confidence(Rate::from_ppm(990_000)), "99"),
@@ -309,7 +310,7 @@ mod tests {
     #[test]
     fn a_stored_attempts_value_outside_the_rule_is_bad_data() {
         let (_dir, _path, mut store) = fresh();
-        store.set_setting("invention.attempts", "80").expect("raw");
+        store.set_setting("invention.attempts", "85").expect("raw");
         match store.attempt_rule() {
             Err(StoreError::BadData(what)) => assert!(what.contains("invention.attempts")),
             other => panic!("expected bad data, got {other:?}"),
