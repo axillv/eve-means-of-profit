@@ -14,8 +14,8 @@ mod tests {
 
     use crate::ui::{click, hover, on_row, picture, shown, snapshot, top, until};
     use egui::vec2;
-    use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
+    use egui_kittest::{Harness, SnapshotOptions};
     use eve_means_of_profit::session::{EveAccess, PendingLogin};
     use eve_means_of_profit::{App, AppConfig};
     use flate2::Compression;
@@ -1295,6 +1295,16 @@ mod tests {
                 "{label} {rect:?}"
             );
         }
-        snapshot(&mut harness, "stockpiles_zoomed");
+        // The digits under the table's faded edge blend a little differently on each system. A changed
+        // digit still differs by far more.
+        crate::ui::no_images(&mut harness);
+        harness.remove_cursor();
+        harness.run();
+        crate::ui::hide_database_size(&harness);
+        harness.run_steps(1);
+        harness.snapshot_options(
+            "stockpiles_zoomed",
+            &SnapshotOptions::default().threshold(3.0),
+        );
     }
 }

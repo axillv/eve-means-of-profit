@@ -30,6 +30,7 @@ pub mod stockpiles;
 pub mod table;
 pub mod theme;
 pub mod today;
+pub mod wallet;
 pub mod what_to_build;
 pub mod worker;
 
@@ -1214,6 +1215,7 @@ pub struct App {
     net_worth_started: bool,
     orders_page: OrdersPage,
     orders_dock: DockState<OrdersPanel>,
+    wallet_page: wallet::page::WalletPage,
     jobs_page: JobsPage,
     jobs_dock: DockState<JobsPanel>,
     characters_page: CharactersPage,
@@ -1380,6 +1382,7 @@ impl App {
             net_worth_started: false,
             orders_page: OrdersPage,
             orders_dock: docks.orders,
+            wallet_page: wallet::page::WalletPage::default(),
             jobs_page: JobsPage,
             jobs_dock: docks.jobs,
             characters_page: CharactersPage,
@@ -1746,6 +1749,9 @@ impl App {
                 OrdersPanel::title,
                 |ui, panel| orders::show(&mut self.orders_page, panel, ui, &mut self.shared),
             ),
+            Page::Wallet => {
+                wallet::page::show(ui, &mut self.shared, &mut self.wallet_page);
+            }
             Page::Jobs => dock::show_locked(
                 ui,
                 &style,
@@ -3387,6 +3393,7 @@ mod tests {
 
         for (last, next) in [
             (Page::Orders, Page::Orders),
+            (Page::Wallet, Page::Wallet),
             (Page::Characters, Page::Characters),
             (Page::Today, Page::Markets),
         ] {
@@ -3765,6 +3772,7 @@ mod tests {
         for page in [
             Page::Markets,
             Page::Orders,
+            Page::Wallet,
             Page::Stockpiles,
             Page::Assets,
             Page::NetWorth,
