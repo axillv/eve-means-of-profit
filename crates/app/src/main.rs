@@ -49,6 +49,10 @@ impl EndSteps {
     /// Marks the steps done, then closes the logins and starts the updated program.
     fn run(&self) -> Result<(), Box<dyn Error>> {
         self.ran.store(true, Ordering::SeqCst);
+        // macOS takes a closed window off the screen when the app is next idle. The steps below can
+        // wait for a login, so without this the window would stay there, frozen.
+        #[cfg(target_os = "macos")]
+        objc2_quartz_core::CATransaction::flush();
         let inbox = self.login_in.lock().unwrap_or_else(PoisonError::into_inner);
         if let Ok(login) = inbox.try_recv() {
             for line in close_logins(&login, &self.closing, LOGIN_CLOSE_WAIT) {

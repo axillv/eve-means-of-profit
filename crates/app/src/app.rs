@@ -453,13 +453,18 @@ fn saved_start(
 
 /// The window's current size and position, as the toolkit reports them. `None` for a minimised
 /// window, which has neither.
-fn window_geometry(ctx: &Context) -> Option<WindowGeometry> {
-    let (inner, outer) = ctx.input(|input| {
+fn window_geometry(ctx: &Context, mac: bool) -> Option<WindowGeometry> {
+    let (inner, outer, minimized) = ctx.input(|input| {
         let viewport = input.viewport();
-        (viewport.inner_rect, viewport.outer_rect)
+        (viewport.inner_rect, viewport.outer_rect, viewport.minimized)
     });
+    // Wayland never reports a place, so a missing one does not mean minimised there. The Mac
+    // always reports one unless minimised, and does not keep the minimised flag up to date.
+    if inner.is_none() && (mac || minimized == Some(true)) {
+        return None;
+    }
     Some(WindowGeometry {
-        size: inner?.size(),
+        size: inner.map_or_else(|| ctx.viewport_rect().size(), |rect| rect.size()),
         position: outer.map(|rect| rect.min),
     })
 }
@@ -1543,7 +1548,7 @@ impl App {
     /// Saves the window's current size and position, so the next run opens it there. A minimised
     /// window keeps what was saved before.
     fn save_window_now(&mut self, ctx: &Context) {
-        if let Some(geometry) = window_geometry(ctx) {
+        if let Some(geometry) = window_geometry(ctx, cfg!(target_os = "macos")) {
             save_window(&mut self.shared.store, &mut self.shared.notices, geometry);
         }
     }
@@ -4348,6 +4353,38 @@ mod tests {
             Some("1100x700@100,50"),
             "a minimised window has no place of its own to save"
         );
+    }
+
+    #[test]
+    fn only_a_minimised_window_has_no_geometry() {
+        let geometry = |minimized: bool, mac: bool| {
+            let ctx = Context::default();
+            let raw = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1100.0, 700.0),
+                )),
+                viewports: std::iter::once((
+                    ViewportId::ROOT,
+                    ViewportInfo {
+                        minimized: Some(minimized),
+                        ..Default::default()
+                    },
+                ))
+                .collect(),
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+            window_geometry(&ctx, mac).map(|geometry| geometry.text())
+        };
+
+        assert_eq!(
+            geometry(false, false).as_deref(),
+            Some("1100x700"),
+            "a Wayland window reports no place, and its size is still saved"
+        );
+        assert_eq!(geometry(true, false), None, "minimised on Windows or X11");
+        assert_eq!(geometry(false, true), None, "minimised on the Mac");
     }
 
     #[test]
