@@ -174,6 +174,8 @@ pub struct Input<'a> {
     pub places: &'a BTreeMap<i64, String>,
     /// The names of the player's hubs by their station, shown instead of the short station name.
     pub hubs: &'a BTreeMap<i64, String>,
+    /// The wallet balance EVE gave last, by login character.
+    pub balances: &'a BTreeMap<u64, Money>,
     pub parties: &'a BTreeMap<i64, String>,
     pub side: Side,
     pub flow: Flow,
@@ -193,12 +195,15 @@ struct Span<'a> {
     name: &'a str,
     /// Where what is known starts and ends; `None` without a line and a read.
     ends: Option<(i64, i64)>,
+    /// Whether the end is a read from EVE and not only the last imported line.
+    read: bool,
     /// The times between which lines are missing, rising.
     gaps: Vec<(i64, i64)>,
 }
 
 impl<'a> Span<'a> {
-    fn of(character: &'a CharacterHistory) -> Self {
+    /// `balance` is the wallet balance EVE gave last, for a login character.
+    fn of(character: &'a CharacterHistory, balance: Option<Money>) -> Self {
         let first = character.journal.iter().map(|row| row.at).min();
         let last = character.journal.iter().map(|row| row.at).max();
         // A read covers the days EVE serves, also for a character that did nothing in them.
@@ -209,15 +214,29 @@ impl<'a> Span<'a> {
             (Some((first, last)), Some((from, at))) => Some((first.min(from), last.max(at))),
             (lines, served) => lines.or(served),
         };
+        let mut gaps = gaps(&character.journal);
+        // Between the last line and the days EVE still served, nothing happened only when the
+        // balance is still the one after that line.
+        if let (Some(last), Some((from, _))) = (last, served)
+            && last < from
+            && !character
+                .journal
+                .iter()
+                .any(|row| row.at == last && balance.is_some() && row.balance == balance)
+        {
+            gaps.push((last, from));
+        }
         Self {
             name: &character.name,
             ends,
-            gaps: gaps(&character.journal),
+            read: served.is_some(),
+            gaps,
         }
     }
 
-    /// Why the character's lines do not cover `from < at <= to`, or `None` when they do.
-    fn lacks(&self, from: i64, to: i64) -> Result<Option<String>, LedgerError> {
+    /// Why the character's lines do not cover `from < at <= to`, or `None` when they do. A history
+    /// that ends up to `slack` seconds before `to` still counts as covering it.
+    fn lacks(&self, from: i64, to: i64, slack: i64) -> Result<Option<String>, LedgerError> {
         let name = self.name;
         let Some((first, last)) = self.ends else {
             return Ok(Some(format!("No history of {name}")));
@@ -228,8 +247,7 @@ impl<'a> Span<'a> {
                 day_text(first)
             )));
         }
-        // A character read within the last day is up to date; the page header shows the age.
-        if to.checked_sub(last).ok_or(LedgerError::OutOfRange)? > GAP {
+        if to.checked_sub(last).ok_or(LedgerError::OutOfRange)? > slack {
             return Ok(Some(format!("History of {name} ends {}", day_text(last))));
         }
         let missing = self
@@ -247,27 +265,42 @@ impl<'a> Span<'a> {
 }
 
 /// The times between which `journal` misses lines: the balance after a line is not the balance
-/// before the next one, more than a day later. The rows come by EVE's id, the order it writes them.
+/// before the next one, more than a day later. The rows come by EVE's id; lines of one second can
+/// have their balances in another order, so any line of the one second may lead to any of the other.
 fn gaps(journal: &[JournalRow]) -> Vec<(i64, i64)> {
     journal
         .iter()
         .zip(journal.iter().skip(1))
         .filter(|(before, after)| {
-            let (Some(held), Some(balance), Some(amount)) =
-                (before.balance, after.balance, after.amount)
-            else {
-                return false;
-            };
-            // A sum out of range cannot be the balance that was written.
-            let follows = held.checked_add(amount) == Some(balance);
             let apart = after
                 .at
                 .checked_sub(before.at)
                 .is_some_and(|apart| apart > GAP);
-            !follows && apart
+            let known = before.balance.is_some() && after.balance.is_some();
+            apart
+                && known
+                && after.amount.is_some()
+                && !follows(before, after)
+                && !journal
+                    .iter()
+                    .filter(|row| row.at == before.at)
+                    .any(|earlier| {
+                        journal
+                            .iter()
+                            .any(|later| later.at == after.at && follows(earlier, later))
+                    })
         })
         .map(|(before, after)| (before.at, after.at))
         .collect()
+}
+
+/// Whether the balance after `before` and the amount of `after` give the balance after `after`.
+fn follows(before: &JournalRow, after: &JournalRow) -> bool {
+    match (before.balance, after.amount, after.balance) {
+        // A sum out of range cannot be the balance that was written.
+        (Some(held), Some(amount), Some(balance)) => held.checked_add(amount) == Some(balance),
+        _ => false,
+    }
 }
 
 fn day_text(at: i64) -> String {
@@ -275,10 +308,17 @@ fn day_text(at: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// The first reason any of the characters does not cover `from < at <= to`.
-fn first_lack(spans: &[Span<'_>], from: i64, to: i64) -> Result<Option<String>, LedgerError> {
+/// The first reason any of the characters does not cover `from < at <= to`, with `slack` seconds
+/// allowed at the end; a character read from EVE gets `read_slack` instead.
+fn first_lack(
+    spans: &[Span<'_>],
+    (from, to): (i64, i64),
+    slack: i64,
+    read_slack: i64,
+) -> Result<Option<String>, LedgerError> {
     for span in spans {
-        if let Some(reason) = span.lacks(from, to)? {
+        let slack = if span.read { read_slack } else { slack };
+        if let Some(reason) = span.lacks(from, to, slack)? {
             return Ok(Some(reason));
         }
     }
@@ -299,7 +339,10 @@ pub fn build(input: &Input<'_>) -> Result<Model, LedgerError> {
         .iter()
         .filter(|character| input.pick.holds(character.id))
         .collect();
-    let spans: Vec<Span<'_>> = ticked.iter().map(|character| Span::of(character)).collect();
+    let spans: Vec<Span<'_>> = ticked
+        .iter()
+        .map(|character| Span::of(character, input.balances.get(&character.id).copied()))
+        .collect();
     let oldest = ticked
         .iter()
         .flat_map(|character| character.journal.iter().map(|row| row.at))
@@ -314,17 +357,22 @@ pub fn build(input: &Input<'_>) -> Result<Model, LedgerError> {
         None => None,
     };
     let mut entries: Vec<Entry<'_>> = Vec::new();
-    for character in &ticked {
-        add_entries(character, &mut entries)?;
+    for (character, span) in ticked.iter().zip(&spans) {
+        add_entries(character, &span.gaps, &mut entries)?;
     }
+    // The shown period may lack its last tenth, at most a day; the page header shows the age.
+    let slack = input
+        .period
+        .seconds()
+        .map_or(GAP, |seconds| seconds.div_euclid(10).min(GAP));
     let partial = match start.or(oldest) {
-        Some(from) => first_lack(&spans, from, input.now)?,
+        Some(from) => first_lack(&spans, (from, input.now), slack, slack)?,
         None => None,
     };
     let (late, covered_from) = match (start, input.period.seconds()) {
         (Some(start), Some(seconds)) if !spans.is_empty() => {
             let from = start.checked_sub(seconds).ok_or(LedgerError::OutOfRange)?;
-            let late = first_lack(&spans, from, start)?;
+            let late = first_lack(&spans, (from, start), slack, 0)?;
             let covered = late.is_none().then_some(from);
             (late, covered)
         }
@@ -369,6 +417,7 @@ pub fn build(input: &Input<'_>) -> Result<Model, LedgerError> {
 /// the first kept line, or from a time with missing lines, is left out: its line may be missing.
 fn add_entries<'a>(
     character: &'a CharacterHistory,
+    gaps: &[(i64, i64)],
     entries: &mut Vec<Entry<'a>>,
 ) -> Result<(), LedgerError> {
     let lookup = LineLookup::of(character);
@@ -387,7 +436,6 @@ fn add_entries<'a>(
     let Some(first) = character.journal.iter().map(|row| row.at).min() else {
         return Ok(());
     };
-    let gaps = gaps(&character.journal);
     for trade in &character.transactions {
         let missing = gaps
             .iter()
@@ -845,6 +893,7 @@ mod tests {
     }
 
     static NO_HUBS: BTreeMap<i64, String> = BTreeMap::new();
+    static NO_BALANCES: BTreeMap<u64, Money> = BTreeMap::new();
 
     fn places() -> BTreeMap<i64, String> {
         BTreeMap::from([
@@ -926,6 +975,7 @@ mod tests {
             items,
             places,
             hubs: &NO_HUBS,
+            balances: &NO_BALANCES,
             parties,
             side: Side::All,
             flow: Flow::All,
@@ -1432,11 +1482,14 @@ mod tests {
             journal(1, days(65), "bounty_prizes", Some(isk("50.00"))),
             journal(2, days(45), "bounty_prizes", Some(isk("20.00"))),
         ];
+        // Tamo did nothing for 45 days: the wallet still holds what the last line left.
+        tamo.journal[1].balance = Some(isk("70.00"));
+        let balances = BTreeMap::from([(TAMO, isk("70.00"))]);
         let covered = History {
             characters: vec![kessa.clone(), tamo.clone()],
         };
         let (items, places, parties) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-        let input = make_input(
+        let mut input = make_input(
             &covered,
             &Pick::All,
             Period::Month,
@@ -1444,6 +1497,7 @@ mod tests {
             &places,
             &parties,
         );
+        input.balances = &balances;
         let model = build(&input).expect("covered");
         assert_eq!(model.since, Some(days(70)));
         assert_eq!(model.late, None);
@@ -1753,5 +1807,86 @@ mod tests {
         assert_eq!(model.ledger.current, isk("150.00"));
         // The trade itself is known and stays in Transactions.
         assert_eq!(model.bought, isk("703,998.00"));
+    }
+
+    fn model_of(kessa: CharacterHistory, period: Period, balance: Option<&str>) -> Model {
+        let history = History {
+            characters: vec![kessa],
+        };
+        let balances: BTreeMap<u64, Money> = balance
+            .map(|amount| (KESSA, isk(amount)))
+            .into_iter()
+            .collect();
+        let (items, places, parties) = (items(), places(), parties());
+        let mut input = make_input(&history, &Pick::All, period, &items, &places, &parties);
+        input.balances = &balances;
+        build(&input).expect("model")
+    }
+
+    /// The last line is 45 days old and EVE serves 30, so 15 days are known only by the balance.
+    #[test]
+    fn days_before_the_served_ones_are_covered_only_when_the_balance_still_follows() {
+        let mut kessa = character(KESSA, "Kessa Dorn");
+        kessa.journal = vec![
+            balanced(1, NOW - 70 * DAY, "100.00", "100.00"),
+            balanced(2, NOW - 45 * DAY, "30.00", "130.00"),
+        ];
+        let quiet = model_of(kessa.clone(), Period::Month, Some("130.00"));
+        assert_eq!(quiet.late, None);
+        assert_eq!(quiet.ledger.prior, Some(isk("30.00")));
+        assert_eq!(quiet.ledger.change, Some(isk("-30.00")));
+
+        let reason = Some("History of Kessa Dorn is missing 2026-12-01 to 2026-12-16");
+        for balance in [Some("5,000.00"), None] {
+            let moved = model_of(kessa.clone(), Period::Month, balance);
+            assert_eq!(moved.late.as_deref(), reason);
+            assert_eq!(moved.partial, None);
+            assert_eq!(moved.ledger.prior, None);
+            assert_eq!(moved.ledger.change, None);
+        }
+    }
+
+    #[test]
+    fn an_old_read_gives_no_change_over_24_hours_but_does_over_30_days() {
+        let mut kessa = character(KESSA, "Kessa Dorn");
+        kessa.fetched_at = Some(NOW - 20 * 3_600);
+        kessa.journal = vec![
+            balanced(1, NOW - 80 * DAY, "100.00", "100.00"),
+            balanced(2, NOW - 30 * 3_600, "30.00", "130.00"),
+            balanced(3, NOW - 21 * 3_600, "20.00", "150.00"),
+        ];
+        let day = model_of(kessa.clone(), Period::Day, Some("150.00"));
+        assert_eq!(
+            day.partial.as_deref(),
+            Some("History of Kessa Dorn ends 2027-01-15")
+        );
+        assert_eq!(day.ledger.prior, Some(isk("30.00")));
+        assert_eq!(day.ledger.change, None);
+        let month = model_of(kessa.clone(), Period::Month, Some("150.00"));
+        assert_eq!(month.partial, None);
+        assert_eq!(month.ledger.change, Some(isk("50.00")));
+
+        // Read 47 hours ago, one hour into the day before: that day is not known either.
+        kessa.journal.truncate(1);
+        kessa.fetched_at = Some(NOW - 47 * 3_600);
+        let older = model_of(kessa, Period::Day, Some("100.00"));
+        assert!(older.late.is_some());
+        assert_eq!(older.ledger.prior, None);
+    }
+
+    /// A sale and its tax share a second, and the line with the lower id has the later balance.
+    #[test]
+    fn lines_of_one_second_in_another_order_are_no_gap() {
+        let mut kessa = character(KESSA, "Kessa Dorn");
+        kessa.journal = vec![
+            balanced(1, NOW - 70 * DAY, "100.00", "100.00"),
+            balanced(2, NOW - 50 * DAY, "-5.00", "195.00"),
+            balanced(3, NOW - 50 * DAY, "100.00", "200.00"),
+            balanced(4, NOW - 5 * DAY, "1.00", "196.00"),
+        ];
+        let model = model_of(kessa, Period::Month, Some("196.00"));
+        assert_eq!(model.late, None);
+        assert_eq!(model.ledger.prior, Some(isk("95.00")));
+        assert_eq!(model.ledger.change, Some(isk("-94.00")));
     }
 }

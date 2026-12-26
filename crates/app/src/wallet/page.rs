@@ -662,6 +662,15 @@ fn refresh_model(page: &mut WalletPage, cx: &mut Shared, now: i64, sep: Separato
     if page.model_key.as_ref() == Some(&key) {
         return;
     }
+    let balances: BTreeMap<u64, Money> = cx
+        .session
+        .characters()
+        .iter()
+        .filter_map(|character| {
+            let wallet = cx.session.character_data(character.id)?.wallet.as_ref()?;
+            Some((character.id, wallet.data))
+        })
+        .collect();
     let built = {
         let Some(history) = page.history.as_ref() else {
             return;
@@ -674,6 +683,7 @@ fn refresh_model(page: &mut WalletPage, cx: &mut Shared, now: i64, sep: Separato
             items: &page.items,
             places: &page.places,
             hubs: &page.hubs,
+            balances: &balances,
             parties: &page.parties,
             side: page.side,
             flow: page.flow,
@@ -3248,6 +3258,7 @@ mod tests {
             items: &BTreeMap::new(),
             places: &BTreeMap::new(),
             hubs: &BTreeMap::new(),
+            balances: &BTreeMap::new(),
             parties: &BTreeMap::new(),
             side: Side::All,
             flow,
