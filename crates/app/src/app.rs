@@ -64,7 +64,6 @@ use mop_update::{UpdateError, Version, flow, pending, verify};
 
 use assets::{AssetsPage, AssetsPanel};
 use build::{BuildPage, BuildPanel};
-use characters::{CharactersPage, CharactersPanel};
 use claims::ClaimsState;
 use first_run::{Reply, Startup};
 use jobs::{JobsPage, JobsPanel};
@@ -104,7 +103,7 @@ const INDUSTRY_ERROR_RETRY_SECS: i64 = 300;
 /// Steps total line shows an older age in amber.
 pub(crate) const INDUSTRY_AGE_SECS: i64 = 3_600;
 /// Character data older than this (one day, in seconds) is worth a warning at start.
-const STALE_DATA_SECS: i64 = 86_400;
+pub(crate) const STALE_DATA_SECS: i64 = 86_400;
 /// Unix seconds, from the system or a fixed value in tests.
 pub type Clock = Box<dyn Fn() -> i64 + Send>;
 
@@ -277,7 +276,6 @@ struct Docks {
     net_worth: DockState<NetWorthPanel>,
     orders: DockState<OrdersPanel>,
     jobs: DockState<JobsPanel>,
-    characters: DockState<CharactersPanel>,
     stockpiles: DockState<StockpilesPanel>,
 }
 
@@ -318,13 +316,6 @@ fn saved_docks(store: &Store) -> Result<Docks, mop_store::StoreError> {
             dock::jobs_layout(),
             &[JobsPanel::IndustryJobs],
             JobsPanel::title,
-        )?,
-        characters: dock::with_saved(
-            store,
-            "characters",
-            dock::characters_layout(),
-            &dock::CHARACTERS_PANELS,
-            CharactersPanel::title,
         )?,
         stockpiles: dock::with_saved(
             store,
@@ -1226,8 +1217,6 @@ pub struct App {
     orders_dock: DockState<OrdersPanel>,
     jobs_page: JobsPage,
     jobs_dock: DockState<JobsPanel>,
-    characters_page: CharactersPage,
-    characters_dock: DockState<CharactersPanel>,
     stockpiles_page: StockpilesPage,
     stockpiles_dock: DockState<StockpilesPanel>,
     setup_page: SetupPage,
@@ -1393,8 +1382,6 @@ impl App {
             orders_dock: docks.orders,
             jobs_page: JobsPage,
             jobs_dock: docks.jobs,
-            characters_page: CharactersPage,
-            characters_dock: docks.characters,
             stockpiles_page: StockpilesPage::default(),
             stockpiles_dock: docks.stockpiles,
             setup_page: SetupPage::default(),
@@ -1703,6 +1690,11 @@ impl App {
             self.go_to(Page::Characters);
         }
         let frame = page_frame(&style);
+        let frame = if matches!(self.page, Page::Characters) {
+            frame.inner_margin(egui::Margin::ZERO)
+        } else {
+            frame
+        };
         let panel = egui::CentralPanel::default().frame(frame);
         panel.show(ui, |ui| match self.page {
             Page::Today => {
@@ -1765,18 +1757,7 @@ impl App {
                 |ui, panel| jobs::show(&mut self.jobs_page, panel, ui, &mut self.shared),
             ),
             Page::Characters => {
-                let text = dock::show_page(
-                    ui,
-                    &style,
-                    "characters",
-                    &dock::CHARACTERS_PANELS,
-                    &mut self.characters_dock,
-                    CharactersPanel::title,
-                    |ui, panel| {
-                        characters::show(&mut self.characters_page, panel, ui, &mut self.shared);
-                    },
-                );
-                save_panels(&mut self.shared, "characters", text);
+                characters::show(ui, &mut self.shared);
             }
             Page::Stockpiles => {
                 self.show_stockpiles(ui, &style);
@@ -3127,10 +3108,6 @@ mod tests {
         );
     }
 
-    fn tabs<T: Copy>(state: &DockState<T>) -> Vec<T> {
-        state.iter_all_tabs().map(|(_, tab)| *tab).collect()
-    }
-
     #[test]
     fn a_tick_saves_the_open_panels_under_the_page_key() {
         let dir = TempDir::new().expect("a temp folder");
@@ -3473,7 +3450,7 @@ mod tests {
     }
 
     #[test]
-    fn the_app_starts_the_characters_dock_from_its_saved_panel_list() {
+    fn a_saved_characters_panel_list_is_left_alone_and_the_app_starts() {
         let dir = TempDir::new().expect("a temp folder");
         let data = dir.path().join("data");
         let cache = dir.path().join("cache");
@@ -3487,10 +3464,16 @@ mod tests {
         drop(store);
 
         let app = App::new(&Context::default(), config(data, cache)).expect("the app starts");
+        let kept = app
+            .shared
+            .store
+            .setting("panels.characters")
+            .expect("the setting reads");
+        assert_eq!(kept.as_deref(), Some("Characters"));
         assert_eq!(
-            tabs(&app.characters_dock),
-            [CharactersPanel::Characters],
-            "the saved list replaces the default layout"
+            app.page,
+            Page::Markets,
+            "the Characters page no longer takes a dock layout"
         );
     }
 

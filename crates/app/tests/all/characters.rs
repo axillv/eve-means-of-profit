@@ -22,7 +22,9 @@ use egui_kittest::kittest::{NodeT, Queryable, by};
 use eve_means_of_profit::characters::list::{
     date_text, kind_view, login_view, parse_date, plex_text, portrait_size,
 };
-use eve_means_of_profit::characters::{forget_state, set_client_id_present, set_opener};
+use eve_means_of_profit::characters::{
+    forget_state, set_account_read_hook, set_client_id_present, set_opener,
+};
 use eve_means_of_profit::images::{self, Picture};
 use eve_means_of_profit::rail::Page;
 use eve_means_of_profit::session::eve::start_notice_text;
@@ -183,7 +185,7 @@ fn settle_start(harness: &mut Harness<'_, App>) -> Vec<bool> {
         harness.step();
         prices.extend(price_requests(harness));
         loaded = harness.state_mut().shared_mut().session.loaded();
-        busy = disabled(harness, "Refresh all");
+        busy = disabled(harness, "Update");
         running = harness.state_mut().shared_mut().market.running();
         if loaded && !prices.is_empty() && !busy && !running {
             return prices;
@@ -305,14 +307,6 @@ fn rail(harness: &mut Harness<'_, App>, label: &str) {
     frames(harness);
 }
 
-/// Picks `label` from the Characters table's Columns menu.
-fn choose_level(harness: &mut Harness<'_, App>, label: &str) {
-    harness.get_by_label("Columns").click();
-    frames(harness);
-    harness.get_by_label(label).click();
-    frames(harness);
-}
-
 fn shown(harness: &Harness<'_, App>, text: &str) -> bool {
     harness.query_all_by_label(text).next().is_some()
 }
@@ -343,27 +337,9 @@ fn until_notice(harness: &mut Harness<'_, App>) {
     panic!("no notice came");
 }
 
-/// The buttons labelled `Refresh all`, from the top of the window down: the page's own first,
-/// the status line's last.
-fn refresh_buttons<'a>(harness: &'a Harness<'a, App>) -> Vec<egui_kittest::Node<'a>> {
-    let mut buttons: Vec<egui_kittest::Node<'a>> = harness
-        .get_all_by_label("Refresh all")
-        .filter(|node| node.accesskit_node().role() == Role::Button)
-        .collect();
-    buttons.sort_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y));
-    buttons
-}
-
-/// Whether the page's button labelled `label` is disabled. The status line also draws a
-/// `Refresh all`, so that one is picked out by its place above the status line.
+/// Whether the button labelled `label` is disabled. Buttons drawn later with the same label
+/// (the row's own buttons) come after the header's.
 fn disabled(harness: &Harness<'_, App>, label: &str) -> bool {
-    if label == "Refresh all" {
-        return refresh_buttons(harness)
-            .first()
-            .expect("a button")
-            .accesskit_node()
-            .is_disabled();
-    }
     harness
         .get_all_by_label(label)
         .find(|node| node.accesskit_node().role() == Role::Button)
@@ -372,23 +348,58 @@ fn disabled(harness: &Harness<'_, App>, label: &str) -> bool {
         .is_disabled()
 }
 
+/// Moves the pointer onto the row whose character cell shows `anchor`, so its buttons show. The
+/// pointer sits in the row's left padding, not over a label with a tooltip of its own.
+fn hover_row(harness: &mut Harness<'_, App>, anchor: &str) {
+    let rect = harness
+        .get_all_by_label(anchor)
+        .next()
+        .expect("a row anchor")
+        .rect();
+    harness.hover_at(egui::pos2(rect.left() - 30.0, rect.center().y));
+    frames(harness);
+}
+
+/// Clicks a button on the row of `anchor`: the row is hovered first so the button shows.
+fn click_row_button(harness: &mut Harness<'_, App>, anchor: &str, label: &str) {
+    hover_row(harness, anchor);
+    let y = row_y(harness, anchor);
+    let target = harness
+        .get_all_by_label(label)
+        .filter(|node| node.accesskit_node().role() == Role::Button)
+        .find(|node| (node.rect().center().y - y).abs() < 12.0)
+        .unwrap_or_else(|| panic!("no {label:?} button on the {anchor} row"));
+    target.click();
+    frames(harness);
+}
+
+/// Presses the row button labelled `label` on the row of `anchor` and waits for its job.
+fn press_row(harness: &mut Harness<'_, App>, anchor: &str, label: &str) {
+    click_row_button(harness, anchor, label);
+    until(harness, "the job", |h| !disabled(h, "Update"));
+}
+
 /// Clicks the `nth` button labelled `label` and waits until the job it started is over.
 fn press(harness: &mut Harness<'_, App>, label: &str, nth: usize) {
-    if label == "Refresh all" {
-        refresh_buttons(harness)
-            .into_iter()
-            .nth(nth)
-            .expect("a button")
-            .click();
-    } else {
-        harness
-            .get_all_by_label(label)
-            .nth(nth)
-            .expect("a button")
-            .click();
-    }
+    harness
+        .get_all_by_label(label)
+        .filter(|node| node.accesskit_node().role() == Role::Button)
+        .nth(nth)
+        .expect("a button")
+        .click();
     frames(harness);
-    until(harness, "the job", |h| !disabled(h, "Refresh all"));
+    until(harness, "the job", |h| !disabled(h, "Update"));
+}
+
+/// Clicks the header's own `Update` button and waits for the job it started.
+fn press_update(harness: &mut Harness<'_, App>) {
+    harness
+        .get_all_by_label("Update")
+        .find(|node| node.accesskit_node().role() == Role::Button)
+        .expect("the header's Update button")
+        .click();
+    frames(harness);
+    until(harness, "the job", |h| !disabled(h, "Update"));
 }
 
 fn row_y(harness: &Harness<'_, App>, label: &str) -> f32 {

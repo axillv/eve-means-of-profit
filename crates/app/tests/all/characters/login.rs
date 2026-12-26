@@ -84,7 +84,7 @@ fn the_login_button_opens_the_browser_and_adds_the_character_that_logs_in() {
     let mut harness = open(&env, &eve);
     harness.get_by_label(LOGIN).click();
     until(&mut harness, "the waiting text", |h| {
-        shown(h, "Waiting for the EVE login in your browser…")
+        shown(h, "Waiting for the EVE login in the browser.")
     });
     assert_eq!(
         eve.log(|log| log.opened.clone()),
@@ -96,13 +96,11 @@ fn the_login_button_opens_the_browser_and_adds_the_character_that_logs_in() {
     assert!(shown(&harness, "Busy: waiting for the EVE login"));
     eve.release.store(true, Ordering::Relaxed);
     until(&mut harness, "Gamma's row", |h| shown(h, "Gamma"));
-    until(&mut harness, "Gamma's refresh", |h| {
-        !disabled(h, "Refresh all")
-    });
+    until(&mut harness, "Gamma's refresh", |h| !disabled(h, "Update"));
     assert_eq!(eve.log(|log| log.refreshed.clone()), vec![GAMMA]);
     assert!(!shown(
         &harness,
-        "Waiting for the EVE login in your browser…"
+        "Waiting for the EVE login in the browser."
     ));
 }
 
@@ -113,13 +111,13 @@ fn a_first_login_asks_for_exactly_the_ten_default_scopes_in_order() {
     let mut harness = open(&env, &eve);
     harness.get_by_label(LOGIN).click();
     until(&mut harness, "the waiting text", |h| {
-        shown(h, "Waiting for the EVE login in your browser…")
+        shown(h, "Waiting for the EVE login in the browser.")
     });
     let expected = vec![DEFAULT_SCOPES.map(str::to_owned).to_vec()];
     assert_eq!(eve.log(|log| log.scopes.clone()), expected);
     harness.get_by_label("Cancel").click();
     until(&mut harness, "the end of the wait", |h| {
-        !shown(h, "Waiting for the EVE login in your browser…")
+        !shown(h, "Waiting for the EVE login in the browser.")
     });
 }
 
@@ -172,7 +170,7 @@ fn without_a_client_id_the_login_is_disabled_and_permissions_stays_on() {
     assert!(!shown(&harness, "Add account"));
     assert!(disabled(&harness, LOGIN));
     assert!(!disabled(&harness, "Permissions"));
-    assert!(!disabled(&harness, "Refresh all"));
+    assert!(!disabled(&harness, "Update"));
     harness.get_by_label(LOGIN).hover();
     frames(&mut harness);
     assert!(shown(&harness, "This build has no EVE login yet."));
@@ -197,13 +195,13 @@ fn unticking_a_permission_changes_the_next_login_and_sticks_in_a_new_app() {
 
     harness.get_by_label(LOGIN).click();
     until(&mut harness, "the waiting text", |h| {
-        shown(h, "Waiting for the EVE login in your browser…")
+        shown(h, "Waiting for the EVE login in the browser.")
     });
     let expected = vec![WITHOUT_MARKET_ORDERS.map(str::to_owned).to_vec()];
     assert_eq!(eve.log(|log| log.scopes.clone()), expected);
     harness.get_by_label("Cancel").click();
     until(&mut harness, "the end of the wait", |h| {
-        !shown(h, "Waiting for the EVE login in your browser…")
+        !shown(h, "Waiting for the EVE login in the browser.")
     });
     drop(harness);
 
@@ -272,13 +270,13 @@ fn reset_then_cancel_or_close_keeps_the_saved_ticks_and_reset_then_save_restores
     assert_eq!(saved_setting(&mut harness), Some(DEFAULT_SCOPES.join("\n")));
     harness.get_by_label(LOGIN).click();
     until(&mut harness, "the waiting text", |h| {
-        shown(h, "Waiting for the EVE login in your browser…")
+        shown(h, "Waiting for the EVE login in the browser.")
     });
     let expected = vec![DEFAULT_SCOPES.map(str::to_owned).to_vec()];
     assert_eq!(eve.log(|log| log.scopes.clone()), expected);
     harness.get_by_label("Cancel").click();
     until(&mut harness, "the end of the wait", |h| {
-        !shown(h, "Waiting for the EVE login in your browser…")
+        !shown(h, "Waiting for the EVE login in the browser.")
     });
 }
 
@@ -331,7 +329,7 @@ fn a_store_that_cannot_be_read_shows_a_notice_and_starts_nothing() {
     assert!(eve.log(|log| log.scopes.is_empty()));
     assert!(!shown(
         &harness,
-        "Waiting for the EVE login in your browser…"
+        "Waiting for the EVE login in the browser."
     ));
     assert!(!disabled(&harness, LOGIN));
 }
@@ -355,24 +353,12 @@ fn a_save_the_store_refuses_keeps_the_window_open_with_an_error() {
     assert_eq!(found.map(|notice| notice.level), Some(Level::Error));
 }
 
-/// Presses the first `Remove…` button through its accesskit action: the row's action buttons
-/// sit past the right edge of the window once the Short name column is drawn, and the action
-/// clicks a button that is scrolled out of view.
-fn press_remove(harness: &mut Harness<'_, App>) {
-    harness
-        .get_all_by_label("Remove…")
-        .next()
-        .expect("a Remove… button")
-        .click_accesskit();
-}
-
 #[test]
 fn remove_asks_first_and_forgets_only_that_character() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
-    press_remove(&mut harness);
-    frames(&mut harness);
+    click_row_button(&mut harness, "Alt", "Remove");
     let ask = "Remove Alt? Its saved data is deleted. Net worth history is kept.";
     assert!(shown(&harness, ask));
     harness.get_by_label("Keep").click();
@@ -381,9 +367,13 @@ fn remove_asks_first_and_forgets_only_that_character() {
     assert!(eve.log(|log| log.removed.is_empty()));
     assert!(shown(&harness, "Alt"));
 
-    press_remove(&mut harness);
-    frames(&mut harness);
-    harness.get_by_label("Remove").click();
+    click_row_button(&mut harness, "Alt", "Remove");
+    assert!(shown(&harness, ask));
+    harness
+        .get_all_by_label("Remove")
+        .find(|node| node.accesskit_node().role() == Role::Button)
+        .expect("the confirm Remove button")
+        .click();
     until(&mut harness, "Alt's row to go", |h| !shown(h, "Alt"));
     assert_eq!(eve.log(|log| log.removed.clone()), vec![ALT]);
     let session = &harness.state_mut().shared_mut().session;
@@ -485,8 +475,6 @@ fn no_characters_says_how_to_add_one() {
     let mut eve = FakeEve::new(&env, partial);
     eve.characters.clear();
     let harness = open(&env, &eve);
-    assert!(shown(
-        &harness,
-        "No characters yet. Add character opens the EVE login in your browser."
-    ));
+    assert!(shown(&harness, "No characters yet."));
+    assert!(!shown(&harness, "Add character"));
 }

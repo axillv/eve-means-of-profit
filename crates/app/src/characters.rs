@@ -1,10 +1,10 @@
-//! The Characters page: the login characters and jEve's data. Everything is fetched once after the
-//! saved session loads; after that, `Refresh all`, a finished login and one character's `Refresh`
-//! are the only things that fetch.
+//! The Characters page: the login characters, their accounts and jEve's data. Everything is
+//! fetched once after the saved session loads; after that, the header's `Update`, a finished
+//! login and one character's `Update` are the only things that fetch.
 //!
 //! The page keeps its state in the egui context, under one id, because the app builds it as a
-//! unit value. Jobs on the worker send [`Msg`]s over a channel the page owns; every panel's
-//! [`show`] takes them in at the start of the frame.
+//! unit value. Jobs on the worker send [`Msg`]s over a channel the page owns; [`show`] takes them
+//! in at the start of the frame.
 
 mod jeve;
 pub mod list;
@@ -12,29 +12,28 @@ mod permissions;
 mod refresh;
 pub mod short_names;
 
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use egui::{Context, Id, Ui};
+use egui::{Context, Id, RichText, Ui};
 use mop_esi::auth::CLIENT_ID;
 use mop_esi::character_data::CharacterData;
 use mop_esi::characters::Character;
 use mop_esi::error::EsiError;
 use mop_esi::places::StructureNames;
 use mop_jeve::JeveData;
+use mop_store::net_worth::Account;
 
 use crate::Shared;
 use crate::build::prices::age_text;
-use crate::dock;
 use crate::session::eve::unsaved_text;
 use crate::session::{EveAccess, lock_eve, try_lock_eve};
 use crate::status::Notice;
-
-#[derive(Debug, Default)]
-pub struct CharactersPage;
+use crate::theme::space;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CharactersPanel {
@@ -68,6 +67,26 @@ pub fn set_opener(ctx: &Context, opener: Opener) {
 /// Test hook: tells the page whether this build has an EVE client id, for the app that owns `ctx`.
 pub fn set_client_id_present(ctx: &Context, present: bool) {
     ctx.data_mut(|data| data.insert_temp(Id::new("characters-client-id"), ClientIdSlot(present)));
+}
+
+#[derive(Clone)]
+struct AccountReadHookSlot(Arc<dyn Fn() + Send + Sync>);
+
+/// Test hook: calls `hook` every time the page reads the accounts from the store.
+pub fn set_account_read_hook(ctx: &Context, hook: Arc<dyn Fn() + Send + Sync>) {
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            Id::new("characters-account-read-hook"),
+            AccountReadHookSlot(hook),
+        );
+    });
+}
+
+fn account_read_hook(ctx: &Context) -> Option<Arc<dyn Fn() + Send + Sync>> {
+    ctx.data(|data| {
+        data.get_temp::<AccountReadHookSlot>(Id::new("characters-account-read-hook"))
+            .map(|slot| slot.0)
+    })
 }
 
 fn opener(ctx: &Context) -> Opener {
@@ -182,6 +201,20 @@ struct Inner {
     keychain: Option<String>,
     keychain_asked: bool,
     jeve: jeve::State,
+    /// The Short name field being edited, if any.
+    short_edit: Option<list::ShortEdit>,
+    /// The Account menu a row opened, if any.
+    account_menu: Option<list::AccountMenu>,
+    /// What the player typed in the page's own fields.
+    typed: list::Typed,
+    /// The store revision the accounts and PLEX counts were read at.
+    reads_revision: Option<u64>,
+    /// Whether the last read of the accounts failed.
+    accounts_failed: bool,
+    /// The accounts read from the store.
+    accounts: Option<Vec<Account>>,
+    /// Each account's PLEX counts, as read with the accounts.
+    plex: BTreeMap<i64, Result<Vec<(i64, u64)>, String>>,
 }
 
 #[derive(Clone)]
@@ -203,6 +236,13 @@ fn handle(ctx: &Context) -> Handle {
         keychain: None,
         keychain_asked: false,
         jeve: jeve::State::default(),
+        short_edit: None,
+        account_menu: None,
+        typed: list::Typed::default(),
+        reads_revision: None,
+        accounts_failed: false,
+        accounts: None,
+        plex: BTreeMap::new(),
     })));
     ctx.data_mut(|data| data.insert_temp(id, made.clone()));
     made
@@ -314,47 +354,94 @@ pub fn open_permissions(cx: &mut Shared, ctx: &Context) {
     }
 }
 
-/// Draws the body of one panel of this page.
-pub fn show(_page: &mut CharactersPage, panel: CharactersPanel, ui: &mut Ui, cx: &mut Shared) {
+/// Draws the Characters page: header, the characters card, the account fields and jEve's data.
+pub fn show(ui: &mut Ui, cx: &mut Shared) {
     if !cx.session.loaded() {
-        dock::placeholder(ui, cx);
+        let style = cx.style;
+        crate::kit::frame::page(ui, |ui| {
+            ui.label(RichText::new("Loading character data…").color(style.mute));
+        });
         return;
     }
     let ctx = ui.ctx().clone();
     let held = handle(&ctx);
     let mut inner = lock(&held.0);
     drain(&mut inner, cx, &ctx);
-    match panel {
-        CharactersPanel::Characters => {
-            ask_keychain(&mut inner, cx, &ctx);
-            let click = list::show(ui, cx, &list::View::new(&inner, login_possible(&ctx)));
-            if let Some(click) = click {
-                act(&mut inner, cx, &ctx, click);
-            }
-            if let Some(dialog) = inner.permissions.as_mut() {
-                let outcome = permissions::show(&ctx, &cx.style, dialog);
-                match outcome {
-                    permissions::Outcome::None => {}
-                    permissions::Outcome::Close => inner.permissions = None,
-                    permissions::Outcome::Save(ticked) => {
-                        match crate::permissions::save(&mut cx.store, &ticked) {
-                            Ok(()) => {
-                                inner.permissions = None;
-                                cx.notices.push(Notice::info(
-                                    "Permissions saved. They count from the next login.",
-                                ));
-                            }
-                            Err(_) => {
-                                cx.notices
-                                    .push(Notice::error("Permissions failed to save."));
-                            }
-                        }
+    ask_keychain(&mut inner, cx, &ctx);
+    refresh_reads(&mut inner, cx, &ctx);
+    let mut click = None;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            crate::kit::frame::page(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                click = list::show(ui, cx, &mut inner, &ctx);
+                ui.add_space(space::M);
+                ui.label(
+                    RichText::new("jEve data")
+                        .font(crate::theme::text::TITLE.font())
+                        .color(cx.style.text),
+                );
+                ui.add_space(space::S);
+                jeve::show(ui, cx, &mut inner, &ctx);
+            });
+        });
+    if let Some(click) = click {
+        act(&mut inner, cx, &ctx, click);
+    }
+    if let Some(dialog) = inner.permissions.as_mut() {
+        let outcome = permissions::show(&ctx, &cx.style, dialog);
+        match outcome {
+            permissions::Outcome::None => {}
+            permissions::Outcome::Close => inner.permissions = None,
+            permissions::Outcome::Save(ticked) => {
+                match crate::permissions::save(&mut cx.store, &ticked) {
+                    Ok(()) => {
+                        inner.permissions = None;
+                        cx.notices.push(Notice::info(
+                            "Permissions saved. They count from the next login.",
+                        ));
+                    }
+                    Err(_) => {
+                        cx.notices
+                            .push(Notice::error("Permissions failed to save."));
                     }
                 }
             }
         }
-        CharactersPanel::JeveData => jeve::show(ui, cx, &mut inner, &ctx),
     }
+}
+
+/// Reads the accounts and PLEX counts from the store when it changed since the last read.
+fn refresh_reads(inner: &mut Inner, cx: &mut Shared, ctx: &Context) {
+    let revision = cx.store.revision();
+    if inner.reads_revision == Some(revision) {
+        return;
+    }
+    if let Some(hook) = account_read_hook(ctx) {
+        hook();
+    }
+    match cx.store.accounts() {
+        Ok(accounts) => {
+            let mut plex = BTreeMap::new();
+            for account in &accounts {
+                let counts = cx
+                    .store
+                    .plex_counts(account.id)
+                    .map_err(|error| error.to_string());
+                plex.insert(account.id, counts);
+            }
+            inner.accounts = Some(accounts);
+            inner.accounts_failed = false;
+            inner.plex = plex;
+        }
+        Err(_) => {
+            inner.accounts = None;
+            inner.accounts_failed = true;
+            inner.plex.clear();
+        }
+    }
+    inner.reads_revision = Some(cx.store.revision());
 }
 
 /// Asks the worker for the keychain warning, once per session.
@@ -422,6 +509,10 @@ fn act(inner: &mut Inner, cx: &mut Shared, ctx: &Context, click: list::Click) {
             if let Some(flag) = &inner.waiting {
                 flag.store(true, Ordering::Relaxed);
             }
+        }
+        list::Click::RetryAccounts => {
+            inner.reads_revision = None;
+            ctx.request_repaint();
         }
     }
 }

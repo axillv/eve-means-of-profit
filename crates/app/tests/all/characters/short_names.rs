@@ -122,8 +122,38 @@ fn short_field<'a>(harness: &'a Harness<'a, App>, anchor: &str) -> egui_kittest:
         .unwrap_or_else(|| panic!("no Short name field on the {anchor} row"))
 }
 
+/// The plain Short name text of the row whose character cell shows `anchor`, when it shows
+/// `text`. The Character cell may show the same word left of it, so the rightmost one is the
+/// Short name cell.
+fn short_text_node<'a>(
+    harness: &'a Harness<'_, App>,
+    anchor: &str,
+    text: &'a str,
+) -> Option<egui_kittest::Node<'a>> {
+    let y = row_y(harness, anchor);
+    harness
+        .query_all_by_label(text)
+        .filter(|node| {
+            node.accesskit_node().role() == Role::Label && (node.rect().center().y - y).abs() < 5.0
+        })
+        .max_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+}
+
+/// Clicks the Short name text of the row whose character cell shows `anchor`, turning it into a
+/// field.
+fn click_short(harness: &mut Harness<'_, App>, anchor: &str, shown: &str) {
+    short_text_node(harness, anchor, shown)
+        .unwrap_or_else(|| panic!("no Short name {shown:?} on the {anchor} row"))
+        .hover();
+    harness.run_steps(2);
+    short_text_node(harness, anchor, shown)
+        .unwrap_or_else(|| panic!("no Short name {shown:?} on the {anchor} row"))
+        .click();
+    harness.run_steps(3);
+}
+
 /// Types into the Short name field of the row whose character cell shows `anchor`, selecting
-/// what the field holds first.
+/// what the field holds first. The Short name text has already been clicked.
 fn type_short(harness: &mut Harness<'_, App>, anchor: &str, text: &str) {
     short_field(harness, anchor).hover();
     harness.run_steps(2);
@@ -169,6 +199,7 @@ fn a_short_name_is_saved_trimmed_shown_on_hover_and_cleared() {
     until(&mut harness, "the short name on Main's row", |h| {
         shown(h, "Indy 2")
     });
+    hover_row(&mut harness, "Indy 2");
     assert_eq!(hover(&mut harness, "Indy 2"), vec!["Main".to_owned()]);
 
     // One over the long limit is refused: the saved name stands and the reason is said.
@@ -206,8 +237,9 @@ fn a_short_name_is_saved_trimmed_shown_on_hover_and_cleared() {
         assert_eq!(short_names::current(&ctx, cx, MAIN, "Main"), "Main");
     }
     until(&mut harness, "the full name on Main's row", |h| {
-        shown(h, "Main")
+        shown(h, "Main") && !shown(h, "Indy 2")
     });
+    hover_row(&mut harness, "Main");
     assert!(hover(&mut harness, "Main").is_empty());
 }
 
@@ -215,25 +247,27 @@ fn a_short_name_is_saved_trimmed_shown_on_hover_and_cleared() {
 fn typing_a_short_name_saves_it_and_clearing_the_field_removes_it() {
     let env = env();
     let eve = FakeEve::new(&env, all_not_yet);
-    // The player types the name into Main's Short name field and presses Enter.
+    // The player clicks Main's Short name text, types the name and presses Enter.
     {
         let mut harness = open(&env, &eve);
-        choose_level(&mut harness, "Standard");
+        until(&mut harness, "the rows", |h| shown(h, "5m"));
+        click_short(&mut harness, "Main", "Main");
         type_short(&mut harness, "Main", "Indy 2");
         harness.key_press(Key::Enter);
         until(&mut harness, "the row redrawn", |h| shown(h, "Indy 2"));
         assert_eq!(main_short_name(&mut harness).as_deref(), Some("Indy 2"));
+        hover_row(&mut harness, "Indy 2");
         assert_eq!(hover(&mut harness, "Indy 2"), vec!["Main".to_owned()]);
     }
 
-    // A new app reads the saved name back, once Standard shows the field.
+    // A new app reads the saved name back.
     let mut harness = open(&env, &eve);
-    choose_level(&mut harness, "Standard");
     until(&mut harness, "the short name after a restart", |h| {
         shown(h, "Indy 2")
     });
 
     // Clearing the field and pressing Enter clears the key: the full name is drawn again.
+    click_short(&mut harness, "Indy 2", "Indy 2");
     clear_short(&mut harness, "Indy 2");
     harness.key_press(Key::Enter);
     until(&mut harness, "the full name on the row", |h| {
@@ -241,7 +275,36 @@ fn typing_a_short_name_saves_it_and_clearing_the_field_removes_it() {
     });
     assert_eq!(main_short_name(&mut harness), None);
     harness.remove_cursor();
+    hover_row(&mut harness, "Main");
     assert!(hover(&mut harness, "Main").is_empty());
+}
+
+#[test]
+fn escape_puts_the_short_name_back() {
+    let env = env();
+    let eve = FakeEve::new(&env, all_not_yet);
+    let mut harness = open(&env, &eve);
+    until(&mut harness, "the rows", |h| shown(h, "5m"));
+    click_short(&mut harness, "Main", "Main");
+    type_short(&mut harness, "Main", "Indy 2");
+    harness.key_press(Key::Escape);
+    frames(&mut harness);
+    assert_eq!(main_short_name(&mut harness), None);
+    assert!(shown(&harness, "Main"));
+    assert!(!shown(&harness, "Indy 2"));
+    let y = row_y(&harness, "Main");
+    assert!(
+        harness
+            .query_all(by().role(Role::TextInput))
+            .all(|node| (node.rect().center().y - y).abs() >= 12.0),
+        "the field closes"
+    );
+    // Opening it again starts from the saved name.
+    click_short(&mut harness, "Main", "Main");
+    assert_eq!(
+        short_field(&harness, "Main").value().as_deref(),
+        Some("Main")
+    );
 }
 
 #[test]
@@ -263,6 +326,7 @@ fn every_table_draws_the_short_name_with_the_full_name_on_hover() {
     until(&mut harness, "the short name in both tables", |h| {
         count(h, "Indy 2") >= 2
     });
+    hover_row(&mut harness, "Indy 2");
     assert_eq!(hover(&mut harness, "Indy 2"), vec!["Main".to_owned()]);
 
     rail(&mut harness, "Orders");
@@ -298,4 +362,21 @@ fn every_table_draws_the_short_name_with_the_full_name_on_hover() {
         shown(h, "Main")
     });
     assert!(hover(&mut harness, "Main").is_empty());
+}
+
+#[test]
+fn leaving_the_short_name_field_saves_it() {
+    let env = env();
+    let eve = FakeEve::new(&env, all_not_yet);
+    let mut harness = open(&env, &eve);
+    until(&mut harness, "the rows", |h| shown(h, "5m"));
+    click_short(&mut harness, "Main", "Main");
+    type_short(&mut harness, "Main", "Indy 2");
+    harness
+        .query_all_by_label("New account")
+        .find(|node| node.accesskit_node().role() == Role::TextInput)
+        .expect("the New account field")
+        .click();
+    until(&mut harness, "the saved short name", |h| shown(h, "Indy 2"));
+    assert_eq!(main_short_name(&mut harness).as_deref(), Some("Indy 2"));
 }

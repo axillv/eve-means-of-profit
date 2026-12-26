@@ -50,106 +50,6 @@ fn field_text(harness: &Harness<'_, App>, caption: &str) -> Option<String> {
         .and_then(|node| node.value())
 }
 
-/// Clicks the `index`th button labelled `label`, counting from the top of the page.
-fn click_nth(harness: &mut Harness<'_, App>, label: &str, index: usize) {
-    {
-        let target = harness
-            .get_all_by_label(label)
-            .filter(|node| node.accesskit_node().role() == Role::Button)
-            .nth(index)
-            .unwrap_or_else(|| panic!("no button labelled {label} number {index}"));
-        target.click();
-    }
-    harness.run_steps(3);
-}
-
-/// Clicks the `index`th combo box that shows `value`, counting from the top of the page. A combo
-/// box has no label of its own, only the value it shows.
-fn click_combo(harness: &mut Harness<'_, App>, value: &str, index: usize) {
-    let mut seen = 0;
-    let found = reveal_combo_in(&harness.root(), value, index, &mut seen);
-    assert!(found, "no combo box shows {value} number {index}");
-    harness.run_steps(2);
-    // A drop-down that was just closed by a pick is still open for a frame: move onto this one
-    // and let that frame pass before the press, or the press only closes the old list.
-    let mut seen = 0;
-    hover_combo_in(&harness.root(), value, index, &mut seen);
-    harness.run_steps(2);
-    let mut seen = 0;
-    click_combo_in(&harness.root(), value, index, &mut seen);
-    harness.run_steps(3);
-}
-
-fn hover_combo_in(
-    node: &egui_kittest::Node<'_>,
-    value: &str,
-    index: usize,
-    seen: &mut usize,
-) -> bool {
-    let accesskit = node.accesskit_node();
-    if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-        if *seen == index {
-            node.hover();
-            return true;
-        }
-        *seen += 1;
-    }
-    node.children()
-        .any(|child| hover_combo_in(&child, value, index, seen))
-}
-
-fn reveal_combo_in(
-    node: &egui_kittest::Node<'_>,
-    value: &str,
-    index: usize,
-    seen: &mut usize,
-) -> bool {
-    let accesskit = node.accesskit_node();
-    if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-        if *seen == index {
-            node.scroll_to_me();
-            return true;
-        }
-        *seen += 1;
-    }
-    node.children()
-        .any(|child| reveal_combo_in(&child, value, index, seen))
-}
-
-fn click_combo_in(
-    node: &egui_kittest::Node<'_>,
-    value: &str,
-    index: usize,
-    seen: &mut usize,
-) -> bool {
-    let accesskit = node.accesskit_node();
-    if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-        if *seen == index {
-            node.click();
-            return true;
-        }
-        *seen += 1;
-    }
-    node.children()
-        .any(|child| click_combo_in(&child, value, index, seen))
-}
-
-/// How many combo boxes show this value.
-fn combos_showing(harness: &Harness<'_, App>, value: &str) -> usize {
-    let mut seen = 0;
-    count_combos_in(&harness.root(), value, &mut seen);
-    seen
-}
-
-fn count_combos_in(node: &egui_kittest::Node<'_>, value: &str, seen: &mut usize) {
-    let accesskit = node.accesskit_node();
-    if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-        *seen += 1;
-    }
-    node.children()
-        .for_each(|child| count_combos_in(&child, value, seen));
-}
-
 /// The accounts the app's own store holds.
 fn accounts_in(harness: &mut Harness<'_, App>) -> Vec<Account> {
     harness
@@ -216,17 +116,67 @@ fn clear_field(harness: &mut Harness<'_, App>, caption: &str) {
     harness.run_steps(3);
 }
 
+/// The plain Account cell of the row whose character cell shows `anchor`.
+fn account_cell_node<'a>(
+    harness: &'a Harness<'_, App>,
+    anchor: &str,
+    text: &'a str,
+) -> egui_kittest::Node<'a> {
+    let y = row_y(harness, anchor);
+    harness
+        .query_all_by_label(text)
+        .find(|node| {
+            node.accesskit_node().role() == Role::Label && (node.rect().center().y - y).abs() < 5.0
+        })
+        .unwrap_or_else(|| panic!("no Account cell showing {text:?} on the {anchor} row"))
+}
+
+/// Whether the row whose character cell shows `anchor` has an Account cell showing `text`.
+fn account_on_row(harness: &Harness<'_, App>, anchor: &str, text: &str) -> bool {
+    let y = row_y(harness, anchor);
+    harness.query_all_by_label(text).any(|node| {
+        node.accesskit_node().role() == Role::Label && (node.rect().center().y - y).abs() < 5.0
+    })
+}
+
+/// Clicks the Account cell of the row whose character cell shows `anchor`, then waits for its
+/// menu.
+fn click_account(harness: &mut Harness<'_, App>, anchor: &str, text: &str) {
+    account_cell_node(harness, anchor, text).hover();
+    harness.run_steps(2);
+    account_cell_node(harness, anchor, text).click();
+    harness.run_steps(3);
+}
+
+/// The menu entry button labelled `label` of the open Account menu.
+fn menu_entry<'a>(harness: &'a Harness<'_, App>, label: &'a str) -> egui_kittest::Node<'a> {
+    harness
+        .get_all_by_label(label)
+        .find(|node| node.accesskit_node().role() == Role::Button)
+        .unwrap_or_else(|| panic!("no Account menu entry {label:?}"))
+}
+
+/// Clicks the menu entry labelled `label` of the open Account menu.
+fn click_menu_entry(harness: &mut Harness<'_, App>, label: &str) {
+    menu_entry(harness, label).click();
+    harness.run_steps(3);
+}
+
+/// Whether a button labelled `label` is drawn as an Account menu entry.
+fn has_menu_entry(harness: &Harness<'_, App>, label: &str) -> bool {
+    harness
+        .get_all_by_label(label)
+        .any(|node| node.accesskit_node().role() == Role::Button)
+}
+
 #[test]
 fn a_fresh_store_shows_no_account_and_a_new_account_empties_the_field() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
     until(&mut harness, "the rows", |h| shown(h, "5m"));
-    // Summary has no Account column, so no dropdown.
-    assert_eq!(combos_showing(&harness, "(none)"), 0);
-    choose_level(&mut harness, "Standard");
-    // Both rows say (none) in the Account column.
-    assert_eq!(combos_showing(&harness, "(none)"), 2);
+    assert!(account_on_row(&harness, "Alt", "None"));
+    assert!(account_on_row(&harness, "Main", "None"));
     type_into(&mut harness, "New account", " Main acct ");
     press(&mut harness, "Add account", 0);
     let accounts = accounts_in(&mut harness);
@@ -234,11 +184,11 @@ fn a_fresh_store_shows_no_account_and_a_new_account_empties_the_field() {
     assert_eq!(accounts[0].name, "Main acct");
     assert!(accounts[0].characters.is_empty());
     assert_eq!(field_text(&harness, "New account").as_deref(), Some(""));
-    // Both dropdowns still say (none), and both list the new account.
-    assert_eq!(combos_showing(&harness, "(none)"), 2);
-    click_combo(&mut harness, "(none)", 0);
-    assert!(shown(&harness, "(none)"));
-    assert!(shown(&harness, "Main acct"));
+    assert!(account_on_row(&harness, "Alt", "None"));
+    assert!(account_on_row(&harness, "Main", "None"));
+    click_account(&mut harness, "Alt", "None");
+    assert!(has_menu_entry(&harness, "None"));
+    assert!(has_menu_entry(&harness, "Main acct"));
 }
 
 #[test]
@@ -246,34 +196,33 @@ fn picking_an_account_for_a_character_stores_it_and_a_new_app_shows_the_same() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
-    choose_level(&mut harness, "Standard");
+    until(&mut harness, "the rows", |h| shown(h, "5m"));
     type_into(&mut harness, "New account", "Main acct");
     press(&mut harness, "Add account", 0);
-    // Rows sort by name, so Alt's dropdown is the first one saying (none).
-    click_combo(&mut harness, "(none)", 0);
-    click_nth(&mut harness, "Main acct", 0);
+    // Rows sort by name, so Alt's Account cell is the first one saying None.
+    click_account(&mut harness, "Alt", "None");
+    click_menu_entry(&mut harness, "Main acct");
     until(&mut harness, "Alt's account", |h| {
-        combos_showing(h, "Main acct") == 1
+        account_on_row(h, "Alt", "Main acct")
     });
-    assert_eq!(combos_showing(&harness, "(none)"), 1);
+    assert!(account_on_row(&harness, "Main", "None"));
     let accounts = accounts_in(&mut harness);
     assert_eq!(accounts.len(), 1);
     assert_eq!(accounts[0].name, "Main acct");
     assert_eq!(accounts[0].characters, vec![ALT]);
 
-    // A new app on the same data folder shows the same, once Standard is picked.
+    // A new app on the same data folder shows the same.
     let mut again = open(&env, &eve);
-    choose_level(&mut again, "Standard");
     until(&mut again, "the accounts", |h| {
-        combos_showing(h, "Main acct") == 1
+        account_on_row(h, "Alt", "Main acct")
     });
-    assert_eq!(combos_showing(&again, "(none)"), 1);
+    assert!(account_on_row(&again, "Main", "None"));
 
-    // Picking (none) for Alt empties the account.
-    click_combo(&mut harness, "Main acct", 0);
-    click_nth(&mut harness, "(none)", 0);
+    // Picking None for Alt empties the account.
+    click_account(&mut harness, "Alt", "Main acct");
+    click_menu_entry(&mut harness, "None");
     until(&mut harness, "the account to go", |h| {
-        combos_showing(h, "(none)") == 2
+        account_on_row(h, "Alt", "None")
     });
     assert!(accounts_in(&mut harness)[0].characters.is_empty());
 }
@@ -307,7 +256,7 @@ fn an_account_with_three_other_characters_is_listed_but_disabled() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
-    choose_level(&mut harness, "Standard");
+    until(&mut harness, "the rows", |h| shown(h, "5m"));
     let full = {
         let store = &mut harness.state_mut().shared_mut().store;
         let full = store.add_account("Full").expect("the account");
@@ -319,14 +268,10 @@ fn an_account_with_three_other_characters_is_listed_but_disabled() {
         full
     };
     frames(&mut harness);
-    // Rows sort by name, so Main's dropdown is the second one saying (none).
-    click_combo(&mut harness, "(none)", 1);
+    // Rows sort by name, so Main's Account cell is the second one saying None.
+    click_account(&mut harness, "Main", "None");
     assert!(disabled(&harness, "Full"));
-    harness
-        .get_all_by_label("Full")
-        .find(|node| node.accesskit_node().role() == Role::Button)
-        .expect("the entry")
-        .hover();
+    menu_entry(&harness, "Full").hover();
     frames(&mut harness);
     assert!(shown(&harness, "This account already has 3 characters."));
 
@@ -337,9 +282,11 @@ fn an_account_with_three_other_characters_is_listed_but_disabled() {
         store.set_account(903, None).expect("903 out");
         store.set_account(ALT, Some(full)).expect("Alt in Full");
     }
-    frames(&mut harness);
-    // Alt's dropdown now shows Full, and its Full entry is enabled.
-    click_combo(&mut harness, "Full", 0);
+    until(&mut harness, "Alt's account", |h| {
+        account_on_row(h, "Alt", "Full")
+    });
+    // Alt's Account cell opens Full, and its Full entry is enabled.
+    click_account(&mut harness, "Alt", "Full");
     assert!(!disabled(&harness, "Full"));
 }
 
@@ -542,4 +489,83 @@ fn an_account_is_renamed_and_a_taken_or_blank_name_is_an_error() {
         vec!["Type a name for the account.".to_owned()]
     );
     assert!(accounts_in(&mut harness).iter().any(|a| a.name == "Pilots"));
+}
+
+#[test]
+fn accounts_are_read_once_until_the_store_changes() {
+    use std::sync::atomic::AtomicUsize;
+
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&reads);
+    set_account_read_hook(
+        &harness.ctx,
+        Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    forget_state(&harness.ctx);
+    until(&mut harness, "the first read", |_| {
+        reads.load(Ordering::Relaxed) >= 1
+    });
+    let first = reads.load(Ordering::Relaxed);
+    for _ in 0..20 {
+        harness.step();
+    }
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        first,
+        "the accounts are not read while the store is unchanged"
+    );
+    harness
+        .state_mut()
+        .shared_mut()
+        .store
+        .add_account("Main acct")
+        .expect("the account adds");
+    frames(&mut harness);
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        first + 1,
+        "a store change reads the accounts once more"
+    );
+}
+
+#[test]
+fn accounts_that_cannot_be_read_show_the_error_line_and_retry_reads_again() {
+    use std::sync::atomic::AtomicUsize;
+
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&reads);
+    set_account_read_hook(
+        &harness.ctx,
+        Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    let connection = Connection::open(env.data.join("user.sqlite")).expect("the database");
+    connection
+        .execute_batch("DROP TABLE account_characters; DROP TABLE accounts;")
+        .expect("the accounts tables drop");
+    drop(connection);
+    forget_state(&harness.ctx);
+    until(&mut harness, "the accounts error line", |h| {
+        shown(h, "Accounts failed to load.")
+    });
+    assert!(shown(&harness, "Retry"));
+    assert!(!shown(&harness, "New account"));
+    let before = reads.load(Ordering::Relaxed);
+    harness.get_by_label("Retry").click();
+    frames(&mut harness);
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        before + 1,
+        "Retry reads the accounts once more"
+    );
+    assert!(shown(&harness, "Accounts failed to load."));
 }
