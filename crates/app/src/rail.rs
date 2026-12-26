@@ -130,6 +130,7 @@ impl Page {
             Self::Assets => "assets",
             Self::NetWorth => "net-worth",
             Self::Orders => "orders",
+            Self::Wallet => "wallet",
             Self::Jobs => "jobs",
             Self::Characters => "characters",
             Self::Setup => "settings",

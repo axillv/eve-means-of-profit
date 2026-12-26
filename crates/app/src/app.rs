@@ -3414,6 +3414,7 @@ mod tests {
 
         for (last, next) in [
             (Page::Orders, Page::Orders),
+            (Page::Wallet, Page::Wallet),
             (Page::Characters, Page::Characters),
             (Page::Today, Page::Markets),
         ] {
