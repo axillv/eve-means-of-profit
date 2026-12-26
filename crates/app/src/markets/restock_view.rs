@@ -474,6 +474,10 @@ fn restock_sale(
     let sell_fee = sell_broker(Some(hub), hub.to_station, inputs.fees);
     let buy_fee = buy_broker(Some(hub), hub.from_station, inputs.fees);
     let buy_order = style == BuyStyle::BuyOrder;
+    // With nobody selling at the source there is no price to pay, so there is no profit to show.
+    if !buy_order && book.sell.is_empty() {
+        return None;
+    }
     // A row bought from sell orders paid the average of the orders taken; with no units bought
     // the cheapest source price stands.
     let paid = if !buy_order && row.to_buy > 0 {
@@ -2160,6 +2164,11 @@ mod tests {
     }
 
     fn average_paid_fixture() -> (PageData, crate::markets::inputs::PageInputs) {
+        average_paid_fixture_with(true)
+    }
+
+    /// The average paid item, with its two source sell orders or with none.
+    fn average_paid_fixture_with(sellers: bool) -> (PageData, crate::markets::inputs::PageInputs) {
         use crate::markets::books::BookDetail;
         use crate::markets::inputs::{self, Places};
 
@@ -2200,6 +2209,11 @@ mod tests {
                 sell: Vec::new(),
             },
         )]);
+        if !sellers {
+            for book in &mut data.books {
+                book.sell.clear();
+            }
+        }
         let fees = FeeSettings::default();
         let places = Places {
             from: "Jita".to_owned(),
@@ -2266,6 +2280,33 @@ mod tests {
         );
         assert_eq!(receipt.total_value, "148,562.50");
         assert_eq!(cap_label(row.cap, "Jita"), "Jita stock");
+    }
+
+    #[test]
+    fn an_item_nobody_sells_at_the_source_shows_no_profit() {
+        let (data, built) = average_paid_fixture_with(false);
+        let restocked = restock(&built.items, &RestockSettings::default()).expect("a restock");
+        let inputs = Inputs {
+            items: &built.items,
+            names: &built.names,
+            region_name: &built.region,
+            fees: &built.fees,
+            character_id: None,
+            unknown_profit: &built.unknown_profit,
+            left_out: built.left_out,
+            freight: &built.freight,
+            values: &built.values,
+            ways: &built.ways,
+        };
+        let hub = Hub::default();
+        let lines = lines_from_named(&data, &hub, &inputs, &restocked.rows, "Jita", Some(0));
+        let line = lines.first().expect("the row stays");
+        assert!(line.comparison.is_none(), "no card without a price paid");
+        let kept = kept_lines(&lines, Filter::All);
+        let sep = Separators::CommaDot;
+        let model = table_rows(&kept, &data, &hub, &inputs, Filter::All, sep);
+        assert_eq!(model[0].cells[7].text, fmt::MISSING, "Sell now");
+        assert_eq!(model[0].cells[8].text, fmt::MISSING, "List");
     }
 
     #[test]
