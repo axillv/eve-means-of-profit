@@ -10,14 +10,15 @@ use egui::{
 };
 
 use super::{
-    BTN_GAP, BUTTON_HEIGHT, Click, Notice, PAD_X, PAD_Y, ROW_GAP, STRIP, TAG_HEIGHT, TOP_ROW,
-    button_at, button_text, button_width, kit, level_color, level_label, plain_label, set_click,
-    tag_width, text_width,
+    BTN_GAP, BUTTON_HEIGHT, ButtonOf, Click, Notice, PAD_X, PAD_Y, ROW_GAP, STRIP, TAG_HEIGHT,
+    TOP_ROW, button_at, button_text, button_width, kit, level_color, level_label, plain_label,
+    set_click, tag_width, text_width,
 };
 use crate::theme::{Style, space, text};
 
 pub(super) const CARD_ID: &str = "status card";
 const SCROLL_ID: &str = "status card scroll";
+const TOP_ID: &str = "status card to top";
 const MAX_WIDTH: f32 = 480.0;
 const INSET: f32 = space::M;
 const BORDER: f32 = 1.0;
@@ -26,15 +27,23 @@ const SHADOW_Y: i8 = 8;
 const SHADOW_BLUR: u8 = 24;
 const SHADOW_ALPHA: u8 = 140;
 
-/// Draws the card for `indices` of `notices`. Returns its layer and whether this frame
+/// Makes the next card start at its first message.
+pub(crate) fn start_at_top(ctx: &Context) {
+    ctx.data_mut(|data| data.insert_temp(Id::new(TOP_ID), true));
+}
+
+/// Draws the card for `indices` of `notices`, scrolled to its top when there is a new error. Returns its layer and whether this frame
 /// was the very first, which egui does not paint.
 pub(crate) fn show(
     ctx: &Context,
     style: &Style,
     notices: &[Notice],
     indices: &[usize],
+    new_error: bool,
     click: &mut Option<Click>,
 ) -> (LayerId, bool) {
+    let asked = ctx.data_mut(|data| data.remove_temp::<bool>(Id::new(TOP_ID)));
+    let to_top = new_error || asked.unwrap_or(false);
     let screen = ctx.content_rect();
     let width = (screen.width() - 2.0 * INSET).clamp(0.0, MAX_WIDTH);
     let max_outer = (screen.height() - style.sizes.status_height - 2.0 * INSET).max(0.0);
@@ -60,8 +69,11 @@ pub(crate) fn show(
         let mut ui = parent.new_child(UiBuilder::new().max_rect(card));
         frame(style).show(&mut ui, |ui| {
             ui.set_width(content_width);
-            egui::ScrollArea::vertical()
-                .id_salt(SCROLL_ID)
+            let mut scroll = egui::ScrollArea::vertical().id_salt(SCROLL_ID);
+            if to_top {
+                scroll = scroll.vertical_scroll_offset(0.0);
+            }
+            scroll
                 .max_height(max_height)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
@@ -221,11 +233,19 @@ fn draw_top_row(
             pos2(dismiss_rect.left() - BTN_GAP - width, row.top()),
             vec2(width, BUTTON_HEIGHT),
         );
-        if button_at(ui, style, rect, label).clicked() {
+        if button_at(ui, style, rect, label, ButtonOf::Action(notice.id)).clicked() {
             set_click(click, Click::MessageAction { index, action });
         }
     }
-    if button_at(ui, style, dismiss_rect, "Dismiss").clicked() {
+    if button_at(
+        ui,
+        style,
+        dismiss_rect,
+        "Dismiss",
+        ButtonOf::Dismiss(notice.id),
+    )
+    .clicked()
+    {
         set_click(click, Click::Dismiss { index });
     }
 }

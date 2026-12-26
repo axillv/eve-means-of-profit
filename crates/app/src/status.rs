@@ -10,6 +10,8 @@ pub mod logfile;
 
 mod card;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use egui::{
     Align, Color32, CornerRadius, FontId, Id, Label, Layout, Panel, Rect, Response, RichText,
     Sense, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, WidgetType, pos2, vec2,
@@ -62,11 +64,16 @@ pub enum Action {
     RefreshAll,
 }
 
+/// The number the next message gets.
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug, Clone)]
 pub struct Notice {
     pub level: Level,
     pub text: String,
     pub action: Option<Action>,
+    /// Tells this message from every other one, so a click stays with the message it began on.
+    id: u64,
     times: u32,
     read: bool,
     fresh: bool,
@@ -88,6 +95,7 @@ impl Notice {
             level: Level::Notice,
             text,
             action: None,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             times: 1,
             read: false,
             fresh: true,
@@ -101,6 +109,7 @@ impl Notice {
             level: Level::Error,
             text,
             action: None,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             times: 1,
             read: false,
             fresh: true,
@@ -223,7 +232,8 @@ pub fn show(
             CardView::None => Vec::new(),
         };
         if !indices.is_empty() {
-            let (layer, sizing) = card::show(&ctx, style, notices, &indices, &mut click);
+            let (layer, sizing) =
+                card::show(&ctx, style, notices, &indices, has_fresh_error, &mut click);
             if has_fresh_error {
                 ctx.move_to_top(layer);
                 if !sizing {
@@ -254,6 +264,7 @@ fn apply_click(
         }
         Some(Click::Open) => {
             ui.data_mut(|data| data.insert_temp(open_id, true));
+            card::start_at_top(ui.ctx());
             None
         }
         Some(Click::MessageAction { index, action }) => {
@@ -377,9 +388,21 @@ fn set_click(click: &mut Option<Click>, value: Click) {
     }
 }
 
-fn button_at(ui: &mut Ui, style: &Style, rect: Rect, label: &str) -> Response {
+/// What a button belongs to. Its id comes from this and not from its place, because egui gives a
+/// click to whatever holds the pressed id when the mouse button is released.
+#[derive(Debug, Clone, Copy, Hash)]
+pub(crate) enum ButtonOf {
+    Refresh,
+    Hide,
+    Open,
+    Action(u64),
+    Dismiss(u64),
+}
+
+fn button_at(ui: &mut Ui, style: &Style, rect: Rect, label: &str, of: ButtonOf) -> Response {
     let mut child = ui.new_child(
         UiBuilder::new()
+            .id(Id::new(("status button", of)))
             .max_rect(rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
@@ -518,15 +541,16 @@ fn draw_right_buttons(
     click: &mut Option<Click>,
 ) {
     for item in placed {
-        if !button_at(ui, style, item.rect, &item.label).clicked() {
-            continue;
-        }
-        let value = match item.button {
-            LineButton::Refresh => Click::Refresh,
-            LineButton::Hide => Click::Hide,
-            LineButton::More(_) | LineButton::Messages(_) | LineButton::OneMessage => Click::Open,
+        let (of, value) = match item.button {
+            LineButton::Refresh => (ButtonOf::Refresh, Click::Refresh),
+            LineButton::Hide => (ButtonOf::Hide, Click::Hide),
+            LineButton::More(_) | LineButton::Messages(_) | LineButton::OneMessage => {
+                (ButtonOf::Open, Click::Open)
+            }
         };
-        set_click(click, value);
+        if button_at(ui, style, item.rect, &item.label, of).clicked() {
+            set_click(click, value);
+        }
     }
 }
 
@@ -658,7 +682,7 @@ fn draw_message_plan(
     }
     if let Some((action, rect)) = plan.action {
         let label = button_text(action);
-        if button_at(ui, style, rect, label).clicked() {
+        if button_at(ui, style, rect, label, ButtonOf::Action(notice.id)).clicked() {
             set_click(
                 click,
                 Click::MessageAction {
@@ -668,7 +692,15 @@ fn draw_message_plan(
             );
         }
     }
-    if button_at(ui, style, plan.dismiss, "Dismiss").clicked() {
+    if button_at(
+        ui,
+        style,
+        plan.dismiss,
+        "Dismiss",
+        ButtonOf::Dismiss(notice.id),
+    )
+    .clicked()
+    {
         set_click(click, Click::Dismiss { index: front_index });
     }
 }
@@ -1310,6 +1342,93 @@ mod tests {
         for row in galley.rows.iter().take(galley.rows.len() - 1) {
             assert!(row.text().ends_with(' '), "{:?}", row.text());
         }
+    }
+
+    /// Presses the mouse on `label`, lets `change` happen while it is down, then releases it.
+    fn press_change_release(
+        harness: &mut Harness<'_, Bar>,
+        label: &str,
+        change: impl FnOnce(&mut Bar),
+    ) {
+        let pos = harness.get_by_label(label).rect().center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        harness.event(egui::Event::PointerMoved(pos));
+        harness.event(button(true));
+        harness.step();
+        change(harness.state_mut());
+        harness.step();
+        harness.event(button(false));
+        settle(harness);
+    }
+
+    #[test]
+    fn a_click_never_lands_on_a_message_that_arrives_while_the_button_is_down() {
+        let mut harness = bar(vec![Notice::error("Error A")]);
+        settle(&mut harness);
+        press_change_release(&mut harness, "Dismiss", |bar| {
+            bar.notices.push(Notice::error("Error B"));
+        });
+        assert!(texts(&harness).contains(&"Error B".to_owned()));
+        assert!(shown(&harness, "Error B"));
+
+        let mut harness = bar_with(
+            vec![Notice::info("Short notice")],
+            Some("Downloading version 0.2.0"),
+            IDLE_TEXT,
+            "",
+        );
+        settle(&mut harness);
+        press_change_release(&mut harness, "Dismiss", |bar| {
+            bar.activity = None;
+            bar.notices
+                .push(Notice::info("Version 0.2.0 is ready").with_action(Action::RestartForUpdate));
+        });
+        assert_eq!(harness.state().action, None);
+        assert!(texts(&harness).contains(&"Version 0.2.0 is ready".to_owned()));
+    }
+
+    #[test]
+    fn a_new_error_scrolls_an_open_card_to_its_top() {
+        let notices = (1..=40)
+            .map(|index| Notice::info(format!("Message number {index}")))
+            .collect();
+        let mut harness = bar(notices);
+        settle(&mut harness);
+        click(&mut harness, "40 messages");
+        let card = card_rect(&harness).expect("the card has a rect");
+        harness.event(egui::Event::PointerMoved(card.center()));
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -900.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(30);
+        let newest = harness.get_by_label("Message number 40").rect();
+        assert!(newest.bottom() < card.top(), "scrolled away: {newest:?}");
+
+        harness.state_mut().notices.push(Notice::error("New error"));
+        settle(&mut harness);
+        let error = harness.get_by_label("New error").rect();
+        assert!(card.contains_rect(error), "{error:?} in {card:?}");
+        harness.run_steps(30);
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -900.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(30);
+        assert!(harness.get_by_label("New error").rect().bottom() < card.top());
+        click(&mut harness, "Hide");
+        click(&mut harness, "41 messages");
+        let error = harness.get_by_label("New error").rect();
+        assert!(card.contains_rect(error), "{error:?} in {card:?}");
     }
 
     #[test]
