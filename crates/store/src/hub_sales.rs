@@ -98,6 +98,28 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Every placement kept for the character, by issued time then order id.
+    pub fn placements(&mut self, character_id: u64) -> Result<Vec<Placement>> {
+        let character = to_stored_u64(character_id)?;
+        let tx = self.read_tx()?;
+        let rows = {
+            let mut stmt = tx.prepare(
+                "SELECT order_id, location_id, issued FROM order_placements \
+                 WHERE character_id = ?1 ORDER BY issued, order_id",
+            )?;
+            let rows = stmt.query_map(params![character], |row| {
+                Ok(Placement {
+                    order_id: row.get(0)?,
+                    location_id: row.get(1)?,
+                    issued: row.get(2)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.commit()?;
+        Ok(rows)
+    }
+
     /// A hub's 7-day sales, fees, net and purchases from the kept wallet rows of the selected
     /// characters, with per-character and per-item splits and 7-day region volume per item.
     pub fn hub_sales(
@@ -405,6 +427,33 @@ mod tests {
             volume,
             orders: 1,
         }
+    }
+
+    #[test]
+    fn placements_are_read_back_by_issued_then_order_id() {
+        let (_dir, _path, mut store) = open_temp();
+        store
+            .record_placements(
+                9001,
+                &[
+                    placement(20, 300, 50),
+                    placement(10, 200, 40),
+                    placement(15, 100, 40),
+                ],
+            )
+            .expect("record 9001");
+        store
+            .record_placements(9002, &[placement(30, 400, 30)])
+            .expect("record 9002");
+        assert_eq!(
+            store.placements(9001).expect("read 9001"),
+            vec![
+                placement(10, 200, 40),
+                placement(15, 100, 40),
+                placement(20, 300, 50),
+            ]
+        );
+        assert!(store.placements(9003).expect("read 9003").is_empty());
     }
 
     #[test]

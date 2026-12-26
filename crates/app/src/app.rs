@@ -30,6 +30,7 @@ pub mod stockpiles;
 pub mod table;
 pub mod theme;
 pub mod today;
+pub mod wallet;
 pub mod what_to_build;
 pub mod worker;
 
