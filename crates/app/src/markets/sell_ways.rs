@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use mop_core::fees::{BrokerFee, instant_sell, sell_order_per_unit};
+use mop_core::fees::{BrokerFee, instant_sell, sell_order, sell_order_per_unit};
 use mop_core::freight::unit_charge;
 use mop_core::industry::TypeId;
 use mop_core::money::{Money, Rate};
@@ -169,7 +169,7 @@ pub enum FreightLine {
 
 /// One way's column in the comparison card. Amounts shown with a sign are stored as positive
 /// magnitudes; `tax_fees` and `freight` are positive amounts taken away from the price.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Side {
     pub price: Option<Money>,
     pub tax_fees: Option<Money>,
@@ -178,19 +178,19 @@ pub struct Side {
     pub units: Option<u64>,
     pub profit: Option<Money>,
     pub time: Option<TimeToSell>,
+    /// The per-unit sales tax, rounded to cents for the hover receipt.
+    pub tax: Option<Money>,
+    /// The per-unit broker fee and structure SCC, rounded to cents for the hover receipt.
+    pub sale_fee: Option<Money>,
+    /// The exact total freight taken from `profit`.
+    pub freight_taken: Option<Money>,
+    /// The exact total profit before freight: `profit` plus `freight_taken`.
+    pub before_freight: Option<Money>,
 }
 
 impl Side {
     fn missing() -> Self {
-        Self {
-            price: None,
-            tax_fees: None,
-            freight: None,
-            profit_unit: None,
-            units: None,
-            profit: None,
-            time: None,
-        }
+        Self::default()
     }
 }
 
@@ -208,10 +208,21 @@ pub struct Comparison {
     pub sold_week: Option<u64>,
 }
 
+impl Comparison {
+    /// The column of the way in use.
+    pub fn side(&self, mode: SellMode) -> &Side {
+        match mode {
+            SellMode::BuyOrders => &self.sell_now,
+            SellMode::SellOrder => &self.list,
+        }
+    }
+}
+
 /// The values one comparison card is worked out from.
 #[derive(Debug, Clone)]
 pub struct CompareInput<'a> {
     pub book: &'a Book,
+    /// The goods' average price paid for one unit; the cheapest when `units_to_buy` is zero.
     pub source_price: Money,
     pub unit_cost: Money,
     pub unit_freight: Money,
@@ -219,12 +230,302 @@ pub struct CompareInput<'a> {
     pub sell_fee: BrokerFee,
     pub source_fee_rate: Option<Rate>,
     pub freight: &'a Freight,
-    /// The row's units to buy; zero shows all the buy orders that earn.
+    /// The row's units; both ways sell at most these.
     pub units_to_buy: u64,
     pub listed: u64,
     pub sold_week: Option<u64>,
     pub source_label: String,
     pub ways: Ways,
+}
+
+/// The numbers one row's sales are worked out from.
+#[derive(Debug, Clone, Copy)]
+pub struct RowInput<'a> {
+    pub book: &'a Book,
+    /// The row's units: how many it has to sell.
+    pub units: u64,
+    /// The goods' average price paid for one unit; the cheapest when `units` is zero.
+    pub paid: Money,
+    /// The broker fee of a source buy order for one unit, or `None` for sell orders.
+    pub buy_fee: Option<Money>,
+    /// The freight of one unit at `paid`.
+    pub unit_freight: Money,
+    /// Whether a freight card charges the profit; otherwise the side has no freight line.
+    pub freight_counted: bool,
+    pub tax: Rate,
+    pub sell_fee: BrokerFee,
+}
+
+/// Both ways to sell one row, worked out once from its units and the price actually paid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RowSides {
+    pub sell_now: Side,
+    pub list: Side,
+}
+
+impl RowSides {
+    fn missing() -> Self {
+        Self {
+            sell_now: Side::missing(),
+            list: Side::missing(),
+        }
+    }
+}
+
+/// Works out one row's two ways to sell from its units, the goods' average price paid for them
+/// (the cheapest when there are none), any source buy order's fee and the freight of one unit at
+/// that average.
+///
+/// The listed order's broker fee is charged once on the whole order for the total profit; the
+/// per-unit lines use the rates rounded to cents so the comparison card's lines add up.
+pub fn row(input: &RowInput<'_>) -> RowSides {
+    let buy_fee = input.buy_fee.unwrap_or(Money::ZERO);
+    let Some(unit_cost) = input.paid.checked_add(buy_fee) else {
+        return RowSides::missing();
+    };
+    RowSides {
+        sell_now: sell_now_sale(input, unit_cost),
+        list: list_sale(input, unit_cost),
+    }
+}
+
+/// One listed sell order's numbers: per-unit lines and the whole order's exact total.
+fn list_sale(input: &RowInput<'_>, unit_cost: Money) -> Side {
+    let Some(price) = input.book.best_ask.and_then(one_step_under) else {
+        return Side::missing();
+    };
+    let Ok(unit_sale) = sell_order_per_unit(price, input.sell_fee, input.tax) else {
+        return Side::missing();
+    };
+    let Some(fee) = unit_sale.broker.checked_add(unit_sale.scc) else {
+        return Side::missing();
+    };
+    let Some(profit_unit) = unit_sale
+        .net
+        .checked_sub(unit_cost)
+        .and_then(|value| value.checked_sub(input.unit_freight))
+    else {
+        return Side::missing();
+    };
+    let Some(profit) = list_profit(input, price, unit_cost) else {
+        return Side::missing();
+    };
+    let Some(freight_taken) = input.unit_freight.checked_mul_qty(input.units) else {
+        return Side::missing();
+    };
+    let Some(before_freight) = profit.checked_add(freight_taken) else {
+        return Side::missing();
+    };
+    shown_side(
+        input,
+        price,
+        unit_sale.tax,
+        fee,
+        profit_unit,
+        input.units,
+        profit,
+        freight_taken,
+        before_freight,
+    )
+}
+
+/// The exact total profit of a listed order: its broker and sales tax are charged once on the
+/// whole order's value, and no fee is charged when no units are listed.
+fn list_profit(input: &RowInput<'_>, price: Money, unit_cost: Money) -> Option<Money> {
+    if input.units == 0 {
+        return Some(Money::ZERO);
+    }
+    let gross = price.checked_mul_qty(input.units)?;
+    let sale = sell_order(gross, input.sell_fee, input.tax).ok()?;
+    let cost = unit_cost.checked_mul_qty(input.units)?;
+    let freight = input.unit_freight.checked_mul_qty(input.units)?;
+    sale.net.checked_sub(cost)?.checked_sub(freight)
+}
+
+/// Selling into the hub's buy orders: the average over the orders taken that still earn, at most
+/// the row's units; when none earns, the best buy order's own result with no units taken.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one row's sell-now walk over the hub's buy orders and the no-buyer fallback"
+)]
+fn sell_now_sale(input: &RowInput<'_>, unit_cost: Money) -> Side {
+    let mut orders: Vec<_> = input
+        .book
+        .buy
+        .iter()
+        .filter(|order| order.units > 0)
+        .copied()
+        .collect();
+    orders.sort_by_key(|order| std::cmp::Reverse(order.price));
+    let Some(&best) = orders.first() else {
+        return Side::missing();
+    };
+    let mut remaining = input.units;
+    let mut units = 0_u64;
+    let mut gross = Money::ZERO;
+    let mut tax_total = Money::ZERO;
+    let mut profit_total = Money::ZERO;
+    for order in &orders {
+        if remaining == 0 {
+            break;
+        }
+        let Ok(sale) = instant_sell(order.price, input.tax) else {
+            break;
+        };
+        let Some(unit_profit) = sale
+            .net
+            .checked_sub(unit_cost)
+            .and_then(|value| value.checked_sub(input.unit_freight))
+        else {
+            break;
+        };
+        if unit_profit <= Money::ZERO {
+            break;
+        }
+        let take = remaining.min(order.units);
+        if take == 0 {
+            continue;
+        }
+        let (Some(slice_gross), Some(slice_tax), Some(slice_profit)) = (
+            order.price.checked_mul_qty(take),
+            sale.tax.checked_mul_qty(take),
+            unit_profit.checked_mul_qty(take),
+        ) else {
+            break;
+        };
+        let (
+            Some(next_units),
+            Some(next_gross),
+            Some(next_tax),
+            Some(next_profit),
+            Some(next_remaining),
+        ) = (
+            units.checked_add(take),
+            gross.checked_add(slice_gross),
+            tax_total.checked_add(slice_tax),
+            profit_total.checked_add(slice_profit),
+            remaining.checked_sub(take),
+        )
+        else {
+            break;
+        };
+        units = next_units;
+        gross = next_gross;
+        tax_total = next_tax;
+        profit_total = next_profit;
+        remaining = next_remaining;
+    }
+    if units > 0 {
+        let (Some(price), Some(tax), Some(profit_unit), Some(freight_taken), Some(before_freight)) = (
+            gross.checked_div_qty(units),
+            tax_total.checked_div_qty(units),
+            profit_total.checked_div_qty(units),
+            input.unit_freight.checked_mul_qty(units),
+            input
+                .unit_freight
+                .checked_mul_qty(units)
+                .and_then(|freight| profit_total.checked_add(freight)),
+        ) else {
+            return Side::missing();
+        };
+        return shown_side(
+            input,
+            price,
+            tax,
+            Money::ZERO,
+            profit_unit,
+            units,
+            profit_total,
+            freight_taken,
+            before_freight,
+        );
+    }
+    let Ok(sale) = instant_sell(best.price, input.tax) else {
+        return Side::missing();
+    };
+    let Some(profit_unit) = sale
+        .net
+        .checked_sub(unit_cost)
+        .and_then(|value| value.checked_sub(input.unit_freight))
+    else {
+        return Side::missing();
+    };
+    shown_side(
+        input,
+        best.price,
+        sale.tax,
+        Money::ZERO,
+        profit_unit,
+        0,
+        Money::ZERO,
+        Money::ZERO,
+        Money::ZERO,
+    )
+}
+
+/// Rounds one unit's parts to cents and makes the displayed cost lines add up to the profit.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one side of a comparison: price, tax, fees, profit, units and its exact totals"
+)]
+fn shown_side(
+    input: &RowInput<'_>,
+    price: Money,
+    tax: Money,
+    fee: Money,
+    profit_unit: Money,
+    units: u64,
+    profit: Money,
+    freight_taken: Money,
+    before_freight: Money,
+) -> Side {
+    let buy_fee = input.buy_fee.unwrap_or(Money::ZERO);
+    let (Some(price_c), Some(tax_c), Some(fee_c), Some(profit_c), Some(source_c), Some(buy_fee_c)) = (
+        cents(price),
+        cents(tax),
+        cents(fee),
+        cents(profit_unit),
+        cents(input.paid),
+        cents(buy_fee),
+    ) else {
+        return Side::missing();
+    };
+    let Some(tax_fees_c) = tax_c.checked_add(fee_c) else {
+        return Side::missing();
+    };
+    let (tax_fees_c, freight_c) = if input.freight_counted {
+        let Some(freight_c) = price_c
+            .checked_sub(tax_fees_c)
+            .and_then(|value| value.checked_sub(source_c))
+            .and_then(|value| value.checked_sub(buy_fee_c))
+            .and_then(|value| value.checked_sub(profit_c))
+        else {
+            return Side::missing();
+        };
+        (tax_fees_c, Some(freight_c))
+    } else {
+        let Some(tax_fees_c) = price_c
+            .checked_sub(source_c)
+            .and_then(|value| value.checked_sub(buy_fee_c))
+            .and_then(|value| value.checked_sub(profit_c))
+        else {
+            return Side::missing();
+        };
+        (tax_fees_c, None)
+    };
+    Side {
+        price: from_cents(price_c),
+        tax_fees: from_cents(tax_fees_c),
+        freight: freight_c.and_then(from_cents),
+        profit_unit: from_cents(profit_c),
+        units: Some(units),
+        profit: Some(profit),
+        time: None,
+        tax: from_cents(tax_c),
+        sale_fee: from_cents(fee_c),
+        freight_taken: Some(freight_taken),
+        before_freight: Some(before_freight),
+    }
 }
 
 /// Builds the comparison card of one row.
@@ -237,9 +538,7 @@ pub fn compare(input: &CompareInput<'_>) -> Comparison {
     };
     let excl_freight = matches!(input.freight, Freight::NotCounted | Freight::Unknown(_));
     let counted = matches!(input.freight, Freight::Card { .. });
-    let source_price = cents(input.source_price)
-        .and_then(from_cents)
-        .unwrap_or(Money::ZERO);
+    let source_price = input.source_price;
     let source_fee_exact = input
         .unit_cost
         .checked_sub(input.source_price)
@@ -251,8 +550,28 @@ pub fn compare(input: &CompareInput<'_>) -> Comparison {
         Some(rate) if source_fee > Money::ZERO => Some((rate, source_fee)),
         _ => None,
     };
-    let sell_now = sell_now_side(input, counted);
-    let list = list_side(input, counted);
+    let buy_fee = input
+        .unit_cost
+        .checked_sub(input.source_price)
+        .filter(|fee| *fee > Money::ZERO);
+    let sides = row(&RowInput {
+        book: input.book,
+        units: input.units_to_buy,
+        paid: input.source_price,
+        buy_fee,
+        unit_freight: input.unit_freight,
+        freight_counted: counted,
+        tax: input.tax,
+        sell_fee: input.sell_fee,
+    });
+    let mut sell_now = sides.sell_now;
+    if sell_now.price.is_some() {
+        sell_now.time = Some(TimeToSell::AtOnce);
+    }
+    let mut list = sides.list;
+    if list.price.is_some() {
+        list.time = Some(list_time(input.listed, input.units_to_buy, input.sold_week));
+    }
     Comparison {
         sell_now,
         list,
@@ -263,218 +582,6 @@ pub fn compare(input: &CompareInput<'_>) -> Comparison {
         excl_freight,
         listed: input.listed,
         sold_week: input.sold_week,
-    }
-}
-
-fn list_side(input: &CompareInput<'_>, freight_counted: bool) -> Side {
-    let Some(price) = input.book.best_ask.and_then(one_step_under) else {
-        return Side::missing();
-    };
-    let Ok(sale) = sell_order_per_unit(price, input.sell_fee, input.tax) else {
-        return Side::missing();
-    };
-    let Some(tax_fees) = sale
-        .tax
-        .checked_add(sale.broker)
-        .and_then(|value| value.checked_add(sale.scc))
-    else {
-        return Side::missing();
-    };
-    let Some(profit_unit) = input.ways.list else {
-        return Side::missing();
-    };
-    let Some(profit) = profit_unit.checked_mul_qty(input.units_to_buy) else {
-        return Side::missing();
-    };
-    let time = list_time(input.listed, input.units_to_buy, input.sold_week);
-    build_side(
-        input,
-        price,
-        tax_fees,
-        profit_unit,
-        profit,
-        input.units_to_buy,
-        time,
-        freight_counted,
-    )
-}
-
-fn sell_now_side(input: &CompareInput<'_>, freight_counted: bool) -> Side {
-    if !input.book.buy.iter().any(|order| order.units > 0) {
-        return Side::missing();
-    }
-    if let Some(walked) = walk_buy_orders(input) {
-        let Some(tax_fees) = walked.tax_total.checked_div_qty(walked.units) else {
-            return Side::missing();
-        };
-        let Some(profit_unit) = walked.profit_total.checked_div_qty(walked.units) else {
-            return Side::missing();
-        };
-        return build_side(
-            input,
-            walked.price,
-            tax_fees,
-            profit_unit,
-            walked.profit_total,
-            walked.units,
-            TimeToSell::AtOnce,
-            freight_counted,
-        );
-    }
-    // Nothing earns: show the best buy order's own unit profit and zero units taken.
-    let Some(best) = input
-        .book
-        .buy
-        .iter()
-        .filter(|order| order.units > 0)
-        .map(|order| order.price)
-        .max()
-    else {
-        return Side::missing();
-    };
-    let Ok(sale) = instant_sell(best, input.tax) else {
-        return Side::missing();
-    };
-    let Some(profit_unit) = input.ways.sell_now else {
-        return Side::missing();
-    };
-    build_side(
-        input,
-        best,
-        sale.tax,
-        profit_unit,
-        Money::ZERO,
-        0,
-        TimeToSell::AtOnce,
-        freight_counted,
-    )
-}
-
-struct Walked {
-    units: u64,
-    price: Money,
-    tax_total: Money,
-    profit_total: Money,
-}
-
-/// Walks the hub's buy orders from the highest price down, taking only orders that still earn.
-fn walk_buy_orders(input: &CompareInput<'_>) -> Option<Walked> {
-    let mut orders: Vec<_> = input
-        .book
-        .buy
-        .iter()
-        .filter(|order| order.units > 0)
-        .copied()
-        .collect();
-    orders.sort_by_key(|order| std::cmp::Reverse(order.price));
-    let cap = if input.units_to_buy > 0 {
-        input.units_to_buy
-    } else {
-        u64::MAX
-    };
-    let mut remaining = cap;
-    let mut units = 0_u64;
-    let mut gross = Money::ZERO;
-    let mut tax_total = Money::ZERO;
-    let mut profit_total = Money::ZERO;
-    for order in orders {
-        if remaining == 0 {
-            break;
-        }
-        let Ok(sale) = instant_sell(order.price, input.tax) else {
-            break;
-        };
-        let Some(unit_profit) = sale
-            .net
-            .checked_sub(input.unit_cost)
-            .and_then(|value| value.checked_sub(input.unit_freight))
-        else {
-            break;
-        };
-        if unit_profit <= Money::ZERO {
-            break;
-        }
-        let take = remaining.min(order.units);
-        if take == 0 {
-            continue;
-        }
-        let slice_gross = order.price.checked_mul_qty(take)?;
-        let slice_tax = sale.tax.checked_mul_qty(take)?;
-        let slice_profit = unit_profit.checked_mul_qty(take)?;
-        gross = gross.checked_add(slice_gross)?;
-        tax_total = tax_total.checked_add(slice_tax)?;
-        profit_total = profit_total.checked_add(slice_profit)?;
-        units = units.checked_add(take)?;
-        remaining = remaining.checked_sub(take)?;
-    }
-    if units == 0 {
-        return None;
-    }
-    Some(Walked {
-        units,
-        price: gross.checked_div_qty(units)?,
-        tax_total,
-        profit_total,
-    })
-}
-
-/// Rounds one unit's parts to cents and makes the displayed cost lines add up exactly.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one side of a comparison: price, fees, profit, units, time and whether freight is counted"
-)]
-fn build_side(
-    input: &CompareInput<'_>,
-    price: Money,
-    tax_fees: Money,
-    profit_unit: Money,
-    profit: Money,
-    units: u64,
-    time: TimeToSell,
-    freight_counted: bool,
-) -> Side {
-    let (Some(price_c), Some(tax_c), Some(profit_c), Some(source_c), Some(source_fee_c)) = (
-        cents(price),
-        cents(tax_fees),
-        cents(profit_unit),
-        cents(input.source_price),
-        cents(
-            input
-                .unit_cost
-                .checked_sub(input.source_price)
-                .unwrap_or(Money::ZERO),
-        ),
-    ) else {
-        return Side::missing();
-    };
-    let (tax_c, freight_c) = if freight_counted {
-        let Some(freight_c) = price_c
-            .checked_sub(tax_c)
-            .and_then(|value| value.checked_sub(source_c))
-            .and_then(|value| value.checked_sub(source_fee_c))
-            .and_then(|value| value.checked_sub(profit_c))
-        else {
-            return Side::missing();
-        };
-        (tax_c, Some(freight_c))
-    } else {
-        let Some(tax_c) = price_c
-            .checked_sub(source_c)
-            .and_then(|value| value.checked_sub(source_fee_c))
-            .and_then(|value| value.checked_sub(profit_c))
-        else {
-            return Side::missing();
-        };
-        (tax_c, None)
-    };
-    Side {
-        price: from_cents(price_c),
-        tax_fees: from_cents(tax_c),
-        freight: freight_c.and_then(from_cents),
-        profit_unit: from_cents(profit_c),
-        units: Some(units),
-        profit: Some(profit),
-        time: Some(time),
     }
 }
 
@@ -692,6 +799,92 @@ mod tests {
     }
 
     #[test]
+    fn the_160_hobgoblins_use_the_average_paid_and_freight_on_it_for_both_ways() {
+        // Paid 124,230,000 for 160: 100 at 762,300 and 60 at 800,000, average 776,437.50.
+        // Freight at that average: 5 m³ * 300 = 1,500 and 1% of 776,437.50 = 7,764.375,
+        // total 9,264.375 a unit (1,482,300 for 160).
+        // Sell now at 1,000,000 with 3.37% tax: 1,000,000 - 33,700 - 776,437.50 -
+        // 9,264.375 = 180,598.125, rounded to cents 180,598.13; 160 units make 28,895,700.
+        // List at 1,089,000 with 3.37% tax and 1% broker: 1,041,410.70 - 776,437.50 -
+        // 9,264.375 = 255,708.825, rounded to cents 255,708.83; 160 units make 40,913,412.
+        // The card's freight is the cent left so its lines add up: 9,264.37 a unit.
+        let book = book(&[("1,000,000.00", 1_000)], Some("1,090,000.00"));
+        let sale = row(&RowInput {
+            book: &book,
+            units: 160,
+            paid: isk("776,437.50"),
+            buy_fee: None,
+            unit_freight: isk("9,264.375"),
+            freight_counted: true,
+            tax: tax(),
+            sell_fee: broker(),
+        });
+        assert_eq!(sale.sell_now.price, Some(isk("1,000,000.00")));
+        assert_eq!(sale.sell_now.tax_fees, Some(isk("33,700.00")));
+        assert_eq!(sale.sell_now.freight, Some(isk("9,264.37")));
+        assert_eq!(sale.sell_now.profit_unit, Some(isk("180,598.13")));
+        assert_eq!(sale.sell_now.units, Some(160));
+        assert_eq!(sale.sell_now.profit, Some(isk("28,895,700.00")));
+        assert_eq!(sale.sell_now.freight_taken, Some(isk("1,482,300.00")));
+        assert_eq!(sale.sell_now.before_freight, Some(isk("30,378,000.00")));
+        assert_eq!(sale.list.price, Some(isk("1,089,000.00")));
+        assert_eq!(sale.list.tax_fees, Some(isk("47,589.30")));
+        assert_eq!(sale.list.freight, Some(isk("9,264.37")));
+        assert_eq!(sale.list.profit_unit, Some(isk("255,708.83")));
+        assert_eq!(sale.list.units, Some(160));
+        assert_eq!(sale.list.profit, Some(isk("40,913,412.00")));
+        assert_eq!(sale.list.freight_taken, Some(isk("1,482,300.00")));
+        assert_eq!(sale.list.before_freight, Some(isk("42,395,712.00")));
+    }
+
+    #[test]
+    fn a_row_with_zero_units_pays_the_cheapest_and_asks_for_nothing() {
+        // With no units bought the cheapest source price 762,300 and its freight 9,123 stand.
+        // The unit results are the best buy order's and the list price's; total profit is zero.
+        let book = book(&[("1,000,000.00", 1_000)], Some("1,090,000.00"));
+        let sale = row(&RowInput {
+            book: &book,
+            units: 0,
+            paid: isk("762,300.00"),
+            buy_fee: None,
+            unit_freight: isk("9,123.00"),
+            freight_counted: true,
+            tax: tax(),
+            sell_fee: broker(),
+        });
+        assert_eq!(sale.sell_now.price, Some(isk("1,000,000.00")));
+        assert_eq!(sale.sell_now.profit_unit, Some(isk("194,877.00")));
+        assert_eq!(sale.sell_now.units, Some(0));
+        assert_eq!(sale.sell_now.profit, Some(Money::ZERO));
+        assert_eq!(sale.sell_now.freight, Some(isk("9,123.00")));
+        assert_eq!(sale.sell_now.freight_taken, Some(Money::ZERO));
+        assert_eq!(sale.sell_now.before_freight, Some(Money::ZERO));
+        assert_eq!(sale.list.price, Some(isk("1,089,000.00")));
+        assert_eq!(sale.list.profit_unit, Some(isk("269,987.70")));
+        assert_eq!(sale.list.units, Some(0));
+        assert_eq!(sale.list.profit, Some(Money::ZERO));
+        assert_eq!(sale.list.before_freight, Some(Money::ZERO));
+
+        // No buy order earns: the best buy order's loss shows and none are wanted.
+        let losing = self::book(&[("500,000.00", 10)], Some("600,000.00"));
+        let sale = row(&RowInput {
+            book: &losing,
+            units: 10,
+            paid: isk("600,000.00"),
+            buy_fee: None,
+            unit_freight: Money::ZERO,
+            freight_counted: true,
+            tax: tax(),
+            sell_fee: broker(),
+        });
+        // 500,000 less 3.37% tax = 483,150; less 600,000 cost = -116,850.
+        assert_eq!(sale.sell_now.profit_unit, Some(isk("-116,850.00")));
+        assert_eq!(sale.sell_now.units, Some(0));
+        assert_eq!(sale.sell_now.profit, Some(Money::ZERO));
+        assert_eq!(sale.sell_now.before_freight, Some(Money::ZERO));
+    }
+
+    #[test]
     fn choose_prefers_a_saved_choice_then_the_setting_and_falls_back_when_it_loses() {
         let earns_both = Ways {
             sell_now: Some(isk("10.00")),
@@ -777,5 +970,14 @@ mod tests {
         let comparison = compare(&both);
         assert_eq!(comparison.sell_now.units, Some(150));
         assert_eq!(comparison.sell_now.price, Some(isk("966,666.67")));
+        // 100 at 1,000,000 earn 194,877 a unit (19,487,700); 50 at 900,000 earn:
+        // 900,000 - 30,330 tax - 762,300 - 9,123 = 98,247 a unit (4,912,350).
+        // The average is 24,400,050 / 150 = 162,667.00 a unit.
+        assert_eq!(comparison.sell_now.profit_unit, Some(isk("162,667.00")));
+        assert_eq!(comparison.sell_now.profit, Some(isk("24,400,050.00")));
+        assert_eq!(
+            comparison.sell_now.before_freight,
+            Some(isk("25,768,500.00"))
+        );
     }
 }

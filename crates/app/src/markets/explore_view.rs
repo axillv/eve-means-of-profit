@@ -8,7 +8,7 @@ use std::sync::Arc;
 use egui::{Align, Context, Id, Label, Layout, RichText, Sense, Ui, UiBuilder, vec2};
 use mop_core::explore::{ExploreInput, HubPrice, Source};
 use mop_core::fees::BrokerFee;
-use mop_core::freight::{CargoLine, Packing, quote};
+use mop_core::freight::{UnitCharge, unit_charge};
 use mop_core::industry::TypeId;
 use mop_core::market_flags::{self, Limits, Quote};
 use mop_core::money::{Money, Rate};
@@ -41,7 +41,7 @@ use super::flags::{self, Tag};
 use super::footer;
 use super::freight::Freight;
 use super::hover::{self, FreightPart, HoverData, ProfitInput, ProfitReceipt};
-use super::sell_ways::{self, Comparison, Ways};
+use super::sell_ways::{self, Comparison};
 
 /// Days in a week: the sales history is kept by the week and shown by the day.
 const DAYS_PER_WEEK: u64 = 7;
@@ -163,7 +163,6 @@ struct ItemMeta {
     profit_receipt: Option<ProfitReceipt>,
     profit_source: String,
     fetched_at: i64,
-    ways: Ways,
     chosen: SellMode,
     comparison: Comparison,
 }
@@ -231,13 +230,10 @@ enum PriceAttempt {
     Priced(Priced),
 }
 
-/// One priced run with the totals its profit receipt needs.
+/// One priced run.
 #[derive(Clone, Copy)]
 struct Priced {
     row: RouteRow,
-    freight: Money,
-    sales_tax: Money,
-    broker: Money,
 }
 
 /// Draws the Explore card for `data`: the view tabs, chips and filter segments in one header, then
@@ -563,13 +559,13 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             failed = failed.saturating_add(1);
             continue;
         };
-        let Some(unit_freight) =
+        let Some(cheapest_freight) =
             sell_ways::freight_unit(inputs.freight, book.type_id, book.unit_volume, cost.goods)
         else {
             failed = failed.saturating_add(1);
             continue;
         };
-        let ways = sell_ways::unit_profits(book, cost.unit_cost, unit_freight, tax, fees.sell);
+        let ways = sell_ways::unit_profits(book, cost.unit_cost, cheapest_freight, tax, fees.sell);
         let saved = data.sell_choice(book.type_id);
         let chosen = sell_ways::in_use(saved, setting, ways);
         let mode = match chosen {
@@ -587,14 +583,68 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
         if receipt.row.units == 0 {
             continue;
         }
-        let Some(adjusted) = adjusted_row(receipt, book, inputs) else {
+        let current = receipt.row;
+        let buy_order = style == BuyStyle::BuyOrder;
+        let paid = if current.units > 0 {
+            current.avg_buy
+        } else {
+            cost.goods
+        };
+        let Some(source_fee) = (if buy_order {
+            cost.unit_cost.checked_sub(cost.goods)
+        } else {
+            Some(Money::ZERO)
+        }) else {
             failed = failed.saturating_add(1);
             continue;
         };
-        let current = adjusted.row;
-        if current.run_profit <= Money::ZERO {
+        let charge = match inputs.freight {
+            Freight::Card { card, .. } => {
+                let unit_card = super::freight::unit_card(card);
+                match unit_charge(&unit_card, book.type_id, book.unit_volume, paid) {
+                    Ok(charge) => Some(charge),
+                    Err(_) => {
+                        failed = failed.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
+            Freight::NotCounted | Freight::Myself | Freight::Unknown(_) => None,
+        };
+        let unit_freight = charge.as_ref().map_or(Money::ZERO, |charge| charge.total);
+        let Some(unit_cost) = paid.checked_add(source_fee) else {
+            failed = failed.saturating_add(1);
+            continue;
+        };
+        let listed =
+            sell_ways::listed_units(data.dest_orders.sells.get(&book.type_id).map(Vec::as_slice))
+                .unwrap_or(0);
+        let source_label = hover::source_label(inputs.source_name, buy_order);
+        let comparison = sell_ways::compare(&sell_ways::CompareInput {
+            book,
+            source_price: paid,
+            unit_cost,
+            unit_freight,
+            tax,
+            sell_fee: fees.sell,
+            source_fee_rate: buy_order.then(|| books::broker_percent(fees.buy)),
+            freight: inputs.freight,
+            units_to_buy: current.units,
+            listed,
+            sold_week: detail.sold_a_week,
+            source_label: source_label.clone(),
+            ways,
+        });
+        let chosen_side = *comparison.side(chosen);
+        let Some(profit) = chosen_side.profit else {
+            continue;
+        };
+        if profit <= Money::ZERO {
             continue;
         }
+        let Some(units_taken) = chosen_side.units else {
+            continue;
+        };
         let Some(sold_week) = detail.sold_a_week else {
             continue;
         };
@@ -608,8 +658,8 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             continue;
         }
         let lowest_sell = book.sell.iter().map(|order| order.price).min();
-        let profit_sell_now = ways.sell_now;
-        let profit_list = ways.list;
+        let profit_sell_now = comparison.sell_now.profit_unit;
+        let profit_list = comparison.list.profit_unit;
         let mut tags = Vec::new();
         if let Some(reads) = data.reads.get(&book.type_id)
             && let Some(tag) = flags::supply(reads)
@@ -647,7 +697,10 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             failed = failed.saturating_add(1);
             continue;
         };
-        let profit_before_freight = Some(adjusted.profit_before_freight);
+        let Some(profit_per_m3) = per_m3(profit, units_taken, book.unit_volume) else {
+            failed = failed.saturating_add(1);
+            continue;
+        };
         let cost_total = current.buy_spend;
         let name = inputs
             .names
@@ -658,45 +711,26 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
         let cells = vec![
             Cell::text(name.clone()),
             lowest_sell.map_or_else(missing_cell, |price| money_cell(price, sep)),
-            sell_cell(ways, SellMode::BuyOrders, sep),
-            sell_cell(ways, SellMode::SellOrder, sep),
+            sell_cell(comparison.sell_now.profit_unit, sep),
+            sell_cell(comparison.list.profit_unit, sep),
             sold_cell(Some(sold_week), sep),
-            money_cell(current.profit_per_m3, sep),
+            money_cell(profit_per_m3, sep),
             Cell::int(i128::from(current.units), grouped(current.units)),
-            money_cell(current.run_profit, sep),
+            money_cell(profit, sep),
         ];
         let profit_receipt = explore_profit(
+            &comparison,
+            &chosen_side,
+            charge.as_ref(),
+            buy_order,
+            source_fee,
             book,
-            &adjusted,
             inputs,
-            style,
-            chosen == SellMode::SellOrder,
+            chosen,
             tax,
             fees,
         );
-        let profit_source = format!(
-            "{}, ESI",
-            hover::source_label(inputs.source_name, style == BuyStyle::BuyOrder)
-        );
-        let listed =
-            sell_ways::listed_units(data.dest_orders.sells.get(&book.type_id).map(Vec::as_slice))
-                .unwrap_or(0);
-        let source_label = hover::source_label(inputs.source_name, style == BuyStyle::BuyOrder);
-        let comparison = sell_ways::compare(&sell_ways::CompareInput {
-            book,
-            source_price: cost.goods,
-            unit_cost: cost.unit_cost,
-            unit_freight,
-            tax,
-            sell_fee: fees.sell,
-            source_fee_rate: (style == BuyStyle::BuyOrder).then(|| books::broker_percent(fees.buy)),
-            freight: inputs.freight,
-            units_to_buy: current.units,
-            listed,
-            sold_week: Some(sold_week),
-            source_label,
-            ways,
-        });
+        let profit_source = format!("{source_label}, ESI");
         let meta = ItemMeta {
             type_id: book.type_id,
             name: name.clone(),
@@ -714,7 +748,6 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             profit_receipt,
             profit_source,
             fetched_at: book.fetched_at,
-            ways,
             chosen,
             comparison,
         };
@@ -724,16 +757,16 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             units: current.units,
             volume,
             unit_volume: book.unit_volume,
-            unit_value: current.avg_buy,
+            unit_value: paid,
             cost: cost_total,
-            profit: current.run_profit,
-            profit_before_freight,
+            profit,
+            profit_before_freight: chosen_side.before_freight,
             order_price,
             placed: data.source_orders.buys.contains_key(&book.type_id),
         };
         candidates.push(Candidate {
             type_id: book.type_id,
-            row: current,
+            profit_per_m3,
             cells,
             meta,
             shown,
@@ -747,9 +780,8 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
     });
     candidates.sort_by(|left, right| {
         right
-            .row
             .profit_per_m3
-            .cmp(&left.row.profit_per_m3)
+            .cmp(&left.profit_per_m3)
             .then_with(|| left.type_id.cmp(&right.type_id))
     });
     let limit = usize::try_from(config.top_n).unwrap_or(usize::MAX);
@@ -780,7 +812,7 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
 /// One kept item before the filter, sort and cap.
 struct Candidate {
     type_id: TypeId,
-    row: RouteRow,
+    profit_per_m3: Money,
     cells: Vec<Cell>,
     meta: ItemMeta,
     shown: footer::Shown,
@@ -846,8 +878,8 @@ fn columns(region_name: &str, source_name: &str) -> Vec<Column> {
 }
 
 /// A sell-way cell: the unit profit or the dash when that way has no price.
-fn sell_cell(ways: Ways, mode: SellMode, sep: Separators) -> Cell {
-    let Some(profit) = ways.profit(mode) else {
+fn sell_cell(profit: Option<Money>, sep: Separators) -> Cell {
+    let Some(profit) = profit else {
         return missing_cell();
     };
     Cell {
@@ -895,65 +927,6 @@ fn money_cell(amount: Money, sep: Separators) -> Cell {
     }
 }
 
-/// One priced row after its freight is charged on the average price paid, with the totals its
-/// receipt needs.
-struct Adjusted {
-    row: RouteRow,
-    profit_before_freight: Money,
-    volume_charge: Money,
-    collateral_charge: Money,
-    sales_tax: Money,
-    broker: Money,
-}
-
-/// Re-charges one run's unit freight on `avg_buy` instead of the cheapest source order.
-fn adjusted_row(priced: Priced, book: &Book, inputs: &Inputs<'_>) -> Option<Adjusted> {
-    let row = priced.row;
-    let (freight, volume_charge, collateral_charge) = match inputs.freight.unit_card() {
-        Some(card) => {
-            let cargo = CargoLine {
-                type_id: book.type_id,
-                units: row.units,
-                unit_volume: book.unit_volume,
-                unit_value: row.avg_buy,
-            };
-            let quoted = quote(&card, inputs.freight.jumps(), &[cargo], Packing::TopUp).ok()?;
-            let mut volume_charge = Money::ZERO;
-            let mut collateral_charge = Money::ZERO;
-            for contract in &quoted.contracts {
-                if let Some(rate) = card.per_m3 {
-                    let part = rate.checked_mul_volume(contract.volume)?;
-                    volume_charge = volume_charge.checked_add(part)?;
-                }
-                if let Some(rate) = card.collateral {
-                    let part = contract.value.checked_mul_rate(rate)?;
-                    collateral_charge = collateral_charge.checked_add(part)?;
-                }
-            }
-            (quoted.total, volume_charge, collateral_charge)
-        }
-        None => (Money::ZERO, Money::ZERO, Money::ZERO),
-    };
-    let profit_before_freight = row.run_profit.checked_add(priced.freight)?;
-    let run_profit = profit_before_freight.checked_sub(freight)?;
-    let net_per_unit = run_profit.checked_div_qty(row.units)?;
-    let profit_per_m3 = per_m3(run_profit, row.units, book.unit_volume)?;
-    let adjusted = RouteRow {
-        run_profit,
-        net_per_unit,
-        profit_per_m3,
-        ..row
-    };
-    Some(Adjusted {
-        row: adjusted,
-        profit_before_freight,
-        volume_charge,
-        collateral_charge,
-        sales_tax: priced.sales_tax,
-        broker: priced.broker,
-    })
-}
-
 /// The run profit per cubic metre of the units carried, rounded like the core route.
 fn per_m3(run_profit: Money, units: u64, unit_volume: Volume) -> Option<Money> {
     let numerator = i128::from(run_profit.ten_thousandths()).checked_mul(10_000)?;
@@ -969,53 +942,53 @@ fn per_m3(run_profit: Money, units: u64, unit_volume: Volume) -> Option<Money> {
     i64::try_from(value).ok().map(Money::from_ten_thousandths)
 }
 
-/// The Profit/unit receipt of one Explore row, from the row's averages and totals.
+/// The Profit/unit receipt of one Explore row, from the row's one sale result.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one row's receipt: comparison, chosen side, freight charge, source, book, inputs, way, tax and fees"
+)]
 fn explore_profit(
+    comparison: &Comparison,
+    side: &sell_ways::Side,
+    charge: Option<&UnitCharge>,
+    buy_order: bool,
+    source_fee: Money,
     book: &Book,
-    adjusted: &Adjusted,
     inputs: &Inputs<'_>,
-    style: BuyStyle,
-    sell_list: bool,
+    chosen: SellMode,
     tax_rate: Rate,
     fees: RouteFees,
 ) -> Option<ProfitReceipt> {
-    let row = adjusted.row;
-    let units = row.units;
-    if units == 0 {
-        return None;
-    }
-    let sale_broker = if sell_list {
+    let price = side.price?;
+    let tax = side.tax?;
+    let total = side.profit_unit?;
+    let sale_broker = if chosen == SellMode::SellOrder {
         Some(hover::BrokerLine {
             rate: books::broker_percent(fees.sell),
-            amount: adjusted.broker.checked_div_qty(units)?,
+            amount: side.sale_fee?,
         })
     } else {
         None
     };
-    let buy_order = style == BuyStyle::BuyOrder;
-    let source_broker = if buy_order {
-        Some(hover::BrokerLine {
-            rate: books::broker_percent(fees.buy),
-            amount: row.buy_fees.checked_div_qty(units)?,
-        })
-    } else {
-        None
-    };
+    let source_broker = buy_order.then_some(hover::BrokerLine {
+        rate: books::broker_percent(fees.buy),
+        amount: source_fee,
+    });
     let source_label = hover::source_label(inputs.source_name, buy_order);
     let freight = match inputs.freight {
         Freight::NotCounted => FreightPart::NotCounted,
         Freight::Myself => FreightPart::SelfCarried,
         Freight::Unknown(reason) => FreightPart::Unknown(reason.clone()),
         Freight::Card { name, card, .. } => {
-            let volume = if adjusted.volume_charge > Money::ZERO {
-                let charge = adjusted.volume_charge.checked_div_qty(units)?;
-                card.per_m3.map(|rate| (book.unit_volume, rate, charge))
+            let charge = charge?;
+            let volume = if charge.volume > Money::ZERO {
+                card.per_m3
+                    .map(|rate| (book.unit_volume, rate, charge.volume))
             } else {
                 None
             };
-            let collateral = if adjusted.collateral_charge > Money::ZERO {
-                let charge = adjusted.collateral_charge.checked_div_qty(units)?;
-                card.collateral.map(|rate| (rate, charge))
+            let collateral = if charge.collateral > Money::ZERO {
+                card.collateral.map(|rate| (rate, charge.collateral))
             } else {
                 None
             };
@@ -1030,15 +1003,15 @@ fn explore_profit(
         }
     };
     Some(hover::profit_receipt(&ProfitInput {
-        price: row.avg_sell,
+        price,
         tax_rate,
-        tax: adjusted.sales_tax.checked_div_qty(units)?,
+        tax,
         sale_broker,
         source_label: &source_label,
-        source_price: row.avg_buy,
+        source_price: comparison.source_price,
         source_broker,
         freight,
-        total: row.net_per_unit,
+        total,
     }))
 }
 
@@ -1136,12 +1109,7 @@ fn price_book(
         freight: input.freight,
     };
     match route_receipt(&route_input) {
-        Ok(receipt) => PriceAttempt::Priced(Priced {
-            row: receipt.row,
-            freight: receipt.freight,
-            sales_tax: receipt.sales_tax,
-            broker: receipt.broker,
-        }),
+        Ok(receipt) => PriceAttempt::Priced(Priced { row: receipt.row }),
         Err(_) => PriceAttempt::Failed,
     }
 }
@@ -1166,7 +1134,7 @@ fn draw_sell_cell(
     pending: &mut Vec<PendingAction>,
 ) {
     let chosen = meta.chosen == mode;
-    let profit = meta.ways.profit(mode);
+    let profit = meta.comparison.side(mode).profit_unit;
     let text = profit.map_or_else(
         || fmt::MISSING.to_owned(),
         |profit| fmt::cell(profit, sep).replace('-', "\u{2212}"),
@@ -1441,7 +1409,7 @@ mod tests {
     use egui_kittest::kittest::Queryable;
     use mop_core::explore;
     use mop_core::fees::BrokerFee;
-    use mop_core::freight::RateCard;
+    use mop_core::freight::{CargoLine, RateCard};
     use mop_core::money::{Money, Rate};
     use mop_core::trade_route::Order;
     use mop_core::volume::Volume;
@@ -2423,12 +2391,14 @@ mod tests {
         // 20 units: paid 15,623,000 at an average 781,150. Sales 20,000,000; tax 7.5% =
         // 1,500,000; profit before freight 2,877,000. Freight on avg_buy: 300 * 100 m³ =
         // 30,000 and 1% of 15,623,000 = 156,230, total 186,230; profit 2,690,770.
+        // Profit/unit on that average: 1,000,000 - 75,000 - 781,150 - 9,311.50 = 134,538.50.
+        // ISK/m³: 2,690,770 over 100 m³ = 26,907.70, shown as whole ISK 26,908.
         assert_eq!(row.volume, Volume::parse_decimal("100").expect("a volume"));
         assert_eq!(row.unit_value, isk("781,150.00"));
         assert_eq!(row.profit, isk("2,690,770.00"));
         assert_eq!(row.profit_before_freight, Some(isk("2,877,000.00")));
         let cells = &built.rows[0].cells;
-        assert_eq!(cells[2].text, "153,577");
+        assert_eq!(cells[2].text, "134,539");
         assert_eq!(cells[5].text, "26,908");
         // The footer's shared quote adds the 50,000 contract charge once on top of the row's
         // unit freight, so the row's profit minus that fixed part equals the footer's profit.
@@ -2540,6 +2510,123 @@ mod tests {
         assert_eq!(me_totals.freight, "0");
         assert_eq!(none_totals.freight, "Not counted");
         assert_eq!(me_totals.profit, none_totals.profit);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one test fixes the 160 Hobgoblins' cell, card, receipt and footer numbers in both ways"
+    )]
+    fn the_160_hobgoblins_match_cell_card_receipt_and_footer_in_explore() {
+        // Same 160 Hobgoblins as Restock: average paid 776,437.50, freight at that average
+        // 9,264.375 a unit. Sell now at 1,000,000, 3.375% tax: 180,548.125 -> 180,548.13 a unit
+        // and 28,887,700 for 160. List at 1,089,000: 255,654.375 -> 255,654.38 a unit and
+        // 174,240,000 - 5,880,600 tax - 1,742,400 broker - 124,230,000 cost - 1,482,300
+        // freight = 40,904,700 for 160.
+        let order = |price: Money, units: u64| Order { price, units };
+        let mut hobgoblin = book(587);
+        hobgoblin.unit_volume = Volume::parse_decimal("5").expect("a volume");
+        hobgoblin.sell = vec![order(isk("762,300.00"), 100), order(isk("800,000.00"), 60)];
+        hobgoblin.buy = vec![order(isk("1,000,000.00"), 1_000)];
+        hobgoblin.best_ask = Some(isk("1,090,000.00"));
+        let card = RateCard {
+            per_m3: Some(isk("300.00")),
+            collateral: Some(Rate::parse_percent("1").expect("a rate")),
+            ..RateCard::default()
+        };
+        let freight = Freight::Card {
+            name: "Own rates".to_owned(),
+            card,
+            jumps: 0,
+        };
+        let fees = FeeSettings {
+            accounting: 5,
+            broker_override: Some(Rate::parse_percent("1").expect("a broker rate")),
+            ..FeeSettings::default()
+        };
+        for list in [false, true] {
+            let mut data = PageData::default();
+            data.any_sell_mode = if list {
+                SellMode::SellOrder
+            } else {
+                SellMode::BuyOrders
+            };
+            data.books = vec![hobgoblin.clone()];
+            data.details = BTreeMap::from([(587, detail(Some(240)))]);
+            let names = BTreeMap::from([(587, "Hobgoblin II".to_owned())]);
+            let inputs = Inputs {
+                names: &names,
+                hub_name: "Amamake",
+                region_name: "Heimatar",
+                source_name: "Jita",
+                fees: &fees,
+                cargo: Volume::parse_decimal("1000").expect("a volume"),
+                budget: None,
+                freight: &freight,
+                character_id: None,
+                left_out: 0,
+            };
+            let built = build(&data, &inputs, base_config(), Separators::CommaDot);
+            assert_eq!(built.failed, 0);
+            assert_eq!(built.rows.len(), 1);
+            let row = built.shown.first().expect("one row");
+            let meta = built.items.first().expect("one item");
+            assert_eq!(
+                meta.comparison.sell_now.profit_unit,
+                Some(isk("180,548.13"))
+            );
+            assert_eq!(meta.comparison.list.profit_unit, Some(isk("255,654.38")));
+            assert_eq!(meta.profit_sell_now, Some(isk("180,548.13")));
+            assert_eq!(meta.profit_list, Some(isk("255,654.38")));
+            let cells = &built.rows[0].cells;
+            assert_eq!(cells[2].text, "180,548");
+            assert_eq!(cells[3].text, "255,654");
+            let receipt = meta.profit_receipt.as_ref().expect("a receipt");
+            let receipt_lines: Vec<(&str, &str)> = receipt
+                .lines
+                .iter()
+                .map(|line| (line.label.as_str(), line.value.as_str()))
+                .collect();
+            if list {
+                assert_eq!(
+                    receipt_lines,
+                    vec![
+                        ("Price", "1,089,000.00"),
+                        ("Sales tax 3.375%", "−36,753.75"),
+                        ("Broker fee 1%", "−10,890.00"),
+                        ("Jita sell", "−776,437.50"),
+                        ("Freight, Own rates", "−9,264.37"),
+                        ("5 m³ at 300.00", "−1,500.00"),
+                        ("Collateral 1%", "−7,764.37"),
+                    ]
+                );
+                assert_eq!(receipt.total_value, "255,654.38");
+                assert_eq!(cells[5].text, "51,131");
+                assert_eq!(cells[7].text, "40.9M");
+                assert_eq!(row.profit, isk("40,904,700.00"));
+                assert_eq!(row.profit_before_freight, Some(isk("42,387,000.00")));
+            } else {
+                assert_eq!(
+                    receipt_lines,
+                    vec![
+                        ("Price", "1,000,000.00"),
+                        ("Sales tax 3.375%", "−33,750.00"),
+                        ("Jita sell", "−776,437.50"),
+                        ("Freight, Own rates", "−9,264.37"),
+                        ("5 m³ at 300.00", "−1,500.00"),
+                        ("Collateral 1%", "−7,764.37"),
+                    ]
+                );
+                assert_eq!(receipt.total_value, "180,548.13");
+                assert_eq!(cells[5].text, "36,110");
+                assert_eq!(cells[7].text, "28.9M");
+                assert_eq!(row.profit, isk("28,887,700.00"));
+                assert_eq!(row.profit_before_freight, Some(isk("30,370,000.00")));
+            }
+            let totals = footer::totals(&built.shown, Separators::CommaDot, &freight);
+            assert_eq!(totals.freight, "1.5M");
+            assert_eq!(totals.profit, if list { "40.9M" } else { "28.9M" });
+        }
     }
 
     #[test]

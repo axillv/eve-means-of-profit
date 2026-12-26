@@ -4,12 +4,11 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{Align, Id, Label, Layout, RichText, Ui, UiBuilder, vec2};
-use mop_core::fees::{BrokerFee, instant_sell, sell_order_per_unit};
+use mop_core::fees::BrokerFee;
 use mop_core::freight::unit_charge;
 use mop_core::industry::TypeId;
 use mop_core::market_flags::{self, Limits, Quote};
 use mop_core::money::Money;
-use mop_core::price_step::one_step_under;
 use mop_core::restock::{
     CapReason, DaysLeft, RestockItem, RestockRow, RestockSettings, SalesRate, restock,
 };
@@ -389,17 +388,7 @@ fn lines_from_named(
             chosen: hub.sell_style,
         });
         let profit_source = receipt_source(data, type_id, style, source_name, now);
-        let profit = restock_profit(
-            data,
-            hub,
-            inputs,
-            row,
-            &item,
-            style,
-            row_ways.chosen,
-            source_name,
-        );
-        let comparison = restock_comparison(
+        let sale = restock_sale(
             data,
             hub,
             inputs,
@@ -409,6 +398,16 @@ fn lines_from_named(
             row_ways.ways,
             source_name,
         );
+        let profit = sale.as_ref().and_then(|sale| {
+            restock_receipt(
+                inputs,
+                sale,
+                row_ways.chosen,
+                source_name,
+                inputs.unknown_profit.contains(&type_id),
+            )
+        });
+        let comparison = sale.map(|sale| sale.comparison);
         lines.push(Line {
             row: *row,
             item,
@@ -443,131 +442,23 @@ fn receipt_source(
     hover::source_text(&base, fetched_at, now)
 }
 
-/// The profit/unit receipt of one Restock row, worked out with the same values as the row.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one row's receipt: page data, hub, inputs, row, item, buy style, chosen way and source"
-)]
-fn restock_profit(
-    data: &PageData,
-    hub: &Hub,
-    inputs: &Inputs<'_>,
-    row: &RestockRow,
-    item: &RestockItem,
-    style: BuyStyle,
-    chosen: SellMode,
-    source_name: &str,
-) -> Option<ProfitReceipt> {
-    if inputs.unknown_profit.contains(&row.type_id) {
-        return None;
-    }
-    let book = book_of(data, row.type_id)?;
-    let value = inputs.values.get(&row.type_id)?;
-    let tax_rate = sales_rate(inputs.fees);
-    let sell_fee = sell_broker(Some(hub), hub.to_station, inputs.fees);
-    let buy_fee = buy_broker(Some(hub), hub.from_station, inputs.fees);
-    let sell_list = chosen == SellMode::SellOrder;
-    let price = if sell_list {
-        book.best_ask.and_then(one_step_under)?
-    } else {
-        book.buy
-            .iter()
-            .filter(|order| order.units > 0)
-            .map(|order| order.price)
-            .max()?
-    };
-    let sale = if sell_list {
-        sell_order_per_unit(price, sell_fee, tax_rate).ok()?
-    } else {
-        instant_sell(price, tax_rate).ok()?
-    };
-    let goods = value.unit_value;
-    let buy_order = style == BuyStyle::BuyOrder;
-    // A row bought from sell orders paid the average of the orders taken; with no units bought
-    // the cheapest source price stands.
-    let paid = if !buy_order && row.to_buy > 0 {
-        row.cost.checked_div_qty(row.to_buy)?
-    } else {
-        goods
-    };
-    let source_fee = item.unit_cost.checked_sub(goods)?;
-    let sale_broker = if sell_list {
-        Some(BrokerLine {
-            rate: broker_percent(sell_fee),
-            amount: sale.broker.checked_add(sale.scc)?,
-        })
-    } else {
-        None
-    };
-    let source_broker = buy_order.then_some(BrokerLine {
-        rate: broker_percent(buy_fee),
-        amount: source_fee,
-    });
-    let source_label = hover::source_label(source_name, buy_order);
-    let mut freight_charge = None;
-    let freight = match inputs.freight {
-        Freight::NotCounted => FreightPart::NotCounted,
-        Freight::Myself => FreightPart::SelfCarried,
-        Freight::Unknown(reason) => FreightPart::Unknown(reason.clone()),
-        Freight::Card { name, card, .. } => {
-            let unit_card = super::freight::unit_card(card);
-            match unit_charge(&unit_card, row.type_id, book.unit_volume, paid) {
-                Ok(charge) => {
-                    freight_charge = Some(charge.total);
-                    let volume = if charge.volume > Money::ZERO {
-                        card.per_m3
-                            .map(|rate| (book.unit_volume, rate, charge.volume))
-                    } else {
-                        None
-                    };
-                    let collateral = if charge.collateral > Money::ZERO {
-                        card.collateral.map(|rate| (rate, charge.collateral))
-                    } else {
-                        None
-                    };
-                    let fixed_note = card.per_jump.is_some()
-                        || card.per_contract.is_some()
-                        || card.minimum.is_some();
-                    FreightPart::Card {
-                        name: name.clone(),
-                        volume,
-                        collateral,
-                        fixed_note,
-                    }
-                }
-                Err(error) => FreightPart::Unknown(error.to_string()),
-            }
-        }
-    };
-    let total = if buy_order {
-        item.unit_profit
-    } else {
-        sale.net
-            .checked_sub(paid)
-            .and_then(|before| match freight_charge {
-                Some(charge) => before.checked_sub(charge),
-                None => Some(before),
-            })?
-    };
-    Some(hover::profit_receipt(&ProfitInput {
-        price,
-        tax_rate,
-        tax: sale.tax,
-        sale_broker,
-        source_label: &source_label,
-        source_price: paid,
-        source_broker,
-        freight,
-        total,
-    }))
+/// One Restock row's sale worked out once from the goods' average paid price and freight there.
+struct RestockSale {
+    comparison: Comparison,
+    paid: Money,
+    buy_order: bool,
+    buy_fee: BrokerFee,
+    sell_fee: BrokerFee,
+    source_fee: Money,
+    freight_part: FreightPart,
 }
 
-/// The comparison card of one Restock row, from the same values its cells draw.
+/// The sale and its card of one Restock row, from the goods' average price paid for the row.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one row's card: page data, hub, inputs, row, item, buy style, ways and source"
+    reason = "one row's sale: page data, hub, inputs, row, item, buy style, ways and source"
 )]
-fn restock_comparison(
+fn restock_sale(
     data: &PageData,
     hub: &Hub,
     inputs: &Inputs<'_>,
@@ -576,31 +467,121 @@ fn restock_comparison(
     style: BuyStyle,
     ways: Ways,
     source_name: &str,
-) -> Option<Comparison> {
+) -> Option<RestockSale> {
     let book = book_of(data, row.type_id)?;
     let value = inputs.values.get(&row.type_id)?;
     let tax = sales_rate(inputs.fees);
     let sell_fee = sell_broker(Some(hub), hub.to_station, inputs.fees);
     let buy_fee = buy_broker(Some(hub), hub.from_station, inputs.fees);
-    let source_fee_rate = (style == BuyStyle::BuyOrder).then(|| broker_percent(buy_fee));
+    let buy_order = style == BuyStyle::BuyOrder;
+    // A row bought from sell orders paid the average of the orders taken; with no units bought
+    // the cheapest source price stands.
+    let paid = if !buy_order && row.to_buy > 0 {
+        row.cost.checked_div_qty(row.to_buy)?
+    } else {
+        value.unit_value
+    };
+    let source_fee = if buy_order {
+        item.unit_cost.checked_sub(value.unit_value)?
+    } else {
+        Money::ZERO
+    };
+    let (unit_freight, freight_part) = match inputs.freight {
+        Freight::NotCounted => (Money::ZERO, FreightPart::NotCounted),
+        Freight::Myself => (Money::ZERO, FreightPart::SelfCarried),
+        Freight::Unknown(reason) => (Money::ZERO, FreightPart::Unknown(reason.clone())),
+        Freight::Card { name, card, .. } => {
+            let unit_card = super::freight::unit_card(card);
+            let charge = unit_charge(&unit_card, row.type_id, book.unit_volume, paid).ok()?;
+            let volume = if charge.volume > Money::ZERO {
+                card.per_m3
+                    .map(|rate| (book.unit_volume, rate, charge.volume))
+            } else {
+                None
+            };
+            let collateral = if charge.collateral > Money::ZERO {
+                card.collateral.map(|rate| (rate, charge.collateral))
+            } else {
+                None
+            };
+            let fixed_note =
+                card.per_jump.is_some() || card.per_contract.is_some() || card.minimum.is_some();
+            (
+                charge.total,
+                FreightPart::Card {
+                    name: name.clone(),
+                    volume,
+                    collateral,
+                    fixed_note,
+                },
+            )
+        }
+    };
     let sold_week = match hub.rate_mode {
         RateMode::Region => item.region_sold_a_week,
         RateMode::Yours => item.your_sold_a_week,
     };
-    Some(sell_ways::compare(&sell_ways::CompareInput {
+    let comparison = sell_ways::compare(&sell_ways::CompareInput {
         book,
-        source_price: value.unit_value,
-        unit_cost: item.unit_cost,
-        unit_freight: value.unit_freight,
+        source_price: paid,
+        unit_cost: paid.checked_add(source_fee)?,
+        unit_freight,
         tax,
         sell_fee,
-        source_fee_rate,
+        source_fee_rate: buy_order.then(|| broker_percent(buy_fee)),
         freight: inputs.freight,
         units_to_buy: row.to_buy,
         listed: row.listed,
         sold_week,
-        source_label: hover::source_label(source_name, style == BuyStyle::BuyOrder),
+        source_label: hover::source_label(source_name, buy_order),
         ways,
+    });
+    Some(RestockSale {
+        comparison,
+        paid,
+        buy_order,
+        buy_fee,
+        sell_fee,
+        source_fee,
+        freight_part,
+    })
+}
+
+/// The profit/unit receipt of one Restock row, from the same result its cells and card draw.
+fn restock_receipt(
+    inputs: &Inputs<'_>,
+    sale: &RestockSale,
+    chosen: SellMode,
+    source_name: &str,
+    unknown: bool,
+) -> Option<ProfitReceipt> {
+    if unknown {
+        return None;
+    }
+    let side = sale.comparison.side(chosen);
+    let sale_broker = if chosen == SellMode::SellOrder {
+        Some(BrokerLine {
+            rate: broker_percent(sale.sell_fee),
+            amount: side.sale_fee?,
+        })
+    } else {
+        None
+    };
+    let source_broker = sale.buy_order.then_some(BrokerLine {
+        rate: broker_percent(sale.buy_fee),
+        amount: sale.source_fee,
+    });
+    let source_label = hover::source_label(source_name, sale.buy_order);
+    Some(hover::profit_receipt(&ProfitInput {
+        price: side.price?,
+        tax_rate: sales_rate(inputs.fees),
+        tax: side.tax?,
+        sale_broker,
+        source_label: &source_label,
+        source_price: sale.paid,
+        source_broker,
+        freight: sale.freight_part.clone(),
+        total: side.profit_unit?,
     }))
 }
 
@@ -807,14 +788,18 @@ fn restock_cells(
         days_cell(row.days_left, sep),
         buy,
         cost_cell(row, sep),
-        sell_cell(line.row_ways.ways, SellMode::BuyOrders, sep),
-        sell_cell(line.row_ways.ways, SellMode::SellOrder, sep),
+        sell_cell(line, SellMode::BuyOrders, sep),
+        sell_cell(line, SellMode::SellOrder, sep),
     ]
 }
 
-/// A sell-way cell: the unit profit or the dash when that way has no price.
-fn sell_cell(ways: Ways, mode: SellMode, sep: Separators) -> Cell {
-    let Some(profit) = ways.profit(mode) else {
+/// A sell-way cell: the unit profit from the row's one result, or the dash when it has no price.
+fn sell_cell(line: &Line, mode: SellMode, sep: Separators) -> Cell {
+    let Some(profit) = line
+        .comparison
+        .as_ref()
+        .and_then(|comparison| comparison.side(mode).profit_unit)
+    else {
         return missing_cell();
     };
     Cell {
@@ -834,7 +819,10 @@ fn sell_way_look(
     sep: Separators,
 ) -> (String, crate::theme::text::Text, egui::Color32, bool) {
     let chosen = line.row_ways.chosen == mode;
-    let profit = line.row_ways.ways.profit(mode);
+    let profit = line
+        .comparison
+        .as_ref()
+        .and_then(|comparison| comparison.side(mode).profit_unit);
     let text = profit.map_or_else(
         || fmt::MISSING.to_owned(),
         |profit| fmt::cell(profit, sep).replace('-', "\u{2212}"),
@@ -917,10 +905,12 @@ fn shown_row(line: &Line, data: &PageData, inputs: &Inputs<'_>, buy_orders: bool
         .get(&line.row.type_id)
         .copied()
         .unwrap_or_default();
-    let profit_before_freight = value
-        .unit_freight
-        .checked_mul_qty(line.row.to_buy)
-        .and_then(|freight| line.row.profit.checked_add(freight));
+    let chosen = line
+        .comparison
+        .as_ref()
+        .map(|comparison| comparison.side(line.row_ways.chosen));
+    let profit = chosen.and_then(|side| side.profit).unwrap_or(Money::ZERO);
+    let profit_before_freight = chosen.and_then(|side| side.before_freight);
     let unit_value = if line.style == BuyStyle::SellOrders && line.row.to_buy > 0 {
         line.row
             .cost
@@ -937,7 +927,7 @@ fn shown_row(line: &Line, data: &PageData, inputs: &Inputs<'_>, buy_orders: bool
         unit_volume: line.item.unit_volume,
         unit_value,
         cost,
-        profit: line.row.profit,
+        profit,
         profit_before_freight,
         order_price,
         placed: placed(data, line.row.type_id),
@@ -1002,8 +992,14 @@ fn hover_row(
     let item_sales = data.sales.items.get(&line.row.type_id);
     let chosen = line.row_ways.chosen;
     let sell_list = chosen == SellMode::SellOrder;
-    let profit_sell_now = line.row_ways.ways.sell_now;
-    let profit_list = line.row_ways.ways.list;
+    let profit_sell_now = line
+        .comparison
+        .as_ref()
+        .and_then(|comparison| comparison.sell_now.profit_unit);
+    let profit_list = line
+        .comparison
+        .as_ref()
+        .and_then(|comparison| comparison.list.profit_unit);
     let rate = match hub.rate_mode {
         RateMode::Region => line.item.region_sold_a_week,
         RateMode::Yours => line.item.your_sold_a_week,
@@ -2309,6 +2305,183 @@ mod tests {
             Separators::CommaDot,
         );
         assert_eq!(model[0].cells[5].lead.as_deref(), Some("Capped"));
+    }
+
+    fn freight_average_fixture(list: bool) -> (PageData, crate::markets::inputs::PageInputs) {
+        use crate::markets::books::BookDetail;
+        use crate::markets::inputs::{self, Places};
+
+        let mut data = PageData::default();
+        data.stock = BTreeSet::from([587]);
+        if list {
+            data.any_item_sells.insert(587, SellMode::SellOrder);
+        }
+        let order = |price: Money, units: u64| mop_core::trade_route::Order { price, units };
+        data.books = vec![Book {
+            type_id: 587,
+            fetched_at: 0,
+            unit_volume: Volume::parse_decimal("5").expect("a volume"),
+            sold_a_day: None,
+            source_sold_a_day: None,
+            best_bid: None,
+            history_at: None,
+            middle: None,
+            out_of_reach: None,
+            sell: vec![order(isk("762,300.00"), 100), order(isk("800,000.00"), 60)],
+            buy: vec![order(isk("1,000,000.00"), 1_000)],
+            best_ask: Some(isk("1,090,000.00")),
+        }];
+        data.details = BTreeMap::from([(
+            587,
+            BookDetail {
+                source_middle: None,
+                source_sold_a_week: None,
+                sold_a_week: Some(240),
+                sell: Vec::new(),
+            },
+        )]);
+        // Accounting 5 charges 3.375% sales tax and the typed broker rate is 1%.
+        let fees = FeeSettings {
+            accounting: 5,
+            broker_override: Some(Rate::parse_percent("1").expect("a broker rate")),
+            ..FeeSettings::default()
+        };
+        let card = mop_core::freight::RateCard {
+            per_m3: Some(isk("300.00")),
+            collateral: Some(Rate::parse_percent("1").expect("a collateral rate")),
+            ..mop_core::freight::RateCard::default()
+        };
+        let freight = Freight::Card {
+            name: "Own rates".to_owned(),
+            card,
+            jumps: 0,
+        };
+        let places = Places {
+            from: "Jita 4-4".to_owned(),
+            to: "Amarr 8-8".to_owned(),
+            region: "Domain".to_owned(),
+        };
+        let built = inputs::build(
+            &data,
+            &fees,
+            &places,
+            |type_id| {
+                if type_id == 587 {
+                    "Hobgoblin II".to_owned()
+                } else {
+                    String::new()
+                }
+            },
+            &[],
+            &freight,
+        );
+        (data, built)
+    }
+
+    #[test]
+    fn the_160_hobgoblins_show_the_average_paid_in_the_cells_card_receipt_and_footer() {
+        // 100 at 762,300 and 60 at 800,000 cost 124,230,000, average 776,437.50. Freight at
+        // that average: 5 m³ at 300 = 1,500 and 1% collateral of 776,437.50 = 7,764.375,
+        // 9,264.375 a unit (1,482,300 for 160).
+        // Sell now at 1,000,000, 3.375% tax: 33,750 tax; 966,250 - 776,437.50 - 9,264.375 =
+        // 180,548.125, rounded to 180,548.13 a unit and 28,887,700 for 160.
+        // List at 1,089,000, 3.375% tax and 1% broker: 1,041,356.25 - 776,437.50 -
+        // 9,264.375 = 255,654.375, rounded to 255,654.38 a unit; the whole order makes
+        // 174,240,000 - 5,880,600 tax - 1,742,400 broker - 124,230,000 cost - 1,482,300
+        // freight = 40,904,700.
+        for list in [false, true] {
+            let (data, built) = freight_average_fixture(list);
+            let restocked = restock(&built.items, &RestockSettings::default()).expect("a restock");
+            let row = &restocked.rows[0];
+            assert_eq!(
+                (row.to_buy, row.cost, row.cap),
+                (160, isk("124,230,000.00"), Some(CapReason::Listed))
+            );
+            let inputs = Inputs {
+                items: &built.items,
+                names: &built.names,
+                region_name: &built.region,
+                fees: &built.fees,
+                character_id: None,
+                unknown_profit: &built.unknown_profit,
+                left_out: built.left_out,
+                freight: &built.freight,
+                values: &built.values,
+                ways: &built.ways,
+            };
+            let hub = Hub::default();
+            let lines = lines_from_named(&data, &hub, &inputs, &restocked.rows, "Jita", Some(0));
+            let line = lines.first().expect("one line");
+            let comparison = line.comparison.as_ref().expect("a card");
+            assert_eq!(comparison.sell_now.profit_unit, Some(isk("180,548.13")));
+            assert_eq!(comparison.list.profit_unit, Some(isk("255,654.38")));
+            assert_eq!(comparison.sell_now.profit, Some(isk("28,887,700.00")));
+            assert_eq!(comparison.list.profit, Some(isk("40,904,700.00")));
+            assert_eq!(comparison.sell_now.freight, Some(isk("9,264.37")));
+            assert_eq!(comparison.list.freight, Some(isk("9,264.37")));
+            assert_eq!(
+                comparison.sell_now.before_freight,
+                Some(isk("30,370,000.00"))
+            );
+            assert_eq!(comparison.list.before_freight, Some(isk("42,387,000.00")));
+
+            let kept = kept_lines(&lines, Filter::All);
+            let model = table_rows(
+                &kept,
+                &data,
+                &hub,
+                &inputs,
+                Filter::All,
+                Separators::CommaDot,
+            );
+            // The cells show the same per-unit results as the card, rounded for the column.
+            assert_eq!(model[0].cells[7].text, "180,548");
+            assert_eq!(model[0].cells[8].text, "255,654");
+
+            let receipt = line.profit.as_ref().expect("a profit receipt");
+            let receipt_lines: Vec<(&str, &str, bool)> = receipt
+                .lines
+                .iter()
+                .map(|line| (line.label.as_str(), line.value.as_str(), line.indent))
+                .collect();
+            let shown = shown_row(line, &data, &inputs, false);
+            if list {
+                assert_eq!(
+                    receipt_lines,
+                    vec![
+                        ("Price", "1,089,000.00", false),
+                        ("Sales tax 3.375%", "−36,753.75", false),
+                        ("Broker fee 1%", "−10,890.00", false),
+                        ("Jita sell", "−776,437.50", false),
+                        ("Freight, Own rates", "−9,264.37", false),
+                        ("5 m³ at 300.00", "−1,500.00", true),
+                        ("Collateral 1%", "−7,764.37", true),
+                    ]
+                );
+                assert_eq!(receipt.total_value, "255,654.38");
+                assert_eq!(shown.profit, isk("40,904,700.00"));
+                assert_eq!(shown.profit_before_freight, Some(isk("42,387,000.00")));
+            } else {
+                assert_eq!(
+                    receipt_lines,
+                    vec![
+                        ("Price", "1,000,000.00", false),
+                        ("Sales tax 3.375%", "−33,750.00", false),
+                        ("Jita sell", "−776,437.50", false),
+                        ("Freight, Own rates", "−9,264.37", false),
+                        ("5 m³ at 300.00", "−1,500.00", true),
+                        ("Collateral 1%", "−7,764.37", true),
+                    ]
+                );
+                assert_eq!(receipt.total_value, "180,548.13");
+                assert_eq!(shown.profit, isk("28,887,700.00"));
+                assert_eq!(shown.profit_before_freight, Some(isk("30,370,000.00")));
+            }
+            assert_eq!(
+                shown.profit_before_freight,
+                comparison.side(line.row_ways.chosen).before_freight
+            );
+        }
     }
 
     #[test]
