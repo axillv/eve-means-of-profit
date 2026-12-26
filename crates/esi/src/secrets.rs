@@ -372,6 +372,9 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<(
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(io_error)?;
     }
+    // Only Unix has an owner-only file mode, so `private` has nothing to set elsewhere.
+    #[cfg(not(unix))]
+    let _: bool = private;
     file.write_all(bytes).map_err(io_error)?;
     file.sync_all().map_err(io_error)?;
     drop(file);

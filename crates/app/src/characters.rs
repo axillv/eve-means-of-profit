@@ -113,19 +113,32 @@ mod tests {
 
     use super::{PriceState, check_exit, refresh_answer};
 
-    #[cfg(unix)]
     #[test]
     fn an_opener_that_exits_with_an_error_is_reported() {
-        let failed = Command::new("sh")
-            .args(["-c", "exit 3"])
-            .status()
-            .expect("sh runs");
+        #[cfg(windows)]
+        let (failed, fine) = (
+            Command::new("cmd")
+                .args(["/C", "exit 3"])
+                .status()
+                .expect("cmd runs"),
+            Command::new("cmd")
+                .args(["/C", "exit 0"])
+                .status()
+                .expect("cmd runs"),
+        );
+        #[cfg(not(windows))]
+        let (failed, fine) = (
+            Command::new("sh")
+                .args(["-c", "exit 3"])
+                .status()
+                .expect("sh runs"),
+            Command::new("sh")
+                .args(["-c", "exit 0"])
+                .status()
+                .expect("sh runs"),
+        );
         let error = check_exit(failed).expect_err("a non-zero exit is an error");
         assert!(error.starts_with("the opener stopped with"), "{error}");
-        let fine = Command::new("sh")
-            .args(["-c", "exit 0"])
-            .status()
-            .expect("sh runs");
         assert_eq!(check_exit(fine), Ok(()));
     }
 
