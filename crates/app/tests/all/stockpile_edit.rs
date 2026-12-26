@@ -13,6 +13,8 @@ mod tests {
     use eve_means_of_profit::{App, AppConfig};
     use flate2::Compression;
     use flate2::write::GzEncoder;
+    use mop_core::freight::RateCard;
+    use mop_core::reserve::ShortMode;
     use mop_core::stock::{Asset, CharacterAssets};
     use mop_core::stockpile::{
         Characters, DEFAULT_WARN_UNDER, Filter, Include, Place, Source, Stockpile, Target,
@@ -24,7 +26,7 @@ mod tests {
     use mop_esi::saved;
     use mop_market::error::MarketError;
     use mop_market::fuzzwork::{BytesHttp, BytesResponse};
-    use mop_sde::{Fetch, FetchError, import};
+    use mop_sde::{Fetch, FetchError, RouteKind, import};
     use mop_store::Store;
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
@@ -345,7 +347,7 @@ mod tests {
             market: Box::new(NoPrices),
         };
         let mut harness = Harness::builder()
-            .with_size(vec2(1280.0, 800.0))
+            .with_size(vec2(1280.0, 720.0))
             .with_max_steps(crate::SETTLE_STEPS)
             .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
         harness
@@ -410,34 +412,35 @@ mod tests {
             .is_disabled()
     }
 
-    /// The nth checkbox, counting from the top of the window.
-    fn tick(harness: &mut Harness<'_, App>, nth: usize) {
-        {
-            let node = harness
-                .get_all_by_role(Role::CheckBox)
-                .nth(nth)
-                .expect("a checkbox");
-            node.scroll_to_me();
-        }
-        harness.run_steps(2);
+    fn checkbox_node<'h>(
+        harness: &'h Harness<'_, App>,
+        label: &'h str,
+        nth: usize,
+    ) -> egui_kittest::Node<'h> {
         harness
-            .get_all_by_role(Role::CheckBox)
+            .query_all_by_label(label)
+            .filter(|node| node.accesskit_node().role() == Role::CheckBox)
             .nth(nth)
-            .expect("the same checkbox")
-            .click_accesskit();
+            .unwrap_or_else(|| panic!("no checkbox {nth} labelled {label:?}"))
+    }
+
+    fn checkbox_disabled(harness: &Harness<'_, App>, label: &str, nth: usize) -> bool {
+        checkbox_node(harness, label, nth)
+            .accesskit_node()
+            .is_disabled()
+    }
+
+    /// Toggles the nth checkbox with this label.
+    fn toggle_nth(harness: &mut Harness<'_, App>, label: &str, nth: usize) {
+        checkbox_node(harness, label, nth).scroll_to_me();
+        harness.run_steps(2);
+        checkbox_node(harness, label, nth).click_accesskit();
         harness.run_steps(3);
     }
 
-    /// Scrolls the node labelled `label` into view.
-    fn scroll_to(harness: &mut Harness<'_, App>, label: &str) {
-        {
-            let node = harness
-                .query_all_by_label(label)
-                .next()
-                .unwrap_or_else(|| panic!("no node labelled {label:?}"));
-            node.scroll_to_me();
-        }
-        harness.run_steps(2);
+    /// Toggles the first checkbox with this label.
+    fn toggle(harness: &mut Harness<'_, App>, label: &str) {
+        toggle_nth(harness, label, 0);
     }
 
     /// Clicks the last node with this label, which is the one in the editor rather than the page
@@ -471,33 +474,34 @@ mod tests {
         click(&mut harness, "New");
         assert!(shown(&harness, "Edit stockpile"));
         type_into(&mut harness, "Name", 0, "Drones");
-        type_into(&mut harness, "Group", 0, "Ships");
+        click(&mut harness, "Group No group");
+        type_into(&mut harness, "Group name", 0, "Ships");
+        click(&mut harness, "Group Ships");
+        assert!(!shown(&harness, "Group name"));
         type_into(&mut harness, "Multiplier", 0, "2");
 
-        type_into(&mut harness, "Add item", 0, "hobgoblin ii");
+        type_into(&mut harness, "Search items", 0, "hobgoblin ii");
         click(&mut harness, "Hobgoblin II");
         type_into(&mut harness, "Units", 0, "10");
-        tick(&mut harness, 0);
+        click(&mut harness, "Target Hobgoblin II Typed");
+        assert!(shown(&harness, "Fixed"));
+        click(&mut harness, "Fixed");
 
-        type_into(&mut harness, "Add item", 0, "tritanium");
+        type_into(&mut harness, "Search items", 0, "tritanium");
         click(&mut harness, "Tritanium");
         type_into(&mut harness, "Units", 1, "5000");
 
-        click(&mut harness, "Include…");
+        click(&mut harness, "+ Stockpile");
         click_last(&mut harness, "Kit");
         type_into(&mut harness, "Count", 0, "2");
 
-        click(&mut harness, "Add filter");
-        click(&mut harness, "Only these");
-        click(&mut harness, "Main");
-        click(&mut harness, "Everywhere");
-        click(&mut harness, "Region");
-        type_into(&mut harness, "Region", 0, "for");
+        click(&mut harness, "+ Filter");
+        toggle(&mut harness, "All characters");
+        toggle(&mut harness, "Main");
+        click(&mut harness, "Place All");
+        type_into(&mut harness, "Search places", 0, "for");
         click(&mut harness, "The Forge");
-        click(&mut harness, "Running jobs");
-
-        scroll_to(&mut harness, "Name");
-        snapshot(&mut harness, "stockpile_edit");
+        toggle(&mut harness, "Jobs");
 
         click(&mut harness, "Save");
         until(&mut harness, "the editor to close", |h| {
@@ -587,7 +591,7 @@ mod tests {
         click(&mut harness, "Kit");
         click(&mut harness, "Edit");
 
-        click(&mut harness, "Include…");
+        click(&mut harness, "+ Stockpile");
         click_last(&mut harness, "Weekly");
         click(&mut harness, "Save");
         until(&mut harness, "the refusal", |h| {
@@ -607,24 +611,14 @@ mod tests {
         click(&mut harness, "Kit");
         click(&mut harness, "Edit");
 
-        // The target rows' ignore ticks come first; the filter's Assets tick is third.
-        tick(&mut harness, 2);
-        assert_eq!(
-            harness
-                .get_all_by_role(Role::CheckBox)
-                .nth(2)
-                .expect("the Assets tick")
-                .accesskit_node()
-                .toggled(),
-            Some(egui::accesskit::Toggled::False)
-        );
+        toggle(&mut harness, "Assets");
         click(&mut harness, "Save");
         until(&mut harness, "the source refusal", |h| {
             shown(h, "a filter needs at least one source")
         });
 
-        tick(&mut harness, 2);
-        click(&mut harness, "Only these");
+        toggle(&mut harness, "Assets");
+        toggle(&mut harness, "All characters");
         click(&mut harness, "Save");
         until(&mut harness, "the character refusal", |h| {
             shown(h, "a character filter needs at least one character")
@@ -645,17 +639,16 @@ mod tests {
         loaded(&mut harness);
         click(&mut harness, "Kit");
         click(&mut harness, "Edit");
-        click(&mut harness, "Add filter");
-        click(&mut harness, "Everywhere");
-        click_last(&mut harness, "Region");
-        type_into(&mut harness, "Region", 0, "for");
+        click(&mut harness, "+ Filter");
+        click(&mut harness, "Place All");
+        type_into(&mut harness, "Search places", 0, "for");
         click(&mut harness, "The Forge");
-        type_into(&mut harness, "Region", 0, "dom");
+        click(&mut harness, "Place The Forge");
+        type_into(&mut harness, "Search places", 0, "dom");
         click(&mut harness, "Domain");
 
-        click(&mut harness, "Add filter");
-        click(&mut harness, "Everywhere");
-        click_last(&mut harness, "Region");
+        click(&mut harness, "+ Filter");
+        click(&mut harness, "Place All");
         assert!(shown(&harness, "Domain"));
         assert!(shown(&harness, "The Forge"));
         assert!(top(&harness, "Domain") < top(&harness, "The Forge"));
@@ -665,9 +658,8 @@ mod tests {
         loaded(&mut again);
         click(&mut again, "Kit");
         click(&mut again, "Edit");
-        click(&mut again, "Add filter");
-        click(&mut again, "Everywhere");
-        click_last(&mut again, "Region");
+        click(&mut again, "+ Filter");
+        click(&mut again, "Place All");
         assert!(shown(&again, "Domain"));
         assert!(shown(&again, "The Forge"));
         assert!(top(&again, "Domain") < top(&again, "The Forge"));
@@ -682,10 +674,9 @@ mod tests {
         loaded(&mut harness);
         click(&mut harness, "Spare");
         click(&mut harness, "Edit");
-        click(&mut harness, "Add filter");
-        click(&mut harness, "Everywhere");
-        click(&mut harness, "Station or structure");
-        type_into(&mut harness, "Station or structure", 0, "home");
+        click(&mut harness, "+ Filter");
+        click(&mut harness, "Place All");
+        type_into(&mut harness, "Search places", 0, "home");
         click(&mut harness, "Home Fort");
         click(&mut harness, "Save");
         until(&mut harness, "the editor to close", |h| {
@@ -693,6 +684,214 @@ mod tests {
         });
         let saved = stored(&env, spare);
         assert_eq!(saved.filters[0].place, Place::Location(HOME_FORT));
+    }
+
+    #[test]
+    fn a_target_that_follows_a_hub_is_saved_and_shown_again() {
+        let env = env();
+        save_main(&env);
+        let kit_id = kit(&env);
+        let hub_id = store(&env).add_hub("Amamake").expect("a hub");
+        let mut harness = start(&env);
+        loaded(&mut harness);
+        click(&mut harness, "Kit");
+        click(&mut harness, "Edit");
+        click(&mut harness, "Target Tritanium Typed");
+        click(&mut harness, "Amamake");
+        assert!(shown(&harness, "Target Tritanium Amamake"));
+        click(&mut harness, "Save");
+        until(&mut harness, "the editor to close", |h| {
+            !shown(h, "Edit stockpile")
+        });
+        let saved = stored(&env, kit_id);
+        let target = saved
+            .targets
+            .iter()
+            .find(|target| target.type_id == TRITANIUM)
+            .expect("the Tritanium target");
+        assert_eq!(target.follows, Some(hub_id));
+        assert_eq!(target.units, 1);
+        assert!(!target.ignore_multiplier);
+
+        click(&mut harness, "Edit");
+        assert!(shown(&harness, "Target Tritanium Amamake"));
+        click(&mut harness, "Cancel");
+    }
+
+    #[test]
+    fn a_fixed_target_round_trips() {
+        let env = env();
+        save_main(&env);
+        let kit_id = kit(&env);
+        let mut harness = start(&env);
+        loaded(&mut harness);
+        click(&mut harness, "Kit");
+        click(&mut harness, "Edit");
+        type_into(&mut harness, "Multiplier", 0, "2");
+        click(&mut harness, "Target Tritanium Typed");
+        click(&mut harness, "Fixed");
+        click(&mut harness, "Save");
+        until(&mut harness, "the editor to close", |h| {
+            !shown(h, "Edit stockpile")
+        });
+        let saved = stored(&env, kit_id);
+        let target = saved
+            .targets
+            .iter()
+            .find(|target| target.type_id == TRITANIUM)
+            .expect("the Tritanium target");
+        assert!(target.ignore_multiplier);
+        assert_eq!(target.follows, None);
+        assert_eq!(target.units, 60);
+
+        click(&mut harness, "Edit");
+        assert!(shown(&harness, "Target Tritanium Fixed"));
+        type_into(&mut harness, "Multiplier", 0, "1");
+        click(&mut harness, "Target Tritanium Fixed");
+        assert!(shown(&harness, "Fixed"));
+        click(&mut harness, "Fixed");
+        click(&mut harness, "Save");
+        until(&mut harness, "the editor to close", |h| {
+            !shown(h, "Edit stockpile")
+        });
+        let saved = stored(&env, kit_id);
+        assert_eq!(saved.multiplier, 1);
+        let target = saved
+            .targets
+            .iter()
+            .find(|target| target.type_id == TRITANIUM)
+            .expect("the Tritanium target");
+        assert!(target.ignore_multiplier);
+    }
+
+    #[test]
+    fn warn_under_101_is_refused() {
+        let env = env();
+        save_main(&env);
+        let kit_id = kit(&env);
+        let mut harness = start(&env);
+        loaded(&mut harness);
+        click(&mut harness, "Kit");
+        click(&mut harness, "Edit");
+        type_into(&mut harness, "Warn under", 0, "101");
+        assert!(shown(&harness, "Warn under: a whole number 0 to 100"));
+        assert!(disabled(&harness, "Save"));
+        type_into(&mut harness, "Warn under", 0, "100");
+        assert!(!disabled(&harness, "Save"));
+        click(&mut harness, "Save");
+        until(&mut harness, "the editor to close", |h| {
+            !shown(h, "Edit stockpile")
+        });
+        assert_eq!(stored(&env, kit_id).warn_under, 100);
+    }
+
+    #[test]
+    fn freight_materials_at_and_reserved_round_trip() {
+        let env = env();
+        save_main(&env);
+        let kit_id = kit(&env);
+        let route = store(&env)
+            .add_route(30_000_119, 30_000_142)
+            .expect("a route");
+        let service_id = store(&env)
+            .add_service(
+                route,
+                "Alliance courier",
+                &RateCard::default(),
+                RouteKind::Shortest,
+                None,
+            )
+            .expect("a service");
+        let mut harness = start(&env);
+        loaded(&mut harness);
+        click(&mut harness, "Kit");
+        click(&mut harness, "Edit");
+        click(&mut harness, "Freight Not counted");
+        click(&mut harness, "Alliance courier");
+        assert!(checkbox_disabled(&harness, "Build", 0));
+        assert!(!checkbox_disabled(&harness, "Build", 1));
+        toggle_nth(&mut harness, "Build", 1);
+        click(&mut harness, "Materials at All places");
+        type_into(&mut harness, "Search places", 0, "home");
+        click(&mut harness, "Home Fort");
+        click(&mut harness, "Reserved Left out");
+        click(&mut harness, "Counted");
+        click(&mut harness, "Save");
+        until(&mut harness, "the editor to close", |h| {
+            !shown(h, "Edit stockpile")
+        });
+        let saved = stored(&env, kit_id);
+        assert_eq!(saved.freight, Some(service_id));
+        assert_eq!(saved.materials_at, Place::Location(HOME_FORT));
+        assert_eq!(
+            store(&env).short_mode(kit_id).expect("the mode"),
+            ShortMode::RightNow
+        );
+        assert!(
+            saved
+                .targets
+                .iter()
+                .find(|target| target.type_id == HOBGOBLIN_II)
+                .expect("the Hobgoblin II target")
+                .build
+        );
+
+        click(&mut harness, "Edit");
+        assert!(shown(&harness, "Freight Alliance courier"));
+        assert!(shown(&harness, "Materials at Home Fort"));
+        assert!(shown(&harness, "Reserved Counted"));
+        click(&mut harness, "Cancel");
+    }
+
+    #[test]
+    fn delete_from_the_window_asks_first_and_closes() {
+        let env = env();
+        save_main(&env);
+        let kit_id = kit(&env);
+        let mut harness = start(&env);
+        loaded(&mut harness);
+        click(&mut harness, "Kit");
+        click(&mut harness, "Edit");
+        click(&mut harness, "Delete stockpile");
+        assert!(shown(&harness, "Delete this stockpile?"));
+        click(&mut harness, "Keep");
+        assert!(shown(&harness, "Edit stockpile"));
+        assert!(stored(&env, kit_id).name == "Kit");
+        click(&mut harness, "Delete stockpile");
+        click_last(&mut harness, "Delete");
+        assert!(!shown(&harness, "Edit stockpile"));
+        assert!(
+            store(&env)
+                .stockpile(kit_id)
+                .expect("the store reads")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn deleting_an_included_stockpile_is_refused_in_the_window() {
+        let env = env();
+        save_main(&env);
+        let kit_id = kit(&env);
+        let _weekly = weekly(&env, kit_id);
+        let mut harness = start(&env);
+        loaded(&mut harness);
+        click(&mut harness, "Kit");
+        click(&mut harness, "Edit");
+        assert!(shown(&harness, "Included in Weekly."));
+        click(&mut harness, "Delete stockpile");
+        click_last(&mut harness, "Delete");
+        until(&mut harness, "the delete refusal", |h| {
+            shown(h, "Included in Weekly.")
+        });
+        assert!(shown(&harness, "Edit stockpile"));
+        assert!(stored(&env, kit_id).name == "Kit");
+        assert!(
+            store(&env)
+                .stockpile(kit_id)
+                .expect("the store reads")
+                .is_some()
+        );
     }
 
     #[test]
@@ -715,5 +914,77 @@ mod tests {
         harness.run_steps(3);
         assert!(!shown(&harness, "Edit stockpile"));
         assert_eq!(stored(&env, kit_id), before);
+    }
+
+    #[test]
+    fn stockpile_edit_picture() {
+        let env = env();
+        save_main(&env);
+        let id = store(&env)
+            .create_stockpile("Amamake builds", Some("Amamake"))
+            .expect("the stockpile is made");
+        let hub_id = store(&env).add_hub("Amamake").expect("the hub is made");
+        let mut saving = store(&env);
+        saving
+            .save_stockpile(&Stockpile {
+                id,
+                name: "Amamake builds".to_owned(),
+                group: Some("Amamake".to_owned()),
+                multiplier: 1,
+                targets: vec![
+                    Target {
+                        type_id: TRITANIUM,
+                        units: 60,
+                        ..Target::default()
+                    },
+                    Target {
+                        type_id: 35,
+                        units: 1_800,
+                        ..Target::default()
+                    },
+                    Target {
+                        type_id: 2454,
+                        units: 293,
+                        ..Target::default()
+                    },
+                    Target {
+                        type_id: HOBGOBLIN_II,
+                        units: 10,
+                        ..Target::default()
+                    },
+                    Target {
+                        type_id: 2476,
+                        units: 13,
+                        ..Target::default()
+                    },
+                    Target {
+                        type_id: 4247,
+                        units: 5,
+                        ..Target::default()
+                    },
+                    Target {
+                        type_id: 11481,
+                        units: 100,
+                        follows: Some(hub_id),
+                        ..Target::default()
+                    },
+                ],
+                includes: Vec::new(),
+                filters: vec![Filter {
+                    characters: Characters::All,
+                    place: Place::Everywhere,
+                    sources: BTreeSet::from([Source::Assets, Source::Jobs]),
+                }],
+                warn_under: DEFAULT_WARN_UNDER,
+                freight: None,
+                materials_at: Place::Everywhere,
+            })
+            .expect("the stockpile is saved");
+        let mut harness = start(&env);
+        loaded(&mut harness);
+        click(&mut harness, "Amamake builds");
+        click(&mut harness, "Edit");
+        assert!(shown(&harness, "Edit stockpile"));
+        snapshot(&mut harness, "stockpile_edit");
     }
 }

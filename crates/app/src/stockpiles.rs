@@ -4,29 +4,33 @@
 mod build_short;
 mod buy;
 mod contents;
+mod data;
 mod edit;
+mod hub_needs;
 mod import;
 mod list;
 
+pub(crate) use data::{PageData, Snapshot, snapshot};
+
 pub use import::import_file;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use egui::Ui;
 use mop_core::buylist::LinePrice;
 use mop_core::industry::{RecipeBook, TypeId};
 use mop_core::money::Money;
-use mop_core::reserve::{self, ClaimedLine, Claims, ShortMode};
-use mop_core::stock::{CharacterId, LocationId, ResolvedAsset, resolve};
-use mop_core::stockpile::{Held, HubNeeds, Stock, Stockpile, StockpileError};
+use mop_core::reserve::{self, ClaimedLine, ShortMode};
+use mop_core::stock::LocationId;
+use mop_core::stockpile::{HubNeeds, StockpileError};
 use mop_esi::places::FIRST_STRUCTURE_ID;
 use mop_market::book::PriceRule;
 use mop_sde::{Sde, SdeError};
 
 use crate::Shared;
 use crate::build::prices::{Held as PricesHeld, Live, line_price, live};
-use crate::build::state::{push_error, refresh_claims};
+use crate::build::state::push_error;
 use crate::item_panel;
 use crate::session::Session;
 
@@ -52,6 +56,8 @@ pub struct StockpilesPage {
     pub(crate) recipes: Arc<RecipeBook>,
     /// The game data build `recipes` was read from, `None` until it is first read.
     pub(crate) recipes_build: Option<u64>,
+    /// Everything the Contents and list panels show, worked out once and kept.
+    pub(crate) data: PageData,
 }
 
 /// One panel of the Stockpiles page.
@@ -116,6 +122,7 @@ impl StockpilesPage {
 impl StockpilesPage {
     /// Draws the body of one panel of this page.
     pub fn show(&mut self, panel: StockpilesPanel, ui: &mut Ui, cx: &mut Shared) {
+        self.data.ensure(cx);
         match panel {
             StockpilesPanel::Stockpiles => list::show(self, ui, cx),
             StockpilesPanel::Contents => contents::show(self, ui, cx),
@@ -125,7 +132,9 @@ impl StockpilesPage {
 
     /// Draws the page's windows once a frame, after the dock.
     pub fn show_windows(&mut self, ui: &mut Ui, cx: &mut Shared) {
-        self.edit.show(ui, cx);
+        // Hub shortfalls are not wired into the editor yet, so every followed target shows a dash.
+        let needs = BTreeMap::new();
+        self.edit.show(ui, cx, &needs);
         self.import.show(ui, cx);
     }
 }
@@ -133,166 +142,6 @@ impl StockpilesPage {
 /// Draws the body of one panel of this page.
 pub fn show(page: &mut StockpilesPage, panel: StockpilesPanel, ui: &mut Ui, cx: &mut Shared) {
     page.show(panel, ui, cx);
-}
-
-/// Everything the panels read, taken from the session and the store once a frame. The claims are
-/// brought up to date first, so every reader of `claims` sees the live reservations.
-pub(crate) struct Snapshot {
-    pub(crate) all: BTreeMap<i64, Stockpile>,
-    pub(crate) ordered: Vec<Stockpile>,
-    pub(crate) plan_names: BTreeMap<i64, String>,
-    pub(crate) assets: Vec<ResolvedAsset>,
-    pub(crate) sell_orders: Vec<Held>,
-    pub(crate) buy_orders: Vec<Held>,
-    pub(crate) jobs: Vec<Held>,
-    pub(crate) claims: Claims,
-    pub(crate) modes: BTreeMap<i64, ShortMode>,
-    pub(crate) price_rule: PriceRule,
-    pub(crate) now: i64,
-}
-
-impl Snapshot {
-    pub(crate) fn stock(&self) -> Stock<'_> {
-        Stock {
-            assets: &self.assets,
-            sell_orders: &self.sell_orders,
-            buy_orders: &self.buy_orders,
-            jobs: &self.jobs,
-        }
-    }
-
-    pub(crate) fn mode(&self, id: i64) -> ShortMode {
-        self.modes.get(&id).copied().unwrap_or_default()
-    }
-}
-
-/// The plan names by id and the running jobs that count as stock, reading each plan's products.
-/// A failed read is reported and leaves that part empty.
-fn plans_and_jobs(cx: &mut Shared) -> (BTreeMap<i64, String>, Vec<Held>) {
-    let plans = match cx.store.plans() {
-        Ok(plans) => plans,
-        Err(error) => {
-            push_error(
-                &mut cx.notices,
-                format!("Could not read the plans: {error}"),
-            );
-            Vec::new()
-        }
-    };
-    let names = plans
-        .iter()
-        .map(|plan| (plan.id, plan.name.clone()))
-        .collect();
-    let mut products: BTreeMap<i64, BTreeSet<TypeId>> = BTreeMap::new();
-    for plan in &plans {
-        match cx.store.plan_products(plan.id) {
-            Ok(list) => {
-                products.insert(
-                    plan.id,
-                    list.into_iter().map(|product| product.type_id).collect(),
-                );
-            }
-            Err(error) => push_error(
-                &mut cx.notices,
-                format!("Could not read the products of plan {}: {error}", plan.name),
-            ),
-        }
-    }
-    let jobs = match cx.store.job_assignments() {
-        Ok(assignments) => reserve::counted_jobs(&cx.claims.running, &assignments, &products),
-        Err(error) => {
-            push_error(
-                &mut cx.notices,
-                format!("Could not read the job assignments: {error}"),
-            );
-            Vec::new()
-        }
-    };
-    (names, jobs)
-}
-
-/// Reads the session's stock, the store's stockpiles and the live claims. A store that cannot be
-/// read leaves that part empty and reports it once.
-pub(crate) fn snapshot(cx: &mut Shared) -> Snapshot {
-    refresh_claims(cx);
-    let now = (cx.clock)();
-    let assets = resolve(&cx.session.stock_characters()).assets;
-    let mut sell_orders = Vec::new();
-    let mut buy_orders = Vec::new();
-    for character in cx.session.characters() {
-        let Some(data) = cx.session.character_data(character.id) else {
-            continue;
-        };
-        let Some(orders) = data.orders.as_ref() else {
-            continue;
-        };
-        let Ok(character_id) = CharacterId::try_from(character.id) else {
-            continue;
-        };
-        for order in &orders.data {
-            let held = Held {
-                character_id,
-                type_id: order.type_id,
-                place: order.location_id,
-                units: order.volume_remain,
-            };
-            if order.is_buy {
-                buy_orders.push(held);
-            } else {
-                sell_orders.push(held);
-            }
-        }
-    }
-    let (plan_names, jobs) = plans_and_jobs(cx);
-    let ordered = match cx.store.stockpiles() {
-        Ok(list) => list,
-        Err(error) => {
-            push_error(
-                &mut cx.notices,
-                format!("Could not read the stockpiles: {error}"),
-            );
-            Vec::new()
-        }
-    };
-    let mut modes = BTreeMap::new();
-    for stockpile in &ordered {
-        match cx.store.short_mode(stockpile.id) {
-            Ok(mode) => {
-                modes.insert(stockpile.id, mode);
-            }
-            Err(error) => push_error(
-                &mut cx.notices,
-                format!("Could not read the short mode: {error}"),
-            ),
-        }
-    }
-    let price_rule = match cx.store.settings() {
-        Ok(settings) => settings.default_price_rule,
-        Err(error) => {
-            push_error(
-                &mut cx.notices,
-                format!("Could not read the settings: {error}"),
-            );
-            PriceRule::SellFivePercent
-        }
-    };
-    let all = ordered
-        .iter()
-        .map(|stockpile| (stockpile.id, stockpile.clone()))
-        .collect();
-    Snapshot {
-        all,
-        ordered,
-        plan_names,
-        assets,
-        sell_orders,
-        buy_orders,
-        jobs,
-        claims: cx.claims.claims.clone(),
-        modes,
-        price_rule,
-        now,
-    }
 }
 
 /// One stockpile's lines with the claims of the plans.

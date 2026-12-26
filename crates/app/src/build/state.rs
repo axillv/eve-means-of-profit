@@ -787,7 +787,7 @@ fn counted_stock(
 
 /// The plan engine's input: the record's product list, quantity and built types, a modifier for
 /// each built type, and the stock it counts.
-fn plan_input(
+pub(crate) fn plan_input(
     record: &PlanRecord,
     sde: &Sde,
     recipes: &RecipeBook,

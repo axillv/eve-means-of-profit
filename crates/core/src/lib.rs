@@ -14,6 +14,7 @@ pub mod job_cost;
 pub mod job_time;
 pub mod make_or_buy;
 pub mod market_flags;
+pub mod materials;
 pub mod money;
 pub mod net_worth;
 pub mod paste;
