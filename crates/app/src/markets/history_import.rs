@@ -204,6 +204,18 @@ pub fn running(ctx: &Context) -> bool {
     lock(&handle(ctx).inner).running
 }
 
+/// Asks the import to plan and start at once by clearing the second between planning passes and
+/// the hour after a run. A wait EVE Ref asked for after a rate limit stays.
+pub fn request(ctx: &Context) {
+    let held = handle(ctx);
+    {
+        let mut inner = lock(&held.inner);
+        inner.last_planned = None;
+        inner.last_ended = None;
+    }
+    ctx.request_repaint();
+}
+
 /// Takes in the answers of finished days, then plans and starts or continues a run.
 pub fn tick(cx: &mut Shared, ctx: &Context) {
     let held = handle(ctx);
@@ -584,6 +596,13 @@ fn regions_of(cx: &mut Shared, all_regions: bool) -> Result<ComputedRegions, Str
         };
         if !regions.contains(&system.region_id) {
             regions.push(system.region_id);
+        }
+    }
+    let extra = market_data::extra_regions(&mut cx.store)
+        .map_err(|error| format!("Could not read the extra regions: {error}"))?;
+    for region in extra {
+        if !regions.contains(&region) {
+            regions.push(region);
         }
     }
     regions.sort_unstable();
@@ -1674,5 +1693,22 @@ mod tests {
             Some(IDLE_GAP_SECS)
         );
         assert_eq!(wake_after(true, false, false, NOW, NOW), Some(60));
+    }
+
+    #[test]
+    fn a_request_clears_the_plan_and_hour_waits_but_not_a_rate_limit_wait() {
+        let ctx = Context::default();
+        let held = handle(&ctx);
+        {
+            let mut inner = lock(&held.inner);
+            inner.last_planned = Some(NOW);
+            inner.last_ended = Some(NOW);
+            inner.next_at = NOW + 120;
+        }
+        request(&ctx);
+        let inner = lock(&held.inner);
+        assert_eq!(inner.last_planned, None, "the planning wait is cleared");
+        assert_eq!(inner.last_ended, None, "the hour wait is cleared");
+        assert_eq!(inner.next_at, NOW + 120, "EVE Ref's rate-limit wait stays");
     }
 }

@@ -11,7 +11,7 @@ mod tests {
     use std::ops::ControlFlow;
     use std::path::{Path, PathBuf};
 
-    use egui::accesskit::Role;
+    use egui::accesskit::Toggled;
     use egui::vec2;
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
@@ -36,11 +36,10 @@ mod tests {
         "Mechanical Engineering",
         "Minmatar Starship Engineering",
     ];
-    const ENCRYPTION: [&str; 3] = [
-        "Amarr Encryption Methods",
-        "Gallente Encryption Methods",
-        "Minmatar Encryption Methods",
-    ];
+    /// The encryption rows drop the words Encryption Methods from the skill names.
+    const ENCRYPTION: [&str; 3] = ["Amarr", "Gallente", "Minmatar"];
+    const LEVELS: [&str; 6] = ["0", "1", "2", "3", "4", "5"];
+    const ATTEMPTS: [&str; 5] = ["Average", "80%", "90%", "95%", "99%"];
 
     /// The network is never used: the game data is installed and checked the same day.
     struct NoNetwork;
@@ -78,10 +77,10 @@ mod tests {
             Self::at(&root, Some(dir))
         }
 
-        /// A folder with a path that does not change between runs, for the picture: the page shows
+        /// A folder with a path that does not change between runs, for a picture: the page shows
         /// the data folder, and a temp name would make the picture differ every time.
-        fn fixed() -> Self {
-            let root = std::env::temp_dir().join("eve-means-of-profit-invention-snapshots");
+        fn fixed(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("eve-means-of-profit-{name}-snapshots"));
             drop(fs::remove_dir_all(&root));
             Self::at(&root, None)
         }
@@ -135,7 +134,7 @@ mod tests {
             .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
         harness.run_steps(2);
         click(&mut harness, Page::Setup.label());
-        assert!(shown(&harness, "PRICES"), "the section list shows");
+        assert!(shown(&harness, "Prices"), "the section list shows");
         harness
     }
 
@@ -148,10 +147,33 @@ mod tests {
         click_nth(harness, label, 0);
     }
 
-    /// Opens a Setup section by clicking its entry in the list.
+    /// Opens a Setup section by clicking its entry in the list. The entry sits right of the rail,
+    /// which has a page with the same name as one section.
     fn open_section(harness: &mut Harness<'_, App>, section: &str) {
-        click(harness, section);
+        {
+            let entry = harness
+                .query_all_by_label(section)
+                .find(|node| node.rect().center().x > 180.0)
+                .unwrap_or_else(|| panic!("no Setup section entry labelled {section}"));
+            entry.scroll_to_me();
+        }
         harness.run_steps(2);
+        {
+            let entry = harness
+                .query_all_by_label(section)
+                .find(|node| node.rect().center().x > 180.0)
+                .unwrap_or_else(|| panic!("no Setup section entry labelled {section}"));
+            entry.hover();
+        }
+        harness.run_steps(2);
+        {
+            let entry = harness
+                .query_all_by_label(section)
+                .find(|node| node.rect().center().x > 180.0)
+                .unwrap_or_else(|| panic!("no Setup section entry labelled {section}"));
+            entry.click();
+        }
+        harness.run_steps(3);
     }
 
     /// Scrolls the `index`th node with this label into view, then clicks it. The Setup panels scroll,
@@ -188,105 +210,76 @@ mod tests {
         harness.run_steps(2);
     }
 
-    /// Clicks the `index`th combo box that shows `value`, counting from the top of the page. A combo
-    /// box has no label of its own, only the value it shows.
-    fn click_combo(harness: &mut Harness<'_, App>, value: &str, index: usize) {
-        let mut seen = 0;
-        let found = reveal_combo_in(&harness.root(), value, index, &mut seen);
-        assert!(found, "no combo box shows {value} number {index}");
+    /// Clicks `level` in the skill row labelled `skill`. Two cards can share a row height, so the
+    /// choice is matched to the row by sitting right of the skill name on the same line.
+    fn click_level(harness: &mut Harness<'_, App>, skill: &str, level: &str) {
+        {
+            let anchor = harness
+                .query_all_by_label(skill)
+                .next()
+                .unwrap_or_else(|| panic!("no skill row labelled {skill}"));
+            anchor.scroll_to_me();
+        }
         harness.run_steps(2);
-        // A drop-down that was just closed by a pick is still open for a frame: move onto this one
-        // and let that frame pass before the press, or the press only closes the old list.
-        let mut seen = 0;
-        hover_combo_in(&harness.root(), value, index, &mut seen);
-        harness.run_steps(2);
-        let mut seen = 0;
-        click_combo_in(&harness.root(), value, index, &mut seen);
+        let at = {
+            let anchor = harness
+                .query_all_by_label(skill)
+                .next()
+                .unwrap_or_else(|| panic!("no skill row labelled {skill}"));
+            let row = anchor.rect().center().y;
+            let right = anchor.rect().right();
+            harness
+                .query_all_by_label(level)
+                .filter(|node| {
+                    let rect = node.rect();
+                    (rect.center().y - row).abs() <= 3.0 && rect.center().x > right
+                })
+                .min_by(|a, b| {
+                    a.rect()
+                        .center()
+                        .x
+                        .partial_cmp(&b.rect().center().x)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .unwrap_or_else(|| panic!("no level {level} on the row of {skill}"))
+                .rect()
+                .center()
+        };
+        harness.hover_at(at);
+        harness.run_steps(1);
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.run_steps(1);
+        }
         harness.run_steps(3);
     }
 
-    fn hover_combo_in(
-        node: &egui_kittest::Node<'_>,
-        value: &str,
-        index: usize,
-        seen: &mut usize,
-    ) -> bool {
-        let accesskit = node.accesskit_node();
-        if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-            if *seen == index {
-                node.hover();
-                return true;
+    /// The marked choice on the row of the first node labelled `anchor`, when it is one of
+    /// `labels`. Two cards can share a row height, so the choice must sit right of the name and
+    /// the nearest one right of it wins.
+    fn marked_on_row(harness: &Harness<'_, App>, anchor: &str, labels: &[&str]) -> Option<String> {
+        let anchor = harness.query_all_by_label(anchor).next()?;
+        let row = anchor.rect().center().y;
+        let right = anchor.rect().right();
+        let mut best: Option<(f32, &str)> = None;
+        for label in labels {
+            for node in harness.query_all_by_label(label) {
+                let rect = node.rect();
+                if (rect.center().y - row).abs() <= 3.0
+                    && rect.center().x > right
+                    && node.accesskit_node().toggled() == Some(Toggled::True)
+                    && best.is_none_or(|(x, _)| rect.center().x < x)
+                {
+                    best = Some((rect.center().x, label));
+                }
             }
-            *seen += 1;
         }
-        node.children()
-            .any(|child| hover_combo_in(&child, value, index, seen))
-    }
-
-    fn reveal_combo_in(
-        node: &egui_kittest::Node<'_>,
-        value: &str,
-        index: usize,
-        seen: &mut usize,
-    ) -> bool {
-        let accesskit = node.accesskit_node();
-        if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-            if *seen == index {
-                node.scroll_to_me();
-                return true;
-            }
-            *seen += 1;
-        }
-        node.children()
-            .any(|child| reveal_combo_in(&child, value, index, seen))
-    }
-
-    fn click_combo_in(
-        node: &egui_kittest::Node<'_>,
-        value: &str,
-        index: usize,
-        seen: &mut usize,
-    ) -> bool {
-        let accesskit = node.accesskit_node();
-        if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-            if *seen == index {
-                node.click();
-                return true;
-            }
-            *seen += 1;
-        }
-        node.children()
-            .any(|child| click_combo_in(&child, value, index, seen))
-    }
-
-    /// How many combo boxes show `value`.
-    fn combo_count(harness: &Harness<'_, App>, value: &str) -> usize {
-        count_combos_in(&harness.root(), value)
-    }
-
-    fn count_combos_in(node: &egui_kittest::Node<'_>, value: &str) -> usize {
-        let mut count = usize::from(
-            node.accesskit_node().role() == Role::ComboBox
-                && node.accesskit_node().value().as_deref() == Some(value),
-        );
-        for child in node.children() {
-            count += count_combos_in(&child, value);
-        }
-        count
-    }
-
-    /// The value of the combo box on the row of the first node labelled `anchor`.
-    fn row_value(harness: &Harness<'_, App>, anchor: &str) -> Option<String> {
-        let y = harness.query_all_by_label(anchor).next()?.rect().center().y;
-        combo_on_row(&harness.root(), y)
-    }
-
-    fn combo_on_row(node: &egui_kittest::Node<'_>, y: f32) -> Option<String> {
-        let accesskit = node.accesskit_node();
-        if accesskit.role() == Role::ComboBox && (node.rect().center().y - y).abs() <= 3.0 {
-            return accesskit.value();
-        }
-        node.children().find_map(|child| combo_on_row(&child, y))
+        best.map(|(_, label)| label.to_owned())
     }
 
     #[test]
@@ -295,22 +288,31 @@ mod tests {
         let mut harness = start(&folders);
         open_section(&mut harness, "Invention skills");
 
-        assert!(shown(&harness, "Attempts to buy"), "the rule is named");
+        assert!(shown(&harness, "Attempts"), "the rule is named");
         assert_eq!(
-            combo_count(&harness, "Expected (average)"),
-            1,
-            "the attempts rule starts at expected"
+            marked_on_row(&harness, "Attempts", &ATTEMPTS).as_deref(),
+            Some("Average"),
+            "the attempts rule starts at average"
         );
         for skill in SCIENCE {
             assert!(shown(&harness, skill), "the science row {skill} shows");
+            assert_eq!(
+                marked_on_row(&harness, skill, &LEVELS).as_deref(),
+                Some("0"),
+                "the science row {skill} starts at 0"
+            );
         }
         for skill in ENCRYPTION {
             assert!(shown(&harness, skill), "the encryption row {skill} shows");
+            assert_eq!(
+                marked_on_row(&harness, skill, &LEVELS).as_deref(),
+                Some("0"),
+                "the encryption row {skill} starts at 0"
+            );
         }
-        assert_eq!(
-            combo_count(&harness, "assumed 0"),
-            SCIENCE.len() + ENCRYPTION.len(),
-            "every skill starts unset"
+        assert!(
+            !shown(&harness, "Amarr Encryption Methods"),
+            "encryption rows drop the words Encryption Methods"
         );
     }
 
@@ -320,13 +322,10 @@ mod tests {
         let mut harness = start(&folders);
         open_section(&mut harness, "Invention skills");
 
-        click_combo(&mut harness, "assumed 0", 0);
-        click_nth(&mut harness, "4", 0);
-        // Gallente is the fifth skill from the top once Electronic Engineering is set.
-        click_combo(&mut harness, "assumed 0", 4);
-        click_nth(&mut harness, "0", 0);
-        click_combo(&mut harness, "Expected (average)", 0);
-        click_nth(&mut harness, "95% sure", 0);
+        click_level(&mut harness, "Electronic Engineering", "4");
+        click_level(&mut harness, "Gallente", "3");
+        click_level(&mut harness, "Gallente", "0");
+        crate::ui::click_on_row(&mut harness, "Attempts", "90%");
 
         assert_eq!(
             folders.store().invention_skills().unwrap(),
@@ -334,46 +333,90 @@ mod tests {
         );
         assert_eq!(
             folders.store().attempt_rule().unwrap(),
-            AttemptRule::Confidence(Rate::from_ppm(950_000))
+            AttemptRule::Confidence(Rate::from_ppm(900_000))
         );
 
         let mut restarted = start(&folders);
         open_section(&mut restarted, "Invention skills");
         assert_eq!(
-            row_value(&restarted, "Electronic Engineering").as_deref(),
+            marked_on_row(&restarted, "Electronic Engineering", &LEVELS).as_deref(),
             Some("4")
         );
         assert_eq!(
-            row_value(&restarted, "Gallente Encryption Methods").as_deref(),
+            marked_on_row(&restarted, "Gallente", &LEVELS).as_deref(),
             Some("0")
         );
-        assert_eq!(combo_count(&restarted, "95% sure"), 1);
+        assert_eq!(
+            marked_on_row(&restarted, "Attempts", &ATTEMPTS).as_deref(),
+            Some("90%")
+        );
 
-        click_combo(&mut restarted, "4", 0);
-        click_nth(&mut restarted, "assumed 0", 0);
+        click_level(&mut restarted, "Electronic Engineering", "0");
         assert_eq!(
             folders.store().invention_skills().unwrap(),
-            BTreeMap::from([(GALLENTE_ENCRYPTION, 0)]),
-            "clearing a level removes it"
+            BTreeMap::from([(ELECTRONIC_ENGINEERING, 0), (GALLENTE_ENCRYPTION, 0)]),
+            "changing the level to 0 saves it"
+        );
+    }
+
+    #[test]
+    fn the_eighty_percent_attempts_rule_saves_and_reads_back() {
+        let folders = Folders::new();
+        let mut harness = start(&folders);
+        open_section(&mut harness, "Invention skills");
+
+        crate::ui::click_on_row(&mut harness, "Attempts", "80%");
+        assert_eq!(
+            folders.store().attempt_rule().unwrap(),
+            AttemptRule::Confidence(Rate::from_ppm(800_000))
+        );
+        assert_eq!(
+            folders.store().setting("invention.attempts").unwrap(),
+            Some("80".to_owned())
+        );
+
+        let mut restarted = start(&folders);
+        open_section(&mut restarted, "Invention skills");
+        assert_eq!(
+            marked_on_row(&restarted, "Attempts", &ATTEMPTS).as_deref(),
+            Some("80%")
         );
     }
 
     #[test]
     fn the_invention_picture_is_taken_for_the_owner() {
-        let folders = Folders::fixed();
-        let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
+        let folders = Folders::fixed("invention");
+        let mut harness = start_at(&folders, vec2(1280.0, 720.0));
         crate::ui::hide_database_size(&harness);
         open_section(&mut harness, "Invention skills");
-        click_combo(&mut harness, "assumed 0", 0);
-        click_nth(&mut harness, "4", 0);
-        click_combo(&mut harness, "assumed 0", 0);
-        click_nth(&mut harness, "4", 0);
-        // Gallente is the fourth unset skill from the top after two are set.
-        click_combo(&mut harness, "assumed 0", 3);
-        click_nth(&mut harness, "4", 0);
-        click_combo(&mut harness, "Expected (average)", 0);
-        click_nth(&mut harness, "90% sure", 0);
+        for (skill, level) in [
+            ("Electronic Engineering", "4"),
+            ("Graviton Physics", "4"),
+            ("Mechanical Engineering", "3"),
+            ("Minmatar Starship Engineering", "4"),
+            ("Amarr", "3"),
+            ("Gallente", "4"),
+            ("Minmatar", "4"),
+        ] {
+            click_level(&mut harness, skill, level);
+        }
+        crate::ui::click_on_row(&mut harness, "Attempts", "90%");
+        harness.remove_cursor();
         harness.run_steps(2);
-        crate::ui::picture(&mut harness, "setup-invention");
+        crate::ui::picture(&mut harness, "settings-invention");
+    }
+
+    #[test]
+    fn the_markets_picture_is_taken_for_the_owner() {
+        let folders = Folders::fixed("markets");
+        let mut harness = start_at(&folders, vec2(1280.0, 720.0));
+        crate::ui::hide_database_size(&harness);
+        open_section(&mut harness, "Markets");
+        assert!(shown(&harness, "Cargo presets"), "the cargo card shows");
+        assert!(shown(&harness, "Budget presets"), "the budget card shows");
+        assert!(shown(&harness, "Flag limits"), "the limits card shows");
+        harness.remove_cursor();
+        harness.run_steps(2);
+        crate::ui::picture(&mut harness, "settings-markets");
     }
 }

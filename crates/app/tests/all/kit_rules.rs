@@ -88,11 +88,6 @@ const ALLOWED: &[(&str, usize)] = &[
     ("net_worth/plot.rs", 2),
     ("net_worth/today.rs", 1),
     ("rail.rs", 1),
-    ("settings_window.rs", 6),
-    ("setup.rs", 8),
-    ("setup/history.rs", 1),
-    ("setup/market_data.rs", 20),
-    ("setup/value_prices.rs", 2),
     ("stockpiles/edit.rs", 5),
     ("table.rs", 5),
 ];

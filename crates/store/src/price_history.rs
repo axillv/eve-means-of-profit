@@ -441,6 +441,19 @@ impl Store {
         })
     }
 
+    /// How many days' readings [`Store::set_retention`] would drop, counted on the days the market
+    /// really holds. Changes nothing.
+    pub fn retention_drops(&self, market: i64, retention: Retention) -> Result<u64> {
+        let retention = checked_retention(retention)?;
+        let Some(today) = newest_day(&self.conn, market)? else {
+            return Ok(0);
+        };
+        let dropped = days_to_drop(&held_days(&self.conn, market)?, today, &retention);
+        u64::try_from(dropped.len())
+            .ok()
+            .ok_or(StoreError::TooLarge)
+    }
+
     /// Turns a market's recording on or off. A market that is off records nothing.
     pub fn set_history_enabled(&mut self, market: i64, enabled: bool) -> Result<()> {
         let changed = self.conn.execute(

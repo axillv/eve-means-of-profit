@@ -20,7 +20,7 @@ use super::place::PlaceSearch;
 use crate::Shared;
 use crate::kit::cards::{FormRows, dialog, dialog_form_card, dialog_form_card_with};
 use crate::kit::controls::{self, FIELD_WIDTH};
-use crate::kit::fmt;
+use crate::kit::fmt::{self, Separators};
 use crate::kit::numbers;
 use crate::kit::{ButtonKind, add_button, add_small_button};
 use crate::setup::freight::{parse_isk, parse_m3, parse_percent};
@@ -63,6 +63,8 @@ struct PlacePopup {
 
 #[derive(Debug)]
 struct Editor {
+    /// The separators the number fields are written with.
+    sep: Separators,
     base: Hub,
     name: String,
     from: Place,
@@ -108,7 +110,7 @@ struct Editor {
 struct PreviewCache {
     rows: Vec<footer::Shown>,
     choice: Option<PreviewChoice>,
-    sep: Option<fmt::Separators>,
+    sep: Option<Separators>,
     totals: Option<footer::Totals>,
 }
 
@@ -150,6 +152,7 @@ impl HubSettings {
         let to_name = cx.session.place_label(hub.to_station, sde);
         let (broker_fee, sales_tax) = fee_labels(cx);
         let mut editor = Editor {
+            sep: Separators::default(),
             name: hub.name.clone(),
             from: Place {
                 id: hub.from_station,
@@ -235,6 +238,9 @@ impl HubSettings {
         if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
             *editor = None;
             return Outcome::None;
+        }
+        if let Some(editor) = editor.as_mut() {
+            use_separators(editor, numbers::style(ui.ctx()).separators);
         }
         let title = if editor.as_ref().is_some_and(|ed| ed.base.id == 0) {
             "New hub"
@@ -1057,6 +1063,24 @@ pub(super) fn open_freight_services(ctx: &egui::Context) {
     crate::empty::request(ctx, crate::rail::Page::Setup);
 }
 
+/// Writes the number fields with the player's separators, which is also how they are read back.
+fn use_separators(ed: &mut Editor, sep: Separators) {
+    let from = std::mem::replace(&mut ed.sep, sep);
+    for text in [
+        &mut ed.buy_fee,
+        &mut ed.sell_fee,
+        &mut ed.max_per_item,
+        &mut ed.own_rate,
+        &mut ed.own_jump,
+        &mut ed.own_contract,
+        &mut ed.own_collateral,
+        &mut ed.own_minimum,
+        &mut ed.own_max_contract,
+    ] {
+        *text = fmt::restyle(text, from, sep);
+    }
+}
+
 fn parse_fee(text: &str) -> Result<Option<Rate>, String> {
     if text.is_empty() {
         return Ok(None);
@@ -1068,13 +1092,14 @@ fn parse_fee(text: &str) -> Result<Option<Rate>, String> {
 }
 
 fn parse_own_rates(editor: &Editor) -> Result<RateCard, String> {
+    let typed = |text: &str| fmt::typed(text.trim(), editor.sep);
     Ok(RateCard {
-        per_m3: parse_isk("Rate", editor.own_rate.trim())?,
-        per_jump: parse_isk("Jump rate", editor.own_jump.trim())?,
-        per_contract: parse_isk("Contract rate", editor.own_contract.trim())?,
-        collateral: parse_percent("Collateral", editor.own_collateral.trim())?,
-        minimum: parse_isk("Minimum", editor.own_minimum.trim())?,
-        max_m3: parse_m3("Max contract", editor.own_max_contract.trim())?,
+        per_m3: parse_isk("Rate", &typed(&editor.own_rate))?,
+        per_jump: parse_isk("Jump rate", &typed(&editor.own_jump))?,
+        per_contract: parse_isk("Contract rate", &typed(&editor.own_contract))?,
+        collateral: parse_percent("Collateral", &typed(&editor.own_collateral))?,
+        minimum: parse_isk("Minimum", &typed(&editor.own_minimum))?,
+        max_m3: parse_m3("Max contract", &typed(&editor.own_max_contract))?,
         max_collateral: editor.base.own_rates.max_collateral,
     })
 }
@@ -1236,12 +1261,12 @@ fn build(editor: &Editor) -> Result<(Hub, BTreeSet<CharacterId>), String> {
         }
     };
     let buy_fee = if editor.from.id >= FIRST_STRUCTURE_ID {
-        parse_fee(editor.buy_fee.trim())?
+        parse_fee(&fmt::typed(editor.buy_fee.trim(), editor.sep))?
     } else {
         editor.base.buy_structure_fee
     };
     let sell_fee = if editor.to.id >= FIRST_STRUCTURE_ID {
-        parse_fee(editor.sell_fee.trim())?
+        parse_fee(&fmt::typed(editor.sell_fee.trim(), editor.sep))?
     } else {
         editor.base.sell_structure_fee
     };
@@ -1250,7 +1275,7 @@ fn build(editor: &Editor) -> Result<(Hub, BTreeSet<CharacterId>), String> {
         Ok(days) if days >= 1 => days,
         _ => return Err("Stock days must be at least 1.".to_owned()),
     };
-    let max_per_item = match Money::parse_isk(editor.max_per_item.trim()) {
+    let max_per_item = match Money::parse_isk(&fmt::typed(editor.max_per_item.trim(), editor.sep)) {
         Ok(amount) if amount.ten_thousandths() > 0 => amount,
         _ => return Err("Max per item must be more than 0 ISK.".to_owned()),
     };
@@ -1404,6 +1429,7 @@ fn delete_clicked(editor: &mut Option<Editor>, cx: &mut Shared) -> Outcome {
 
 #[cfg(test)]
 mod tests {
+    use super::{Separators, parse_own_rates, use_separators};
     use std::cell::Cell;
     use std::collections::BTreeSet;
     use std::io::Write;
@@ -1885,6 +1911,25 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn a_typed_rate_is_read_with_the_players_separators() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        let mut ed = valid_editor(&mut shared);
+        ed.own_minimum = "5,000,000".to_owned();
+        use_separators(&mut ed, Separators::DotComma);
+        assert_eq!(ed.own_minimum, "5.000.000");
+        ed.own_rate = "5.000".to_owned();
+        ed.own_jump = "1,5".to_owned();
+        let card = parse_own_rates(&ed).expect("the rates read");
+        assert_eq!(
+            card.minimum,
+            Some(Money::from_ten_thousandths(50_000_000_000))
+        );
+        assert_eq!(card.per_m3, Some(Money::from_ten_thousandths(50_000_000)));
+        assert_eq!(card.per_jump, Some(Money::from_ten_thousandths(15_000)));
     }
 
     #[test]

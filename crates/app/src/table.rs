@@ -16,7 +16,7 @@ use mop_store::Density;
 
 use crate::Shared;
 use crate::status::Notice;
-use crate::theme::Style;
+use crate::theme::{Style, height as theme_height, space};
 use model::{
     Cell, Column, ColumnKind, Direction, Row, cell_values, changed_cells, frozen_order, moved_rows,
     row_height, sort_order, span, to_tsv, visible,
@@ -356,6 +356,12 @@ const MARK_GAP: f32 = 4.0;
 /// The room left at each side of a cell's text, so a number does not touch the next column's text.
 const CELL_PAD: f32 = 8.0;
 
+/// The least height a table outside a card keeps for its rows, in points: egui's own default.
+const SCROLL_MIN: f32 = 64.0;
+
+/// The width of the bar on the selected row of a table in a card.
+const SELECTED_BAR: f32 = 3.0;
+
 /// The header row's height, the same at every density.
 const HEADER_HEIGHT: f32 = 28.0;
 /// The width of the `+N columns` cell that says how many columns are hidden.
@@ -648,9 +654,14 @@ struct Look<'a> {
     changed: &'a BTreeSet<(u64, usize)>,
     icons: Option<Icon<'a>>,
     no_arrows: bool,
+    card: bool,
 }
 
 /// A table of `rows` under `columns`. Pass the same `id` every frame: the sort and the folds are kept under it.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is one builder option of the table, set on its own"
+)]
 pub struct Table<'a> {
     id: Id,
     panel: Id,
@@ -664,6 +675,7 @@ pub struct Table<'a> {
     start_sort: Option<(usize, Direction)>,
     expanded: bool,
     level: Option<Level>,
+    card: bool,
 }
 
 impl<'a> Table<'a> {
@@ -675,6 +687,7 @@ impl<'a> Table<'a> {
             selected: None,
             fit_rows: None,
             icons: None,
+            card: false,
             no_arrows: false,
             fill: false,
             start_folded: BTreeSet::new(),
@@ -728,6 +741,16 @@ impl<'a> Table<'a> {
     /// the cell's left edge. The Markets routes table uses it; other tables keep their arrows.
     pub fn no_arrows(mut self) -> Self {
         self.no_arrows = true;
+        self
+    }
+
+    /// Draws the table as the body of a card, edge to edge: its text keeps the card's side padding,
+    /// the rows take the card's own fill, the header is a card's and the selected row has a bar on
+    /// its left edge.
+    pub fn in_card(mut self) -> Self {
+        self.card = true;
+        self.no_arrows = true;
+        self.fill = true;
         self
     }
 
@@ -843,10 +866,16 @@ impl<'a> Table<'a> {
         let height = row_height(density);
         let mut response = TableResponse::default();
 
+        let (header_height, edge) = if self.card {
+            (theme_height::COLUMN_HEADER, space::L - CELL_PAD)
+        } else {
+            (HEADER_HEIGHT, 0.0)
+        };
         let filled;
         let (columns, width, more) = if self.fill {
             let mut columns = self.columns.to_vec();
-            let min_total: f32 = columns.iter().map(|column| column.width).sum();
+            let min_total: f32 =
+                columns.iter().map(|column| column.width).sum::<f32>() + 2.0 * edge;
             if let Some(first) = columns.first_mut() {
                 first.width += (panel_width - min_total).max(0.0);
             }
@@ -861,8 +890,9 @@ impl<'a> Table<'a> {
         drop_hidden_sort(&mut state, level, columns.len());
         let sort_before = state.sort;
 
-        let (header, _) = ui.allocate_exact_size(vec2(width, HEADER_HEIGHT), Sense::hover());
-        let click = draw_header(ui, self.id, columns, more, header, style, &mut state.sort);
+        let (header, _) = ui.allocate_exact_size(vec2(width, header_height), Sense::hover());
+        let titles = header.shrink2(vec2(edge, 0.0));
+        let click = draw_header(ui, self.id, columns, more, titles, style, &mut state.sort);
         let save_sort = apply_header_click(&mut state, click, level, self.id, ui);
         remember_clicked_sort(&mut state, click, columns);
         // The hairline under the header takes its own point, so no data row loses one.
@@ -903,10 +933,11 @@ impl<'a> Table<'a> {
             changed: &state.changed,
             icons: self.icons,
             no_arrows: self.no_arrows,
+            card: self.card,
         };
         // The footer is drawn below the scroll area, so the rows leave room for it.
         let footer_height = if footer.is_some() { height } else { 0.0 };
-        let mut body = (panel_height - footer_height - HEADER_HEIGHT - 1.0).max(0.0);
+        let mut body = (panel_height - footer_height - header_height - 1.0).max(0.0);
         if let Some(fit) = self.fit_rows {
             // A table with no rows keeps one row of room, so it does not vanish.
             let wanted = state.shown.len().clamp(1, fit.max(1));
@@ -917,6 +948,8 @@ impl<'a> Table<'a> {
         ScrollArea::vertical()
             .id_salt(self.id)
             .auto_shrink([false, false])
+            // A card ends right under its rows, so one row leaves no empty strip.
+            .min_scrolled_height(if self.card { 0.0 } else { SCROLL_MIN })
             .max_height(body)
             .show_viewport(ui, |ui, viewport| {
                 let view = span(viewport.min.y, viewport.height(), height, state.shown.len());
@@ -1286,11 +1319,22 @@ fn draw_row(
     let row = rows.get(index)?;
     let hit_row = ui.interact(rect, look.id.with(("row", row.key)), Sense::click());
     let selected = look.selected == Some(row.key);
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius::ZERO,
-        look.style.row_fill(false, hit_row.hovered(), selected),
-    );
+    let fill = if look.card && !selected && !hit_row.hovered() {
+        look.style.panel
+    } else {
+        look.style.row_fill(false, hit_row.hovered(), selected)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
+    let (edge, first_gap) = if look.card {
+        (space::L - CELL_PAD, 0.0)
+    } else {
+        (0.0, ARROW_GAP)
+    };
+    if look.card && selected {
+        let bar = Rect::from_min_size(rect.min, vec2(SELECTED_BAR, rect.height()));
+        ui.painter()
+            .rect_filled(bar, CornerRadius::ZERO, look.style.accent);
+    }
 
     // The cell padding comes first, then the indent of this row's depth and its arrow.
     // Depths past 65,535 levels are indented as 65,535: no tree is that deep, and the list still draws.
@@ -1299,7 +1343,7 @@ fn draw_row(
     for (position, (column, cell)) in look
         .columns
         .iter()
-        .zip(cell_rects(look.columns, rect))
+        .zip(cell_rects(look.columns, rect.shrink2(vec2(edge, 0.0))))
         .enumerate()
     {
         if look.changed.contains(&(row.key, position)) {
@@ -1331,7 +1375,7 @@ fn draw_row(
         // The first column's padding is before its indent and arrow; the others take it here.
         let text_rect = if position == 0 {
             Rect::from_min_max(
-                pos2(content.min.x + ARROW_GAP, content.min.y),
+                pos2(content.min.x + first_gap, content.min.y),
                 pos2(cell.max.x - CELL_PAD, content.max.y),
             )
         } else {
