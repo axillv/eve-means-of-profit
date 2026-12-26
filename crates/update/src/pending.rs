@@ -1,7 +1,7 @@
 //! The note an install leaves behind, and what the next start makes of it.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use crate::{UpdateError, Version};
@@ -16,6 +16,8 @@ pub enum Stage {
     Installed,
     /// The new version has started and is expected to get its window up.
     Starting,
+    /// The new version failed and going back to the old one has begun.
+    GoingBack,
     /// The updated version failed and the old one has been put back.
     RolledBack,
 }
@@ -39,6 +41,8 @@ pub enum StartStep {
     FirstStart,
     /// The new version never got its window up, so put the kept one back.
     RollBack,
+    /// The old version is back in place and this start is a left-over one of the failed version.
+    StartOld,
     /// The old version is running again after a failed update.
     CameBack { failed: Version, back_on: Version },
     /// The note belongs to another copy or is too old to act on.
@@ -50,6 +54,7 @@ impl Stage {
         match self {
             Stage::Installed => "installed",
             Stage::Starting => "starting",
+            Stage::GoingBack => "going-back",
             Stage::RolledBack => "rolled-back",
         }
     }
@@ -101,7 +106,12 @@ pub fn write(dir: &Path, pending: &Pending) -> Result<(), UpdateError> {
     fs::create_dir_all(dir).map_err(|error| io_error(dir, &error))?;
     let path = dir.join(PENDING_FILE);
     let temporary = dir.join(format!("{PENDING_FILE}.tmp"));
-    fs::write(&temporary, text).map_err(|error| io_error(&temporary, &error))?;
+    let mut file = fs::File::create(&temporary).map_err(|error| io_error(&temporary, &error))?;
+    file.write_all(text.as_bytes())
+        .map_err(|error| io_error(&temporary, &error))?;
+    file.sync_all()
+        .map_err(|error| io_error(&temporary, &error))?;
+    drop(file);
     fs::rename(&temporary, &path).map_err(|error| io_error(&path, &error))?;
     Ok(())
 }
@@ -125,11 +135,17 @@ pub fn start_step(pending: Option<&Pending>, running: Version) -> StartStep {
     if pending.to == running {
         match pending.stage {
             Stage::Installed => return StartStep::FirstStart,
-            Stage::Starting => return StartStep::RollBack,
-            Stage::RolledBack => {}
+            Stage::Starting | Stage::GoingBack => return StartStep::RollBack,
+            Stage::RolledBack => {
+                return if pending.restart {
+                    StartStep::Stale
+                } else {
+                    StartStep::StartOld
+                };
+            }
         }
     }
-    if pending.from == running && pending.stage == Stage::RolledBack {
+    if pending.from == running && matches!(pending.stage, Stage::RolledBack | Stage::GoingBack) {
         return StartStep::CameBack {
             failed: pending.to,
             back_on: pending.from,
@@ -171,7 +187,7 @@ fn program(line: Option<&[u8]>) -> Result<PathBuf, UpdateError> {
         .strip_prefix(b"program ")
         .ok_or(UpdateError::BadPending(3))?;
     let Ok(text) = std::str::from_utf8(rest) else {
-        return Err(UpdateError::Io("program path is not text".to_owned()));
+        return Err(UpdateError::BadPending(3));
     };
     if text.is_empty() {
         return Err(UpdateError::BadPending(3));
@@ -184,6 +200,7 @@ fn stage(line: Option<&[u8]>) -> Result<Stage, UpdateError> {
     match text {
         "installed" => Ok(Stage::Installed),
         "starting" => Ok(Stage::Starting),
+        "going-back" => Ok(Stage::GoingBack),
         "rolled-back" => Ok(Stage::RolledBack),
         _ => Err(UpdateError::BadPending(4)),
     }
@@ -261,18 +278,45 @@ mod tests {
         assert_eq!(start_step(Some(&installed), running), StartStep::FirstStart);
         let starting = note(Stage::Starting);
         assert_eq!(start_step(Some(&starting), running), StartStep::RollBack);
-        let rolled_back = note(Stage::RolledBack);
+        let going_back = note(Stage::GoingBack);
+        assert_eq!(start_step(Some(&going_back), running), StartStep::RollBack);
+        let mut rolled_back = note(Stage::RolledBack);
+        rolled_back.restart = false;
+        assert_eq!(start_step(Some(&rolled_back), running), StartStep::StartOld);
+        rolled_back.restart = true;
         assert_eq!(start_step(Some(&rolled_back), running), StartStep::Stale);
 
         let back_on = version("0.1.0");
+        let mut came_back = note(Stage::RolledBack);
+        came_back.restart = false;
         assert_eq!(
-            start_step(Some(&rolled_back), back_on),
+            start_step(Some(&came_back), back_on),
+            StartStep::CameBack {
+                failed: version("0.2.0"),
+                back_on,
+            }
+        );
+        assert_eq!(
+            start_step(Some(&going_back), back_on),
             StartStep::CameBack {
                 failed: version("0.2.0"),
                 back_on,
             }
         );
         assert_eq!(start_step(Some(&installed), back_on), StartStep::Stale);
+    }
+
+    #[test]
+    fn going_back_writes_and_reads_its_own_text() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().join("update");
+        let written = note(Stage::GoingBack);
+
+        write(&dir, &written).unwrap();
+
+        assert_eq!(read(&dir), Ok(Some(written)));
+        let text = fs::read_to_string(dir.join(PENDING_FILE)).unwrap();
+        assert!(text.contains("stage going-back\n"));
     }
 
     #[test]
@@ -395,7 +439,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn read_names_a_program_path_that_is_not_text() {
+    fn read_reports_the_line_of_a_program_path_that_is_not_text() {
         let temp = tempdir().unwrap();
         let dir = temp.path().join("update");
         fs::create_dir_all(&dir).unwrap();
@@ -405,9 +449,6 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            read(&dir),
-            Err(UpdateError::Io("program path is not text".to_owned()))
-        );
+        assert_eq!(read(&dir), Err(UpdateError::BadPending(3)));
     }
 }

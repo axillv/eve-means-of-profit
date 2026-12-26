@@ -411,7 +411,7 @@ mod tests {
         );
         assert_eq!(
             UpdateError::Io("a: nope".to_owned()).to_string(),
-            "could not write the download: a: nope"
+            "could not update the app's files: a: nope"
         );
     }
 }

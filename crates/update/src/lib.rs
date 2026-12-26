@@ -79,7 +79,7 @@ pub enum UpdateError {
     WrongSize { expected: u64, got: u64 },
     /// The release's program file is larger than the app accepts.
     TooLarge { size: u64 },
-    /// A download file could not be written, read or removed.
+    /// A file of the update or the app could not be written, read, moved or removed.
     Io(String),
     /// This copy of the app has no release key built in.
     NoReleaseKey,
@@ -93,6 +93,12 @@ pub enum UpdateError {
     NotARelease,
     /// The app's folder is not writable, so the program cannot be replaced there.
     ReadOnlyFolder(PathBuf),
+    /// macOS runs an app from a temporary location until it is moved, so it cannot update there.
+    MoveToApplications,
+    /// macOS refused the change because the app may not manage itself.
+    BlockedBySystem,
+    /// macOS refused the change because the app or its folder is locked in Finder.
+    Locked(PathBuf),
 }
 
 impl fmt::Display for UpdateError {
@@ -120,7 +126,7 @@ impl fmt::Display for UpdateError {
                 )
             }
             UpdateError::Io(message) => {
-                write!(f, "could not write the download: {message}")
+                write!(f, "could not update the app's files: {message}")
             }
             UpdateError::NoReleaseKey => {
                 write!(
@@ -141,6 +147,19 @@ impl fmt::Display for UpdateError {
                 f,
                 "the app's folder {} cannot be written to: move the app into a folder of your own, then update again",
                 folder.display()
+            ),
+            UpdateError::MoveToApplications => write!(
+                f,
+                "move EVE Means of Profit to the Applications folder first, then open it from there"
+            ),
+            UpdateError::BlockedBySystem => write!(
+                f,
+                "macOS blocked the change: allow EVE Means of Profit in System Settings > Privacy & Security > App Management, then try again"
+            ),
+            UpdateError::Locked(path) => write!(
+                f,
+                "{} is locked: untick Locked in Finder's Get Info window, then try again",
+                path.display()
             ),
         }
     }
