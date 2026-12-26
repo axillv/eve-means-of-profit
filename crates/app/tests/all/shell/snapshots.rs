@@ -53,7 +53,7 @@ fn the_snapshots_for_the_owner_are_taken() {
     harness.run();
     harness.snapshot("shell-build-empty");
     harness.get_by_label(Page::Setup.label()).click();
-    until(&mut harness, "the setup sections", |h| shown(h, "PRICES"));
+    until(&mut harness, "the setup sections", |h| shown(h, "Prices"));
     harness.remove_cursor();
     harness.run();
     crate::ui::picture(&mut harness, "shell-setup-empty");

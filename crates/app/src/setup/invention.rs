@@ -3,33 +3,70 @@
 
 use std::collections::BTreeMap;
 
-use egui::{ComboBox, Id, RichText, Ui};
+use egui::{Align, Layout, Ui, vec2};
 use mop_core::industry::TypeId;
 use mop_core::invention::AttemptRule;
 use mop_core::money::Rate;
 use mop_esi::skills::CharacterSkills;
 use mop_sde::invention::InventionSkill;
 
+use super::parts::{after_field, from_right, level_choices, mute};
 use crate::Shared;
+use crate::kit::cards::{THIN_LABEL, dialog_form_card};
+use crate::kit::controls;
 use crate::status::Notice;
-use crate::theme::Style;
+use crate::theme::{Style, space, text};
 
-const MUTE_LINE: &str = "Skills of the character who invents. A skill not set is assumed 0.";
-const NO_DATA: &str = "Load the game data to set invention skills.";
-const RULE_HOVER: &str = "Expected buys enough attempts for the copies on average. \"90% sure\" buys enough that 9 times in 10 you get every copy.";
+/// The words shown in place of the skill cards when the game data is not loaded.
+const NO_DATA: &str = "No game data";
+/// The words after the attempts choices, when the row has room for them.
+const RULE_WORDS: &str = "chance of enough copies";
+/// The hover on the attempts choices, in one sentence.
+const RULE_HOVER: &str = "Average buys enough attempts for the copies on average, and 90% buys enough that 9 times in 10 you get every copy.";
+/// The labels of the skill levels.
+const LEVEL_LABELS: [&str; 6] = ["0", "1", "2", "3", "4", "5"];
+/// The width of a dividing line between two level cells, in points.
+const CHOICE_DIVIDER: f32 = 1.0;
+/// The width of the choices box's two borders together, in points.
+const CHOICE_BORDER: f32 = 2.0;
+/// The width of a card's two borders together, in points.
+const CARD_BORDER: f32 = 2.0;
+/// The width under which the two skill cards stack one under the other, in points.
+const STACK_WIDTH: f32 = 700.0;
+
+/// The skill list read from the game data, once when the section opens.
+#[derive(Debug, Clone)]
+enum SkillList {
+    /// The invention skills in the game data's order.
+    Ready(Vec<InventionSkill>),
+    /// The game data is not loaded.
+    NoData,
+    /// Reading the game data failed.
+    Failed(String),
+}
 
 /// What the panel keeps between frames: the store was read once, and the choices it holds.
 #[derive(Debug, Clone)]
-struct Panel {
+pub(super) struct Panel {
     /// The panel has tried to read the store. A failed read is not tried again each frame.
     tried: bool,
     rule: AttemptRule,
     /// The skill levels that were saved, by T2 product id.
     skills: BTreeMap<TypeId, u8>,
+    /// The invention skills from the game data, read once when the section opens.
+    game: Option<SkillList>,
     /// The character the read dropdown shows.
     character: Option<u64>,
     /// The read in flight, if one is.
     reading: Option<super::Reading>,
+}
+
+impl Panel {
+    /// Reads the store and the game data again the next time the section draws.
+    pub(super) fn refresh(&mut self) {
+        self.tried = false;
+        self.game = None;
+    }
 }
 
 impl Default for Panel {
@@ -38,54 +75,49 @@ impl Default for Panel {
             tried: false,
             rule: AttemptRule::Expected,
             skills: BTreeMap::new(),
+            game: None,
             character: None,
             reading: None,
         }
     }
 }
 
-pub(super) fn show(ui: &mut Ui, cx: &mut Shared) {
-    let id = Id::new("setup invention panel");
-    let mut panel = ui
-        .data(|data| data.get_temp::<Panel>(id))
-        .unwrap_or_default();
+pub(super) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     if !panel.tried {
-        load(&mut panel, cx);
+        load(panel, cx);
     }
-    if let Some(answer) = super::take_read(&mut panel.reading, cx)
-        && save_read(&mut panel, cx, &answer.skills)
-    {
-        cx.notices.push(Notice::info(format!(
-            "Read invention skills from {}.",
-            answer.name
-        )));
+    if let Some(answer) = super::take_read(&mut panel.reading, cx) {
+        apply_read(panel, cx, answer);
     }
-    draw(&mut panel, ui, cx);
-    ui.data_mut(|data| data.insert_temp(id, panel));
+    draw(panel, ui, cx);
+}
+
+/// Saves the skills of a good read and says so. A failed save shows one notice and says nothing
+/// of a successful read.
+fn apply_read(panel: &mut Panel, cx: &mut Shared, answer: super::ReadAnswer) {
+    let super::ReadAnswer {
+        name,
+        skills,
+        standings: _,
+    } = answer;
+    if save_read(panel, cx, &skills) {
+        cx.notices
+            .push(Notice::info(format!("Read invention skills from {name}.")));
+    }
 }
 
 /// Sets every invention skill the panel lists to the character's level, 0 when it was not sent,
 /// and saves it. One save error stops the rest. Returns whether every skill was saved.
 fn save_read(panel: &mut Panel, cx: &mut Shared, read: &CharacterSkills) -> bool {
-    let listed = cx.sde.as_ref().map(|sde| {
-        sde.invention_skills()
-            .map(|skills| {
-                skills
-                    .into_iter()
-                    .map(|skill| skill.type_id)
-                    .collect::<Vec<_>>()
-            })
-            .map_err(|error| error.to_string())
-    });
-    let listed = match listed {
-        Some(Ok(listed)) => listed,
-        Some(Err(error)) => {
+    let listed: Vec<TypeId> = match &panel.game {
+        Some(SkillList::Ready(list)) => list.iter().map(|skill| skill.type_id).collect(),
+        Some(SkillList::Failed(error)) => {
             cx.notices.push(Notice::error(format!(
                 "Could not save the invention skills: {error}"
             )));
             return false;
         }
-        None => return false,
+        Some(SkillList::NoData) | None => return false,
     };
     for type_id in listed {
         let level = read.levels.get(&type_id).copied().unwrap_or(0);
@@ -100,7 +132,8 @@ fn save_read(panel: &mut Panel, cx: &mut Shared, read: &CharacterSkills) -> bool
     true
 }
 
-/// Reads the store once. A read that fails shows a notice once; the panel keeps the defaults.
+/// Reads the store and the skill list from the game data once. A failed read shows a notice
+/// once; the panel keeps the defaults.
 fn load(panel: &mut Panel, cx: &mut Shared) {
     panel.tried = true;
     match cx.store.invention_skills() {
@@ -115,135 +148,250 @@ fn load(panel: &mut Panel, cx: &mut Shared) {
             "Could not load the invention skills: {error}"
         ))),
     }
+    panel.game = Some(match cx.sde.as_ref() {
+        None => SkillList::NoData,
+        Some(sde) => match sde.invention_skills() {
+            Ok(skills) => SkillList::Ready(skills),
+            Err(error) => SkillList::Failed(error.to_string()),
+        },
+    });
 }
 
 fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     let style = cx.style;
-
-    let skills = match cx.sde.as_ref() {
-        Some(sde) => match sde.invention_skills() {
-            Ok(skills) => skills,
-            Err(error) => {
-                ui.colored_label(style.neg, error.to_string());
-                return;
-            }
-        },
-        None => {
-            ui.label(RichText::new(NO_DATA).color(style.mute));
+    let Panel {
+        rule,
+        skills,
+        game,
+        character,
+        reading,
+        ..
+    } = panel;
+    let Some(game) = game.as_ref() else {
+        return;
+    };
+    let list = match game {
+        SkillList::Ready(list) => list,
+        SkillList::NoData => {
+            no_data_card(ui, &style, NO_DATA, false);
+            return;
+        }
+        SkillList::Failed(error) => {
+            no_data_card(ui, &style, error, true);
             return;
         }
     };
 
-    super::read_row(
-        &mut panel.character,
-        &mut panel.reading,
-        ui,
-        cx,
-        "invention read character",
-    );
-    ui.label(RichText::new(MUTE_LINE).color(style.mute));
-    rule_field(ui, &style, panel, cx);
+    let mut picked_rule: Option<AttemptRule> = None;
+    let mut picked_skill: Option<(TypeId, u8)> = None;
+    let current_rule = *rule;
+    dialog_form_card(ui, &style, "Invention skills", |rows| {
+        super::read_row(rows, character, reading, cx);
+        rows.narrow("Attempts", |ui| {
+            picked_rule = attempts_choices(ui, &style, current_rule);
+        });
+    });
+    ui.add_space(space::M);
 
-    let (science, encryption) = groups(&skills);
-    for (heading, group) in [("Science", science), ("Encryption methods", encryption)] {
-        ui.label(RichText::new(heading).strong());
-        for skill in group {
-            skill_row(ui, panel, cx, skill);
+    let (science, encryption) = groups(list);
+    let levels: &BTreeMap<TypeId, u8> = skills;
+    let available = ui.available_width();
+    let science_min = needed_card_width(ui, &style, &science).ceil();
+    let encryption_min = needed_card_width(ui, &style, &encryption).ceil();
+    let gap = space::M;
+    let half = ((available - gap) / 2.0).floor();
+    let fits = available >= STACK_WIDTH && science_min + encryption_min + gap <= available;
+    if !fits {
+        skill_card(ui, &style, "Science", &science, levels, &mut picked_skill);
+        ui.add_space(space::M);
+        skill_card(
+            ui,
+            &style,
+            "Encryption",
+            &encryption,
+            levels,
+            &mut picked_skill,
+        );
+    } else {
+        let (science_width, encryption_width) = if half >= science_min.max(encryption_min) {
+            (half, half)
+        } else {
+            (science_min, available - gap - science_min)
+        };
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (title, group, card_width) in [
+                ("Science", &science, science_width),
+                ("Encryption", &encryption, encryption_width),
+            ] {
+                ui.allocate_ui_with_layout(
+                    vec2(card_width, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_min_width(card_width);
+                        ui.set_max_width(card_width);
+                        skill_card(ui, &style, title, group, levels, &mut picked_skill);
+                    },
+                );
+            }
+        });
+    }
+
+    if let Some(new_rule) = picked_rule
+        && new_rule != *rule
+    {
+        match cx.store.set_attempt_rule(new_rule) {
+            Ok(()) => *rule = new_rule,
+            Err(error) => cx.notices.push(Notice::error(format!(
+                "Could not save the invention skills: {error}"
+            ))),
+        }
+    }
+    if let Some((type_id, level)) = picked_skill {
+        match cx.store.set_invention_skill(type_id, level) {
+            Ok(()) => {
+                skills.insert(type_id, level);
+            }
+            Err(error) => cx.notices.push(Notice::error(format!(
+                "Could not save the invention skills: {error}"
+            ))),
         }
     }
 }
 
-/// The attempts dropdown. A change saves at once.
-fn rule_field(ui: &mut Ui, style: &Style, panel: &mut Panel, cx: &mut Shared) {
-    ui.horizontal(|ui| {
-        ui.label("Attempts to buy");
-        let mut choice = panel.rule;
-        ComboBox::from_id_salt("invention attempts")
-            .selected_text(rule_label(choice))
-            .show_ui(ui, |ui| {
-                for rule in rule_choices() {
-                    ui.selectable_value(&mut choice, rule, rule_label(rule));
-                }
-            })
-            .response
-            .on_hover_ui(|ui| {
-                ui.label(RichText::new(RULE_HOVER).color(style.mute));
-            });
-        if choice != panel.rule {
-            panel.rule = choice;
-            if let Err(error) = cx.store.set_attempt_rule(choice) {
-                cx.notices.push(Notice::error(format!(
-                    "Could not save the invention skills: {error}"
-                )));
+/// The card that takes the place of the skill rows when the game data cannot supply them.
+fn no_data_card(ui: &mut Ui, style: &Style, words: &str, error: bool) {
+    dialog_form_card(ui, style, "Invention skills", |rows| {
+        rows.narrow("", |ui| {
+            if error {
+                after_field(ui, style, "", Some(words));
+            } else {
+                mute(ui, style, words);
             }
+        });
+    });
+}
+
+/// The attempts choices, with the grey words after them when the row has room. Returns the rule
+/// the player picked this frame.
+fn attempts_choices(ui: &mut Ui, style: &Style, rule: AttemptRule) -> Option<AttemptRule> {
+    let choices = rule_choices();
+    let selected = choices
+        .iter()
+        .position(|choice| *choice == rule)
+        .unwrap_or(0);
+    let labels: Vec<String> = choices.iter().map(|&choice| rule_label(choice)).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let mut picked = None;
+    let response = ui
+        .scope(|ui| {
+            if let Some(index) = controls::choices(ui, style, &labels, selected) {
+                picked = choices.get(index).copied();
+            }
+            let needed = space::M
+                + ui.painter()
+                    .layout_no_wrap(RULE_WORDS.to_owned(), text::BODY.font(), style.mute)
+                    .size()
+                    .x;
+            if ui.available_width() >= needed {
+                ui.add_space(space::M);
+                mute(ui, style, RULE_WORDS);
+            }
+        })
+        .response;
+    let _hover = response.on_hover_text(RULE_HOVER);
+    picked
+}
+
+/// The width a skill card needs to show its longest name and a full row of level choices.
+fn needed_card_width(ui: &Ui, style: &Style, group: &[&InventionSkill]) -> f32 {
+    let choices = choices_width(ui, style, &LEVEL_LABELS);
+    let font = text::BODY.font();
+    let max_label = group
+        .iter()
+        .map(|skill| {
+            ui.painter()
+                .layout_no_wrap(display_name(skill).to_owned(), font.clone(), style.text)
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    let label_column = max_label.max(THIN_LABEL);
+    space::L * 2.0 + CARD_BORDER + label_column + space::M + choices
+}
+
+/// The width `controls::choices` draws `labels` in: it pads every cell and rules a line between
+/// them.
+fn choices_width(ui: &Ui, style: &Style, labels: &[&str]) -> f32 {
+    let font = text::LABEL.font();
+    let mut width = CHOICE_BORDER;
+    for (index, label) in labels.iter().enumerate() {
+        if index > 0 {
+            width += CHOICE_DIVIDER;
+        }
+        let text = ui
+            .painter()
+            .layout_no_wrap((*label).to_owned(), font.clone(), style.text);
+        width += text.size().x + 2.0 * space::M;
+    }
+    width
+}
+
+/// One skill card: each skill of `group` with its name and its levels at the right end.
+fn skill_card(
+    ui: &mut Ui,
+    style: &Style,
+    title: &str,
+    group: &[&InventionSkill],
+    levels: &BTreeMap<TypeId, u8>,
+    picked: &mut Option<(TypeId, u8)>,
+) {
+    dialog_form_card(ui, style, title, |rows| {
+        for skill in group {
+            let label = display_name(skill);
+            let level = levels.get(&skill.type_id).copied().unwrap_or(0);
+            let type_id = skill.type_id;
+            rows.thin(label, |ui| {
+                from_right(ui, |ui| {
+                    if let Some(chosen) = level_choices(ui, style, label, level) {
+                        *picked = Some((type_id, chosen));
+                    }
+                });
+            });
         }
     });
 }
 
-/// One skill row: its name and a dropdown of its level. A change saves at once.
-fn skill_row(ui: &mut Ui, panel: &mut Panel, cx: &mut Shared, skill: &InventionSkill) {
-    ui.horizontal(|ui| {
-        ui.label(skill.name.as_str());
-        let before = panel.skills.get(&skill.type_id).copied();
-        let mut choice = before;
-        ComboBox::from_id_salt(("invention skill", skill.type_id))
-            .selected_text(level_label(choice))
-            .show_ui(ui, |ui| {
-                for level in level_choices() {
-                    ui.selectable_value(&mut choice, level, level_label(level));
-                }
-            });
-        if choice == before {
-            return;
-        }
-        let saved = match choice {
-            Some(level) => {
-                panel.skills.insert(skill.type_id, level);
-                cx.store.set_invention_skill(skill.type_id, level)
-            }
-            None => {
-                panel.skills.remove(&skill.type_id);
-                cx.store.clear_invention_skill(skill.type_id)
-            }
-        };
-        if let Err(error) = saved {
-            cx.notices.push(Notice::error(format!(
-                "Could not save the invention skills: {error}"
-            )));
-        }
-    });
+/// The skill's name as the row shows it: encryption skills drop the words Encryption Methods.
+fn display_name(skill: &InventionSkill) -> &str {
+    if skill.encryption {
+        skill
+            .name
+            .strip_suffix(" Encryption Methods")
+            .unwrap_or(&skill.name)
+    } else {
+        &skill.name
+    }
 }
 
-/// The attempts rule as the dropdown shows it.
+/// The attempts rule as its choice shows it.
 fn rule_label(rule: AttemptRule) -> String {
     match rule {
-        AttemptRule::Expected => "Expected (average)".to_owned(),
-        AttemptRule::Confidence(rate) => format!("{}% sure", rate.ppm() / 10_000),
+        AttemptRule::Expected => "Average".to_owned(),
+        AttemptRule::Confidence(rate) => format!("{}%", rate.ppm() / 10_000),
     }
 }
 
-/// The dropdown's choices, in their order: expected, then the three confidences.
-fn rule_choices() -> [AttemptRule; 4] {
+/// The attempts choices, in their order: average, then the four confidences.
+fn rule_choices() -> [AttemptRule; 5] {
     let confidence = |ppm| AttemptRule::Confidence(Rate::from_ppm(ppm));
     [
         AttemptRule::Expected,
+        confidence(800_000),
         confidence(900_000),
         confidence(950_000),
         confidence(990_000),
     ]
-}
-
-/// A skill level as the dropdown shows it: not set, or 0 to 5.
-fn level_label(level: Option<u8>) -> String {
-    match level {
-        None => "assumed 0".to_owned(),
-        Some(level) => level.to_string(),
-    }
-}
-
-/// The dropdown's choices, in their order: not set, then 0 to 5.
-fn level_choices() -> [Option<u8>; 7] {
-    [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)]
 }
 
 /// The skills split into the science skills and the encryption methods, each in the SDE's order.
@@ -258,27 +406,36 @@ mod tests {
     use mop_sde::invention::InventionSkill;
 
     use super::super::SetupPanel;
-    use super::{groups, level_choices, level_label, rule_choices, rule_label};
+    use super::{display_name, groups, rule_choices, rule_label};
 
     fn confidence(ppm: u32) -> AttemptRule {
         AttemptRule::Confidence(Rate::from_ppm(ppm))
     }
 
-    #[test]
-    fn rules_are_labelled_for_the_dropdown() {
-        assert_eq!(rule_label(AttemptRule::Expected), "Expected (average)");
-        assert_eq!(rule_label(confidence(900_000)), "90% sure");
-        assert_eq!(rule_label(confidence(950_000)), "95% sure");
-        assert_eq!(rule_label(confidence(990_000)), "99% sure");
-        assert_eq!(rule_label(confidence(800_000)), "80% sure");
+    fn skill(type_id: u32, name: &str, encryption: bool) -> InventionSkill {
+        InventionSkill {
+            type_id,
+            name: name.to_owned(),
+            encryption,
+        }
     }
 
     #[test]
-    fn rule_choices_are_expected_then_the_three_confidences() {
+    fn rules_are_labelled_for_the_choices() {
+        assert_eq!(rule_label(AttemptRule::Expected), "Average");
+        assert_eq!(rule_label(confidence(800_000)), "80%");
+        assert_eq!(rule_label(confidence(900_000)), "90%");
+        assert_eq!(rule_label(confidence(950_000)), "95%");
+        assert_eq!(rule_label(confidence(990_000)), "99%");
+    }
+
+    #[test]
+    fn rule_choices_are_average_then_the_four_confidences() {
         assert_eq!(
             rule_choices(),
             [
                 AttemptRule::Expected,
+                confidence(800_000),
                 confidence(900_000),
                 confidence(950_000),
                 confidence(990_000),
@@ -287,48 +444,40 @@ mod tests {
         assert_eq!(
             rule_choices().map(rule_label),
             [
-                "Expected (average)".to_owned(),
-                "90% sure".to_owned(),
-                "95% sure".to_owned(),
-                "99% sure".to_owned(),
+                "Average".to_owned(),
+                "80%".to_owned(),
+                "90%".to_owned(),
+                "95%".to_owned(),
+                "99%".to_owned(),
             ]
         );
     }
 
     #[test]
-    fn levels_are_labelled_for_the_dropdown() {
-        assert_eq!(level_label(None), "assumed 0");
-        assert_eq!(level_label(Some(0)), "0");
-        assert_eq!(level_label(Some(5)), "5");
+    fn encryption_skills_drop_the_methods_suffix() {
+        let amarr = skill(1, "Amarr Encryption Methods", true);
+        let science = skill(2, "Electronic Engineering", false);
+        let caldari = skill(3, "Caldari Encryption Methods", true);
+        assert_eq!(display_name(&amarr), "Amarr");
+        assert_eq!(display_name(&caldari), "Caldari");
+        assert_eq!(display_name(&science), "Electronic Engineering");
+        let other = skill(4, "Odd Encryption", true);
+        assert_eq!(display_name(&other), "Odd Encryption");
     }
 
     #[test]
-    fn level_choices_start_with_not_set() {
-        assert_eq!(
-            level_choices(),
-            [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)]
-        );
-        assert_eq!(
-            level_choices().map(level_label),
-            [
-                "assumed 0".to_owned(),
-                "0".to_owned(),
-                "1".to_owned(),
-                "2".to_owned(),
-                "3".to_owned(),
-                "4".to_owned(),
-                "5".to_owned(),
-            ]
-        );
+    fn rule_choices_name_each_rule_uniquely() {
+        for (index, rule) in rule_choices().into_iter().enumerate() {
+            assert_eq!(
+                rule_choices().iter().position(|choice| *choice == rule),
+                Some(index),
+                "{rule:?}"
+            );
+        }
     }
 
     #[test]
     fn groups_keep_the_sde_order_in_two_lists() {
-        let skill = |type_id, name: &str, encryption| InventionSkill {
-            type_id,
-            name: name.to_owned(),
-            encryption,
-        };
         let skills = [
             skill(1, "Electronic Engineering", false),
             skill(2, "Amarr Encryption Methods", true),
@@ -367,9 +516,9 @@ mod tests {
         assert_eq!(SetupPanel::Facilities.title(), "Facilities");
         assert_eq!(SetupPanel::FreightServices.title(), "Freight services");
         assert_eq!(SetupPanel::PriceHistory.title(), "Price history");
-        assert_eq!(SetupPanel::PriceRule.title(), "Price rule");
+        assert_eq!(SetupPanel::PriceRules.title(), "Price rules");
         assert_eq!(SetupPanel::Structures.title(), "Structures");
         assert_eq!(SetupPanel::Fees.title(), "Fees and skills");
-        assert_eq!(SetupPanel::Display.title(), "Display and updates");
+        assert_eq!(SetupPanel::Display.title(), "Display");
     }
 }

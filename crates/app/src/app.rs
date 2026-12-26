@@ -30,6 +30,7 @@ pub mod stockpiles;
 pub mod table;
 pub mod theme;
 pub mod today;
+pub mod wallet;
 pub mod what_to_build;
 pub mod worker;
 
@@ -116,8 +117,13 @@ pub struct ShownPath(pub String);
 
 /// The text a label shows for `path`: the [`ShownPath`] set by a picture, or the real path.
 pub(crate) fn shown_path_text(ui: &Ui, path: &Path) -> String {
+    shown_path_or(ui, || path.display().to_string())
+}
+
+/// The [`ShownPath`] set by a picture, or `real`, the page's own text for the path.
+pub(crate) fn shown_path_or(ui: &Ui, real: impl FnOnce() -> String) -> String {
     ui.data(|data| data.get_temp::<ShownPath>(egui::Id::NULL))
-        .map_or_else(|| path.display().to_string(), |shown| shown.0)
+        .map_or_else(real, |shown| shown.0)
 }
 
 /// Where the app keeps its files, and the network and the clock it uses.
@@ -1238,6 +1244,7 @@ pub struct App {
     net_worth_started: bool,
     orders_page: OrdersPage,
     orders_dock: DockState<OrdersPanel>,
+    wallet_page: wallet::page::WalletPage,
     jobs_page: JobsPage,
     jobs_dock: DockState<JobsPanel>,
     characters_page: CharactersPage,
@@ -1356,6 +1363,7 @@ impl App {
             .map(|build| build.number);
         let style = start_style(ctx, settings.interface_size.percent());
         let page = saved_page(&store)?;
+        setup::number_style::start(ctx, &store)?;
         let (docks, (events_tx, events)) = (saved_docks(&store)?, mpsc::channel());
         let mut app = Self {
             ctx: ctx.clone(),
@@ -1405,6 +1413,7 @@ impl App {
             net_worth_started: false,
             orders_page: OrdersPage,
             orders_dock: docks.orders,
+            wallet_page: wallet::page::WalletPage::default(),
             jobs_page: JobsPage,
             jobs_dock: docks.jobs,
             characters_page: CharactersPage,
@@ -1767,6 +1776,9 @@ impl App {
                 OrdersPanel::title,
                 |ui, panel| orders::show(&mut self.orders_page, panel, ui, &mut self.shared),
             ),
+            Page::Wallet => {
+                wallet::page::show(ui, &mut self.shared, &mut self.wallet_page);
+            }
             Page::Jobs => dock::show_locked(
                 ui,
                 &style,
@@ -2602,7 +2614,12 @@ fn install_version(
 fn start_style(ctx: &Context, percent: u16) -> Style {
     let style = Style::eve_dense();
     style.apply(ctx);
-    ctx.options_mut(|options| options.zoom_with_keyboard = false);
+    ctx.options_mut(|options| {
+        options.zoom_with_keyboard = false;
+        // A field is left when the mouse goes down elsewhere, not when it comes up: the click may
+        // open another page, and what was typed must be saved before that.
+        options.input_options.surrender_focus_on = egui::SurrenderFocusOn::Presses;
+    });
     ctx.set_zoom_factor(f32::from(percent) / 100.0);
     style
 }
@@ -3489,6 +3506,7 @@ mod tests {
 
         for (last, next) in [
             (Page::Orders, Page::Orders),
+            (Page::Wallet, Page::Wallet),
             (Page::Characters, Page::Characters),
             (Page::Today, Page::Markets),
         ] {
@@ -3867,6 +3885,7 @@ mod tests {
         for page in [
             Page::Markets,
             Page::Orders,
+            Page::Wallet,
             Page::Stockpiles,
             Page::Assets,
             Page::NetWorth,

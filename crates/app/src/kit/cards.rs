@@ -339,6 +339,11 @@ impl FormRows<'_> {
         self.row(label, THIN_LABEL, LABEL_GAP, control);
     }
 
+    /// Draws one row with a label column `label_width` points wide.
+    pub fn at(&mut self, label: &str, label_width: f32, control: impl FnOnce(&mut Ui)) {
+        self.row(label, label_width, LABEL_GAP, control);
+    }
+
     /// The row's Ui, for a popover that sits at the window's own coordinates.
     pub fn ui(&mut self) -> &mut Ui {
         self.ui
@@ -368,6 +373,19 @@ impl FormRows<'_> {
             control,
         );
     }
+}
+
+/// Draws form rows on their own, without a card around them: a card with two columns of rows calls
+/// this once for each column.
+pub fn form_rows(ui: &mut Ui, style: &Style, rows: impl FnOnce(&mut FormRows<'_>)) {
+    let spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    rows(&mut FormRows {
+        ui,
+        style,
+        drawn: 0,
+    });
+    ui.spacing_mut().item_spacing.y = spacing.y;
 }
 
 /// Draws the form card of a dialog window: the title row, its line inside the row, then each row
@@ -425,6 +443,26 @@ pub fn dialog_form_card_with(
         });
     });
     ui.spacing_mut().item_spacing.y = spacing.y;
+}
+
+/// Draws the small print at the foot of a card: a line, then `lines` in grey small text, wrapped to
+/// the card's width.
+pub fn note(ui: &mut Ui, style: &Style, lines: &[&str]) {
+    line(ui, style);
+    Frame::new()
+        .inner_margin(vec2(space::L, space::M))
+        .show(ui, |ui| {
+            for words in lines {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(*words)
+                            .font(text::SMALL.font())
+                            .color(style.mute),
+                    )
+                    .wrap(),
+                );
+            }
+        });
 }
 
 /// Draws the footer of the dialog window: a line along its top edge, the left content at the left

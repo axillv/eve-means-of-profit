@@ -25,6 +25,8 @@ use super::prices::{
 };
 use super::state::{BuildPage, push_error, report, type_name};
 use crate::Shared;
+use crate::kit::fmt::{self, Separators};
+use crate::kit::numbers;
 use crate::status::Notice;
 use crate::table::model::{Cell, Column, ColumnKind, Row, SortKey};
 use crate::table::{Table, hidden_from_text};
@@ -770,10 +772,11 @@ fn price_edit(
     typed: &mut Vec<(TypeId, Option<Manual>)>,
 ) {
     let key = Id::new(("build buy list price", plan, view.type_id));
+    let sep = numbers::style(ui.ctx()).separators;
     let shown = view.manual.map(|manual| manual.per_unit).or(view.live);
     // A line with no price shows `—`, or `…` until the first download is in; typing over it sets a price.
     let original = match shown {
-        Some(price) => price.format_isk(),
+        Some(price) => fmt::restyle(&price.format_isk(), Separators::CommaDot, sep),
         None if view.fetched => "—".to_owned(),
         None => "…".to_owned(),
     };
@@ -809,7 +812,7 @@ fn price_edit(
             edit.bad = false;
         }
         if response.lost_focus() && edit.text != edit.original {
-            match typed_price(&edit.text) {
+            match typed_price(&fmt::typed(&edit.text, sep)) {
                 Ok(price) => {
                     let price = price.map(|per_unit| Manual {
                         per_unit,

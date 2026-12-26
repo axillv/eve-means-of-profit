@@ -164,6 +164,20 @@ impl Store {
         }))
     }
 
+    /// When the character's journal was last fetched from EVE; `None` when it never was.
+    pub fn journal_fetched_at(&mut self, character_id: u64) -> Result<Option<i64>> {
+        let character = to_stored_u64(character_id)?;
+        let at = self
+            .conn
+            .query_row(
+                "SELECT fetched_at FROM wallet_journal_fetches WHERE character_id = ?1",
+                params![character],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(at)
+    }
+
     /// The character's market transactions and the time they were last fetched; `None` when no
     /// fetch was saved. The rows come by transaction id.
     pub fn transactions(&mut self, character_id: u64) -> Result<Option<StoredTransactions>> {
@@ -597,6 +611,11 @@ mod tests {
         let stored = store.journal(CHARACTER).expect("read").expect("some");
         assert_eq!(stored.character_id, CHARACTER);
         assert_eq!(stored.fetched_at, 1_000);
+        assert_eq!(
+            store.journal_fetched_at(CHARACTER).expect("read"),
+            Some(1_000)
+        );
+        assert_eq!(store.journal_fetched_at(OTHER).expect("read"), None);
         let ids: Vec<i64> = stored.rows.iter().map(|row| row.id).collect();
         assert_eq!(ids, [9_000_000_000, 9_000_000_001, 9_000_000_002]);
         assert_eq!(stored.rows[0], journal(9_000_000_000));
