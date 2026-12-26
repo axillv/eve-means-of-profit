@@ -2288,6 +2288,8 @@ fn target_search(
     item_query: &mut String,
 ) {
     let style = draw.style;
+    let mut field = Rect::NOTHING;
+    let mut typed = false;
     let inner = rows.ui();
     card_row(inner, &style, drawn, |row| {
         let field_width = row.available_width();
@@ -2298,6 +2300,8 @@ fn target_search(
             info.current_text_value = Some(item_query.clone());
             info
         });
+        field = response.rect;
+        typed = response.changed();
     });
     let mut picked_item: Option<TypeId> = None;
     if !item_query.trim().is_empty()
@@ -2320,6 +2324,10 @@ fn target_search(
                     });
                 }
                 inner.add_space(space::S);
+                // On a small window the matches would start under the edge.
+                if typed {
+                    inner.scroll_to_rect(field, Some(Align::Min));
+                }
             }
             Err(error) => push_error(
                 &mut cx.notices,
@@ -2341,6 +2349,9 @@ fn target_search(
             *draw.focus = Some(id);
         }
         item_query.clear();
+        // The picked item takes a row above the field, so the field moves down by two at most.
+        rows.ui()
+            .scroll_to_rect(field.translate(vec2(0.0, 2.0 * field.height())), None);
     }
 }
 

@@ -524,7 +524,6 @@ fn table_and_footer(
     };
     let mut table_rows: Vec<TableRow> = Vec::new();
     let mut entries: BTreeMap<u64, Entry> = BTreeMap::new();
-    let mut material_serial = 1_u64;
     let mut has_children = false;
     for (row_index, row) in contents
         .rows
@@ -542,8 +541,7 @@ fn table_and_footer(
         if row.build && !row.materials.is_empty() {
             has_children = true;
             for (material_index, material) in row.materials.iter().enumerate() {
-                let mkey = MATERIAL_BIT | material_serial;
-                material_serial += 1;
+                let mkey = material_key(row.type_id, material.type_id);
                 entries.insert(mkey, Entry::Material(row_index, material_index));
                 table_rows.push(TableRow {
                     key: mkey,
@@ -862,6 +860,12 @@ fn price_rule_label(rule: PriceRule, _sep: Separators) -> String {
         PriceRule::BuyMedian => "Forge buy middle",
     }
     .to_owned()
+}
+
+/// The key of a material's row: the same however the rows are ordered, so the table never takes one
+/// material's numbers for another's. Item ids stay below 2^31, so the parts never meet.
+fn material_key(product: u32, material: u32) -> u64 {
+    MATERIAL_BIT | (u64::from(product) << 32) | u64::from(material)
 }
 
 fn text_cell(value: impl Into<String>) -> Cell {
@@ -1358,6 +1362,9 @@ fn push_indented(lines: &mut Vec<OwnedLine>, label: impl Into<String>, value: im
 }
 
 fn minus(value: u64) -> String {
+    if value == 0 {
+        return "0".to_owned();
+    }
     format!("−{}", super::count_text(value))
 }
 
@@ -1645,6 +1652,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn material_rows_have_their_own_keys_under_each_product() {
+        let keys = BTreeSet::from([
+            material_key(587, 34),
+            material_key(587, 35),
+            material_key(588, 34),
+            34,
+            587,
+        ]);
+        assert_eq!(keys.len(), 5);
+    }
+
     fn words(receipt: &OwnedReceipt) -> Vec<(&str, &str)> {
         receipt
             .lines
@@ -1657,7 +1676,7 @@ mod tests {
     fn the_hover_adds_up_two_hubs_and_a_typed_part_and_its_age_goes_on() {
         let row = row(
             73,
-            vec![need("Amamake", 14, 5, 9), need("Rens", 6, 2, 4)],
+            vec![need("Amamake", 14, 5, 9), need("Rens", 4, 0, 4)],
             true,
         );
         let contents = contents(ShortMode::AfterPlans);
@@ -1670,10 +1689,10 @@ mod tests {
                 ("Wanted", "14"),
                 ("Listed", "−5"),
                 ("Short at Amamake", "9"),
-                ("Sold/day at Rens", "0.9"),
+                ("Sold/day at Rens", "0.6"),
                 ("Stock", "7 days"),
-                ("Wanted", "6"),
-                ("Listed", "−2"),
+                ("Wanted", "4"),
+                ("Listed", "0"),
                 ("Short at Rens", "4"),
                 ("Typed", "60"),
                 ("Target", "73"),

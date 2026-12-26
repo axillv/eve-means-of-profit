@@ -698,6 +698,30 @@ mod tests {
     }
 
     #[test]
+    fn a_small_window_keeps_the_item_search_and_its_matches_in_view() {
+        let env = env();
+        save_main(&env);
+        let mut harness = start(&env);
+        harness.set_size(vec2(840.0, 509.0));
+        loaded(&mut harness);
+        click(&mut harness, "+ Stockpile");
+        type_into(&mut harness, "Search items", 0, "tritanium");
+        harness.run_steps(20);
+        // The window's body ends above its buttons.
+        let bottom = harness.get_by_label("Save").rect().top();
+        let found = harness.get_by_label("Tritanium").rect();
+        assert!(found.top() > 50.0 && found.bottom() < bottom, "{found:?}");
+        click(&mut harness, "Tritanium");
+        harness.run_steps(20);
+        let field = harness
+            .query_all_by_label("Search items")
+            .find(|node| node.accesskit_node().role() == Role::TextInput)
+            .expect("the search field")
+            .rect();
+        assert!(field.top() > 50.0 && field.bottom() < bottom, "{field:?}");
+    }
+
+    #[test]
     fn a_target_that_follows_a_hub_is_saved_and_shown_again() {
         let env = env();
         save_main(&env);
