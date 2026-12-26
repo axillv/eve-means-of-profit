@@ -235,10 +235,8 @@ mod tests {
             eve: Box::new(eve),
             market: Box::new(crate::offline::Offline),
         };
-        let mut harness = Harness::builder()
-            .with_size(vec2(1280.0, 1400.0))
-            .with_max_steps(crate::SETTLE_STEPS)
-            .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
+        let mut harness = crate::ui::start_app(vec2(1280.0, 1400.0), config);
+        crate::ui::wait_for_app(&mut harness);
         harness.run_steps(2);
         click(&mut harness, Page::Setup.label());
         assert!(shown(&harness, "PRICES"), "the section list shows");

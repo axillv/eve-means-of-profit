@@ -410,10 +410,7 @@ fn start_with(
         eve: Box::new(eve),
         market: Box::new(crate::offline::Offline),
     };
-    let mut harness = Harness::builder()
-        .with_size(vec2(1280.0, 800.0))
-        .with_max_steps(crate::SETTLE_STEPS)
-        .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
+    let mut harness = crate::ui::start_app(vec2(1280.0, 800.0), config);
     crate::ui::no_images(&mut harness);
     let calls = Arc::new(Mutex::new(0));
     let forge = FakeForge {
@@ -424,6 +421,7 @@ fn start_with(
     harness
         .state_mut()
         .show_page(eve_means_of_profit::rail::Page::Build);
+    crate::ui::wait_for_app(&mut harness);
     (harness, calls)
 }
 

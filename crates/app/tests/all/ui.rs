@@ -54,6 +54,29 @@ pub(crate) fn wait_for_worker(shared: &mut Shared) {
         .expect("the worker reaches the marker");
 }
 
+/// Waits until the app's worker has run every job queued so far and the frames after it have
+/// taken in what those jobs sent, including the jobs a frame queues when it reads the last result.
+pub(crate) fn wait_for_app(harness: &mut Harness<'_, App>) {
+    for _ in 0..4 {
+        wait_for_worker(harness.state_mut().shared_mut());
+        harness.run_steps(1);
+    }
+}
+
+/// The app harness for a test, with Today on show. The start-up reads on the worker finish before
+/// the first frame, so a picture, a counted frame or a service replaced after the start sees the
+/// same state on a slow machine as on a fast one.
+pub(crate) fn start_app(size: egui::Vec2, config: AppConfig) -> Harness<'static, App> {
+    Harness::builder()
+        .with_size(size)
+        .with_max_steps(crate::SETTLE_STEPS)
+        .build_eframe(move |cc| {
+            let mut app = start_on_today(&cc.egui_ctx, config);
+            wait_for_worker(app.shared_mut());
+            app
+        })
+}
+
 /// The first node that shows `text`: labelled with it, or holding it as a value (dropdowns and
 /// table cells keep their text as a value). None when no node does.
 pub(crate) fn find<'h, S>(harness: &'h Harness<'_, S>, text: &'h str) -> Option<Node<'h>> {
@@ -219,6 +242,17 @@ pub(crate) fn hide_database_size<S>(harness: &Harness<'_, S>) {
         data.insert_temp(
             egui::Id::NULL,
             eve_means_of_profit::setup::history::HideDatabaseSize,
+        );
+    });
+}
+
+/// Shows `text` in place of a folder or file path in a picture, so the reference picture does not
+/// hold the path of the machine that took it.
+pub(crate) fn set_shown_path<S>(harness: &Harness<'_, S>, text: &str) {
+    harness.ctx.data_mut(|data| {
+        data.insert_temp(
+            egui::Id::NULL,
+            eve_means_of_profit::ShownPath(text.to_owned()),
         );
     });
 }

@@ -10,8 +10,6 @@ use std::io::Write;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread;
-use std::time::Duration;
 
 use egui::accesskit::{Role, Toggled};
 use egui::{Event, Key, Modifiers, PointerButton, pos2, vec2};
@@ -394,20 +392,10 @@ fn start(env: &Env, eve: FakeEve) -> Harness<'static, App> {
         eve: Box::new(eve),
         market: Box::new(crate::offline::Offline),
     };
-    let mut harness = Harness::builder()
-        .with_size(vec2(1900.0, 800.0))
-        .with_max_steps(crate::SETTLE_STEPS)
-        .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
+    let mut harness = crate::ui::start_app(vec2(1900.0, 800.0), config);
     crate::ui::no_images(&mut harness);
     harness.state_mut().shared_mut().market = Arc::new(Prices::new(Box::new(EmptyForge)));
-    // The saved login and its data arrive on the worker thread.
-    for _ in 0..500 {
-        harness.run();
-        if harness.state_mut().shared_mut().session.loaded() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    crate::ui::wait_for_app(&mut harness);
     assert!(
         harness.state_mut().shared_mut().session.loaded(),
         "the start-up read never arrived"

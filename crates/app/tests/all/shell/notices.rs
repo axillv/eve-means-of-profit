@@ -212,10 +212,8 @@ fn a_new_error_opens_the_card_and_hide_puts_the_front_on_the_line() {
         eve: Box::new(NoEve),
         market: Box::new(Offline),
     };
-    let mut harness = Harness::builder()
-        .with_size(vec2(1024.0, 640.0))
-        .with_max_steps(crate::SETTLE_STEPS)
-        .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
+    let mut harness = crate::ui::start_app(vec2(1024.0, 640.0), config);
+    crate::ui::wait_for_app(&mut harness);
     harness.state_mut().show_page(Page::Build);
     settle(&mut harness);
     assert!(shown(&harness, "No market data yet"));

@@ -279,16 +279,14 @@ mod tests {
             eve: Box::new(eve),
             market: Box::new(crate::offline::Offline),
         };
-        let mut harness = Harness::builder()
-            .with_size(vec2(1900.0, height))
-            .with_max_steps(crate::SETTLE_STEPS)
-            .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
+        let mut harness = crate::ui::start_app(vec2(1900.0, height), config);
         crate::ui::no_images(&mut harness);
         harness.state_mut().shared_mut().market = Arc::new(Prices::new(Box::new(EmptyForge)));
         harness
             .state_mut()
             .show_page(eve_means_of_profit::rail::Page::Build);
         harness.run();
+        crate::ui::wait_for_app(&mut harness);
         harness
     }
 

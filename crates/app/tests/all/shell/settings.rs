@@ -262,6 +262,13 @@ fn the_settings_page_shows_the_app_version_below_the_data_folder() {
     open_display(&mut harness);
 
     assert!(
+        shown(
+            &harness,
+            &format!("Data folder: {}", folders.data.display())
+        ),
+        "the real data folder shows on a normal start"
+    );
+    assert!(
         shown(&harness, "Version 0.1.0"),
         "the running app's version is shown"
     );
