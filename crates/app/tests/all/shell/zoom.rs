@@ -12,7 +12,7 @@ fn ctrl_plus_minus_and_zero_change_and_save_the_interface_size() {
         "a new folder starts at 100%"
     );
 
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Equals);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Equals);
     settle(&mut harness);
     assert!(
         (zoom(&harness) - 1.25).abs() < 0.001,
@@ -20,12 +20,12 @@ fn ctrl_plus_minus_and_zero_change_and_save_the_interface_size() {
     );
     assert_eq!(saved_size(&folders), InterfaceSize::P125);
 
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Plus);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Plus);
     settle(&mut harness);
     assert!((zoom(&harness) - 1.5).abs() < 0.001, "Ctrl + goes on up");
     assert_eq!(saved_size(&folders), InterfaceSize::P150);
 
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Minus);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Minus);
     settle(&mut harness);
     assert!(
         (zoom(&harness) - 1.25).abs() < 0.001,
@@ -33,7 +33,7 @@ fn ctrl_plus_minus_and_zero_change_and_save_the_interface_size() {
     );
     assert_eq!(saved_size(&folders), InterfaceSize::P125);
 
-    harness.key_press_modifiers(Modifiers::CTRL, Key::Num0);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Num0);
     settle(&mut harness);
     assert!(
         (zoom(&harness) - 1.0).abs() < 0.001,
@@ -57,7 +57,7 @@ fn the_interface_size_stops_at_each_end_without_a_notice() {
         assert!((zoom(&harness) - (f32::from(size.percent()) / 100.0)).abs() < 0.001);
 
         let notices = harness.state_mut().shared_mut().notices.len();
-        harness.key_press_modifiers(Modifiers::CTRL, key);
+        harness.key_press_modifiers(Modifiers::COMMAND, key);
         settle(&mut harness);
         assert!((zoom(&harness) - (f32::from(size.percent()) / 100.0)).abs() < 0.001);
         assert_eq!(harness.state_mut().shared_mut().notices.len(), notices);

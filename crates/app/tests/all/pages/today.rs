@@ -37,15 +37,12 @@ fn today_titles(harness: &Harness<'_, App>) -> Vec<Rect> {
 }
 
 #[test]
-fn a_fresh_app_starts_on_today_and_every_empty_block_says_why() {
+fn a_fresh_app_says_why_every_block_on_today_is_empty() {
     let env = env();
     let mut harness = start(&env, FakeEve::new(Vec::new(), None), NOW);
     loaded(&mut harness);
 
-    assert!(
-        shown(&harness, "Warnings"),
-        "Warnings shows without a rail click, so Today starts"
-    );
+    assert!(shown(&harness, "Warnings"), "Today is on show");
     for text in [
         "Jobs to deliver and free slots show here once a character is added.",
         "No plans yet. Each plan shows its next step here.",

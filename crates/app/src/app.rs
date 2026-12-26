@@ -463,6 +463,11 @@ fn window_geometry(ctx: &Context) -> WindowGeometry {
     }
 }
 
+/// The page the last run closed on, or Markets when it has no entry on the rail.
+fn saved_page(store: &Store) -> Result<Page, mop_store::StoreError> {
+    Ok(Page::at_start(store.setting("page")?.as_deref()))
+}
+
 /// When the keep-refreshing setting's first refresh falls due, `None` when the setting is off or
 /// the sum overflows (then the refresh is due once the session loads).
 fn first_refresh_at(keep_refreshing: bool, now: i64) -> Option<i64> {
@@ -1235,6 +1240,8 @@ pub struct App {
     refresh_at: Option<i64>,
     /// The size and position a saved earlier run opens with, sent on the first frame.
     window_restore: Option<WindowGeometry>,
+    /// The page the next start opens on, as last saved.
+    page_saved: Page,
     /// Where clearing the update note stands.
     clear_update_note: NoteClear,
     /// Holds the update lock while the note is still there for this start to clear.
@@ -1332,6 +1339,7 @@ impl App {
             .transpose()?
             .map(|build| build.number);
         let style = start_style(ctx, settings.interface_size.percent());
+        let page = saved_page(&store)?;
         let (docks, (events_tx, events)) = (saved_docks(&store)?, mpsc::channel());
         let mut app = Self {
             ctx: ctx.clone(),
@@ -1368,7 +1376,8 @@ impl App {
             recorder,
             events,
             events_tx,
-            page: Page::Today,
+            page,
+            page_saved: page,
             what_to_build_page: WhatToBuildPage::default(),
             build_page: BuildPage::default(),
             build_dock: docks.build,
@@ -1472,6 +1481,25 @@ impl App {
         self.page = page;
     }
 
+    /// Saves the page on show when it changed, so the next start opens on it. It is saved at once,
+    /// not at the close, because the system can end the program without one. A save that fails
+    /// becomes one error notice and is tried again at the next change.
+    fn remember_page(&mut self) {
+        if self.page == self.page_saved || !matches!(self.startup, Startup::Ready) {
+            return;
+        }
+        self.page_saved = self.page;
+        if let Err(error) = self
+            .shared
+            .store
+            .set_setting("page", self.page.saved_name())
+        {
+            self.shared.notices.push(Notice::error(format!(
+                "Could not save the settings: {error}"
+            )));
+        }
+    }
+
     /// Saves the window's current size and position, so the next run opens it there.
     fn save_window_now(&mut self, ctx: &Context) {
         let geometry = window_geometry(ctx);
@@ -1521,8 +1549,11 @@ impl App {
         for error in self.recorder.take_errors() {
             self.shared.notices.push(Notice::error(error));
         }
-        if ui.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Comma)) {
+        if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Comma)) {
             self.go_to(Page::Setup);
+        }
+        if ui.input_mut(|input| input.consume_key(Modifiers::MAC_CMD, Key::W)) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
         self.zoom_with_keys(ui);
         self.menu_bar(ui);
@@ -1556,23 +1587,25 @@ impl App {
             | Startup::Cancelled
             | Startup::Failed(_) => self.first_run_screen(ui),
         }
+        self.remember_page();
         table::sync_sorts(&ui.ctx().clone(), &mut self.shared);
         if self.clear_update_note != NoteClear::Done {
             self.clear_note_after_first_frame();
         }
     }
 
-    /// Steps the interface size with Ctrl +, Ctrl − and Ctrl 0, then saves it. At 200% Ctrl +
-    /// and at 100% Ctrl − and Ctrl 0 do nothing: no notice and no save.
+    /// Steps the interface size with Cmd +, Cmd − and Cmd 0 on the Mac and Ctrl +, Ctrl − and
+    /// Ctrl 0 elsewhere, then saves it. At 200% + and at 100% − and 0 do nothing: no notice and
+    /// no save.
     fn zoom_with_keys(&mut self, ui: &mut Ui) {
         let size = if ui.input_mut(|input| {
-            input.consume_key(Modifiers::CTRL, Key::Plus)
-                || input.consume_key(Modifiers::CTRL, Key::Equals)
+            input.consume_key(Modifiers::COMMAND, Key::Plus)
+                || input.consume_key(Modifiers::COMMAND, Key::Equals)
         }) {
             stepped_size(self.interface_size, 1)
-        } else if ui.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Minus)) {
+        } else if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Minus)) {
             stepped_size(self.interface_size, -1)
-        } else if ui.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Num0)) {
+        } else if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Num0)) {
             (self.interface_size != InterfaceSize::P100).then_some(InterfaceSize::P100)
         } else {
             None
@@ -3253,6 +3286,55 @@ mod tests {
         ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
     }
 
+    /// Runs one frame of `app` with `key` pressed under `modifiers`, as a real system sends it.
+    fn run_frame_key(
+        ctx: &Context,
+        app: &mut App,
+        key: Key,
+        modifiers: Modifiers,
+    ) -> egui::FullOutput {
+        let raw = RawInput {
+            events: vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                egui::Event::ModifiersChanged(Modifiers::NONE),
+            ],
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| app.show(ui))
+    }
+
+    /// The modifiers a Mac sends for Cmd.
+    fn mac_cmd() -> Modifiers {
+        Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Modifiers::NONE
+        }
+    }
+
+    /// The modifiers Windows and Linux send for Ctrl.
+    fn ctrl() -> Modifiers {
+        Modifiers {
+            ctrl: true,
+            command: true,
+            ..Modifiers::NONE
+        }
+    }
+
     #[test]
     fn a_close_request_saves_the_window_size_and_position() {
         let dir = TempDir::new().expect("a temp folder");
@@ -3273,6 +3355,72 @@ mod tests {
                 .as_deref(),
             Some("1280x800@100,50")
         );
+    }
+
+    #[test]
+    fn mac_cmd_w_asks_to_close_the_window() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(SAME));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+
+        let output = run_frame_key(&ctx, &mut app, Key::W, mac_cmd());
+        assert!(
+            asked_to_close(&output),
+            "Cmd+W asks the window to close on the Mac"
+        );
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn ctrl_w_does_not_close_the_window_off_the_mac() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(SAME));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+
+        let output = run_frame_key(&ctx, &mut app, Key::W, ctrl());
+        assert!(
+            !asked_to_close(&output),
+            "Ctrl+W leaves the window open off the Mac"
+        );
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn cmd_and_ctrl_comma_open_the_settings_page() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(SAME));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+
+        for (modifiers, name) in [(mac_cmd(), "Cmd+Comma"), (ctrl(), "Ctrl+Comma")] {
+            app.page = Page::Today;
+            let output = run_frame_key(&ctx, &mut app, Key::Comma, modifiers);
+            output.drop_without_applying_deltas();
+            assert_eq!(app.page, Page::Setup, "{name} opens the Settings page");
+        }
+    }
+
+    #[test]
+    fn a_start_opens_on_the_page_the_last_run_showed() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(SAME));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+        assert_eq!(app.page, Page::Markets, "the first start opens on Markets");
+
+        for (last, next) in [
+            (Page::Orders, Page::Orders),
+            (Page::Characters, Page::Characters),
+            (Page::Today, Page::Markets),
+        ] {
+            app.startup = Startup::Ready;
+            app.go_to(last);
+            run_frame(&ctx, &mut app);
+            let again = App::new(
+                &Context::default(),
+                config(dir.path().join("data"), dir.path().join("cache")),
+            )
+            .expect("the app starts again");
+            assert_eq!(again.page, next, "after closing on {last:?}");
+        }
     }
 
     #[test]

@@ -280,7 +280,7 @@ fn start_with_clock(fake: Fake, folders: &Folders, clock: Arc<AtomicI64>) -> Har
     let mut harness = Harness::builder()
         .with_size(vec2(1280.0, 800.0))
         .with_max_steps(crate::SETTLE_STEPS)
-        .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
+        .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
     harness.state_mut().show_page(Page::Build);
     harness
 }
@@ -317,7 +317,7 @@ fn build_page_shown(harness: &Harness<'_, App>) -> bool {
         .all(|panel| shown(harness, panel))
 }
 
-/// Finishes a first run: the app starts on Today, waits for the welcome, then takes
+/// Finishes a first run: shows Today, waits for the welcome, then takes
 /// `Try without logging in`.
 fn finish_first_run(harness: &mut Harness<'_, App>) {
     harness.state_mut().show_page(Page::Today);

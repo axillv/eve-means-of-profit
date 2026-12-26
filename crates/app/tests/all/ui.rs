@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, Node};
-use eve_means_of_profit::{Shared, images};
+use eve_means_of_profit::rail::Page;
+use eve_means_of_profit::{App, AppConfig, Shared, images};
 
 /// An image server that never answers, so a snapshot does not depend on the network.
 pub(crate) struct NoImages;
@@ -28,6 +29,14 @@ static EMPTY_IMAGES: LazyLock<tempfile::TempDir> =
 /// whatever the image server answered during the run.
 pub(crate) fn no_images<S>(harness: &mut Harness<'_, S>) {
     images::init(&harness.ctx, EMPTY_IMAGES.path(), Arc::new(NoImages));
+}
+
+/// The app with Today on show from its first frame. A real start opens on Markets, which reports
+/// the hub stations the small test game data lacks; tests of other pages must not see that notice.
+pub(crate) fn start_on_today(ctx: &egui::Context, config: AppConfig) -> App {
+    let mut app = App::new(ctx, config).expect("the app starts");
+    app.show_page(Page::Today);
+    app
 }
 
 /// Waits until the app's worker has run every job queued so far, the start-up reads included.
