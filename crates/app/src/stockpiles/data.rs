@@ -868,8 +868,9 @@ fn material_stock(
     for row in rows {
         let hold = holds.get(&row.type_id).copied().unwrap_or(0);
         let take = match row.target {
-            Some(target) => hold.min(target),
-            None => hold,
+            // An unread hub may still want more, so everything held stays with the row.
+            Some(target) if !row.unread => hold.min(target),
+            _ => hold,
         };
         if take == 0 {
             continue;
@@ -2109,7 +2110,7 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_part_beside_an_unread_hub_is_the_target_shown_and_bought() {
+    fn a_typed_part_beside_an_unread_hub_is_shown_and_keeps_all_it_holds() {
         let dir = TempDir::new().expect("a temp folder");
         let mut cx = shared(&dir, Box::new(NoHttp));
         let hub_id = cx.store.add_hub("Hub").expect("the hub is made");
@@ -2125,6 +2126,8 @@ mod tests {
             vec![target(TRITANIUM, 1, false, Some(hub_id))],
             vec![assets_filter()],
         );
+        both.targets.push(target(RIFTER, 1, true, None));
+        give_assets(&mut cx, vec![asset(1, TRITANIUM, 500)]);
         both.includes = vec![mop_core::stockpile::Include {
             stockpile_id: typed,
             count: 1,
@@ -2134,12 +2137,25 @@ mod tests {
         let mut data = PageData::default();
         data.ensure(&mut cx);
         let contents = data.contents.as_ref().expect("the contents are loaded");
-        let row = &contents.rows[0];
+        let row = contents
+            .rows
+            .iter()
+            .find(|row| row.type_id == TRITANIUM)
+            .expect("the Tritanium row");
         assert!(row.unread);
         assert_eq!(row.target, Some(60));
-        assert_eq!(row.short, 60);
+        assert_eq!(row.have, 500);
+        assert_eq!(row.short, 0);
         assert_eq!(row.full, None, "the whole target is not known");
-        assert_eq!(contents.footer.buy.rows[0].to_buy, 60);
+        // The hub may want all 500, so the Rifter's 32,000 are bought.
+        let tritanium = contents
+            .footer
+            .buy
+            .rows
+            .iter()
+            .find(|row| row.type_id == TRITANIUM)
+            .expect("Tritanium is bought");
+        assert_eq!(tritanium.to_buy, 32_000);
     }
 
     #[test]
