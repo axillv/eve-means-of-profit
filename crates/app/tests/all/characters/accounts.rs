@@ -994,3 +994,19 @@ fn a_click_elsewhere_keeps_what_was_typed_and_closes_an_empty_popover() {
     assert_eq!(field_text(&harness, "Name"), None);
     assert_eq!(accounts_in(&mut harness).len(), 2, "Escape adds nothing");
 }
+
+#[test]
+fn a_changed_date_survives_a_click_elsewhere() {
+    let env = env();
+    seed_account(&env, "Main acct", &[MAIN]);
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    until(&mut harness, "the account row", |h| shown(h, "Main acct"));
+    open_set_plex(&mut harness, "Main acct");
+    type_into(&mut harness, "Date", "1970-01-10");
+    click_elsewhere(&mut harness);
+    assert_eq!(field_text(&harness, "Date").as_deref(), Some("1970-01-10"));
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+    assert_eq!(field_text(&harness, "Date"), None);
+}

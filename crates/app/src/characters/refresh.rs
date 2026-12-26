@@ -1226,4 +1226,105 @@ mod tests {
         });
         assert!(matches!(done, Some(None)));
     }
+
+    /// A target that holds all four kinds, read at 500.
+    fn full_target() -> Target {
+        Target {
+            id: CHARACTER,
+            name: "Main".to_owned(),
+            data: CharacterData {
+                character_id: CHARACTER,
+                assets: Some(held(
+                    OwnedAssets {
+                        assets: CharacterAssets {
+                            character_id: 90_000_001,
+                            updated: Some(500),
+                            assets: Vec::new(),
+                        },
+                        names: BTreeMap::new(),
+                    },
+                    500,
+                )),
+                orders: Some(held(Vec::new(), 500)),
+                jobs: Some(held(Vec::new(), 500)),
+                wallet: Some(held(Money::ZERO, 500)),
+            },
+        }
+    }
+
+    /// Which of assets, orders, jobs and wallet are held.
+    fn kinds_held(data: &CharacterData) -> [bool; 4] {
+        [
+            data.assets.is_some(),
+            data.orders.is_some(),
+            data.jobs.is_some(),
+            data.wallet.is_some(),
+        ]
+    }
+
+    #[test]
+    fn only_the_kind_without_permission_is_forgotten() {
+        fn refuse(kind: Kind) -> Results {
+            vec![(
+                kind,
+                Err(EsiError::NoPermission {
+                    permission: "the kind",
+                }),
+            )]
+        }
+        type Case = (fn(&mut CharacterData) -> Results, [bool; 4]);
+        let cases: [Case; 4] = [
+            (|_| refuse(Kind::Assets), [false, true, true, true]),
+            (|_| refuse(Kind::Orders), [true, false, true, true]),
+            (|_| refuse(Kind::Jobs), [true, true, false, true]),
+            (|_| refuse(Kind::Wallet), [true, true, true, false]),
+        ];
+        for (script, expected) in cases {
+            let mut eve = FakeEve::new(script);
+            let (outcome, _) = refresh_one(
+                &mut eve,
+                full_target(),
+                &StructureNames::new(),
+                1_000,
+                &mut None,
+            );
+            let data = outcome.data.expect("the changed data");
+            assert_eq!(kinds_held(&data), expected);
+        }
+    }
+
+    #[test]
+    fn a_failed_refresh_never_makes_data_disappear() {
+        fn all(error: fn() -> EsiError) -> Results {
+            Kind::ALL
+                .into_iter()
+                .map(|kind| (kind, Err(error())))
+                .collect()
+        }
+        let scripts: [fn(&mut CharacterData) -> Results; 5] = [
+            |_| all(|| EsiError::Network("offline".to_owned())),
+            |_| {
+                all(|| EsiError::Forbidden {
+                    route: "/wallet".to_owned(),
+                })
+            },
+            |_| all(|| EsiError::LoginExpired),
+            |_| all(|| EsiError::Keychain("locked".to_owned())),
+            |_| all(|| EsiError::ErrorLimited { reset_seconds: 30 }),
+        ];
+        for script in scripts {
+            let mut eve = FakeEve::new(script);
+            let (outcome, _) = refresh_one(
+                &mut eve,
+                full_target(),
+                &StructureNames::new(),
+                1_000,
+                &mut None,
+            );
+            assert!(
+                outcome.data.is_none(),
+                "nothing changed, so the page keeps what it holds"
+            );
+        }
+    }
 }

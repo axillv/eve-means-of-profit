@@ -35,10 +35,7 @@ impl State {
         self.add
             .as_ref()
             .is_some_and(|edit| !edit.name.trim().is_empty())
-            || self
-                .plex
-                .as_ref()
-                .is_some_and(|edit| !edit.count.trim().is_empty())
+            || self.plex.as_ref().is_some_and(PlexEdit::typed)
     }
 }
 
@@ -67,6 +64,14 @@ struct PlexEdit {
     popup: Rect,
     count: String,
     date: String,
+    /// The date the popover opened with, so a changed one counts as typed.
+    opened_date: String,
+}
+
+impl PlexEdit {
+    fn typed(&self) -> bool {
+        !self.count.trim().is_empty() || self.date != self.opened_date
+    }
 }
 
 /// One account row, worked out before the table draws it.
@@ -304,6 +309,7 @@ fn table(
                             popup: Rect::NOTHING,
                             count: String::new(),
                             date: date_text(today),
+                            opened_date: date_text(today),
                         });
                     }
                 }
@@ -410,7 +416,7 @@ fn add_popover(ui: &mut Ui, cx: &mut Shared, style: &Style, state: &mut State) {
 }
 
 /// Draws the open `Set PLEX` popover: the PLEX and Date fields and Save. Enter saves. Escape
-/// closes it without saving, and so does a click outside while no count is typed.
+/// closes it without saving, and so does a click outside while nothing is typed.
 fn plex_popover(
     ui: &mut Ui,
     cx: &mut Shared,
@@ -430,8 +436,8 @@ fn plex_popover(
                 .interact_pos()
                 .is_some_and(|at| !edit.anchor.contains(at) && !edit.popup.contains(at))
     });
-    // A click elsewhere closes only an empty popover: a typed count goes on Save or Escape alone.
-    if escape || (outside && edit.count.trim().is_empty()) {
+    // A click elsewhere closes only an untouched popover: typed text goes on Save or Escape alone.
+    if escape || (outside && !edit.typed()) {
         return;
     }
     let mut save = false;
@@ -677,7 +683,10 @@ fn parse_plex(text: &str) -> Result<u64, String> {
         Some(mark @ (',' | '.' | ' ' | '\u{A0}' | '\u{202F}')) => {
             let mut groups = trimmed.split(mark);
             let first = groups.next().unwrap_or_default();
-            if !(1..=3).contains(&first.len()) || groups.any(|group| group.len() != 3) {
+            if first.starts_with('0')
+                || !(1..=3).contains(&first.len())
+                || groups.any(|group| group.len() != 3)
+            {
                 return Err(REFUSED.to_owned());
             }
             trimmed.replace(mark, "")
@@ -888,6 +897,7 @@ mod tests {
         assert_eq!(parse_plex("1.234.567"), Ok(1_234_567));
         assert_eq!(parse_plex("0"), Ok(0));
         for typed in [
+            "0.500",
             "1,5",
             "1.5",
             "12,50",
