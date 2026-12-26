@@ -20,6 +20,7 @@ pub mod kit;
 pub mod markets;
 pub mod net_worth;
 pub mod orders;
+pub mod permissions;
 pub mod rail;
 pub mod selection;
 pub mod session;

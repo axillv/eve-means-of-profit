@@ -6,6 +6,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 use egui::{Area, Context, Id, Key, Order, Rect, TextEdit, Ui, WidgetInfo, WidgetType, pos2, vec2};
+use mop_esi::permissions;
 
 use crate::Shared;
 use crate::kit::controls::{ChipState, chip};
@@ -147,7 +148,12 @@ impl PlaceSearch {
         if query.chars().count() < 3 || query == self.asked {
             return;
         }
-        let Some(character) = cx.session.characters().first() else {
+        let characters = cx.session.characters();
+        let Some(character) = characters
+            .iter()
+            .find(|character| character.permits(permissions::STRUCTURE_SEARCH))
+            .or_else(|| characters.first())
+        else {
             return;
         };
         let character_id = character.id;

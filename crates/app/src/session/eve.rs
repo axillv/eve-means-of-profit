@@ -18,6 +18,7 @@ use mop_esi::error::EsiError;
 use mop_esi::http::{Http, UreqHttp, encode};
 use mop_esi::industry::{self, IndustryData, IndustryKind};
 use mop_esi::layer::Layer;
+use mop_esi::permissions;
 use mop_esi::places::{self, NamingReport, StructureNames};
 use mop_esi::saved;
 use mop_esi::secrets::{fallback_warning, open_secrets};
@@ -197,7 +198,7 @@ pub trait EveAccess: Send {
 /// folder in the user's home.
 pub struct LiveEve {
     auth: Auth,
-    http: UreqHttp,
+    http: Box<dyn Http>,
     esi_dir: PathBuf,
     jeve_dir: Option<PathBuf>,
     warning: Option<String>,
@@ -220,7 +221,7 @@ impl LiveEve {
         let auth = Auth::open(&esi_dir, Box::new(UreqHttp::new()), secrets, CLIENT_ID)?;
         Ok(Self {
             auth,
-            http: UreqHttp::new(),
+            http: Box::new(UreqHttp::new()),
             esi_dir,
             jeve_dir: profiles_dir(),
             warning,
@@ -332,7 +333,7 @@ impl EveAccess for LiveEve {
         open_market_with(
             &mut self.auth,
             &self.esi_dir,
-            &self.http,
+            &*self.http,
             character_id,
             type_id,
             now,
@@ -348,7 +349,7 @@ impl EveAccess for LiveEve {
         search_structures_with(
             &mut self.auth,
             &self.esi_dir,
-            &self.http,
+            &*self.http,
             character_id,
             text,
             now,
@@ -364,7 +365,7 @@ impl EveAccess for LiveEve {
         structure_info_with(
             &mut self.auth,
             &self.esi_dir,
-            &self.http,
+            &*self.http,
             character_id,
             structure_id,
             now,
@@ -381,7 +382,7 @@ impl EveAccess for LiveEve {
         structure_orders_with(
             &mut self.auth,
             &self.esi_dir,
-            &self.http,
+            &*self.http,
             character_id,
             structure_id,
             system,
@@ -394,7 +395,7 @@ impl EveAccess for LiveEve {
         data: &mut CharacterData,
         now: i64,
     ) -> Vec<(Kind, Result<Refreshed, EsiError>)> {
-        let mut layer = match Layer::open(&self.esi_dir, &self.http) {
+        let mut layer = match Layer::open(&self.esi_dir, &*self.http) {
             Ok(layer) => layer,
             Err(error) => return vec![(Kind::Assets, Err(error))],
         };
@@ -407,7 +408,7 @@ impl EveAccess for LiveEve {
         kind: IndustryKind,
         now: i64,
     ) -> Result<Refreshed, EsiError> {
-        let mut layer = Layer::open(&self.esi_dir, &self.http)?;
+        let mut layer = Layer::open(&self.esi_dir, &*self.http)?;
         let done = industry::refresh_industry(data, kind, &mut layer, now)?;
         save_fetched(&self.esi_dir, data, kind)?;
         Ok(done)
@@ -418,14 +419,13 @@ impl EveAccess for LiveEve {
         character_id: u64,
         now: i64,
     ) -> Result<(CharacterSkills, Vec<NpcStanding>), EsiError> {
-        let Ok(character) = u32::try_from(character_id) else {
-            return Err(EsiError::UnknownCharacter(character_id));
-        };
-        let token = self.auth.access_token(character_id, now)?;
-        let mut layer = Layer::open(&self.esi_dir, &self.http)?;
-        let skills = skills::read_skills(&mut layer, now, &token, character)?;
-        let standings = skills::read_standings(&mut layer, now, &token, character)?;
-        Ok((skills, standings))
+        read_skills_and_standings_with(
+            &mut self.auth,
+            &self.esi_dir,
+            &*self.http,
+            character_id,
+            now,
+        )
     }
 
     fn read_wallet_history(
@@ -433,14 +433,13 @@ impl EveAccess for LiveEve {
         character_id: u64,
         now: i64,
     ) -> Result<(Vec<JournalEntry>, Vec<WalletTransaction>), EsiError> {
-        let Ok(character) = u32::try_from(character_id) else {
-            return Err(EsiError::UnknownCharacter(character_id));
-        };
-        let token = self.auth.access_token(character_id, now)?;
-        let mut layer = Layer::open(&self.esi_dir, &self.http)?;
-        let journal = wallet::read_journal(&mut layer, &token, character, now)?;
-        let transactions = wallet::read_transactions(&mut layer, &token, character, now)?;
-        Ok((journal.data, transactions.data))
+        read_wallet_history_with(
+            &mut self.auth,
+            &self.esi_dir,
+            &*self.http,
+            character_id,
+            now,
+        )
     }
 
     fn name_structures(
@@ -453,6 +452,7 @@ impl EveAccess for LiveEve {
             .auth
             .characters()
             .iter()
+            .filter(|character| character.permits(permissions::STRUCTURE_NAMES))
             .filter_map(|character| i64::try_from(character.id).ok())
             .collect();
         places::name_structures(
@@ -461,7 +461,7 @@ impl EveAccess for LiveEve {
             ids,
             &characters,
             &mut self.auth,
-            &self.http,
+            &*self.http,
             now,
         )
     }
@@ -484,6 +484,25 @@ impl EveAccess for LiveEve {
     }
 }
 
+/// Checks that `character_id` is a login and holds `scope` before a token is asked for.
+fn ensure_permitted(auth: &Auth, character_id: u64, scope: &'static str) -> Result<(), EsiError> {
+    let Some(character) = auth
+        .characters()
+        .iter()
+        .find(|character| character.id == character_id)
+    else {
+        return Err(EsiError::UnknownCharacter(character_id));
+    };
+    if character.permits(scope) {
+        return Ok(());
+    }
+    let permission = match permissions::label(scope) {
+        Some(label) => label,
+        None => scope,
+    };
+    Err(EsiError::NoPermission { permission })
+}
+
 /// Opens the market details window as `character_id` through the shared ESI layer.
 fn open_market_with(
     auth: &mut Auth,
@@ -493,6 +512,7 @@ fn open_market_with(
     type_id: TypeId,
     now: i64,
 ) -> Result<(), EsiError> {
+    ensure_permitted(auth, character_id, permissions::ITEM_WINDOWS)?;
     let token = auth.access_token(character_id, now)?;
     let mut layer = Layer::open(esi_dir, http)?;
     let group = format!("{character_id}/ui");
@@ -512,12 +532,13 @@ fn search_structures_with(
     text: &str,
     now: i64,
 ) -> Result<Vec<i64>, EsiError> {
-    if text.chars().count() < 3 {
-        return Ok(Vec::new());
-    }
     let Ok(character) = u32::try_from(character_id) else {
         return Err(EsiError::UnknownCharacter(character_id));
     };
+    ensure_permitted(auth, character_id, permissions::STRUCTURE_SEARCH)?;
+    if text.chars().count() < 3 {
+        return Ok(Vec::new());
+    }
     let token = auth.access_token(character_id, now)?;
     let mut layer = Layer::open(esi_dir, http)?;
     let route = format!("/characters/{character}/search/");
@@ -565,6 +586,7 @@ fn structure_info_with(
     let Ok(character) = u32::try_from(character_id) else {
         return Err(EsiError::UnknownCharacter(character_id));
     };
+    ensure_permitted(auth, character_id, permissions::STRUCTURE_NAMES)?;
     let token = auth.access_token(character_id, now)?;
     let mut layer = Layer::open(esi_dir, http)?;
     let route = format!("/universe/structures/{structure_id}/");
@@ -618,6 +640,7 @@ fn structure_orders_with(
     system: u32,
     now: i64,
 ) -> Result<Option<Vec<mop_market::book::Order>>, EsiError> {
+    ensure_permitted(auth, character_id, permissions::STRUCTURE_MARKETS)?;
     let token = auth.access_token(character_id, now)?;
     let mut layer = Layer::open(esi_dir, http)?;
     match mop_market::structure::fetch_structure_orders(
@@ -638,6 +661,45 @@ fn structure_orders_with(
             })
         }
     }
+}
+
+/// Reads `character_id`'s skills and standings through the shared ESI layer.
+fn read_skills_and_standings_with(
+    auth: &mut Auth,
+    esi_dir: &Path,
+    http: &dyn Http,
+    character_id: u64,
+    now: i64,
+) -> Result<(CharacterSkills, Vec<NpcStanding>), EsiError> {
+    let Ok(character) = u32::try_from(character_id) else {
+        return Err(EsiError::UnknownCharacter(character_id));
+    };
+    ensure_permitted(auth, character_id, permissions::SKILLS)?;
+    ensure_permitted(auth, character_id, permissions::STANDINGS)?;
+    let token = auth.access_token(character_id, now)?;
+    let mut layer = Layer::open(esi_dir, http)?;
+    let skills = skills::read_skills(&mut layer, now, &token, character)?;
+    let standings = skills::read_standings(&mut layer, now, &token, character)?;
+    Ok((skills, standings))
+}
+
+/// Reads `character_id`'s wallet journal and market transactions through the shared ESI layer.
+fn read_wallet_history_with(
+    auth: &mut Auth,
+    esi_dir: &Path,
+    http: &dyn Http,
+    character_id: u64,
+    now: i64,
+) -> Result<(Vec<JournalEntry>, Vec<WalletTransaction>), EsiError> {
+    let Ok(character) = u32::try_from(character_id) else {
+        return Err(EsiError::UnknownCharacter(character_id));
+    };
+    ensure_permitted(auth, character_id, permissions::WALLET)?;
+    let token = auth.access_token(character_id, now)?;
+    let mut layer = Layer::open(esi_dir, http)?;
+    let journal = wallet::read_journal(&mut layer, &token, character, now)?;
+    let transactions = wallet::read_transactions(&mut layer, &token, character, now)?;
+    Ok((journal.data, transactions.data))
 }
 
 /// Saves the `kind` just fetched into `data` to the industry file in `dir`. Only that kind is
@@ -772,11 +834,20 @@ mod tests {
     }
 
     fn open_auth_recording(dir: &Path) -> (Auth, Arc<Mutex<Vec<HttpRequest>>>) {
+        open_auth_with(dir, &SCOPES, &SCOPES)
+    }
+
+    /// Auth with the given scopes for One and Two, recording every request the auth client sees.
+    fn open_auth_with(
+        dir: &Path,
+        one: &[&str],
+        two: &[&str],
+    ) -> (Auth, Arc<Mutex<Vec<HttpRequest>>>) {
         let characters = json!({
             "version": 1,
             "characters": [
-                {"id": ONE, "name": "One", "scopes": ["esi-ui.open_window.v1"], "added_at": 1, "login": "ok"},
-                {"id": TWO, "name": "Two", "scopes": ["esi-ui.open_window.v1"], "added_at": 1, "login": "ok"},
+                {"id": ONE, "name": "One", "scopes": one, "added_at": 1, "login": "ok"},
+                {"id": TWO, "name": "Two", "scopes": two, "added_at": 1, "login": "ok"},
             ],
         });
         let tokens = json!({
@@ -941,7 +1012,7 @@ mod tests {
         auth.access_token(ONE, NOW).expect("renewed");
         let live = LiveEve {
             auth,
-            http: UreqHttp::new(),
+            http: Box::new(UreqHttp::new()),
             esi_dir: dir.to_path_buf(),
             jeve_dir: None,
             warning: None,
@@ -1365,5 +1436,326 @@ mod tests {
             orders,
             Err(EsiError::UnknownCharacter(id)) if id == ONE
         ));
+    }
+
+    fn assert_no_permission<T: std::fmt::Debug>(result: Result<T, EsiError>, expected: &str) {
+        match result {
+            Err(EsiError::NoPermission { permission }) => assert_eq!(permission, expected),
+            other => panic!("expected NoPermission for {expected}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn opening_the_market_without_item_windows_is_refused_and_sends_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut auth, auth_calls) =
+            open_auth_with(dir.path(), &[permissions::ASSETS], &[permissions::ASSETS]);
+        let http = FakeHttp::replying(204);
+
+        let result = open_market_with(&mut auth, dir.path(), &http, ONE, 34, NOW);
+
+        assert_no_permission(result, "Item windows");
+        assert_eq!(http.calls().len(), 0);
+        assert_eq!(locked(&auth_calls).len(), 0);
+    }
+
+    #[test]
+    fn opening_the_market_with_only_item_windows_still_posts() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut auth, _calls) = open_auth_with(
+            dir.path(),
+            &[permissions::ITEM_WINDOWS],
+            &[permissions::ITEM_WINDOWS],
+        );
+        let http = FakeHttp::replying(204);
+
+        open_market_with(&mut auth, dir.path(), &http, ONE, 34, NOW).expect("open");
+
+        assert_eq!(http.calls().len(), 1);
+    }
+
+    #[test]
+    fn searching_structures_without_structure_search_is_refused_and_sends_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut auth, auth_calls) =
+            open_auth_with(dir.path(), &[permissions::ASSETS], &[permissions::ASSETS]);
+        let http = FakeHttp::replying_with(200, r#"{"structure":[1028858195912]}"#);
+
+        let result = search_structures_with(&mut auth, dir.path(), &http, ONE, "Jita", NOW);
+
+        assert_no_permission(result, "Structure search");
+        assert_eq!(http.calls().len(), 0);
+        assert_eq!(locked(&auth_calls).len(), 0);
+    }
+
+    #[test]
+    fn searching_structures_with_only_structure_search_still_searches() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut auth, _calls) = open_auth_with(
+            dir.path(),
+            &[permissions::STRUCTURE_SEARCH],
+            &[permissions::STRUCTURE_SEARCH],
+        );
+        let http = FakeHttp::replying_with(200, r#"{"structure":[1028858195912]}"#);
+
+        let ids =
+            search_structures_with(&mut auth, dir.path(), &http, ONE, "Jita", NOW).expect("search");
+
+        assert_eq!(ids, vec![1_028_858_195_912]);
+        assert_eq!(http.calls().len(), 1);
+    }
+
+    #[test]
+    fn reading_a_structure_without_structure_names_is_refused_and_sends_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut auth, auth_calls) =
+            open_auth_with(dir.path(), &[permissions::ASSETS], &[permissions::ASSETS]);
+        let http = FakeHttp::replying_with(
+            200,
+            r#"{"name":"Jita Trade Hub","solar_system_id":30000142}"#,
+        );
+
+        let result = structure_info_with(&mut auth, dir.path(), &http, ONE, 1_028_858_195_912, NOW);
+
+        assert_no_permission(result, "Structure names");
+        assert_eq!(http.calls().len(), 0);
+        assert_eq!(locked(&auth_calls).len(), 0);
+    }
+
+    #[test]
+    fn reading_a_structure_with_only_structure_names_still_reads() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut auth, _calls) = open_auth_with(
+            dir.path(),
+            &[permissions::STRUCTURE_NAMES],
+            &[permissions::STRUCTURE_NAMES],
+        );
+        let http = FakeHttp::replying_with(
+            200,
+            r#"{"name":"Jita Trade Hub","solar_system_id":30000142}"#,
+        );
+
+        let info = structure_info_with(&mut auth, dir.path(), &http, ONE, 1_028_858_195_912, NOW)
+            .expect("info");
+
+        assert_eq!(
+            info.map(|info| info.name),
+            Some("Jita Trade Hub".to_owned())
+        );
+        assert_eq!(http.calls().len(), 1);
+    }
+
+    #[test]
+    fn reading_structure_orders_without_structure_markets_is_refused_and_sends_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut auth, auth_calls) =
+            open_auth_with(dir.path(), &[permissions::ASSETS], &[permissions::ASSETS]);
+        let http = FakeHttp::replying_with(200, PAGE_1);
+
+        let result =
+            structure_orders_with(&mut auth, dir.path(), &http, ONE, STRUCTURE, SYSTEM, NOW);
+
+        assert_no_permission(result, "Structure markets");
+        assert_eq!(http.calls().len(), 0);
+        assert_eq!(locked(&auth_calls).len(), 0);
+    }
+
+    #[test]
+    fn reading_structure_orders_with_only_structure_markets_still_reads() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut auth, _calls) = open_auth_with(
+            dir.path(),
+            &[permissions::STRUCTURE_MARKETS],
+            &[permissions::STRUCTURE_MARKETS],
+        );
+        let http = FakeHttp::replying_with(200, PAGE_1);
+
+        let orders =
+            structure_orders_with(&mut auth, dir.path(), &http, ONE, STRUCTURE, SYSTEM, NOW)
+                .expect("orders")
+                .expect("some orders");
+
+        assert_eq!(orders.len(), 1);
+        assert_eq!(http.calls().len(), 1);
+    }
+
+    #[test]
+    fn reading_skills_and_standings_without_either_permission_is_refused_and_sends_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut auth, auth_calls) = open_auth_with(
+            dir.path(),
+            &[permissions::STANDINGS],
+            &[permissions::STANDINGS],
+        );
+        let http = ScriptedHttp::new(Vec::new());
+
+        let result = read_skills_and_standings_with(&mut auth, dir.path(), &http, ONE, NOW);
+
+        assert_no_permission(result, "Skills");
+        assert_eq!(http.calls().len(), 0);
+        assert_eq!(locked(&auth_calls).len(), 0);
+
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut auth, auth_calls) =
+            open_auth_with(dir.path(), &[permissions::SKILLS], &[permissions::SKILLS]);
+        let http = ScriptedHttp::new(Vec::new());
+
+        let result = read_skills_and_standings_with(&mut auth, dir.path(), &http, ONE, NOW);
+
+        assert_no_permission(result, "Standings");
+        assert_eq!(http.calls().len(), 0);
+        assert_eq!(locked(&auth_calls).len(), 0);
+    }
+
+    #[test]
+    fn reading_skills_and_standings_with_both_permissions_still_reads() {
+        let dir = tempfile::tempdir().expect("dir");
+        let scopes = [permissions::SKILLS, permissions::STANDINGS];
+        let (mut auth, _calls) = open_auth_with(dir.path(), &scopes, &scopes);
+        let http = ScriptedHttp::new(vec![
+            ScriptedHttp::reply(
+                200,
+                &[],
+                r#"{"skills":[{"skill_id":3327,"active_skill_level":4}],"total_sp":12345}"#,
+            ),
+            ScriptedHttp::reply(200, &[], "[]"),
+        ]);
+
+        let (skills, standings) =
+            read_skills_and_standings_with(&mut auth, dir.path(), &http, ONE, NOW)
+                .expect("skills and standings");
+
+        assert_eq!(skills.total_sp, 12_345);
+        assert_eq!(skills.levels.get(&3327), Some(&4));
+        assert!(standings.is_empty());
+        assert_eq!(http.calls().len(), 2);
+    }
+
+    #[test]
+    fn reading_wallet_history_without_wallet_is_refused_and_sends_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut auth, auth_calls) =
+            open_auth_with(dir.path(), &[permissions::ASSETS], &[permissions::ASSETS]);
+        let http = ScriptedHttp::new(Vec::new());
+
+        let result = read_wallet_history_with(&mut auth, dir.path(), &http, ONE, NOW);
+
+        assert_no_permission(result, "Wallet");
+        assert_eq!(http.calls().len(), 0);
+        assert_eq!(locked(&auth_calls).len(), 0);
+    }
+
+    #[test]
+    fn reading_wallet_history_with_only_wallet_still_reads() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut auth, _calls) =
+            open_auth_with(dir.path(), &[permissions::WALLET], &[permissions::WALLET]);
+        let http = ScriptedHttp::new(vec![
+            ScriptedHttp::reply(200, &[], "[]"),
+            ScriptedHttp::reply(200, &[], "[]"),
+        ]);
+
+        let (journal, transactions) =
+            read_wallet_history_with(&mut auth, dir.path(), &http, ONE, NOW)
+                .expect("wallet history");
+
+        assert!(journal.is_empty());
+        assert!(transactions.is_empty());
+        assert_eq!(http.calls().len(), 2);
+    }
+
+    #[test]
+    fn naming_structures_asks_only_the_permitted_character() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (auth, auth_calls) = open_auth_with(
+            dir.path(),
+            &[permissions::STRUCTURE_NAMES],
+            &[permissions::ITEM_WINDOWS],
+        );
+        let calls: Arc<Mutex<Vec<HttpRequest>>> = Arc::default();
+        let http = FakeHttp {
+            status: 200,
+            body: br#"{"name":"Home Fort","solar_system_id":30004759}"#.to_vec(),
+            calls: Arc::clone(&calls),
+        };
+        let mut live = LiveEve {
+            auth,
+            http: Box::new(http),
+            esi_dir: dir.path().to_path_buf(),
+            jeve_dir: None,
+            warning: None,
+            pending: None,
+        };
+        let structure = i64::try_from(STRUCTURE).expect("structure id");
+        let mut names = StructureNames::new();
+
+        let report = live
+            .name_structures(&mut names, &[structure], NOW)
+            .expect("named");
+
+        assert_eq!(report.asked, 1);
+        assert!(report.failed.is_empty());
+        let sent = locked(&calls);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].url,
+            "https://esi.evetech.net/universe/structures/1028858195912"
+        );
+        assert!(
+            sent[0].headers.iter().any(|(name, value)| {
+                name == "Authorization" && value == "Bearer access-90000001"
+            })
+        );
+        let auth_sent = locked(&auth_calls);
+        assert_eq!(auth_sent.len(), 1);
+        assert!(
+            String::from_utf8_lossy(auth_sent[0].body.as_deref().unwrap_or_default())
+                .contains("refresh-90000001")
+        );
+    }
+
+    #[test]
+    fn naming_structures_with_no_permitted_character_asks_nothing_and_keeps_the_names() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (auth, auth_calls) = open_auth_with(
+            dir.path(),
+            &[permissions::ITEM_WINDOWS],
+            &[permissions::ITEM_WINDOWS],
+        );
+        let calls: Arc<Mutex<Vec<HttpRequest>>> = Arc::default();
+        let http = FakeHttp {
+            status: 200,
+            body: br#"{"name":"Home Fort","solar_system_id":30004759}"#.to_vec(),
+            calls: Arc::clone(&calls),
+        };
+        let mut live = LiveEve {
+            auth,
+            http: Box::new(http),
+            esi_dir: dir.path().to_path_buf(),
+            jeve_dir: None,
+            warning: None,
+            pending: None,
+        };
+        let structure = i64::try_from(STRUCTURE).expect("structure id");
+        let mut names = StructureNames::from([(
+            structure,
+            places::StructureEntry {
+                name: Some("Held".to_owned()),
+                system_id: Some(SYSTEM),
+                refused: false,
+                checked_at: 1,
+            },
+        )]);
+        let before = names.clone();
+
+        let report = live
+            .name_structures(&mut names, &[structure], NOW)
+            .expect("nothing asked");
+
+        assert_eq!(report.asked, 0);
+        assert!(report.failed.is_empty());
+        assert!(locked(&calls).is_empty());
+        assert!(locked(&auth_calls).is_empty());
+        assert_eq!(names, before);
     }
 }

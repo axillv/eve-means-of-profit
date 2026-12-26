@@ -213,40 +213,46 @@ fn refresh_one(
     let mut expired = false;
     let mut limited: Option<u64> = None;
     for (kind, result) in results {
-        // Cannot saturate: this adds one per kind, and there are only four kinds per target.
-        tally.asked = tally.asked.saturating_add(1);
         match result {
-            Ok(Refreshed::Fetched) => {
-                fetched = true;
-                if let Some(store) = store.as_mut() {
-                    if let Err(error) = record_fetched(store, &data, kind) {
-                        notices.push(Notice::error(format!(
-                            "Could not record the {} of {name}: {error}",
-                            kind_name(kind)
-                        )));
+            Err(EsiError::NoPermission { .. }) => {}
+            result => {
+                // Cannot saturate: this adds one per kind, and there are only four kinds per target.
+                tally.asked = tally.asked.saturating_add(1);
+                match result {
+                    Ok(Refreshed::Fetched) => {
+                        fetched = true;
+                        if let Some(store) = store.as_mut() {
+                            if let Err(error) = record_fetched(store, &data, kind) {
+                                notices.push(Notice::error(format!(
+                                    "Could not record the {} of {name}: {error}",
+                                    kind_name(kind)
+                                )));
+                            }
+                            if kind == Kind::Wallet
+                                && let Err(text) = save_wallet_history(eve, store, id, now)
+                            {
+                                notices.push(Notice::error(format!(
+                                    "Could not save the wallet history of {name}: {text}"
+                                )));
+                            }
+                        }
                     }
-                    if kind == Kind::Wallet
-                        && let Err(text) = save_wallet_history(eve, store, id, now)
-                    {
-                        notices.push(Notice::error(format!(
-                            "Could not save the wallet history of {name}: {text}"
-                        )));
+                    Ok(Refreshed::NotYet { until }) => {
+                        // Cannot saturate: not_yet counts at most the same kinds that asked counts.
+                        tally.not_yet = tally.not_yet.saturating_add(1);
+                        tally.soonest =
+                            Some(tally.soonest.map_or(until, |soonest| soonest.min(until)));
                     }
+                    Err(EsiError::LoginExpired) => expired = true,
+                    Err(EsiError::ErrorLimited { reset_seconds }) => {
+                        limited = limited.or(Some(reset_seconds));
+                    }
+                    Err(error) => notices.push(Notice::error(format!(
+                        "Could not refresh {name} {}: {error}",
+                        kind_name(kind)
+                    ))),
                 }
             }
-            Ok(Refreshed::NotYet { until }) => {
-                // Cannot saturate: not_yet counts at most the same kinds that asked counts.
-                tally.not_yet = tally.not_yet.saturating_add(1);
-                tally.soonest = Some(tally.soonest.map_or(until, |soonest| soonest.min(until)));
-            }
-            Err(EsiError::LoginExpired) => expired = true,
-            Err(EsiError::ErrorLimited { reset_seconds }) => {
-                limited = limited.or(Some(reset_seconds));
-            }
-            Err(error) => notices.push(Notice::error(format!(
-                "Could not refresh {name} {}: {error}",
-                kind_name(kind)
-            ))),
         }
     }
     if let Some(seconds) = limited {
@@ -356,6 +362,7 @@ fn name_structures(
     let mut names = structures.clone();
     let (failed, kept) = match eve.name_structures(&mut names, &ids, now) {
         Ok(report) => (report.failed.len(), Some(names)),
+        Err(EsiError::NoPermission { .. }) => (0, Some(names)),
         Err(_) => (ids.len(), None),
     };
     if failed > 0 {
@@ -1071,5 +1078,139 @@ mod tests {
             .filter(|msg| matches!(msg, Msg::Notice(_)))
             .count();
         assert_eq!(notices, 1);
+    }
+
+    #[test]
+    fn a_kind_without_permission_gives_no_notice_and_counts_in_neither_tally() {
+        fn refused(_data: &mut CharacterData) -> Results {
+            vec![
+                (
+                    Kind::Assets,
+                    Err(EsiError::NoPermission {
+                        permission: "Assets",
+                    }),
+                ),
+                (
+                    Kind::Orders,
+                    Err(EsiError::NoPermission {
+                        permission: "Market orders",
+                    }),
+                ),
+            ]
+        }
+        let (_dir, store) = open_temp();
+        let mut slot = Some(store);
+        let mut eve = FakeEve::new(refused);
+        let (outcome, tally) =
+            refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        assert!(outcome.notices.is_empty());
+        assert_eq!(tally.asked, 0);
+        assert_eq!(tally.not_yet, 0);
+        assert_eq!(tally.soonest, None);
+    }
+
+    #[test]
+    fn two_permitted_kinds_not_due_still_say_nothing_to_refresh_yet() {
+        fn two_permitted(_data: &mut CharacterData) -> Results {
+            vec![
+                (
+                    Kind::Assets,
+                    Err(EsiError::NoPermission {
+                        permission: "Assets",
+                    }),
+                ),
+                (Kind::Orders, Ok(Refreshed::NotYet { until: 1_120 })),
+                (Kind::Jobs, Ok(Refreshed::NotYet { until: 1_180 })),
+                (
+                    Kind::Wallet,
+                    Err(EsiError::NoPermission {
+                        permission: "Wallet",
+                    }),
+                ),
+            ]
+        }
+        let (_dir, store) = open_temp();
+        let mut slot = Some(store);
+        let mut eve = FakeEve::new(two_permitted);
+        let (outcome, tally) =
+            refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        assert!(outcome.notices.is_empty());
+        assert_eq!(tally.asked, 2);
+        assert_eq!(tally.not_yet, 2);
+        assert_eq!(tally.soonest, Some(1_120));
+
+        let dir = TempDir::new().expect("a temp folder");
+        let eve: Mutex<Box<dyn EveAccess>> = Mutex::new(Box::new(FakeEve::new(two_permitted)));
+        let seen = RefCell::new(Vec::new());
+        run(
+            &eve,
+            vec![target()],
+            StructureNames::new(),
+            dir.path(),
+            1_000,
+            &|msg| seen.borrow_mut().push(msg),
+        );
+        let done = seen.borrow().iter().find_map(|msg| {
+            if let Msg::RefreshDone(notice) = msg {
+                Some(notice.clone())
+            } else {
+                None
+            }
+        });
+        let notice = done.expect("the refresh finishes").expect("a notice");
+        assert!(
+            notice
+                .text
+                .starts_with("Nothing to refresh yet: EVE allows it again in ")
+        );
+    }
+
+    #[test]
+    fn no_permitted_kind_at_all_says_nothing_to_refresh() {
+        fn all_refused(_data: &mut CharacterData) -> Results {
+            vec![
+                (
+                    Kind::Assets,
+                    Err(EsiError::NoPermission {
+                        permission: "Assets",
+                    }),
+                ),
+                (
+                    Kind::Orders,
+                    Err(EsiError::NoPermission {
+                        permission: "Market orders",
+                    }),
+                ),
+                (
+                    Kind::Jobs,
+                    Err(EsiError::NoPermission { permission: "Jobs" }),
+                ),
+                (
+                    Kind::Wallet,
+                    Err(EsiError::NoPermission {
+                        permission: "Wallet",
+                    }),
+                ),
+            ]
+        }
+        let dir = TempDir::new().expect("a temp folder");
+        let eve: Mutex<Box<dyn EveAccess>> = Mutex::new(Box::new(FakeEve::new(all_refused)));
+        let seen = RefCell::new(Vec::new());
+        run(
+            &eve,
+            vec![target()],
+            StructureNames::new(),
+            dir.path(),
+            1_000,
+            &|msg| seen.borrow_mut().push(msg),
+        );
+        let done = seen.borrow().iter().find_map(|msg| {
+            if let Msg::RefreshDone(notice) = msg {
+                Some(notice.clone())
+            } else {
+                None
+            }
+        });
+        assert!(matches!(done, Some(None)));
     }
 }
