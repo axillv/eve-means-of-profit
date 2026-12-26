@@ -1417,4 +1417,28 @@ CREATE TABLE order_placements (
     fn a_new_file_stores_the_frozen_step_one_layout_text() {
         assert_eq!(layout_of_a_new_file(), STEP_ONE_LAYOUT);
     }
+
+    #[test]
+    fn step_one_and_step_two_files_upgrade_with_no_item_sells() {
+        for step in [1, 2] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("eve.db");
+            if step == 1 {
+                legacy_fixture(&path, "pinned:34;hidden:35");
+            } else {
+                step_two_fixture(&path);
+            }
+            assert!(!table_exists(&path, "hub_item_sells"), "step {step} before");
+
+            drop(Store::open(&path, 4_000).expect("open"));
+
+            assert!(table_exists(&path, "hub_item_sells"), "step {step} after");
+            assert_eq!(
+                scalar::<i64>(&path, "SELECT count(*) FROM hub_item_sells"),
+                0,
+                "step {step} rows"
+            );
+            assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_459);
+        }
+    }
 }

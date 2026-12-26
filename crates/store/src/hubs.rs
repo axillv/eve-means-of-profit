@@ -20,6 +20,7 @@ const TABLE: &str = "hubs";
 const STOCK: &str = "hub_stock_items";
 const HIDDEN: &str = "hub_hidden";
 const ITEM_STYLES: &str = "hub_item_styles";
+const ITEM_SELLS: &str = "hub_item_sells";
 
 /// How a hub buys its stock: from sell orders, or by placing buy orders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -757,6 +758,58 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+
+    /// Every sell style choice of a hub, ascending by item; not found when the hub is missing.
+    pub fn hub_item_sells(&mut self, hub: i64) -> Result<BTreeMap<TypeId, SellMode>> {
+        let tx = self.read_tx()?;
+        ensure_hub(&tx, hub)?;
+        let mut stmt = tx.prepare(
+            "SELECT type_id, sell_style FROM hub_item_sells WHERE hub = ?1 ORDER BY type_id",
+        )?;
+        let rows = stmt
+            .query_map(params![hub], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        let mut styles = BTreeMap::new();
+        for (raw_type_id, code) in rows {
+            let type_id: TypeId = from_stored(raw_type_id, ITEM_SELLS, hub, "type_id")?;
+            let style = sell_style_from_code(code).ok_or_else(|| {
+                StoreError::BadData(format!(
+                    "{ITEM_SELLS} row {hub}/{type_id}, column sell_style: unknown code {code}"
+                ))
+            })?;
+            styles.insert(type_id, style);
+        }
+        tx.commit()?;
+        Ok(styles)
+    }
+
+    /// Saves an item's sell style choice for a hub.
+    pub fn set_item_sell(&mut self, hub: i64, type_id: TypeId, style: SellMode) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        ensure_hub(&tx, hub)?;
+        tx.execute(
+            "INSERT INTO hub_item_sells (hub, type_id, sell_style) VALUES (?1, ?2, ?3) \
+             ON CONFLICT (hub, type_id) DO UPDATE SET sell_style = excluded.sell_style",
+            params![hub, i64::from(type_id), sell_style_code(style)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Clears an item's sell style choice for a hub; clearing an absent choice succeeds.
+    pub fn clear_item_sell(&mut self, hub: i64, type_id: TypeId) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        ensure_hub(&tx, hub)?;
+        tx.execute(
+            "DELETE FROM hub_item_sells WHERE hub = ?1 AND type_id = ?2",
+            params![hub, i64::from(type_id)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1285,5 +1338,125 @@ mod tests {
         };
         assert!(what.contains("hub_stock_items"), "{what}");
         assert!(what.contains("type_id"), "{what}");
+    }
+
+    #[test]
+    fn item_sell_choices_save_change_clear_and_survive_reopen() {
+        let (_dir, path, mut store) = open_temp();
+        let hub = store.add_hub("Jita").expect("add");
+        let other = store.add_hub("Amarr").expect("add");
+        assert_eq!(store.hub_item_sells(hub).expect("sells"), BTreeMap::new());
+        store
+            .set_item_sell(hub, 35, SellMode::SellOrder)
+            .expect("save 35");
+        store
+            .set_item_sell(hub, 34, SellMode::BuyOrders)
+            .expect("save 34");
+        store
+            .set_item_sell(other, 34, SellMode::SellOrder)
+            .expect("save other");
+        assert_eq!(
+            store.hub_item_sells(hub).expect("sells"),
+            BTreeMap::from([(34, SellMode::BuyOrders), (35, SellMode::SellOrder)])
+        );
+        assert_eq!(
+            store.hub_item_sells(other).expect("other sells"),
+            BTreeMap::from([(34, SellMode::SellOrder)])
+        );
+        store
+            .set_item_sell(hub, 34, SellMode::SellOrder)
+            .expect("change 34");
+        assert_eq!(
+            store.hub_item_sells(hub).expect("sells"),
+            BTreeMap::from([(34, SellMode::SellOrder), (35, SellMode::SellOrder)])
+        );
+        drop(store);
+
+        let mut store = Store::open(&path, NOW + 1).expect("reopen").store;
+        assert_eq!(
+            store.hub_item_sells(hub).expect("sells"),
+            BTreeMap::from([(34, SellMode::SellOrder), (35, SellMode::SellOrder)])
+        );
+        assert_eq!(
+            store.hub_item_sells(other).expect("other sells"),
+            BTreeMap::from([(34, SellMode::SellOrder)])
+        );
+        store.clear_item_sell(hub, 34).expect("clear 34");
+        store.clear_item_sell(hub, 34).expect("clear absent");
+        assert_eq!(
+            store.hub_item_sells(hub).expect("sells"),
+            BTreeMap::from([(35, SellMode::SellOrder)])
+        );
+    }
+
+    #[test]
+    fn a_missing_hub_has_no_item_sells_and_refuses_item_sell_writes() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Jita").expect("add");
+        store
+            .set_item_sell(hub, 34, SellMode::SellOrder)
+            .expect("sell");
+        assert!(matches!(
+            store.hub_item_sells(hub + 1),
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            store.set_item_sell(hub + 1, 34, SellMode::BuyOrders),
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            store.clear_item_sell(hub + 1, 34),
+            Err(StoreError::NotFound)
+        ));
+        assert_eq!(
+            store.hub_item_sells(hub).expect("sells"),
+            BTreeMap::from([(34, SellMode::SellOrder)])
+        );
+    }
+
+    #[test]
+    fn deleting_a_hub_removes_its_item_sells() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Jita").expect("add");
+        store
+            .set_item_sell(hub, 34, SellMode::SellOrder)
+            .expect("sell");
+        store.delete_hub(hub).expect("delete");
+        let rows: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM hub_item_sells", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(rows, 0);
+        assert!(matches!(
+            store.hub_item_sells(hub),
+            Err(StoreError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn a_stored_item_sell_with_an_unknown_code_is_bad_data() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Jita").expect("add");
+        store
+            .set_item_sell(hub, 34, SellMode::BuyOrders)
+            .expect("sell");
+        store
+            .conn
+            .execute("PRAGMA ignore_check_constraints = ON", [])
+            .expect("ignore checks");
+        store
+            .conn
+            .execute(
+                "UPDATE hub_item_sells SET sell_style = 5 WHERE hub = ?1 AND type_id = 34",
+                params![hub],
+            )
+            .expect("break style");
+        let err = store.hub_item_sells(hub).expect_err("bad style");
+        let StoreError::BadData(what) = err else {
+            panic!("expected BadData, got {err:?}");
+        };
+        assert!(what.contains("hub_item_sells"), "{what}");
+        assert!(what.contains("sell_style"), "{what}");
+        assert!(what.contains('5'), "{what}");
     }
 }
