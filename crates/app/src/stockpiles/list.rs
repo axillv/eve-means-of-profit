@@ -285,6 +285,9 @@ mod tests {
             targets: Vec::new(),
             includes: Vec::new(),
             filters: Vec::new(),
+            warn_under: mop_core::stockpile::DEFAULT_WARN_UNDER,
+            freight: None,
+            materials_at: mop_core::stockpile::Place::Everywhere,
         }
     }
 

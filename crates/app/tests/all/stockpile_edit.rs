@@ -14,7 +14,9 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use mop_core::stock::{Asset, CharacterAssets};
-    use mop_core::stockpile::{Characters, Filter, Include, Place, Source, Stockpile, Target};
+    use mop_core::stockpile::{
+        Characters, DEFAULT_WARN_UNDER, Filter, Include, Place, Source, Stockpile, Target,
+    };
     use mop_esi::character_data::{CharacterData, Fetched, Kind, OwnedAssets, Refreshed};
     use mop_esi::characters::{Character, Login};
     use mop_esi::error::EsiError;
@@ -287,6 +289,9 @@ mod tests {
                     count: 3,
                 }],
                 filters: Vec::new(),
+                warn_under: DEFAULT_WARN_UNDER,
+                freight: None,
+                materials_at: Place::Everywhere,
             })
             .expect("Weekly is saved");
         id
@@ -315,10 +320,14 @@ mod tests {
                         type_id: *type_id,
                         units: *units,
                         ignore_multiplier: false,
+                        ..Target::default()
                     })
                     .collect(),
                 includes: Vec::new(),
                 filters,
+                warn_under: DEFAULT_WARN_UNDER,
+                freight: None,
+                materials_at: Place::Everywhere,
             })
             .expect("the stockpile is saved");
         id
@@ -513,11 +522,13 @@ mod tests {
                         type_id: TRITANIUM,
                         units: 5_000,
                         ignore_multiplier: false,
+                        ..Target::default()
                     },
                     Target {
                         type_id: HOBGOBLIN_II,
                         units: 10,
                         ignore_multiplier: true,
+                        ..Target::default()
                     },
                 ],
                 includes: vec![Include {
@@ -529,6 +540,9 @@ mod tests {
                     place: Place::Region(THE_FORGE),
                     sources: BTreeSet::from([Source::Assets, Source::Jobs]),
                 }],
+                warn_under: DEFAULT_WARN_UNDER,
+                freight: None,
+                materials_at: Place::Everywhere,
             }
         );
     }

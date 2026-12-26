@@ -10,7 +10,7 @@ mod list;
 
 pub use import::import_file;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use egui::Ui;
@@ -19,7 +19,7 @@ use mop_core::industry::{RecipeBook, TypeId};
 use mop_core::money::Money;
 use mop_core::reserve::{self, ClaimedLine, Claims, ShortMode};
 use mop_core::stock::{CharacterId, LocationId, ResolvedAsset, resolve};
-use mop_core::stockpile::{Held, Stock, Stockpile, StockpileError};
+use mop_core::stockpile::{Held, HubNeeds, Stock, Stockpile, StockpileError};
 use mop_esi::places::FIRST_STRUCTURE_ID;
 use mop_market::book::PriceRule;
 use mop_sde::{Sde, SdeError};
@@ -166,6 +166,51 @@ impl Snapshot {
     }
 }
 
+/// The plan names by id and the running jobs that count as stock, reading each plan's products.
+/// A failed read is reported and leaves that part empty.
+fn plans_and_jobs(cx: &mut Shared) -> (BTreeMap<i64, String>, Vec<Held>) {
+    let plans = match cx.store.plans() {
+        Ok(plans) => plans,
+        Err(error) => {
+            push_error(
+                &mut cx.notices,
+                format!("Could not read the plans: {error}"),
+            );
+            Vec::new()
+        }
+    };
+    let names = plans
+        .iter()
+        .map(|plan| (plan.id, plan.name.clone()))
+        .collect();
+    let mut products: BTreeMap<i64, BTreeSet<TypeId>> = BTreeMap::new();
+    for plan in &plans {
+        match cx.store.plan_products(plan.id) {
+            Ok(list) => {
+                products.insert(
+                    plan.id,
+                    list.into_iter().map(|product| product.type_id).collect(),
+                );
+            }
+            Err(error) => push_error(
+                &mut cx.notices,
+                format!("Could not read the products of plan {}: {error}", plan.name),
+            ),
+        }
+    }
+    let jobs = match cx.store.job_assignments() {
+        Ok(assignments) => reserve::counted_jobs(&cx.claims.running, &assignments, &products),
+        Err(error) => {
+            push_error(
+                &mut cx.notices,
+                format!("Could not read the job assignments: {error}"),
+            );
+            Vec::new()
+        }
+    };
+    (names, jobs)
+}
+
 /// Reads the session's stock, the store's stockpiles and the live claims. A store that cannot be
 /// read leaves that part empty and reports it once.
 pub(crate) fn snapshot(cx: &mut Shared) -> Snapshot {
@@ -198,16 +243,7 @@ pub(crate) fn snapshot(cx: &mut Shared) -> Snapshot {
             }
         }
     }
-    let jobs = match cx.store.job_assignments() {
-        Ok(assignments) => reserve::unassigned(&cx.claims.running, &assignments),
-        Err(error) => {
-            push_error(
-                &mut cx.notices,
-                format!("Could not read the job assignments: {error}"),
-            );
-            Vec::new()
-        }
-    };
+    let (plan_names, jobs) = plans_and_jobs(cx);
     let ordered = match cx.store.stockpiles() {
         Ok(list) => list,
         Err(error) => {
@@ -230,16 +266,6 @@ pub(crate) fn snapshot(cx: &mut Shared) -> Snapshot {
             ),
         }
     }
-    let plan_names = match cx.store.plans() {
-        Ok(plans) => plans.into_iter().map(|plan| (plan.id, plan.name)).collect(),
-        Err(error) => {
-            push_error(
-                &mut cx.notices,
-                format!("Could not read the plans: {error}"),
-            );
-            BTreeMap::new()
-        }
-    };
     let price_rule = match cx.store.settings() {
         Ok(settings) => settings.default_price_rule,
         Err(error) => {
@@ -279,7 +305,15 @@ pub(crate) fn claimed_lines(
 ) -> Result<Vec<ClaimedLine>, StockpileError> {
     let stock = snapshot.stock();
     let locate = |place: LocationId| locate(sde, session, place);
-    reserve::claimed_lines(id, &snapshot.all, &stock, &locate, &snapshot.claims, mode)
+    reserve::claimed_lines(
+        id,
+        &snapshot.all,
+        &stock,
+        &locate,
+        &snapshot.claims,
+        mode,
+        &HubNeeds::new(),
+    )
 }
 
 /// Where a place is: the system and region of a station or system from the game data, or of a

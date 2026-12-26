@@ -317,6 +317,9 @@ mod tests {
                 total: 0,
                 short: units,
                 status: Status::Short,
+                follows: Default::default(),
+                unknown: false,
+                build: false,
             },
             claimed: 0,
             by: Vec::new(),
@@ -706,6 +709,9 @@ mod tests {
             targets: Vec::new(),
             includes: Vec::new(),
             filters: Vec::new(),
+            warn_under: mop_core::stockpile::DEFAULT_WARN_UNDER,
+            freight: None,
+            materials_at: mop_core::stockpile::Place::Everywhere,
         }
     }
 

@@ -204,6 +204,9 @@ struct Form {
     name: String,
     group: String,
     multiplier: String,
+    warn_under: u8,
+    freight: Option<i64>,
+    materials_at: Place,
     targets: Vec<TargetRow>,
     includes: Vec<IncludeRow>,
     filters: Vec<FilterRow>,
@@ -221,6 +224,8 @@ struct TargetRow {
     type_id: TypeId,
     units: String,
     ignore: bool,
+    follows: Option<i64>,
+    build: bool,
 }
 
 #[derive(Debug)]
@@ -479,6 +484,9 @@ impl Form {
             name: stockpile.name,
             group: stockpile.group.unwrap_or_default(),
             multiplier: stockpile.multiplier.to_string(),
+            warn_under: stockpile.warn_under,
+            freight: stockpile.freight,
+            materials_at: stockpile.materials_at,
             targets: stockpile
                 .targets
                 .into_iter()
@@ -486,6 +494,8 @@ impl Form {
                     type_id: target.type_id,
                     units: target.units.to_string(),
                     ignore: target.ignore_multiplier,
+                    follows: target.follows,
+                    build: target.build,
                 })
                 .collect(),
             includes: stockpile
@@ -519,6 +529,9 @@ impl Form {
                 (!group.is_empty()).then(|| group.to_owned())
             },
             multiplier: parse_multiplier(&self.multiplier).unwrap_or(1),
+            warn_under: self.warn_under,
+            freight: self.freight,
+            materials_at: self.materials_at,
             targets: self
                 .targets
                 .iter()
@@ -527,6 +540,8 @@ impl Form {
                         type_id: target.type_id,
                         units: parse_units(&target.units)?,
                         ignore_multiplier: target.ignore,
+                        follows: target.follows,
+                        build: target.build,
                     })
                 })
                 .collect(),
@@ -785,6 +800,8 @@ fn targets(form: &mut Form, ui: &mut Ui, cx: &mut Shared) {
                 type_id: id,
                 units: "1".to_owned(),
                 ignore: false,
+                follows: None,
+                build: false,
             });
         }
         form.item_query.clear();

@@ -24,7 +24,9 @@ mod tests {
     use mop_core::freight::Packing;
     use mop_core::money::Money;
     use mop_core::stock::{Asset, CharacterAssets, Places, StockScope};
-    use mop_core::stockpile::{Characters, Filter, Include, Place, Source, Stockpile, Target};
+    use mop_core::stockpile::{
+        Characters, DEFAULT_WARN_UNDER, Filter, Include, Place, Source, Stockpile, Target,
+    };
     use mop_esi::character_data::{
         CharacterData, Fetched, Job, JobStatus, Kind, Order, OwnedAssets, Refreshed,
     };
@@ -305,10 +307,14 @@ mod tests {
                         type_id: *type_id,
                         units: *units,
                         ignore_multiplier: false,
+                        ..Target::default()
                     })
                     .collect(),
                 includes: Vec::new(),
                 filters,
+                warn_under: DEFAULT_WARN_UNDER,
+                freight: None,
+                materials_at: Place::Everywhere,
             })
             .expect("the stockpile is saved");
         id
