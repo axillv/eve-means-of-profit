@@ -2186,7 +2186,12 @@ mod tests {
         run_until_answered(&ctx, &mut app);
         assert_eq!(
             app.shared.notices,
-            vec![notice.clone(), notice],
+            vec![notice],
+            "the repeated answer is one message"
+        );
+        assert_eq!(
+            app.shared.notices[0].times(),
+            2,
             "the player's own check always answers"
         );
         assert_eq!(fake.version_asks(), 3);

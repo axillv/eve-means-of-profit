@@ -11,6 +11,10 @@ fn a_user_file_in_another_layout_is_set_aside_with_a_notice() {
     );
     let mut harness = start(Fake::new(Latest::Status(503)), &folders);
     settle(&mut harness);
+    if !shown(&harness, "NOTICE") && shown(&harness, "1 more") {
+        harness.get_by_label("1 more").click();
+        settle(&mut harness);
+    }
     assert!(shown(&harness, "NOTICE"));
     assert!(
         harness
@@ -102,7 +106,7 @@ fn clicking_setup_shows_its_panels_and_the_locked_pages_keep_their_layout() {
 }
 
 #[test]
-fn the_status_line_shows_the_first_notice_and_dismiss_shows_the_next() {
+fn the_status_line_shows_the_newest_notice_and_dismiss_shows_the_next() {
     let folders = Folders::new();
     folders.install_game_data();
     folders.set_last_check(990_000);
@@ -121,11 +125,15 @@ fn the_status_line_shows_the_first_notice_and_dismiss_shows_the_next() {
         .notices
         .push(eve_means_of_profit::status::Notice::info("Third notice"));
     settle(&mut harness);
-    assert!(shown(&harness, "First notice (1 of 3)"));
+    assert!(shown(&harness, "Third notice"));
+    assert!(shown(&harness, "3 messages"));
+    assert!(!shown(&harness, "Second notice"));
 
     harness.get_by_label("Dismiss").click();
     settle(&mut harness);
-    assert!(shown(&harness, "Second notice (1 of 2)"));
+    assert!(shown(&harness, "Second notice"));
+    assert!(shown(&harness, "2 messages"));
+    assert_eq!(harness.state_mut().shared_mut().notices.len(), 2);
 }
 
 #[test]
@@ -136,22 +144,24 @@ fn refresh_all_keeps_a_notice_and_dismiss_or_its_action_removes_it() {
         notices: Vec<Notice>,
         action: Option<Action>,
     }
-    let mut harness = Harness::new_ui_state(
-        |ui, state: &mut State| {
-            state.action = status::show(
-                ui,
-                &Style::eve_dense(),
-                &mut state.notices,
-                None,
-                "idle",
-                "",
-            );
-        },
-        State {
-            notices: vec![Notice::info("First notice")],
-            action: None,
-        },
-    );
+    let mut harness = Harness::builder()
+        .with_size(vec2(1024.0, 640.0))
+        .build_ui_state(
+            |ui, state: &mut State| {
+                state.action = status::show(
+                    ui,
+                    &Style::eve_dense(),
+                    &mut state.notices,
+                    None,
+                    "idle",
+                    "",
+                );
+            },
+            State {
+                notices: vec![Notice::info("First notice")],
+                action: None,
+            },
+        );
     harness.run();
     assert!(harness.query_all_by_label("First notice").next().is_some());
 
@@ -187,4 +197,62 @@ fn a_failed_daily_check_shows_an_error_notice() {
         )
     });
     assert!(shown(&harness, "ERROR"));
+}
+
+#[test]
+fn a_new_error_opens_the_card_and_hide_puts_the_front_on_the_line() {
+    let folders = Folders::new();
+    folders.install_game_data();
+    folders.set_last_check(990_000);
+    let config = AppConfig {
+        data_dir: folders.data.clone(),
+        cache_dir: folders.cache,
+        fetch: Box::new(Fake::new(Latest::Body(latest_body(BUILD)))),
+        clock: Box::new(|| NOW),
+        eve: Box::new(NoEve),
+        market: Box::new(Offline),
+    };
+    let mut harness = Harness::builder()
+        .with_size(vec2(1024.0, 640.0))
+        .with_max_steps(crate::SETTLE_STEPS)
+        .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
+    harness.state_mut().show_page(Page::Build);
+    settle(&mut harness);
+    assert!(shown(&harness, "No market data yet"));
+    {
+        let shared = harness.state_mut().shared_mut();
+        shared
+            .notices
+            .push(eve_means_of_profit::status::Notice::info("Older notice"));
+        shared
+            .notices
+            .push(eve_means_of_profit::status::Notice::error("A newer error"));
+    }
+    settle(&mut harness);
+    assert!(shown(&harness, "A newer error"));
+    assert!(shown(&harness, "ERROR"));
+    assert!(shown(&harness, "Hide"));
+    assert!(shown(&harness, "1 more"));
+    assert!(!shown(&harness, "Older notice"));
+    harness.get_by_label("Hide").click();
+    settle(&mut harness);
+    assert_eq!(harness.state_mut().shared_mut().notices.len(), 2);
+    assert!(shown(&harness, "A newer error"));
+    assert!(shown(&harness, "2 messages"));
+    assert!(!shown(&harness, "Hide"));
+    assert!(!shown(&harness, "Older notice"));
+    harness.get_by_label("2 messages").click();
+    settle(&mut harness);
+    assert!(shown(&harness, "Older notice"));
+    assert!(shown(&harness, "A newer error"));
+    harness.get_by_label("Refresh all").click();
+    settle(&mut harness);
+    let shared = harness.state_mut().shared_mut();
+    let texts: Vec<&str> = shared
+        .notices
+        .iter()
+        .map(|notice| notice.text.as_str())
+        .collect();
+    assert!(texts.contains(&"Older notice"), "{texts:?}");
+    assert!(texts.contains(&"A newer error"), "{texts:?}");
 }
