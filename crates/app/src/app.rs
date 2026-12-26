@@ -73,7 +73,7 @@ use selection::Selection;
 use session::{EveAccess, Loaded, Session};
 use setup::SetupPage;
 use status::{Action, Notice};
-use stockpiles::{StockpilesPage, StockpilesPanel};
+use stockpiles::StockpilesPage;
 use theme::Style;
 use what_to_build::WhatToBuildPage;
 use worker::{Job, Worker, lock};
@@ -276,7 +276,6 @@ struct Docks {
     orders: DockState<OrdersPanel>,
     jobs: DockState<JobsPanel>,
     characters: DockState<CharactersPanel>,
-    stockpiles: DockState<StockpilesPanel>,
 }
 
 /// Builds every page's dock from its default layout and the panel list saved for it.
@@ -323,13 +322,6 @@ fn saved_docks(store: &Store) -> Result<Docks, mop_store::StoreError> {
             dock::characters_layout(),
             &dock::CHARACTERS_PANELS,
             CharactersPanel::title,
-        )?,
-        stockpiles: dock::with_saved(
-            store,
-            "stockpiles",
-            dock::stockpiles_layout(),
-            &dock::STOCKPILES_PANELS,
-            StockpilesPanel::title,
         )?,
     })
 }
@@ -1227,7 +1219,6 @@ pub struct App {
     characters_page: CharactersPage,
     characters_dock: DockState<CharactersPanel>,
     stockpiles_page: StockpilesPage,
-    stockpiles_dock: DockState<StockpilesPanel>,
     setup_page: SetupPage,
     /// The saved interface size, shown as the zoom factor.
     interface_size: InterfaceSize,
@@ -1394,7 +1385,6 @@ impl App {
             characters_page: CharactersPage,
             characters_dock: docks.characters,
             stockpiles_page: StockpilesPage::default(),
-            stockpiles_dock: docks.stockpiles,
             setup_page: SetupPage::default(),
             interface_size: settings.interface_size,
             industry_loaded: false,
@@ -1428,6 +1418,11 @@ impl App {
     /// Makes `page` the page on show, for code that drives the app from outside.
     pub fn show_page(&mut self, page: Page) {
         self.go_to(page);
+    }
+
+    /// How many times the Stockpiles page data was rebuilt.
+    pub fn stockpiles_loads(&self) -> u64 {
+        self.stockpiles_page.loads()
     }
 
     /// Asks the window to clear the update note from the end of its first frame, trying again on
@@ -1773,7 +1768,7 @@ impl App {
                 save_panels(&mut self.shared, "characters", text);
             }
             Page::Stockpiles => {
-                self.show_stockpiles(ui, &style);
+                self.stockpiles_page.show(ui, &mut self.shared);
                 self.open_built_plan();
             }
             Page::Setup => setup::show_page(&mut self.setup_page, ui, &mut self.shared),
@@ -1790,22 +1785,6 @@ impl App {
         {
             self.go_to(page);
         }
-    }
-
-    fn show_stockpiles(&mut self, ui: &mut Ui, style: &Style) {
-        let text = dock::show_page(
-            ui,
-            style,
-            "stockpiles",
-            &dock::STOCKPILES_PANELS,
-            &mut self.stockpiles_dock,
-            StockpilesPanel::title,
-            |ui, panel| {
-                self.stockpiles_page.show(panel, ui, &mut self.shared);
-            },
-        );
-        save_panels(&mut self.shared, "stockpiles", text);
-        self.stockpiles_page.show_windows(ui, &mut self.shared);
     }
 
     /// Opens the plan a `Build what is short` click made, once the Stockpiles page has been drawn.

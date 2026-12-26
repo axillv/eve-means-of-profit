@@ -61,6 +61,8 @@ pub(crate) enum FreightCost {
 pub(crate) struct Footer {
     pub(crate) buy: BuyList,
     pub(crate) freight: FreightCost,
+    /// Rows whose material list could not be worked out.
+    pub(crate) unknown_materials: usize,
 }
 
 /// What one stockpile's Contents panel shows.
@@ -73,9 +75,14 @@ pub(crate) struct Contents {
     pub(crate) no_filters: bool,
     pub(crate) warn_under: u8,
     pub(crate) follows: bool,
+    pub(crate) computed: BTreeSet<Source>,
     pub(crate) target_value: Money,
     pub(crate) unpriced_targets: usize,
     pub(crate) full: Option<u8>,
+    pub(crate) price_rule: PriceRule,
+    pub(crate) published_at: Option<i64>,
+    pub(crate) now: i64,
+    pub(crate) materials_at: Place,
     pub(crate) rows: Vec<Row>,
     pub(crate) footer: Footer,
 }
@@ -122,6 +129,7 @@ pub(crate) struct MaterialRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Key {
     store_revision: u64,
+    store_data_version: u64,
     stock_revision: u64,
     characters: Vec<(u64, u64)>,
     published_at: Option<i64>,
@@ -134,9 +142,16 @@ struct Key {
 pub(crate) struct PageData {
     pub(crate) groups: Vec<Group>,
     pub(crate) contents: Option<Contents>,
+    pub(crate) needs: Needs,
     pub(crate) loads: u64,
     key: Option<Key>,
 }
+
+/// The hub shortfalls the editor reads, by hub id and item.
+type Needs = BTreeMap<(i64, TypeId), u64>;
+
+/// What one load reads: the groups, the selected contents and the hub needs.
+type Loaded = (Vec<Group>, Option<Contents>, Needs);
 
 impl PageData {
     /// Rebuilds the page data only when its key changed. Claims and the plan reads are refreshed
@@ -163,9 +178,10 @@ impl PageData {
                 format!("Could not read the plans: {error}"),
             ),
         }
-        let (groups, contents) = load(cx);
+        let (groups, contents, needs) = load(cx);
         self.groups = groups;
         self.contents = contents;
+        self.needs = needs;
         self.key = Some(key);
     }
 }
@@ -184,6 +200,7 @@ fn current_key(cx: &Shared) -> Key {
     }
     Key {
         store_revision: cx.store.revision(),
+        store_data_version: cx.store.data_version(),
         stock_revision: cx.session.stock_revision(),
         characters: revisions.into_iter().collect(),
         published_at: cx.market.published_at(),
@@ -311,9 +328,10 @@ fn find_service(
     Ok(None)
 }
 
-fn load(cx: &mut Shared) -> (Vec<Group>, Option<Contents>) {
+fn load(cx: &mut Shared) -> Loaded {
     let snapshot = snapshot(cx);
     let held = cx.market.held();
+    let published_at = cx.market.published_at();
     let extras = read_extras(cx, &snapshot);
     let mut wanted = BTreeSet::new();
     for stockpile in &snapshot.ordered {
@@ -349,6 +367,7 @@ fn load(cx: &mut Shared) -> (Vec<Group>, Option<Contents>) {
             extras: &extras,
             hub_needs: &hub_needs,
             needs: &needs,
+            published_at,
             running: &cx.claims.running,
             assignments: &cx.claims.assignments,
         };
@@ -377,7 +396,7 @@ fn load(cx: &mut Shared) -> (Vec<Group>, Option<Contents>) {
     for text in errors {
         push_error(&mut cx.notices, text);
     }
-    (groups, contents)
+    (groups, contents, hub_needs::core_needs(&hub_needs))
 }
 
 struct Context<'a> {
@@ -389,6 +408,7 @@ struct Context<'a> {
     extras: &'a Extras,
     hub_needs: &'a BTreeMap<(i64, TypeId), HubNeed>,
     needs: &'a HubNeeds,
+    published_at: Option<i64>,
     running: &'a [reserve::RunningJob],
     assignments: &'a BTreeMap<i64, i64>,
 }
@@ -591,7 +611,11 @@ fn build_contents(
         let low = row_full.is_some_and(|full| full < stockpile.warn_under);
         let price =
             super::live_price(type_id, ctx.snapshot.price_rule, ctx.held).map(|live| live.per_unit);
-        let volume = unit_volume.and_then(|unit| unit.checked_mul_qty(line.short));
+        let volume = if build {
+            None
+        } else {
+            unit_volume.and_then(|unit| unit.checked_mul_qty(line.short))
+        };
         let reserved_by: Vec<(String, u64)> = line
             .by
             .iter()
@@ -648,21 +672,25 @@ fn build_contents(
             units: row.short,
         })
         .collect();
-    if let Some(stock) = stock
+    let mut attached = false;
+    if !build_rows.is_empty()
+        && let Some(stock) = stock
         && let Some(recipes) = ctx.recipes
-        && !build_rows.is_empty()
     {
         match materials_input(ctx, recipes, &build_rows) {
             Ok((build_set, modifiers)) => {
                 match materials(&build_rows, &build_set, &modifiers, stock, recipes) {
-                    Ok(lists) => attach_materials(
-                        ctx,
-                        stockpile.warn_under,
-                        &mut rows,
-                        lists,
-                        &mut cache,
-                        errors,
-                    ),
+                    Ok(lists) => {
+                        attach_materials(
+                            ctx,
+                            stockpile.warn_under,
+                            &mut rows,
+                            lists,
+                            &mut cache,
+                            errors,
+                        );
+                        attached = true;
+                    }
                     Err(error) => {
                         errors.push(format!("Could not work out the materials: {error}"));
                     }
@@ -671,11 +699,20 @@ fn build_contents(
             Err(error) => errors.push(error),
         }
     }
+    let unknown_materials = if attached {
+        0
+    } else {
+        rows.iter().filter(|row| row.build && row.short > 0).count()
+    };
     let (target_value, unpriced_targets) = target_values(&rows);
     let buy = build_buy_list(ctx, &rows, &mut cache, errors);
     let freight = freight_cost(ctx, stockpile, &buy);
     let about = about_text(ctx, stockpile);
     let follows = rows.iter().any(|row| !row.follows.is_empty() || row.build);
+    let mut sources = BTreeSet::new();
+    for filter in &stockpile.filters {
+        sources.extend(filter.sources.iter().copied());
+    }
     Some(Contents {
         id: stockpile.id,
         name: stockpile.name.clone(),
@@ -684,11 +721,20 @@ fn build_contents(
         no_filters: stockpile.filters.is_empty(),
         warn_under: stockpile.warn_under,
         follows,
+        computed: sources,
         target_value,
         unpriced_targets,
         full,
+        price_rule: ctx.snapshot.price_rule,
+        published_at: ctx.published_at,
+        now: ctx.snapshot.now,
+        materials_at: stockpile.materials_at,
         rows,
-        footer: Footer { buy, freight },
+        footer: Footer {
+            buy,
+            freight,
+            unknown_materials,
+        },
     })
 }
 
@@ -728,15 +774,17 @@ fn material_stock(
     errors: &mut Vec<String>,
 ) -> Option<BTreeMap<TypeId, u64>> {
     let mut stock: BTreeMap<TypeId, u64> = BTreeMap::new();
-    for asset in ctx
+    let restricted: Vec<ResolvedAsset> = ctx
         .snapshot
         .assets
         .iter()
-        .filter(|asset| asset.counts_as_stock)
-    {
-        if !place_matches(stockpile.materials_at, asset.place, ctx.sde, ctx.session) {
-            continue;
-        }
+        .filter(|asset| {
+            asset.counts_as_stock
+                && place_matches(stockpile.materials_at, asset.place, ctx.sde, ctx.session)
+        })
+        .cloned()
+        .collect();
+    for asset in &restricted {
         let mut units = asset.asset.quantity;
         if let Some(served) = ctx.snapshot.claims.by_asset.get(&asset.asset.item_id) {
             for (plan_id, claimed) in served {
@@ -757,9 +805,33 @@ fn material_stock(
             return None;
         }
     }
-    // Kit kept for the rows not ticked build takes its assets off before building uses them.
-    for row in rows.iter().filter(|row| !row.build) {
-        let hold = row.by_source.assets;
+    // Kit kept for a row is only what the stockpile counts at the materials' place.
+    let locate = |place: LocationId| {
+        ctx.sde
+            .and_then(|sde| super::locate(sde, ctx.session, place))
+    };
+    let at_materials = Stock {
+        assets: &restricted,
+        sell_orders: &[],
+        buy_orders: &[],
+        jobs: &[],
+    };
+    let Ok(held) = mop_core::stockpile::have(
+        stockpile.id,
+        &ctx.snapshot.all,
+        &at_materials,
+        &locate,
+        ctx.needs,
+    ) else {
+        errors.push("Could not read the material stock.".to_owned());
+        return None;
+    };
+    let holds: BTreeMap<TypeId, u64> = held
+        .into_iter()
+        .map(|line| (line.type_id, line.have.assets))
+        .collect();
+    for row in rows {
+        let hold = holds.get(&row.type_id).copied().unwrap_or(0);
         let take = match row.target {
             Some(target) => hold.min(target),
             None => hold,
@@ -825,6 +897,31 @@ fn place_matches(place: Place, at: LocationId, sde: Option<&Sde>, session: &Sess
         Place::Location(id) => id == at,
         Place::System(id) => known().is_some_and(|(system, _)| system == id),
         Place::Region(id) => known().is_some_and(|(_, region)| region == id),
+    }
+}
+
+/// The asset places a plan made from this stockpile counts: everywhere for Everywhere, the
+/// place itself for a station or structure, and the stock's asset places for a system or region.
+pub(crate) fn stock_places(
+    sde: &Sde,
+    session: &Session,
+    materials_at: Place,
+) -> mop_core::stock::Places {
+    match materials_at {
+        Place::Everywhere => mop_core::stock::Places::All,
+        Place::Location(id) => mop_core::stock::Places::Only(BTreeSet::from([id])),
+        Place::System(_) | Place::Region(_) => {
+            let assets = resolve(&session.stock_characters()).assets;
+            let places: BTreeSet<LocationId> = assets
+                .into_iter()
+                .filter(|asset| {
+                    asset.counts_as_stock
+                        && place_matches(materials_at, asset.place, Some(sde), session)
+                })
+                .map(|asset| asset.place)
+                .collect();
+            mop_core::stock::Places::Only(places)
+        }
     }
 }
 
@@ -1132,7 +1229,11 @@ fn place_text(ctx: &Context<'_>, place: Place) -> Option<String> {
                 .and_then(|sde| sde.system(id).ok().flatten())
                 .map_or_else(|| format!("System {id}"), |system| system.name),
         ),
-        Place::Region(id) => Some(format!("Region {id}")),
+        Place::Region(id) => Some(
+            ctx.sde
+                .and_then(|sde| sde.region_name(id).ok().flatten())
+                .unwrap_or_else(|| format!("Region {id}")),
+        ),
     }
 }
 
@@ -1423,6 +1524,7 @@ mod tests {
     const NOCXIUM: TypeId = 38;
     const HOBGOBLIN_I: TypeId = 2454;
     const HOBGOBLIN_II: TypeId = 2456;
+    const OTHER: i64 = 60_000_001;
     const RIFTER: TypeId = 587;
     const PARTICLE_ACCELERATOR: TypeId = 11_688;
 
@@ -1547,10 +1649,14 @@ mod tests {
     }
 
     fn asset(item_id: i64, type_id: TypeId, quantity: u64) -> Asset {
+        asset_at(item_id, type_id, JITA_4_4, quantity)
+    }
+
+    fn asset_at(item_id: i64, type_id: TypeId, location_id: i64, quantity: u64) -> Asset {
         Asset {
             item_id,
             type_id,
-            location_id: JITA_4_4,
+            location_id,
             flag: Some("Hangar".to_owned()),
             quantity,
             singleton: false,
@@ -1883,6 +1989,168 @@ mod tests {
             .expect("the mode is saved");
         data.ensure(&mut cx);
         assert_eq!(data.loads, 2);
+    }
+
+    #[test]
+    fn kit_is_held_only_where_the_filters_and_materials_at_both_count() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir, Box::new(NoHttp));
+        give_assets(
+            &mut cx,
+            vec![
+                asset_at(1, TRITANIUM, OTHER, 100),
+                asset_at(2, TRITANIUM, JITA_4_4, 158),
+            ],
+        );
+        let mut stockpile = stockpile_basics(
+            "Kit",
+            vec![
+                target(RIFTER, 1, true, None),
+                target(TRITANIUM, 100, false, None),
+            ],
+            vec![Filter {
+                characters: Characters::All,
+                place: Place::Location(OTHER),
+                sources: BTreeSet::from([Source::Assets]),
+            }],
+        );
+        stockpile.materials_at = Place::Location(JITA_4_4);
+        save_stockpile(&mut cx, stockpile);
+
+        let mut data = PageData::default();
+        data.ensure(&mut cx);
+        let contents = data.contents.as_ref().expect("the contents are loaded");
+        let rifter = contents
+            .rows
+            .iter()
+            .find(|row| row.type_id == RIFTER)
+            .expect("the Rifter row");
+        let tritanium = rifter
+            .materials
+            .iter()
+            .find(|material| material.type_id == TRITANIUM)
+            .expect("Tritanium is a material of the Rifter");
+        assert_eq!(
+            tritanium.have, 158,
+            "all of Jita's stock is there for building"
+        );
+        assert_eq!(tritanium.short, 31_842);
+    }
+
+    #[test]
+    fn a_ticked_row_holds_its_finished_kit_like_any_other_row() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir, Box::new(NoHttp));
+        give_assets(&mut cx, vec![asset(1, HOBGOBLIN_I, 5)]);
+        save_stockpile(
+            &mut cx,
+            stockpile_basics(
+                "Kit",
+                vec![
+                    target(HOBGOBLIN_I, 10, true, None),
+                    target(HOBGOBLIN_II, 1, true, None),
+                ],
+                vec![assets_filter()],
+            ),
+        );
+
+        let mut data = PageData::default();
+        data.ensure(&mut cx);
+        let contents = data.contents.as_ref().expect("the contents are loaded");
+        let hobgoblin_two = contents
+            .rows
+            .iter()
+            .find(|row| row.type_id == HOBGOBLIN_II)
+            .expect("the Hobgoblin II row");
+        let part = hobgoblin_two
+            .materials
+            .iter()
+            .find(|material| material.type_id == HOBGOBLIN_I)
+            .expect("Hobgoblin I is a material of Hobgoblin II");
+        assert_eq!(part.have, 0, "the five held are kit for the ticked row");
+        assert_eq!(part.short, 1);
+    }
+
+    #[test]
+    fn materials_that_cannot_be_worked_out_leave_the_footer_incomplete() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir, Box::new(NoHttp));
+        let stockpile_id = save_stockpile(
+            &mut cx,
+            stockpile_basics(
+                "Kit",
+                vec![target(RIFTER, 1, true, None)],
+                vec![assets_filter()],
+            ),
+        );
+        let bad = cx
+            .store
+            .add_facility(
+                "Not a structure",
+                &mop_sde::Facility {
+                    structure: Some(TRITANIUM),
+                    security: mop_sde::Security::High,
+                    rigs: Vec::new(),
+                },
+            )
+            .expect("the facility is made");
+        let record = PlanRecord {
+            id: 0,
+            name: "Linked".to_owned(),
+            product: RIFTER,
+            quantity: 1,
+            build: BTreeSet::new(),
+            me: BTreeMap::new(),
+            manufacturing: Some(bad),
+            reactions: None,
+            price_rule: PriceRule::default(),
+            route: None,
+            service: None,
+            packing: Packing::default(),
+            pasted_stock: String::new(),
+            created_at: NOW,
+            updated_at: NOW,
+        };
+        let plan = cx
+            .store
+            .create_plan(&record, NOW)
+            .expect("the plan is made");
+        cx.store
+            .set_stockpile_plan(plan, stockpile_id)
+            .expect("the plan is linked");
+
+        let mut data = PageData::default();
+        data.ensure(&mut cx);
+        let contents = data.contents.as_ref().expect("the contents are loaded");
+        let rifter = &contents.rows[0];
+        assert!(rifter.build);
+        assert_eq!(rifter.volume, None);
+        assert_eq!(rifter.cost, None);
+        assert_eq!(contents.footer.unknown_materials, 1);
+        assert!(contents.footer.buy.rows.is_empty());
+    }
+
+    #[test]
+    fn a_region_reads_by_its_name() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir, Box::new(NoHttp));
+        save_stockpile(
+            &mut cx,
+            stockpile_basics(
+                "Kit",
+                vec![target(TRITANIUM, 10, false, None)],
+                vec![Filter {
+                    characters: Characters::All,
+                    place: Place::Region(10_000_002),
+                    sources: BTreeSet::from([Source::Assets]),
+                }],
+            ),
+        );
+
+        let mut data = PageData::default();
+        data.ensure(&mut cx);
+        let contents = data.contents.as_ref().expect("the contents are loaded");
+        assert_eq!(contents.about, "in The Forge");
     }
 
     #[test]

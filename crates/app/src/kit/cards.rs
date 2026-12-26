@@ -133,6 +133,20 @@ pub fn setup_card(
     setup: Setup<'_>,
     chips: impl FnOnce(&mut Ui),
 ) -> bool {
+    setup_card_parts(ui, style, setup, Some(chips))
+}
+
+/// Draws [`setup_card`] as one line, with no chips and no gap for them.
+pub fn setup_card_line(ui: &mut Ui, style: &Style, setup: Setup<'_>) -> bool {
+    setup_card_parts(ui, style, setup, None::<fn(&mut Ui)>)
+}
+
+fn setup_card_parts(
+    ui: &mut Ui,
+    style: &Style,
+    setup: Setup<'_>,
+    chips: Option<impl FnOnce(&mut Ui)>,
+) -> bool {
     // The line, the gap and the chips are exact: none of them takes the layout's item spacing.
     let spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -182,12 +196,14 @@ pub fn setup_card(
                         }
                     });
                 }
-                ui.add_space(space::M);
-                // Chips that do not fit in one line go on in the next.
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(space::S, space::S);
-                    chips(ui);
-                });
+                if let Some(chips) = chips {
+                    ui.add_space(space::M);
+                    // Chips that do not fit in one line go on in the next.
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(space::S, space::S);
+                        chips(ui);
+                    });
+                }
             });
         });
     ui.spacing_mut().item_spacing.y = spacing.y;

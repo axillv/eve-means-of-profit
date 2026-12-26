@@ -471,7 +471,7 @@ mod tests {
         let mut harness = start(&env);
         loaded(&mut harness);
 
-        click(&mut harness, "New");
+        click(&mut harness, "+ Stockpile");
         assert!(shown(&harness, "Edit stockpile"));
         type_into(&mut harness, "Name", 0, "Drones");
         click(&mut harness, "Group No group");
@@ -491,7 +491,7 @@ mod tests {
         click(&mut harness, "Tritanium");
         type_into(&mut harness, "Units", 1, "5000");
 
-        click(&mut harness, "+ Stockpile");
+        click_last(&mut harness, "+ Stockpile");
         click_last(&mut harness, "Kit");
         type_into(&mut harness, "Count", 0, "2");
 
@@ -591,7 +591,18 @@ mod tests {
         click(&mut harness, "Kit");
         click(&mut harness, "Edit");
 
-        click(&mut harness, "+ Stockpile");
+        harness
+            .get_all_by_label("+ Stockpile")
+            .last()
+            .expect("the editor's add button")
+            .scroll_to_me();
+        harness.run_steps(2);
+        harness
+            .get_all_by_label("+ Stockpile")
+            .last()
+            .expect("the editor's add button")
+            .click_accesskit();
+        harness.run_steps(3);
         click_last(&mut harness, "Weekly");
         click(&mut harness, "Save");
         until(&mut harness, "the refusal", |h| {
@@ -710,7 +721,7 @@ mod tests {
             .find(|target| target.type_id == TRITANIUM)
             .expect("the Tritanium target");
         assert_eq!(target.follows, Some(hub_id));
-        assert_eq!(target.units, 1);
+        assert_eq!(target.units, 60);
         assert!(!target.ignore_multiplier);
 
         click(&mut harness, "Edit");

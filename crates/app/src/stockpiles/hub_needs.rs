@@ -8,6 +8,7 @@ use mop_core::restock;
 use mop_core::stockpile::HubNeeds;
 use mop_store::hub_sales::Sales;
 use mop_store::hubs::RateMode;
+use mop_store::orders::OwnOrder;
 
 use crate::Shared;
 use crate::build::state::push_error;
@@ -62,15 +63,24 @@ pub(crate) fn load(
                 continue;
             }
         };
-        let characters = must_characters(cx, hub.id, &all_characters);
+        let stock_days = u64::from(hub.stock_days);
+        let Ok(characters) = must_characters(cx, hub.id, &all_characters) else {
+            for type_id in types {
+                out.insert((hub_id, type_id), unknown(hub.name.clone(), stock_days));
+            }
+            continue;
+        };
         let orders = match cx.store.station_orders(hub.to_station, &characters) {
-            Ok(orders) => Some(orders.sells),
+            Ok(orders) => orders.sells,
             Err(error) => {
                 push_error(
                     &mut cx.notices,
                     format!("Could not read the orders at the hub: {error}"),
                 );
-                None
+                for type_id in types {
+                    out.insert((hub_id, type_id), unknown(hub.name.clone(), stock_days));
+                }
+                continue;
             }
         };
         let stock_list: BTreeSet<TypeId> = match cx.store.hub_stock(hub.id) {
@@ -111,7 +121,17 @@ pub(crate) fn load(
             region_weeks.insert(region, held);
         }
         for type_id in types {
-            let listed = listed_units(&orders, type_id);
+            let Some(listed) = listed_units(&orders, type_id) else {
+                push_error(
+                    &mut cx.notices,
+                    format!(
+                        "Could not add up what {} lists of type {type_id}.",
+                        hub.name
+                    ),
+                );
+                out.insert((hub_id, type_id), unknown(hub.name.clone(), stock_days));
+                continue;
+            };
             let (week, read_at) = match hub.rate_mode {
                 RateMode::Region => region_rate(cx, &hub, type_id, region, &region_weeks),
                 RateMode::Yours => {
@@ -126,7 +146,6 @@ pub(crate) fn load(
                     }
                 }
             };
-            let stock_days = u64::from(hub.stock_days);
             let need = match week {
                 Some(week) => match week_need(week, stock_days, listed) {
                     Ok((wanted, short)) => HubNeed {
@@ -184,28 +203,31 @@ pub(crate) fn core_needs(needs: &BTreeMap<(i64, TypeId), HubNeed>) -> HubNeeds {
 
 /// The characters to read at the hub: the hub's chosen ones, or every login character when none
 /// are chosen.
-fn must_characters(cx: &mut Shared, hub_id: i64, all: &[u64]) -> Vec<u64> {
+fn must_characters(cx: &mut Shared, hub_id: i64, all: &[u64]) -> Result<Vec<u64>, ()> {
     match cx.store.hub_characters(hub_id) {
-        Ok(chosen) if chosen.is_empty() => all.to_vec(),
-        Ok(chosen) => chosen
-            .into_iter()
-            .filter_map(|id| match u64::try_from(id) {
-                Ok(id) => Some(id),
-                Err(_) => {
-                    push_error(
-                        &mut cx.notices,
-                        format!("Hub {hub_id} lists a character id that is not valid."),
-                    );
-                    None
+        Ok(chosen) if chosen.is_empty() => Ok(all.to_vec()),
+        Ok(chosen) => {
+            let mut out = Vec::with_capacity(chosen.len());
+            for id in chosen {
+                match u64::try_from(id) {
+                    Ok(id) => out.push(id),
+                    Err(_) => {
+                        push_error(
+                            &mut cx.notices,
+                            format!("Hub {hub_id} lists a character id that is not valid."),
+                        );
+                        return Err(());
+                    }
                 }
-            })
-            .collect(),
+            }
+            Ok(out)
+        }
         Err(error) => {
             push_error(
                 &mut cx.notices,
                 format!("Could not read the hub's characters: {error}"),
             );
-            Vec::new()
+            Err(())
         }
     }
 }
@@ -222,15 +244,8 @@ fn destination_region(cx: &Shared, station: i64) -> Option<u32> {
     crate::stockpiles::locate(cx.sde.as_ref()?, &cx.session, station).map(|(_, region)| region)
 }
 
-fn listed_units(
-    orders: &Option<BTreeMap<TypeId, Vec<mop_store::orders::OwnOrder>>>,
-    type_id: TypeId,
-) -> u64 {
-    let Some(orders) = orders else {
-        return 0;
-    };
+fn listed_units(orders: &BTreeMap<TypeId, Vec<OwnOrder>>, type_id: TypeId) -> Option<u64> {
     crate::markets::sell_ways::listed_units(orders.get(&type_id).map(Vec::as_slice))
-        .unwrap_or_default()
 }
 
 /// The region's week of sales: the newest saved hub read for the item, else the saved price
@@ -570,6 +585,80 @@ mod tests {
             .expect("the need is returned");
         assert_eq!(off_list.sold_a_week, Some(14));
         assert_eq!(off_list.short, 9);
+    }
+
+    #[test]
+    fn unreadable_hub_characters_make_the_need_unknown() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        cx.session.put_character(character(MAIN, "Main"));
+        let hub_id = hub(&mut cx, RateMode::Region);
+        choose(&mut cx, hub_id, &[MAIN]);
+        orders(&mut cx, MAIN, 1, 5);
+        save_read(&mut cx, hub_id, 14);
+        let other = rusqlite::Connection::open(dir.path().join("user.sqlite"))
+            .expect("the user store opens");
+        other
+            .execute_batch("DROP TABLE hub_characters;")
+            .expect("the character table is dropped");
+
+        let needs = load(&mut cx, &wants(hub_id), NOW);
+        let need = needs
+            .get(&(hub_id, TRITANIUM))
+            .expect("the need is returned");
+        assert_eq!(need.sold_a_week, None);
+        assert_eq!(need.short, 0);
+        assert!(core_needs(&needs).is_empty());
+    }
+
+    #[test]
+    fn unreadable_hub_orders_make_the_need_unknown() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        cx.session.put_character(character(MAIN, "Main"));
+        let hub_id = hub(&mut cx, RateMode::Region);
+        choose(&mut cx, hub_id, &[MAIN]);
+        orders(&mut cx, MAIN, 1, 5);
+        save_read(&mut cx, hub_id, 14);
+        let other = rusqlite::Connection::open(dir.path().join("user.sqlite"))
+            .expect("the user store opens");
+        other
+            .execute_batch("DROP TABLE order_state;")
+            .expect("the order table is dropped");
+
+        let needs = load(&mut cx, &wants(hub_id), NOW);
+        let need = needs
+            .get(&(hub_id, TRITANIUM))
+            .expect("the need is returned");
+        assert_eq!(need.sold_a_week, None);
+        assert_eq!(need.short, 0);
+        assert!(core_needs(&needs).is_empty());
+    }
+
+    #[test]
+    fn listed_units_that_overflow_make_the_need_unknown() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        cx.session.put_character(character(MAIN, "Main"));
+        let hub_id = hub(&mut cx, RateMode::Region);
+        choose(&mut cx, hub_id, &[MAIN]);
+        let big = u64::try_from(i64::MAX).expect("a positive volume");
+        cx.store
+            .record_orders(
+                2_112_000_001,
+                NOW,
+                &[sell_order(1, big), sell_order(2, big), sell_order(3, big)],
+            )
+            .expect("the orders are saved");
+        save_read(&mut cx, hub_id, 14);
+
+        let needs = load(&mut cx, &wants(hub_id), NOW);
+        let need = needs
+            .get(&(hub_id, TRITANIUM))
+            .expect("the need is returned");
+        assert_eq!(need.sold_a_week, None);
+        assert_eq!(need.short, 0);
+        assert!(core_needs(&needs).is_empty());
     }
 
     #[test]

@@ -19,7 +19,6 @@ use crate::jobs::JobsPanel;
 use crate::kit::{self, ButtonKind, SheetHeader, add_small_button};
 use crate::net_worth::NetWorthPanel;
 use crate::orders::OrdersPanel;
-use crate::stockpiles::StockpilesPanel;
 use crate::table::{copy_request, has_table, resort_request, rows_moved};
 use crate::theme::Style;
 
@@ -44,10 +43,6 @@ pub const NET_WORTH_PANELS: [NetWorthPanel; 3] = [
 /// The Characters panels the Panels menu lists.
 pub const CHARACTERS_PANELS: [CharactersPanel; 2] =
     [CharactersPanel::Characters, CharactersPanel::JeveData];
-
-/// The Stockpiles panels the Panels menu lists. Item is the inspector and is never listed.
-pub const STOCKPILES_PANELS: [StockpilesPanel; 2] =
-    [StockpilesPanel::Stockpiles, StockpilesPanel::Contents];
 
 /// The Build page: a narrow Plans list on the left; Plan on top, then Steps and Buy list side by
 /// side below it.
@@ -93,14 +88,6 @@ pub fn characters_layout() -> DockState<CharactersPanel> {
     let mut dock = DockState::new(vec![CharactersPanel::Characters]);
     dock.main_surface_mut()
         .split_below(NodeIndex::root(), 0.5, vec![CharactersPanel::JeveData]);
-    dock
-}
-
-/// The Stockpiles page: Stockpiles at 25%, Contents at 75%.
-pub fn stockpiles_layout() -> DockState<StockpilesPanel> {
-    let mut dock = DockState::new(vec![StockpilesPanel::Stockpiles]);
-    dock.main_surface_mut()
-        .split_right(NodeIndex::root(), 0.25, vec![StockpilesPanel::Contents]);
     dock
 }
 
@@ -720,13 +707,6 @@ mod tests {
         let layout = characters_layout();
         assert_eq!(tabs(&layout).len(), CHARACTERS_PANELS.len());
         each_page_lists_each_panel_once(&layout, &CHARACTERS_PANELS, CharactersPanel::title);
-    }
-
-    #[test]
-    fn the_stockpiles_page_lists_each_panel_once() {
-        let layout = stockpiles_layout();
-        assert_eq!(tabs(&layout).len(), STOCKPILES_PANELS.len());
-        each_page_lists_each_panel_once(&layout, &STOCKPILES_PANELS, StockpilesPanel::title);
     }
 
     /// A locked page whose only panel has a table, so its header shows the table buttons. The body

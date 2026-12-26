@@ -1,16 +1,14 @@
 //! The Stockpiles page: the list of stockpiles, what one holds against its targets and the plans'
 //! claims, and what is short.
 
-mod build_short;
-mod buy;
-mod contents;
-mod data;
+pub(crate) mod build_short;
+pub(crate) mod data;
 mod edit;
 mod hub_needs;
 mod import;
-mod list;
+mod page;
 
-pub(crate) use data::{PageData, Snapshot, snapshot};
+pub(crate) use data::PageData;
 
 pub use import::import_file;
 
@@ -21,9 +19,7 @@ use egui::Ui;
 use mop_core::buylist::LinePrice;
 use mop_core::industry::{RecipeBook, TypeId};
 use mop_core::money::Money;
-use mop_core::reserve::{self, ClaimedLine, ShortMode};
 use mop_core::stock::LocationId;
-use mop_core::stockpile::{HubNeeds, StockpileError};
 use mop_esi::places::FIRST_STRUCTURE_ID;
 use mop_market::book::PriceRule;
 use mop_sde::{Sde, SdeError};
@@ -31,7 +27,6 @@ use mop_sde::{Sde, SdeError};
 use crate::Shared;
 use crate::build::prices::{Held as PricesHeld, Live, line_price, live};
 use crate::build::state::push_error;
-use crate::item_panel;
 use crate::session::Session;
 
 const FIRST_SYSTEM: LocationId = 30_000_000;
@@ -39,11 +34,10 @@ const LAST_SYSTEM: LocationId = 32_999_999;
 const FIRST_STATION: LocationId = 60_000_000;
 const LAST_STATION: LocationId = 63_999_999;
 
-/// The Stockpiles page state: the list's dialogs, the buy window and the jEve import.
+/// The Stockpiles page state: the editor, the jEve import, the plans its button wrote and the
+/// page data.
 #[derive(Debug, Default)]
 pub struct StockpilesPage {
-    pub(crate) list: list::State,
-    pub(crate) buy: buy::State,
     pub(crate) edit: edit::State,
     pub(crate) import: import::State,
     /// The plan each stockpile's `Build what is short` button wrote this run, by stockpile id.
@@ -51,39 +45,18 @@ pub struct StockpilesPage {
     pub(crate) built: BTreeMap<i64, i64>,
     /// The plan a click made, for the page to open on Build once this frame is drawn.
     pub(crate) open_plan: Option<i64>,
-    /// The game data's recipes, kept from the build they were read for so the Contents panel does
-    /// not read the whole book every frame.
+    /// The game data's recipes, kept from the build they were read for, so the page does not read
+    /// the whole book every frame.
     pub(crate) recipes: Arc<RecipeBook>,
     /// The game data build `recipes` was read from, `None` until it is first read.
     pub(crate) recipes_build: Option<u64>,
-    /// Everything the Contents and list panels show, worked out once and kept.
+    /// Everything the page shows, worked out once and kept.
     pub(crate) data: PageData,
 }
 
-/// One panel of the Stockpiles page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StockpilesPanel {
-    Stockpiles,
-    Contents,
-    Item,
-}
-
-impl StockpilesPanel {
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Stockpiles => "Stockpiles",
-            Self::Contents => "Contents",
-            Self::Item => "Item",
-        }
-    }
-}
-
 impl StockpilesPage {
-    /// Selects the stockpile with `stockpile_id`. An id the store does not hold clears the
-    /// selection.
-    pub fn open(&mut self, stockpile_id: i64, cx: &mut Shared) {
-        self.buy.close();
-        self.list.reset();
+    /// Opens the stockpile editor on `stockpile_id`, keeping it selected.
+    pub fn edit(&mut self, stockpile_id: i64, cx: &mut Shared) {
         match cx.store.stockpile(stockpile_id) {
             Ok(Some(_)) => cx.selection.stockpile = Some(stockpile_id),
             Ok(None) => cx.selection.stockpile = None,
@@ -95,11 +68,6 @@ impl StockpilesPage {
                 );
             }
         }
-    }
-
-    /// Opens the stockpile editor on `stockpile_id`, keeping it selected.
-    pub fn edit(&mut self, stockpile_id: i64, cx: &mut Shared) {
-        self.open(stockpile_id, cx);
         self.edit.open(stockpile_id, cx);
     }
 
@@ -117,52 +85,22 @@ impl StockpilesPage {
         }
         Ok(Arc::clone(&self.recipes))
     }
-}
 
-impl StockpilesPage {
-    /// Draws the body of one panel of this page.
-    pub fn show(&mut self, panel: StockpilesPanel, ui: &mut Ui, cx: &mut Shared) {
-        self.data.ensure(cx);
-        match panel {
-            StockpilesPanel::Stockpiles => list::show(self, ui, cx),
-            StockpilesPanel::Contents => contents::show(self, ui, cx),
-            StockpilesPanel::Item => item_panel::show(ui, cx),
-        }
+    /// Draws the page.
+    pub fn show(&mut self, ui: &mut Ui, cx: &mut Shared) {
+        page::show(self, ui, cx);
     }
 
-    /// Draws the page's windows once a frame, after the dock.
+    /// Draws the page's windows once a frame, after the page.
     pub fn show_windows(&mut self, ui: &mut Ui, cx: &mut Shared) {
-        // Hub shortfalls are not wired into the editor yet, so every followed target shows a dash.
-        let needs = BTreeMap::new();
-        self.edit.show(ui, cx, &needs);
+        self.edit.show(ui, cx, &self.data.needs);
         self.import.show(ui, cx);
     }
-}
 
-/// Draws the body of one panel of this page.
-pub fn show(page: &mut StockpilesPage, panel: StockpilesPanel, ui: &mut Ui, cx: &mut Shared) {
-    page.show(panel, ui, cx);
-}
-
-/// One stockpile's lines with the claims of the plans.
-pub(crate) fn claimed_lines(
-    snapshot: &Snapshot,
-    id: i64,
-    mode: ShortMode,
-    sde: &Sde,
-    session: &Session,
-) -> Result<Vec<ClaimedLine>, StockpileError> {
-    let stock = snapshot.stock();
-    let locate = |place: LocationId| locate(sde, session, place);
-    reserve::claimed_lines(
-        id,
-        &snapshot.all,
-        &stock,
-        &locate,
-        &snapshot.claims,
-        mode,
-        &HubNeeds::new(),
-    )
+    /// How many times the page data was rebuilt.
+    pub fn loads(&self) -> u64 {
+        self.data.loads
+    }
 }
 
 /// Where a place is: the system and region of a station or system from the game data, or of a
@@ -215,26 +153,6 @@ pub(crate) fn live_price(type_id: TypeId, rule: PriceRule, held: &PricesHeld) ->
 /// A count with thousands grouped, such as `1,250`.
 pub(crate) fn count_text(value: u64) -> String {
     i64::try_from(value).map_or_else(|_| value.to_string(), mop_core::format::group_thousands)
-}
-
-/// Sums the values of the rows with something short, and counts the ones without a price.
-pub(crate) fn short_total(
-    lines: &[ClaimedLine],
-    rule: PriceRule,
-    held: &PricesHeld,
-) -> (Money, usize) {
-    let mut total = Money::ZERO;
-    let mut incomplete = 0_usize;
-    for line in lines.iter().filter(|line| line.short > 0) {
-        match short_value(line.line.type_id, line.short, rule, held) {
-            Some(value) => match total.checked_add(value) {
-                Some(sum) => total = sum,
-                None => incomplete += 1,
-            },
-            None => incomplete += 1,
-        }
-    }
-    (total, incomplete)
 }
 
 #[cfg(test)]

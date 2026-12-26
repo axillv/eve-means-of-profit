@@ -631,6 +631,13 @@ impl Store {
         self.conn.total_changes()
     }
 
+    /// SQLite's data version: changes when another connection commits a write.
+    pub fn data_version(&self) -> u64 {
+        self.conn
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .map_or(0, |value| u64::try_from(value).unwrap_or(0))
+    }
+
     /// A transaction for reading: it sees one consistent state and never takes the write lock.
     pub(crate) fn read_tx(&mut self) -> rusqlite::Result<Transaction<'_>> {
         self.conn

@@ -2041,7 +2041,7 @@ fn set_target_mode(target: &mut TargetRow, mode: TargetMode, needs: &BTreeMap<(i
             if was_hub {
                 target.last_known = known.or(target.last_known);
             } else {
-                target.last_known = known;
+                target.last_known = known.or_else(|| parse_units(&target.units));
             }
             target.mode = TargetMode::Hub(hub);
         }
@@ -2329,4 +2329,25 @@ fn search_input(ui: &mut Ui, text: &mut String, label: &str, field_width: f32) -
             .horizontal_align(Align::Min)
             .vertical_align(Align::Center),
     )
+}
+
+#[cfg(test)]
+mod target_mode_tests {
+    use super::*;
+
+    #[test]
+    fn a_target_put_back_on_an_unread_hub_keeps_its_remembered_amount() {
+        let mut target = TargetRow {
+            type_id: 587,
+            mode: TargetMode::Hub(1),
+            units: String::new(),
+            last_known: Some(240),
+            build: false,
+        };
+        let unread = BTreeMap::new();
+        set_target_mode(&mut target, TargetMode::Typed, &unread);
+        assert_eq!(target.units, "240");
+        set_target_mode(&mut target, TargetMode::Hub(1), &unread);
+        assert_eq!(target.last_known, Some(240));
+    }
 }
