@@ -289,35 +289,137 @@ mod gates {
         }
     }
 
+    /// The condition of a check that runs even when an earlier check failed.
+    const AFTER_SETUP: &str = "${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' && (steps.deps.outcome == 'success' || steps.deps.outcome == 'skipped') }}";
+
+    /// One step of a job, up to the next step.
+    fn step<'a>(job: &'a str, name: &str) -> Option<&'a str> {
+        let (_, rest) = job.split_once(&format!("      - name: {name}\n"))?;
+        rest.split("\n      - ").next()
+    }
+
+    /// Why these checks could pass although one of them failed, if they could.
+    fn checks_gap(checks: &str, libraries: &str) -> Option<String> {
+        for text in [checks, libraries] {
+            if text.contains("continue-on-error") {
+                return Some("a failure is ignored".to_owned());
+            }
+        }
+        let (Some(checks), Some(libraries)) = (job(checks, "checks"), job(libraries, "libraries"))
+        else {
+            return Some("a job is missing".to_owned());
+        };
+        if setting(&checks, "if").is_some() || setting(&libraries, "if").is_some() {
+            return Some("a job can be skipped".to_owned());
+        }
+        for (job, name, command, condition) in [
+            (&checks, "Check formatting", "cargo fmt --all --check", None),
+            (
+                &checks,
+                "Lint",
+                "cargo clippy --workspace --all-targets --locked -- -D warnings",
+                Some(AFTER_SETUP),
+            ),
+            (
+                &checks,
+                "Test",
+                "cargo test --workspace --locked --no-fail-fast",
+                Some(AFTER_SETUP),
+            ),
+            (
+                &libraries,
+                "Check licences and sources",
+                "cargo-deny --locked check licenses sources",
+                None,
+            ),
+        ] {
+            let Some(step) = step(job, name) else {
+                return Some(format!("there is no step {name}"));
+            };
+            let value = |key: &str| step.lines().find_map(|line| line.trim().strip_prefix(key));
+            if value("run: ") != Some(command) {
+                return Some(format!("{name} does not run exactly its command"));
+            }
+            if value("if: ") != condition {
+                return Some(format!("{name} can be skipped"));
+            }
+        }
+        None
+    }
+
     #[test]
     fn the_checks_cover_every_system_and_cannot_pass_after_a_failure() {
+        assert_eq!(checks_gap(CHECKS, LIBRARIES), None);
         for text in [CHECKS, LIBRARIES] {
             assert!(
                 text.contains("\n  workflow_call:\n"),
                 "a release cannot call it"
             );
-            assert!(!text.contains("continue-on-error"), "a failure is ignored");
         }
         let checks = job(CHECKS, "checks").expect("there is no checks job");
-        assert_eq!(setting(&checks, "if"), None, "the checks can be skipped");
-        for needed in [
-            "\n          - ubuntu-24.04",
-            "\n          - windows-latest",
-            "\n          - macos-latest",
-            "run: cargo fmt --all --check",
-            "run: cargo clippy --workspace --all-targets --locked -- -D warnings",
-            "run: cargo test --workspace --locked --no-fail-fast",
-        ] {
-            assert!(checks.contains(needed), "the checks have no {needed}");
+        for system in ["ubuntu-24.04", "windows-latest", "macos-latest"] {
+            assert!(
+                checks.contains(&format!("\n          - {system}\n")),
+                "the checks do not run on {system}"
+            );
         }
         let libraries = job(LIBRARIES, "libraries").expect("there is no libraries job");
-        assert_eq!(setting(&libraries, "if"), None, "the check can be skipped");
-        assert!(libraries.contains("check licenses sources"));
         assert!(
             libraries.contains(
-                "NOTICES_BLOCK: ${{ github.event_name == 'schedule' || github.ref_type == 'tag' }}"
+                "NOTICES_BLOCK: ${{ github.event_name == 'schedule' || github.ref_type == 'tag' }}\n"
             ),
             "a security notice does not stop a release"
+        );
+    }
+
+    #[test]
+    fn a_weakened_check_is_caught() {
+        for (from, to, gap) in [
+            (
+                "--no-fail-fast\n",
+                "--no-fail-fast || true\n",
+                "Test does not run exactly its command",
+            ),
+            (
+                "-- -D warnings\n",
+                "\n",
+                "Lint does not run exactly its command",
+            ),
+            (
+                "        run: cargo fmt",
+                "        if: ${{ github.ref_type != 'tag' }}\n        run: cargo fmt",
+                "Check formatting can be skipped",
+            ),
+            (
+                "        run: cargo test",
+                "        continue-on-error: true\n        run: cargo test",
+                "a failure is ignored",
+            ),
+            (
+                "    runs-on:",
+                "    if: ${{ github.ref_type != 'tag' }}\n    runs-on:",
+                "a job can be skipped",
+            ),
+        ] {
+            assert!(CHECKS.contains(from), "the checks have no {from}");
+            let changed = CHECKS.replacen(from, to, 1);
+            assert_eq!(checks_gap(&changed, LIBRARIES).as_deref(), Some(gap));
+        }
+        let skipped = CHECKS.replace(
+            "&& steps.checkout.outcome",
+            "&& github.ref_type != 'tag' && steps.checkout.outcome",
+        );
+        assert_eq!(
+            checks_gap(&skipped, LIBRARIES).as_deref(),
+            Some("Lint can be skipped")
+        );
+        let ignored = LIBRARIES.replace(
+            "check licenses sources\n",
+            "check licenses sources || true\n",
+        );
+        assert_eq!(
+            checks_gap(CHECKS, &ignored).as_deref(),
+            Some("Check licences and sources does not run exactly its command")
         );
     }
 
