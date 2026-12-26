@@ -191,6 +191,18 @@ impl Sde {
             .collect()
     }
 
+    /// The name of the region with this id, or `None` when there is none.
+    pub fn region_name(&self, id: u32) -> Result<Option<String>, SdeError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT name FROM regions WHERE region_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Loads the security of every system and every gate into memory.
     pub fn star_map(&self) -> Result<StarMap, SdeError> {
         let mut security = BTreeMap::new();

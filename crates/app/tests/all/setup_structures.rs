@@ -1,7 +1,7 @@
-//! Acceptance tests for the Structures panel on the Setup page: the rows, the names the user types
-//! and clears, the error for a name that is too long, and the empty text. The game data is the build
-//! 3607705 fixture; the store and the structure names are in a temp folder. The clock is fixed at
-//! 1,000,000.
+//! Acceptance tests for the Structures card on the Setup page: the rows, the name fields that
+//! save and clear, the refused name, the empty text and the bottom picture. The game data is the
+//! build 3607705 fixture; the store and the structure names are in a temp folder. The clock is
+//! fixed at 1,000,000.
 #[cfg(test)]
 mod tests {
 
@@ -11,9 +11,10 @@ mod tests {
     use std::ops::ControlFlow;
     use std::path::{Path, PathBuf};
 
-    use egui::{Event, Key, vec2};
+    use egui::accesskit::Role;
+    use egui::{Key, Modifiers, vec2};
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use eve_means_of_profit::rail::Page;
     use eve_means_of_profit::session::NoEve;
     use eve_means_of_profit::{App, AppConfig};
@@ -27,12 +28,9 @@ mod tests {
     const HOME_FORT: i64 = 1_035_466_617_946;
     const REFUSED: i64 = 1_035_466_617_999;
     const STAGING: i64 = 1_035_466_618_000;
-    const MUTE: &str = "Names EVE gives come from your characters' data. A name you type here shows everywhere instead.";
+    const PERIMETER_POST: i64 = 1_035_466_618_001;
     const WHY: &str = "No structures yet.";
-    const WHAT_ADD: &str =
-        "The app lists the structures your items sit in once you add a character and refresh it.";
-    const WHAT_REFRESH: &str =
-        "Refresh a character on the Characters page to find the structures your items are in.";
+    const CHARACTERS: &str = "Characters";
 
     /// The network is never used: the game data is installed and checked the same day.
     struct NoNetwork;
@@ -70,7 +68,7 @@ mod tests {
             Self::at(&root, Some(dir))
         }
 
-        /// A folder with a path that does not change between runs, for the pictures: the page shows
+        /// A folder with a path that does not change between runs, for the picture: the page shows
         /// the data folder, and a temp name would make the picture differ every time.
         fn fixed() -> Self {
             let root = std::env::temp_dir().join("eve-means-of-profit-structures-snapshots");
@@ -114,6 +112,18 @@ mod tests {
             fs::write(self.data.join("esi").join("places.json"), text).unwrap();
         }
 
+        /// The four rows the structures picture shows: a second named structure in Perimeter.
+        fn write_picture_places(&self) {
+            let text = format!(
+                "{{\"version\":1,\"structures\":{{\
+                 \"{HOME_FORT}\":{{\"name\":\"Home Fort\",\"system_id\":30000142,\"refused\":false,\"checked_at\":990000}},\
+                 \"{REFUSED}\":{{\"name\":null,\"system_id\":null,\"refused\":true,\"checked_at\":999000}},\
+                 \"{PERIMETER_POST}\":{{\"name\":\"Perimeter Post\",\"system_id\":30000144,\"refused\":false,\"checked_at\":992800}}}}}}"
+            );
+            fs::create_dir_all(self.data.join("esi")).unwrap();
+            fs::write(self.data.join("esi").join("places.json"), text).unwrap();
+        }
+
         /// The typed names the rows show: one for a named structure and one for a structure EVE has
         /// no entry for.
         fn type_names(&self) {
@@ -127,6 +137,10 @@ mod tests {
 
     /// The window the checks run in: tall, so that the Structures panel shows its rows.
     fn start(folders: &Folders) -> Harness<'static, App> {
+        start_at(folders, vec2(1280.0, 1400.0))
+    }
+
+    fn start_at(folders: &Folders, size: egui::Vec2) -> Harness<'static, App> {
         history_off(&folders.data.join("user.sqlite"));
         let config = AppConfig {
             data_dir: folders.data.clone(),
@@ -137,12 +151,12 @@ mod tests {
             market: Box::new(crate::offline::Offline),
         };
         let mut harness = Harness::builder()
-            .with_size(vec2(1280.0, 1400.0))
+            .with_size(size)
             .with_max_steps(crate::SETTLE_STEPS)
             .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
         harness.run_steps(2);
         click(&mut harness, Page::Setup.label());
-        assert!(shown(&harness, "PRICES"), "the section list shows");
+        assert!(shown(&harness, "Prices"), "the section list shows");
         harness
     }
 
@@ -176,10 +190,24 @@ mod tests {
         harness.run_steps(2);
     }
 
-    /// Types into the field that has the keyboard focus.
-    fn type_text(harness: &mut Harness<'_, App>, text: &str) {
-        harness.event(Event::Text(text.to_owned()));
+    /// Clicks a button in the Settings page body, not the rail's page entry with the same label.
+    fn click_page_button(harness: &mut Harness<'_, App>, label: &str) {
+        page_button(harness, label).scroll_to_me();
         harness.run_steps(2);
+        page_button(harness, label).hover();
+        harness.run_steps(2);
+        page_button(harness, label).click();
+        harness.run_steps(3);
+    }
+
+    fn page_button<'h>(harness: &'h Harness<'_, App>, label: &str) -> egui_kittest::Node<'h> {
+        let wanted = label.to_owned();
+        harness
+            .query_all_by(move |node| {
+                node.role() == Role::Button && node.label().as_deref() == Some(wanted.as_str())
+            })
+            .find(|node| node.rect().min.x > 300.0)
+            .unwrap_or_else(|| panic!("no page button labelled {label}"))
     }
 
     fn press(harness: &mut Harness<'_, App>, key: Key, times: usize) {
@@ -187,6 +215,54 @@ mod tests {
             harness.key_press(key);
             harness.run_steps(2);
         }
+    }
+
+    /// The name field of the structure with EVE name `eve`, found by its accessible name.
+    fn field_node<'h>(harness: &'h Harness<'_, App>, eve: &str) -> egui_kittest::Node<'h> {
+        let wanted = format!("Name {eve}");
+        harness
+            .query_all_by(move |node| {
+                node.role() == Role::TextInput && node.label().as_deref() == Some(wanted.as_str())
+            })
+            .next()
+            .unwrap_or_else(|| panic!("no name field for {eve}"))
+    }
+
+    fn reveal_field(harness: &mut Harness<'_, App>, eve: &str) {
+        field_node(harness, eve).scroll_to_me();
+        harness.run_steps(2);
+    }
+
+    fn click_field(harness: &mut Harness<'_, App>, eve: &str) {
+        reveal_field(harness, eve);
+        field_node(harness, eve).hover();
+        harness.run_steps(2);
+        field_node(harness, eve).click();
+        harness.run_steps(2);
+    }
+
+    fn type_into(harness: &mut Harness<'_, App>, eve: &str, text: &str) {
+        click_field(harness, eve);
+        field_node(harness, eve).type_text(text);
+        harness.run_steps(3);
+    }
+
+    fn replace_into(harness: &mut Harness<'_, App>, eve: &str, text: &str) {
+        click_field(harness, eve);
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        harness.key_press(Key::Backspace);
+        harness.run_steps(2);
+        if !text.is_empty() {
+            field_node(harness, eve).type_text(text);
+        }
+        harness.run_steps(3);
+    }
+
+    fn field_text(harness: &Harness<'_, App>, eve: &str) -> String {
+        field_node(harness, eve)
+            .accesskit_node()
+            .value()
+            .unwrap_or_default()
     }
 
     /// The label of the place a name shows, from the session the page reads.
@@ -235,44 +311,43 @@ mod tests {
 
         for entry in [
             "Price history",
-            "Price rule",
-            "Value prices",
+            "Price rules",
             "Fees and skills",
             "Freight services",
             "Facilities",
             "Structures",
             "Invention skills",
-            "Display and updates",
+            "Display",
         ] {
             assert!(shown(&harness, entry), "the {entry} entry shows");
         }
+        assert!(
+            !shown(&harness, "Value prices"),
+            "Value prices is one section now"
+        );
         assert!(!shown(&harness, WHY), "the empty text is absent");
-        assert!(
-            !shown(&harness, "Add character"),
-            "the empty fill is absent"
-        );
-        assert!(
-            !shown(&harness, "Refresh a character"),
-            "the empty fill is absent"
-        );
+        let empty_button_shows = harness
+            .query_all_by(|node| {
+                node.role() == Role::Button && node.label().as_deref() == Some(CHARACTERS)
+            })
+            .any(|node| node.rect().min.x > 300.0);
+        assert!(!empty_button_shows, "the empty button is absent");
 
-        // Row 1: EVE's name, typed name, system, check time.
+        // Row 1: EVE's name, typed name field, system, check time and access.
         let row_one = [
             rect_of(&harness, "Home Fort"),
-            rect_of(&harness, "Home Raitaru"),
             rect_of(&harness, "Jita"),
             rect_of(&harness, "2h"),
+            rect_of(&harness, "Yes"),
         ];
-        // Row 2: refused, so no typed name and no system.
+        // Row 2: refused, so no system and No access in the stale colour.
         let row_two = [
-            rect_of(&harness, "Structure 1035466617999 (no access)"),
-            rect_of(&harness, "16m · no access"),
+            rect_of(&harness, "Structure 1035466617999"),
+            rect_of(&harness, "16m"),
+            rect_of(&harness, "No access"),
         ];
-        // Row 3: a typed name only, so no system and no check time.
-        let row_three = [
-            rect_of(&harness, "Structure 1035466618000"),
-            rect_of(&harness, "Staging"),
-        ];
+        // Row 3: a typed name only, so no system, check time or access.
+        let row_three = [rect_of(&harness, "Structure 1035466618000")];
         assert_row(&row_one, row_one[0].center().y);
         assert_row(&row_two, row_two[0].center().y);
         assert_row(&row_three, row_three[0].center().y);
@@ -284,20 +359,28 @@ mod tests {
             row_two[0].center().y < row_three[0].center().y,
             "row 2 is above row 3"
         );
+        assert_eq!(field_text(&harness, "Home Fort"), "Home Raitaru");
+        assert_eq!(field_text(&harness, "Structure 1035466618000"), "Staging");
+        assert_eq!(field_text(&harness, "Structure 1035466617999"), "");
+        let field = field_node(&harness, "Home Fort").rect();
+        assert_eq!(field.height(), 24.0, "a name field is 24 points tall");
+        assert!(
+            field.left() > row_one[0].max.x,
+            "the field is right of EVE's name"
+        );
 
-        // Row 2 has no system, row 3 has no system and no check time: three dashes, two on row 3.
-        // The Price history panel on the same page also shows dashes; only those on these rows count.
+        // Row 2 has one missing system; row 3 has three dashes: system, check time and access.
         let (row_two_y, row_three_y) = (row_two[0].center().y, row_three[0].center().y);
         let mut dashes: Vec<f32> = harness
-            .query_all_by_label("—")
+            .query_all_by_label("–")
             .map(|node| node.rect().center().y)
             .filter(|y| (y - row_two_y).abs() < 2.0 || (y - row_three_y).abs() < 2.0)
             .collect();
         dashes.sort_by(f32::total_cmp);
         assert_eq!(
             dashes.len(),
-            3,
-            "rows 2 and 3 show a dash for each missing value"
+            4,
+            "row 2 and row 3 show a dash for each missing value"
         );
         assert!(
             (dashes[0] - row_two_y).abs() < 2.0,
@@ -311,14 +394,20 @@ mod tests {
             (dashes[2] - row_three_y).abs() < 2.0,
             "the third dash is on row 3"
         );
-
         assert!(
-            shown(&harness, "3 structures"),
-            "the footer counts the rows"
+            (dashes[3] - row_three_y).abs() < 2.0,
+            "the fourth dash is on row 3"
         );
+
+        // Footer pair: Structures and the count, below the last row.
+        assert!(shown(&harness, "3"), "the footer counts the rows");
+        let footer = harness
+            .query_all_by_label("Structures")
+            .last()
+            .expect("the footer pair label");
         assert!(
-            rect_of(&harness, "3 structures").center().y > row_three_y,
-            "the footer is below the rows"
+            footer.rect().center().y > row_three_y,
+            "the footer pair is below the rows"
         );
     }
 
@@ -330,9 +419,7 @@ mod tests {
         let mut harness = start(&folders);
         open_section(&mut harness, "Structures");
 
-        click(&mut harness, "Structure 1035466617999 (no access)");
-        press(&mut harness, Key::Enter, 1);
-        type_text(&mut harness, "  Keepstar  ");
+        type_into(&mut harness, "Structure 1035466617999", "  Keepstar  ");
         press(&mut harness, Key::Enter, 1);
 
         assert_eq!(
@@ -340,7 +427,16 @@ mod tests {
             Some("Keepstar")
         );
         assert_eq!(label_of(&mut harness, REFUSED), "Keepstar");
-        assert!(shown(&harness, "Keepstar"), "the row shows the new name");
+        assert_eq!(
+            field_text(&harness, "Structure 1035466617999"),
+            "Keepstar",
+            "the field shows the saved trimmed name"
+        );
+        assert_eq!(
+            field_text(&harness, "Home Fort"),
+            "Home Raitaru",
+            "the other rows keep their names"
+        );
     }
 
     #[test]
@@ -351,37 +447,75 @@ mod tests {
         let mut harness = start(&folders);
         open_section(&mut harness, "Structures");
 
-        click(&mut harness, "Home Fort");
-        press(&mut harness, Key::Enter, 1);
-        // The field holds "Home Raitaru", twelve characters.
-        press(&mut harness, Key::Backspace, 12);
+        replace_into(&mut harness, "Home Fort", "");
         press(&mut harness, Key::Enter, 1);
 
         assert_eq!(folders.store().structure_name(HOME_FORT).unwrap(), None);
         assert_eq!(label_of(&mut harness, HOME_FORT), "Home Fort");
+        assert_eq!(field_text(&harness, "Home Fort"), "");
         assert!(
             !shown(&harness, "Home Raitaru"),
-            "the row has no typed name"
+            "the cleared name is gone from the page"
         );
     }
 
     #[test]
-    fn a_name_too_long_keeps_the_field_open_until_escape() {
+    fn a_name_too_long_stays_in_the_field_until_escape() {
         let folders = Folders::new();
         folders.write_places();
         folders.type_names();
         let mut harness = start(&folders);
         open_section(&mut harness, "Structures");
+        let too_long = "a".repeat(101);
 
-        click(&mut harness, "Home Fort");
-        press(&mut harness, Key::Enter, 1);
-        // The field holds "Home Raitaru", twelve characters.
-        press(&mut harness, Key::Backspace, 12);
-        type_text(&mut harness, &"a".repeat(101));
+        replace_into(&mut harness, "Home Fort", &too_long);
         press(&mut harness, Key::Enter, 1);
 
         let error = StoreError::TooLarge.to_string();
-        assert!(shown(&harness, &error), "the error shows under the field");
+        assert_eq!(
+            field_text(&harness, "Home Fort"),
+            too_long,
+            "the refused name stays in its field"
+        );
+        harness.remove_cursor();
+        harness.run_steps(2);
+        assert!(
+            !shown(&harness, &error),
+            "the reason is on hover, not drawn as a line"
+        );
+        let tip = crate::ui::hover(&mut harness, "Name Home Fort");
+        assert!(
+            tip.iter().any(|line| line.contains(&error)),
+            "the reason shows on hover, got {tip:?}"
+        );
+        let field_rect = field_node(&harness, "Home Fort").rect();
+        assert!(
+            crate::ui::coloured(&mut harness, field_rect),
+            "the refused field is drawn in the error colour"
+        );
+        assert_eq!(
+            folders
+                .store()
+                .structure_name(HOME_FORT)
+                .unwrap()
+                .as_deref(),
+            Some("Home Raitaru"),
+            "the store keeps the saved name"
+        );
+        assert_eq!(
+            label_of(&mut harness, HOME_FORT),
+            "Home Raitaru",
+            "other pages keep the saved name"
+        );
+
+        press(&mut harness, Key::Escape, 1);
+        assert!(!shown(&harness, &error), "Esc closes the error");
+        assert_eq!(
+            field_text(&harness, "Home Fort"),
+            "Home Raitaru",
+            "Esc puts the saved name back"
+        );
+        assert_eq!(label_of(&mut harness, HOME_FORT), "Home Raitaru");
         assert_eq!(
             folders
                 .store()
@@ -390,14 +524,6 @@ mod tests {
                 .as_deref(),
             Some("Home Raitaru")
         );
-
-        press(&mut harness, Key::Escape, 1);
-        assert!(!shown(&harness, &error), "Esc closes the field");
-        assert!(
-            shown(&harness, "Home Raitaru"),
-            "the row shows its name again"
-        );
-        assert_eq!(label_of(&mut harness, HOME_FORT), "Home Raitaru");
     }
 
     #[test]
@@ -407,37 +533,37 @@ mod tests {
         open_section(&mut harness, "Structures");
 
         assert!(shown(&harness, WHY), "the empty text shows");
-        assert!(shown(&harness, MUTE), "the panel's explanation stays");
-        assert!(
-            rect_of(&harness, MUTE).bottom() < rect_of(&harness, WHY).top(),
-            "the explanation stays above the empty state"
-        );
-        assert!(!shown(&harness, "0 structures"), "no table or footer shows");
+        assert!(shown(&harness, CHARACTERS), "the one button shows");
+        assert!(!shown(&harness, "Structure"), "no table header shows");
+        assert!(!shown(&harness, "Checked"), "no check column shows");
+        assert!(!shown(&harness, "Access"), "no access column shows");
+        let fields = harness
+            .query_all_by(|node| node.role() == Role::TextInput)
+            .count();
+        assert_eq!(fields, 0, "no name fields show without structures");
+        assert!(!shown(&harness, "0"), "no footer count shows");
     }
 
     #[test]
-    fn with_no_characters_the_empty_state_offers_add_character() {
+    fn with_no_characters_the_empty_state_offers_characters() {
         let folders = Folders::new();
         let mut harness = start(&folders);
         open_section(&mut harness, "Structures");
 
         assert!(shown(&harness, WHY));
-        assert!(shown(&harness, WHAT_ADD), "it says what adds a character");
-        assert!(shown(&harness, "Add character"), "the one fill shows");
-        assert!(
-            !shown(&harness, "Refresh a character"),
-            "the empty state draws no second button"
-        );
+        assert!(shown(&harness, CHARACTERS), "the Characters button shows");
+        assert!(!shown(&harness, "Add character"));
+        assert!(!shown(&harness, "Refresh a character"));
 
-        click(&mut harness, "Add character");
+        click_page_button(&mut harness, CHARACTERS);
         assert!(
             shown(&harness, "jEve data"),
-            "Add character opens the Characters page"
+            "Characters opens from the empty state"
         );
     }
 
     #[test]
-    fn with_a_character_but_no_structures_the_empty_state_offers_refresh() {
+    fn with_a_character_but_no_structures_the_empty_state_still_offers_characters() {
         let folders = Folders::new();
         let mut harness = start(&folders);
         open_section(&mut harness, "Structures");
@@ -455,36 +581,32 @@ mod tests {
         harness.run_steps(2);
 
         assert!(shown(&harness, WHY));
-        assert!(
-            shown(&harness, WHAT_REFRESH),
-            "it says what finds a structure"
-        );
-        assert!(shown(&harness, "Refresh a character"), "the one fill shows");
-        assert!(
-            !shown(&harness, "Add character"),
-            "the empty state draws no second button"
-        );
+        assert!(shown(&harness, CHARACTERS), "the Characters button shows");
+        assert!(!shown(&harness, "Add character"));
+        assert!(!shown(&harness, "Refresh a character"));
 
-        click(&mut harness, "Refresh a character");
+        click_page_button(&mut harness, CHARACTERS);
         assert!(
             shown(&harness, "jEve data"),
-            "Refresh a character opens the Characters page"
+            "Characters opens from the empty state"
         );
     }
 
     #[test]
     fn the_panel_is_taken_for_the_owner() {
         let folders = Folders::fixed();
-        folders.write_places();
+        folders.write_picture_places();
         folders.type_names();
-        let mut harness = start(&folders);
+        let mut harness = start_at(&folders, vec2(1280.0, 720.0));
         open_section(&mut harness, "Structures");
         crate::ui::hide_database_size(&harness);
-        assert!(shown(&harness, "Structures"), "the Structures panel shows");
-        crate::ui::picture(&mut harness, "setup_structures");
-
-        click(&mut harness, "Structure 1035466617999 (no access)");
-        press(&mut harness, Key::Enter, 1);
-        crate::ui::picture(&mut harness, "setup_structures_edit");
+        assert!(shown(&harness, "Structures"), "the Structures card shows");
+        assert_eq!(field_text(&harness, "Home Fort"), "Home Raitaru");
+        assert_eq!(field_text(&harness, "Perimeter Post"), "");
+        assert!(shown(&harness, "No access"));
+        assert!(shown(&harness, "4"), "the footer counts the four rows");
+        harness.remove_cursor();
+        harness.run();
+        crate::ui::picture(&mut harness, "settings-structures");
     }
 }

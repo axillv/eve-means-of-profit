@@ -1,23 +1,23 @@
-//! The Fees and skills panel: the skills and standings of the character who sells, which set the
+//! The Fees and skills section: the skills and standings of the character who sells, which set the
 //! sales tax and the broker fee paid at Jita 4-4, and a broker fee typed by hand.
 
-use egui::{ComboBox, Id, RichText, Ui};
+use egui::Ui;
 use mop_core::fees::{Standing, npc_broker_rate, sales_tax_rate};
 use mop_core::industry::TypeId;
 use mop_core::money::Rate;
 use mop_esi::skills::{CharacterSkills, NpcStanding, StandingFrom};
 use mop_store::FeeSettings;
 
-use super::fields::{percent, text_field};
+use super::fields::percent;
+use super::parts::{after_field, level_choices, mute, number_row, value};
 use crate::Shared;
+use crate::kit::cards::{FormRows, dialog_form_card};
+use crate::kit::fmt::{self, Separators};
+use crate::kit::numbers;
 use crate::status::Notice;
-use crate::theme::Style;
+use crate::theme::{Style, space};
 
-const MUTE_LINE: &str =
-    "Type the skills and standings of the character who sells. Fees are for Jita 4-4.";
 const MIN_BROKER_FEE: &str = "Minimum 100.00 ISK per order.";
-/// The highest level of a fee skill.
-const MAX_SKILL_LEVEL: u8 = 5;
 /// Accounting and Broker Relations, the two skills the sales tax and broker fee use.
 const ACCOUNTING: TypeId = 16_622;
 const BROKER_RELATIONS: TypeId = 3_446;
@@ -25,13 +25,15 @@ const BROKER_RELATIONS: TypeId = 3_446;
 const CALDARI_STATE: u32 = 500_001;
 const CALDARI_NAVY: u32 = 1_000_035;
 
-/// What the panel keeps between frames: the text of each field, and what the store holds.
-#[derive(Debug, Clone, Default)]
-struct Panel {
-    /// The panel has tried to read the store. A failed read is not tried again each frame.
+/// What the section keeps between frames: the text of each field, and what the store holds.
+#[derive(Debug, Default)]
+pub(super) struct Panel {
+    /// The section has tried to read the store. A failed read is not tried again each frame.
     tried: bool,
     /// The fields hold what the store holds. Nothing is saved until the read has worked.
     loaded: bool,
+    /// The separators the fields were written with.
+    sep: Separators,
     saved: FeeSettings,
     /// The settings the last save failed for, so that its notice is not repeated each frame.
     failed: Option<FeeSettings>,
@@ -47,39 +49,21 @@ struct Panel {
 }
 
 impl Panel {
-    fn from_settings(settings: FeeSettings) -> Self {
-        Self {
-            tried: true,
-            loaded: true,
-            saved: settings,
-            failed: None,
-            accounting: settings.accounting,
-            broker_relations: settings.broker_relations,
-            faction: standing_text(settings.faction_standing),
-            corporation: standing_text(settings.corporation_standing),
-            override_text: settings
-                .broker_override
-                .map(Rate::to_percent_string)
-                .unwrap_or_default(),
-            character: None,
-            reading: None,
-        }
+    /// Reads the store again the next time the section draws. A read of a character goes on.
+    pub(super) fn refresh(&mut self) {
+        self.tried = false;
     }
 }
 
-pub(super) fn show(ui: &mut Ui, cx: &mut Shared) {
-    let id = Id::new("setup fees panel");
-    let mut panel = ui
-        .data(|data| data.get_temp::<Panel>(id))
-        .unwrap_or_default();
+pub(super) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     if !panel.tried {
-        load(&mut panel, cx);
+        panel.sep = numbers::style(ui.ctx()).separators;
+        load(panel, cx);
     }
     if let Some(answer) = super::take_read(&mut panel.reading, cx) {
-        apply_read(&mut panel, cx, answer);
+        apply_read(panel, cx, answer);
     }
-    draw(&mut panel, ui, cx);
-    ui.data_mut(|data| data.insert_temp(id, panel));
+    draw(panel, ui, cx);
 }
 
 /// The fields take a good read's skills and standings, and the settings are saved. A save that
@@ -104,7 +88,12 @@ fn apply_read(panel: &mut Panel, cx: &mut Shared, answer: super::ReadAnswer) {
 fn load(panel: &mut Panel, cx: &mut Shared) {
     panel.tried = true;
     match cx.store.fee_settings() {
-        Ok(settings) => *panel = Panel::from_settings(settings),
+        Ok(settings) => {
+            panel.loaded = true;
+            panel.saved = settings;
+            panel.failed = None;
+            put_fields(panel, settings);
+        }
         Err(error) => cx
             .notices
             .push(Notice::error(format!("Could not load the fees: {error}"))),
@@ -116,11 +105,12 @@ fn load(panel: &mut Panel, cx: &mut Shared) {
 fn put_fields(panel: &mut Panel, settings: FeeSettings) {
     panel.accounting = settings.accounting;
     panel.broker_relations = settings.broker_relations;
-    panel.faction = standing_text(settings.faction_standing);
-    panel.corporation = standing_text(settings.corporation_standing);
+    let sep = panel.sep;
+    panel.faction = fmt::field(&standing_text(settings.faction_standing), sep);
+    panel.corporation = fmt::field(&standing_text(settings.corporation_standing), sep);
     panel.override_text = settings
         .broker_override
-        .map(Rate::to_percent_string)
+        .map(|rate| fmt::field(&rate.to_percent_string(), sep))
         .unwrap_or_default();
 }
 
@@ -157,22 +147,52 @@ fn standing_of(standings: &[NpcStanding], from_id: u32, from: StandingFrom) -> S
 
 fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     let style = cx.style;
-    super::read_row(
-        &mut panel.character,
-        &mut panel.reading,
-        ui,
-        cx,
-        "fee read character",
+    let faction = standing("Caldari State", &panel.faction, panel.sep);
+    let corporation = standing("Caldari Navy", &panel.corporation, panel.sep);
+    let overridden = percent(
+        "Own broker fee",
+        &fmt::typed(&panel.override_text, panel.sep),
     );
-    ui.label(RichText::new(MUTE_LINE).color(style.mute));
-    skill_field(ui, "Accounting", &mut panel.accounting);
-    skill_field(ui, "Broker Relations", &mut panel.broker_relations);
-    let faction = standing_input(ui, &style, "Caldari State standing", &mut panel.faction);
-    let corporation = standing_input(ui, &style, "Caldari Navy standing", &mut panel.corporation);
-    let overridden = percent_input(ui, &style, &mut panel.override_text);
+    dialog_form_card(ui, &style, "Seller", |rows| {
+        super::read_row(rows, &mut panel.character, &mut panel.reading, cx);
+        skill_row(rows, &style, "Accounting", &mut panel.accounting);
+        skill_row(
+            rows,
+            &style,
+            "Broker Relations",
+            &mut panel.broker_relations,
+        );
+        number_row(
+            rows,
+            &style,
+            "Caldari State",
+            &mut panel.faction,
+            "standing",
+            faction.as_ref().err().map(String::as_str),
+        );
+        number_row(
+            rows,
+            &style,
+            "Caldari Navy",
+            &mut panel.corporation,
+            "standing",
+            corporation.as_ref().err().map(String::as_str),
+        );
+    });
+    ui.add_space(space::M);
+    dialog_form_card(ui, &style, "Fees at Jita 4-4", |rows| {
+        results(rows, &style, panel, &faction, &corporation, &overridden);
+        number_row(
+            rows,
+            &style,
+            "Own broker fee",
+            &mut panel.override_text,
+            "% instead of skills",
+            overridden.as_ref().err().map(String::as_str),
+        );
+    });
 
-    if let (Ok(faction), Ok(corporation), Ok(broker_override)) =
-        (faction.clone(), corporation.clone(), overridden.clone())
+    if let (Ok(faction), Ok(corporation), Ok(broker_override)) = (faction, corporation, overridden)
     {
         let settings = FeeSettings {
             accounting: panel.accounting,
@@ -185,7 +205,6 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
             save(panel, cx, settings);
         }
     }
-    results(ui, &style, panel, &faction, &corporation, &overridden);
 }
 
 /// Saves the settings the fields hold. A store error shows as a notice once, and the fields stay as
@@ -204,93 +223,69 @@ fn save(panel: &mut Panel, cx: &mut Shared, settings: FeeSettings) {
     }
 }
 
-/// The two result lines: the sales tax from Accounting, and the broker fee from the standings
-/// and Broker Relations, or the override typed by hand.
+/// The two rows the app works out: the sales tax from Accounting, and the broker fee from the
+/// standings and Broker Relations, or the fee typed by hand.
 fn results(
-    ui: &mut Ui,
+    rows: &mut FormRows<'_>,
     style: &Style,
     panel: &Panel,
     faction: &Result<Standing, String>,
     corporation: &Result<Standing, String>,
     overridden: &Result<Option<Rate>, String>,
 ) {
-    match sales_tax_rate(panel.accounting) {
+    rows.narrow("Sales tax", |ui| match sales_tax_rate(panel.accounting) {
         Ok(rate) => {
-            ui.label(format!("Sales tax: {}", percent_text(rate)));
+            value(ui, style, &fee_text(rate, panel.sep));
         }
-        Err(error) => {
-            ui.colored_label(style.neg, error.to_string());
+        Err(error) => after_field(ui, style, "", Some(&error.to_string())),
+    });
+    // While a field is invalid the broker fee stays the last saved one; the field shows its error.
+    let (broker_relations, faction, corporation, own) = match (faction, corporation, overridden) {
+        (Ok(faction), Ok(corporation), Ok(own)) => {
+            (panel.broker_relations, *faction, *corporation, *own)
         }
-    }
-    // While a field is invalid the broker line keeps the last saved fee, and each field's error shows under that field.
-    let valid = match (faction, corporation, overridden) {
-        (Ok(faction), Ok(corporation), Ok(over)) => Some((*faction, *corporation, *over)),
-        _ => None,
-    };
-    let (broker_relations, faction_standing, corporation_standing, broker_override) = match valid {
-        Some((faction, corporation, over)) => (panel.broker_relations, faction, corporation, over),
-        None => (
+        _ => (
             panel.saved.broker_relations,
             panel.saved.faction_standing,
             panel.saved.corporation_standing,
             panel.saved.broker_override,
         ),
     };
-    let broker = match broker_override {
-        Some(rate) => Ok(format!("Broker fee: {} (typed)", percent_text(rate))),
-        None => npc_broker_rate(broker_relations, faction_standing, corporation_standing)
-            .map(|rate| format!("Broker fee: {}", percent_text(rate))),
+    let (broker, source) = match own {
+        Some(rate) => (Ok(rate), "typed"),
+        None => (
+            npc_broker_rate(broker_relations, faction, corporation),
+            "from skills",
+        ),
     };
-    match broker {
-        Ok(line) => {
-            ui.label(line).on_hover_ui(|ui| {
-                ui.label(RichText::new(MIN_BROKER_FEE).color(style.mute));
-            });
+    rows.narrow("Broker fee", |ui| match broker {
+        Ok(rate) => {
+            value(ui, style, &fee_text(rate, panel.sep)).on_hover_text(MIN_BROKER_FEE);
+            ui.add_space(space::M);
+            mute(ui, style, source);
         }
-        Err(error) => {
-            ui.colored_label(style.neg, error.to_string());
-        }
-    }
-}
-
-/// A dropdown of a fee skill, from 0 to 5.
-fn skill_field(ui: &mut Ui, label: &str, level: &mut u8) {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ComboBox::from_id_salt(label)
-            .selected_text(level.to_string())
-            .show_ui(ui, |ui| {
-                for choice in 0..=MAX_SKILL_LEVEL {
-                    ui.selectable_value(&mut *level, choice, choice.to_string());
-                }
-            });
+        Err(error) => after_field(ui, style, "", Some(&error.to_string())),
     });
 }
 
-/// A standing field. Returns the standing it holds, or the error to show under it.
-fn standing_input(
-    ui: &mut Ui,
-    style: &Style,
-    label: &str,
-    text: &mut String,
-) -> Result<Standing, String> {
-    text_field(ui, style, label, text, "", None);
-    let parsed = Standing::parse(text.trim()).map_err(|error| format!("{label}: {error}"));
-    if let Err(error) = &parsed {
-        ui.colored_label(style.neg, error.as_str());
-    }
-    parsed
+/// A fee to its last decimal, with the player's own decimal mark: `3.375%` or `3,375%`.
+pub(super) fn fee_text(rate: Rate, sep: Separators) -> String {
+    let text = percent_text(rate);
+    format!("{}%", fmt::field(text.trim_end_matches('%'), sep))
 }
 
-/// The optional broker fee typed by hand: empty is no override.
-fn percent_input(ui: &mut Ui, style: &Style, text: &mut String) -> Result<Option<Rate>, String> {
-    let label = "Broker fee override %";
-    text_field(ui, style, label, text, "Empty: use the skills", None);
-    let parsed = percent(label, text);
-    if let Err(error) = &parsed {
-        ui.colored_label(style.neg, error.as_str());
-    }
-    parsed
+/// A row with the levels of a skill, from 0 to 5.
+fn skill_row(rows: &mut FormRows<'_>, style: &Style, label: &str, level: &mut u8) {
+    rows.narrow(label, |ui| {
+        if let Some(picked) = level_choices(ui, style, label, *level) {
+            *level = picked;
+        }
+    });
+}
+
+/// The standing a field holds, or what is wrong with it.
+fn standing(label: &str, typed: &str, sep: Separators) -> Result<Standing, String> {
+    Standing::parse(fmt::typed(typed, sep).trim()).map_err(|error| format!("{label}: {error}"))
 }
 
 /// A percentage as the panels show it: at least 2 and at most 4 decimals, trailing zeros past the
@@ -320,7 +315,7 @@ mod tests {
     use mop_esi::skills::{CharacterSkills, NpcStanding, StandingFrom};
     use mop_store::FeeSettings;
 
-    use super::{fees_from, percent_text, standing_text};
+    use super::{Separators, fee_text, fees_from, percent_text, standing_text};
 
     fn skills(levels: &[(TypeId, u8)]) -> CharacterSkills {
         CharacterSkills {
@@ -348,6 +343,13 @@ mod tests {
         assert_eq!(percent_text(Rate::from_ppm(13_681)), "1.3681%");
         assert_eq!(percent_text(Rate::from_ppm(33_750)), "3.375%");
         assert_eq!(percent_text(Rate::from_ppm(0)), "0.00%");
+    }
+
+    #[test]
+    fn a_fee_is_exact_and_has_the_players_decimal_mark() {
+        let tax = Rate::from_ppm(33_750);
+        assert_eq!(fee_text(tax, Separators::CommaDot), "3.375%");
+        assert_eq!(fee_text(tax, Separators::DotComma), "3,375%");
     }
 
     #[test]

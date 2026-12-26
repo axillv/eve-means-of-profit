@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eve_means_of_profit::session::{LiveEve, close_logins};
 use eve_means_of_profit::settings_window::VERSION;
+use eve_means_of_profit::setup::number_style::use_computer_style;
 use eve_means_of_profit::status::{Notice, logfile};
 use eve_means_of_profit::{App, AppConfig, BeforeWindow, after_window, before_window};
 use mop_sde::HttpFetch;
@@ -102,6 +103,7 @@ fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
             };
             app.shared_mut().notices.extend(notices);
             login_out.send(app.shared_mut().session.eve())?;
+            use_computer_style(app.shared_mut(), &cc.egui_ctx);
             if first_start {
                 app.clear_update_note_after_first_frame(update_lock);
             } else {

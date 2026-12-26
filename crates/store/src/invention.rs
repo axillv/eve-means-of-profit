@@ -82,6 +82,7 @@ fn rule_from_text(text: &str) -> Option<AttemptRule> {
     let confidence = |ppm| Some(AttemptRule::Confidence(Rate::from_ppm(ppm)));
     match text {
         "expected" => Some(AttemptRule::Expected),
+        "80" => confidence(800_000),
         "90" => confidence(900_000),
         "95" => confidence(950_000),
         "99" => confidence(990_000),
@@ -191,17 +192,18 @@ impl Store {
         }
     }
 
-    /// Saves how many attempts to buy. A confidence other than 90%, 95% or 99% is refused.
+    /// Saves how many attempts to buy. A confidence other than 80%, 90%, 95% or 99% is refused.
     pub fn set_attempt_rule(&mut self, rule: AttemptRule) -> Result<()> {
         let text = match rule {
             AttemptRule::Expected => "expected",
             AttemptRule::Confidence(level) => match level.ppm() {
+                800_000 => "80",
                 900_000 => "90",
                 950_000 => "95",
                 990_000 => "99",
                 _ => {
                     return Err(StoreError::InvalidCosts(
-                        "attempts are expected, 90%, 95% or 99% sure".to_owned(),
+                        "attempts are expected, 80%, 90%, 95% or 99% sure".to_owned(),
                     ));
                 }
             },

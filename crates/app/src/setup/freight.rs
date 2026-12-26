@@ -1,52 +1,102 @@
-//! The Freight services panel: the routes the player ships along, and the rate cards (services) that
-//! carry along each route.
+//! The Freight services panel: every rate card (service), its route, and the hubs that haul with
+//! it. Routes are kept in the store but shown only through the services that use them.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use egui::{Button, ComboBox, Id, ScrollArea, TextEdit, Ui};
+use egui::{Align, Id, Label, RichText, Stroke, Ui, vec2};
 use mop_core::freight::RateCard;
 use mop_core::money::{Money, Rate};
 use mop_core::volume::Volume;
 use mop_sde::{RouteKind, Sde, StarMap};
-use mop_store::{Density, RouteRow, ServiceRow, Store};
+use mop_store::hubs::Hauling;
+use mop_store::{Density, RouteRow, ServiceRow, StoreError};
 
-use super::fields::{self, text_field};
+use super::fields;
 pub(crate) use super::fields::{isk as parse_isk, m3 as parse_m3, percent as parse_percent};
+use super::parts::{self, Search};
 use super::store_text;
 use crate::Shared;
+use crate::kit::cards::{FormRows, dialog_footer, form_rows, table_card};
+use crate::kit::controls::{choices, text_input};
+use crate::kit::fmt::{self, Separators};
+use crate::kit::numbers;
+use crate::kit::{ButtonKind, add_button, add_enabled_button};
+use crate::status::Notice;
 use crate::table::Table;
-use crate::table::model::{Cell, Column, ColumnKind, Row};
-use crate::theme::Style;
+use crate::table::model::{Cell, Column, ColumnKind, Row, SortKey};
+use crate::theme::{Style, space, text};
 
 /// How many systems the search under a route field lists.
 const SEARCH_LIMIT: usize = 10;
 /// The most service rows the list shows before it scrolls.
 const TABLE_ROWS: usize = 12;
+/// The card width under which the editor's two columns stack, in points.
+const TWO_COLUMNS_MIN: f32 = 640.0;
+/// The card width under which a store error sits above the footer, in points.
+const FOOTER_NARROW: f32 = 640.0;
+/// A small amount of ISK in ten-thousandths: under 1,000 ISK the table keeps the cents.
+const CENTS_BELOW: u128 = 1_000 * 10_000;
 
 /// What the panel keeps between frames, in the window's temporary memory.
-#[derive(Clone, Default)]
-struct Panel {
-    /// The gates of the map, read once: the jump counts come from it every frame.
-    map: Option<Arc<StarMap>>,
-    selected_route: Option<i64>,
-    route_form: Option<RouteForm>,
-    selected_service: Option<i64>,
-    service_form: Option<ServiceForm>,
-    message: Option<String>,
+#[derive(Default)]
+pub(super) struct Panel {
+    tried: bool,
+    data: Option<Data>,
+    load_error: Option<String>,
+    sep: Separators,
+    selected: Option<i64>,
+    form: Option<ServiceForm>,
+    /// The store's refusal of the last save or delete, shown by the editor card.
+    error: Option<String>,
 }
 
-/// The two system fields of the new-route form: what is typed in each.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct RouteForm {
-    from: String,
-    to: String,
+impl Panel {
+    /// Reads the store again the next time the section draws. A form being filled in stays.
+    pub(super) fn refresh(&mut self) {
+        self.tried = false;
+        self.data = None;
+        self.load_error = None;
+        self.error = None;
+    }
 }
 
-/// The service form: one text per field, so an error stays put while the rest is typed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the panel reads once: every service with its route's system names, the star map and the
+/// hubs that haul with each service.
+struct Data {
+    services: Vec<ServiceEntry>,
+    routes: Vec<RouteRow>,
+    map: Arc<StarMap>,
+    used_by: BTreeMap<i64, Vec<String>>,
+}
+
+/// One service with the route it sits on and the names its ends show.
+struct ServiceEntry {
+    service: ServiceRow,
+    route: RouteRow,
+    from_name: String,
+    to_name: String,
+}
+
+impl ServiceEntry {
+    fn route_label(&self) -> String {
+        format!("{} → {}", self.from_name, self.to_name)
+    }
+}
+
+/// The service editor: one text per field, so an error stays put while the rest is typed.
+#[derive(Debug, Clone)]
 struct ServiceForm {
     editing: Option<i64>,
     name: String,
+    from: Option<u32>,
+    from_name: String,
+    to: Option<u32>,
+    to_name: String,
+    from_search: Search,
+    to_search: Search,
+    route_kind: RouteKind,
+    jumps: String,
     per_m3: String,
     per_jump: String,
     per_contract: String,
@@ -54,8 +104,6 @@ struct ServiceForm {
     minimum: String,
     max_m3: String,
     max_collateral: String,
-    route_kind: RouteKind,
-    jumps: String,
 }
 
 /// The values of a service form that parsed, ready to store.
@@ -68,16 +116,11 @@ struct ServiceValues {
 
 /// What a button or a form asked for in this frame.
 enum Action {
-    NewRoute,
-    AddRoute(u32, u32),
-    CancelRoute,
-    SelectRoute(i64),
-    DeleteRoute,
     NewService,
-    EditService(i64),
-    DeleteService(i64),
-    SaveService(ServiceValues),
-    CancelService,
+    SelectService(i64),
+    Delete,
+    Cancel,
+    Save(ServiceValues),
 }
 
 /// The parsed number fields of the service form. Each one is the value or the error its field shows.
@@ -97,6 +140,14 @@ impl ServiceForm {
         Self {
             editing: None,
             name: String::new(),
+            from: None,
+            from_name: String::new(),
+            to: None,
+            to_name: String::new(),
+            from_search: Search::default(),
+            to_search: Search::default(),
+            route_kind: RouteKind::Shortest,
+            jumps: String::new(),
             per_m3: String::new(),
             per_jump: String::new(),
             per_contract: String::new(),
@@ -104,359 +155,139 @@ impl ServiceForm {
             minimum: String::new(),
             max_m3: String::new(),
             max_collateral: String::new(),
-            route_kind: RouteKind::Shortest,
-            jumps: String::new(),
         }
     }
 
-    fn edit(service: &ServiceRow) -> Self {
+    fn edit(entry: &ServiceEntry, sep: Separators) -> Self {
+        let service = &entry.service;
         let card = &service.card;
         Self {
             editing: Some(service.id),
             name: service.name.clone(),
-            per_m3: card.per_m3.map_or_else(String::new, Money::to_plain),
-            per_jump: card.per_jump.map_or_else(String::new, Money::to_plain),
-            per_contract: card.per_contract.map_or_else(String::new, Money::to_plain),
-            collateral: card
-                .collateral
-                .map_or_else(String::new, Rate::to_percent_string),
-            minimum: card.minimum.map_or_else(String::new, Money::to_plain),
-            max_m3: card.max_m3.map_or_else(String::new, Volume::to_plain),
-            max_collateral: card
-                .max_collateral
-                .map_or_else(String::new, Money::to_plain),
+            from: Some(entry.route.from_system),
+            from_name: entry.from_name.clone(),
+            to: Some(entry.route.to_system),
+            to_name: entry.to_name.clone(),
+            from_search: Search::default(),
+            to_search: Search::default(),
             route_kind: service.route_kind,
             jumps: service
                 .jumps_override
                 .map_or_else(String::new, |jumps| jumps.to_string()),
+            per_m3: card.per_m3.map_or_else(String::new, |amount| {
+                fmt::field(&two_decimals(&amount.to_plain()), sep)
+            }),
+            per_jump: money_field(card.per_jump, sep),
+            per_contract: money_field(card.per_contract, sep),
+            collateral: card.collateral.map_or_else(String::new, |rate| {
+                fmt::field(&rate.to_percent_string(), sep)
+            }),
+            minimum: money_field(card.minimum, sep),
+            max_m3: card
+                .max_m3
+                .map_or_else(String::new, |volume| fmt::field(&volume.to_plain(), sep)),
+            max_collateral: money_field(card.max_collateral, sep),
         }
     }
 }
 
-pub(super) fn show(ui: &mut Ui, cx: &mut Shared) {
-    let id = Id::new("setup freight panel");
-    let mut panel = ui
-        .data(|data| data.get_temp::<Panel>(id))
-        .unwrap_or_default();
-    // Routes, services and their forms stack up, so a short panel scrolls rather than hides them.
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| draw(&mut panel, ui, cx));
-    ui.data_mut(|data| data.insert_temp(id, panel));
+/// An exact decimal with at least two decimals, as a rate is written: `300` is `300.00`.
+pub(super) fn two_decimals(plain: &str) -> String {
+    match plain.split_once('.') {
+        None => format!("{plain}.00"),
+        Some((_, part)) if part.len() < 2 => format!("{plain}0"),
+        Some(_) => plain.to_owned(),
+    }
 }
 
-fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
-    let Some(sde) = cx.sde.as_ref() else {
-        return;
-    };
-    let routes = match cx.store.routes() {
-        Ok(routes) => routes,
+fn money_field(amount: Option<Money>, sep: Separators) -> String {
+    amount.map_or_else(String::new, |amount| fmt::field(&amount.to_plain(), sep))
+}
+
+pub(super) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
+    panel.sep = numbers::style(ui.ctx()).separators;
+    if !panel.tried {
+        load(panel, cx);
+    }
+    draw(panel, ui, cx);
+}
+
+/// Reads the store and the star map once. A failure is kept for the card to show, not retried every
+/// frame.
+fn load(panel: &mut Panel, cx: &mut Shared) {
+    panel.tried = true;
+    match read_data(cx) {
+        Ok(data) => {
+            panel.data = Some(data);
+            panel.load_error = None;
+        }
         Err(error) => {
-            ui.colored_label(cx.style.neg, error.to_string());
-            return;
-        }
-    };
-    if panel.map.is_none() {
-        match sde.star_map() {
-            Ok(map) => panel.map = Some(Arc::new(map)),
-            Err(error) => {
-                ui.colored_label(cx.style.neg, error.to_string());
-                return;
-            }
-        }
-    }
-    let Some(map_arc) = panel.map.clone() else {
-        return;
-    };
-    let map: &StarMap = &map_arc;
-
-    let mut action = route_list(ui, &cx.style, sde, map, &routes, panel);
-    let selected = routes
-        .iter()
-        .find(|route| Some(route.id) == panel.selected_route);
-    if let Some(route) = selected {
-        ui.separator();
-        let services = service_list(ui, &cx.style, &mut cx.store, cx.density, map, route, panel);
-        action = action.or(services);
-    }
-    if let Some(message) = &panel.message {
-        ui.colored_label(cx.style.neg, message.as_str());
-    }
-
-    if let Some(action) = action {
-        apply(panel, cx, action);
-        // The store may have changed: repaint now, so the lists show the change at once.
-        ui.ctx().request_repaint();
-    }
-}
-
-/// The routes, with their New and Delete buttons and the new-route form under them.
-fn route_list(
-    ui: &mut Ui,
-    style: &Style,
-    sde: &Sde,
-    map: &StarMap,
-    routes: &[RouteRow],
-    panel: &mut Panel,
-) -> Option<Action> {
-    let mut action = None;
-    ui.horizontal(|ui| {
-        if ui.button("New route").clicked() {
-            action = Some(Action::NewRoute);
-        }
-        if ui
-            .add_enabled(panel.selected_route.is_some(), Button::new("Delete route"))
-            .clicked()
-        {
-            action = Some(Action::DeleteRoute);
-        }
-    });
-    if let Some(form) = panel.route_form.as_mut() {
-        ui.separator();
-        if let Some(route_action) = draw_route_form(ui, style, sde, form) {
-            action = Some(route_action);
-        }
-        ui.separator();
-    }
-    for route in routes {
-        let selected = panel.selected_route == Some(route.id);
-        if ui
-            .selectable_label(selected, route_line(sde, map, route))
-            .clicked()
-        {
-            action = Some(Action::SelectRoute(route.id));
-        }
-    }
-    action
-}
-
-/// The services of the selected route, with their New, Edit and Delete buttons and the form.
-fn service_list(
-    ui: &mut Ui,
-    style: &Style,
-    store: &mut Store,
-    density: Density,
-    map: &StarMap,
-    route: &RouteRow,
-    panel: &mut Panel,
-) -> Option<Action> {
-    let services = match store.services(route.id) {
-        Ok(services) => services,
-        Err(error) => {
-            ui.colored_label(style.neg, error.to_string());
-            return None;
-        }
-    };
-    let mut action = None;
-    ui.horizontal(|ui| {
-        if ui.button("New").clicked() {
-            action = Some(Action::NewService);
-        }
-        let selected = panel.selected_service;
-        if ui
-            .add_enabled(selected.is_some(), Button::new("Edit"))
-            .clicked()
-        {
-            action = selected.map(Action::EditService);
-        }
-        if ui
-            .add_enabled(selected.is_some(), Button::new("Delete"))
-            .clicked()
-        {
-            action = selected.map(Action::DeleteService);
-        }
-    });
-    if let Some(form) = panel.service_form.as_mut() {
-        ui.separator();
-        let hint = jumps_text(
-            map_jumps(map, route.from_system, route.to_system, form.route_kind),
-            "no route",
-            " (map)",
-        );
-        if let Some(service_action) = draw_service_form(ui, style, &hint, form) {
-            action = Some(service_action);
-        }
-        ui.separator();
-    }
-    let rows: Vec<Row> = services
-        .iter()
-        .map(|service| service_row(service, map, route))
-        .collect();
-    let columns = columns();
-    let response = Table::new(
-        Id::new(super::SetupPanel::FreightServices.title()),
-        &columns,
-    )
-    .selected(panel.selected_service.and_then(|id| u64::try_from(id).ok()))
-    .fit_rows(TABLE_ROWS)
-    .show(ui, style, density, &rows, None);
-    if let Some(key) = response.clicked
-        && let Ok(id) = i64::try_from(key)
-    {
-        panel.selected_service = Some(id);
-    }
-    action
-}
-
-fn apply(panel: &mut Panel, cx: &mut Shared, action: Action) {
-    match action {
-        Action::NewRoute => {
-            panel.route_form = Some(RouteForm::default());
-            panel.message = None;
-        }
-        Action::AddRoute(from, to) => add_route(panel, cx, from, to),
-        Action::CancelRoute => {
-            panel.route_form = None;
-            panel.message = None;
-        }
-        Action::SelectRoute(id) => {
-            select_route(panel, id);
-        }
-        Action::DeleteRoute => delete_route(panel, cx),
-        Action::NewService => {
-            panel.service_form = Some(ServiceForm::new());
-            panel.message = None;
-        }
-        Action::EditService(id) => edit_service(panel, cx, id),
-        Action::DeleteService(id) => delete_service(panel, cx, id),
-        Action::SaveService(values) => save_service(panel, cx, &values),
-        Action::CancelService => {
-            panel.service_form = None;
-            panel.message = None;
+            panel.data = None;
+            panel.load_error = Some(error);
         }
     }
 }
 
-fn add_route(panel: &mut Panel, cx: &mut Shared, from: u32, to: u32) {
-    match cx.store.add_route(from, to) {
-        Ok(id) => {
-            panel.route_form = None;
-            select_route(panel, id);
-        }
-        Err(error) => panel.message = Some(store_text(&error)),
-    }
-}
-
-/// Selects a route and closes anything that belonged to the one before it.
-fn select_route(panel: &mut Panel, id: i64) {
-    panel.selected_route = Some(id);
-    panel.selected_service = None;
-    panel.service_form = None;
-    panel.message = None;
-}
-
-fn delete_route(panel: &mut Panel, cx: &mut Shared) {
-    let Some(id) = panel.selected_route else {
-        return;
-    };
-    match cx.store.delete_route(id) {
-        Ok(()) => {
-            panel.selected_route = None;
-            panel.selected_service = None;
-            panel.service_form = None;
-            panel.message = None;
-        }
-        Err(error) => panel.message = Some(store_text(&error)),
-    }
-}
-
-fn edit_service(panel: &mut Panel, cx: &mut Shared, id: i64) {
-    let Some(route) = panel.selected_route else {
-        return;
-    };
-    match cx.store.services(route) {
-        Ok(services) => {
-            if let Some(service) = services.iter().find(|service| service.id == id) {
-                panel.service_form = Some(ServiceForm::edit(service));
-                panel.message = None;
-            }
-        }
-        Err(error) => panel.message = Some(store_text(&error)),
-    }
-}
-
-fn delete_service(panel: &mut Panel, cx: &mut Shared, id: i64) {
-    match cx.store.delete_service(id) {
-        Ok(()) => {
-            panel.selected_service = None;
-            panel.message = None;
-        }
-        Err(error) => panel.message = Some(store_text(&error)),
-    }
-}
-
-/// Saves the open service form as a new service on the selected route, or over the one it was
-/// made from.
-fn save_service(panel: &mut Panel, cx: &mut Shared, values: &ServiceValues) {
-    let (Some(route_id), Some(form)) = (panel.selected_route, panel.service_form.clone()) else {
-        return;
-    };
-    let saved = match form.editing {
-        None => cx.store.add_service(
-            route_id,
-            &form.name,
-            &values.card,
-            values.route_kind,
-            values.jumps,
-        ),
-        Some(id) => cx
+fn read_data(cx: &mut Shared) -> Result<Data, String> {
+    let sde = cx
+        .sde
+        .as_ref()
+        .ok_or_else(|| "Load the game data to show the freight services.".to_owned())?;
+    let map = Arc::new(sde.star_map().map_err(|error| error.to_string())?);
+    let routes = cx.store.routes().map_err(|error| store_text(&error))?;
+    let hubs = cx.store.hubs().map_err(|error| store_text(&error))?;
+    let mut names: BTreeMap<u32, String> = BTreeMap::new();
+    let mut services = Vec::new();
+    for route in &routes {
+        let from_name = cached_system_name(sde, route.from_system, &mut names);
+        let to_name = cached_system_name(sde, route.to_system, &mut names);
+        let on_route = cx
             .store
-            .update_service(
-                id,
-                &form.name,
-                &values.card,
-                values.route_kind,
-                values.jumps,
-            )
-            .map(|()| id),
-    };
-    match saved {
-        Ok(id) => {
-            panel.selected_service = Some(id);
-            panel.service_form = None;
-            panel.message = None;
+            .services(route.id)
+            .map_err(|error| store_text(&error))?;
+        for service in on_route {
+            services.push(ServiceEntry {
+                service,
+                route: route.clone(),
+                from_name: from_name.clone(),
+                to_name: to_name.clone(),
+            });
         }
-        Err(error) => panel.message = Some(store_text(&error)),
     }
-}
-
-/// One route as the list shows it: `Jita → Kiainti · 11 jumps · 12 high sec`.
-fn route_line(sde: &Sde, map: &StarMap, route: &RouteRow) -> String {
-    let shortest = jumps_text(
-        map_jumps(map, route.from_system, route.to_system, RouteKind::Shortest),
-        "no route",
-        " jumps",
-    );
-    let high_sec = jumps_text(
-        map_jumps(
-            map,
-            route.from_system,
-            route.to_system,
-            RouteKind::HighSecOnly,
-        ),
-        "no high-sec route",
-        " high sec",
-    );
-    format!(
-        "{} → {} · {shortest} · {high_sec}",
-        system_name(sde, route.from_system),
-        system_name(sde, route.to_system),
-    )
-}
-
-/// The fewest jumps on the map for this kind of route; `None` when there is no such route.
-fn map_jumps(map: &StarMap, from: u32, to: u32, kind: RouteKind) -> Result<Option<u32>, String> {
-    map.jumps(from, to, kind).map_err(|error| error.to_string())
-}
-
-/// A jump count as the lists show it: the number and its unit, the `none` text when there is no
-/// route, or the error text when the map could not answer.
-fn jumps_text(result: Result<Option<u32>, String>, none: &str, unit: &str) -> String {
-    match result {
-        Ok(Some(jumps)) => format!("{jumps}{unit}"),
-        Ok(None) => none.to_owned(),
-        Err(error) => error,
+    services.sort_by_cached_key(|entry| {
+        (
+            entry.route_label().to_lowercase(),
+            entry.route.id,
+            entry.service.name.to_lowercase(),
+            entry.service.id,
+        )
+    });
+    let mut used_by: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    for hub in &hubs {
+        if hub.hauling == Hauling::Service
+            && let Some(id) = hub.service
+        {
+            used_by.entry(id).or_default().push(hub.name.clone());
+        }
     }
+    for names in used_by.values_mut() {
+        names.sort_by_cached_key(|name| name.to_lowercase());
+    }
+    Ok(Data {
+        services,
+        routes,
+        map,
+        used_by,
+    })
+}
+
+fn cached_system_name(sde: &Sde, id: u32, names: &mut BTreeMap<u32, String>) -> String {
+    if let Some(name) = names.get(&id) {
+        return name.clone();
+    }
+    let name = system_name(sde, id);
+    names.insert(id, name.clone());
+    name
 }
 
 fn system_name(sde: &Sde, id: u32) -> String {
@@ -467,227 +298,430 @@ fn system_name(sde: &Sde, id: u32) -> String {
     }
 }
 
-/// Draws the new-route form. Each system is the one whose name the typed text matches exactly; until
-/// then the systems it could be are listed under the field, and a click on one fills it in.
-fn draw_route_form(ui: &mut Ui, style: &Style, sde: &Sde, form: &mut RouteForm) -> Option<Action> {
-    let from = system_field(ui, style, sde, "From", &mut form.from);
-    let to = system_field(ui, style, sde, "To", &mut form.to);
-    let mut action = None;
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(from.is_some() && to.is_some(), Button::new("Add route"))
-            .clicked()
-            && let (Some(from), Some(to)) = (from, to)
-        {
-            action = Some(Action::AddRoute(from, to));
+fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
+    let Some(data) = panel.data.take() else {
+        if let Some(error) = &panel.load_error {
+            ui.colored_label(cx.style.neg, error.as_str());
         }
-        if ui.button("Cancel").clicked() {
-            action = Some(Action::CancelRoute);
+        return;
+    };
+    let style = cx.style;
+    let sep = panel.sep;
+    let action = {
+        let sde = cx.sde.as_ref();
+        draw_loaded(panel, &data, sde, ui, &style, cx.density, sep)
+    };
+    panel.data = Some(data);
+    if let Some(action) = action {
+        apply(panel, cx, action);
+        // The store may have changed: repaint now, so the list shows the change at once.
+        ui.ctx().request_repaint();
+    }
+}
+
+fn draw_loaded(
+    panel: &mut Panel,
+    data: &Data,
+    sde: Option<&Sde>,
+    ui: &mut Ui,
+    style: &Style,
+    density: Density,
+    sep: Separators,
+) -> Option<Action> {
+    let mut action = None;
+    let mut clicked_row = None;
+    let new_clicked = parts::button_card(ui, style, "Freight services", Some("+ Service"), |ui| {
+        if data.services.is_empty() {
+            ui.add_space(space::M);
+            ui.horizontal(|ui| {
+                ui.add_space(space::L);
+                ui.add(
+                    Label::new(
+                        RichText::new("No services")
+                            .font(text::BODY.font())
+                            .color(style.mute),
+                    )
+                    .selectable(false),
+                );
+            });
+            ui.add_space(space::M);
+            return;
+        }
+        let rows: Vec<Row> = data
+            .services
+            .iter()
+            .map(|entry| service_row(entry, sep))
+            .collect();
+        let columns = columns();
+        let response = Table::new(
+            Id::new(super::SetupPanel::FreightServices.title()),
+            &columns,
+        )
+        .in_card()
+        .fit_rows(TABLE_ROWS)
+        .selected(panel.selected.and_then(|id| u64::try_from(id).ok()))
+        .show(ui, style, density, &rows, None);
+        if let Some(key) = response.clicked
+            && let Ok(id) = i64::try_from(key)
+        {
+            clicked_row = Some(id);
         }
     });
+    if new_clicked {
+        action = Some(Action::NewService);
+    } else if let Some(id) = clicked_row {
+        action = Some(Action::SelectService(id));
+    }
+
+    ui.add_space(space::M);
+    let editor_action = match (panel.form.as_mut(), panel.error.as_deref()) {
+        (Some(form), error) => editor_card(form, error, data, sde, ui, style, sep),
+        (None, _) => None,
+    };
+    if editor_action.is_some() {
+        action = editor_action;
+    }
     action
 }
 
-/// One system field of the route form. Returns the system the text names exactly, if any.
-fn system_field(
-    ui: &mut Ui,
-    style: &Style,
-    sde: &Sde,
-    label: &str,
-    query: &mut String,
-) -> Option<u32> {
-    let chosen = match sde.find_system(query) {
-        Ok(chosen) => chosen,
-        Err(error) => {
-            ui.colored_label(style.neg, error.to_string());
-            None
-        }
-    };
-    ui.horizontal(|ui| {
-        let caption = ui.label(label);
-        ui.add(
-            TextEdit::singleline(query)
-                .hint_text("System name")
-                .desired_width(220.0),
-        )
-        .labelled_by(caption.id);
-    });
-    if chosen.is_none() && !query.trim().is_empty() {
-        let candidates = match sde.search_systems(query, SEARCH_LIMIT) {
-            Ok(candidates) => candidates,
-            Err(error) => {
-                ui.colored_label(style.neg, error.to_string());
-                Vec::new()
-            }
-        };
-        if candidates.is_empty() {
-            ui.colored_label(style.mute, "No system has that name.");
-        }
-        for id in candidates {
-            let name = system_name(sde, id);
-            if ui.button(name.as_str()).clicked() {
-                *query = name;
-            }
-        }
-    }
-    chosen
-}
-
-fn columns() -> Vec<Column> {
-    vec![
-        column("name", "Name", ColumnKind::Text, 130.0),
-        column("per_m3", "ISK/m³", ColumnKind::Money, 100.0),
-        column("per_jump", "ISK/jump", ColumnKind::Money, 100.0),
-        column("per_contract", "ISK/contract", ColumnKind::Money, 110.0),
-        column("collateral", "Collateral %", ColumnKind::Number, 110.0),
-        column("minimum", "Minimum", ColumnKind::Money, 130.0),
-        column("max_m3", "Max m³", ColumnKind::Number, 110.0),
-        column("max_collateral", "Max collateral", ColumnKind::Money, 150.0),
-        column("route", "Route", ColumnKind::Text, 110.0),
-        column("jumps", "Jumps", ColumnKind::Text, 110.0),
-    ]
-}
-
-fn column(id: &'static str, label: &str, kind: ColumnKind, width: f32) -> Column {
-    Column {
-        id,
-        label: label.to_owned(),
-        kind,
-        width,
-    }
-}
-
-fn service_row(service: &ServiceRow, map: &StarMap, route: &RouteRow) -> Row {
-    let card = &service.card;
-    let jumps = match service.jumps_override {
-        Some(jumps) => jumps.to_string(),
-        None => jumps_text(
-            map_jumps(map, route.from_system, route.to_system, service.route_kind),
-            "no route",
-            " (map)",
-        ),
-    };
-    Row {
-        key: u64::try_from(service.id).unwrap_or_default(),
-        depth: 0,
-        cells: vec![
-            Cell::text(service.name.clone()),
-            card.per_m3.map_or_else(Cell::missing, Cell::money),
-            card.per_jump.map_or_else(Cell::missing, Cell::money),
-            card.per_contract.map_or_else(Cell::missing, Cell::money),
-            card.collateral
-                .map_or_else(Cell::missing, |rate| Cell::text(rate.to_percent_string())),
-            card.minimum.map_or_else(Cell::missing, Cell::money),
-            card.max_m3
-                .map_or_else(Cell::missing, |volume| Cell::text(volume.format_m3())),
-            card.max_collateral.map_or_else(Cell::missing, Cell::money),
-            Cell::text(route_kind_word(service.route_kind)),
-            Cell::text(jumps),
-        ],
-    }
-}
-
-/// Draws the service form. Returns the button pressed, if any. Save is off while the name is empty
-/// or a field does not parse; each field shows its own error.
-fn draw_service_form(
-    ui: &mut Ui,
-    style: &Style,
-    jumps_hint: &str,
+/// The editor card under the table: the title, its two columns of rows and the footer.
+fn editor_card(
     form: &mut ServiceForm,
+    error: Option<&str>,
+    data: &Data,
+    sde: Option<&Sde>,
+    ui: &mut Ui,
+    style: &Style,
+    sep: Separators,
 ) -> Option<Action> {
-    text_field(ui, style, "Name", &mut form.name, "", None);
-    let numbers = number_fields(ui, style, form, jumps_hint);
-    ui.horizontal(|ui| {
-        ui.label("Route");
-        ComboBox::from_id_salt("service route kind")
-            .selected_text(route_kind_word(form.route_kind))
-            .show_ui(ui, |ui| {
-                for kind in [RouteKind::Shortest, RouteKind::HighSecOnly] {
-                    ui.selectable_value(&mut form.route_kind, kind, route_kind_word(kind));
+    let title = match form.editing {
+        Some(id) => data
+            .services
+            .iter()
+            .find(|entry| entry.service.id == id)
+            .map_or("New service", |entry| entry.service.name.as_str()),
+        None => "New service",
+    };
+    let used_by = form
+        .editing
+        .and_then(|id| data.used_by.get(&id))
+        .map(|names| match kept_route(data, form) {
+            Some(kept) => {
+                let verb = if names.len() == 1 { "keeps" } else { "keep" };
+                format!("{} {verb} {}", names.join(", "), kept.route_label())
+            }
+            None => format!("Used by {}", names.join(", ")),
+        });
+    let numbers = form_numbers(form, sep);
+    ui.push_id(("freight editor", form.editing), |ui| {
+        table_card(
+            ui,
+            style,
+            |ui| {
+                ui.label(
+                    RichText::new(title)
+                        .font(text::TITLE.font())
+                        .color(style.text),
+                );
+            },
+            |ui| {
+                if let Some(words) = &used_by {
+                    ui.label(
+                        RichText::new(words.as_str())
+                            .font(text::BODY.font())
+                            .color(style.mute),
+                    );
                 }
-            });
-    });
-    let save = values(&numbers, form.route_kind).filter(|_| !form.name.trim().is_empty());
-    save_buttons(ui, save)
+            },
+            |ui| {
+                let width = ui.available_width();
+                if width >= TWO_COLUMNS_MIN {
+                    let half = (width / 2.0).floor();
+                    let right = (width - half).max(0.0);
+                    let top = ui.cursor().top();
+                    let response = ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.allocate_ui_with_layout(
+                            vec2(half, 0.0),
+                            egui::Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(half);
+                                form_rows(ui, style, |rows| {
+                                    left_rows(rows, style, form, sde, &numbers, &data.map);
+                                });
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            vec2(right, 0.0),
+                            egui::Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(right);
+                                form_rows(ui, style, |rows| {
+                                    right_rows(rows, style, form, &numbers);
+                                });
+                            },
+                        );
+                    });
+                    let line_x = ui.max_rect().left() + half;
+                    let bottom = response.response.rect.bottom();
+                    ui.painter()
+                        .vline(line_x, top..=bottom, Stroke::new(1.0, style.line));
+                } else {
+                    form_rows(ui, style, |rows| {
+                        left_rows(rows, style, form, sde, &numbers, &data.map);
+                        right_rows(rows, style, form, &numbers);
+                    });
+                }
+                let numbers = form_numbers(form, sep);
+                let save = values(&numbers, form.route_kind).filter(|_| form_ready(form));
+                let can_save = save.is_some();
+                let can_delete = form.editing.is_some();
+                let save_word = if kept_route(data, form).is_some() {
+                    "Save as new"
+                } else {
+                    "Save"
+                };
+                draw_footer(
+                    ui, style, width, can_delete, can_save, save_word, save, error,
+                )
+            },
+        )
+    })
+    .inner
 }
 
-/// Draws the eight fields that take numbers, each with its own error under it.
-fn number_fields(ui: &mut Ui, style: &Style, form: &mut ServiceForm, jumps_hint: &str) -> Numbers {
-    let numbers = Numbers {
-        per_m3: fields::isk("ISK/m³", &form.per_m3),
-        per_jump: fields::isk("ISK/jump", &form.per_jump),
-        per_contract: fields::isk("ISK/contract", &form.per_contract),
-        collateral: fields::percent("Collateral %", &form.collateral),
-        minimum: fields::isk("Minimum", &form.minimum),
-        max_m3: fields::m3("Max m³", &form.max_m3),
-        max_collateral: fields::isk("Max collateral", &form.max_collateral),
-        jumps: fields::jumps(&form.jumps),
-    };
-    text_field(
-        ui,
-        style,
-        "ISK/m³",
-        &mut form.per_m3,
-        "",
-        error_of(&numbers.per_m3),
-    );
-    text_field(
-        ui,
-        style,
-        "ISK/jump",
-        &mut form.per_jump,
-        "",
-        error_of(&numbers.per_jump),
-    );
-    text_field(
-        ui,
-        style,
-        "ISK/contract",
-        &mut form.per_contract,
-        "",
-        error_of(&numbers.per_contract),
-    );
-    text_field(
-        ui,
-        style,
-        "Collateral %",
-        &mut form.collateral,
-        "",
-        error_of(&numbers.collateral),
-    );
-    text_field(
-        ui,
-        style,
-        "Minimum",
-        &mut form.minimum,
-        "",
-        error_of(&numbers.minimum),
-    );
-    text_field(
-        ui,
-        style,
-        "Max m³",
-        &mut form.max_m3,
-        "",
-        error_of(&numbers.max_m3),
-    );
-    text_field(
-        ui,
-        style,
-        "Max collateral",
-        &mut form.max_collateral,
-        "",
-        error_of(&numbers.max_collateral),
-    );
-    text_field(
-        ui,
+fn form_ready(form: &ServiceForm) -> bool {
+    !form.name.trim().is_empty() && form.from.is_some() && form.to.is_some()
+}
+
+fn left_rows(
+    rows: &mut FormRows<'_>,
+    style: &Style,
+    form: &mut ServiceForm,
+    sde: Option<&Sde>,
+    numbers: &Numbers,
+    map: &StarMap,
+) {
+    rows.narrow("Name", |ui| {
+        let width = ui.available_width();
+        text_input(ui, style, &mut form.name, "Name", width, Align::Min);
+    });
+    let from_shown = form.from.map_or("", |_| form.from_name.as_str()).to_owned();
+    let mut picked_from = None;
+    rows.narrow("From", |ui| {
+        let width = ui.available_width();
+        let mut find = |query: &str| search_system_names(sde, query);
+        picked_from = parts::search_dropdown(
+            ui,
+            style,
+            "From",
+            width,
+            &from_shown,
+            &mut form.from_search,
+            &mut find,
+        );
+    });
+    if let Some((id, name)) = picked_from {
+        if form.from != Some(id) {
+            // Typed jumps belong to the old route; the map counts the new one.
+            form.jumps.clear();
+        }
+        form.from = Some(id);
+        form.from_name = name;
+    }
+    let to_shown = form.to.map_or("", |_| form.to_name.as_str()).to_owned();
+    let mut picked_to = None;
+    rows.narrow("To", |ui| {
+        let width = ui.available_width();
+        let mut find = |query: &str| search_system_names(sde, query);
+        picked_to = parts::search_dropdown(
+            ui,
+            style,
+            "To",
+            width,
+            &to_shown,
+            &mut form.to_search,
+            &mut find,
+        );
+    });
+    if let Some((id, name)) = picked_to {
+        if form.to != Some(id) {
+            form.jumps.clear();
+        }
+        form.to = Some(id);
+        form.to_name = name;
+    }
+    rows.narrow("Route", |ui| {
+        let labels = ["Shortest", "High-sec only"];
+        let selected = match form.route_kind {
+            RouteKind::Shortest => 0,
+            RouteKind::HighSecOnly => 1,
+        };
+        if let Some(index) = choices(ui, style, &labels, selected) {
+            form.route_kind = if index == 0 {
+                RouteKind::Shortest
+            } else {
+                RouteKind::HighSecOnly
+            };
+        }
+    });
+    let hint = jumps_hint(map, form.from, form.to, form.route_kind);
+    parts::number_row(
+        rows,
         style,
         "Jumps",
         &mut form.jumps,
-        jumps_hint,
+        &hint,
         error_of(&numbers.jumps),
     );
-    numbers
+}
+
+fn right_rows(rows: &mut FormRows<'_>, style: &Style, form: &mut ServiceForm, numbers: &Numbers) {
+    parts::number_row(
+        rows,
+        style,
+        "Rate",
+        &mut form.per_m3,
+        "ISK/m³",
+        error_of(&numbers.per_m3),
+    );
+    parts::number_row(
+        rows,
+        style,
+        "Jump rate",
+        &mut form.per_jump,
+        "ISK/jump",
+        error_of(&numbers.per_jump),
+    );
+    parts::number_row(
+        rows,
+        style,
+        "Contract rate",
+        &mut form.per_contract,
+        "ISK/contract",
+        error_of(&numbers.per_contract),
+    );
+    parts::number_row(
+        rows,
+        style,
+        "Collateral",
+        &mut form.collateral,
+        "% of cost",
+        error_of(&numbers.collateral),
+    );
+    parts::number_row(
+        rows,
+        style,
+        "Minimum",
+        &mut form.minimum,
+        "ISK/contract",
+        error_of(&numbers.minimum),
+    );
+    parts::number_row(
+        rows,
+        style,
+        "Max contract",
+        &mut form.max_m3,
+        "m³",
+        error_of(&numbers.max_m3),
+    );
+    parts::number_row(
+        rows,
+        style,
+        "Max collateral",
+        &mut form.max_collateral,
+        "ISK",
+        error_of(&numbers.max_collateral),
+    );
+}
+
+/// The saved service that stays as it is when `form` is saved: a hub hauls with it and the form has
+/// another From or To, so saving adds a second service and the hub keeps its freight.
+fn kept_route<'a>(data: &'a Data, form: &ServiceForm) -> Option<&'a ServiceEntry> {
+    let id = form.editing?;
+    let entry = data.services.iter().find(|entry| entry.service.id == id)?;
+    let hauled = data.used_by.get(&id).is_some_and(|hubs| !hubs.is_empty());
+    let moved =
+        form.from != Some(entry.route.from_system) || form.to != Some(entry.route.to_system);
+    (hauled && moved).then_some(entry)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the footer's buttons, what each needs to be on, and the error between them"
+)]
+fn draw_footer(
+    ui: &mut Ui,
+    style: &Style,
+    width: f32,
+    can_delete: bool,
+    can_save: bool,
+    save_word: &str,
+    save: Option<ServiceValues>,
+    error: Option<&str>,
+) -> Option<Action> {
+    let narrow = width < FOOTER_NARROW;
+    if narrow && let Some(error) = error {
+        ui.horizontal(|ui| {
+            ui.add_space(space::L);
+            ui.add(
+                Label::new(
+                    RichText::new(error)
+                        .font(text::BODY.font())
+                        .color(style.neg),
+                )
+                .truncate(),
+            );
+        });
+    }
+    let footer_error = if narrow { None } else { error };
+    let mut left_action = None;
+    let mut right_action = None;
+    dialog_footer(
+        ui,
+        style,
+        |ui| {
+            if can_delete && add_button(ui, style, "Delete", ButtonKind::Plain).clicked() {
+                left_action = Some(Action::Delete);
+            }
+        },
+        |ui| {
+            if add_enabled_button(ui, style, can_save, save_word, ButtonKind::Primary).clicked() {
+                right_action = save.map(Action::Save);
+            }
+            if add_button(ui, style, "Cancel", ButtonKind::Plain).clicked() {
+                right_action = Some(Action::Cancel);
+            }
+            if let Some(error) = footer_error {
+                ui.add(
+                    Label::new(
+                        RichText::new(error)
+                            .font(text::BODY.font())
+                            .color(style.neg),
+                    )
+                    .truncate(),
+                );
+            }
+        },
+    );
+    left_action.or(right_action)
+}
+
+fn form_numbers(form: &ServiceForm, sep: Separators) -> Numbers {
+    let typed = |text: &str| fmt::typed(text.trim(), sep);
+    Numbers {
+        per_m3: parse_isk("Rate", &typed(&form.per_m3)),
+        per_jump: parse_isk("Jump rate", &typed(&form.per_jump)),
+        per_contract: parse_isk("Contract rate", &typed(&form.per_contract)),
+        collateral: parse_percent("Collateral", &typed(&form.collateral)),
+        minimum: parse_isk("Minimum", &typed(&form.minimum)),
+        max_m3: parse_m3("Max contract", &typed(&form.max_m3)),
+        max_collateral: parse_isk("Max collateral", &typed(&form.max_collateral)),
+        jumps: fields::jumps(
+            &fmt::whole(&form.jumps, sep)
+                .map_or_else(|| form.jumps.clone(), |jumps| jumps.to_string()),
+        ),
+    }
 }
 
 /// The stored values, when every number field parsed.
@@ -729,29 +763,350 @@ fn values(numbers: &Numbers, route_kind: RouteKind) -> Option<ServiceValues> {
     })
 }
 
-fn save_buttons(ui: &mut Ui, save: Option<ServiceValues>) -> Option<Action> {
-    let mut action = None;
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(save.is_some(), Button::new("Save"))
-            .clicked()
-        {
-            action = save.map(Action::SaveService);
-        }
-        if ui.button("Cancel").clicked() {
-            action = Some(Action::CancelService);
-        }
-    });
-    action
-}
-
 fn error_of<T>(result: &Result<T, String>) -> Option<&str> {
     result.as_ref().err().map(String::as_str)
 }
 
-fn route_kind_word(kind: RouteKind) -> &'static str {
-    match kind {
-        RouteKind::Shortest => "Shortest",
-        RouteKind::HighSecOnly => "High sec only",
+fn apply(panel: &mut Panel, cx: &mut Shared, action: Action) {
+    match action {
+        Action::NewService => {
+            panel.form = Some(ServiceForm::new());
+            panel.selected = None;
+            panel.error = None;
+        }
+        Action::SelectService(id) => {
+            if panel
+                .form
+                .as_ref()
+                .is_some_and(|form| form.editing == Some(id))
+            {
+                return;
+            }
+            open_service_form(panel, id);
+        }
+        Action::Delete => delete_service(panel, cx),
+        Action::Cancel => cancel_form(panel),
+        Action::Save(values) => save_service(panel, cx, &values),
+    }
+}
+
+fn open_service_form(panel: &mut Panel, id: i64) {
+    let sep = panel.sep;
+    let form = panel.data.as_ref().and_then(|data| {
+        data.services
+            .iter()
+            .find(|entry| entry.service.id == id)
+            .map(|entry| ServiceForm::edit(entry, sep))
+    });
+    panel.form = form;
+    panel.selected = Some(id);
+    panel.error = None;
+}
+
+fn cancel_form(panel: &mut Panel) {
+    let editing = panel.form.as_ref().and_then(|form| form.editing);
+    match editing {
+        Some(id) => open_service_form(panel, id),
+        None => {
+            panel.form = None;
+            panel.selected = None;
+            panel.error = None;
+        }
+    }
+}
+
+fn delete_service(panel: &mut Panel, cx: &mut Shared) {
+    let Some(id) = panel.form.as_ref().and_then(|form| form.editing) else {
+        return;
+    };
+    let old_route = panel.data.as_ref().and_then(|data| {
+        data.services
+            .iter()
+            .find(|entry| entry.service.id == id)
+            .map(|entry| entry.route.id)
+    });
+    match cx.store.delete_service(id) {
+        Ok(()) => {
+            if let Some(route_id) = old_route {
+                cleanup_route(cx, route_id);
+            }
+            panel.selected = None;
+            panel.form = None;
+            panel.error = None;
+            reload(panel, cx);
+        }
+        Err(error) => panel.error = Some(store_text(&error)),
+    }
+}
+
+fn find_or_add_route(
+    panel: &Panel,
+    cx: &mut Shared,
+    from: u32,
+    to: u32,
+) -> Result<(i64, bool), String> {
+    if let Some(id) = panel.data.as_ref().and_then(|data| {
+        data.routes
+            .iter()
+            .find(|route| route.from_system == from && route.to_system == to)
+            .map(|route| route.id)
+    }) {
+        return Ok((id, false));
+    }
+    cx.store
+        .add_route(from, to)
+        .map(|id| (id, true))
+        .map_err(|error| store_text(&error))
+}
+
+fn old_route_of(panel: &Panel, id: i64) -> Option<i64> {
+    panel.data.as_ref().and_then(|data| {
+        data.services
+            .iter()
+            .find(|entry| entry.service.id == id)
+            .map(|entry| entry.route.id)
+    })
+}
+
+fn save_existing(
+    cx: &mut Shared,
+    id: i64,
+    form: &ServiceForm,
+    values: &ServiceValues,
+    route_id: i64,
+    new_route: bool,
+    old_route: Option<i64>,
+) -> Result<(), String> {
+    let moved_from = old_route.filter(|old| *old != route_id);
+    let saved = if moved_from.is_some() {
+        cx.store.move_service(
+            id,
+            route_id,
+            &form.name,
+            &values.card,
+            values.route_kind,
+            values.jumps,
+        )
+    } else {
+        cx.store.update_service(
+            id,
+            &form.name,
+            &values.card,
+            values.route_kind,
+            values.jumps,
+        )
+    };
+    match saved {
+        Ok(()) => {
+            if let Some(old) = moved_from {
+                cleanup_route(cx, old);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if new_route {
+                cleanup_route(cx, route_id);
+            }
+            Err(store_text(&error))
+        }
+    }
+}
+
+fn save_service(panel: &mut Panel, cx: &mut Shared, values: &ServiceValues) {
+    let Some(form) = panel.form.clone() else {
+        return;
+    };
+    let (Some(from), Some(to)) = (form.from, form.to) else {
+        return;
+    };
+    let (route_id, new_route) = match find_or_add_route(panel, cx, from, to) {
+        Ok(pair) => pair,
+        Err(message) => {
+            panel.error = Some(message);
+            return;
+        }
+    };
+    let copy = panel
+        .data
+        .as_ref()
+        .is_some_and(|data| kept_route(data, &form).is_some());
+    let editing = form.editing.filter(|_| !copy);
+    let old_route = editing.and_then(|id| old_route_of(panel, id));
+    let saved_id = match editing {
+        Some(id) => match save_existing(cx, id, &form, values, route_id, new_route, old_route) {
+            Ok(()) => id,
+            Err(message) => {
+                panel.error = Some(message);
+                return;
+            }
+        },
+        None => match cx.store.add_service(
+            route_id,
+            &form.name,
+            &values.card,
+            values.route_kind,
+            values.jumps,
+        ) {
+            Ok(id) => id,
+            Err(error) => {
+                if new_route {
+                    cleanup_route(cx, route_id);
+                }
+                panel.error = Some(store_text(&error));
+                return;
+            }
+        },
+    };
+    panel.error = None;
+    reload(panel, cx);
+    panel.selected = Some(saved_id);
+    let sep = panel.sep;
+    panel.form = panel.data.as_ref().and_then(|data| {
+        data.services
+            .iter()
+            .find(|entry| entry.service.id == saved_id)
+            .map(|entry| ServiceForm::edit(entry, sep))
+    });
+}
+
+fn reload(panel: &mut Panel, cx: &mut Shared) {
+    panel.data = None;
+    panel.load_error = None;
+    load(panel, cx);
+}
+
+/// Deletes a route left with no services. A route still in use is left alone, silently.
+fn cleanup_route(cx: &mut Shared, route_id: i64) {
+    match cx.store.services(route_id) {
+        Ok(services) if services.is_empty() => match cx.store.delete_route(route_id) {
+            Ok(()) | Err(StoreError::InUse { .. }) | Err(StoreError::NotFound) => {}
+            Err(error) => cx.notices.push(Notice::error(format!(
+                "Could not remove the empty route: {error}"
+            ))),
+        },
+        Ok(_) => {}
+        Err(error) => cx.notices.push(Notice::error(format!(
+            "Could not read the freight services: {error}"
+        ))),
+    }
+}
+
+fn jumps_hint(map: &StarMap, from: Option<u32>, to: Option<u32>, kind: RouteKind) -> String {
+    let (Some(from), Some(to)) = (from, to) else {
+        return "no route".to_owned();
+    };
+    match map.jumps(from, to, kind) {
+        Ok(Some(jumps)) => format!("from map: {jumps}"),
+        Ok(None) => "no route".to_owned(),
+        Err(error) => error.to_string(),
+    }
+}
+
+fn search_system_names(sde: Option<&Sde>, query: &str) -> Result<Vec<(u32, String)>, String> {
+    let Some(sde) = sde else {
+        return Err("Load the game data to search the systems.".to_owned());
+    };
+    let ids = sde
+        .search_systems(query, SEARCH_LIMIT)
+        .map_err(|error| error.to_string())?;
+    let mut found = Vec::with_capacity(ids.len());
+    for id in ids {
+        let name = match sde.system(id) {
+            Ok(Some(system)) => system.name,
+            Ok(None) => format!("system {id}"),
+            Err(error) => return Err(error.to_string()),
+        };
+        found.push((id, name));
+    }
+    Ok(found)
+}
+
+fn columns() -> Vec<Column> {
+    vec![
+        column("name", "Name", ColumnKind::Text, 166.0),
+        column("route", "Route", ColumnKind::Text, 154.0),
+        column("per_m3", "ISK/m³", ColumnKind::Money, 94.0),
+        column("per_jump", "ISK/jump", ColumnKind::Money, 110.0),
+        column("per_contract", "ISK/contract", ColumnKind::Money, 120.0),
+        column("collateral", "Collateral", ColumnKind::Number, 99.0),
+        column("max_m3", "Max m³", ColumnKind::Number, 97.0),
+    ]
+}
+
+fn column(id: &'static str, label: &str, kind: ColumnKind, width: f32) -> Column {
+    Column {
+        id,
+        label: label.to_owned(),
+        kind,
+        width,
+    }
+}
+
+fn missing_cell() -> Cell {
+    Cell {
+        text: fmt::MISSING.to_owned(),
+        lead: None,
+        note: None,
+        plain: String::new(),
+        key: SortKey::Missing,
+    }
+}
+
+fn money_cell(amount: Money, sep: Separators) -> Cell {
+    let raw = amount.ten_thousandths();
+    let magnitude = i128::from(raw).unsigned_abs();
+    let text = if magnitude < CENTS_BELOW || raw % 100 != 0 {
+        fmt::isk(amount, sep)
+    } else {
+        fmt::field(&amount.to_plain(), sep)
+    };
+    Cell {
+        text,
+        lead: None,
+        note: None,
+        plain: amount.to_plain(),
+        key: SortKey::Int(i128::from(raw)),
+    }
+}
+
+fn volume_cell(volume: Volume, sep: Separators) -> Cell {
+    Cell {
+        text: fmt::volume(volume, sep),
+        lead: None,
+        note: None,
+        plain: volume.to_plain(),
+        key: SortKey::Int(i128::from(volume.ten_thousandths())),
+    }
+}
+
+fn percent_cell(rate: Rate, sep: Separators) -> Cell {
+    Cell {
+        text: format!("{}%", fmt::field(&rate.to_percent_string(), sep)),
+        lead: None,
+        note: None,
+        plain: rate.to_percent_string(),
+        key: SortKey::Int(i128::from(rate.ppm())),
+    }
+}
+
+fn service_row(entry: &ServiceEntry, sep: Separators) -> Row {
+    let card = &entry.service.card;
+    Row {
+        key: u64::try_from(entry.service.id).unwrap_or_default(),
+        depth: 0,
+        cells: vec![
+            Cell::text(entry.service.name.clone()),
+            Cell::text(entry.route_label()),
+            card.per_m3
+                .map_or_else(missing_cell, |amount| money_cell(amount, sep)),
+            card.per_jump
+                .map_or_else(missing_cell, |amount| money_cell(amount, sep)),
+            card.per_contract
+                .map_or_else(missing_cell, |amount| money_cell(amount, sep)),
+            card.collateral
+                .map_or_else(missing_cell, |rate| percent_cell(rate, sep)),
+            card.max_m3
+                .map_or_else(missing_cell, |volume| volume_cell(volume, sep)),
+        ],
     }
 }

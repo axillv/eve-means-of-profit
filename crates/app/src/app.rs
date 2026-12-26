@@ -1340,6 +1340,7 @@ impl App {
             .map(|build| build.number);
         let style = start_style(ctx, settings.interface_size.percent());
         let page = saved_page(&store)?;
+        setup::number_style::start(ctx, &store)?;
         let (docks, (events_tx, events)) = (saved_docks(&store)?, mpsc::channel());
         let mut app = Self {
             ctx: ctx.clone(),
@@ -2525,7 +2526,12 @@ fn install_version(
 fn start_style(ctx: &Context, percent: u16) -> Style {
     let style = Style::eve_dense();
     style.apply(ctx);
-    ctx.options_mut(|options| options.zoom_with_keyboard = false);
+    ctx.options_mut(|options| {
+        options.zoom_with_keyboard = false;
+        // A field is left when the mouse goes down elsewhere, not when it comes up: the click may
+        // open another page, and what was typed must be saved before that.
+        options.input_options.surrender_focus_on = egui::SurrenderFocusOn::Presses;
+    });
     ctx.set_zoom_factor(f32::from(percent) / 100.0);
     style
 }

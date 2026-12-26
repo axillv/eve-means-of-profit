@@ -241,7 +241,7 @@ mod tests {
             .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
         harness.run_steps(2);
         click(&mut harness, Page::Setup.label());
-        assert!(shown(&harness, "PRICES"), "the section list shows");
+        assert!(shown(&harness, "Prices"), "the section list shows");
         wait_for_session(&mut harness);
         harness
     }
@@ -258,18 +258,28 @@ mod tests {
         panic!("the start-up read did not arrive");
     }
 
-    /// Whether a combo box showing `value` sits on the row of the first node labelled `anchor`.
-    fn value_on_row(harness: &Harness<'_, App>, anchor: &str, value: &str) -> bool {
-        let Some(row) = harness
-            .query_all_by_label(anchor)
-            .next()
-            .map(|node| node.rect().center().y)
-        else {
-            return false;
-        };
-        harness
-            .query_all_by_value(value)
-            .any(|node| (node.rect().center().y - row).abs() <= 3.0)
+    const LEVEL_LABELS: [&str; 6] = ["0", "1", "2", "3", "4", "5"];
+
+    /// The marked choice on the row of the first node labelled `anchor`, when it is one of
+    /// `labels`.
+    fn marked_on_row(harness: &Harness<'_, App>, anchor: &str, labels: &[&str]) -> Option<String> {
+        let anchor = harness.query_all_by_label(anchor).next()?;
+        let row = anchor.rect().center().y;
+        let right = anchor.rect().right();
+        let mut best: Option<(f32, &str)> = None;
+        for label in labels {
+            for node in harness.query_all_by_label(label) {
+                let rect = node.rect();
+                if (rect.center().y - row).abs() <= 3.0
+                    && rect.center().x > right
+                    && node.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+                    && best.is_none_or(|(x, _)| rect.center().x < x)
+                {
+                    best = Some((rect.center().x, label));
+                }
+            }
+        }
+        best.map(|(_, label)| label.to_owned())
     }
 
     fn click(harness: &mut Harness<'_, App>, label: &str) {
@@ -325,77 +335,6 @@ mod tests {
             field.scroll_to_me();
         }
         harness.run_steps(2);
-    }
-
-    /// Clicks the `index`th combo box that shows `value`, counting from the top of the page. A combo
-    /// box has no label of its own, only the value it shows.
-    fn click_combo(harness: &mut Harness<'_, App>, value: &str, index: usize) {
-        let mut seen = 0;
-        let found = reveal_combo_in(&harness.root(), value, index, &mut seen);
-        assert!(found, "no combo box shows {value} number {index}");
-        harness.run_steps(2);
-        // A drop-down that was just closed by a pick is still open for a frame: move onto this one
-        // and let that frame pass before the press, or the press only closes the old list.
-        let mut seen = 0;
-        hover_combo_in(&harness.root(), value, index, &mut seen);
-        harness.run_steps(2);
-        let mut seen = 0;
-        click_combo_in(&harness.root(), value, index, &mut seen);
-        harness.run_steps(3);
-    }
-
-    fn hover_combo_in(
-        node: &egui_kittest::Node<'_>,
-        value: &str,
-        index: usize,
-        seen: &mut usize,
-    ) -> bool {
-        let accesskit = node.accesskit_node();
-        if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-            if *seen == index {
-                node.hover();
-                return true;
-            }
-            *seen += 1;
-        }
-        node.children()
-            .any(|child| hover_combo_in(&child, value, index, seen))
-    }
-
-    fn reveal_combo_in(
-        node: &egui_kittest::Node<'_>,
-        value: &str,
-        index: usize,
-        seen: &mut usize,
-    ) -> bool {
-        let accesskit = node.accesskit_node();
-        if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-            if *seen == index {
-                node.scroll_to_me();
-                return true;
-            }
-            *seen += 1;
-        }
-        node.children()
-            .any(|child| reveal_combo_in(&child, value, index, seen))
-    }
-
-    fn click_combo_in(
-        node: &egui_kittest::Node<'_>,
-        value: &str,
-        index: usize,
-        seen: &mut usize,
-    ) -> bool {
-        let accesskit = node.accesskit_node();
-        if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-            if *seen == index {
-                node.click();
-                return true;
-            }
-            *seen += 1;
-        }
-        node.children()
-            .any(|child| click_combo_in(&child, value, index, seen))
     }
 
     /// The text in the text field with this caption; empty when it has none.
@@ -473,9 +412,12 @@ mod tests {
         let (eve, _refuse) = FakeEve::new(vec![ana()]);
         let mut harness = start(&env, eve);
         open_section(&mut harness, "Fees and skills");
-        assert!(shown(&harness, "Ana Tester"), "the character is picked");
+        assert!(
+            shown(&harness, "Character Ana Tester"),
+            "the character is picked"
+        );
 
-        click(&mut harness, "Read");
+        click(&mut harness, "Read skills");
         wait_for_notice(
             &mut harness,
             Level::Notice,
@@ -483,15 +425,22 @@ mod tests {
         );
         harness.run_steps(2);
 
-        assert!(value_on_row(&harness, "Accounting", "4"), "Accounting is 4");
         assert!(
-            value_on_row(&harness, "Broker Relations", "5"),
+            marked_on_row(&harness, "Accounting", &LEVEL_LABELS).as_deref() == Some("4"),
+            "Accounting is 4"
+        );
+        assert!(
+            marked_on_row(&harness, "Broker Relations", &LEVEL_LABELS).as_deref() == Some("5"),
             "Broker Relations is 5"
         );
-        assert_eq!(field_text(&harness, "Caldari State standing"), "5.23");
-        assert_eq!(field_text(&harness, "Caldari Navy standing"), "-1.26");
-        assert!(shown(&harness, "Sales tax: 4.20%"));
-        assert!(shown(&harness, "Broker fee: 1.3683%"));
+        assert_eq!(field_text(&harness, "Caldari State"), "5.23");
+        assert_eq!(field_text(&harness, "Caldari Navy"), "-1.26");
+        assert!(crate::ui::on_row(&harness, "Sales tax", &["4.20%"]));
+        assert!(crate::ui::on_row(
+            &harness,
+            "Broker fee",
+            &["1.3683%", "from skills"]
+        ));
         assert_eq!(
             env.store().fee_settings().unwrap(),
             FeeSettings {
@@ -510,13 +459,13 @@ mod tests {
         let (eve, _refuse) = FakeEve::new(vec![ana()]);
         let mut harness = start(&env, eve);
         open_section(&mut harness, "Fees and skills");
-        replace_text(&mut harness, "Broker fee override %", "1.5");
+        replace_text(&mut harness, "Own broker fee", "1.5");
         assert_eq!(
             env.store().fee_settings().unwrap().broker_override,
             Some(Rate::from_ppm(15_000))
         );
 
-        click(&mut harness, "Read");
+        click(&mut harness, "Read skills");
         wait_for_notice(
             &mut harness,
             Level::Notice,
@@ -524,8 +473,12 @@ mod tests {
         );
         harness.run_steps(2);
 
-        assert_eq!(field_text(&harness, "Broker fee override %"), "1.5");
-        assert!(shown(&harness, "Broker fee: 1.50% (typed)"));
+        assert_eq!(field_text(&harness, "Own broker fee"), "1.5");
+        assert!(crate::ui::on_row(
+            &harness,
+            "Broker fee",
+            &["1.50%", "typed"]
+        ));
         assert_eq!(
             env.store().fee_settings().unwrap(),
             FeeSettings {
@@ -544,12 +497,10 @@ mod tests {
         let (eve, refuse) = FakeEve::new(vec![ana()]);
         let mut harness = start(&env, eve);
         open_section(&mut harness, "Fees and skills");
-        click_combo(&mut harness, "0", 0);
-        click_nth(&mut harness, "3", 0);
-        click_combo(&mut harness, "0", 0);
-        click_nth(&mut harness, "2", 0);
-        replace_text(&mut harness, "Caldari State standing", "2.00");
-        replace_text(&mut harness, "Caldari Navy standing", "-0.50");
+        click_level(&mut harness, "Accounting", "3");
+        click_level(&mut harness, "Broker Relations", "2");
+        replace_text(&mut harness, "Caldari State", "2.00");
+        replace_text(&mut harness, "Caldari Navy", "-0.50");
         let before = env.store().fee_settings().unwrap();
         assert_eq!(
             before,
@@ -563,7 +514,7 @@ mod tests {
         );
 
         refuse.store(true, Ordering::Relaxed);
-        click(&mut harness, "Read");
+        click(&mut harness, "Read skills");
         wait_for_notice(
             &mut harness,
             Level::Error,
@@ -572,20 +523,24 @@ mod tests {
         harness.run_steps(2);
 
         assert!(shown(&harness, "ERROR"));
+        assert!(
+            !disabled(&harness, "Read skills"),
+            "the player can try again"
+        );
         assert!(shown(
             &harness,
             "Could not read Ana Tester: EVE refused. Log in again and allow skills and standings."
         ));
         assert!(
-            value_on_row(&harness, "Accounting", "3"),
+            marked_on_row(&harness, "Accounting", &LEVEL_LABELS).as_deref() == Some("3"),
             "Accounting stays 3"
         );
         assert!(
-            value_on_row(&harness, "Broker Relations", "2"),
+            marked_on_row(&harness, "Broker Relations", &LEVEL_LABELS).as_deref() == Some("2"),
             "Broker Relations stays 2"
         );
-        assert_eq!(field_text(&harness, "Caldari State standing"), "2.00");
-        assert_eq!(field_text(&harness, "Caldari Navy standing"), "-0.50");
+        assert_eq!(field_text(&harness, "Caldari State"), "2.00");
+        assert_eq!(field_text(&harness, "Caldari Navy"), "-0.50");
         assert_eq!(env.store().fee_settings().unwrap(), before);
     }
 
@@ -596,8 +551,57 @@ mod tests {
         let mut harness = start(&env, eve);
         open_section(&mut harness, "Fees and skills");
 
-        assert!(shown(&harness, "No character logged in"));
-        assert!(disabled(&harness, "Read"));
+        assert!(shown(&harness, "Character No characters"));
+        assert!(disabled(&harness, "Read skills"));
+    }
+
+    /// Clicks `level` in the skill row labelled `skill`. Two cards can share a row height, so the
+    /// choice is matched to the row by sitting right of the skill name on the same line.
+    fn click_level(harness: &mut Harness<'_, App>, skill: &str, level: &str) {
+        {
+            let anchor = harness
+                .query_all_by_label(skill)
+                .next()
+                .unwrap_or_else(|| panic!("no skill row labelled {skill}"));
+            anchor.scroll_to_me();
+        }
+        harness.run_steps(2);
+        let at = {
+            let anchor = harness
+                .query_all_by_label(skill)
+                .next()
+                .unwrap_or_else(|| panic!("no skill row labelled {skill}"));
+            let row = anchor.rect().center().y;
+            let right = anchor.rect().right();
+            harness
+                .query_all_by_label(level)
+                .filter(|node| {
+                    let rect = node.rect();
+                    (rect.center().y - row).abs() <= 3.0 && rect.center().x > right
+                })
+                .min_by(|a, b| {
+                    a.rect()
+                        .center()
+                        .x
+                        .partial_cmp(&b.rect().center().x)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .unwrap_or_else(|| panic!("no level {level} on the row of {skill}"))
+                .rect()
+                .center()
+        };
+        harness.hover_at(at);
+        harness.run_steps(1);
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            harness.run_steps(1);
+        }
+        harness.run_steps(3);
     }
 
     #[test]
@@ -606,9 +610,12 @@ mod tests {
         let (eve, _refuse) = FakeEve::new(vec![ana()]);
         let mut harness = start(&env, eve);
         open_section(&mut harness, "Invention skills");
-        assert!(shown(&harness, "Ana Tester"), "the character is picked");
+        assert!(
+            shown(&harness, "Character Ana Tester"),
+            "the character is picked"
+        );
 
-        click(&mut harness, "Read");
+        click(&mut harness, "Read skills");
         wait_for_notice(
             &mut harness,
             Level::Notice,
@@ -616,22 +623,28 @@ mod tests {
         );
         harness.run_steps(2);
 
-        assert!(
-            value_on_row(&harness, "Electronic Engineering", "4"),
+        assert_eq!(
+            marked_on_row(&harness, "Electronic Engineering", &LEVEL_LABELS).as_deref(),
+            Some("4"),
             "Electronic Engineering is 4"
         );
-        assert!(
-            value_on_row(&harness, "Gallente Encryption Methods", "3"),
-            "Gallente Encryption Methods is 3"
+        assert_eq!(
+            marked_on_row(&harness, "Gallente", &LEVEL_LABELS).as_deref(),
+            Some("3"),
+            "Gallente is 3"
         );
         for name in [
-            "Amarr Encryption Methods",
+            "Amarr",
             "Graviton Physics",
             "Mechanical Engineering",
-            "Minmatar Encryption Methods",
+            "Minmatar",
             "Minmatar Starship Engineering",
         ] {
-            assert!(value_on_row(&harness, name, "0"), "{name} is 0");
+            assert_eq!(
+                marked_on_row(&harness, name, &LEVEL_LABELS).as_deref(),
+                Some("0"),
+                "{name} is 0"
+            );
         }
         assert_eq!(
             env.store().invention_skills().unwrap(),
@@ -654,13 +667,12 @@ mod tests {
         let (eve, refuse) = FakeEve::new(vec![ana()]);
         let mut harness = start(&env, eve);
         open_section(&mut harness, "Invention skills");
-        click_combo(&mut harness, "assumed 0", 0);
-        click_nth(&mut harness, "3", 0);
+        click_level(&mut harness, "Electronic Engineering", "3");
         let before = env.store().invention_skills().unwrap();
         assert_eq!(before, BTreeMap::from([(11_453, 3)]));
 
         refuse.store(true, Ordering::Relaxed);
-        click(&mut harness, "Read");
+        click(&mut harness, "Read skills");
         wait_for_notice(
             &mut harness,
             Level::Error,
@@ -669,13 +681,15 @@ mod tests {
         harness.run_steps(2);
 
         assert!(shown(&harness, "ERROR"));
-        assert!(
-            value_on_row(&harness, "Electronic Engineering", "3"),
+        assert_eq!(
+            marked_on_row(&harness, "Electronic Engineering", &LEVEL_LABELS).as_deref(),
+            Some("3"),
             "Electronic Engineering stays 3"
         );
-        assert!(
-            value_on_row(&harness, "Mechanical Engineering", "assumed 0"),
-            "an unset row stays unset"
+        assert_eq!(
+            marked_on_row(&harness, "Mechanical Engineering", &LEVEL_LABELS).as_deref(),
+            Some("0"),
+            "an unset row stays at 0"
         );
         assert_eq!(env.store().invention_skills().unwrap(), before);
     }
@@ -687,8 +701,8 @@ mod tests {
         let mut harness = start(&env, eve);
         open_section(&mut harness, "Invention skills");
 
-        assert!(shown(&harness, "No character logged in"));
-        assert!(disabled(&harness, "Read"));
+        assert!(shown(&harness, "Character No characters"));
+        assert!(disabled(&harness, "Read skills"));
     }
 
     #[test]
@@ -697,9 +711,12 @@ mod tests {
         let (eve, _refuse) = FakeEve::new(vec![ana()]);
         let mut harness = start(&env, eve);
         open_section(&mut harness, "Fees and skills");
-        assert!(shown(&harness, "Ana Tester"), "Fees makes its own pick");
+        assert!(
+            shown(&harness, "Character Ana Tester"),
+            "Fees makes its own pick"
+        );
 
-        click(&mut harness, "Read");
+        click(&mut harness, "Read skills");
         wait_for_notice(
             &mut harness,
             Level::Notice,
@@ -710,15 +727,15 @@ mod tests {
         // The section list shows every entry, so the other panel is opened from it.
         open_section(&mut harness, "Invention skills");
         assert!(
-            shown(&harness, "Ana Tester"),
+            shown(&harness, "Character Ana Tester"),
             "Invention makes its own pick"
         );
         assert!(
-            !disabled(&harness, "Read"),
+            !disabled(&harness, "Read skills"),
             "the finished Fees read left the shared Read idle"
         );
 
-        click(&mut harness, "Read");
+        click(&mut harness, "Read skills");
         wait_for_notice(
             &mut harness,
             Level::Notice,
@@ -743,11 +760,12 @@ mod tests {
 
         // Back to Fees from the list: its read still stands.
         open_section(&mut harness, "Fees and skills");
-        assert!(
-            value_on_row(&harness, "Accounting", "4"),
+        assert_eq!(
+            marked_on_row(&harness, "Accounting", &LEVEL_LABELS).as_deref(),
+            Some("4"),
             "the Fees read still stands"
         );
-        assert_eq!(field_text(&harness, "Caldari State standing"), "5.23");
+        assert_eq!(field_text(&harness, "Caldari State"), "5.23");
 
         assert_eq!(
             env.store().fee_settings().unwrap(),

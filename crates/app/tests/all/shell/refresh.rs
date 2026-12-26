@@ -160,7 +160,7 @@ fn turning_the_keep_refreshing_choice_on_asks_once_then_waits_its_gap() {
 
     // The choice was off at start, so nothing was timed: ticking it makes the next frame due.
     settings::open_display(&mut harness);
-    click_checkbox(&mut harness, "Keep refreshing while open");
+    click_checkbox(&mut harness, "Auto refresh");
     settle(&mut harness);
     assert!(
         harness.state_mut().shared_mut().refresh_while_open,
@@ -223,7 +223,7 @@ fn turning_the_keep_refreshing_choice_off_and_on_again_asks_at_once() {
     // gap had left is dropped with the choice.
     clock.store(NOW + 120, Ordering::SeqCst);
     settings::open_display(&mut harness);
-    click_checkbox(&mut harness, "Keep refreshing while open");
+    click_checkbox(&mut harness, "Auto refresh");
     settle(&mut harness);
     assert!(
         !harness.state_mut().shared_mut().refresh_while_open,
@@ -239,7 +239,7 @@ fn turning_the_keep_refreshing_choice_off_and_on_again_asks_at_once() {
     // Back on before the gap's old time (NOW + 900) has come: the next frame asks, it does
     // not wait out what the choice had left when it went off.
     clock.store(NOW + 600, Ordering::SeqCst);
-    click_checkbox(&mut harness, "Keep refreshing while open");
+    click_checkbox(&mut harness, "Auto refresh");
     settle(&mut harness);
     assert!(
         harness.state_mut().shared_mut().refresh_while_open,

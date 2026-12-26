@@ -98,7 +98,9 @@ fn the_rail_offers_setup_and_hides_build_once_the_pages_are_shown() {
     assert_eq!(harness.query_all_by_label("Build").count(), 0);
     assert_eq!(harness.query_all_by_label(Page::Setup.label()).count(), 1);
     harness.get_by_label(Page::Setup.label()).click();
-    until(&mut harness, "the setup panels", |h| shown(h, "Price rule"));
+    until(&mut harness, "the setup panels", |h| {
+        shown(h, "Price rules")
+    });
     harness.state_mut().show_page(Page::Build);
     until(&mut harness, "the build pages again", build_page_shown);
 }
@@ -141,8 +143,10 @@ fn the_locked_pages_show_each_panel_title_once_and_no_tab_bar() {
         assert_eq!(harness.query_all_by_label(panel).count(), 1, "{panel}");
     }
     harness.get_by_label(Page::Setup.label()).click();
-    until(&mut harness, "the setup panels", |h| shown(h, "Price rule"));
-    for panel in ["Facilities", "Freight services", "Price rule"] {
+    until(&mut harness, "the setup panels", |h| {
+        shown(h, "Price rules")
+    });
+    for panel in ["Facilities", "Freight services", "Price rules"] {
         assert_eq!(harness.query_all_by_label(panel).count(), 1, "{panel}");
     }
 }

@@ -25,6 +25,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
+mod app_sections;
 mod facilities;
 mod freight;
 mod history;
@@ -103,8 +104,6 @@ impl Folders {
 
 /// The words the Market data section opens with, as the section list shows it first.
 const MARKET_DATA_OPENS: &str = "Sales history";
-/// The words the Price history section opens with.
-const PRICE_HISTORY_OPENS: &str = "One reading a day is kept for each market, for as long as its rule says. Sizes are estimates; the footer shows the real file size.";
 
 /// The window the checks run in: tall, so that a drop-down's list fits below its box. The
 /// pictures are taken at the size the owner asked for, see [`start_at`].
@@ -127,7 +126,7 @@ fn start_at(folders: &Folders, size: egui::Vec2) -> Harness<'static, App> {
         .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
     harness.run_steps(2);
     click(&mut harness, Page::Setup.label());
-    assert!(shown(&harness, "PRICES"), "the section list shows");
+    assert!(shown(&harness, "Prices"), "the section list shows");
     assert!(
         shown(&harness, MARKET_DATA_OPENS),
         "Market data opens first"
@@ -258,77 +257,6 @@ fn field_rect(harness: &Harness<'_, App>, caption: &str) -> egui::Rect {
         .rect()
 }
 
-/// Clicks the `index`th combo box that shows `value`, counting from the top of the page. A combo
-/// box has no label of its own, only the value it shows.
-fn click_combo(harness: &mut Harness<'_, App>, value: &str, index: usize) {
-    let mut seen = 0;
-    let found = reveal_combo_in(&harness.root(), value, index, &mut seen);
-    assert!(found, "no combo box shows {value} number {index}");
-    harness.run_steps(2);
-    // A drop-down that was just closed by a pick is still open for a frame: move onto this one
-    // and let that frame pass before the press, or the press only closes the old list.
-    let mut seen = 0;
-    hover_combo_in(&harness.root(), value, index, &mut seen);
-    harness.run_steps(2);
-    let mut seen = 0;
-    click_combo_in(&harness.root(), value, index, &mut seen);
-    harness.run_steps(3);
-}
-
-fn hover_combo_in(
-    node: &egui_kittest::Node<'_>,
-    value: &str,
-    index: usize,
-    seen: &mut usize,
-) -> bool {
-    let accesskit = node.accesskit_node();
-    if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-        if *seen == index {
-            node.hover();
-            return true;
-        }
-        *seen += 1;
-    }
-    node.children()
-        .any(|child| hover_combo_in(&child, value, index, seen))
-}
-
-fn reveal_combo_in(
-    node: &egui_kittest::Node<'_>,
-    value: &str,
-    index: usize,
-    seen: &mut usize,
-) -> bool {
-    let accesskit = node.accesskit_node();
-    if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-        if *seen == index {
-            node.scroll_to_me();
-            return true;
-        }
-        *seen += 1;
-    }
-    node.children()
-        .any(|child| reveal_combo_in(&child, value, index, seen))
-}
-
-fn click_combo_in(
-    node: &egui_kittest::Node<'_>,
-    value: &str,
-    index: usize,
-    seen: &mut usize,
-) -> bool {
-    let accesskit = node.accesskit_node();
-    if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-        if *seen == index {
-            node.click();
-            return true;
-        }
-        *seen += 1;
-    }
-    node.children()
-        .any(|child| click_combo_in(&child, value, index, seen))
-}
-
 fn disabled(harness: &Harness<'_, App>, label: &str) -> bool {
     harness
         .query_all_by_label(label)
@@ -336,21 +264,6 @@ fn disabled(harness: &Harness<'_, App>, label: &str) -> bool {
         .unwrap_or_else(|| panic!("no node labelled {label}"))
         .accesskit_node()
         .is_disabled()
-}
-
-/// Fills the facility form: a new facility named `name` in `structure`, then the rigs and
-/// security given. The first rig dropdown is slot 0.
-fn new_facility(harness: &mut Harness<'_, App>, name: &str) {
-    click_nth(harness, "New", 0);
-    type_into(harness, "Name", name);
-}
-
-/// Adds a route from the route form, by the names typed.
-fn add_route(harness: &mut Harness<'_, App>, from: &str, to: &str) {
-    click_nth(harness, "New route", 0);
-    type_into(harness, "From", from);
-    type_into(harness, "To", to);
-    click_nth(harness, "Add route", 0);
 }
 
 /// A Forge history of 92 days, three rows a reading, under the default rule.
@@ -394,19 +307,22 @@ fn every_section_opens_its_body() {
     let folders = Folders::new();
     let mut harness = start(&folders);
     let sections = [
-        ("Market data", MARKET_DATA_OPENS),
-        ("Price history", PRICE_HISTORY_OPENS),
-        ("Price rule", "Forge sell, 5% price"),
-        ("Value prices", "Value items at"),
+        ("Market data", "Stale after"),
+        ("Price history", "Limits"),
+        ("Price rules", "Asset exceptions"),
         ("Fees and skills", "Sales tax"),
-        ("Freight services", "New route"),
-        ("Facilities", "New"),
+        ("Freight services", "+ Service"),
+        ("Facilities", "+ Facility"),
+        ("Invention skills", "Attempts"),
         ("Structures", "No structures yet."),
-        ("Invention skills", "Attempts to buy"),
-        ("Display and updates", "Interface size"),
+        ("Display", "Interface size"),
+        ("Markets", "Flag limits"),
+        ("About", "EVE sign-up"),
     ];
     for (section, body) in sections {
-        open_section(&mut harness, section);
+        // The rail has a Markets page of its own, listed before the section.
+        click_nth(&mut harness, section, usize::from(section == "Markets"));
+        harness.run_steps(2);
         let found =
             shown(&harness, body) || harness.query_all_by_label_contains(body).next().is_some();
         assert!(found, "{section} opens its body");
@@ -414,20 +330,22 @@ fn every_section_opens_its_body() {
 }
 
 #[test]
-fn a_section_with_a_table_keeps_its_copy_button() {
+fn the_title_and_the_section_list_stay_while_a_section_scrolls() {
     let folders = Folders::new();
-    let mut harness = start(&folders);
-    open_section(&mut harness, "Facilities");
-    assert_eq!(
-        harness.query_all_by_label("Copy table").count(),
-        1,
-        "Facilities has a table, so its title row offers Copy table"
+    let mut harness = start_at(&folders, vec2(1024.0, 480.0));
+    open_section(&mut harness, "Display");
+    let at = harness.get_by_label("Interface size").rect();
+    let list = harness.get_by_label("Market data").rect();
+    reveal_nth(&mut harness, "Save log file", 0);
+    harness.run_steps(20);
+    assert!(
+        harness.get_by_label("Interface size").rect().top() < at.top(),
+        "the cards scrolled"
     );
-    open_section(&mut harness, "Display and updates");
     assert_eq!(
-        harness.query_all_by_label("Copy table").count(),
-        0,
-        "Display has no table, so no Copy table"
+        harness.get_by_label("Market data").rect(),
+        list,
+        "the section list did not"
     );
 }
 
@@ -439,7 +357,7 @@ fn an_old_saved_setup_panel_list_opens_the_list() {
         .set_setting("panels.setup", "Facilities,Display,Freight services")
         .expect("the old panel list saves");
     let mut harness = start(&folders);
-    assert!(shown(&harness, "PRICES"), "the list opens");
+    assert!(shown(&harness, "Prices"), "the list opens");
     assert!(
         shown(&harness, MARKET_DATA_OPENS),
         "Market data opens first"

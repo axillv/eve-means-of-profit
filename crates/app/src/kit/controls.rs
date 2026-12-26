@@ -344,7 +344,12 @@ fn draw_segments(ui: &mut Ui, style: &Style, names: &[String], selected: usize) 
         }
         let response = ui.interact(cell, row.id.with(index), Sense::click());
         response.widget_info(|| {
-            WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), name.as_str())
+            WidgetInfo::selected(
+                WidgetType::Button,
+                ui.is_enabled(),
+                index == selected,
+                name.as_str(),
+            )
         });
         super::paint_centered(ui, cell, Arc::clone(galley), *color);
         if response.clicked() {

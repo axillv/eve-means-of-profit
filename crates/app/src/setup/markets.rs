@@ -1,88 +1,161 @@
 //! The Markets settings panel: the Cargo and Budget preset lists and the Spike and Dip limits.
+//! Every change saves at once; saving reads the store fresh so a change made elsewhere is kept.
 
-use egui::{Button, Context, Id, TextEdit, Ui};
+use egui::Ui;
 use mop_core::money::Rate;
 
+use super::parts::{committed, number_row};
 use crate::Shared;
-use crate::kit::cards::{form_card, form_row};
+use crate::kit::cards::dialog_form_card;
+use crate::kit::fmt::{self, Separators};
+use crate::kit::numbers;
 use crate::kit::preset_list::preset_list;
+use crate::kit::presets::{Choice, Presets};
 use crate::markets::settings_store::{self, MarketSettings};
 use crate::status::Notice;
+use crate::theme::space;
 
-/// What the panel keeps between frames, in the window's temporary memory.
-#[derive(Clone)]
-struct Panel {
+/// What the section keeps between frames: nothing until it has read the store.
+#[derive(Default)]
+pub(super) struct Panel {
+    held: Option<Held>,
+}
+
+impl Panel {
+    /// Reads the store again the next time the section draws.
+    pub(super) fn refresh(&mut self) {
+        self.held = None;
+    }
+}
+
+/// The settings as the store holds them, and the text of the two limit fields.
+struct Held {
     settings: MarketSettings,
     spike_text: String,
     dip_text: String,
+    sep: Separators,
 }
 
-pub(super) fn show(ui: &mut Ui, cx: &mut Shared) {
-    let id = Id::new("setup markets panel");
-    let mut panel = match ui.data(|data| data.get_temp::<Panel>(id)) {
-        Some(panel) => panel,
-        None => {
-            let (settings, notices) = settings_store::load(&cx.store);
-            cx.notices.extend(notices);
-            let spike_text = settings.spike.to_percent_string();
-            let dip_text = settings.dip.to_percent_string();
-            Panel {
-                settings,
-                spike_text,
-                dip_text,
-            }
+pub(super) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
+    let sep = numbers::style(ui.ctx()).separators;
+    let held = panel.held.get_or_insert_with(|| {
+        let (settings, notices) = settings_store::load(&cx.store);
+        cx.notices.extend(notices);
+        Held {
+            spike_text: fmt::field(&settings.spike.to_percent_string(), sep),
+            dip_text: fmt::field(&settings.dip.to_percent_string(), sep),
+            settings,
+            sep,
         }
-    };
-    draw(&mut panel, ui, cx);
-    ui.data_mut(|data| data.insert_temp(id, panel));
-}
-
-pub(super) fn forget_panel(ctx: &Context) {
-    ctx.data_mut(|data| data.remove::<Panel>(Id::new("setup markets panel")));
-}
-
-fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
-    let style = cx.style;
-    preset_list(ui, &style, "Cargo presets", &mut panel.settings.cargo);
-    preset_list(ui, &style, "Budget presets", &mut panel.settings.budget);
-    let mut save = false;
-    form_card(ui, &style, "Flag limits", |ui| {
-        form_row(ui, &style, "Spike limit", |ui| {
-            ui.add(TextEdit::singleline(&mut panel.spike_text));
-        });
-        form_row(ui, &style, "Dip limit", |ui| {
-            ui.add(TextEdit::singleline(&mut panel.dip_text));
-        });
-        save = ui.add(Button::new("Save")).clicked();
     });
-    if save {
-        save_limits(panel, cx);
+    draw(held, ui, cx);
+}
+
+fn draw(panel: &mut Held, ui: &mut Ui, cx: &mut Shared) {
+    let style = cx.style;
+    let sep = panel.sep;
+    let cargo_changed = preset_list(ui, &style, "Cargo presets", &mut panel.settings.cargo);
+    ui.add_space(space::M);
+    let budget_changed = preset_list(ui, &style, "Budget presets", &mut panel.settings.budget);
+    ui.add_space(space::M);
+
+    let spike = parse_limit("Spike", &panel.spike_text, sep);
+    let dip = parse_limit("Dip", &panel.dip_text, sep);
+    let mut spike_committed = false;
+    let mut dip_committed = false;
+    dialog_form_card(ui, &style, "Flag limits", |rows| {
+        let response = number_row(
+            rows,
+            &style,
+            "Spike",
+            &mut panel.spike_text,
+            "% over 30d median",
+            spike.as_ref().err().map(String::as_str),
+        );
+        spike_committed = committed(response.as_ref());
+        let response = number_row(
+            rows,
+            &style,
+            "Dip",
+            &mut panel.dip_text,
+            "% under 30d median",
+            dip.as_ref().err().map(String::as_str),
+        );
+        dip_committed = committed(response.as_ref());
+    });
+
+    if cargo_changed || budget_changed {
+        let mut fresh = fresh(cx);
+        if cargo_changed {
+            apply_presets(&mut fresh.cargo, &panel.settings.cargo);
+        }
+        if budget_changed {
+            apply_presets(&mut fresh.budget, &panel.settings.budget);
+        }
+        save(panel, cx, fresh);
+    }
+    if spike_committed && let Ok(rate) = spike {
+        let mut fresh = fresh(cx);
+        fresh.spike = rate;
+        if save(panel, cx, fresh) {
+            panel.spike_text = fmt::field(&rate.to_percent_string(), sep);
+        }
+    }
+    if dip_committed && let Ok(rate) = dip {
+        let mut fresh = fresh(cx);
+        fresh.dip = rate;
+        if save(panel, cx, fresh) {
+            panel.dip_text = fmt::field(&rate.to_percent_string(), sep);
+        }
     }
 }
 
-fn save_limits(panel: &mut Panel, cx: &mut Shared) {
-    let spike = Rate::parse_percent(&panel.spike_text);
-    let dip = Rate::parse_percent(&panel.dip_text);
-    if let Err(error) = &spike {
-        cx.notices
-            .push(Notice::error(format!("Spike limit: {error}")));
+/// The settings as the store holds them now, with any read notices passed on.
+fn fresh(cx: &mut Shared) -> MarketSettings {
+    let (settings, notices) = settings_store::load(&cx.store);
+    cx.notices.extend(notices);
+    settings
+}
+
+/// Puts the preset list and default the player changed here onto `fresh`. The preset in use stays
+/// the one the store names: when the player removed a preset above it, its place moves with it.
+fn apply_presets(fresh: &mut Presets, local: &Presets) {
+    if local.list.len() < fresh.list.len() {
+        let removed = fresh
+            .list
+            .iter()
+            .zip(&local.list)
+            .position(|(before, after)| before != after)
+            .unwrap_or(local.list.len());
+        fresh.remove(removed);
     }
-    if let Err(error) = &dip {
-        cx.notices
-            .push(Notice::error(format!("Dip limit: {error}")));
+    fresh.list = local.list.clone();
+    fresh.default = local.default.min(local.list.len().saturating_sub(1));
+    if let Choice::Preset(index) = fresh.chosen
+        && index >= fresh.list.len()
+    {
+        fresh.chosen = Choice::Preset(fresh.default);
     }
-    let (Ok(spike), Ok(dip)) = (spike, dip) else {
-        return;
-    };
-    panel.settings.spike = spike;
-    panel.settings.dip = dip;
-    match settings_store::save(&mut cx.store, &panel.settings) {
+}
+
+/// Saves the settings and makes them the panel's own. A failed save shows one notice and leaves
+/// the panel as it was.
+fn save(panel: &mut Held, cx: &mut Shared, settings: MarketSettings) -> bool {
+    match settings_store::save(&mut cx.store, &settings) {
         Ok(()) => {
-            panel.spike_text = panel.settings.spike.to_percent_string();
-            panel.dip_text = panel.settings.dip.to_percent_string();
+            panel.settings = settings;
+            true
         }
-        Err(text) => cx.notices.push(Notice::error(text)),
+        Err(text) => {
+            cx.notices.push(Notice::error(text));
+            false
+        }
     }
+}
+
+/// A limit as a percentage in range, or what is wrong with it beside the field.
+fn parse_limit(label: &str, typed: &str, sep: Separators) -> Result<Rate, String> {
+    Rate::parse_percent(&fmt::typed(typed, sep)).map_err(|error| format!("{label}: {error}"))
 }
 
 #[cfg(test)]
@@ -106,10 +179,11 @@ mod tests {
     use tempfile::TempDir;
 
     use super::super::{SECTIONS, SetupPage, SetupPanel, request_markets_section, show_page};
-    use super::{settings_store, show};
+    use super::{Panel, settings_store, show};
     use crate::Shared;
     use crate::build::prices::Prices;
     use crate::claims::ClaimsState;
+    use crate::kit::presets::Choice;
     use crate::selection::Selection;
     use crate::session::{NoEve, Session};
     use crate::theme::Style;
@@ -177,6 +251,7 @@ mod tests {
         let shared = shared(dir);
         let style = shared.style;
         let ready = Rc::new(Cell::new(false));
+        let mut panel = Panel::default();
         Harness::builder()
             .with_size(vec2(900.0, 1000.0))
             .build_ui_state(
@@ -185,7 +260,7 @@ mod tests {
                     if !ready.replace(true) {
                         return;
                     }
-                    show(ui, shared);
+                    show(&mut panel, ui, shared);
                 },
                 shared,
             )
@@ -245,16 +320,40 @@ mod tests {
         harness.run_steps(2);
     }
 
-    fn click_save(harness: &mut Harness<'static, Shared>) {
-        harness.get_by_label("Save").click();
+    /// Leaves the focused field by pressing Enter, so a field that saves on leaving does.
+    fn leave_field(harness: &mut Harness<'static, Shared>) {
+        harness.key_press(Key::Enter);
+        harness.run_steps(3);
+    }
+
+    #[test]
+    fn removing_a_preset_above_the_one_in_use_keeps_the_same_preset_in_use() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut harness = panel_harness(&dir);
         harness.run_steps(2);
+        let (mut settings, _) = settings_store::load(&harness.state().store);
+        assert_eq!(settings.cargo.list[2].name, "JF");
+        settings.cargo.chosen = Choice::Preset(2);
+        settings_store::save(&mut harness.state_mut().store, &settings).expect("it saves");
+
+        harness.get_by_label("Remove BR").click();
+        harness.run_steps(2);
+
+        let (saved, _) = settings_store::load(&harness.state().store);
+        assert_eq!(saved.cargo.list.len(), 3);
+        assert_eq!(saved.cargo.chosen, Choice::Preset(1));
+        assert_eq!(saved.cargo.list[1].name, "JF");
+        assert_eq!(saved.cargo.value(), Some(360_000));
     }
 
     #[test]
     fn the_app_group_lists_display_then_markets_and_a_request_opens_it() {
         assert_eq!(
             SECTIONS[2],
-            ("APP", &[SetupPanel::Display, SetupPanel::Markets][..])
+            (
+                "App",
+                &[SetupPanel::Display, SetupPanel::Markets, SetupPanel::About][..]
+            )
         );
         assert_eq!(SetupPanel::Markets.title(), "Markets");
         let dir = TempDir::new().expect("a temporary directory");
@@ -283,8 +382,9 @@ mod tests {
             let mut harness = panel_harness(&dir);
             harness.run_steps(2);
             replace_field(&mut harness, "BR", 0, "Hold");
+            leave_field(&mut harness);
             replace_field(&mut harness, "20", 0, "35");
-            click_save(&mut harness);
+            leave_field(&mut harness);
             let (loaded, notices) = settings_store::load(&harness.state().store);
             assert!(notices.is_empty());
             assert_eq!(loaded.cargo.list[0].name, "Hold");
@@ -308,7 +408,6 @@ mod tests {
         harness.get_by_label("Remove Freighter").click();
         harness.run_steps(2);
         assert_eq!(fields_with(&harness, "Freighter"), 1);
-        click_save(&mut harness);
         let (loaded, notices) = settings_store::load(&harness.state().store);
         assert!(notices.is_empty());
         assert_eq!(loaded.cargo.list.len(), 1);
@@ -316,26 +415,28 @@ mod tests {
     }
 
     #[test]
-    fn an_out_of_range_spike_limit_reports_one_notice_and_keeps_the_saved_key() {
+    fn an_out_of_range_spike_limit_shows_its_error_and_keeps_the_saved_key() {
         let dir = TempDir::new().expect("a temporary directory");
         let mut harness = panel_harness(&dir);
         harness.run_steps(2);
-        click_save(&mut harness);
+        replace_field(&mut harness, "20", 0, "35");
+        leave_field(&mut harness);
         assert_eq!(
             harness
                 .state()
                 .store
                 .setting("markets.spike_limit")
                 .expect("the spike key reads"),
-            Some("200000".to_owned())
+            Some("350000".to_owned())
         );
-        replace_field(&mut harness, "20", 0, "101");
-        click_save(&mut harness);
-        let notices = &harness.state().notices;
-        assert_eq!(notices.len(), 1);
-        assert_eq!(
-            notices[0].text,
-            "Spike limit: The number is outside the supported range."
+        replace_field(&mut harness, "35", 0, "101");
+        leave_field(&mut harness);
+        assert!(
+            harness
+                .query_all_by_label("Spike: The number is outside the supported range.")
+                .next()
+                .is_some(),
+            "the error shows beside the field"
         );
         assert_eq!(
             harness
@@ -343,7 +444,39 @@ mod tests {
                 .store
                 .setting("markets.spike_limit")
                 .expect("the spike key reads"),
-            Some("200000".to_owned())
+            Some("350000".to_owned())
+        );
+        assert!(
+            harness.state().notices.is_empty(),
+            "an invalid limit is shown beside the field, not as a notice"
+        );
+    }
+
+    #[test]
+    fn a_preset_change_keeps_a_budget_chosen_in_the_store_since_the_section_opened() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut harness = panel_harness(&dir);
+        harness.run_steps(2);
+        {
+            let shared = harness.state_mut();
+            let (mut settings, notices) = settings_store::load(&shared.store);
+            assert!(notices.is_empty());
+            settings.budget.chosen = Choice::Preset(0);
+            settings_store::save_presets(&mut shared.store, None, Some(&settings.budget))
+                .expect("the chosen budget saves");
+            let (reloaded, notices) = settings_store::load(&shared.store);
+            assert!(notices.is_empty());
+            assert_eq!(reloaded.budget.chosen, Choice::Preset(0));
+        }
+        replace_field(&mut harness, "BR", 0, "Hold");
+        leave_field(&mut harness);
+        let (loaded, notices) = settings_store::load(&harness.state().store);
+        assert!(notices.is_empty());
+        assert_eq!(loaded.cargo.list[0].name, "Hold");
+        assert_eq!(
+            loaded.budget.chosen,
+            Choice::Preset(0),
+            "the chosen budget from the store is kept"
         );
     }
 }

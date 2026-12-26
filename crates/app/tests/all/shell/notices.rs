@@ -99,7 +99,7 @@ fn clicking_setup_shows_its_panels_and_the_locked_pages_keep_their_layout() {
 
     harness.get_by_label(Page::Setup.label()).click();
     until(&mut harness, "the setup panels", |h| {
-        shown(h, "Facilities") && shown(h, "Freight services") && shown(h, "Price rule")
+        shown(h, "Facilities") && shown(h, "Freight services") && shown(h, "Price rules")
     });
     harness.state_mut().show_page(Page::Build);
     until(&mut harness, "the build pages again", build_page_shown);

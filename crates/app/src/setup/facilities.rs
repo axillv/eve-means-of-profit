@@ -1,17 +1,26 @@
-//! The Facilities panel: the places the player builds, each with its structure, security and rigs.
+//! The Facilities panel: the places the player builds, each with its structure, system, security,
+//! tax and rigs.
 
-use egui::{Button, ComboBox, Id, ScrollArea, TextEdit, Ui};
+use std::collections::BTreeMap;
+
+use egui::{Align, Id, Label, RichText, Ui};
 use mop_core::industry::{Activity, TypeId};
-use mop_core::money::Rate;
-use mop_sde::{Facility, FacilityError, Sde, Security, Structure, StructureKind};
+use mop_sde::{Facility, FacilityError, Rig, Sde, Security, Structure, StructureKind};
 use mop_store::{FacilityCosts, FacilityRow, StoreError};
 
-use super::fees::percent_text;
-use super::fields::{percent, text_field};
+use super::fees::fee_text;
+use super::fields;
+use super::freight::two_decimals;
+use super::parts::{self, Search};
 use crate::Shared;
+use crate::kit::cards::{FormRows, NARROW_LABEL, dialog_footer, form_rows, table_card};
+use crate::kit::controls::{choices, text_input};
+use crate::kit::fmt::{self, Separators};
+use crate::kit::numbers;
+use crate::kit::{ButtonKind, add_button, add_enabled_button};
 use crate::table::Table;
-use crate::table::model::{Cell, Column, ColumnKind, Row};
-use crate::theme::Style;
+use crate::table::model::{Cell, Column, ColumnKind, Row, SortKey};
+use crate::theme::{Style, space, text};
 
 const NPC_STATION: &str = "NPC station";
 /// The most rig dropdowns a form shows: a structure takes at most this many rigs.
@@ -22,61 +31,109 @@ const TABLE_ROWS: usize = 12;
 const SEARCH_LIMIT: usize = 10;
 /// The tax an NPC station charges: the tax field starts with it and returns to it.
 const NPC_TAX: &str = "0.25";
-/// The mute hint of the Tax field.
-fn tax_hint() -> String {
-    format!("The structure owner's tax. NPC stations: {NPC_TAX}%.")
-}
+/// The security of high-sec starts at 0.45, in millionths, as in the game data crate.
+const HIGH_SEC_MILLIONTHS: i32 = 450_000;
+/// The card width under which a store error sits above the footer, in points.
+const FOOTER_NARROW: f32 = 640.0;
 
 /// What the panel keeps between frames, in the window's temporary memory.
-#[derive(Debug, Clone, Default)]
-struct Panel {
+#[derive(Default)]
+pub(super) struct Panel {
+    tried: bool,
+    data: Option<Data>,
+    load_error: Option<String>,
+    sep: Separators,
     selected: Option<i64>,
     form: Option<Form>,
-    message: Option<String>,
+    /// The store's refusal of the last save or delete, shown by the editor card.
+    error: Option<String>,
+    /// The last game-data check of the form's set-up, kept until the set-up changes.
+    validation: Option<Validation>,
+}
+
+impl Panel {
+    /// Reads the store and the game data again the next time the section draws. A form being
+    /// filled in stays.
+    pub(super) fn refresh(&mut self) {
+        self.tried = false;
+        self.data = None;
+        self.load_error = None;
+        self.error = None;
+        self.validation = None;
+    }
+}
+
+/// What the panel reads once: the facilities, their costs, the structures and their rigs, and the
+/// names the table shows for systems and rigs.
+struct Data {
+    facilities: Vec<FacilityRow>,
+    costs: BTreeMap<i64, FacilityCosts>,
+    structures: Vec<Structure>,
+    rigs: BTreeMap<TypeId, Vec<Rig>>,
+    system_names: BTreeMap<u32, String>,
+    rig_names: BTreeMap<i64, Vec<String>>,
 }
 
 /// The form for a new facility, or for an existing one under `editing`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct Form {
     editing: Option<i64>,
     name: String,
     /// `None` is an NPC station.
     structure: Option<TypeId>,
+    /// The picked system, or none when the facility has none.
+    system: Option<u32>,
+    system_name: String,
+    system_search: Search,
     security: Security,
     rigs: [Option<TypeId>; RIG_SLOTS],
-    /// The system as typed; empty is no system.
-    system: String,
     /// The tax as typed, in percent; empty is no tax.
     tax: String,
     /// Once the user has typed in the tax, the form no longer changes it.
     tax_typed: bool,
 }
 
+/// What the game data says about the form's current set-up. Rebuilt only when the set-up changes.
+#[derive(Debug, Clone)]
+struct Validation {
+    facility: Facility,
+    rig_errors: [Option<String>; RIG_SLOTS],
+    general_error: Option<String>,
+}
+
+impl Validation {
+    fn has_error(&self) -> bool {
+        self.general_error.is_some() || self.rig_errors.iter().any(Option::is_some)
+    }
+}
+
 /// What a button or the form asked for in this frame.
 #[derive(Clone, Copy)]
 enum Action {
     New,
-    Edit(i64),
-    Delete(i64),
+    Select(i64),
+    Delete,
     Save(FacilityCosts),
     Cancel,
 }
 
 impl Form {
-    fn new() -> Self {
+    fn new(sep: Separators) -> Self {
         Self {
             editing: None,
             name: String::new(),
             structure: None,
+            system: None,
+            system_name: String::new(),
+            system_search: Search::default(),
             security: Security::High,
             rigs: [None; RIG_SLOTS],
-            system: String::new(),
-            tax: NPC_TAX.to_owned(),
+            tax: fmt::field(NPC_TAX, sep),
             tax_typed: false,
         }
     }
 
-    fn edit(row: &FacilityRow, costs: FacilityCosts, system: String) -> Self {
+    fn edit(row: &FacilityRow, costs: FacilityCosts, system_name: String, sep: Separators) -> Self {
         let mut rigs = [None; RIG_SLOTS];
         for (slot, rig) in rigs.iter_mut().zip(&row.facility.rigs) {
             *slot = Some(*rig);
@@ -85,10 +142,14 @@ impl Form {
             editing: Some(row.id),
             name: row.name.clone(),
             structure: row.facility.structure,
+            system: costs.system,
+            system_name,
+            system_search: Search::default(),
             security: row.facility.security,
             rigs,
-            system,
-            tax: costs.tax.map(Rate::to_percent_string).unwrap_or_default(),
+            tax: costs.tax.map_or_else(String::new, |rate| {
+                fmt::field(&two_decimals(&rate.to_percent_string()), sep)
+            }),
             tax_typed: true,
         }
     }
@@ -103,149 +164,627 @@ impl Form {
     }
 }
 
-pub(super) fn show(ui: &mut Ui, cx: &mut Shared) {
-    let id = Id::new("setup facilities panel");
-    let mut panel = ui
-        .data(|data| data.get_temp::<Panel>(id))
-        .unwrap_or_default();
-    // The form sits under the list, so a short panel scrolls rather than hides the form.
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| draw(&mut panel, ui, cx));
-    ui.data_mut(|data| data.insert_temp(id, panel));
+pub(super) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
+    panel.sep = numbers::style(ui.ctx()).separators;
+    if !panel.tried {
+        load(panel, cx);
+    }
+    draw(panel, ui, cx);
+}
+
+/// Reads the store and the game data once. A failure is kept for the card to show, not retried
+/// every frame.
+fn load(panel: &mut Panel, cx: &mut Shared) {
+    panel.tried = true;
+    match read_data(cx) {
+        Ok(data) => {
+            panel.data = Some(data);
+            panel.load_error = None;
+        }
+        Err(error) => {
+            panel.data = None;
+            panel.load_error = Some(error);
+        }
+    }
+}
+
+fn read_data(cx: &mut Shared) -> Result<Data, String> {
+    let sde = cx
+        .sde
+        .as_ref()
+        .ok_or_else(|| "Load the game data to show the facilities.".to_owned())?;
+    let structures = sde.structures().map_err(|error| error.to_string())?;
+    let facilities = cx.store.facilities().map_err(|error| store_text(&error))?;
+    let costs = cx
+        .store
+        .all_facility_costs()
+        .map_err(|error| store_text(&error))?;
+    let mut rigs = BTreeMap::new();
+    for structure in &structures {
+        let activity = activity_of(Some(structure));
+        let offered = sde
+            .rigs_for(structure.type_id, activity)
+            .map_err(|error| error.to_string())?;
+        rigs.insert(structure.type_id, offered);
+    }
+    let mut system_names = BTreeMap::new();
+    for costs in costs.values() {
+        if let Some(id) = costs.system
+            && !system_names.contains_key(&id)
+        {
+            let name = match sde.system(id) {
+                Ok(Some(system)) => system.name,
+                Ok(None) => format!("system {id}"),
+                Err(error) => return Err(error.to_string()),
+            };
+            system_names.insert(id, name);
+        }
+    }
+    let mut rig_names = BTreeMap::new();
+    for row in &facilities {
+        let mut names = Vec::with_capacity(row.facility.rigs.len());
+        for rig in &row.facility.rigs {
+            let name = match sde.item(*rig) {
+                Ok(Some(item)) => item.name,
+                Ok(None) => format!("type {rig}"),
+                Err(error) => return Err(error.to_string()),
+            };
+            names.push(name);
+        }
+        rig_names.insert(row.id, names);
+    }
+    Ok(Data {
+        facilities,
+        costs,
+        structures,
+        rigs,
+        system_names,
+        rig_names,
+    })
 }
 
 fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
-    let Some(sde) = cx.sde.as_ref() else {
+    let Some(data) = panel.data.take() else {
+        if let Some(error) = &panel.load_error {
+            ui.colored_label(cx.style.neg, error.as_str());
+        }
         return;
     };
-    let structures = match sde.structures() {
-        Ok(structures) => structures,
-        Err(error) => {
-            ui.colored_label(cx.style.neg, error.to_string());
-            return;
-        }
+    let style = cx.style;
+    let sep = panel.sep;
+    let action = {
+        let sde = cx.sde.as_ref();
+        draw_loaded(panel, &data, sde, ui, &style, cx.density, sep)
     };
-    let facilities = match cx.store.facilities() {
-        Ok(facilities) => facilities,
-        Err(error) => {
-            ui.colored_label(cx.style.neg, error.to_string());
-            return;
-        }
-    };
-    let (costs, costs_error) = match cx.store.all_facility_costs() {
-        Ok(costs) => (costs, None),
-        Err(error) => (Default::default(), Some(error.to_string())),
-    };
-
-    let style = &cx.style;
-    let mut action = toolbar(ui, panel.selected);
-    // The form comes before the list, so it is in view whatever the panel's height.
-    if let Some(form) = panel.form.as_mut() {
-        ui.separator();
-        if let Some(form_action) = draw_form(ui, style, sde, &structures, form) {
-            action = Some(form_action);
-        }
-        ui.separator();
-    }
-    if let Some(message) = &panel.message {
-        ui.colored_label(style.neg, message.as_str());
-    }
-    let rows: Vec<Row> = facilities
-        .iter()
-        .map(|row| facility_row(row, &structures, sde, costs.get(&row.id).copied()))
-        .collect();
-    let columns = columns();
-    let response = Table::new(Id::new(super::SetupPanel::Facilities.title()), &columns)
-        .selected(panel.selected.and_then(|id| u64::try_from(id).ok()))
-        .fit_rows(TABLE_ROWS)
-        .show(ui, style, cx.density, &rows, None);
-    if let Some(key) = response.clicked
-        && let Ok(id) = i64::try_from(key)
-    {
-        panel.selected = Some(id);
-    }
-    if let Some(error) = costs_error {
-        ui.colored_label(style.neg, error);
-    }
-
+    panel.data = Some(data);
     if let Some(action) = action {
-        apply(panel, cx, &facilities, action);
+        apply(panel, cx, action);
         // The store may have changed: repaint now, so the list shows the change at once.
         ui.ctx().request_repaint();
     }
 }
 
-/// The New, Edit and Delete buttons. Edit and Delete need a selected facility.
-fn toolbar(ui: &mut Ui, selected: Option<i64>) -> Option<Action> {
+fn draw_loaded(
+    panel: &mut Panel,
+    data: &Data,
+    sde: Option<&Sde>,
+    ui: &mut Ui,
+    style: &Style,
+    density: mop_store::Density,
+    sep: Separators,
+) -> Option<Action> {
     let mut action = None;
-    ui.horizontal(|ui| {
-        if ui.add(Button::new("New")).clicked() {
-            action = Some(Action::New);
-        }
-        if ui
-            .add_enabled(selected.is_some(), Button::new("Edit"))
-            .clicked()
+    let mut clicked_row = None;
+    let new_clicked = parts::button_card(ui, style, "Facilities", Some("+ Facility"), |ui| {
+        let rows: Vec<Row> = data
+            .facilities
+            .iter()
+            .map(|row| facility_row(row, data, sep))
+            .collect();
+        let columns = columns();
+        let mut draw_cell = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
+            if column != "rigs" {
+                return false;
+            }
+            let Ok(id) = i64::try_from(key) else {
+                return false;
+            };
+            let Some(names) = data.rig_names.get(&id) else {
+                return false;
+            };
+            let text = rig_count_text(names.len(), sep);
+            let response = parts::value(ui, style, &text);
+            if !names.is_empty() {
+                response.on_hover_ui(|ui| {
+                    for name in names {
+                        ui.label(name.as_str());
+                    }
+                });
+            }
+            true
+        };
+        let response = Table::new(Id::new(super::SetupPanel::Facilities.title()), &columns)
+            .in_card()
+            .fit_rows(TABLE_ROWS)
+            .selected(panel.selected.and_then(|id| u64::try_from(id).ok()))
+            .show_with(ui, style, density, &rows, None, &mut draw_cell);
+        if let Some(key) = response.clicked
+            && let Ok(id) = i64::try_from(key)
         {
-            action = selected.map(Action::Edit);
-        }
-        if ui
-            .add_enabled(selected.is_some(), Button::new("Delete"))
-            .clicked()
-        {
-            action = selected.map(Action::Delete);
+            clicked_row = Some(id);
         }
     });
+    if new_clicked {
+        action = Some(Action::New);
+    } else if let Some(id) = clicked_row {
+        action = Some(Action::Select(id));
+    }
+
+    ui.add_space(space::M);
+    let Panel {
+        form,
+        validation,
+        error,
+        ..
+    } = panel;
+    let editor_action = match form.as_mut() {
+        Some(form) => editor_card(
+            ui,
+            style,
+            Editor {
+                form,
+                validation,
+                error: error.as_deref(),
+                data,
+                sde,
+                sep,
+            },
+        ),
+        None => None,
+    };
+    if editor_action.is_some() {
+        action = editor_action;
+    }
     action
 }
 
-fn apply(panel: &mut Panel, cx: &mut Shared, facilities: &[FacilityRow], action: Action) {
-    match action {
-        Action::New => {
-            panel.form = Some(Form::new());
-            panel.message = None;
-        }
-        Action::Edit(id) => {
-            if let Some(row) = facilities.iter().find(|row| row.id == id) {
-                edit(panel, cx, row);
-            }
-        }
-        Action::Delete(id) => delete(panel, cx, id),
-        Action::Save(costs) => save(panel, cx, costs),
-        Action::Cancel => {
-            panel.form = None;
-            panel.message = None;
+/// The pieces the editor card draws from, grouped so the helpers keep few arguments.
+struct Editor<'a> {
+    form: &'a mut Form,
+    validation: &'a mut Option<Validation>,
+    error: Option<&'a str>,
+    data: &'a Data,
+    sde: Option<&'a Sde>,
+    sep: Separators,
+}
+
+/// The editor card under the table: the title, the rows and the footer.
+fn editor_card(ui: &mut Ui, style: &Style, editor: Editor<'_>) -> Option<Action> {
+    let Editor {
+        form,
+        validation,
+        error,
+        data,
+        sde,
+        sep,
+    } = editor;
+    let title = match form.editing {
+        Some(id) => data
+            .facilities
+            .iter()
+            .find(|row| row.id == id)
+            .map_or("New facility", |row| row.name.as_str()),
+        None => "New facility",
+    };
+    ui.push_id(("facility editor", form.editing), |ui| {
+        table_card(
+            ui,
+            style,
+            |ui| {
+                ui.label(
+                    RichText::new(title)
+                        .font(text::TITLE.font())
+                        .color(style.text),
+                );
+            },
+            |_| {},
+            |ui| {
+                let width = ui.available_width();
+                form_rows(ui, style, |rows| {
+                    facility_rows(rows, style, form, data, sde, validation, sep);
+                });
+                if let Some(sde_ref) = sde {
+                    let structure = structure_of(&data.structures, form.structure);
+                    ensure_validation(validation, sde_ref, form, structure);
+                }
+                let refinery = structure_of(&data.structures, form.structure)
+                    .is_some_and(|structure| structure.kind == StructureKind::Refinery);
+                let security_red =
+                    refinery && form.security == Security::High && form.system.is_some();
+                let general_error = if security_red {
+                    None
+                } else {
+                    validation
+                        .as_ref()
+                        .and_then(|check| check.general_error.as_deref())
+                };
+                if let Some(error) = general_error {
+                    ui.horizontal(|ui| {
+                        ui.add_space(space::L);
+                        ui.add(
+                            Label::new(
+                                RichText::new(error)
+                                    .font(text::BODY.font())
+                                    .color(style.neg),
+                            )
+                            .truncate(),
+                        );
+                    });
+                }
+                let has_errors = validation.as_ref().is_some_and(Validation::has_error);
+                let tax = fields::percent("Tax", &fmt::typed(form.tax.trim(), sep));
+                let can_save = !form.name.trim().is_empty() && tax.is_ok() && !has_errors;
+                let costs = FacilityCosts {
+                    system: form.system,
+                    tax: tax.ok().flatten(),
+                };
+                draw_footer(
+                    ui,
+                    style,
+                    width,
+                    form.editing.is_some(),
+                    can_save,
+                    can_save.then_some(costs),
+                    error,
+                )
+            },
+        )
+    })
+    .inner
+}
+
+fn facility_rows(
+    rows: &mut FormRows<'_>,
+    style: &Style,
+    form: &mut Form,
+    data: &Data,
+    sde: Option<&Sde>,
+    validation: &mut Option<Validation>,
+    sep: Separators,
+) {
+    name_and_structure_rows(rows, style, form, data, sep);
+    system_row(rows, style, form, sde);
+    security_and_tax_rows(rows, style, form, data, sep);
+    rig_rows(rows, style, form, data, sde, validation);
+}
+
+fn name_and_structure_rows(
+    rows: &mut FormRows<'_>,
+    style: &Style,
+    form: &mut Form,
+    data: &Data,
+    sep: Separators,
+) {
+    rows.narrow("Name", |ui| {
+        let width = ui.available_width();
+        text_input(ui, style, &mut form.name, "Name", width, Align::Min);
+    });
+    let structure_options: Vec<(Option<TypeId>, String)> =
+        std::iter::once((None, NPC_STATION.to_owned()))
+            .chain(
+                data.structures
+                    .iter()
+                    .map(|structure| (Some(structure.type_id), structure.name.clone())),
+            )
+            .collect();
+    let mut picked_structure = None;
+    rows.narrow("Structure", |ui| {
+        let width = ui.available_width();
+        picked_structure = parts::dropdown(
+            ui,
+            style,
+            "Structure",
+            width,
+            Some(form.structure),
+            NPC_STATION,
+            &structure_options,
+        );
+    });
+    if let Some(structure) = picked_structure
+        && structure != form.structure
+    {
+        form.structure = structure;
+        form.rigs = [None; RIG_SLOTS];
+        if !form.tax_typed {
+            form.tax = if form.structure.is_none() {
+                fmt::field(NPC_TAX, sep)
+            } else {
+                String::new()
+            };
         }
     }
 }
 
-fn delete(panel: &mut Panel, cx: &mut Shared, id: i64) {
+fn system_row(rows: &mut FormRows<'_>, style: &Style, form: &mut Form, sde: Option<&Sde>) {
+    let system_shown = if form.system.is_some() {
+        form.system_name.clone()
+    } else {
+        String::new()
+    };
+    let mut picked_system = None;
+    rows.narrow("System", |ui| {
+        let width = ui.available_width();
+        let mut find = |query: &str| search_system_names(sde, query);
+        picked_system = parts::search_dropdown(
+            ui,
+            style,
+            "System",
+            width,
+            &system_shown,
+            &mut form.system_search,
+            &mut find,
+        );
+    });
+    if let Some((id, name)) = picked_system {
+        form.system = Some(id);
+        form.system_name = name;
+        let security = sde
+            .and_then(|sde| sde.system(id).ok().flatten())
+            .map(|system| security_of(system.security_millionths));
+        if let Some(security) = security {
+            form.security = security;
+        }
+    }
+}
+
+fn security_and_tax_rows(
+    rows: &mut FormRows<'_>,
+    style: &Style,
+    form: &mut Form,
+    data: &Data,
+    sep: Separators,
+) {
+    let refinery = structure_of(&data.structures, form.structure)
+        .is_some_and(|structure| structure.kind == StructureKind::Refinery);
+    let system_picked = form.system.is_some();
+    rows.narrow("Security", |ui| {
+        let high_refinery = refinery && form.security == Security::High;
+        if high_refinery && system_picked {
+            ui.add(
+                Label::new(
+                    RichText::new("Not in high sec")
+                        .font(text::BODY.font())
+                        .color(style.neg),
+                )
+                .selectable(false),
+            );
+        } else if system_picked {
+            parts::value(ui, style, security_word(form.security));
+        } else {
+            let labels = ["High", "Low", "Null"];
+            let selected = match form.security {
+                Security::High => 0,
+                Security::Low => 1,
+                Security::Null => 2,
+            };
+            if let Some(index) = choices(ui, style, &labels, selected) {
+                form.security = match index {
+                    0 => Security::High,
+                    1 => Security::Low,
+                    _ => Security::Null,
+                };
+            }
+        }
+    });
+
+    let tax_error = fields::percent("Tax", &fmt::typed(form.tax.trim(), sep)).err();
+    let before_tax = form.tax.clone();
+    parts::number_row(rows, style, "Tax", &mut form.tax, "%", tax_error.as_deref());
+    if form.tax != before_tax {
+        form.tax_typed = true;
+    }
+}
+
+fn rig_rows(
+    rows: &mut FormRows<'_>,
+    style: &Style,
+    form: &mut Form,
+    data: &Data,
+    sde: Option<&Sde>,
+    validation: &mut Option<Validation>,
+) {
+    let Some(structure) = structure_of(&data.structures, form.structure) else {
+        return;
+    };
+    let options: Vec<(Option<TypeId>, String)> = std::iter::once((None, "None".to_owned()))
+        .chain(
+            data.rigs
+                .get(&structure.type_id)
+                .into_iter()
+                .flat_map(|rigs| rigs.iter().map(|rig| (Some(rig.type_id), rig.name.clone()))),
+        )
+        .collect();
+    for slot in 0..RIG_SLOTS {
+        let label = format!("Rig {}", slot + 1);
+        let current = form.rigs.get(slot).copied().flatten();
+        let mut picked = None;
+        rows.narrow(&label, |ui| {
+            let width = ui.available_width();
+            picked = parts::dropdown(ui, style, &label, width, Some(current), "None", &options);
+        });
+        if let Some(rig) = picked
+            && let Some(slot_value) = form.rigs.get_mut(slot)
+        {
+            *slot_value = rig;
+        }
+        if let Some(sde_ref) = sde {
+            let check = ensure_validation(validation, sde_ref, form, Some(structure));
+            let error = check
+                .rig_errors
+                .get(slot)
+                .and_then(|error| error.as_deref())
+                .map(str::to_owned);
+            if let Some(error) = error {
+                let indent = space::L + NARROW_LABEL + space::M;
+                rows.ui().horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let room = (ui.available_width() - indent - space::L).max(0.0);
+                    ui.add_space(indent);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(room);
+                        ui.add(
+                            Label::new(
+                                RichText::new(error)
+                                    .font(text::BODY.font())
+                                    .color(style.neg),
+                            )
+                            .wrap()
+                            .selectable(false),
+                        );
+                        ui.add_space(space::S);
+                    });
+                });
+            }
+        }
+    }
+}
+
+fn draw_footer(
+    ui: &mut Ui,
+    style: &Style,
+    width: f32,
+    can_delete: bool,
+    can_save: bool,
+    save: Option<FacilityCosts>,
+    error: Option<&str>,
+) -> Option<Action> {
+    let narrow = width < FOOTER_NARROW;
+    if narrow && let Some(error) = error {
+        ui.horizontal(|ui| {
+            ui.add_space(space::L);
+            ui.add(
+                Label::new(
+                    RichText::new(error)
+                        .font(text::BODY.font())
+                        .color(style.neg),
+                )
+                .truncate(),
+            );
+        });
+    }
+    let footer_error = if narrow { None } else { error };
+    let mut left_action = None;
+    let mut right_action = None;
+    dialog_footer(
+        ui,
+        style,
+        |ui| {
+            if can_delete && add_button(ui, style, "Delete", ButtonKind::Plain).clicked() {
+                left_action = Some(Action::Delete);
+            }
+        },
+        |ui| {
+            if add_enabled_button(ui, style, can_save, "Save", ButtonKind::Primary).clicked() {
+                right_action = save.map(Action::Save);
+            }
+            if add_button(ui, style, "Cancel", ButtonKind::Plain).clicked() {
+                right_action = Some(Action::Cancel);
+            }
+            if let Some(error) = footer_error {
+                ui.add(
+                    Label::new(
+                        RichText::new(error)
+                            .font(text::BODY.font())
+                            .color(style.neg),
+                    )
+                    .truncate(),
+                );
+            }
+        },
+    );
+    left_action.or(right_action)
+}
+
+fn apply(panel: &mut Panel, cx: &mut Shared, action: Action) {
+    match action {
+        Action::New => {
+            panel.form = Some(Form::new(panel.sep));
+            panel.selected = None;
+            panel.error = None;
+            panel.validation = None;
+        }
+        Action::Select(id) => {
+            if panel
+                .form
+                .as_ref()
+                .is_some_and(|form| form.editing == Some(id))
+            {
+                return;
+            }
+            open_facility_form(panel, id);
+        }
+        Action::Delete => delete(panel, cx),
+        Action::Save(costs) => save(panel, cx, costs),
+        Action::Cancel => cancel_form(panel),
+    }
+}
+
+fn open_facility_form(panel: &mut Panel, id: i64) {
+    let sep = panel.sep;
+    let form = panel.data.as_ref().and_then(|data| {
+        let row = data.facilities.iter().find(|row| row.id == id)?;
+        let costs = data.costs.get(&id).copied().unwrap_or(FacilityCosts {
+            system: None,
+            tax: None,
+        });
+        let system_name = costs
+            .system
+            .map(|system| {
+                data.system_names
+                    .get(&system)
+                    .cloned()
+                    .unwrap_or_else(|| format!("system {system}"))
+            })
+            .unwrap_or_default();
+        Some(Form::edit(row, costs, system_name, sep))
+    });
+    panel.form = form;
+    panel.selected = Some(id);
+    panel.error = None;
+    panel.validation = None;
+}
+
+fn cancel_form(panel: &mut Panel) {
+    let editing = panel.form.as_ref().and_then(|form| form.editing);
+    match editing {
+        Some(id) => open_facility_form(panel, id),
+        None => {
+            panel.form = None;
+            panel.selected = None;
+            panel.error = None;
+            panel.validation = None;
+        }
+    }
+}
+
+fn delete(panel: &mut Panel, cx: &mut Shared) {
+    let Some(id) = panel.form.as_ref().and_then(|form| form.editing) else {
+        return;
+    };
     match cx.store.delete_facility(id) {
         Ok(()) => {
             panel.selected = None;
-            panel.message = None;
+            panel.form = None;
+            panel.error = None;
+            panel.validation = None;
+            reload(panel, cx);
         }
-        Err(error) => panel.message = Some(store_text(&error)),
+        Err(error) => panel.error = Some(store_text(&error)),
     }
 }
 
-/// Opens the form over a facility, with its system and tax as the store holds them.
-fn edit(panel: &mut Panel, cx: &mut Shared, row: &FacilityRow) {
-    match cx.store.facility_costs(row.id) {
-        Ok(costs) => {
-            let system = match (cx.sde.as_ref(), costs.system) {
-                (Some(sde), Some(system)) => system_name(sde, system),
-                _ => String::new(),
-            };
-            panel.form = Some(Form::edit(row, costs, system));
-            panel.message = None;
-        }
-        Err(error) => panel.message = Some(error.to_string()),
-    }
-}
-
-/// Saves the open form as a new facility, or over the one it was made from, then its costs. If
-/// the costs fail the facility is saved all the same, and the form stays open over it.
+/// Saves the open form as a new facility, or over the one it was made from, then its costs. If the
+/// costs fail the facility is saved all the same, and the form stays open over it.
 fn save(panel: &mut Panel, cx: &mut Shared, costs: FacilityCosts) {
     let Some(form) = panel.form.clone() else {
         return;
@@ -261,9 +800,10 @@ fn save(panel: &mut Panel, cx: &mut Shared, costs: FacilityCosts) {
     match saved {
         Ok(id) => match cx.store.set_facility_costs(id, &costs) {
             Ok(()) => {
-                panel.selected = Some(id);
-                panel.form = None;
-                panel.message = None;
+                panel.error = None;
+                panel.validation = None;
+                reload(panel, cx);
+                open_facility_form(panel, id);
             }
             Err(error) => {
                 panel.selected = Some(id);
@@ -271,101 +811,71 @@ fn save(panel: &mut Panel, cx: &mut Shared, costs: FacilityCosts) {
                     editing: Some(id),
                     ..form
                 });
-                panel.message = Some(error.to_string());
+                panel.error = Some(error.to_string());
+                panel.validation = None;
+                reload(panel, cx);
             }
         },
-        Err(error) => panel.message = Some(store_text(&error)),
+        Err(error) => panel.error = Some(store_text(&error)),
     }
 }
 
-/// Draws the form. Returns the button pressed, if any. Save is off while the name is empty or the
-/// set-up is not one the game allows; a rig error is shown under the rig it names, the rest under
-/// the form.
-fn draw_form(
-    ui: &mut Ui,
-    style: &Style,
+fn reload(panel: &mut Panel, cx: &mut Shared) {
+    panel.data = None;
+    panel.load_error = None;
+    load(panel, cx);
+}
+
+fn ensure_validation<'a>(
+    slot: &'a mut Option<Validation>,
     sde: &Sde,
-    structures: &[Structure],
-    form: &mut Form,
-) -> Option<Action> {
-    text_field(ui, style, "Name", &mut form.name, "", None);
-    structure_field(ui, structures, form);
-    let structure = structure_of(structures, form.structure);
-    security_field(ui, form, structure);
-    if let Some(structure) = structure {
-        rig_fields(ui, style, sde, structure, form);
+    form: &Form,
+    structure: Option<&Structure>,
+) -> &'a Validation {
+    let facility = form.facility();
+    let needs = slot.as_ref().is_none_or(|check| check.facility != facility);
+    if needs {
+        *slot = None;
     }
-    let system = system_field(ui, style, sde, &mut form.system);
-    let tax = tax_field(ui, style, form);
-
-    let error = sde.check_facility(&form.facility(), activity_of(structure));
-    // A rig error belongs under its dropdown; without rig dropdowns there is none to put it under.
-    if let Err(error) = &error
-        && (structure.is_none() || rig_of(error).is_none())
-    {
-        ui.colored_label(style.neg, facility_error_text(sde, error));
-    }
-    let can_save = error.is_ok() && tax.is_ok() && !form.name.trim().is_empty();
-    let costs = FacilityCosts {
-        system,
-        tax: tax.ok().flatten(),
-    };
-    save_buttons(ui, can_save, costs)
+    let activity = activity_of(structure);
+    slot.get_or_insert_with(|| Validation::build(sde, &facility, activity))
 }
 
-/// The System field: the system the text names exactly, if any. Until then the systems it could
-/// be are listed under it, and a click on one fills it in.
-fn system_field(ui: &mut Ui, style: &Style, sde: &Sde, query: &mut String) -> Option<u32> {
-    let chosen = match sde.find_system(query) {
-        Ok(chosen) => chosen,
-        Err(error) => {
-            ui.colored_label(style.neg, error.to_string());
-            None
-        }
-    };
-    ui.horizontal(|ui| {
-        let caption = ui.label("System");
-        ui.add(
-            TextEdit::singleline(query)
-                .hint_text("Needed for job costs.")
-                .desired_width(220.0),
-        )
-        .labelled_by(caption.id);
-    });
-    if chosen.is_none() && !query.trim().is_empty() {
-        let candidates = match sde.search_systems(query, SEARCH_LIMIT) {
-            Ok(candidates) => candidates,
-            Err(error) => {
-                ui.colored_label(style.neg, error.to_string());
-                Vec::new()
-            }
-        };
-        if candidates.is_empty() {
-            ui.colored_label(style.mute, "No system has that name.");
-        }
-        for id in candidates {
-            let name = system_name(sde, id);
-            if ui.button(name.as_str()).clicked() {
-                *query = name;
+impl Validation {
+    fn build(sde: &Sde, facility: &Facility, activity: Activity) -> Self {
+        let mut rig_errors: [Option<String>; RIG_SLOTS] = [None, None, None];
+        let mut general_error = None;
+        if let Err(error) = sde.check_facility(facility, activity) {
+            if rig_of(&error).is_some() {
+                let mut placed = false;
+                for (slot, error_slot) in rig_errors.iter_mut().enumerate() {
+                    let prefix = Facility {
+                        structure: facility.structure,
+                        security: facility.security,
+                        rigs: facility.rigs.iter().take(slot + 1).copied().collect(),
+                    };
+                    if let Err(prefix_error) = sde.check_facility(&prefix, activity)
+                        && let Some(prefix_rig) = rig_of(&prefix_error)
+                        && Some(prefix_rig) == facility.rigs.get(slot).copied()
+                    {
+                        *error_slot = Some(facility_error_text(sde, &prefix_error));
+                        placed = true;
+                        break;
+                    }
+                }
+                if !placed {
+                    general_error = Some(facility_error_text(sde, &error));
+                }
+            } else {
+                general_error = Some(facility_error_text(sde, &error));
             }
         }
+        Self {
+            facility: facility.clone(),
+            rig_errors,
+            general_error,
+        }
     }
-    chosen
-}
-
-/// The Tax % field. Typing in it is what keeps the form from changing it again. Returns the tax
-/// the text holds: `None` when it is empty.
-fn tax_field(ui: &mut Ui, style: &Style, form: &mut Form) -> Result<Option<Rate>, String> {
-    let before = form.tax.clone();
-    text_field(ui, style, "Tax %", &mut form.tax, &tax_hint(), None);
-    if form.tax != before {
-        form.tax_typed = true;
-    }
-    let tax = percent("Tax %", &form.tax);
-    if let Err(error) = &tax {
-        ui.colored_label(style.neg, error.as_str());
-    }
-    tax
 }
 
 /// The error text with the rig named, so the player can tell which of the dropdowns it is about.
@@ -391,55 +901,6 @@ fn facility_error_text(sde: &Sde, error: &FacilityError) -> String {
     }
 }
 
-fn structure_field(ui: &mut Ui, structures: &[Structure], form: &mut Form) {
-    let before = form.structure;
-    ui.horizontal(|ui| {
-        ui.label("Structure");
-        let current =
-            structure_of(structures, form.structure).map_or(NPC_STATION, |s| s.name.as_str());
-        ComboBox::from_id_salt("facility structure")
-            .selected_text(current)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut form.structure, None, NPC_STATION);
-                for choice in structures {
-                    ui.selectable_value(&mut form.structure, Some(choice.type_id), &choice.name);
-                }
-            });
-    });
-    if form.structure != before {
-        // Rigs fit one structure only, and a refinery has no high sec: start the set-up again.
-        form.rigs = [None; RIG_SLOTS];
-        // The tax follows the structure until the user types one: an NPC station charges 0.25%.
-        if !form.tax_typed {
-            form.tax = if form.structure.is_none() {
-                NPC_TAX.to_owned()
-            } else {
-                String::new()
-            };
-        }
-        let allowed = securities(structure_of(structures, form.structure));
-        if let Some(first) = allowed
-            .first()
-            .filter(|_| !allowed.contains(&form.security))
-        {
-            form.security = *first;
-        }
-    }
-}
-
-fn security_field(ui: &mut Ui, form: &mut Form, structure: Option<&Structure>) {
-    ui.horizontal(|ui| {
-        ui.label("Security");
-        ComboBox::from_id_salt("facility security")
-            .selected_text(security_word(form.security))
-            .show_ui(ui, |ui| {
-                for choice in securities(structure) {
-                    ui.selectable_value(&mut form.security, *choice, security_word(*choice));
-                }
-            });
-    });
-}
-
 /// The rig an error is about, if it names one.
 fn rig_of(error: &FacilityError) -> Option<TypeId> {
     match error {
@@ -455,162 +916,125 @@ fn rig_of(error: &FacilityError) -> Option<TypeId> {
     }
 }
 
-/// One dropdown per rig slot, each listing the rigs that fit this structure for its activity. A rig
-/// error is drawn under the dropdown that holds the rig it names.
-fn rig_fields(ui: &mut Ui, style: &Style, sde: &Sde, structure: &Structure, form: &mut Form) {
-    let activity = activity_of(Some(structure));
-    let rigs = sde
-        .rigs_for(structure.type_id, activity)
-        .unwrap_or_default();
-    let mut drawn = false;
-    for slot in 0..RIG_SLOTS {
-        let Some(choice) = form.rigs.get_mut(slot) else {
-            break;
-        };
-        let current = rigs
-            .iter()
-            .find(|rig| Some(rig.type_id) == *choice)
-            .map_or("(none)", |rig| rig.name.as_str());
-        ui.horizontal(|ui| {
-            ui.label(format!("Rig {}", slot + 1));
-            // Rig names are long: use the room there is, up to the length of the longest.
-            ComboBox::from_id_salt(("facility rig", slot))
-                .width((ui.available_width() - 24.0).clamp(120.0, 440.0))
-                .selected_text(current)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(choice, None, "(none)");
-                    for rig in &rigs {
-                        ui.selectable_value(choice, Some(rig.type_id), &rig.name);
-                    }
-                });
-        });
-        // Check only the slots up to this one: the game reports the first rig that is wrong, so the
-        // error belongs under the slot that holds it, and not under a later one.
-        let prefix = Facility {
-            structure: form.structure,
-            security: form.security,
-            rigs: form.rigs.iter().take(slot + 1).flatten().copied().collect(),
-        };
-        // An error that names no rig is drawn under the form, not under an empty slot.
-        if let Err(error) = sde.check_facility(&prefix, activity)
-            && !drawn
-            && let Some(named) = rig_of(&error)
-            && Some(named) == form.rigs.get(slot).copied().flatten()
-        {
-            ui.colored_label(style.neg, facility_error_text(sde, &error));
-            drawn = true;
-        }
+fn security_of(millionths: i32) -> Security {
+    if millionths >= HIGH_SEC_MILLIONTHS {
+        Security::High
+    } else if millionths > 0 {
+        Security::Low
+    } else {
+        Security::Null
     }
 }
 
-fn save_buttons(ui: &mut Ui, can_save: bool, costs: FacilityCosts) -> Option<Action> {
-    let mut action = None;
-    ui.horizontal(|ui| {
-        if ui.add_enabled(can_save, Button::new("Save")).clicked() {
-            action = Some(Action::Save(costs));
-        }
-        if ui.button("Cancel").clicked() {
-            action = Some(Action::Cancel);
-        }
-    });
-    action
+fn search_system_names(sde: Option<&Sde>, query: &str) -> Result<Vec<(u32, String)>, String> {
+    let Some(sde) = sde else {
+        return Err("Load the game data to search the systems.".to_owned());
+    };
+    let ids = sde
+        .search_systems(query, SEARCH_LIMIT)
+        .map_err(|error| error.to_string())?;
+    let mut found = Vec::with_capacity(ids.len());
+    for id in ids {
+        let name = match sde.system(id) {
+            Ok(Some(system)) => system.name,
+            Ok(None) => format!("system {id}"),
+            Err(error) => return Err(error.to_string()),
+        };
+        found.push((id, name));
+    }
+    Ok(found)
 }
 
 fn columns() -> Vec<Column> {
     vec![
-        Column {
-            id: "name",
-            label: "Name".to_owned(),
-            kind: ColumnKind::Text,
-            width: 140.0,
-        },
-        Column {
-            id: "structure",
-            label: "Structure".to_owned(),
-            kind: ColumnKind::Text,
-            width: 130.0,
-        },
-        Column {
-            id: "security",
-            label: "Security".to_owned(),
-            kind: ColumnKind::Text,
-            width: 80.0,
-        },
-        Column {
-            id: "system",
-            label: "System".to_owned(),
-            kind: ColumnKind::Text,
-            width: 120.0,
-        },
-        Column {
-            id: "tax",
-            label: "Tax".to_owned(),
-            kind: ColumnKind::Text,
-            width: 90.0,
-        },
-        Column {
-            id: "rigs",
-            label: "Rigs".to_owned(),
-            kind: ColumnKind::Text,
-            width: 200.0,
-        },
+        column("name", "Name", 366.0),
+        column("structure", "Structure", 119.0),
+        column("system", "System", 120.0),
+        column("security", "Security", 105.0),
+        column("tax", "Tax", 65.0),
+        column("rigs", "Rigs", 65.0),
     ]
 }
 
-/// The system and tax cells: a dash where the store holds none.
-fn facility_row(
-    row: &FacilityRow,
-    structures: &[Structure],
-    sde: &Sde,
-    costs: Option<FacilityCosts>,
-) -> Row {
-    let costs = costs.unwrap_or(FacilityCosts {
+fn column(id: &'static str, label: &str, width: f32) -> Column {
+    let kind = match id {
+        "tax" | "rigs" => ColumnKind::Number,
+        _ => ColumnKind::Text,
+    };
+    Column {
+        id,
+        label: label.to_owned(),
+        kind,
+        width,
+    }
+}
+
+fn missing_cell() -> Cell {
+    Cell {
+        text: fmt::MISSING.to_owned(),
+        lead: None,
+        note: None,
+        plain: String::new(),
+        key: SortKey::Missing,
+    }
+}
+
+fn rig_count_text(count: usize, sep: Separators) -> String {
+    if count == 0 {
+        fmt::MISSING.to_owned()
+    } else {
+        fmt::field(&count.to_string(), sep)
+    }
+}
+
+fn facility_row(row: &FacilityRow, data: &Data, sep: Separators) -> Row {
+    let costs = data.costs.get(&row.id).copied().unwrap_or(FacilityCosts {
         system: None,
         tax: None,
     });
-    let system = costs
-        .system
-        .map_or_else(|| "—".to_owned(), |system| system_name(sde, system));
-    let tax = costs.tax.map_or_else(|| "—".to_owned(), percent_text);
+    let system = costs.system.map_or_else(
+        || fmt::MISSING.to_owned(),
+        |system| {
+            data.system_names
+                .get(&system)
+                .cloned()
+                .unwrap_or_else(|| format!("system {system}"))
+        },
+    );
+    let tax = costs
+        .tax
+        .map_or_else(|| fmt::MISSING.to_owned(), |rate| fee_text(rate, sep));
     let structure = match (
         row.facility.structure,
-        structure_of(structures, row.facility.structure),
+        structure_of(&data.structures, row.facility.structure),
     ) {
         (None, _) => NPC_STATION.to_owned(),
         (Some(id), None) => format!("type {id}"),
         (Some(_), Some(structure)) => structure.name.clone(),
     };
-    let rigs = row
-        .facility
-        .rigs
-        .iter()
-        .map(|id| match sde.item(*id) {
-            Ok(Some(item)) => item.name,
-            Ok(None) => format!("type {id}"),
-            Err(error) => error.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
+    let rig_count = data
+        .rig_names
+        .get(&row.id)
+        .map_or(row.facility.rigs.len(), Vec::len);
+    let rigs = if rig_count == 0 {
+        missing_cell()
+    } else {
+        Cell::int(
+            i128::try_from(rig_count).unwrap_or_default(),
+            rig_count_text(rig_count, sep),
+        )
+    };
     Row {
         key: u64::try_from(row.id).unwrap_or_default(),
         depth: 0,
         cells: vec![
             Cell::text(row.name.clone()),
             Cell::text(structure),
-            Cell::text(security_word(row.facility.security)),
             Cell::text(system),
+            Cell::text(security_word(row.facility.security)),
             Cell::text(tax),
-            Cell::text(rigs),
+            rigs,
         ],
-    }
-}
-
-/// The name of a system, as the Setup pages show it.
-fn system_name(sde: &Sde, id: u32) -> String {
-    match sde.system(id) {
-        Ok(Some(system)) => system.name,
-        Ok(None) => format!("system {id}"),
-        Err(error) => error.to_string(),
     }
 }
 
@@ -626,14 +1050,6 @@ fn activity_of(structure: Option<&Structure>) -> Activity {
     }
 }
 
-/// The securities a structure can be set up in: a refinery is never in high sec.
-fn securities(structure: Option<&Structure>) -> &'static [Security] {
-    match structure.map(|structure| structure.kind) {
-        Some(StructureKind::Refinery) => &[Security::Low, Security::Null],
-        _ => &[Security::High, Security::Low, Security::Null],
-    }
-}
-
 fn security_word(security: Security) -> &'static str {
     match security {
         Security::High => "High",
@@ -642,7 +1058,7 @@ fn security_word(security: Security) -> &'static str {
     }
 }
 
-/// The text a store error shows under the panel: a name already used, or the rest as shared.
+/// The text a store error shows under the card: a name already used, or the rest as shared.
 fn store_text(error: &StoreError) -> String {
     if let StoreError::NameTaken(name) = error {
         format!("A facility named {name} already exists.")

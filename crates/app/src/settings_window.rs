@@ -1,18 +1,25 @@
-//! The Settings page's Display panel: the interface size, the market density and the rail's look
-//! (all saved at once), whether to keep refreshing while open, the data folder, the app's version,
-//! whether to check for a new version at start, and the About block.
+//! The Display and About sections of the Settings page: the interface size, the height of table
+//! rows, the rail's look, how numbers are written, the checks for a new version, the data folder
+//! with its backup and log, and what the app is.
 
 use std::io;
 use std::path::Path;
 use std::process::Command;
 
-use egui::{Label, RichText, TextStyle, TextWrapMode, Ui, WidgetText};
+use egui::{Align, Color32, Label, Layout, RichText, Ui};
+use mop_core::money::Money;
 use mop_store::{Density, InterfaceSize, Store};
 
 use crate::Shared;
+use crate::kit::cards::{FormRows, dialog_form_card, note};
+use crate::kit::controls::choices;
+use crate::kit::fmt::{self, Separators};
+use crate::kit::numbers::{self, NumberStyle};
 use crate::request_new_version_check;
+use crate::setup::{number_style, parts};
 use crate::status::Notice;
 use crate::status::logfile;
+use crate::theme::{Style, space, text};
 
 /// The version of the running app.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -27,6 +34,9 @@ pub const MARKEE_URL: &str = "https://markeedragon.com/eve/MOP";
 pub const REFERRAL_URL: &str =
     "https://www.eveonline.com/signup?invc=3862ab66-7627-401c-8ccc-2b463ab6c7ef";
 
+/// The app's Discord server, for questions, bugs and ideas. The invite never expires.
+pub const DISCORD_URL: &str = "https://discord.gg/YTbCbuYGR5";
+
 /// The trademark notice EVE's own website shows, standing for the proprietary notice EVE's developer
 /// licence asks for.
 pub const TRADEMARK_NOTICE: &str = "EVE Online® and Fenris Creations™ and all related logos and other elements are trademarks of Fenris Creations. ©2026 Fenris Creations. All rights reserved.";
@@ -34,190 +44,262 @@ pub const TRADEMARK_NOTICE: &str = "EVE Online® and Fenris Creations™ and all
 /// The line saying the app is not Fenris Creations'.
 pub const NOT_ENDORSED: &str = "EVE Means of Profit is not made or endorsed by Fenris Creations.";
 
-/// Draws every Settings control. Choosing an interface size, a density or a rail look saves it at
-/// once; the keep-refreshing and new-version-check choices save as soon as they are ticked or
-/// unticked.
-pub fn show(ui: &mut Ui, shared: &mut Shared, data_dir: &Path) {
-    ui.label("Interface size");
-    let mut size = zoomed_size(ui.ctx().zoom_factor());
-    ui.horizontal(|ui| {
-        for choice in InterfaceSize::ALL {
-            let picked = ui
-                .radio_value(&mut size, choice, size_label(choice))
-                .changed();
-            if picked {
-                ui.ctx()
-                    .set_zoom_factor(f32::from(choice.percent()) / 100.0);
-                shared.change_settings(|settings| settings.interface_size = choice);
+/// The width of the label column on the About card, in points: its labels are the longest.
+const ABOUT_LABEL: f32 = 150.0;
+
+/// What the Display section keeps between frames.
+#[derive(Debug, Default)]
+pub(crate) struct Panel {
+    /// Whether the app checks for a new version at start, once it has been read.
+    check_at_start: Option<bool>,
+}
+
+impl Panel {
+    /// Reads the saved choices again the next time the section draws.
+    pub(crate) fn refresh(&mut self) {
+        self.check_at_start = None;
+    }
+}
+
+/// Draws the Display section. Every choice is saved as soon as it is made.
+pub(crate) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
+    let style = cx.style;
+    dialog_form_card(ui, &style, "Display", |rows| display_rows(rows, cx));
+    ui.add_space(space::M);
+    dialog_form_card(ui, &style, "Numbers", |rows| number_rows(rows, cx));
+    ui.add_space(space::M);
+    dialog_form_card(ui, &style, "Updates", |rows| update_rows(panel, rows, cx));
+    ui.add_space(space::M);
+    dialog_form_card(ui, &style, "Data and logs", |rows| data_rows(rows, cx));
+}
+
+/// One row of choices. Returns the choice the player picked, when it is not the current one.
+fn choice_row<T: Copy + PartialEq>(
+    rows: &mut FormRows<'_>,
+    style: &Style,
+    label: &str,
+    options: &[(T, String)],
+    current: T,
+) -> Option<T> {
+    let labels: Vec<&str> = options.iter().map(|(_, words)| words.as_str()).collect();
+    let selected = options
+        .iter()
+        .position(|(option, _)| *option == current)
+        .unwrap_or(options.len());
+    let mut picked = None;
+    rows.narrow(label, |ui| {
+        picked = choices(ui, style, &labels, selected)
+            .filter(|index| *index != selected)
+            .and_then(|index| options.get(index))
+            .map(|(option, _)| *option);
+    });
+    picked
+}
+
+/// The interface size, the height of table rows and the look of the rail.
+fn display_rows(rows: &mut FormRows<'_>, cx: &mut Shared) {
+    let style = cx.style;
+    let size = zoomed_size(rows.ui().ctx().zoom_factor());
+    let sizes = InterfaceSize::ALL.map(|size| (size, size_label(size)));
+    if let Some(size) = choice_row(rows, &style, "Interface size", &sizes, size)
+        && cx.change_settings(|settings| settings.interface_size = size)
+    {
+        rows.ui()
+            .ctx()
+            .set_zoom_factor(f32::from(size.percent()) / 100.0);
+    }
+    let densities = [Density::Sparse, Density::Normal, Density::Dense]
+        .map(|density| (density, density_label(density).to_owned()));
+    if let Some(density) = choice_row(rows, &style, "Rows", &densities, cx.density)
+        && cx.change_settings(|settings| settings.density = density)
+    {
+        cx.density = density;
+    }
+    let rails = [(false, "Labels".to_owned()), (true, "Icons".to_owned())];
+    if let Some(icons) = choice_row(rows, &style, "Rail", &rails, cx.rail_icons_only)
+        && cx.change_settings(|settings| settings.rail_icons_only = icons)
+    {
+        cx.rail_icons_only = icons;
+    }
+}
+
+/// How every number is written. Whether numbers may be shortened is saved with it, and gets its own
+/// row once the pages follow it.
+fn number_rows(rows: &mut FormRows<'_>, cx: &mut Shared) {
+    let style = cx.style;
+    let ctx = rows.ui().ctx().clone();
+    let now = numbers::style(&ctx);
+    let sample = Money::from_ten_thousandths(12_345_600);
+    let separators = [
+        Separators::CommaDot,
+        Separators::DotComma,
+        Separators::SpaceComma,
+    ]
+    .map(|separators| (separators, fmt::isk(sample, separators)));
+    if let Some(separators) = choice_row(rows, &style, "Separators", &separators, now.separators) {
+        number_style::choose(cx, &ctx, NumberStyle { separators, ..now });
+    }
+}
+
+/// The check for a new version, and whether the app keeps refreshing while it is open.
+fn update_rows(panel: &mut Panel, rows: &mut FormRows<'_>, cx: &mut Shared) {
+    let style = cx.style;
+    let at_start = *panel
+        .check_at_start
+        .get_or_insert_with(|| new_version_check_at_start(cx));
+    rows.narrow("Version check", |ui| {
+        if parts::check(ui, &style, "Check at start", "At start", at_start) {
+            let value = if at_start { "0" } else { "1" };
+            match cx.store.set_setting("new_version_check", value) {
+                Ok(()) => panel.check_at_start = Some(!at_start),
+                Err(error) => cx.notices.push(Notice::error(format!(
+                    "Could not save the settings: {error}"
+                ))),
             }
         }
-    });
-    ui.add_space(8.0);
-    ui.label("Density");
-    let mut density = shared.density;
-    for choice in [Density::Sparse, Density::Normal, Density::Dense] {
-        let picked = ui
-            .radio_value(&mut density, choice, density_label(choice))
-            .changed();
-        if picked && shared.change_settings(|settings| settings.density = choice) {
-            shared.density = choice;
-        }
-    }
-    ui.add_space(8.0);
-    ui.label("Rail");
-    let mut icons_only = shared.rail_icons_only;
-    for (choice, label) in [(false, "Icons and labels"), (true, "Icons only")] {
-        let picked = ui.radio_value(&mut icons_only, choice, label).changed();
-        if picked && shared.change_settings(|settings| settings.rail_icons_only = choice) {
-            shared.rail_icons_only = choice;
-        }
-    }
-    ui.add_space(8.0);
-    ui.label("Refresh");
-    let mut keep = shared.refresh_while_open;
-    if ui
-        .checkbox(&mut keep, "Keep refreshing while open")
-        .changed()
-        && shared.save_refresh_while_open(keep)
-    {
-        shared.refresh_while_open = keep;
-    }
-    ui.add_space(8.0);
-    // Keep the row within the visible part of the page: at a larger interface size the body is
-    // wider than the window, and a wrapped row must not place the button past the edge. A short
-    // path stays one line, exactly as before; a long one wraps and the button drops below it.
-    let visible = (ui.clip_rect().max.x - ui.cursor().min.x).max(0.0);
-    ui.scope(|ui| {
-        ui.set_max_width(ui.available_width().min(visible));
-        ui.horizontal_wrapped(|ui| {
-            let text = format!("Data folder: {}", data_dir.display());
-            let width = WidgetText::from(text.as_str())
-                .into_galley(
-                    ui,
-                    Some(TextWrapMode::Extend),
-                    f32::INFINITY,
-                    TextStyle::Body,
-                )
-                .size()
-                .x;
-            let label = Label::new(text);
-            ui.add(if width > ui.available_width() {
-                label.wrap()
-            } else {
-                label.extend()
-            });
-            if ui.button("Copy path").clicked() {
-                ui.ctx().copy_text(data_dir.display().to_string());
+        parts::from_right(ui, |ui| {
+            if parts::small(ui, &style, "Check now") {
+                request_new_version_check(ui.ctx());
             }
         });
     });
-    data_rows(ui, shared, data_dir);
-    ui.add_space(8.0);
-    ui.label(format!("Version {VERSION}"));
-    ui.horizontal(|ui| {
-        let mut at_start = new_version_check_at_start(shared);
-        if ui
-            .checkbox(&mut at_start, "Check for a new version at start")
-            .changed()
+    rows.narrow("Auto refresh", |ui| {
+        let keep = cx.refresh_while_open;
+        if parts::check(ui, &style, "Auto refresh", "On", keep) && cx.save_refresh_while_open(!keep)
         {
-            let value = if at_start { "1" } else { "0" };
-            if let Err(error) = shared.store.set_setting("new_version_check", value) {
-                shared.notices.push(Notice::error(format!(
-                    "Could not save the settings: {error}"
+            cx.refresh_while_open = !keep;
+        }
+    });
+}
+
+/// The data folder, the backup and the log, each with its buttons at the right.
+fn data_rows(rows: &mut FormRows<'_>, cx: &mut Shared) {
+    let style = cx.style;
+    let data_dir = cx.data_dir.clone();
+    rows.narrow("Data folder", |ui| {
+        parts::from_right(ui, |ui| {
+            if parts::small(ui, &style, "Open folder")
+                && let Err(error) = open_data_folder(&data_dir)
+            {
+                cx.notices.push(Notice::error(format!(
+                    "Could not open the data folder: {error}"
                 )));
             }
-        }
-        if ui.button("Check now").clicked() {
-            request_new_version_check(ui.ctx());
-        }
+            if parts::small(ui, &style, "Copy path") {
+                ui.ctx().copy_text(data_dir.display().to_string());
+            }
+            cut_text(ui, &shown_folder(&data_dir), style.text);
+        });
     });
-    ui.add_space(8.0);
-    ui.label("About");
-    about_rows(ui, shared);
+    rows.narrow("Backup", |ui| {
+        parts::from_right(ui, |ui| {
+            if parts::small(ui, &style, "Save backup") {
+                let name = backup_name((cx.clock)());
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(name)
+                    .add_filter("Database", &["sqlite"])
+                    .save_file()
+                {
+                    let notice = save_backup_to(&cx.store, &path);
+                    cx.notices.push(notice);
+                }
+            }
+            cut_text(ui, "Hubs, settings, wallet and price history", style.mute);
+        });
+    });
+    rows.narrow("Log", |ui| {
+        parts::from_right(ui, |ui| {
+            if parts::small(ui, &style, "Save log file")
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("eve-means-of-profit-log.txt")
+                    .save_file()
+            {
+                let notice = save_log_to(&data_dir, &path);
+                cx.notices.push(notice);
+            }
+            if parts::small(ui, &style, "Copy log") {
+                let text = logfile::kept_text(&data_dir);
+                if let Ok(text) = &text
+                    && !text.is_empty()
+                {
+                    ui.ctx().copy_text(text.clone());
+                }
+                cx.notices.push(copy_log_notice(&text));
+            }
+            cut_text(ui, "Holds no logins", style.mute);
+        });
+    });
 }
 
-/// The owner's Markee Dragon codes with their Copy buttons, the EVE sign-up link, and the notices
-/// the game's maker asks the app to show.
-fn about_rows(ui: &mut Ui, shared: &Shared) {
-    ui.horizontal(|ui| {
-        ui.label("Buying game time or PLEX at Markee Dragon? Use code");
-        for (index, code) in MARKEE_CODES.iter().enumerate() {
-            if index > 0 {
-                ui.label("or");
-            }
-            ui.label(RichText::new(*code).strong());
-            if ui.small_button("Copy").clicked() {
-                ui.ctx().copy_text((*code).to_owned());
-            }
-        }
+/// A text at the left of what a row has left beside its buttons, cut with an ellipsis when it does
+/// not fit; the whole text then shows on hover.
+fn cut_text(ui: &mut Ui, words: &str, color: Color32) {
+    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.add(Label::new(RichText::new(words).font(text::BODY.font()).color(color)).truncate());
     });
-    ui.hyperlink_to("Open Markee Dragon", MARKEE_URL);
-    ui.horizontal(|ui| {
-        ui.label(
-            "New to EVE? Sign up with this link and get 1,000,000 bonus skill points to use once \
-             your account is made.",
-        );
-        ui.hyperlink_to("Sign up for EVE Online", REFERRAL_URL);
-    });
-    for text in [TRADEMARK_NOTICE, NOT_ENDORSED] {
-        ui.add(Label::new(RichText::new(text).color(shared.style.mute).small()).wrap());
-    }
 }
 
-/// The data folder's buttons: open it, save a backup of the database, copy the kept log's text
-/// and save it to a file, then the line saying what the log holds.
-fn data_rows(ui: &mut Ui, shared: &mut Shared, data_dir: &Path) {
-    ui.horizontal(|ui| {
-        if ui.button("Open data folder").clicked()
-            && let Err(error) = open_data_folder(data_dir)
-        {
-            shared.notices.push(Notice::error(format!(
-                "Could not open the data folder: {error}"
-            )));
-        }
-        if ui.button("Save backup…").clicked() {
-            let name = backup_name((shared.clock)());
-            if let Some(path) = rfd::FileDialog::new()
-                .set_file_name(name)
-                .add_filter("Database", &["sqlite"])
-                .save_file()
-            {
-                let notice = save_backup_to(&shared.store, &path);
-                shared.notices.push(notice);
+/// The data folder as the row shows it: the player's home folder as `~`.
+fn shown_folder(data_dir: &Path) -> String {
+    let home = std::env::home_dir();
+    under_home(data_dir, home.as_deref())
+}
+
+fn under_home(folder: &Path, home: Option<&Path>) -> String {
+    home.filter(|home| !home.as_os_str().is_empty())
+        .and_then(|home| folder.strip_prefix(home).ok())
+        .map_or_else(
+            || folder.display().to_string(),
+            |rest| Path::new("~").join(rest).display().to_string(),
+        )
+}
+
+/// Draws the About section: the version, the owner's Markee Dragon codes with their Copy buttons,
+/// the EVE sign-up link, and the notices the game's maker asks the app to show.
+pub(crate) fn show_about(ui: &mut Ui, style: &Style) {
+    dialog_form_card(ui, style, "About", |rows| {
+        rows.at("Version", ABOUT_LABEL, |ui| {
+            parts::value(ui, style, VERSION);
+        });
+        rows.at("Markee Dragon code", ABOUT_LABEL, |ui| {
+            ui.spacing_mut().item_spacing.x = space::M;
+            for code in MARKEE_CODES {
+                ui.label(
+                    RichText::new(code)
+                        .font(
+                            text::Text {
+                                semibold: true,
+                                ..text::BODY
+                            }
+                            .font(),
+                        )
+                        .color(style.text),
+                )
+                .on_hover_text("For game time and PLEX at Markee Dragon.");
+                if parts::small(ui, style, "Copy") {
+                    ui.ctx().copy_text(code.to_owned());
+                }
             }
-        }
+            parts::link(ui, style, "markeedragon.com/eve/MOP", MARKEE_URL);
+        });
+        rows.at("EVE sign-up", ABOUT_LABEL, |ui| {
+            ui.spacing_mut().item_spacing.x = space::M;
+            parts::link(ui, style, "Sign up for EVE Online", REFERRAL_URL);
+            parts::mute(ui, style, "1,000,000 bonus SP");
+        });
+        rows.at("Discord", ABOUT_LABEL, |ui| {
+            ui.spacing_mut().item_spacing.x = space::M;
+            parts::link(ui, style, "discord.gg/YTbCbuYGR5", DISCORD_URL);
+            parts::mute(ui, style, "Questions, bugs and ideas");
+        });
+        note(rows.ui(), style, &[TRADEMARK_NOTICE, NOT_ENDORSED]);
     });
-    ui.horizontal(|ui| {
-        if ui.button("Copy log").clicked() {
-            let text = logfile::kept_text(data_dir);
-            if let Ok(text) = &text
-                && !text.is_empty()
-            {
-                ui.ctx().copy_text(text.clone());
-            }
-            let notice = copy_log_notice(&text);
-            shared.notices.push(notice);
-        }
-        if ui.button("Save log file…").clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .set_file_name("eve-means-of-profit-log.txt")
-                .save_file()
-        {
-            let notice = save_log_to(data_dir, &path);
-            shared.notices.push(notice);
-        }
-    });
-    ui.label(
-        RichText::new("The log never holds your login. Send it when you report a problem.")
-            .color(shared.style.mute),
-    );
 }
 
 /// Whether the app checks for a new version at start: on unless the saved value is `"0"`. A failed
 /// read counts as on, as the start-up check does.
-fn new_version_check_at_start(shared: &Shared) -> bool {
-    shared
-        .store
+fn new_version_check_at_start(cx: &Shared) -> bool {
+    cx.store
         .setting("new_version_check")
         .map(|value| value.as_deref() != Some("0"))
         .unwrap_or(true)
@@ -304,6 +386,7 @@ fn save_backup_to(store: &Store, to: &Path) -> Notice {
 mod tests {
     use std::io::Write;
     use std::ops::ControlFlow;
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use egui::vec2;
@@ -318,13 +401,16 @@ mod tests {
 
     use super::{
         MARKEE_CODES, MARKEE_URL, NOT_ENDORSED, REFERRAL_URL, TRADEMARK_NOTICE, backup_name,
-        copy_log_notice, save_backup_to, save_log_to, show,
+        copy_log_notice, save_backup_to, save_log_to, show, show_about, under_home,
     };
     use crate::Shared;
     use crate::build::prices::Prices;
     use crate::claims::ClaimsState;
+    use crate::kit::fmt::Separators;
+    use crate::kit::numbers::{self, Compact, NumberStyle};
     use crate::selection::Selection;
     use crate::session::{NoEve, Session};
+    use crate::setup::number_style;
     use crate::status::Level;
     use crate::theme::Style;
     use crate::worker::Worker;
@@ -390,16 +476,58 @@ mod tests {
     fn panel(dir: &TempDir) -> Harness<'static, Shared> {
         let shared = shared(dir);
         let style = shared.style;
-        let data_dir = dir.path().to_path_buf();
+        let mut panel = super::Panel::default();
+        let mut ready = false;
         Harness::builder()
-            .with_size(vec2(700.0, 700.0))
+            .with_size(vec2(860.0, 900.0))
             .build_ui_state(
                 move |ui, shared: &mut Shared| {
                     style.apply(ui.ctx());
-                    show(ui, shared, &data_dir);
+                    // egui takes the theme's fonts one frame after they are set.
+                    if !std::mem::replace(&mut ready, true) {
+                        return;
+                    }
+                    show(&mut panel, ui, shared);
+                    show_about(ui, &style);
                 },
                 shared,
             )
+    }
+
+    #[test]
+    fn a_folder_in_the_home_folder_is_shown_with_a_tilde() {
+        let home = Path::new("/Users/ana");
+        let folder = home.join("Library").join("mop");
+        let short = Path::new("~").join("Library").join("mop");
+        assert_eq!(under_home(&folder, Some(home)), short.display().to_string());
+        assert_eq!(
+            under_home(&folder, Some(Path::new("/Users/bo"))),
+            folder.display().to_string()
+        );
+        assert_eq!(under_home(&folder, None), folder.display().to_string());
+    }
+
+    #[test]
+    fn a_number_style_is_used_at_once_and_saved() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut harness = panel(&dir);
+        harness.run_steps(2);
+        harness.get_by_label("1.234,56").click();
+        harness.run_steps(2);
+        assert!(
+            harness.query_by_label("Length").is_none(),
+            "no row for a choice no page follows"
+        );
+
+        let chosen = NumberStyle {
+            separators: Separators::DotComma,
+            compact: Compact::Auto,
+        };
+        assert_eq!(numbers::style(&harness.ctx), chosen);
+        assert_eq!(
+            number_style::load(&harness.state().store).expect("the style reads"),
+            Some(chosen)
+        );
     }
 
     #[test]
@@ -497,10 +625,11 @@ mod tests {
         let mut harness = panel(&dir);
         harness.run_steps(2);
         for label in [
-            "Open data folder",
-            "Save backup…",
+            "Copy path",
+            "Open folder",
+            "Save backup",
             "Copy log",
-            "Save log file…",
+            "Save log file",
         ] {
             assert!(
                 harness.query_by_label(label).is_some(),
@@ -508,11 +637,7 @@ mod tests {
             );
         }
         assert!(
-            harness
-                .query_by_label(
-                    "The log never holds your login. Send it when you report a problem."
-                )
-                .is_some(),
+            harness.query_by_label("Holds no logins").is_some(),
             "the log line is missing"
         );
 
@@ -555,6 +680,7 @@ mod tests {
             REFERRAL_URL,
             "https://www.eveonline.com/signup?invc=3862ab66-7627-401c-8ccc-2b463ab6c7ef"
         );
+        assert_eq!(super::DISCORD_URL, "https://discord.gg/YTbCbuYGR5");
         assert_eq!(
             TRADEMARK_NOTICE,
             "EVE Online® and Fenris Creations™ and all related logos and other elements are \
@@ -576,10 +702,15 @@ mod tests {
             "About",
             "MOP",
             "TYRON",
-            "Open Markee Dragon",
+            "Version",
+            super::VERSION,
+            "Markee Dragon code",
+            "markeedragon.com/eve/MOP",
+            "EVE sign-up",
             "Sign up for EVE Online",
-            "New to EVE? Sign up with this link and get 1,000,000 bonus skill points to use once \
-             your account is made.",
+            "1,000,000 bonus SP",
+            "Discord",
+            "discord.gg/YTbCbuYGR5",
         ] {
             assert!(
                 harness.query_by_label(label).is_some(),
