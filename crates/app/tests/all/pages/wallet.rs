@@ -916,9 +916,17 @@ fn seed_store(env: &Env, old_anchor: bool, imported: bool, jeve: &Path) {
     settings.last_sde_check = Some(W_NOW);
     store.save_settings(&settings).expect("settings are saved");
     if imported {
-        let path = jeve.join("#Default.db").display().to_string();
+        let file = jeve.join("#Default.db");
+        let metadata = fs::metadata(&file).expect("the jEve file metadata");
+        let modified = metadata
+            .modified()
+            .expect("the jEve file time")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_nanos();
+        let text = format!("{} {} {}", metadata.len(), modified, file.display());
         store
-            .set_setting("jeve.wallet_imported", &path)
+            .set_setting("jeve.wallet_imported", &text)
             .expect("the imported jEve file is saved");
     }
 }

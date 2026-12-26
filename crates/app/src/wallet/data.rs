@@ -15,9 +15,6 @@ use crate::Shared;
 use crate::net_worth::data::load as net_worth_load;
 use crate::session::{Session, Source};
 
-const ONE_DAY: i64 = 86_400;
-const THIRTY_DAYS: i64 = 2_592_000;
-
 /// One character the Wallet page lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
@@ -40,6 +37,8 @@ pub struct CharacterHistory {
     pub id: u64,
     pub name: String,
     pub journal: Vec<JournalRow>,
+    /// When EVE's journal was last read; `None` for a history that only an import gave.
+    pub fetched_at: Option<i64>,
     pub transactions: Vec<TransactionRow>,
     pub placements: Vec<Placement>,
 }
@@ -109,6 +108,9 @@ pub fn read_history(user_db: &Path, now: i64, characters: &[Listed]) -> Result<H
         if !listed.login && journal.is_empty() && transactions.is_empty() {
             continue;
         }
+        let fetched_at = store
+            .journal_fetched_at(listed.id)
+            .map_err(|error| format!("Could not read the wallet journal: {error}"))?;
         let placements = store
             .placements(listed.id)
             .map_err(|error| format!("Could not read the wallet placements: {error}"))?;
@@ -116,6 +118,7 @@ pub fn read_history(user_db: &Path, now: i64, characters: &[Listed]) -> Result<H
             id: listed.id,
             name: listed.name.clone(),
             journal,
+            fetched_at,
             transactions,
             placements,
         });
@@ -142,7 +145,7 @@ pub fn party_ids(history: &History) -> BTreeSet<i64> {
 }
 
 /// Each character's assets at the newest net worth point, valued at the point's prices and the
-/// saved price rule. Looks one day back first, then thirty days, then all history.
+/// saved price rule. Only that point is valued, however old it is.
 pub fn worth(cx: &mut Shared) -> Result<Worth, String> {
     let rule = cx
         .store
@@ -150,26 +153,29 @@ pub fn worth(cx: &mut Shared) -> Result<Worth, String> {
         .map_err(|error| format!("Could not read the value price: {error}"))?;
     let label = format!("Assets at {}", rule_label(rule));
     let now = (cx.clock)();
-    let shown = BTreeSet::from([Part::Assets]);
-    let left_out = BTreeSet::new();
+    // The records of one moment carry each character's latest one before it.
+    let latest = cx
+        .store
+        .records(now, now)
+        .map_err(|error| format!("Could not read net worth: {error}"))?
+        .iter()
+        .map(|record| record.at)
+        .max();
     let mut newest = None;
-    for from in [one_day_back(now), thirty_days_back(now), i64::MIN] {
+    if let Some(from) = latest {
         let mut loaded = net_worth_load::load(
             &mut cx.store,
             cx.sde.as_ref(),
             from,
             now,
-            &shown,
+            &BTreeSet::from([Part::Assets]),
             false,
-            &left_out,
+            &BTreeSet::new(),
         )?;
         if let Some(error) = loaded.error {
             return Err(error);
         }
-        if let Some(point) = loaded.points.pop() {
-            newest = Some(point);
-            break;
-        }
+        newest = loaded.points.pop();
     }
     let mut by_character = BTreeMap::new();
     if let Some(point) = newest {
@@ -188,14 +194,6 @@ pub fn worth(cx: &mut Shared) -> Result<Worth, String> {
         by_character,
         label,
     })
-}
-
-fn one_day_back(now: i64) -> i64 {
-    now.checked_sub(ONE_DAY).unwrap_or(i64::MIN)
-}
-
-fn thirty_days_back(now: i64) -> i64 {
-    now.checked_sub(THIRTY_DAYS).unwrap_or(i64::MIN)
 }
 
 /// The saved price rule in the short words the setup card uses.
@@ -442,6 +440,7 @@ mod tests {
         assert_eq!(history.characters.len(), 2);
         let first = &history.characters[0];
         assert_eq!(first.id, CHARACTER_A);
+        assert_eq!(first.fetched_at, Some(NOW));
         assert_eq!(first.name, "Kessa Dorn");
         assert_eq!(
             first.journal,
@@ -451,6 +450,7 @@ mod tests {
         assert_eq!(first.placements, vec![placement(55, 60_003_760, NOW - 30)]);
         let second = &history.characters[1];
         assert_eq!(second.id, CHARACTER_B);
+        assert_eq!(second.fetched_at, None, "an import is not a fetch");
         assert_eq!(
             second.journal,
             vec![journal(10, NOW - 40, "insurance", None)]
@@ -472,6 +472,7 @@ mod tests {
                         journal(2, NOW, "brokers_fee", Some(7002)),
                         journal(3, NOW, "transaction_tax", None),
                     ],
+                    fetched_at: None,
                     transactions: vec![transaction(1, NOW, 5001), transaction(2, NOW, 5001)],
                     placements: Vec::new(),
                 },
@@ -479,6 +480,7 @@ mod tests {
                     id: CHARACTER_B,
                     name: "Tamo Rhul".to_owned(),
                     journal: vec![journal(4, NOW, "transaction_tax", Some(7003))],
+                    fetched_at: None,
                     transactions: vec![transaction(3, NOW, 5002)],
                     placements: Vec::new(),
                 },

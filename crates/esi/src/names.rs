@@ -20,6 +20,8 @@ const GROUP: &str = "universe/names";
 const MAX_BATCH: usize = 1_000;
 /// A kept id without a name is asked again after this many seconds.
 const UNNAMED_AGE: i64 = 2_592_000;
+/// How many HTTP requests one call may make, so a call does not hold the worker for long.
+const REQUESTS_PER_CALL: usize = 20;
 
 /// One party's last check: the name EVE gave, or `None` when EVE knows no such id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,24 +33,31 @@ pub struct PartyName {
 /// The kept names, by id. `None` when EVE knows no such id.
 pub type PartyNames = BTreeMap<i64, PartyName>;
 
-/// What one naming run did: how many ids were asked, and why asking stopped early.
+/// What one naming run did: how many ids were asked, whether anything was learned, whether due
+/// ids are left for another call, and why asking stopped early.
 #[derive(Debug)]
 pub struct NameReport {
     pub asked: usize,
+    pub learned: bool,
+    pub due_left: bool,
     pub failed: Option<EsiError>,
 }
 
-/// Asks EVE for the ids that are due, in batches of at most 1,000, and saves `dir/names.json` when an entry changed.
-/// A failure stops asking; what was learned so far is still saved and the error is in the report.
+/// Asks EVE for the ids that are due, in batches of at most 1,000 and at most 20 requests, and
+/// saves `dir/names.json` when an entry changed. A failure stops asking; what was learned so far
+/// is still saved and the error is in the report. A save failure is in the report too, and the
+/// learned names are kept in `names`.
 pub fn name_parties(
     dir: &Path,
     names: &mut PartyNames,
     ids: &BTreeSet<i64>,
     http: &dyn Http,
     now: i64,
-) -> Result<NameReport, EsiError> {
+) -> NameReport {
     let mut report = NameReport {
         asked: 0,
+        learned: false,
+        due_left: false,
         failed: None,
     };
     let due: Vec<i64> = ids
@@ -58,28 +67,47 @@ pub fn name_parties(
         .filter(|&id| is_due(names.get(&id), now))
         .collect();
     if due.is_empty() {
-        return Ok(report);
+        return report;
     }
     let mut layer = match Layer::open(dir, http) {
         Ok(layer) => layer,
         Err(error) => {
             report.failed = Some(error);
-            return Ok(report);
+            report.due_left = true;
+            return report;
         }
     };
-    let mut learned = false;
+    let mut budget = REQUESTS_PER_CALL;
     for batch in due.chunks(MAX_BATCH) {
-        // Each due id is counted once, so this stays at most the size of `due`.
-        report.asked = report.asked.saturating_add(batch.len());
-        if let Err(error) = ask(&mut layer, names, batch, now, &mut learned) {
-            report.failed = Some(error);
+        if budget == 0 {
             break;
         }
+        // Each due id is counted once, so this stays at most the size of `due`.
+        report.asked = report.asked.saturating_add(batch.len());
+        match ask(
+            &mut layer,
+            names,
+            batch,
+            now,
+            &mut report.learned,
+            &mut budget,
+        ) {
+            Ok(AskEnd::Done) => {}
+            Ok(AskEnd::Limit) => break,
+            Err(error) => {
+                report.failed = Some(error);
+                break;
+            }
+        }
     }
-    if learned {
-        save(dir, names)?;
+    if report.learned
+        && let Err(error) = save(dir, names)
+        && report.failed.is_none()
+    {
+        report.failed = Some(error);
     }
-    Ok(report)
+    report.due_left = due.iter().any(|&id| is_due(names.get(&id), now));
+    report
 }
 
 /// Whether a party is asked at `now`. A named party is never asked again; an unnamed one after 30 days.
@@ -93,17 +121,30 @@ fn is_due(entry: Option<&PartyName>, now: i64) -> bool {
     i128::from(now) - i128::from(entry.checked_at) > i128::from(UNNAMED_AGE)
 }
 
-/// Asks one batch, halving on 404 until the unknown ids stand alone. Returns `Err` when asking must stop.
+/// Whether one batch finished or ran out of requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AskEnd {
+    Done,
+    Limit,
+}
+
+/// Asks one batch, halving on 404 until the unknown ids stand alone. Returns `Err` when asking must
+/// stop, and `Limit` when the request budget ran out before the batch was finished.
 fn ask(
     layer: &mut Layer<'_>,
     names: &mut PartyNames,
     ids: &[i64],
     now: i64,
     learned: &mut bool,
-) -> Result<(), EsiError> {
+    budget: &mut usize,
+) -> Result<AskEnd, EsiError> {
     if ids.is_empty() {
-        return Ok(());
+        return Ok(AskEnd::Done);
     }
+    if *budget == 0 {
+        return Ok(AskEnd::Limit);
+    }
+    *budget -= 1;
     match layer.post_json(now, NAMES_PATH, None, GROUP, &json!(ids)) {
         Ok(answer) => {
             let found = parse(&answer.body)?;
@@ -117,7 +158,7 @@ fn ask(
                 );
             }
             *learned = true;
-            Ok(())
+            Ok(AskEnd::Done)
         }
         Err(EsiError::NotFound { .. }) => {
             if let [id] = ids {
@@ -129,11 +170,13 @@ fn ask(
                     },
                 );
                 *learned = true;
-                return Ok(());
+                return Ok(AskEnd::Done);
             }
             let (left, right) = ids.split_at(ids.len() / 2);
-            ask(layer, names, left, now, learned)?;
-            ask(layer, names, right, now, learned)
+            if ask(layer, names, left, now, learned, budget)? == AskEnd::Limit {
+                return Ok(AskEnd::Limit);
+            }
+            ask(layer, names, right, now, learned, budget)
         }
         Err(error) => Err(error),
     }
@@ -297,7 +340,7 @@ mod tests {
         )]);
         let ids = BTreeSet::from([1_000_001, 90_000_001]);
         let mut names = PartyNames::new();
-        let report = name_parties(dir.path(), &mut names, &ids, &http, NOW).expect("run");
+        let report = name_parties(dir.path(), &mut names, &ids, &http, NOW);
         assert_eq!(report.asked, 2);
         assert!(report.failed.is_none());
         assert_eq!(http.bodies(), vec![vec![1_000_001, 90_000_001]]);
@@ -319,7 +362,7 @@ mod tests {
         assert_eq!(saved, names);
 
         let mut again = saved;
-        let report = name_parties(dir.path(), &mut again, &ids, &http, NOW + 1).expect("run");
+        let report = name_parties(dir.path(), &mut again, &ids, &http, NOW + 1);
         assert_eq!(report.asked, 0);
         assert!(report.failed.is_none());
         assert_eq!(http.bodies().len(), 1);
@@ -335,7 +378,7 @@ mod tests {
         ]);
         let ids: BTreeSet<i64> = (1..=1_001).collect();
         let mut names = PartyNames::new();
-        let report = name_parties(dir.path(), &mut names, &ids, &http, NOW).expect("run");
+        let report = name_parties(dir.path(), &mut names, &ids, &http, NOW);
         assert_eq!(report.asked, 1_001);
         assert!(report.failed.is_none());
         let bodies = http.bodies();
@@ -359,7 +402,7 @@ mod tests {
         ]);
         let ids = BTreeSet::from([1, 2, 3, 4]);
         let mut names = PartyNames::new();
-        let report = name_parties(dir.path(), &mut names, &ids, &http, NOW).expect("run");
+        let report = name_parties(dir.path(), &mut names, &ids, &http, NOW);
         assert_eq!(report.asked, 4);
         assert!(report.failed.is_none());
         assert_eq!(
@@ -383,7 +426,7 @@ mod tests {
         ]);
         let ids: BTreeSet<i64> = (1..=1_001).collect();
         let mut names = PartyNames::new();
-        let report = name_parties(dir.path(), &mut names, &ids, &http, NOW).expect("run");
+        let report = name_parties(dir.path(), &mut names, &ids, &http, NOW);
         assert_eq!(report.asked, 1_001);
         assert!(matches!(
             report.failed,
@@ -411,7 +454,7 @@ mod tests {
         )]);
         let ids = BTreeSet::from([0, -5, 1_000_000_000_000, 42, max]);
         let mut names = PartyNames::new();
-        let report = name_parties(dir.path(), &mut names, &ids, &http, NOW).expect("run");
+        let report = name_parties(dir.path(), &mut names, &ids, &http, NOW);
         assert_eq!(report.asked, 2);
         assert!(report.failed.is_none());
         assert_eq!(http.bodies(), vec![vec![42, max]]);
@@ -432,21 +475,19 @@ mod tests {
         ]);
         let ids = BTreeSet::from([7]);
         let mut names = PartyNames::new();
-        let report = name_parties(dir.path(), &mut names, &ids, &http, NOW).expect("run");
+        let report = name_parties(dir.path(), &mut names, &ids, &http, NOW);
         assert_eq!(report.asked, 1);
         assert_eq!(names[&7].name, None);
         assert_eq!(names[&7].checked_at, NOW);
 
-        let earlier =
-            name_parties(dir.path(), &mut names, &ids, &http, NOW + 2_592_000 - 1).expect("run");
+        let earlier = name_parties(dir.path(), &mut names, &ids, &http, NOW + 2_592_000 - 1);
         assert_eq!(earlier.asked, 0);
-        let at_thirty_days =
-            name_parties(dir.path(), &mut names, &ids, &http, NOW + 2_592_000).expect("run");
+        let at_thirty_days = name_parties(dir.path(), &mut names, &ids, &http, NOW + 2_592_000);
         assert_eq!(at_thirty_days.asked, 0);
         assert_eq!(http.bodies().len(), 1);
 
         let later = NOW + 2_592_000 + 1;
-        let report = name_parties(dir.path(), &mut names, &ids, &http, later).expect("run");
+        let report = name_parties(dir.path(), &mut names, &ids, &http, later);
         assert_eq!(report.asked, 1);
         assert!(report.failed.is_none());
         assert_eq!(names[&7].name.as_deref(), Some("Seven"));
@@ -466,7 +507,7 @@ mod tests {
             let http = Fake::new(vec![reply(200, &[], body)]);
             let ids = BTreeSet::from([1, 2]);
             let mut names = PartyNames::new();
-            let report = name_parties(dir.path(), &mut names, &ids, &http, NOW).expect("run");
+            let report = name_parties(dir.path(), &mut names, &ids, &http, NOW);
             assert_eq!(report.asked, 2);
             assert!(matches!(
                 report.failed,
@@ -499,14 +540,93 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_cannot_be_saved_is_an_error() {
+    fn a_file_that_cannot_be_saved_reports_the_error_and_returns_the_names_learned() {
         let dir = tempfile::tempdir().expect("dir");
         fs::create_dir(dir.path().join("names.json.tmp")).expect("obstacle");
         let http = Fake::new(vec![reply(200, &[], &names_body(&[(5, "Five")]))]);
         let ids = BTreeSet::from([5]);
         let mut names = PartyNames::new();
-        let result = name_parties(dir.path(), &mut names, &ids, &http, NOW);
-        assert!(matches!(result, Err(EsiError::Io { .. })));
+        let report = name_parties(dir.path(), &mut names, &ids, &http, NOW);
+        assert!(matches!(report.failed, Some(EsiError::Io { .. })));
+        assert!(report.learned);
         assert_eq!(names[&5].name.as_deref(), Some("Five"));
+    }
+
+    /// Answers names for every id except the ones in `unknown`, where any batch that holds one is
+    /// 404 and a single id is 404.
+    struct UnknownHttp {
+        unknown: BTreeSet<i64>,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    impl Http for UnknownHttp {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            *locked(&self.calls) += 1;
+            let Some(body) = request.body.as_deref() else {
+                return Err(EsiError::Network("no body".to_owned()));
+            };
+            let ids: Vec<i64> = match serde_json::from_slice(body) {
+                Ok(ids) => ids,
+                Err(error) => return Err(EsiError::Network(error.to_string())),
+            };
+            if ids.iter().any(|id| self.unknown.contains(id)) {
+                return Ok(reply(404, &[], ""));
+            }
+            let rows: Vec<(i64, String)> =
+                ids.iter().map(|id| (*id, format!("Pilot {id}"))).collect();
+            let rows: Vec<Value> = rows
+                .iter()
+                .map(|(id, name)| json!({"category": "character", "id": id, "name": name}))
+                .collect();
+            Ok(reply(200, &[], &Value::Array(rows).to_string()))
+        }
+    }
+
+    #[test]
+    fn a_hundred_unknown_ids_among_three_thousand_are_named_in_limited_calls() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ids: BTreeSet<i64> = (1..=3_000).collect();
+        let unknown: BTreeSet<i64> = ids.iter().copied().filter(|id| id % 30 == 0).collect();
+        assert_eq!(unknown.len(), 100);
+        let calls = Arc::new(Mutex::new(0));
+        let http = UnknownHttp {
+            unknown: unknown.clone(),
+            calls: Arc::clone(&calls),
+        };
+        let mut names = PartyNames::new();
+        let report = name_parties(dir.path(), &mut names, &ids, &http, NOW);
+        assert_eq!(*locked(&calls), REQUESTS_PER_CALL);
+        assert!(report.learned);
+        assert!(report.due_left);
+        assert!(report.failed.is_none());
+        assert!(names.len() < ids.len());
+        let mut calls_so_far = REQUESTS_PER_CALL;
+        let mut report = report;
+        for _ in 0..200 {
+            if !report.due_left {
+                break;
+            }
+            assert!(report.learned, "each call makes progress");
+            let before = *locked(&calls);
+            report = name_parties(dir.path(), &mut names, &ids, &http, NOW);
+            let made = *locked(&calls) - before;
+            assert!(made <= REQUESTS_PER_CALL, "{made} requests in one call");
+            calls_so_far += made;
+        }
+        assert!(!report.due_left);
+        assert!(report.failed.is_none());
+        assert_eq!(names.len(), ids.len());
+        assert_eq!(calls_so_far, *locked(&calls));
+        assert_eq!(load_names(dir.path()).expect("load"), names);
+        for id in &ids {
+            if unknown.contains(id) {
+                assert_eq!(names[id].name, None);
+            } else {
+                assert_eq!(
+                    names[id].name.as_deref(),
+                    Some(format!("Pilot {id}").as_str())
+                );
+            }
+        }
     }
 }

@@ -167,8 +167,7 @@ enum Msg {
     JeveListed(jeve::Listing),
     JeveRead(Result<Option<JeveData>, String>),
     JeveImported {
-        file: std::path::PathBuf,
-        ok: bool,
+        imported: Option<jeve::ImportedFile>,
         notice: Notice,
     },
 }
@@ -338,7 +337,7 @@ pub fn import_jeve_wallet(cx: &mut Shared, ctx: &Context) {
     jeve::import_wallet_now(&mut inner, cx, ctx);
 }
 
-/// How many jEve wallet imports finished well this run.
+/// How many jEve wallet imports finished this run.
 pub fn wallet_imports(ctx: &Context) -> u64 {
     let held = handle(ctx);
     let inner = lock(&held.0);
@@ -624,14 +623,14 @@ fn apply(inner: &mut Inner, cx: &mut Shared, ctx: &Context, msg: Msg) {
                 "Could not read jEve's data file: {error}"
             ))),
         },
-        Msg::JeveImported { file, ok, notice } => {
+        Msg::JeveImported { imported, notice } => {
             cx.notices.push(notice);
-            if ok {
-                // The count rises by one per finished import, far from the top of u64.
-                inner.jeve.wallet_imports = inner.jeve.wallet_imports.saturating_add(1);
-                let path = file.display().to_string();
-                inner.jeve.wallet_imported = Some(path.clone());
-                if let Err(error) = cx.store.set_setting(jeve::WALLET_IMPORTED, &path) {
+            // The count rises by one per finished import, far from the top of u64.
+            inner.jeve.wallet_imports = inner.jeve.wallet_imports.saturating_add(1);
+            if let Some(imported) = imported {
+                let text = imported.to_text();
+                inner.jeve.wallet_imported = Some(imported);
+                if let Err(error) = cx.store.set_setting(jeve::WALLET_IMPORTED, &text) {
                     cx.notices.push(Notice::error(format!(
                         "Could not save the settings: {error}"
                     )));

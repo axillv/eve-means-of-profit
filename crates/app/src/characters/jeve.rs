@@ -1,8 +1,10 @@
 //! The jEve data panel: which characters jEve's file holds and whether the app uses them.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::UNIX_EPOCH;
 
 use egui::{ComboBox, Context, Id, RichText, Ui};
 use mop_core::format::group_thousands;
@@ -23,6 +25,43 @@ const SETTING: &str = "jeve.profile";
 /// The setting that keeps the jEve file whose wallet history was imported last.
 pub(super) const WALLET_IMPORTED: &str = "jeve.wallet_imported";
 
+/// The size and modified time of a jEve file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified: u128,
+}
+
+/// The jEve file whose wallet history was imported last, with its size and modified time then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ImportedFile {
+    stamp: FileStamp,
+    path: String,
+}
+
+impl ImportedFile {
+    /// Reads `size modified path`, with the path last since it can hold any character.
+    fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.splitn(3, ' ');
+        let Ok(size) = parts.next()?.parse::<u64>() else {
+            return None;
+        };
+        let Ok(modified) = parts.next()?.parse::<u128>() else {
+            return None;
+        };
+        let path = parts.next()?;
+        Some(Self {
+            stamp: FileStamp { size, modified },
+            path: path.to_owned(),
+        })
+    }
+
+    /// The setting text: size, modified time and the path last.
+    pub(super) fn to_text(&self) -> String {
+        format!("{} {} {}", self.stamp.size, self.stamp.modified, self.path)
+    }
+}
+
 /// What the worker found in jEve's folder.
 #[derive(Debug, Clone)]
 pub(super) struct Listing {
@@ -34,6 +73,8 @@ pub(super) struct Listing {
     chosen: Option<String>,
     /// Its file.
     file: Option<PathBuf>,
+    /// The file's size and modified time, read once when the folder is listed.
+    stamp: Option<FileStamp>,
 }
 
 #[derive(Debug, Default)]
@@ -43,10 +84,12 @@ pub(super) struct State {
     /// Set while the wallet import runs on the worker.
     importing: Arc<AtomicBool>,
     /// The jEve file whose wallet history was imported last, read once from the settings.
-    pub(super) wallet_imported: Option<String>,
-    /// Whether the saved imported path was read.
+    pub(super) wallet_imported: Option<ImportedFile>,
+    /// Whether the saved imported file was read.
     wallet_read: bool,
-    /// How many jEve wallet imports finished well this run.
+    /// The frame the Wallet page was last drawn, to list the folder again when it reopens.
+    wallet_frame: Option<u64>,
+    /// How many jEve wallet imports finished this run.
     pub(super) wallet_imports: u64,
 }
 
@@ -56,35 +99,54 @@ impl State {
     }
 }
 
-/// The state of jEve's wallet history for the Wallet page; starts the folder listing once by itself.
+/// The state of jEve's wallet history for the Wallet page; starts the folder listing once by itself
+/// and lists the folder again each time the page is opened after another page.
 pub(super) fn wallet_state(inner: &mut Inner, cx: &mut Shared, ctx: &Context) -> JeveWallet {
     if !inner.jeve.wallet_read {
         inner.jeve.wallet_read = true;
         match cx.store.setting(WALLET_IMPORTED) {
-            Ok(path) => inner.jeve.wallet_imported = path,
+            Ok(text) => inner.jeve.wallet_imported = text.as_deref().and_then(ImportedFile::parse),
             Err(error) => cx.notices.push(Notice::error(format!(
                 "Could not read the settings: {error}"
             ))),
         }
     }
+    let frame = ctx.cumulative_frame_nr();
+    let reopened = inner
+        .jeve
+        .wallet_frame
+        .is_some_and(|last| frame > last.saturating_add(1));
+    inner.jeve.wallet_frame = Some(frame);
     if !inner.jeve.asked {
         inner.jeve.asked = true;
         let choice = saved_choice(cx);
         start(inner, cx, ctx, choice, Read::UnlessDefault);
+    } else if reopened {
+        let choice = inner
+            .jeve
+            .listing
+            .as_ref()
+            .and_then(|listing| listing.chosen.clone())
+            .or_else(|| saved_choice(cx));
+        start(inner, cx, ctx, choice, Read::Never);
     }
     if inner.jeve.importing.load(Ordering::Relaxed) {
         return JeveWallet::Importing;
     }
-    let Some(file) = inner
-        .jeve
-        .listing
-        .as_ref()
-        .and_then(|listing| listing.file.as_ref())
-    else {
+    let Some(listing) = inner.jeve.listing.as_ref() else {
         return JeveWallet::None;
     };
-    let path = file.display().to_string();
-    if inner.jeve.wallet_imported.as_deref() == Some(path.as_str()) {
+    let Some(file) = listing.file.as_ref() else {
+        return JeveWallet::None;
+    };
+    let imported = inner.jeve.wallet_imported.as_ref();
+    let unchanged = match (imported, listing.stamp.as_ref()) {
+        (Some(imported), Some(stamp)) => {
+            imported.path == file.display().to_string() && imported.stamp == *stamp
+        }
+        (Some(_), None) | (None, _) => false,
+    };
+    if unchanged {
         JeveWallet::None
     } else {
         JeveWallet::Ready
@@ -96,13 +158,10 @@ pub(super) fn import_wallet_now(inner: &mut Inner, cx: &mut Shared, ctx: &Contex
     if inner.jeve.importing.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(file) = inner
-        .jeve
-        .listing
-        .as_ref()
-        .and_then(|listing| listing.file.clone())
+    if let Some(listing) = inner.jeve.listing.as_ref()
+        && let Some(file) = listing.file.clone()
     {
-        start_import(inner, cx, ctx, file);
+        start_import(inner, cx, ctx, file, listing.stamp.clone());
     }
 }
 
@@ -113,6 +172,8 @@ enum Read {
     Always,
     /// Only when the pick is not the profile the app read at start.
     UnlessDefault,
+    /// Never: only list the folder.
+    Never,
 }
 
 fn saved_choice(cx: &mut Shared) -> Option<String> {
@@ -173,6 +234,7 @@ fn look(
             names: Vec::new(),
             chosen: None,
             file: None,
+            stamp: None,
         };
         return (listing, (read == Read::Always).then_some(Ok(None)));
     };
@@ -184,6 +246,7 @@ fn look(
                 names: Vec::new(),
                 chosen: None,
                 file: None,
+                stamp: None,
             };
             return (listing, Some(Err(error.to_string())));
         }
@@ -200,12 +263,14 @@ fn look(
             .collect(),
         chosen: picked.map(|profile| profile.name.clone()),
         file: picked.map(|profile| profile.path.clone()),
+        stamp: picked.and_then(|profile| file_stamp(&profile.path)),
     };
     let wanted = match read {
         Read::Always => true,
         Read::UnlessDefault => picked.is_some_and(|profile| {
             profile.path.file_name().and_then(|name| name.to_str()) != Some(JEVE_PROFILE)
         }),
+        Read::Never => false,
     };
     if !wanted {
         return (listing, None);
@@ -215,6 +280,24 @@ fn look(
         None => Ok(None),
     };
     (listing, Some(result))
+}
+
+/// The size and modified time of `path`, when the file's metadata can be read.
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let Ok(metadata) = fs::metadata(path) else {
+        return None;
+    };
+    let modified = match metadata.modified() {
+        Ok(modified) => match modified.duration_since(UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos(),
+            Err(_) => return None,
+        },
+        Err(_) => return None,
+    };
+    Some(FileStamp {
+        size: metadata.len(),
+        modified,
+    })
 }
 
 fn read_file(path: &Path) -> Result<Option<mop_jeve::JeveData>, String> {
@@ -231,10 +314,17 @@ struct Imported {
     lines: i64,
     trades: i64,
     kept: i64,
+    had_rows: bool,
 }
 
 /// Imports jEve's wallet history in the background, then says what it did.
-fn start_import(inner: &mut Inner, cx: &mut Shared, ctx: &Context, file: PathBuf) {
+fn start_import(
+    inner: &mut Inner,
+    cx: &mut Shared,
+    ctx: &Context,
+    file: PathBuf,
+    stamp: Option<FileStamp>,
+) {
     let user_db = cx.data_dir.join(crate::USER_DB);
     let now = (cx.clock)();
     let running = Arc::clone(&inner.jeve.importing);
@@ -242,23 +332,31 @@ fn start_import(inner: &mut Inner, cx: &mut Shared, ctx: &Context, file: PathBuf
     let tx = inner.tx.clone();
     let ctx = ctx.clone();
     queue(inner, cx, move || {
-        let (ok, notice) = match import_wallet(&file, &user_db, now) {
-            Ok(imported) => (
-                true,
-                Notice::info(format!(
+        let (imported, notice) = match import_wallet(&file, &user_db, now) {
+            Ok(imported) => {
+                let notice = Notice::info(format!(
                     "Imported jEve's wallet history: {} journal lines and {} transactions added, {} already in the app.",
                     group_thousands(imported.lines),
                     group_thousands(imported.trades),
                     group_thousands(imported.kept),
-                )),
-            ),
+                ));
+                let mark = if imported.had_rows {
+                    stamp.map(|stamp| ImportedFile {
+                        stamp,
+                        path: file.display().to_string(),
+                    })
+                } else {
+                    None
+                };
+                (mark, notice)
+            }
             Err(error) => (
-                false,
+                None,
                 Notice::error(format!("Could not import jEve's wallet history: {error}")),
             ),
         };
         running.store(false, Ordering::Relaxed);
-        send(&tx, &ctx, Msg::JeveImported { file, ok, notice });
+        send(&tx, &ctx, Msg::JeveImported { imported, notice });
     });
 }
 
@@ -307,6 +405,7 @@ fn import_wallet(file: &Path, user_db: &Path, now: i64) -> Result<Imported, Stri
         lines: count(added_lines)?,
         trades: count(added_trades)?,
         kept: count(kept)?,
+        had_rows: read > 0,
     })
 }
 
@@ -368,7 +467,7 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Shared, inner: &mut Inner, ctx: &Contex
         read_again(inner, cx, ctx);
     }
     if import && let Some(file) = listing.file.clone() {
-        start_import(inner, cx, ctx, file);
+        start_import(inner, cx, ctx, file, listing.stamp.clone());
     }
     if cx.session.jeve().is_none() {
         let text = match &listing.folder {

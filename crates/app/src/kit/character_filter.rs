@@ -5,8 +5,8 @@
 use std::collections::BTreeSet;
 
 use egui::{
-    Area, Color32, CornerRadius, Frame, Key, Order, Pos2, Rect, RichText, ScrollArea, Sense, Shape,
-    Stroke, StrokeKind, TextWrapMode, Ui, WidgetInfo, WidgetText, WidgetType, pos2, vec2,
+    Area, Color32, CornerRadius, Frame, Id, Key, Order, Pos2, Rect, RichText, ScrollArea, Sense,
+    Shape, Stroke, StrokeKind, TextWrapMode, Ui, WidgetInfo, WidgetText, WidgetType, pos2, vec2,
 };
 
 use crate::kit::controls::{ChipState, chip};
@@ -24,6 +24,8 @@ const ALL_TEXT: &str = "all";
 const NONE_TEXT: &str = "none";
 /// The egui data key, under the chip's id, that says whether the popover is open.
 const OPEN: &str = "character-filter-open";
+/// The egui data key, under the chip's id, of the frame the popover was last drawn.
+const SEEN: &str = "character-filter-seen";
 /// The egui data key, under the chip's id, of the popover's last drawn rectangle.
 const RECT: &str = "character-filter-rect";
 /// The popover's id suffix.
@@ -145,20 +147,32 @@ pub struct Entry<'a> {
 }
 
 /// Draws the chip and, while open, its list. Returns the new pick when the player changed it.
-/// The list stays open so several can be ticked.
+/// The list stays open so several can be ticked, and closes when it was not drawn in the frame
+/// before. `salt` keeps two filters from sharing their open state.
 pub fn character_filter(
     ui: &mut Ui,
     style: &Style,
+    salt: impl std::hash::Hash,
     pick: &Pick,
     entries: &[Entry<'_>],
     all_value: Option<&str>,
 ) -> Option<Pick> {
-    let id = ui.next_auto_id();
+    let frame = ui.ctx().cumulative_frame_nr();
+    let id = filter_id(ui, salt);
     let listed: Vec<u64> = entries.iter().map(|entry| entry.id).collect();
     let value = chip_value(pick, &listed);
     let mut open = ui
         .data(|data| data.get_temp::<bool>(id.with(OPEN)))
         .unwrap_or(false);
+    if open {
+        let seen = ui
+            .data(|data| data.get_temp::<u64>(id.with(SEEN)))
+            .unwrap_or(frame);
+        if frame > seen.saturating_add(1) {
+            open = false;
+            ui.data_mut(|data| data.insert_temp(id.with(OPEN), false));
+        }
+    }
     let state = if open {
         ChipState::Open
     } else {
@@ -172,6 +186,7 @@ pub fn character_filter(
     if !open {
         return None;
     }
+    ui.data_mut(|data| data.insert_temp(id.with(SEEN), frame));
     let popup = ui
         .data(|data| data.get_temp::<Rect>(id.with(RECT)))
         .unwrap_or(Rect::NOTHING);
@@ -197,6 +212,15 @@ pub fn character_filter(
         });
     ui.data_mut(|data| data.insert_temp(id.with(RECT), shown.response.rect));
     shown.inner
+}
+
+/// The persistent id of the filter with `salt`.
+fn filter_id(ui: &Ui, salt: impl std::hash::Hash) -> Id {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::Hasher as _;
+    let mut hasher = DefaultHasher::new();
+    salt.hash(&mut hasher);
+    ui.make_persistent_id(("character-filter", hasher.finish()))
 }
 
 /// `All` when every listed character is counted, else the counted over the listed count.
@@ -386,6 +410,8 @@ mod tests {
 
     use super::*;
 
+    const SALT: &str = "test";
+
     fn ids(values: &[u64]) -> BTreeSet<u64> {
         values.iter().copied().collect()
     }
@@ -431,9 +457,9 @@ mod tests {
             if top > 0.0 {
                 ui.add_space(top);
             }
-            let id = ui.next_auto_id();
+            let id = filter_id(ui, SALT);
             let current = state_out.borrow().clone();
-            if let Some(new) = character_filter(ui, &style, &current, &entries, all_value) {
+            if let Some(new) = character_filter(ui, &style, SALT, &current, &entries, all_value) {
                 events_out.borrow_mut().push(new.clone());
                 *state_out.borrow_mut() = new;
             }
@@ -902,5 +928,73 @@ mod tests {
         let texts = drawn_texts(&view.harness);
         let times = texts.iter().filter(|text| text.as_str() == LONG).count();
         assert!(times >= 2, "the full name is shown on hover, saw {texts:?}");
+    }
+
+    #[test]
+    fn a_list_closes_when_the_filter_is_not_drawn_for_a_frame() {
+        let style = Style::eve_dense();
+        let drawn = Rc::new(Cell::new(true));
+        let drawn_out = Rc::clone(&drawn);
+        let mut harness = Harness::builder()
+            .with_size(vec2(400.0, 400.0))
+            .build_ui(move |ui| {
+                style.apply(ui.ctx());
+                if drawn_out.get() {
+                    drop(character_filter(
+                        ui,
+                        &style,
+                        SALT,
+                        &Pick::All,
+                        &two_entries(),
+                        Some("1.2B"),
+                    ));
+                }
+            });
+        harness.run_steps(2);
+        harness.get_by_label("Characters All").click();
+        harness.run_steps(2);
+        assert!(harness.query_by_label("All characters").is_some());
+
+        drawn.set(false);
+        harness.run_steps(2);
+        drawn.set(true);
+        harness.run_steps(2);
+
+        assert!(harness.query_by_label("All characters").is_none());
+    }
+
+    #[test]
+    fn two_filters_with_different_salts_have_separate_open_state() {
+        let style = Style::eve_dense();
+        let mut harness = Harness::builder()
+            .with_size(vec2(400.0, 400.0))
+            .build_ui(move |ui| {
+                style.apply(ui.ctx());
+                drop(character_filter(
+                    ui,
+                    &style,
+                    "first",
+                    &Pick::All,
+                    &two_entries(),
+                    Some("1.2B"),
+                ));
+                drop(character_filter(
+                    ui,
+                    &style,
+                    "second",
+                    &Pick::All,
+                    &two_entries(),
+                    Some("1.2B"),
+                ));
+            });
+        harness.run_steps(2);
+        harness
+            .query_all_by_label("Characters All")
+            .next()
+            .expect("a filter")
+            .click();
+        harness.run_steps(2);
+        assert_eq!(harness.query_all_by_label("Characters All").count(), 2);
+        assert_eq!(harness.query_all_by_label("All characters").count(), 1);
     }
 }

@@ -39,6 +39,8 @@ const CHARACTERS_SETTING: &str = "wallet.characters";
 const PERIOD_SETTING: &str = "wallet.period";
 /// The line shown when the history read failed.
 const LOAD_ERROR: &str = "Wallet history failed to load.";
+/// The hover on the Purchases row of the ledger and its entries.
+const PURCHASES_HOVER: &str = "Filled buy orders have no journal line";
 /// Seconds in one day.
 const ONE_DAY: i64 = 86_400;
 /// The width of the chosen row's amber bar in a one-of popup.
@@ -98,6 +100,8 @@ struct Menus {
     kind: bool,
     period_rect: Option<Rect>,
     kind_rect: Option<Rect>,
+    /// The frame the page was last drawn, so a list closes when the page was left.
+    frame: Option<u64>,
 }
 
 /// The characters, revisions and import count the held history was read for.
@@ -160,8 +164,17 @@ struct Actions {
     import: bool,
 }
 
+/// What one party-names ask gave the page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PartyAnswer {
+    names: BTreeMap<i64, String>,
+    due_left: bool,
+    learned: bool,
+    failed: bool,
+}
+
 /// A party-names job and the history revision it was started for.
-type PartyJob = (u64, Receiver<Result<BTreeMap<i64, String>, String>>);
+type PartyJob = (u64, Receiver<Result<PartyAnswer, String>>);
 
 /// Everything the Wallet page holds between frames.
 pub struct WalletPage {
@@ -196,6 +209,9 @@ pub struct WalletPage {
     line_rows: Vec<Row>,
     model_key: Option<ModelKey>,
     builds: u64,
+    summary_reads: u64,
+    history_reads: u64,
+    party_reads: u64,
 }
 
 impl Default for WalletPage {
@@ -231,6 +247,9 @@ impl Default for WalletPage {
             line_rows: Vec::new(),
             model_key: None,
             builds: 0,
+            summary_reads: 0,
+            history_reads: 0,
+            party_reads: 0,
         }
     }
 }
@@ -282,12 +301,21 @@ fn read_settings(cx: &mut Shared, page: &mut WalletPage) {
     }
 }
 
-fn save_setting(cx: &mut Shared, key: &str, value: &str) {
+fn save_setting(cx: &mut Shared, page: &mut WalletPage, key: &str, value: &str) {
     if let Err(error) = cx.store.set_setting(key, value) {
         cx.notices.push(Notice::error(format!(
             "Could not save the settings: {error}"
         )));
     }
+    // The page's own save is not a change it needs to read the worth or hubs again for.
+    let revision = cx.store.revision();
+    if let Some(key) = &mut page.summary_key {
+        key.store = revision;
+    }
+    if let Some(key) = &mut page.totals_key {
+        key.summary.store = revision;
+    }
+    page.hub_revision = Some(revision);
 }
 
 fn read_key(cx: &Shared, listed: &[Listed], imports: u64) -> ReadKey {
@@ -319,6 +347,8 @@ fn start_history_read(
         repaint.request_repaint();
     });
     page.read_key = Some(key);
+    // The count rises by one per started history read, far from the top of u64.
+    page.history_reads = page.history_reads.saturating_add(1);
     if cx.worker.run(job) {
         page.history_rx = Some(rx);
     } else {
@@ -345,7 +375,6 @@ fn drain_history(page: &mut WalletPage, cx: &mut Shared) {
             // The count rises by one per arrived history, far from the top of u64.
             page.history_seq = page.history_seq.saturating_add(1);
             page.error_line = false;
-            page.parties.clear();
             page.parties_asked = None;
             look_up_names(cx, page);
         }
@@ -397,12 +426,26 @@ fn drain_parties(page: &mut WalletPage) {
         None => return,
     };
     page.parties_rx = None;
-    if let Some((seq, Ok(names))) = received
-        && seq == page.history_seq
-    {
-        page.parties = names;
+    let Some((seq, result)) = received else {
+        return;
+    };
+    let Ok(answer) = result else {
+        // A failure waits for the next history.
+        return;
+    };
+    let mut changed = false;
+    for (id, name) in answer.names {
+        if page.parties.get(&id) != Some(&name) {
+            page.parties.insert(id, name);
+            changed = true;
+        }
+    }
+    if changed {
         // The count rises by one per arrived name set, far from the top of u64.
         page.names_seq = page.names_seq.saturating_add(1);
+    }
+    if seq == page.history_seq && answer.due_left && answer.learned && !answer.failed {
+        page.parties_asked = None;
     }
 }
 
@@ -424,18 +467,23 @@ fn start_parties(page: &mut WalletPage, cx: &mut Shared, ctx: &Context, now: i64
     let repaint = ctx.clone();
     let job = Box::new(move || {
         let result = crate::session::lock_eve(&eve)
-            .name_parties(&ids, now)
-            .map(|names| {
-                names
+            .name_parties_report(&ids, now)
+            .map(|(names, report)| PartyAnswer {
+                names: names
                     .into_iter()
                     .filter_map(|(id, party)| party.name.map(|name| (id, name)))
-                    .collect::<BTreeMap<i64, String>>()
+                    .collect(),
+                due_left: report.due_left,
+                learned: report.learned,
+                failed: report.failed.is_some(),
             })
             .map_err(|error| error.to_string());
         drop(tx.send(result));
         repaint.request_repaint();
     });
     page.parties_asked = Some(seq);
+    // The count rises by one per started name lookup, far from the top of u64.
+    page.party_reads = page.party_reads.saturating_add(1);
     if cx.worker.run(job) {
         page.parties_rx = Some((seq, rx));
     } else {
@@ -502,6 +550,8 @@ fn refresh_summary(cx: &mut Shared, page: &mut WalletPage, listed: &[Listed]) {
     if page.summary_key.as_ref() == Some(&key) {
         return;
     }
+    // The count rises by one per summary read, far from the top of u64.
+    page.summary_reads = page.summary_reads.saturating_add(1);
     let mut balances = BTreeMap::new();
     for character in listed {
         balances.insert(
@@ -690,6 +740,18 @@ fn age_text(cx: &Shared, page: &WalletPage) -> (String, bool) {
 fn draw(ui: &mut Ui, cx: &mut Shared, page: &mut WalletPage, listed: &[Listed], jeve: JeveWallet) {
     let style = cx.style;
     let ctx = ui.ctx().clone();
+    let frame = ctx.cumulative_frame_nr();
+    if page
+        .menus
+        .frame
+        .is_some_and(|last| frame > last.saturating_add(1))
+    {
+        page.menus.period = false;
+        page.menus.kind = false;
+        page.menus.period_rect = None;
+        page.menus.kind_rect = None;
+    }
+    page.menus.frame = Some(frame);
     let mut actions = Actions::default();
     let (age_words, stale) = age_text(cx, page);
     let refreshing = characters::refreshing(&ctx);
@@ -887,6 +949,7 @@ fn draw_setup(
             if let Some(picked) = character_filter::character_filter(
                 ui,
                 &style,
+                "wallet-characters",
                 &pick,
                 &entries,
                 all_value.as_deref(),
@@ -915,11 +978,11 @@ fn draw_setup(
     if let Some(picked) = new_pick {
         page.pick = picked;
         let text = page.pick.to_text();
-        save_setting(cx, CHARACTERS_SETTING, &text);
+        save_setting(cx, page, CHARACTERS_SETTING, &text);
     }
     if let Some(picked) = new_period {
         page.period = picked;
-        save_setting(cx, PERIOD_SETTING, picked.code());
+        save_setting(cx, page, PERIOD_SETTING, picked.code());
     }
 }
 
@@ -1035,10 +1098,6 @@ fn draw_tables(ui: &mut Ui, cx: &mut Shared, page: &mut WalletPage, actions: &mu
     let loading_first = page.history_rx.is_some();
     let failed = page.error_line;
     let period = page.period;
-    let late_hover = page
-        .model
-        .as_ref()
-        .and_then(|model| late_hover(page.history.as_ref(), model));
     let shown_tab = Flag::new(page.tab);
     let mut side = page.side;
     let mut flow = page.flow;
@@ -1157,7 +1216,10 @@ fn draw_tables(ui: &mut Ui, cx: &mut Shared, page: &mut WalletPage, actions: &mu
                         sep,
                         model,
                         period,
-                        late_hover.as_deref(),
+                        LedgerHovers {
+                            late: model.late.as_deref(),
+                            partial: model.partial.as_deref(),
+                        },
                     ),
                     Tab::Transactions => {
                         if model.trades.is_empty() {
@@ -1190,16 +1252,6 @@ fn draw_tables(ui: &mut Ui, cx: &mut Shared, page: &mut WalletPage, actions: &mu
     if let Some(type_id) = clicked_trade {
         cx.selection.item = Some(type_id);
     }
-}
-
-fn late_hover(history: Option<&History>, model: &Model) -> Option<String> {
-    let name = model.late.as_deref()?;
-    let character = history?
-        .characters
-        .iter()
-        .find(|character| character.name == name)?;
-    let oldest = character.journal.iter().map(|row| row.at).min()?;
-    Some(format!("History of {name} starts {}", day_text(oldest)))
 }
 
 fn kind_label(kind: Kind) -> &'static str {
@@ -1410,6 +1462,34 @@ fn ledger_rows(model: &Model, period: Period, sep: Separators) -> Vec<Row> {
     rows
 }
 
+/// The hover texts of the ledger's cells.
+#[derive(Debug, Clone, Copy)]
+struct LedgerHovers<'a> {
+    late: Option<&'a str>,
+    partial: Option<&'a str>,
+}
+
+/// Adds the cell's hover text, when it has one.
+fn ledger_hover(
+    response: Response,
+    column_id: &str,
+    text: &str,
+    purchases: bool,
+    hovers: LedgerHovers<'_>,
+) {
+    if purchases && matches!(column_id, "type" | "entries") {
+        response.on_hover_text(PURCHASES_HOVER);
+    } else if matches!(column_id, "prior" | "change") && text == fmt::MISSING {
+        if let Some(reason) = hovers.late {
+            response.on_hover_text(reason);
+        }
+    } else if column_id == "current"
+        && let Some(reason) = hovers.partial
+    {
+        response.on_hover_text(reason);
+    }
+}
+
 fn show_ledger(
     ui: &mut Ui,
     style: &Style,
@@ -1417,7 +1497,7 @@ fn show_ledger(
     sep: Separators,
     model: &Model,
     period: Period,
-    late_hover: Option<&str>,
+    hovers: LedgerHovers<'_>,
 ) {
     let panel = ui.available_width();
     let money_columns: f32 = if period == Period::All { 1.0 } else { 3.0 };
@@ -1462,12 +1542,11 @@ fn show_ledger(
                 style.text
             };
             let response = paint_cell(ui, text, color, total);
-            if column_id == "prior"
-                && text == fmt::MISSING
-                && let Some(reason) = late_hover
-            {
-                response.on_hover_text(reason);
-            }
+            let purchases = row
+                .cells
+                .first()
+                .is_some_and(|first| first.text == kind_label(Kind::Purchases));
+            ledger_hover(response, column_id, text, purchases, hovers);
             true
         };
         ui.scope_builder(
@@ -2102,6 +2181,10 @@ mod tests {
     }
 
     fn page_harness(shared: Shared) -> Harness<'static, Bench> {
+        page_harness_showing(shared, Rc::new(Flag::new(true)))
+    }
+
+    fn page_harness_showing(shared: Shared, showing: Rc<Flag<bool>>) -> Harness<'static, Bench> {
         let style = shared.style;
         let ready = Rc::new(Flag::new(false));
         let mut harness = Harness::builder()
@@ -2114,7 +2197,9 @@ mod tests {
                     }
                     let ctx = ui.ctx().clone();
                     characters::tick(&mut state.shared, &ctx);
-                    show(ui, &mut state.shared, &mut state.page);
+                    if showing.get() {
+                        show(ui, &mut state.shared, &mut state.page);
+                    }
                 },
                 Bench {
                     shared,
@@ -2408,6 +2493,9 @@ mod tests {
         let revision = harness.state().shared.store.revision();
         let history_seq = harness.state().page.history_seq;
         let names_seq = harness.state().page.names_seq;
+        let summary_reads = harness.state().page.summary_reads;
+        let history_reads = harness.state().page.history_reads;
+        let party_reads = harness.state().page.party_reads;
 
         harness.run_steps(10);
 
@@ -2415,6 +2503,9 @@ mod tests {
         assert_eq!(page.builds, builds, "the model is not built again");
         assert_eq!(page.history_seq, history_seq);
         assert_eq!(page.names_seq, names_seq);
+        assert_eq!(page.summary_reads, summary_reads, "no summary read starts");
+        assert_eq!(page.history_reads, history_reads, "no history read starts");
+        assert_eq!(page.party_reads, party_reads, "no name read starts");
         assert!(page.history_rx.is_none());
         assert!(page.parties_rx.is_none());
         assert_eq!(
@@ -2429,16 +2520,140 @@ mod tests {
         std::fs::create_dir_all(&folder).expect("the jeve folder");
         let connection = rusqlite::Connection::open(folder.join("#Default.db")).expect("the file");
         connection
-            .execute_batch("CREATE TABLE owners (accountid TEXT, ownerid INTEGER, scopes TEXT);")
+            .execute_batch(
+                "CREATE TABLE owners (accountid TEXT, ownerid INTEGER, scopes TEXT);\
+                 INSERT INTO owners (accountid, ownerid, scopes) VALUES ('j1', 90000001, '');",
+            )
             .expect("the owners table");
         folder
     }
 
+    /// A jEve profile with owners and wallet tables, holding Kessa's bounty and sale.
+    fn jeve_wallet_folder(dir: &TempDir, extra: &str) -> PathBuf {
+        let folder = jeve_folder(dir);
+        let connection = rusqlite::Connection::open(folder.join("#Default.db")).expect("database");
+        let at = NOW;
+        connection
+            .execute_batch(&format!(
+                "CREATE TABLE journals (accountid TEXT, amount REAL, balance REAL, contextid INTEGER, \
+                 contexttype TEXT, contexttypestring TEXT, date INTEGER, description TEXT, \
+                 ownerid1 INTEGER, ownerid2 INTEGER, reason TEXT, refid INTEGER, reftypeid INTEGER, \
+                 reftypestring TEXT, taxamount REAL, taxreceiverid INTEGER, accountkey INTEGER);\
+                 CREATE TABLE transactions (accountid TEXT, transactiondatetime INTEGER, \
+                 transactionid INTEGER, quantity INTEGER, typeid INTEGER, price REAL, clientid INTEGER, \
+                 stationid INTEGER, transactiontype TEXT, transactionfor TEXT, \
+                 journaltransactionid INTEGER, clienttypeid INTEGER, accountkey INTEGER);\
+                 INSERT INTO journals (accountid, refid, date, reftypestring, amount, balance, \
+                 ownerid1, ownerid2, reason, taxamount, taxreceiverid, contextid, contexttypestring, \
+                 description) VALUES\
+                  ('j1', 9001, {bounty_at}, 'bounty_prizes', 250000.0, 50000000.0, 90000001, 90000002, \
+                   'a bounty', NULL, NULL, 0, 'character_id', 'A bounty'),\
+                  ('j1', 9002, {sale_at}, 'market_transaction', 1250000.0, 51250000.0, 90000001, \
+                   90000002, NULL, 12500.0, 1000125, 7001, 'market_transaction_id', \
+                   'Sold Tritanium');\
+                 INSERT INTO transactions (accountid, transactiondatetime, transactionid, quantity, \
+                 typeid, price, clientid, stationid, transactiontype, transactionfor, \
+                 journaltransactionid, clienttypeid, accountkey) VALUES\
+                  ('j1', {sale_at}, 7001, 100, 34, 12500.0, 90000002, 60003760, 'sell', \
+                   'personal', 9002, 2, 0);\
+                 {extra}",
+                bounty_at = (at - 3_600) * 1_000,
+                sale_at = (at - 1_800) * 1_000,
+            ))
+            .expect("wallet fixture builds");
+        drop(connection);
+        folder
+    }
+
+    fn saved_stamp(path: &Path) -> (u64, u128) {
+        let metadata = std::fs::metadata(path).expect("metadata");
+        let modified = metadata
+            .modified()
+            .expect("modified")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_nanos();
+        (metadata.len(), modified)
+    }
+
     #[test]
-    fn the_import_button_shows_only_when_ready_and_goes_after_an_import() {
+    fn the_import_button_shows_only_when_ready_and_returns_when_the_file_changes() {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let folder = jeve_wallet_folder(&dir, "");
+        let file = folder.join("#Default.db");
+        let (eve, _refreshes) = TestEve::new(Some(folder));
+        let mut shared = make_shared(
+            &dir.path().join("user.sqlite"),
+            dir.path().to_path_buf(),
+            Box::new(eve),
+        );
+        // A saved path without size and time counts as not imported.
+        shared
+            .store
+            .set_setting("jeve.wallet_imported", &file.display().to_string())
+            .expect("the old setting saves");
+        set_login(
+            &mut shared,
+            vec![login_character(KESSA, "Kessa Dorn")],
+            &[(KESSA, Some("1,000,000.00"), NOW - 240)],
+        );
+        let showing = Rc::new(Flag::new(true));
+        let mut harness = page_harness_showing(shared, Rc::clone(&showing));
+        until(&mut harness, "the jEve import button", |h| {
+            shown(h, "Import jEve history")
+        });
+        assert!(!shown(&harness, "Importing…"));
+        let (size, modified) = saved_stamp(&file);
+        harness.get_by_label("Import jEve history").click();
+        until(&mut harness, "the import to finish", |h| {
+            !shown(h, "Import jEve history") && !shown(h, "Importing…")
+        });
+        assert!(!shown(&harness, "Import jEve history"));
+        assert_eq!(characters::wallet_imports(&harness.ctx), 1);
+        let saved = harness
+            .state_mut()
+            .shared
+            .store
+            .setting("jeve.wallet_imported")
+            .expect("the setting reads");
+        assert_eq!(saved, Some(format!("{size} {modified} {}", file.display())));
+        let notices = &harness.state().shared.notices;
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.text.starts_with("Imported jEve's wallet history")),
+            "the import notice is shown"
+        );
+        until(&mut harness, "the imported rows in the ledger", |h| {
+            shown(h, "+1,250,000.00") && shown(h, "+250,000.00")
+        });
+
+        // The same file and stamp keep the button away; a changed file brings it back when the
+        // page is opened again.
+        harness.run_steps(5);
+        assert!(!shown(&harness, "Import jEve history"));
+        let connection = rusqlite::Connection::open(&file).expect("the wallet file");
+        connection
+            .execute_batch(
+                "INSERT INTO journals (accountid, refid, date, reftypestring, amount, balance) \
+                 VALUES ('j1', 9100, 1700000000000, 'bounty_prizes', 10.0, 10.0);",
+            )
+            .expect("the file changes");
+        drop(connection);
+        showing.set(false);
+        harness.run_steps(2);
+        showing.set(true);
+        harness.run_steps(2);
+        until(&mut harness, "the import button again", |h| {
+            shown(h, "Import jEve history")
+        });
+    }
+
+    #[test]
+    fn a_file_with_no_wallet_rows_is_not_marked_as_imported() {
         let dir = tempfile::tempdir().expect("a temp folder");
         let folder = jeve_folder(&dir);
-        let (eve, _refreshes) = TestEve::new(Some(folder.clone()));
+        let (eve, _refreshes) = TestEve::new(Some(folder));
         let mut shared = make_shared(
             &dir.path().join("user.sqlite"),
             dir.path().to_path_buf(),
@@ -2453,29 +2668,383 @@ mod tests {
         until(&mut harness, "the jEve import button", |h| {
             shown(h, "Import jEve history")
         });
-        assert!(!shown(&harness, "Importing…"));
         harness.get_by_label("Import jEve history").click();
-        until(&mut harness, "the import to finish", |h| {
-            !shown(h, "Import jEve history") && !shown(h, "Importing…")
+        until(&mut harness, "the empty import to finish", |h| {
+            characters::wallet_imports(&h.ctx) == 1
         });
-        assert!(!shown(&harness, "Import jEve history"));
+        harness.run_steps(3);
+        assert!(shown(&harness, "Import jEve history"));
         assert_eq!(characters::wallet_imports(&harness.ctx), 1);
-        let saved = harness
+        assert_eq!(
+            harness
+                .state_mut()
+                .shared
+                .store
+                .setting("jeve.wallet_imported")
+                .expect("the setting reads"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_failed_import_counts_as_finished_and_is_not_marked() {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let folder = jeve_wallet_folder(
+            &dir,
+            "INSERT INTO journals (accountid, refid, date, reftypestring, amount) \
+             VALUES ('j1', 9003, 1700000200000, 'market_transaction', 1e300);",
+        );
+        let (eve, _refreshes) = TestEve::new(Some(folder));
+        let mut shared = make_shared(
+            &dir.path().join("user.sqlite"),
+            dir.path().to_path_buf(),
+            Box::new(eve),
+        );
+        set_login(
+            &mut shared,
+            vec![login_character(KESSA, "Kessa Dorn")],
+            &[(KESSA, Some("1,000,000.00"), NOW - 240)],
+        );
+        let mut harness = page_harness(shared);
+        until(&mut harness, "the jEve import button", |h| {
+            shown(h, "Import jEve history")
+        });
+        harness.get_by_label("Import jEve history").click();
+        until(&mut harness, "the failed import", |h| {
+            h.state().shared.notices.iter().any(|notice| {
+                notice
+                    .text
+                    .starts_with("Could not import jEve's wallet history: ")
+            })
+        });
+        assert_eq!(characters::wallet_imports(&harness.ctx), 1);
+        harness.run_steps(3);
+        assert!(shown(&harness, "Import jEve history"));
+        assert_eq!(
+            harness
+                .state_mut()
+                .shared
+                .store
+                .setting("jeve.wallet_imported")
+                .expect("the setting reads"),
+            None
+        );
+    }
+
+    #[test]
+    fn the_pages_own_setting_saves_do_not_read_the_summary_again() {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let mut shared = shared(&dir);
+        two_character_data(&mut shared);
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        let reads = harness.state().page.summary_reads;
+
+        harness.get_by_label("Characters All").click();
+        harness.run_steps(2);
+        harness
+            .get_by_role_and_label(Role::CheckBox, "Tamo Rhul")
+            .click();
+        harness.run_steps(3);
+        harness.key_press(Key::Escape);
+        harness.run_steps(3);
+        assert!(shown(&harness, "Characters 1/2"));
+        assert_eq!(
+            harness.state().page.summary_reads,
+            reads,
+            "ticking a character reads nothing again"
+        );
+
+        harness.get_by_label("Period 30 days").click();
+        harness.run_steps(2);
+        harness.get_by_label("24 hours").click();
+        harness.run_steps(3);
+        assert!(shown(&harness, "Period 24 hours"));
+        assert_eq!(
+            harness.state().page.summary_reads,
+            reads,
+            "changing the period reads nothing again"
+        );
+
+        harness
             .state_mut()
             .shared
             .store
-            .setting("jeve.wallet_imported")
-            .expect("the setting reads");
+            .add_record(&mop_core::net_worth::Record {
+                character: mop_core::net_worth::CharacterKey::Id(KESSA),
+                at: NOW,
+                snapshot: mop_core::net_worth::Snapshot::Removed,
+            })
+            .expect("the net worth record is written");
+        until(&mut harness, "the new summary read", |h| {
+            h.state().page.summary_reads == reads + 1
+        });
+    }
+
+    #[test]
+    fn new_history_keeps_client_names_and_an_older_answer_is_added() {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let mut cx = shared(&dir);
+        let mut page = WalletPage::default();
+        page.parties.insert(5_001, "Varr Oksaen".to_owned());
+        page.history_seq = 4;
+        page.parties_asked = Some(4);
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(History {
+            characters: Vec::new(),
+        }))
+        .expect("the new history");
+        page.history_rx = Some(rx);
+        drain_history(&mut page, &mut cx);
         assert_eq!(
-            saved,
-            Some(folder.join("#Default.db").display().to_string())
+            page.parties.get(&5_001).map(String::as_str),
+            Some("Varr Oksaen"),
+            "a new history does not blank out the names held"
         );
-        let notices = &harness.state().shared.notices;
+        assert_eq!(page.history_seq, 5);
+        assert_eq!(page.parties_asked, None);
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(PartyAnswer {
+            names: BTreeMap::from([(5_009, "Late Client".to_owned())]),
+            due_left: false,
+            learned: true,
+            failed: false,
+        }))
+        .expect("the older answer");
+        page.parties_rx = Some((4, rx));
+        let names_seq = page.names_seq;
+        drain_parties(&mut page);
+        assert_eq!(
+            page.parties.get(&5_001).map(String::as_str),
+            Some("Varr Oksaen")
+        );
+        assert_eq!(
+            page.parties.get(&5_009).map(String::as_str),
+            Some("Late Client"),
+            "an answer for an older history is accepted"
+        );
+        assert_eq!(page.names_seq, names_seq + 1);
+    }
+
+    #[test]
+    fn a_name_answer_continues_only_after_learning_without_failure() {
+        let mut page = WalletPage::default();
+        page.parties_asked = Some(page.history_seq);
+
+        let answer = |due_left, learned, failed| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Ok(PartyAnswer {
+                names: BTreeMap::new(),
+                due_left,
+                learned,
+                failed,
+            }))
+            .expect("the answer");
+            (tx, rx)
+        };
+
+        let (_tx, rx) = answer(true, true, true);
+        page.parties_rx = Some((page.history_seq, rx));
+        drain_parties(&mut page);
+        assert_eq!(page.parties_asked, Some(page.history_seq));
+
+        let (_tx, rx) = answer(true, false, false);
+        page.parties_rx = Some((page.history_seq, rx));
+        drain_parties(&mut page);
+        assert_eq!(page.parties_asked, Some(page.history_seq));
+
+        let (_tx, rx) = answer(false, true, false);
+        page.parties_rx = Some((page.history_seq, rx));
+        drain_parties(&mut page);
+        assert_eq!(page.parties_asked, Some(page.history_seq));
+
+        let (_tx, rx) = answer(true, true, false);
+        page.parties_rx = Some((page.history_seq, rx));
+        drain_parties(&mut page);
+        assert_eq!(page.parties_asked, None);
+    }
+
+    fn drawn_texts(harness: &Harness<'_, Bench>) -> Vec<String> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, out);
+                    }
+                }
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Noop
+                | egui::Shape::Circle(_)
+                | egui::Shape::Ellipse(_)
+                | egui::Shape::LineSegment { .. }
+                | egui::Shape::Path(_)
+                | egui::Shape::Rect(_)
+                | egui::Shape::Mesh(_)
+                | egui::Shape::QuadraticBezier(_)
+                | egui::Shape::CubicBezier(_)
+                | egui::Shape::Callback(_) => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &harness.output().shapes {
+            collect(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn an_open_list_closes_when_the_page_was_left() {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let mut shared = shared(&dir);
+        two_character_data(&mut shared);
+        let showing = Rc::new(Flag::new(true));
+        let mut harness = page_harness_showing(shared, Rc::clone(&showing));
+        settle(&mut harness);
+
+        harness.get_by_label("Period 30 days").click();
+        harness.run_steps(2);
+        assert!(shown(&harness, "24 hours"));
+        showing.set(false);
+        harness.run_steps(2);
+        showing.set(true);
+        harness.run_steps(2);
+        assert!(!shown(&harness, "24 hours"), "the Period list closed");
+        assert!(shown(&harness, "Period 30 days"));
+
+        harness.get_by_label("Journal").click();
+        harness.run_steps(3);
+        harness.get_by_label("Type All").click();
+        harness.run_steps(2);
+        assert!(shown(&harness, "Sales"));
+        showing.set(false);
+        harness.run_steps(2);
+        showing.set(true);
+        harness.run_steps(2);
+        assert!(!shown(&harness, "Sales"), "the Type list closed");
+        assert!(shown(&harness, "Type All"));
+    }
+
+    #[test]
+    fn the_purchases_row_and_its_entries_explain_the_missing_journal_line() {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let mut shared = shared(&dir);
+        set_login(
+            &mut shared,
+            vec![login_character(KESSA, "Kessa Dorn")],
+            &[(KESSA, Some("1,000,000.00"), NOW - 240)],
+        );
+        let journals = [journal(
+            1,
+            NOW - 100,
+            "bounty_prizes",
+            Some("50,000.00"),
+            None,
+        )];
+        let trades = [trade(101, NOW - 50, TYPE_A, true, 1, "20,000.00", 5_001)];
+        save_rows(&mut shared, KESSA, &journals, &trades);
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+
+        let purchases = harness.get_by_label("Purchases");
+        let row_y = purchases.rect().center().y;
+        purchases.hover();
+        harness.run_steps(40);
         assert!(
-            notices
+            drawn_texts(&harness)
                 .iter()
-                .any(|notice| notice.text.starts_with("Imported jEve's wallet history")),
-            "the import notice is shown"
+                .any(|text| text == PURCHASES_HOVER),
+            "the name shows why the row has no journal line"
+        );
+
+        harness.remove_cursor();
+        harness.run_steps(2);
+        let entries = harness
+            .query_all_by_label("1")
+            .find(|node| (node.rect().center().y - row_y).abs() < 2.0)
+            .expect("the Purchases entries cell");
+        entries.hover();
+        harness.run_steps(40);
+        assert!(
+            drawn_texts(&harness)
+                .iter()
+                .any(|text| text == PURCHASES_HOVER),
+            "the entries cell shows why the row has no journal line"
+        );
+    }
+
+    #[test]
+    fn a_missing_prior_cell_shows_the_late_reason() {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let mut shared = shared(&dir);
+        two_character_data(&mut shared);
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        let late = harness
+            .state()
+            .page
+            .model
+            .as_ref()
+            .and_then(|model| model.late.clone())
+            .expect("a late reason");
+        let sales = harness.get_by_label("Sales");
+        let row_y = sales.rect().center().y;
+        let prior = harness
+            .query_all_by_label(fmt::MISSING)
+            .find(|node| {
+                (node.rect().center().y - row_y).abs() < 2.0
+                    && node.rect().left() > sales.rect().right()
+            })
+            .expect("a missing prior or change cell");
+        prior.hover();
+        harness.run_steps(40);
+        assert!(
+            drawn_texts(&harness).iter().any(|text| text == &late),
+            "the missing cell shows the late reason"
+        );
+    }
+
+    #[test]
+    fn a_current_period_cell_shows_the_partial_reason_when_one_is_held() {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let mut shared = shared(&dir);
+        set_login(
+            &mut shared,
+            vec![login_character(KESSA, "Kessa Dorn")],
+            &[(KESSA, Some("1,000,000.00"), NOW - 240)],
+        );
+        shared
+            .store
+            .import_journal(
+                KESSA,
+                &[journal(
+                    1,
+                    NOW - 3_600,
+                    "market_transaction",
+                    Some("125,000.00"),
+                    None,
+                )],
+            )
+            .expect("the imported journal line");
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        let partial = harness
+            .state()
+            .page
+            .model
+            .as_ref()
+            .and_then(|model| model.partial.clone())
+            .expect("a partial reason");
+        let current = harness
+            .query_all_by_label("+125,000.00")
+            .next()
+            .expect("a current period cell");
+        current.hover();
+        harness.run_steps(40);
+        assert!(
+            drawn_texts(&harness).iter().any(|text| text == &partial),
+            "the current cell shows the partial reason"
         );
     }
 
@@ -2642,6 +3211,7 @@ mod tests {
             id: 101,
             name: "Kessa Dorn".to_owned(),
             journal: Vec::new(),
+            fetched_at: None,
             transactions: Vec::new(),
             placements: Vec::new(),
         };

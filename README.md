@@ -21,6 +21,7 @@ Need help or have feedback? [Join the Discord](https://discord.gg/YTbCbuYGR5).
 | --- | --- |
 | Markets | What to buy in one place and sell in another, and what to restock. More below. |
 | Orders | Your characters' market orders, each beside the best price in The Forge, Jita's region. |
+| Wallet | What you earned and spent by type, your trades and your wallet journal, for the characters you tick. |
 | Stockpiles | Items you want to keep in stock, what you hold, and what is short. Copy multibuy copies the shopping list for EVE's multibuy window. |
 | Assets | Everything your characters own and where it sits. |
 | Net worth | What your items, orders and wallets are worth, and how that changes over time. |
@@ -93,7 +94,7 @@ The Add character window lists every permission the app can ask for. These are t
 | structure names | The names of player structures. |
 | character orders | Your market orders, on Orders, Markets, Stockpiles and Net worth. |
 | character jobs | Your industry jobs, on Industry jobs, Stockpiles and Net worth. |
-| wallet | Your balance on Net worth, and your sales and fees on Markets. |
+| wallet | Your wallet journal and trades on Wallet, your balance on Net worth, and your sales and fees on Markets. |
 | skills | Your sales tax, broker fee and invention skills. |
 | standings | Your broker fee. |
 | structure markets | The market of a player structure you use in a hub. |
@@ -128,7 +129,7 @@ The app can read an existing jEveAssets profile and never changes it. jEveAssets
 
 The app reads jEve's `#Default.db` profile at start for its characters and their assets. On Characters you can pick another profile. After a restart, the app uses that one once you open Characters. Corporation assets are left out.
 
-On Characters, Import wallet history adds jEve's wallet journal lines and market transactions. On Net worth, Import jEve history adds jEve's net worth history points from its Tracker file. On Stockpiles, Import from jEve… adds stockpiles from a jEve stockpile XML file and lists anything it could not hold.
+On Wallet, Import jEve history adds jEve's wallet journal lines and market transactions, so Wallet reaches further back than the 30 days EVE keeps. Import wallet history on Characters does the same. On Net worth, Import jEve history adds jEve's net worth history points from its Tracker file. On Stockpiles, Import from jEve… adds stockpiles from a jEve stockpile XML file and lists anything it could not hold.
 
 ## Licence
 
