@@ -624,9 +624,10 @@ fn explore_picture_shows_the_hub_rows() {
     harness.run_steps(2);
 
     assert!(
-        shown(&harness, "Profit/unit"),
-        "Explore shows its profit column"
+        shown(&harness, "Sell now"),
+        "Explore shows the sell now column"
     );
+    assert!(shown(&harness, "List"), "Explore shows the list column");
     assert!(shown(&harness, "Tritanium"));
     assert!(shown(&harness, "Zydrine"));
     assert!(shown(&harness, ITEMS[0].name));
@@ -646,7 +647,8 @@ fn any_pair_picture_shows_jita_to_amarr_rows() {
     assert!(shown(&harness, "Any pair"));
     assert!(shown(&harness, "Not saved"));
     assert!(shown(&harness, "Tritanium"));
-    assert!(shown(&harness, "Profit/unit"));
+    assert!(shown(&harness, "Sell now"));
+    assert!(shown(&harness, "List"));
     assert!(shown(&harness, ITEMS[0].name));
     crate::ui::snapshot(&mut harness, "markets-any-pair");
 }
@@ -774,4 +776,42 @@ fn hub_settings_picture_shows_the_service_and_its_cost() {
     harness.run_steps(3);
     assert!(shown(&harness, "Save as service"));
     crate::ui::picture(&mut harness, "markets-hub-settings-own");
+}
+
+#[test]
+fn sell_way_hover_shows_the_comparison_card() {
+    let (_env, mut harness) = market_harness();
+    crate::ui::click(&mut harness, "Explore");
+    harness.run_steps(2);
+    crate::ui::hover(&mut harness, "462.51");
+    for text in [
+        "Zydrine",
+        "Sell now",
+        "List",
+        "Price",
+        "Tax and fees",
+        "Jita 4-4 sell",
+        "Freight",
+        "Profit/unit (excl. freight)",
+        "Units",
+        "Profit",
+        "Time",
+        "At once",
+        "2,500 wanted",
+        "2,500 to buy",
+        "300 listed, 70 sold/day. Click a profit to switch.",
+    ] {
+        assert!(shown(&harness, text), "the comparison card shows {text}");
+    }
+}
+
+#[test]
+fn both_ways_to_sell_picture_compares_them_on_hover() {
+    let (_env, mut harness) = freight_harness();
+    // Mechanical Parts: selling now earns 62.15 a unit after freight (see the price hover).
+    crate::ui::hover(&mut harness, "62.15");
+    for text in ["At once", "3,000 to buy", "Tax and fees", "Freight"] {
+        assert!(shown(&harness, text), "the comparison shows {text}");
+    }
+    crate::ui::picture(&mut harness, "markets-sell-ways");
 }

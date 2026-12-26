@@ -4,17 +4,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mop_core::fees::{BrokerFee, FeeError, instant_sell, sell_order_per_unit};
-use mop_core::freight::unit_charge;
+use mop_core::fees::BrokerFee;
 use mop_core::industry::TypeId;
 use mop_core::money::{Money, Rate};
-use mop_core::price_step::one_step_under;
 use mop_core::restock::RestockItem;
 use mop_core::volume::Volume;
 use mop_store::FeeSettings;
 use mop_store::hubs::{BuyStyle, Hub};
 use mop_store::orders::OwnOrder;
-use mop_store::plans::SellMode as StoredSellMode;
 
 use crate::kit::presets::{Choice, Presets};
 
@@ -22,6 +19,7 @@ use super::books::{Book, buy_broker, fee_up, sales_rate, sell_broker};
 use super::buy_style;
 use super::data::{PageData, PageHub};
 use super::freight::Freight;
+use super::sell_ways::{self, RowWays, WayMap, Ways};
 use super::settings_store;
 
 /// Ten-thousandths of a unit in one whole m³.
@@ -62,6 +60,8 @@ pub struct PageInputs {
     pub values: BTreeMap<TypeId, StockValue>,
     /// One share per covered character, in the caller's order.
     pub shares: Vec<Share>,
+    /// Both ways and the way in use for each kept stock type.
+    pub ways: WayMap,
 }
 
 /// The per-unit values the Restock footer needs beside each stock item.
@@ -123,7 +123,8 @@ pub fn build(
     let buy_fee = buy_broker(hub_option, from_station, fees);
     let sell_fee = sell_broker(hub_option, to_station, fees);
 
-    let (items, unknown_profit, values) = stock_items(data, hub, tax, buy_fee, sell_fee, freight);
+    let (items, unknown_profit, values, ways) =
+        stock_items(data, hub, tax, buy_fee, sell_fee, freight);
     // Each stock type is visited once, so the included items can never outnumber the stock list.
     let left_out = data.stock.len().saturating_sub(items.len());
 
@@ -165,20 +166,7 @@ pub fn build(
         freight: freight.clone(),
         values,
         shares,
-    }
-}
-
-/// One unit's profit and whether the hub holds no sale price for it.
-fn known_profit(
-    book: &Book,
-    hub: &Hub,
-    unit_cost: Money,
-    tax: Rate,
-    sell_fee: BrokerFee,
-) -> Option<(Money, bool)> {
-    match profit(book, hub.sell_style, unit_cost, tax, sell_fee).ok()? {
-        None => Some((Money::ZERO, true)),
-        Some(value) => Some((value, false)),
+        ways,
     }
 }
 
@@ -195,11 +183,12 @@ fn stock_items(
     Vec<RestockItem>,
     BTreeSet<TypeId>,
     BTreeMap<TypeId, StockValue>,
+    WayMap,
 ) {
-    let unit_card = freight.unit_card();
     let mut items = Vec::new();
     let mut unknown_profit = BTreeSet::new();
     let mut values = BTreeMap::new();
+    let mut ways_by_type = WayMap::new();
     for &type_id in &data.stock {
         let Some(book) = data.books.iter().find(|book| book.type_id == type_id) else {
             continue;
@@ -212,19 +201,13 @@ fn stock_items(
             .get(&type_id)
             .copied()
             .unwrap_or(hub.buy_style);
-        let (goods, unit_cost, sell_orders, mut unit_profit, mut unknown) = match style {
+        let (goods, unit_cost, sell_orders, source_missing) = match style {
             BuyStyle::SellOrders => {
                 let mut orders = book.sell.clone();
                 orders.sort_by_key(|order| order.price);
                 match orders.first().map(|order| order.price) {
-                    Some(goods) => {
-                        let Some((profit, unknown)) = known_profit(book, hub, goods, tax, sell_fee)
-                        else {
-                            continue;
-                        };
-                        (goods, goods, Some(orders), profit, unknown)
-                    }
-                    None => (Money::ZERO, Money::ZERO, Some(orders), Money::ZERO, true),
+                    Some(goods) => (goods, goods, Some(orders), false),
+                    None => (Money::ZERO, Money::ZERO, Some(orders), true),
                 }
             }
             BuyStyle::BuyOrder => {
@@ -234,33 +217,34 @@ fn stock_items(
                 let Some(unit_cost) = unit_cost(style, goods, buy_fee) else {
                     continue;
                 };
-                let Some((profit, unknown)) = known_profit(book, hub, unit_cost, tax, sell_fee)
-                else {
-                    continue;
-                };
-                (goods, unit_cost, None, profit, unknown)
+                (goods, unit_cost, None, false)
             }
         };
         let mut unit_freight = Money::ZERO;
-        if !unknown && let Some(card) = unit_card.as_ref() {
-            match unit_charge(card, type_id, book.unit_volume, goods)
-                .ok()
-                .and_then(|charge| {
-                    unit_profit
-                        .checked_sub(charge.total)
-                        .map(|after| (after, charge.total))
-                }) {
-                Some((after, total)) => {
-                    unit_profit = after;
-                    unit_freight = total;
+        let mut ways = Ways::default();
+        let mut unknown = source_missing;
+        if !source_missing {
+            match sell_ways::freight_unit(freight, type_id, book.unit_volume, goods) {
+                Some(charge) => {
+                    unit_freight = charge;
+                    ways = sell_ways::unit_profits(book, unit_cost, unit_freight, tax, sell_fee);
                 }
                 None => unknown = true,
             }
         }
-        if unknown {
-            unit_profit = Money::ZERO;
+        let saved = match data.active {
+            PageHub::Saved(_) => data.item_sells.get(&type_id).copied(),
+            PageHub::Any { .. } => data.any_item_sells.get(&type_id).copied(),
+        };
+        let chosen = sell_ways::in_use(saved, hub.sell_style, ways);
+        let chosen_profit = if unknown { None } else { ways.profit(chosen) };
+        let unit_profit = if unknown || chosen_profit.is_none() {
             unknown_profit.insert(type_id);
-        }
+            Money::ZERO
+        } else {
+            chosen_profit.unwrap_or(Money::ZERO)
+        };
+        ways_by_type.insert(type_id, RowWays { ways, chosen });
         let region_sold_a_week = data
             .details
             .get(&type_id)
@@ -293,7 +277,7 @@ fn stock_items(
             },
         );
     }
-    (items, unknown_profit, values)
+    (items, unknown_profit, values, ways_by_type)
 }
 
 /// One share per covered character, in the order given.
@@ -350,34 +334,6 @@ fn unit_cost(style: BuyStyle, goods: Money, broker: BrokerFee) -> Option<Money> 
             goods.checked_add(fee)
         }
     }
-}
-
-/// What one unit brings at the hub after fees minus `unit_cost`, or `None` when the hub holds no
-/// price for the item. A negative result is a loss.
-fn profit(
-    book: &Book,
-    sell_style: StoredSellMode,
-    unit_cost: Money,
-    tax: Rate,
-    broker: BrokerFee,
-) -> Result<Option<Money>, FeeError> {
-    let net = match sell_style {
-        StoredSellMode::BuyOrders => {
-            let Some(price) = book.buy.iter().map(|order| order.price).max() else {
-                return Ok(None);
-            };
-            instant_sell(price, tax)?.net
-        }
-        StoredSellMode::SellOrder => {
-            let Some(price) = book.best_ask.and_then(one_step_under) else {
-                return Ok(None);
-            };
-            sell_order_per_unit(price, broker, tax)?.net
-        }
-    };
-    net.checked_sub(unit_cost)
-        .map(Some)
-        .ok_or(FeeError::Overflow)
 }
 
 /// A cargo preset choice as a volume: its whole m³ times ten thousand, or zero without a value.
@@ -588,15 +544,9 @@ mod tests {
         let broker = BrokerFee::Npc(Rate::from_ppm(30_000));
         let cost = isk("100,000.00");
 
-        let sell_now = profit(&priced, StoredSellMode::BuyOrders, cost, tax, broker)
-            .expect("a profit")
-            .expect("a hub price");
-        assert_eq!(sell_now, isk("14,600.00"));
-
-        let list = profit(&priced, StoredSellMode::SellOrder, cost, tax, broker)
-            .expect("a profit")
-            .expect("a hub price");
-        assert_eq!(list, isk("20,157.50"));
+        let ways = sell_ways::unit_profits(&priced, cost, Money::ZERO, tax, broker);
+        assert_eq!(ways.sell_now, Some(isk("14,600.00")));
+        assert_eq!(ways.list, Some(isk("20,157.50")));
     }
 
     #[test]
@@ -606,9 +556,8 @@ mod tests {
         priced.best_ask = Some(isk("12.41"));
         let tax = Rate::from_ppm(33_700);
         let broker = BrokerFee::Npc(Rate::from_ppm(10_000));
-        let unit_profit = profit(&priced, StoredSellMode::SellOrder, Money::ZERO, tax, broker)
-            .expect("a profit")
-            .expect("a hub price");
+        let ways = sell_ways::unit_profits(&priced, Money::ZERO, Money::ZERO, tax, broker);
+        let unit_profit = ways.list.expect("a hub price");
         assert_eq!(unit_profit, Money::from_ten_thousandths(118_621));
         assert!(unit_profit > Money::ZERO);
     }

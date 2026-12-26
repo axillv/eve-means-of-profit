@@ -454,9 +454,16 @@ struct Age {
 }
 
 /// The header's age words, stale colour and hover lines. The words count from the oldest order
-/// book on screen, or from the price file when there are no books; either can mark the age stale.
+/// book on screen that the last update did fetch, or from the price file when there are no books; either can mark the age stale.
 fn age_text(cx: &Shared, data: &PageData, book_limit_min: i64, price_limit_min: i64) -> Age {
-    let book_at = data.books.iter().map(|book| book.fetched_at).min();
+    let kept = hub_update::kept_items(cx, data);
+    let book_at = data
+        .books
+        .iter()
+        .filter(|book| !kept.contains(&book.type_id))
+        .map(|book| book.fetched_at)
+        .min()
+        .or_else(|| data.books.iter().map(|book| book.fetched_at).min());
     let price_at = hub_update::prices_at(cx, data);
     let Some(source_at) = book_at.or(price_at) else {
         return Age {
@@ -1039,12 +1046,14 @@ fn draw_pair_setup(
             BuyStyle::SellOrders => BuyStyle::BuyOrder,
             BuyStyle::BuyOrder => BuyStyle::SellOrders,
         };
+        page.data.touch();
     }
     if sell_clicked {
         page.data.any_sell_mode = match page.data.any_sell_mode {
             SellMode::BuyOrders => SellMode::SellOrder,
             SellMode::SellOrder => SellMode::BuyOrders,
         };
+        page.data.touch();
     }
     if let Some(choice) = freight_change {
         page.data.any_hauling = choice.hauling;
@@ -1205,6 +1214,7 @@ fn draw_table_card(
                     left_out: inputs.left_out,
                     freight: &inputs.freight,
                     values: &inputs.values,
+                    ways: &inputs.ways,
                 };
                 restock_view::show(ui, cx, data, &restock_inputs, &mut tabs).shown
             }
@@ -2076,6 +2086,134 @@ mod tests {
     }
 
     #[test]
+    fn clicking_the_other_way_saves_it_and_changes_the_explore_footer_across_a_restart() {
+        let env = env();
+        let mut seeded = shared(&env);
+        seed_books(&mut seeded, &[TRITANIUM], NOW);
+        seed_week_history(&mut seeded, &[TRITANIUM]);
+        let hub = add_hub(&mut seeded, "Main", &[TRITANIUM]);
+        {
+            let mut view = harness(seeded);
+            click_button(&mut view, "Explore");
+            view.run_steps(2);
+            with_page(&view.ctx, |page| {
+                assert_eq!(page.shown_rows[0].profit, isk("625.00"));
+            });
+            assert!(
+                view.query_all_by_label("625").next().is_some(),
+                "the footer shows the sell-now profit"
+            );
+            view.get_by_label("1.36").click();
+            view.run_steps(3);
+            with_page(&view.ctx, |page| {
+                assert_eq!(page.shown_rows[0].profit, isk("1,361.05"));
+                assert_eq!(page.data.sell_choice(TRITANIUM), Some(SellMode::SellOrder));
+            });
+            assert!(
+                view.query_all_by_label("1,361").next().is_some(),
+                "the footer shows the list profit"
+            );
+            assert_eq!(
+                view.state_mut()
+                    .shared
+                    .store
+                    .hub_item_sells(hub)
+                    .expect("item sells")
+                    .get(&TRITANIUM),
+                Some(&SellMode::SellOrder)
+            );
+        }
+
+        let restarted_shared = shared(&env);
+        let mut restarted = harness(restarted_shared);
+        click_button(&mut restarted, "Explore");
+        restarted.run_steps(2);
+        with_page(&restarted.ctx, |page| {
+            assert_eq!(page.data.sell_choice(TRITANIUM), Some(SellMode::SellOrder));
+            assert_eq!(page.shown_rows[0].profit, isk("1,361.05"));
+        });
+        assert!(restarted.query_all_by_label("1,361").next().is_some());
+    }
+
+    #[test]
+    fn a_saved_choice_beats_the_rule_when_its_way_loses() {
+        let env = env();
+        let mut shared = shared(&env);
+        let fetched_at = NOW;
+        let source = vec![market_order(
+            1_034,
+            TRITANIUM,
+            JITA,
+            JITA_SYSTEM,
+            false,
+            "4.00",
+            1_000,
+        )];
+        let destination = vec![
+            market_order(2_034, TRITANIUM, AMARR, AMARR_SYSTEM, true, "4.10", 1_000),
+            market_order(3_034, TRITANIUM, AMARR, AMARR_SYSTEM, false, "6.00", 1_000),
+        ];
+        shared
+            .store
+            .save_order_book(FORGE, TRITANIUM, fetched_at, &source)
+            .expect("source book");
+        shared
+            .store
+            .save_order_book(DOMAIN, TRITANIUM, fetched_at, &destination)
+            .expect("destination book");
+        write_saved_route(&mut shared, &[TRITANIUM], fetched_at, Some(fetched_at - 60));
+        seed_week_history(&mut shared, &[TRITANIUM]);
+        let hub = add_hub(&mut shared, "Main", &[TRITANIUM]);
+        let mut harness = harness(shared);
+        // Without a saved choice the hub's sell-now setting loses money and list earns, so list
+        // is the way in use.
+        with_page(&harness.ctx, |page| {
+            let row = page.inputs.ways.get(&TRITANIUM).expect("the row's ways");
+            assert_eq!(row.ways.sell_now, Some(isk("-0.2075")));
+            assert_eq!(row.chosen, SellMode::SellOrder);
+        });
+        harness
+            .state_mut()
+            .shared
+            .store
+            .set_item_sell(hub, TRITANIUM, SellMode::BuyOrders)
+            .expect("saved sell now");
+        harness.run_steps(3);
+        with_page(&harness.ctx, |page| {
+            let row = page.inputs.ways.get(&TRITANIUM).expect("the row's ways");
+            assert_eq!(row.chosen, SellMode::BuyOrders);
+            assert_eq!(page.data.sell_choice(TRITANIUM), Some(SellMode::BuyOrders));
+        });
+    }
+
+    #[test]
+    fn an_unsaved_pair_keeps_its_item_choice_for_the_run() {
+        let env = env();
+        let mut shared = shared(&env);
+        seed_books(&mut shared, &[TRITANIUM], NOW);
+        seed_week_history(&mut shared, &[TRITANIUM]);
+        let mut harness = harness(shared);
+        with_page(&harness.ctx, |page| {
+            assert_eq!(page.shown_rows[0].profit, isk("625.00"));
+        });
+        harness.get_by_label("1.36").click();
+        harness.run_steps(3);
+        with_page(&harness.ctx, |page| {
+            assert_eq!(
+                page.data.any_item_sells.get(&TRITANIUM),
+                Some(&SellMode::SellOrder)
+            );
+            assert_eq!(page.shown_rows[0].profit, isk("1,361.05"));
+        });
+        with_page_mut(&harness.ctx, |page| page.data.invalidate());
+        harness.run_steps(3);
+        with_page(&harness.ctx, |page| {
+            assert_eq!(page.data.sell_choice(TRITANIUM), Some(SellMode::SellOrder));
+            assert_eq!(page.shown_rows[0].profit, isk("1,361.05"));
+        });
+    }
+
+    #[test]
     fn buy_chip_prices_the_pair_from_a_buy_order_with_the_broker_fee() {
         let env = env();
         let mut shared = shared(&env);
@@ -2113,20 +2251,21 @@ mod tests {
     }
 
     #[test]
-    fn the_sell_chip_and_the_price_chips_change_each_other() {
+    fn the_sell_chip_changes_the_way_in_use_and_there_are_no_price_chips() {
         let env = env();
         let mut shared = shared(&env);
         seed_pair_with_source_bid(&mut shared);
         let mut harness = harness(shared);
         assert!(harness.query_by_label("Sell Buy orders").is_some());
-        assert!(harness.query_by_label("Amarr VIII buy orders").is_some());
+        assert!(harness.query_by_label("Sell now").is_some());
+        assert!(harness.query_by_label("List").is_some());
+        assert!(harness.query_by_label("Price Sell now").is_none());
+        assert!(harness.query_by_label("Price List").is_none());
         assert!(harness.query_by_label("Sell List sell orders").is_none());
 
         harness.get_by_label("Sell Buy orders").click();
         harness.run_steps(3);
         assert!(harness.query_by_label("Sell List sell orders").is_some());
-        assert!(harness.query_by_label("Amarr VIII list").is_some());
-        assert!(harness.query_by_label("Amarr VIII buy orders").is_none());
         // List sell orders at 7.00: one step under is 6.99; 6,990 less 524.25 sales tax and
         // 209.70 broker fee is 6,256.05; less the 4,000 cost is 2,256.05.
         with_page(&harness.ctx, |page| {
@@ -2135,29 +2274,12 @@ mod tests {
             assert_eq!(page.shown_rows[0].profit, isk("2,256.05"));
         });
 
-        harness.get_by_label("Price Sell now").click();
-        harness.run_steps(3);
-        assert!(harness.query_by_label("Sell Buy orders").is_some());
-        assert!(harness.query_by_label("Amarr VIII buy orders").is_some());
-        with_page(&harness.ctx, |page| {
-            assert_eq!(page.data.any_sell_mode, SellMode::BuyOrders);
-            assert_eq!(page.shown_rows[0].profit, isk("1,550.00"));
-        });
-
-        harness.get_by_label("Price List").click();
-        harness.run_steps(3);
-        assert!(harness.query_by_label("Sell List sell orders").is_some());
-        assert!(harness.query_by_label("Amarr VIII list").is_some());
-        with_page(&harness.ctx, |page| {
-            assert_eq!(page.data.any_sell_mode, SellMode::SellOrder);
-        });
-
         harness.get_by_label("Sell List sell orders").click();
         harness.run_steps(3);
         assert!(harness.query_by_label("Sell Buy orders").is_some());
-        assert!(harness.query_by_label("Amarr VIII buy orders").is_some());
         with_page(&harness.ctx, |page| {
             assert_eq!(page.data.any_sell_mode, SellMode::BuyOrders);
+            assert_eq!(page.shown_rows[0].profit, isk("1,550.00"));
         });
     }
 
@@ -2726,6 +2848,47 @@ mod tests {
     }
 
     #[test]
+    fn one_item_that_was_not_updated_does_not_age_the_header() {
+        let env = env();
+        let mut shared = shared(&env);
+        shared.clock = Box::new(|| NOW);
+        seed_books(&mut shared, &[TRITANIUM, MEXALLON], NOW - 60);
+        let key = format!("markets.saved.{JITA}.{AMARR}");
+        let text = shared.store.setting(&key).expect("read").expect("saved");
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        value["kept"] = serde_json::json!([MEXALLON]);
+        shared
+            .store
+            .set_setting(&key, &value.to_string())
+            .expect("the kept item saves");
+        let book = |type_id, fetched_at| crate::markets::books::Book {
+            type_id,
+            fetched_at,
+            unit_volume: Volume::default(),
+            sold_a_day: None,
+            source_sold_a_day: None,
+            best_bid: None,
+            history_at: None,
+            middle: None,
+            out_of_reach: None,
+            sell: Vec::new(),
+            buy: Vec::new(),
+            best_ask: None,
+        };
+        let mut data = PageData::default();
+        let three_days = 3 * 86_400;
+        data.books = vec![book(TRITANIUM, NOW - 60), book(MEXALLON, NOW - three_days)];
+        let age = age_text(&shared, &data, 15, 30);
+        assert_eq!(
+            (age.words.as_str(), age.stale),
+            ("Updated 1 min ago", false)
+        );
+        // With only the old item on screen its own age is shown.
+        data.books = vec![book(MEXALLON, NOW - three_days)];
+        assert_eq!(age_text(&shared, &data, 15, 30).words, "Updated 72 h ago");
+    }
+
+    #[test]
     fn the_header_age_counts_from_the_books_and_is_not_stale_while_the_price_file_is_within_its_limit()
      {
         let env = env();
@@ -2884,20 +3047,16 @@ mod tests {
     }
 
     #[test]
-    fn an_unsaved_pair_names_its_hub_price_column_after_the_destination() {
+    fn an_unsaved_pair_shows_both_sell_ways_and_its_source_sell_column() {
         let env = env();
         let mut seeded = shared(&env);
         seed_books(&mut seeded, &[TRITANIUM], NOW);
-        let mut harness = harness(seeded);
-        assert!(harness.query_by_label("Amarr VIII buy orders").is_some());
-        assert!(harness.query_by_label("Not saved buy orders").is_none());
+        let harness = harness(seeded);
         assert!(harness.query_by_label("Jita 4-4 sell").is_some());
-
-        harness.get_by_label("Price List").click();
-        harness.run_steps(3);
-        assert!(harness.query_by_label("Amarr VIII list").is_some());
-        assert!(harness.query_by_label("Amarr VIII buy orders").is_none());
-        assert!(harness.query_by_label("Jita 4-4 sell").is_some());
+        assert!(harness.query_by_label("Sell now").is_some());
+        assert!(harness.query_by_label("List").is_some());
+        assert!(harness.query_by_label("Price Sell now").is_none());
+        assert!(harness.query_by_label("Price List").is_none());
     }
 
     fn column_header_rects(harness: &Harness<'_, Bench>, labels: &[&str]) -> Vec<egui::Rect> {
@@ -2945,7 +3104,8 @@ mod tests {
         let last = rects.last().expect("at least one column");
         assert!(
             last.right() <= card_right && last.right() >= card_right - 24.0,
-            "the last column ends at {} not the card's right padding {card_right}",
+            "the last column {} ends at {} not the card's right padding {card_right}; rects {rects:?}",
+            labels.last().copied().unwrap_or(""),
             last.right()
         );
     }
@@ -2967,6 +3127,8 @@ mod tests {
                 "Days left",
                 "To buy",
                 "Cost",
+                "Sell now",
+                "List",
             ],
         );
 
@@ -2976,9 +3138,9 @@ mod tests {
             &[
                 "Item",
                 "Jita 4-4 sell",
-                "Main buy orders",
+                "Sell now",
+                "List",
                 "Sold/day (Domain)",
-                "Profit/unit",
                 "ISK/m³",
                 "Qty",
                 "Profit",
@@ -2991,9 +3153,9 @@ mod tests {
             &[
                 "Item",
                 "Jita 4-4 sell",
-                "Amarr VIII buy orders",
+                "Sell now",
+                "List",
                 "Sold/day (Domain)",
-                "Profit/unit",
                 "ISK/m³",
                 "Qty",
                 "Profit",

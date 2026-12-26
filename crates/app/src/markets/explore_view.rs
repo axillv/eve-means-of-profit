@@ -41,6 +41,7 @@ use super::flags::{self, Tag};
 use super::footer;
 use super::freight::Freight;
 use super::hover::{self, FreightPart, HoverData, ProfitInput, ProfitReceipt};
+use super::sell_ways::{self, Comparison, Ways};
 
 /// Days in a week: the sales history is kept by the week and shown by the day.
 const DAYS_PER_WEEK: u64 = 7;
@@ -129,7 +130,6 @@ pub(crate) fn set_pair_top_n(ctx: &Context, top_n: u32) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Config {
     filter: Filter,
-    price_mode: PriceMode,
     top_n: u32,
     min_sold_per_day: u32,
     buy_style: BuyStyle,
@@ -163,6 +163,9 @@ struct ItemMeta {
     profit_receipt: Option<ProfitReceipt>,
     profit_source: String,
     fetched_at: i64,
+    ways: Ways,
+    chosen: SellMode,
+    comparison: Comparison,
 }
 
 /// The whole calculation of one frame, with nothing drawn.
@@ -255,17 +258,12 @@ pub fn show(
     let config = match &data.hub {
         Some(hub) => Config {
             filter: kept.filter,
-            price_mode: hub.price_mode,
             top_n: hub.top_n,
             min_sold_per_day: hub.min_sold_per_day,
             buy_style: hub.buy_style,
         },
         None => Config {
             filter: kept.filter,
-            price_mode: match data.any_sell_mode {
-                SellMode::BuyOrders => PriceMode::SellNow,
-                SellMode::SellOrder => PriceMode::List,
-            },
             top_n: kept.top_n,
             min_sold_per_day: UNSAVED_MIN_SOLD,
             buy_style: data.any_buy_style,
@@ -279,7 +277,6 @@ pub fn show(
     let now = (cx.clock)();
     let table_id = Id::new("markets explore table");
     let mut top_clicked = false;
-    let mut price_click = None;
     let mut filter_click = None;
     let mut pending_actions: Vec<PendingAction> = Vec::new();
     let mut drawn_shown = Vec::new();
@@ -308,16 +305,6 @@ pub fn show(
                 &format!("{} sold/day", config.min_sold_per_day),
                 ChipState::Plain,
             );
-            for (mode, label) in [(PriceMode::SellNow, "Sell now"), (PriceMode::List, "List")] {
-                let state = if config.price_mode == mode {
-                    ChipState::Open
-                } else {
-                    ChipState::Plain
-                };
-                if controls::compact_chip(ui, &style, "Price", label, state).clicked() {
-                    price_click = Some(mode);
-                }
-            }
             if let Some(count) = could_not_price
                 && count > 0
             {
@@ -356,7 +343,7 @@ pub fn show(
                 ui.allocate_exact_size(vec2(ui.available_width(), table_height), Sense::hover());
             {
                 let mut draw = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
-                    if !matches!(column, "item" | "unit" | "m3" | "profit") {
+                    if !matches!(column, "item" | "sell_now" | "list" | "m3" | "profit") {
                         return false;
                     }
                     let Some(meta) = built
@@ -366,10 +353,31 @@ pub fn show(
                     else {
                         return false;
                     };
-                    if column == "item" {
-                        draw_item_cell(ui, &style, data, inputs, meta, &mut pending_actions);
-                    } else if !draw_profit_cell(ui, &style, &built, meta, column, now) {
-                        return false;
+                    match column {
+                        "item" => {
+                            draw_item_cell(ui, &style, data, inputs, meta, &mut pending_actions);
+                        }
+                        "sell_now" | "list" => {
+                            let mode = if column == "sell_now" {
+                                SellMode::BuyOrders
+                            } else {
+                                SellMode::SellOrder
+                            };
+                            draw_sell_cell(
+                                ui,
+                                &style,
+                                meta,
+                                mode,
+                                sep,
+                                data.hub.as_ref().map(|hub| hub.id),
+                                &mut pending_actions,
+                            );
+                        }
+                        _ => {
+                            if !draw_profit_cell(ui, &style, &built, meta, column, now) {
+                                return false;
+                            }
+                        }
                     }
                     true
                 };
@@ -421,9 +429,6 @@ pub fn show(
             _ => DEFAULT_TOP_N,
         };
         set_top_n(cx, data, &context, &mut kept, &mut config, next);
-    }
-    if let Some(mode) = price_click {
-        set_price_mode(cx, data, &mut config, mode);
     }
     if let Some(next) = filter_click {
         kept.filter = next;
@@ -501,28 +506,6 @@ fn set_top_n(
     }
 }
 
-/// Saves a price-mode click on a saved hub, or keeps it for an unsaved pair.
-fn set_price_mode(cx: &mut Shared, data: &mut PageData, config: &mut Config, mode: PriceMode) {
-    if let Some(mut changed) = data.hub.clone() {
-        changed.price_mode = mode;
-        match cx.store.save_hub(&changed) {
-            Ok(()) => {
-                data.hub = Some(changed);
-                data.invalidate();
-            }
-            Err(error) => cx.notices.push(Notice::error(format!(
-                "Could not save the hub's price mode: {error}"
-            ))),
-        }
-    } else {
-        data.any_sell_mode = match mode {
-            PriceMode::SellNow => SellMode::BuyOrders,
-            PriceMode::List => SellMode::SellOrder,
-        };
-        config.price_mode = mode;
-    }
-}
-
 /// The broker fees on the two sides of the route.
 #[derive(Debug, Clone, Copy)]
 struct RouteFees {
@@ -562,11 +545,8 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
         spike: data.settings.spike,
         dip: data.settings.dip,
     };
-    let hub_label = match config.price_mode {
-        PriceMode::SellNow => format!("{} buy orders", inputs.hub_name),
-        PriceMode::List => format!("{} list", inputs.hub_name),
-    };
-    let columns = columns(&hub_label, inputs.region_name, inputs.source_name);
+    let columns = columns(inputs.region_name, inputs.source_name);
+    let setting = hub.map_or(data.any_sell_mode, |hub| hub.sell_style);
     let mut failed = 0usize;
     let mut counts = Counts::default();
     let mut candidates: Vec<Candidate> = Vec::new();
@@ -579,8 +559,24 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             .get(&book.type_id)
             .copied()
             .unwrap_or(config.buy_style);
-        let receipt = match price_book(book, inputs, style, config.price_mode, fees, fill_days, tax)
-        {
+        let Some(cost) = sell_ways::source_cost(book, style, fees.buy) else {
+            failed = failed.saturating_add(1);
+            continue;
+        };
+        let Some(unit_freight) =
+            sell_ways::freight_unit(inputs.freight, book.type_id, book.unit_volume, cost.goods)
+        else {
+            failed = failed.saturating_add(1);
+            continue;
+        };
+        let ways = sell_ways::unit_profits(book, cost.unit_cost, unit_freight, tax, fees.sell);
+        let saved = data.sell_choice(book.type_id);
+        let chosen = sell_ways::in_use(saved, setting, ways);
+        let mode = match chosen {
+            SellMode::BuyOrders => PriceMode::SellNow,
+            SellMode::SellOrder => PriceMode::List,
+        };
+        let receipt = match price_book(book, inputs, style, mode, fees, fill_days, tax) {
             PriceAttempt::Priced(receipt) => receipt,
             PriceAttempt::Missing | PriceAttempt::Failed => {
                 // A failed count cannot overflow: it is bounded by the length of `data.books`.
@@ -612,24 +608,8 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             continue;
         }
         let lowest_sell = book.sell.iter().map(|order| order.price).min();
-        let (profit_sell_now, profit_list) = match config.price_mode {
-            PriceMode::SellNow => (
-                Some(current.net_per_unit),
-                price_net(book, inputs, style, PriceMode::List, fees, fill_days, tax),
-            ),
-            PriceMode::List => (
-                price_net(
-                    book,
-                    inputs,
-                    style,
-                    PriceMode::SellNow,
-                    fees,
-                    fill_days,
-                    tax,
-                ),
-                Some(current.net_per_unit),
-            ),
-        };
+        let profit_sell_now = ways.sell_now;
+        let profit_list = ways.list;
         let mut tags = Vec::new();
         if let Some(reads) = data.reads.get(&book.type_id)
             && let Some(tag) = flags::supply(reads)
@@ -668,7 +648,7 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             continue;
         };
         let profit_before_freight = Some(adjusted.profit_before_freight);
-        let cost = current.buy_spend;
+        let cost_total = current.buy_spend;
         let name = inputs
             .names
             .get(&book.type_id)
@@ -678,9 +658,9 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
         let cells = vec![
             Cell::text(name.clone()),
             lowest_sell.map_or_else(missing_cell, |price| money_cell(price, sep)),
-            money_cell(current.avg_sell, sep),
-            Cell::int(i128::from(sold), grouped(sold)),
-            money_cell(current.net_per_unit, sep),
+            sell_cell(ways, SellMode::BuyOrders, sep),
+            sell_cell(ways, SellMode::SellOrder, sep),
+            sold_cell(Some(sold_week), sep),
             money_cell(current.profit_per_m3, sep),
             Cell::int(i128::from(current.units), grouped(current.units)),
             money_cell(current.run_profit, sep),
@@ -690,7 +670,7 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             &adjusted,
             inputs,
             style,
-            config.price_mode == PriceMode::List,
+            chosen == SellMode::SellOrder,
             tax,
             fees,
         );
@@ -698,6 +678,25 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             "{}, ESI",
             hover::source_label(inputs.source_name, style == BuyStyle::BuyOrder)
         );
+        let listed =
+            sell_ways::listed_units(data.dest_orders.sells.get(&book.type_id).map(Vec::as_slice))
+                .unwrap_or(0);
+        let source_label = hover::source_label(inputs.source_name, style == BuyStyle::BuyOrder);
+        let comparison = sell_ways::compare(&sell_ways::CompareInput {
+            book,
+            source_price: cost.goods,
+            unit_cost: cost.unit_cost,
+            unit_freight,
+            tax,
+            sell_fee: fees.sell,
+            source_fee_rate: (style == BuyStyle::BuyOrder).then(|| books::broker_percent(fees.buy)),
+            freight: inputs.freight,
+            units_to_buy: current.units,
+            listed,
+            sold_week: Some(sold_week),
+            source_label,
+            ways,
+        });
         let meta = ItemMeta {
             type_id: book.type_id,
             name: name.clone(),
@@ -709,12 +708,15 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             hover_style: hover_style(style),
             profit_sell_now,
             profit_list,
-            sell_list: config.price_mode == PriceMode::List,
+            sell_list: chosen == SellMode::SellOrder,
             buy_now: lowest_sell,
             buy_order: order_price,
             profit_receipt,
             profit_source,
             fetched_at: book.fetched_at,
+            ways,
+            chosen,
+            comparison,
         };
         let shown = footer::Shown {
             name,
@@ -723,7 +725,7 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             volume,
             unit_volume: book.unit_volume,
             unit_value: current.avg_buy,
-            cost,
+            cost: cost_total,
             profit: current.run_profit,
             profit_before_freight,
             order_price,
@@ -784,8 +786,8 @@ struct Candidate {
     shown: footer::Shown,
 }
 
-/// The Explore table's columns, with the hub's price-mode header.
-fn columns(hub_label: &str, region_name: &str, source_name: &str) -> Vec<Column> {
+/// The Explore table's columns, with both ways to sell side by side.
+fn columns(region_name: &str, source_name: &str) -> Vec<Column> {
     let sold_label = if region_name.is_empty() {
         "Sold/day".to_owned()
     } else {
@@ -802,45 +804,73 @@ fn columns(hub_label: &str, region_name: &str, source_name: &str) -> Vec<Column>
             id: "source",
             label: format!("{source_name} sell"),
             kind: ColumnKind::Money,
-            width: 105.0,
+            width: 104.0,
         },
         Column {
-            id: "hub",
-            label: hub_label.to_owned(),
+            id: "sell_now",
+            label: "Sell now".to_owned(),
             kind: ColumnKind::Money,
-            width: 170.0,
+            width: 104.0,
+        },
+        Column {
+            id: "list",
+            label: "List".to_owned(),
+            kind: ColumnKind::Money,
+            width: 104.0,
         },
         Column {
             id: "sold",
             label: sold_label,
             kind: ColumnKind::Number,
-            width: 125.0,
-        },
-        Column {
-            id: "unit",
-            label: "Profit/unit".to_owned(),
-            kind: ColumnKind::Money,
-            width: 100.0,
+            width: 128.0,
         },
         Column {
             id: "m3",
             label: "ISK/m³".to_owned(),
             kind: ColumnKind::Money,
-            width: 96.0,
+            width: 104.0,
         },
         Column {
             id: "qty",
             label: "Qty".to_owned(),
             kind: ColumnKind::Number,
-            width: 70.0,
+            width: 84.0,
         },
         Column {
             id: "profit",
             label: "Profit".to_owned(),
             kind: ColumnKind::Money,
-            width: 90.0,
+            width: 96.0,
         },
     ]
+}
+
+/// A sell-way cell: the unit profit or the dash when that way has no price.
+fn sell_cell(ways: Ways, mode: SellMode, sep: Separators) -> Cell {
+    let Some(profit) = ways.profit(mode) else {
+        return missing_cell();
+    };
+    Cell {
+        text: fmt::cell(profit, sep).replace('-', "\u{2212}"),
+        lead: None,
+        note: None,
+        plain: profit.to_plain(),
+        key: SortKey::Int(i128::from(profit.ten_thousandths())),
+    }
+}
+
+/// The units sold a day of a week's history, keeping the week's units for the exact order.
+fn sold_cell(week_units: Option<u64>, sep: Separators) -> Cell {
+    let Some(week) = week_units else {
+        return missing_cell();
+    };
+    Cell {
+        text: sell_ways::per_day_text(week, sep),
+        lead: None,
+        note: None,
+        plain: sell_ways::per_day_text(week, Separators::CommaDot),
+        key: SortKey::Int(i128::from(week)),
+    }
 }
 
 /// A missing cell, drawn as the Markets dash.
@@ -1116,30 +1146,62 @@ fn price_book(
     }
 }
 
-/// The net profit per unit of one price mode, when that mode makes a row.
-fn price_net(
-    book: &Book,
-    inputs: &Inputs<'_>,
-    style: BuyStyle,
-    mode: PriceMode,
-    fees: RouteFees,
-    fill_days: Option<u32>,
-    tax: Rate,
-) -> Option<Money> {
-    match price_book(book, inputs, style, mode, fees, fill_days, tax) {
-        PriceAttempt::Priced(receipt) if receipt.row.units > 0 => {
-            adjusted_row(receipt, book, inputs).map(|adjusted| adjusted.row.net_per_unit)
-        }
-        PriceAttempt::Priced(_) | PriceAttempt::Missing | PriceAttempt::Failed => None,
-    }
-}
-
 /// A saved hub's buy style as the hover receipt shows it.
 fn hover_style(style: BuyStyle) -> buy_style::Style {
     match style {
         BuyStyle::SellOrders => buy_style::Style::SellOrders,
         BuyStyle::BuyOrder => buy_style::Style::BuyOrder,
     }
+}
+
+/// Draws one sell-way cell: bold and coloured when in use, muted otherwise; clicking the other
+/// profit asks the caller to save it, and hovering either shows the comparison card.
+fn draw_sell_cell(
+    ui: &mut Ui,
+    style: &Style,
+    meta: &ItemMeta,
+    mode: SellMode,
+    sep: Separators,
+    hub_id: Option<i64>,
+    pending: &mut Vec<PendingAction>,
+) {
+    let chosen = meta.chosen == mode;
+    let profit = meta.ways.profit(mode);
+    let text = profit.map_or_else(
+        || fmt::MISSING.to_owned(),
+        |profit| fmt::cell(profit, sep).replace('-', "\u{2212}"),
+    );
+    let font = crate::theme::text::Text {
+        semibold: chosen && profit.is_some(),
+        ..crate::theme::text::BODY
+    };
+    let color = if !chosen {
+        style.mute
+    } else {
+        match profit {
+            Some(value) if value > Money::ZERO => style.pos,
+            Some(value) if value < Money::ZERO => style.stale,
+            Some(_) => style.text,
+            None => style.mute,
+        }
+    };
+    let clickable = !chosen && profit.is_some();
+    let label = Label::new(RichText::new(text).font(font.font()).color(color)).selectable(false);
+    let response = if clickable {
+        ui.add(label.sense(Sense::click()))
+    } else {
+        ui.add(label)
+    };
+    if clickable && response.clicked() {
+        pending.push(PendingAction {
+            action: ItemAction::SetSell(mode),
+            hub_id,
+            type_id: meta.type_id,
+        });
+    }
+    response.on_hover_ui(|ui| {
+        hover::show_comparison(ui, style, &meta.name, &meta.comparison, sep);
+    });
 }
 
 /// Draws a Profit/unit, ISK/m³ or Profit cell and shows its profit receipt on hover.
@@ -1258,12 +1320,11 @@ fn draw_item_cell(
     {
         pending.push(PendingAction {
             action: ItemAction::AddStock,
-            hub_id,
+            hub_id: Some(hub_id),
             type_id: meta.type_id,
         });
     }
     if let Some(response) = cell_response {
-        let hub_id = hub_id.unwrap_or_default();
         response.context_menu(|ui| {
             let mut action = None;
             let stock_label = if meta.in_stock {
@@ -1312,7 +1373,7 @@ fn draw_item_cell(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingAction {
     action: ItemAction,
-    hub_id: i64,
+    hub_id: Option<i64>,
     type_id: TypeId,
 }
 
@@ -1324,22 +1385,41 @@ enum ItemAction {
     Hide,
     Show,
     SetStyle(BuyStyle),
+    SetSell(SellMode),
 }
 
 /// Saves one item action and marks the page snapshot stale; a failed save is one error notice.
 fn apply_action(
     action: ItemAction,
-    hub_id: i64,
+    hub_id: Option<i64>,
     type_id: TypeId,
     cx: &mut Shared,
     data: &mut PageData,
 ) {
+    if let ItemAction::SetSell(mode) = action {
+        if let Some(hub_id) = hub_id {
+            match cx.store.set_item_sell(hub_id, type_id, mode) {
+                Ok(()) => {
+                    data.note_sell_choice(type_id, mode);
+                    data.invalidate();
+                }
+                Err(error) => cx
+                    .notices
+                    .push(Notice::error(format!("Could not update the item: {error}"))),
+            }
+        } else {
+            data.note_sell_choice(type_id, mode);
+        }
+        return;
+    }
+    let hub_id = hub_id.unwrap_or_default();
     let result = match action {
         ItemAction::AddStock => cx.store.set_stock_item(hub_id, type_id),
         ItemAction::RemoveStock => cx.store.remove_stock_item(hub_id, type_id),
         ItemAction::Hide => cx.store.set_hidden(hub_id, type_id, true),
         ItemAction::Show => cx.store.set_hidden(hub_id, type_id, false),
         ItemAction::SetStyle(style) => cx.store.set_item_style(hub_id, type_id, Some(style)),
+        ItemAction::SetSell(_) => Ok(()),
     };
     match result {
         Ok(()) => data.invalidate(),
@@ -1455,7 +1535,6 @@ mod tests {
     fn base_config() -> Config {
         Config {
             filter: Filter::All,
-            price_mode: PriceMode::SellNow,
             top_n: DEFAULT_TOP_N,
             min_sold_per_day: UNSAVED_MIN_SOLD,
             buy_style: BuyStyle::SellOrders,
@@ -1493,7 +1572,11 @@ mod tests {
         let sell_now = build(&data, &inputs, base_config(), Separators::CommaDot);
         assert_eq!(
             sell_now.columns.get(2).map(|column| column.label.as_str()),
-            Some("Amamake buy orders")
+            Some("Sell now")
+        );
+        assert_eq!(
+            sell_now.columns.get(3).map(|column| column.label.as_str()),
+            Some("List")
         );
         assert_eq!(sell_now.rows.len(), 1);
         let row = sell_now.rows.first().expect("one row");
@@ -1523,18 +1606,12 @@ mod tests {
         );
         assert_eq!(core_sell_now.run_profit, isk("13,650.00"));
 
+        data.any_sell_mode = SellMode::SellOrder;
         let list = build(
             &data,
             &inputs,
-            Config {
-                price_mode: PriceMode::List,
-                ..base_config()
-            },
+            Config { ..base_config() },
             Separators::CommaDot,
-        );
-        assert_eq!(
-            list.columns.get(2).map(|column| column.label.as_str()),
-            Some("Amamake list")
         );
         let row = list.rows.first().expect("one row");
         assert_eq!(
@@ -1890,7 +1967,8 @@ mod tests {
         let harness = harness(state);
         assert!(harness.query_by_label("Tritanium").is_some());
         assert!(harness.query_by_label("In stock").is_some());
-        assert!(harness.query_by_label("Amamake buy orders").is_some());
+        assert!(harness.query_by_label("Sell now").is_some());
+        assert!(harness.query_by_label("List").is_some());
     }
 
     #[test]
@@ -2062,8 +2140,6 @@ mod tests {
             "Explore",
             "Top 50",
             "Min 5 sold/day",
-            "Price Sell now",
-            "Price List",
             "All 1",
             "Buy now 1",
             "Buy orders 0",
@@ -2192,12 +2268,12 @@ mod tests {
 
     #[test]
     fn explore_columns_use_the_source_name_and_drop_empty_region_brackets() {
-        let with_region = columns("Amamake buy orders", "Heimatar", "Heimatar");
+        let with_region = columns("Heimatar", "Heimatar");
         assert_eq!(with_region[1].label, "Heimatar sell");
-        assert_eq!(with_region[3].label, "Sold/day (Heimatar)");
-        let no_region = columns("Amamake buy orders", "", "Source");
+        assert_eq!(with_region[4].label, "Sold/day (Heimatar)");
+        let no_region = columns("", "Source");
         assert_eq!(no_region[1].label, "Source sell");
-        assert_eq!(no_region[3].label, "Sold/day");
+        assert_eq!(no_region[4].label, "Sold/day");
     }
 
     #[test]
@@ -2275,7 +2351,7 @@ mod tests {
             Volume::parse_decimal("5").expect("a volume")
         );
         let cells = &built.rows[0].cells;
-        assert_eq!(cells[4].text, "153,577");
+        assert_eq!(cells[2].text, "153,577");
         assert_eq!(cells[5].text, "30,715");
         assert_eq!(cells[7].text, "1.5M");
 
@@ -2352,7 +2428,7 @@ mod tests {
         assert_eq!(row.profit, isk("2,690,770.00"));
         assert_eq!(row.profit_before_freight, Some(isk("2,877,000.00")));
         let cells = &built.rows[0].cells;
-        assert_eq!(cells[4].text, "134,539");
+        assert_eq!(cells[2].text, "153,577");
         assert_eq!(cells[5].text, "26,908");
         // The footer's shared quote adds the 50,000 contract charge once on top of the row's
         // unit freight, so the row's profit minus that fixed part equals the footer's profit.
@@ -2686,10 +2762,7 @@ mod tests {
         let built = build(
             &data,
             &inputs,
-            Config {
-                price_mode: PriceMode::List,
-                ..base_config()
-            },
+            Config { ..base_config() },
             Separators::CommaDot,
         );
         assert_eq!(built.failed, 0);

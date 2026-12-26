@@ -73,6 +73,10 @@ pub struct PageData {
     pub stock: BTreeSet<TypeId>,
     pub hidden: BTreeSet<TypeId>,
     pub item_styles: BTreeMap<TypeId, BuyStyle>,
+    /// Saved sell choices of the loaded hub's items.
+    pub item_sells: BTreeMap<TypeId, SellMode>,
+    /// Sell choices made on an unsaved pair during this run.
+    pub any_item_sells: BTreeMap<TypeId, SellMode>,
     pub characters: BTreeSet<u64>,
     pub settings: MarketSettings,
     pub cargo_pick: Choice,
@@ -105,6 +109,8 @@ impl Default for PageData {
             stock: BTreeSet::new(),
             hidden: BTreeSet::new(),
             item_styles: BTreeMap::new(),
+            item_sells: BTreeMap::new(),
+            any_item_sells: BTreeMap::new(),
             characters: BTreeSet::new(),
             settings,
             cargo_pick,
@@ -128,6 +134,7 @@ struct HubSnapshot {
     stock: BTreeSet<TypeId>,
     hidden: BTreeSet<TypeId>,
     item_styles: BTreeMap<TypeId, BuyStyle>,
+    item_sells: BTreeMap<TypeId, SellMode>,
     characters: BTreeSet<u64>,
 }
 
@@ -169,6 +176,7 @@ impl PageData {
                 self.stock = loaded.snapshot.stock;
                 self.hidden = loaded.snapshot.hidden;
                 self.item_styles = loaded.snapshot.item_styles;
+                self.item_sells = loaded.snapshot.item_sells;
                 self.characters = loaded.snapshot.characters;
                 self.settings = loaded.settings;
                 self.cargo_pick = loaded.cargo_pick;
@@ -198,6 +206,7 @@ impl PageData {
         self.stock.clear();
         self.hidden.clear();
         self.item_styles.clear();
+        self.item_sells.clear();
         self.characters.clear();
         self.cargo_pick = self.settings.cargo.chosen;
         self.budget_pick = None;
@@ -213,6 +222,34 @@ impl PageData {
     /// Marks the snapshot stale so the next [`Self::ensure`] reloads it.
     pub fn invalidate(&mut self) {
         self.dirty = true;
+    }
+
+    /// The saved sell choice in use for one item on the active saved hub, or the pair's choice
+    /// kept for this run; `None` when the item has no saved choice.
+    pub fn sell_choice(&self, type_id: TypeId) -> Option<SellMode> {
+        match self.active {
+            PageHub::Saved(_) => self.item_sells.get(&type_id).copied(),
+            PageHub::Any { .. } => self.any_item_sells.get(&type_id).copied(),
+        }
+    }
+
+    /// Remembers a sell choice for one item at once, on the saved hub or for the pair this run,
+    /// and moves the revision so the views work out their numbers again.
+    pub fn note_sell_choice(&mut self, type_id: TypeId, mode: SellMode) {
+        match self.active {
+            PageHub::Saved(_) => {
+                self.item_sells.insert(type_id, mode);
+            }
+            PageHub::Any { .. } => {
+                self.any_item_sells.insert(type_id, mode);
+            }
+        }
+        self.bump_revision();
+    }
+
+    /// Moves the revision without marking the snapshot stale, for settings kept in memory.
+    pub fn touch(&mut self) {
+        self.bump_revision();
     }
 
     /// Switches to the saved hub with `id`, dropping the books and marking the snapshot stale.
@@ -308,6 +345,7 @@ fn load(
                 stock: BTreeSet::new(),
                 hidden: BTreeSet::new(),
                 item_styles: BTreeMap::new(),
+                item_sells: BTreeMap::new(),
                 characters: all.iter().copied().collect(),
             },
             from_station,
@@ -366,6 +404,9 @@ fn saved_snapshot(store: &mut Store, hub: &Hub, all: &[u64]) -> Result<HubSnapsh
         .hub_item_styles(hub.id)
         .map_err(|error| error.to_string())?;
     item_styles.extend(overrides);
+    let item_sells = store
+        .hub_item_sells(hub.id)
+        .map_err(|error| error.to_string())?;
     let chosen = store
         .hub_characters(hub.id)
         .map_err(|error| error.to_string())?;
@@ -381,6 +422,7 @@ fn saved_snapshot(store: &mut Store, hub: &Hub, all: &[u64]) -> Result<HubSnapsh
         stock,
         hidden,
         item_styles,
+        item_sells,
         characters,
     })
 }

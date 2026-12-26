@@ -27,6 +27,7 @@ use super::hover::{
     self, BrokerLine, FreightPart, HoverData, ProfitInput, ProfitReceipt, Restock as HoverRestock,
 };
 use super::inputs::StockValue;
+use super::sell_ways::{self, Comparison, RowWays, WayMap, Ways};
 use crate::Shared;
 use crate::kit::cards::table_card;
 use crate::kit::controls::{self, ChipState};
@@ -59,6 +60,7 @@ pub struct Inputs<'a> {
     pub left_out: usize,
     pub freight: &'a Freight,
     pub values: &'a BTreeMap<TypeId, StockValue>,
+    pub ways: &'a WayMap,
 }
 
 /// The rows drawn, in drawn order, for the footer, and whether the Buy orders list is showing.
@@ -109,6 +111,10 @@ struct Line {
     style: BuyStyle,
     profit: Option<ProfitReceipt>,
     profit_source: String,
+    /// Both ways to sell this row and the way in use.
+    row_ways: RowWays,
+    /// The comparison card shown when hovering either sell profit.
+    comparison: Option<Comparison>,
     /// The source station's short name for the row's cap reason.
     source_name: String,
 }
@@ -375,8 +381,34 @@ fn lines_from_named(
             .cloned()
             .unwrap_or_else(|| format!("type {type_id}"));
         let style = style_of(data, hub, type_id);
+        let row_ways = inputs.ways.get(&type_id).copied().unwrap_or(RowWays {
+            ways: Ways {
+                sell_now: Some(item.unit_profit),
+                list: None,
+            },
+            chosen: hub.sell_style,
+        });
         let profit_source = receipt_source(data, type_id, style, source_name, now);
-        let profit = restock_profit(data, hub, inputs, row, &item, style, source_name);
+        let profit = restock_profit(
+            data,
+            hub,
+            inputs,
+            row,
+            &item,
+            style,
+            row_ways.chosen,
+            source_name,
+        );
+        let comparison = restock_comparison(
+            data,
+            hub,
+            inputs,
+            row,
+            &item,
+            style,
+            row_ways.ways,
+            source_name,
+        );
         lines.push(Line {
             row: *row,
             item,
@@ -385,6 +417,8 @@ fn lines_from_named(
             style,
             profit,
             profit_source,
+            row_ways,
+            comparison,
             source_name: source_name.to_owned(),
         });
     }
@@ -410,6 +444,10 @@ fn receipt_source(
 }
 
 /// The profit/unit receipt of one Restock row, worked out with the same values as the row.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one row's receipt: page data, hub, inputs, row, item, buy style, chosen way and source"
+)]
 fn restock_profit(
     data: &PageData,
     hub: &Hub,
@@ -417,6 +455,7 @@ fn restock_profit(
     row: &RestockRow,
     item: &RestockItem,
     style: BuyStyle,
+    chosen: SellMode,
     source_name: &str,
 ) -> Option<ProfitReceipt> {
     if inputs.unknown_profit.contains(&row.type_id) {
@@ -427,11 +466,15 @@ fn restock_profit(
     let tax_rate = sales_rate(inputs.fees);
     let sell_fee = sell_broker(Some(hub), hub.to_station, inputs.fees);
     let buy_fee = buy_broker(Some(hub), hub.from_station, inputs.fees);
-    let sell_list = hub.sell_style == SellMode::SellOrder;
+    let sell_list = chosen == SellMode::SellOrder;
     let price = if sell_list {
         book.best_ask.and_then(one_step_under)?
     } else {
-        book.buy.iter().map(|order| order.price).max()?
+        book.buy
+            .iter()
+            .filter(|order| order.units > 0)
+            .map(|order| order.price)
+            .max()?
     };
     let sale = if sell_list {
         sell_order_per_unit(price, sell_fee, tax_rate).ok()?
@@ -516,6 +559,48 @@ fn restock_profit(
         source_broker,
         freight,
         total,
+    }))
+}
+
+/// The comparison card of one Restock row, from the same values its cells draw.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one row's card: page data, hub, inputs, row, item, buy style, ways and source"
+)]
+fn restock_comparison(
+    data: &PageData,
+    hub: &Hub,
+    inputs: &Inputs<'_>,
+    row: &RestockRow,
+    item: &RestockItem,
+    style: BuyStyle,
+    ways: Ways,
+    source_name: &str,
+) -> Option<Comparison> {
+    let book = book_of(data, row.type_id)?;
+    let value = inputs.values.get(&row.type_id)?;
+    let tax = sales_rate(inputs.fees);
+    let sell_fee = sell_broker(Some(hub), hub.to_station, inputs.fees);
+    let buy_fee = buy_broker(Some(hub), hub.from_station, inputs.fees);
+    let source_fee_rate = (style == BuyStyle::BuyOrder).then(|| broker_percent(buy_fee));
+    let sold_week = match hub.rate_mode {
+        RateMode::Region => item.region_sold_a_week,
+        RateMode::Yours => item.your_sold_a_week,
+    };
+    Some(sell_ways::compare(&sell_ways::CompareInput {
+        book,
+        source_price: value.unit_value,
+        unit_cost: item.unit_cost,
+        unit_freight: value.unit_freight,
+        tax,
+        sell_fee,
+        source_fee_rate,
+        freight: inputs.freight,
+        units_to_buy: row.to_buy,
+        listed: row.listed,
+        sold_week,
+        source_label: hover::source_label(source_name, style == BuyStyle::BuyOrder),
+        ways,
     }))
 }
 
@@ -722,7 +807,54 @@ fn restock_cells(
         days_cell(row.days_left, sep),
         buy,
         cost_cell(row, sep),
+        sell_cell(line.row_ways.ways, SellMode::BuyOrders, sep),
+        sell_cell(line.row_ways.ways, SellMode::SellOrder, sep),
     ]
+}
+
+/// A sell-way cell: the unit profit or the dash when that way has no price.
+fn sell_cell(ways: Ways, mode: SellMode, sep: Separators) -> Cell {
+    let Some(profit) = ways.profit(mode) else {
+        return missing_cell();
+    };
+    Cell {
+        text: fmt::cell(profit, sep).replace('-', "\u{2212}"),
+        lead: None,
+        note: None,
+        plain: profit.to_plain(),
+        key: SortKey::Int(i128::from(profit.ten_thousandths())),
+    }
+}
+
+/// The words and colour of one sell-way number, and whether it can be clicked.
+fn sell_way_look(
+    style: &Style,
+    line: &Line,
+    mode: SellMode,
+    sep: Separators,
+) -> (String, crate::theme::text::Text, egui::Color32, bool) {
+    let chosen = line.row_ways.chosen == mode;
+    let profit = line.row_ways.ways.profit(mode);
+    let text = profit.map_or_else(
+        || fmt::MISSING.to_owned(),
+        |profit| fmt::cell(profit, sep).replace('-', "\u{2212}"),
+    );
+    let font = crate::theme::text::Text {
+        semibold: chosen && profit.is_some(),
+        ..crate::theme::text::BODY
+    };
+    let color = if !chosen {
+        style.mute
+    } else {
+        match profit {
+            Some(value) if value > Money::ZERO => style.pos,
+            Some(value) if value < Money::ZERO => style.stale,
+            Some(_) => style.text,
+            None => style.mute,
+        }
+    };
+    let clickable = !chosen && profit.is_some();
+    (text, font, color, clickable)
 }
 
 fn buy_order_cells(line: &Line, data: &PageData) -> Vec<Cell> {
@@ -821,9 +953,9 @@ fn column(id: &'static str, label: &str, kind: ColumnKind, width: f32) -> Column
     }
 }
 
-fn columns(buy_orders: bool) -> [Column; 7] {
+fn columns(buy_orders: bool) -> Vec<Column> {
     if buy_orders {
-        [
+        vec![
             column("item", "Item", ColumnKind::Text, 200.0),
             column("qty", "Qty", ColumnKind::Number, 65.0),
             column("order", "Order price", ColumnKind::Money, 105.0),
@@ -833,14 +965,16 @@ fn columns(buy_orders: bool) -> [Column; 7] {
             column("status", "Status", ColumnKind::Text, 95.0),
         ]
     } else {
-        [
+        vec![
             column("item", "Item", ColumnKind::Text, 200.0),
-            column("listed", "Listed", ColumnKind::Number, 100.0),
-            column("price", "Price", ColumnKind::Money, 150.0),
-            column("sold", "Sold/day", ColumnKind::Number, 100.0),
-            column("days", "Days left", ColumnKind::Number, 110.0),
-            column("buy", "To buy", ColumnKind::Number, 140.0),
-            column("cost", "Cost", ColumnKind::Money, 110.0),
+            column("listed", "Listed", ColumnKind::Number, 74.0),
+            column("price", "Price", ColumnKind::Money, 126.0),
+            column("sold", "Sold/day", ColumnKind::Number, 84.0),
+            column("days", "Days left", ColumnKind::Number, 92.0),
+            column("buy", "To buy", ColumnKind::Number, 118.0),
+            column("cost", "Cost", ColumnKind::Money, 84.0),
+            column("sell_now", "Sell now", ColumnKind::Money, 96.0),
+            column("list", "List", ColumnKind::Money, 96.0),
         ]
     }
 }
@@ -866,15 +1000,10 @@ fn hover_row(
         .get(&line.row.type_id)
         .map_or(&[][..], Vec::as_slice);
     let item_sales = data.sales.items.get(&line.row.type_id);
-    let sell_list = hub.sell_style == SellMode::SellOrder;
-    let profit_known = !inputs.unknown_profit.contains(&line.row.type_id);
-    let (profit_sell_now, profit_list) = if !profit_known {
-        (None, None)
-    } else if sell_list {
-        (None, Some(line.item.unit_profit))
-    } else {
-        (Some(line.item.unit_profit), None)
-    };
+    let chosen = line.row_ways.chosen;
+    let sell_list = chosen == SellMode::SellOrder;
+    let profit_sell_now = line.row_ways.ways.sell_now;
+    let profit_list = line.row_ways.ways.list;
     let rate = match hub.rate_mode {
         RateMode::Region => line.item.region_sold_a_week,
         RateMode::Yours => line.item.your_sold_a_week,
@@ -1035,6 +1164,7 @@ pub fn show(
     let active_filter = std::cell::Cell::new(initial_filter);
     let mut rate_clicked = false;
     let mut pending_style = None;
+    let mut pending_sell: Option<(TypeId, SellMode)> = None;
     let mut drawn_shown = Vec::new();
     let mut drawn_buy_orders = false;
     let rate = match hub.rate_mode {
@@ -1102,6 +1232,32 @@ pub fn show(
                             true
                         }
                         "price" => price_cell(ui, &style, data, line),
+                        "sell_now" | "list" => {
+                            let mode = if column == "sell_now" {
+                                SellMode::BuyOrders
+                            } else {
+                                SellMode::SellOrder
+                            };
+                            let (text, font, color, clickable) =
+                                sell_way_look(&style, line, mode, sep);
+                            let label =
+                                Label::new(RichText::new(text).font(font.font()).color(color))
+                                    .selectable(false);
+                            let response = if clickable {
+                                ui.add(label.sense(egui::Sense::click()))
+                            } else {
+                                ui.add(label)
+                            };
+                            if clickable && response.clicked() {
+                                pending_sell = Some((line.row.type_id, mode));
+                            }
+                            if let Some(comparison) = &line.comparison {
+                                response.on_hover_ui(|ui| {
+                                    hover::show_comparison(ui, &style, &line.name, comparison, sep);
+                                });
+                            }
+                            true
+                        }
                         "days" => {
                             if matches!(line.row.days_left, DaysLeft::SoldOut) {
                                 marks::state(ui, &style, State::SoldOut, false);
@@ -1178,6 +1334,17 @@ pub fn show(
             Ok(()) => data.invalidate(),
             Err(error) => cx.notices.push(Notice::error(format!(
                 "Could not save the buy style: {error}"
+            ))),
+        }
+    }
+    if let Some((type_id, next_sell)) = pending_sell {
+        match cx.store.set_item_sell(hub.id, type_id, next_sell) {
+            Ok(()) => {
+                data.note_sell_choice(type_id, next_sell);
+                data.invalidate();
+            }
+            Err(error) => cx.notices.push(Notice::error(format!(
+                "Could not save the sell style: {error}"
             ))),
         }
     }
@@ -1279,6 +1446,14 @@ mod tests {
             style,
             profit: None,
             profit_source: String::new(),
+            row_ways: RowWays {
+                ways: Ways {
+                    sell_now: Some(tt_money(100)),
+                    list: Some(tt_money(100)),
+                },
+                chosen: SellMode::BuyOrders,
+            },
+            comparison: None,
             source_name: "Jita".to_owned(),
         }
     }
@@ -1314,6 +1489,7 @@ mod tests {
         let unknown_profit = BTreeSet::new();
         let freight = Freight::NotCounted;
         let values = BTreeMap::new();
+        let ways = WayMap::new();
         let inputs = Inputs {
             items: &items,
             names: &names,
@@ -1324,6 +1500,7 @@ mod tests {
             left_out: 0,
             freight: &freight,
             values: &values,
+            ways: &ways,
         };
         let rows = vec![
             a_row(7, DaysLeft::Days(30)),
@@ -1355,7 +1532,9 @@ mod tests {
                 "Sold/day",
                 "Days left",
                 "To buy",
-                "Cost"
+                "Cost",
+                "Sell now",
+                "List"
             ]
         );
         let keys: Vec<u64> = model.iter().map(|row| row.key).collect();
@@ -1371,6 +1550,7 @@ mod tests {
         let unknown_profit = BTreeSet::new();
         let freight = Freight::NotCounted;
         let values = BTreeMap::new();
+        let ways = WayMap::new();
         let inputs = Inputs {
             items: &items,
             names: &names,
@@ -1381,6 +1561,7 @@ mod tests {
             left_out: 0,
             freight: &freight,
             values: &values,
+            ways: &ways,
         };
         let mut hub = Hub::default();
         let region = settings_for(&hub);
@@ -1471,6 +1652,14 @@ mod tests {
             style: BuyStyle::SellOrders,
             profit: None,
             profit_source: String::new(),
+            row_ways: RowWays {
+                ways: Ways {
+                    sell_now: Some(tt_money(100)),
+                    list: Some(tt_money(100)),
+                },
+                chosen: SellMode::BuyOrders,
+            },
+            comparison: None,
             source_name: "Jita".to_owned(),
         };
         let shorter = Line {
@@ -1488,6 +1677,14 @@ mod tests {
             style: BuyStyle::SellOrders,
             profit: None,
             profit_source: String::new(),
+            row_ways: RowWays {
+                ways: Ways {
+                    sell_now: Some(tt_money(100)),
+                    list: Some(tt_money(100)),
+                },
+                chosen: SellMode::BuyOrders,
+            },
+            comparison: None,
             source_name: "Jita".to_owned(),
         };
         assert_eq!(
@@ -1587,6 +1784,7 @@ mod tests {
         left_out: usize,
         freight: Freight,
         values: BTreeMap<TypeId, StockValue>,
+        ways: WayMap,
         drawn: Drawn,
         card_rect: Rect,
     }
@@ -1611,6 +1809,7 @@ mod tests {
                     left_out: state.left_out,
                     freight: &state.freight,
                     values: &state.values,
+                    ways: &state.ways,
                 };
                 let mut tabs = |ui: &mut Ui| {
                     crate::kit::tabs::view_tabs(ui, &style, &["Restock", "Explore"], 0);
@@ -1659,6 +1858,7 @@ mod tests {
             left_out: 0,
             freight: Freight::NotCounted,
             values: BTreeMap::new(),
+            ways: WayMap::new(),
             drawn: Drawn::default(),
             card_rect: Rect::NOTHING,
         };
@@ -1704,6 +1904,7 @@ mod tests {
             left_out: 0,
             freight: Freight::NotCounted,
             values: BTreeMap::new(),
+            ways: WayMap::new(),
             drawn: Drawn::default(),
             card_rect: Rect::NOTHING,
         }
@@ -1936,6 +2137,7 @@ mod tests {
             left_out: built.left_out,
             freight: &built.freight,
             values: &built.values,
+            ways: &built.ways,
         };
         let hub = Hub::default();
         let lines = lines_from_named(&data, &hub, &inputs, &restocked.rows, "Jita", Some(0));
@@ -2046,6 +2248,7 @@ mod tests {
             left_out: built.left_out,
             freight: &built.freight,
             values: &built.values,
+            ways: &built.ways,
         };
         let hub = Hub::default();
         let lines = lines_from_named(&data, &hub, &inputs, &restocked.rows, "Jita", Some(0));
@@ -2083,6 +2286,7 @@ mod tests {
             left_out: built.left_out,
             freight: &built.freight,
             values: &built.values,
+            ways: &built.ways,
         };
         let hub = Hub::default();
         let lines = lines_from_named(&data, &hub, &inputs, &restocked.rows, "Jita", Some(0));

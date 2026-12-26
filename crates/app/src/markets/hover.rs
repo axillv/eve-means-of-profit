@@ -1,7 +1,7 @@
 //! The hover receipt of a Restock or Explore row: the asks, the player's position, demand,
 //! tags, restock lines, profits and buys, laid out from data the caller already worked out.
 
-use egui::Ui;
+use egui::{Align, CornerRadius, Frame, Label, Layout, Margin, RichText, Sense, Ui, vec2};
 use mop_core::fees::{BrokerFee, broker_charge};
 use mop_core::money::{Money, Rate};
 use mop_core::price_step::one_step_under;
@@ -12,9 +12,11 @@ use mop_store::orders::OwnOrder;
 use super::books::{Book, BookDetail};
 use super::buy_style::Style as BuyStyle;
 use super::flags::Tag;
+use super::sell_ways::{self, Comparison, FreightLine, Side, TimeToSell};
+use crate::kit::fmt::{self, Separators};
 use crate::kit::notes::{self, Receipt, ValueTone};
 use crate::orders::rows::grouped;
-use crate::theme::Style;
+use crate::theme::{Style, space, text};
 
 /// The literal value of a line whose number could not be worked out.
 const MISSING: &str = "Missing";
@@ -393,6 +395,342 @@ pub fn show_profit(ui: &mut Ui, style: &Style, title: &str, receipt: &ProfitRece
             total,
             source,
         },
+    );
+}
+
+/// The comparison card's width, matching the approved picture.
+const COMPARE_WIDTH: f32 = 400.0;
+/// The comparison card's row height and side padding.
+const COMPARE_ROW: f32 = 26.0;
+const COMPARE_PAD_X: i8 = 16;
+const COMPARE_PAD_Y: i8 = 12;
+
+/// A positive magnitude written with a minus sign, as a cost line.
+fn negative_money(amount: Money, sep: Separators) -> String {
+    Money::ZERO
+        .checked_sub(amount)
+        .map_or_else(|| fmt::MISSING.to_owned(), |value| signed_money(value, sep))
+}
+
+/// A signed amount with the picture's minus glyph.
+fn signed_money(amount: Money, sep: Separators) -> String {
+    fmt::isk(amount, sep).replace('-', "\u{2212}")
+}
+
+/// A signed amount in the short form.
+fn signed_short(amount: Money, sep: Separators) -> String {
+    fmt::short(amount, sep).replace('-', "\u{2212}")
+}
+
+fn side_money(value: Option<Money>, sep: Separators, negative: bool) -> String {
+    match value {
+        Some(amount) if negative => negative_money(amount, sep),
+        Some(amount) => signed_money(amount, sep),
+        None => fmt::MISSING.to_owned(),
+    }
+}
+
+fn time_text(time: Option<TimeToSell>) -> String {
+    match time {
+        Some(TimeToSell::AtOnce) => "At once".to_owned(),
+        Some(TimeToSell::UnderADay) => "Under a day".to_owned(),
+        Some(TimeToSell::Days(1)) => "1+ day".to_owned(),
+        Some(TimeToSell::Days(days)) => format!("{}+ days", grouped(days)),
+        Some(TimeToSell::NoSales) | None => fmt::MISSING.to_owned(),
+    }
+}
+
+fn units_text(side: &Side, list: bool) -> String {
+    match side.units {
+        Some(units) if side.price.is_some() => {
+            if list {
+                format!("{} to buy", grouped(units))
+            } else {
+                format!("{} wanted", grouped(units))
+            }
+        }
+        _ => fmt::MISSING.to_owned(),
+    }
+}
+
+struct CompareLayout<'a> {
+    style: &'a Style,
+    width: f32,
+    label_width: f32,
+}
+
+impl CompareLayout<'_> {
+    fn value_width(&self) -> f32 {
+        (self.width - self.label_width) / 2.0
+    }
+}
+
+fn compare_row(
+    ui: &mut Ui,
+    layout: &CompareLayout<'_>,
+    label: &str,
+    left: (&str, egui::Color32),
+    right: (&str, egui::Color32),
+    strong: bool,
+) {
+    let value_width = layout.value_width();
+    let label_width = layout.label_width;
+    let font = if strong {
+        text::Text {
+            semibold: true,
+            ..text::LABEL
+        }
+    } else {
+        text::LABEL
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.allocate_ui_with_layout(
+            vec2(label_width, COMPARE_ROW),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_width(label_width);
+                if !label.is_empty() {
+                    ui.add(
+                        Label::new(
+                            RichText::new(label)
+                                .font(font.font())
+                                .color(layout.style.mute),
+                        )
+                        .selectable(false),
+                    );
+                }
+            },
+        );
+        for (value, color) in [left, right] {
+            ui.allocate_ui_with_layout(
+                vec2(value_width, COMPARE_ROW),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.set_min_width(value_width);
+                    ui.add(
+                        Label::new(RichText::new(value).font(font.font()).color(color))
+                            .selectable(false),
+                    );
+                },
+            );
+        }
+    });
+}
+
+/// Draws the two ways side by side, as the approved comparison card shows them.
+pub fn show_comparison(
+    ui: &mut Ui,
+    style: &Style,
+    title: &str,
+    comparison: &Comparison,
+    sep: Separators,
+) {
+    let label_width = if comparison.excl_freight { 150.0 } else { 96.0 };
+    let width = COMPARE_WIDTH - f32::from(COMPARE_PAD_X) * 2.0;
+    let layout = CompareLayout {
+        style,
+        width,
+        label_width,
+    };
+    // The hover popup already draws the panel and its border.
+    Frame::NONE
+        .inner_margin(Margin::symmetric(COMPARE_PAD_X, COMPARE_PAD_Y))
+        .show(ui, |ui| {
+            ui.set_min_width(width);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.label(
+                RichText::new(title)
+                    .font(
+                        text::Text {
+                            semibold: true,
+                            ..text::LABEL
+                        }
+                        .font(),
+                    )
+                    .color(style.text),
+            );
+            ui.add_space(space::XS);
+            compare_row(
+                ui,
+                &layout,
+                "",
+                ("Sell now", style.mute),
+                ("List", style.mute),
+                false,
+            );
+            comparison_cost_rows(ui, &layout, comparison, sep);
+            comparison_final_rows(ui, &layout, comparison, sep);
+            ui.add_space(space::S);
+            let sold = comparison.sold_week.map_or_else(
+                || fmt::MISSING.to_owned(),
+                |week| sell_ways::per_day_text(week, sep),
+            );
+            let note = format!(
+                "{} listed, {} sold/day. Click a profit to switch.",
+                grouped(comparison.listed),
+                sold
+            );
+            ui.label(
+                RichText::new(note)
+                    .font(text::SMALL.font())
+                    .color(style.mute),
+            );
+        });
+}
+
+fn comparison_cost_rows(
+    ui: &mut Ui,
+    layout: &CompareLayout<'_>,
+    comparison: &Comparison,
+    sep: Separators,
+) {
+    let style = layout.style;
+    let now = &comparison.sell_now;
+    let list = &comparison.list;
+    compare_row(
+        ui,
+        layout,
+        "Price",
+        (&side_money(now.price, sep, false), style.text),
+        (&side_money(list.price, sep, false), style.text),
+        false,
+    );
+    compare_row(
+        ui,
+        layout,
+        "Tax and fees",
+        (&side_money(now.tax_fees, sep, true), style.text),
+        (&side_money(list.tax_fees, sep, true), style.text),
+        false,
+    );
+    compare_row(
+        ui,
+        layout,
+        &comparison.source_label,
+        (&negative_money(comparison.source_price, sep), style.text),
+        (&negative_money(comparison.source_price, sep), style.text),
+        false,
+    );
+    if let Some((rate, amount)) = comparison.source_fee {
+        let fee_label = format!("Broker fee {}%", rate.to_percent_string());
+        compare_row(
+            ui,
+            layout,
+            &fee_label,
+            (&negative_money(amount, sep), style.text),
+            (&negative_money(amount, sep), style.text),
+            false,
+        );
+    }
+    comparison_freight_row(ui, layout, comparison, sep);
+}
+
+fn comparison_freight_row(
+    ui: &mut Ui,
+    layout: &CompareLayout<'_>,
+    comparison: &Comparison,
+    sep: Separators,
+) {
+    let style = layout.style;
+    let now = &comparison.sell_now;
+    let list = &comparison.list;
+    match &comparison.freight {
+        FreightLine::NotCounted => compare_row(
+            ui,
+            layout,
+            "Freight",
+            ("Not counted", style.stale),
+            ("Not counted", style.stale),
+            false,
+        ),
+        FreightLine::SelfCarried => {
+            let zero = fmt::isk(Money::ZERO, sep);
+            compare_row(
+                ui,
+                layout,
+                "Freight, Self",
+                (&zero, style.text),
+                (&zero, style.text),
+                false,
+            );
+        }
+        FreightLine::Unknown(_) => compare_row(
+            ui,
+            layout,
+            "Freight",
+            ("—", style.text),
+            ("—", style.text),
+            false,
+        ),
+        FreightLine::Card => compare_row(
+            ui,
+            layout,
+            "Freight",
+            (&side_money(now.freight, sep, true), style.text),
+            (&side_money(list.freight, sep, true), style.text),
+            false,
+        ),
+    }
+}
+
+fn comparison_final_rows(
+    ui: &mut Ui,
+    layout: &CompareLayout<'_>,
+    comparison: &Comparison,
+    sep: Separators,
+) {
+    let style = layout.style;
+    let now = &comparison.sell_now;
+    let list = &comparison.list;
+    let (rule, _) = ui.allocate_exact_size(vec2(layout.width, 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rule, CornerRadius::ZERO, style.line);
+    let total_label = if comparison.excl_freight {
+        "Profit/unit (excl. freight)"
+    } else {
+        "Profit/unit"
+    };
+    compare_row(
+        ui,
+        layout,
+        total_label,
+        (&side_money(now.profit_unit, sep, false), style.text),
+        (&side_money(list.profit_unit, sep, false), style.text),
+        true,
+    );
+    compare_row(
+        ui,
+        layout,
+        "Units",
+        (&units_text(now, false), style.text),
+        (&units_text(list, true), style.text),
+        false,
+    );
+    compare_row(
+        ui,
+        layout,
+        "Profit",
+        (
+            &now.profit
+                .map_or_else(|| fmt::MISSING.to_owned(), |value| signed_short(value, sep)),
+            style.text,
+        ),
+        (
+            &list
+                .profit
+                .map_or_else(|| fmt::MISSING.to_owned(), |value| signed_short(value, sep)),
+            style.text,
+        ),
+        false,
+    );
+    compare_row(
+        ui,
+        layout,
+        "Time",
+        (&time_text(now.time), style.text),
+        (&time_text(list.time), style.text),
+        false,
     );
 }
 
@@ -1109,5 +1447,124 @@ mod tests {
         let (lines, _) = build(&fixture.data());
         // 100 own units at 60.00 ISK is 6,000.00: 5% broker 300.00 + 0.5% SCC 30.00 = 330.00.
         assert!(has(&lines, "Repost fee", "330.00"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one test fixes the whole approved picture card's numbers and wording"
+    )]
+    fn comparison_card_shows_the_picture_hobgoblin_numbers_and_notes() {
+        use crate::markets::freight::Freight;
+        use crate::markets::sell_ways::{self, CompareInput, TimeToSell, Ways};
+        use mop_core::trade_route::Order;
+        let book = Book {
+            type_id: 587,
+            fetched_at: 0,
+            unit_volume: Volume::parse_decimal("5").expect("a volume"),
+            sold_a_day: Some(45),
+            source_sold_a_day: None,
+            best_bid: None,
+            history_at: None,
+            middle: None,
+            out_of_reach: None,
+            sell: vec![Order {
+                price: isk("762,300.00"),
+                units: 262,
+            }],
+            buy: vec![Order {
+                price: isk("1,000,000.00"),
+                units: 120,
+            }],
+            best_ask: Some(isk("1,090,000.00")),
+        };
+        let freight = Freight::Card {
+            name: "Alliance courier".to_owned(),
+            card: mop_core::freight::RateCard::default(),
+            jumps: 0,
+        };
+        let tax = Rate::parse_percent("3.37").expect("a tax rate");
+        let sell_fee = BrokerFee::Npc(Rate::parse_percent("1").expect("a broker rate"));
+        let ways = Ways {
+            sell_now: Some(isk("194,877.00")),
+            list: Some(isk("269,987.70")),
+        };
+        let comparison = sell_ways::compare(&CompareInput {
+            book: &book,
+            source_price: isk("762,300.00"),
+            unit_cost: isk("762,300.00"),
+            unit_freight: isk("9,123.00"),
+            tax,
+            sell_fee,
+            source_fee_rate: None,
+            freight: &freight,
+            units_to_buy: 262,
+            listed: 22,
+            sold_week: Some(315),
+            source_label: "Jita sell".to_owned(),
+            ways,
+        });
+        assert_eq!(comparison.sell_now.profit_unit, Some(isk("194,877.00")));
+        assert_eq!(comparison.list.profit_unit, Some(isk("269,987.70")));
+        assert_eq!(comparison.sell_now.profit, Some(isk("23,385,240.00")));
+        assert_eq!(comparison.list.profit, Some(isk("70,736,777.40")));
+        assert_eq!(comparison.list.time, Some(TimeToSell::Days(6)));
+        // The displayed lines add up exactly to Profit/unit.
+        for side in [&comparison.sell_now, &comparison.list] {
+            let total = side
+                .price
+                .expect("price")
+                .checked_sub(side.tax_fees.expect("tax"))
+                .and_then(|value| value.checked_sub(comparison.source_price))
+                .and_then(|value| value.checked_sub(side.freight.expect("freight")))
+                .expect("sum");
+            assert_eq!(Some(total), side.profit_unit);
+        }
+        let style = Style::eve_dense();
+        let mut first = true;
+        let mut harness = Harness::builder()
+            .with_size(vec2(600.0, 600.0))
+            .build_ui(|ui| {
+                style.apply(ui.ctx());
+                if first {
+                    first = false;
+                    return;
+                }
+                show_comparison(
+                    ui,
+                    &style,
+                    "Hobgoblin II",
+                    &comparison,
+                    Separators::CommaDot,
+                );
+            });
+        Style::eve_dense().apply(&harness.ctx);
+        harness.run_steps(3);
+        for label in [
+            "Hobgoblin II",
+            "Sell now",
+            "List",
+            "1,000,000.00",
+            "1,089,000.00",
+            "\u{2212}33,700.00",
+            "\u{2212}47,589.30",
+            "Jita sell",
+            "\u{2212}762,300.00",
+            "\u{2212}9,123.00",
+            "194,877.00",
+            "269,987.70",
+            "120 wanted",
+            "262 to buy",
+            "23.4M",
+            "70.7M",
+            "At once",
+            "6+ days",
+            "22 listed, 45 sold/day. Click a profit to switch.",
+        ] {
+            assert!(
+                harness.query_all_by_label(label).next().is_some(),
+                "missing {label:?} in the comparison card"
+            );
+        }
     }
 }

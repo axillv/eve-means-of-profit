@@ -337,20 +337,67 @@ pub fn tick(cx: &mut Shared, ctx: &Context) {
                 continue;
             }
         };
-        if let Err(error) = save(cx, &done, target, from_id, to_id, &characters, now) {
-            cx.notices.push(Notice::error(format!(
-                "Could not save the market data: {error}"
-            )));
+        let skipped = skipped_notice(cx, &done.skipped);
+        let (books, details) = match save(cx, &done, target, from_id, to_id, &characters, now) {
+            Ok(saved) => match load_saved_books(cx, &saved, from_id, to_id) {
+                Ok(Some((books, details))) => (books, details),
+                Ok(None) => (done.books, done.details),
+                Err(error) => {
+                    cx.notices.push(Notice::error(error));
+                    (done.books, done.details)
+                }
+            },
+            Err(error) => {
+                cx.notices.push(Notice::error(format!(
+                    "Could not save the market data: {error}"
+                )));
+                (done.books, done.details)
+            }
+        };
+        if let Some(text) = skipped {
+            cx.notices.push(Notice::info(text));
         }
         lock(&held.inner).ready.insert(
             target,
             Finished {
-                books: done.books,
-                details: done.details,
+                books,
+                details,
                 note: done.note,
             },
         );
     }
+}
+
+/// The one notice for an update that could not fetch every item, naming at most three.
+fn skipped_notice(cx: &Shared, skipped: &[TypeId]) -> Option<String> {
+    const SHOWN: usize = 3;
+    if skipped.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = skipped
+        .iter()
+        .map(|&type_id| item_name(cx, type_id))
+        .collect();
+    let count = names.len();
+    if count == 1 {
+        let name = names.first()?;
+        return Some(format!("1 item not updated: {name}."));
+    }
+    if count > SHOWN {
+        let rest = count.checked_sub(SHOWN)?;
+        let shown = names.get(..SHOWN)?.join(", ");
+        return Some(format!(
+            "{count} items not updated: {shown} and {rest} more."
+        ));
+    }
+    Some(format!("{count} items not updated: {}.", names.join(", ")))
+}
+
+fn item_name(cx: &Shared, type_id: TypeId) -> String {
+    cx.sde
+        .as_ref()
+        .and_then(|sde| sde.item(type_id).ok().flatten())
+        .map_or_else(|| format!("type {type_id}"), |item| item.name)
 }
 
 /// Takes in any finished job and hands the page the answer for its hub or pair, if one is waiting.
@@ -367,7 +414,8 @@ pub fn show(cx: &mut Shared, ctx: &Context, data: &mut PageData) {
 }
 
 /// Saves the answer's books, histories, hub reads and route setting. The first store error stops
-/// it, so the rows already written stay and the caller shows one notice.
+/// it, so the rows already written stay and the caller shows one notice. Items that failed this
+/// run keep their earlier saved entry, and their books are never written over.
 fn save(
     cx: &mut Shared,
     done: &Done,
@@ -376,7 +424,21 @@ fn save(
     to_id: i64,
     characters: &[u64],
     now: i64,
-) -> Result<(), StoreError> {
+) -> Result<Saved, StoreError> {
+    let prior = match read_saved(cx, target, (from_id, to_id))? {
+        Some(text) => parse_saved(&text),
+        None => None,
+    };
+    let fresh: BTreeSet<TypeId> = done.items.iter().map(|item| item.type_id).collect();
+    let prior_items = prior
+        .as_ref()
+        .map_or_else(Vec::new, |saved| saved.items.clone());
+    let mut kept = BTreeSet::new();
+    for &type_id in &done.skipped {
+        if prior_items.contains(&type_id) && !fresh.contains(&type_id) {
+            kept.insert(type_id);
+        }
+    }
     let from_region = done.from.region;
     let to_region = done.to.region;
     for item in &done.items {
@@ -392,12 +454,20 @@ fn save(
     if let Target::Hub(hub_id, _, _) = target {
         save_reads(cx, done, hub_id, from_id, to_id, characters, now)?;
     }
+    let mut items: Vec<TypeId> = done.items.iter().map(|item| item.type_id).collect();
+    for (index, &type_id) in prior_items.iter().enumerate() {
+        if kept.contains(&type_id) {
+            let at = index.min(items.len());
+            items.insert(at, type_id);
+        }
+    }
     let saved = Saved {
         prices_at: done.prices_at,
         fetched_at: now,
         from: (done.from.system, done.from.region),
         to: (done.to.system, done.to.region),
-        items: done.items.iter().map(|item| item.type_id).collect(),
+        items,
+        kept,
     };
     let value = json!({
         "prices_at": saved.prices_at,
@@ -405,11 +475,12 @@ fn save(
         "from": [saved.from.0, saved.from.1],
         "to": [saved.to.0, saved.to.1],
         "items": saved.items,
+        "kept": saved.kept,
     });
     cx.store
         .set_setting(&saved_key(target), &value.to_string())?;
-    remember(cx, target, Some(saved));
-    Ok(())
+    remember(cx, target, Some(saved.clone()));
+    Ok(saved)
 }
 
 /// Writes one hub read per item, skipping the reads when the hub was deleted while the job ran.
@@ -464,10 +535,6 @@ fn save_reads(
 }
 
 /// Fills `data` with the last saved books of its route; does nothing when none are saved.
-#[expect(
-    clippy::too_many_lines,
-    reason = "reading the setting, its books and both histories for the route reads best in one place"
-)]
 pub fn load_saved(cx: &mut Shared, data: &mut PageData) {
     let Some((from_id, to_id)) = route_ids(data) else {
         return;
@@ -497,8 +564,26 @@ pub fn load_saved(cx: &mut Shared, data: &mut PageData) {
             return;
         }
     };
+    match load_saved_books(cx, &saved, from_id, to_id) {
+        Ok(Some((books, details))) => data.accept_books(books, details),
+        Ok(None) => {}
+        Err(error) => cx.notices.push(Notice::error(error)),
+    }
+}
+
+/// The page's books and details for one saved route.
+type SavedBooks = (Vec<books::Book>, BTreeMap<TypeId, books::BookDetail>);
+
+/// Reads the stored books a saved setting names. An item whose earlier book was kept loads that
+/// book at its own older time, without checking it against the update's time.
+fn load_saved_books(
+    cx: &Shared,
+    saved: &Saved,
+    from_id: i64,
+    to_id: i64,
+) -> Result<Option<SavedBooks>, String> {
     let (Ok(from_uid), Ok(to_uid)) = (u64::try_from(from_id), u64::try_from(to_id)) else {
-        return;
+        return Ok(None);
     };
     let from = StationRef {
         id: from_uid,
@@ -511,17 +596,11 @@ pub fn load_saved(cx: &mut Shared, data: &mut PageData) {
         region: saved.to.1,
     };
     let Some(sde) = cx.sde.as_ref() else {
-        return;
+        return Ok(None);
     };
-    let star = match sde.star_map() {
-        Ok(star) => star,
-        Err(error) => {
-            cx.notices.push(Notice::error(format!(
-                "Could not load the saved market data: {error}"
-            )));
-            return;
-        }
-    };
+    let star = sde
+        .star_map()
+        .map_err(|error| format!("Could not load the saved market data: {error}"))?;
     let mut volumes = BTreeMap::new();
     for &type_id in &saved.items {
         if volumes.contains_key(&type_id) {
@@ -533,30 +612,13 @@ pub fn load_saved(cx: &mut Shared, data: &mut PageData) {
             volumes.insert(type_id, volume);
         }
     }
-    let from_books = match books_by_type(&cx.store, from.region) {
-        Ok(books) => books,
-        Err(error) => {
-            cx.notices.push(Notice::error(format!(
-                "Could not load the saved market data: {error}"
-            )));
-            return;
-        }
-    };
+    let from_books = books_by_type(&cx.store, from.region)
+        .map_err(|error| format!("Could not load the saved market data: {error}"))?;
     let to_books = if from.region == to.region {
         from_books.clone()
     } else {
-        match books_by_type(&cx.store, to.region) {
-            Ok(books) => books,
-            Err(error) => {
-                cx.notices.push(Notice::error(format!(
-                    "Could not load the saved market data: {error}"
-                )));
-                return;
-            }
-        }
-    };
-    let Some(today) = saved.fetched_at.checked_div(86_400) else {
-        return;
+        books_by_type(&cx.store, to.region)
+            .map_err(|error| format!("Could not load the saved market data: {error}"))?
     };
     let mut books = Vec::new();
     let mut details = BTreeMap::new();
@@ -568,34 +630,27 @@ pub fn load_saved(cx: &mut Shared, data: &mut PageData) {
         else {
             continue;
         };
-        if !book_is_current(from_book, saved.fetched_at, from_id)
-            || !book_is_current(to_book, saved.fetched_at, to_id)
+        if !saved.kept.contains(&type_id)
+            && (!book_is_current(from_book, saved.fetched_at, from_id)
+                || !book_is_current(to_book, saved.fetched_at, to_id))
         {
             continue;
         }
-        let days = match cx.store.day_history(type_id, to.region) {
-            Ok(days) => days,
-            Err(error) => {
-                cx.notices.push(Notice::error(format!(
-                    "Could not load the saved market data: {error}"
-                )));
-                return;
-            }
-        };
+        let days = cx
+            .store
+            .day_history(type_id, to.region)
+            .map_err(|error| format!("Could not load the saved market data: {error}"))?;
         let source_days = if from.region == to.region {
             days.clone()
         } else {
-            match cx.store.day_history(type_id, from.region) {
-                Ok(days) => days,
-                Err(error) => {
-                    cx.notices.push(Notice::error(format!(
-                        "Could not load the saved market data: {error}"
-                    )));
-                    return;
-                }
-            }
+            cx.store
+                .day_history(type_id, from.region)
+                .map_err(|error| format!("Could not load the saved market data: {error}"))?
         };
         let fetched_at = from_book.fetched_at.min(to_book.fetched_at);
+        let Some(today) = fetched_at.checked_div(86_400) else {
+            continue;
+        };
         let book = books::book_of(
             type_id,
             fetched_at,
@@ -617,8 +672,10 @@ pub fn load_saved(cx: &mut Shared, data: &mut PageData) {
         details.insert(type_id, detail);
         books.push(book);
     }
-    if !books.is_empty() {
-        data.accept_books(books, details);
+    if books.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some((books, details)))
     }
 }
 
@@ -648,6 +705,15 @@ fn books_by_type(
         by_type.insert(book.type_id, book);
     }
     Ok(by_type)
+}
+
+/// The items the last update could not fetch, which keep an older book. The header's age leaves
+/// them out, so one failed item does not make the whole page look old.
+pub fn kept_items(cx: &Shared, data: &PageData) -> BTreeSet<TypeId> {
+    route_ids(data)
+        .and_then(|route| cached_saved(cx, target_of(data), route))
+        .map(|saved| saved.kept)
+        .unwrap_or_default()
 }
 
 /// When the prices on screen were made, for the header's age.
@@ -684,6 +750,8 @@ struct Saved {
     from: (u32, u32),
     to: (u32, u32),
     items: Vec<TypeId>,
+    /// Items whose book was kept from an earlier update because their fetch failed.
+    kept: BTreeSet<TypeId>,
 }
 
 fn saved_key(target: Target) -> String {
@@ -727,12 +795,21 @@ fn parse_saved(text: &str) -> Option<Saved> {
         .iter()
         .map(|item| u32::try_from(item.as_u64()?).ok())
         .collect::<Option<Vec<TypeId>>>()?;
+    let kept = match object.get("kept") {
+        None | Some(Value::Null) => BTreeSet::new(),
+        Some(value) => value
+            .as_array()?
+            .iter()
+            .map(|item| u32::try_from(item.as_u64()?).ok())
+            .collect::<Option<BTreeSet<TypeId>>>()?,
+    };
     Some(Saved {
         prices_at,
         fetched_at,
         from,
         to,
         items,
+        kept,
     })
 }
 
@@ -1078,6 +1155,7 @@ mod tests {
             books,
             details,
             items,
+            skipped: Vec::new(),
             from,
             to,
             prices_at,
@@ -2199,5 +2277,271 @@ mod tests {
         tick(&mut env.cx, &ctx);
         assert_eq!(env.cx.notices.len(), 1);
         assert_eq!(env.cx.notices[0].text, "the market is down");
+    }
+
+    #[test]
+    fn skipped_notices_name_one_three_or_the_first_three_and_more() {
+        let env = env();
+        let hobgoblin: TypeId = 2456;
+        assert_eq!(
+            skipped_notice(&env.cx, &[hobgoblin]).expect("a notice"),
+            "1 item not updated: Hobgoblin II."
+        );
+        assert_eq!(
+            skipped_notice(&env.cx, &[hobgoblin, TRITANIUM, MEXALLON]).expect("a notice"),
+            "3 items not updated: Hobgoblin II, Tritanium, Mexallon."
+        );
+        assert_eq!(
+            skipped_notice(
+                &env.cx,
+                &[hobgoblin, TRITANIUM, MEXALLON, 35, ISOGEN, 38, 39, 40,]
+            )
+            .expect("a notice"),
+            "8 items not updated: Hobgoblin II, Tritanium, Mexallon and 5 more."
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the two updates, the notice and the earlier book kept read best together"
+    )]
+    fn a_skipped_item_keeps_its_earlier_book_and_gets_no_new_read() {
+        let mut env = env();
+        let hub_id = stored_hub(&mut env.cx, JITA, AMARR);
+        let hub = u64::try_from(hub_id).expect("a positive id");
+        let ctx = Context::default();
+        let from = station(JITA, JITA_SYSTEM, FORGE);
+        let to = station(AMARR, AMARR_SYSTEM, DOMAIN);
+        let first = done(
+            from,
+            to,
+            NOW,
+            Some(NOW - 10),
+            None,
+            vec![
+                plan(
+                    &env.cx,
+                    TRITANIUM,
+                    vec![order(1, TRITANIUM, JITA, JITA_SYSTEM, false, "4.00", 900)],
+                    vec![order(2, TRITANIUM, AMARR, AMARR_SYSTEM, false, "5.00", 400)],
+                    vec![history_day(TODAY - 1, 1_000)],
+                    vec![history_day(TODAY - 1, 500)],
+                ),
+                plan(
+                    &env.cx,
+                    MEXALLON,
+                    vec![order(3, MEXALLON, JITA, JITA_SYSTEM, false, "1.00", 900)],
+                    vec![order(4, MEXALLON, AMARR, AMARR_SYSTEM, false, "2.00", 300)],
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            ],
+            &env.star,
+        );
+        send_answer(
+            &ctx,
+            Answer {
+                result: Ok(first),
+                target: Target::Hub(hub_id, JITA, AMARR),
+                from_id: JITA,
+                to_id: AMARR,
+                characters: vec![9001],
+                now: NOW,
+            },
+        );
+        tick(&mut env.cx, &ctx);
+        env.cx.notices.clear();
+        let earlier_from = env
+            .cx
+            .store
+            .order_book(FORGE, MEXALLON)
+            .expect("book read")
+            .expect("earlier source book");
+        let earlier_to = env
+            .cx
+            .store
+            .order_book(DOMAIN, MEXALLON)
+            .expect("book read")
+            .expect("earlier destination book");
+        let earlier_reads = env.cx.store.hub_reads(hub, MEXALLON, 10).expect("reads");
+        assert_eq!(earlier_reads.len(), 1);
+
+        let mut data = loaded_page(&mut env.cx, hub_id);
+        load_saved(&mut env.cx, &mut data);
+        assert_eq!(book_ids(&data).len(), 2);
+
+        let mut second = done(
+            from,
+            to,
+            LATER,
+            Some(LATER - 10),
+            None,
+            vec![plan(
+                &env.cx,
+                TRITANIUM,
+                vec![order(11, TRITANIUM, JITA, JITA_SYSTEM, false, "4.50", 900)],
+                vec![order(
+                    12,
+                    TRITANIUM,
+                    AMARR,
+                    AMARR_SYSTEM,
+                    false,
+                    "5.50",
+                    400,
+                )],
+                vec![history_day(TODAY - 1, 1_000)],
+                vec![history_day(TODAY - 1, 500)],
+            )],
+            &env.star,
+        );
+        second.skipped = vec![MEXALLON, ISOGEN];
+        send_answer(
+            &ctx,
+            Answer {
+                result: Ok(second),
+                target: Target::Hub(hub_id, JITA, AMARR),
+                from_id: JITA,
+                to_id: AMARR,
+                characters: vec![9001],
+                now: LATER,
+            },
+        );
+        tick(&mut env.cx, &ctx);
+        show(&mut env.cx, &ctx, &mut data);
+
+        assert_eq!(env.cx.notices.len(), 1);
+        assert_eq!(env.cx.notices[0].level, Level::Notice);
+        assert_eq!(
+            env.cx.notices[0].text,
+            "2 items not updated: Mexallon, Isogen."
+        );
+        assert_eq!(
+            env.cx.store.order_book(FORGE, MEXALLON).expect("book read"),
+            Some(earlier_from),
+            "the earlier source book is kept, not overwritten with an empty one"
+        );
+        assert_eq!(
+            env.cx
+                .store
+                .order_book(DOMAIN, MEXALLON)
+                .expect("book read"),
+            Some(earlier_to),
+            "the earlier destination book is kept"
+        );
+        assert!(
+            env.cx
+                .store
+                .order_book(DOMAIN, ISOGEN)
+                .expect("book read")
+                .is_none(),
+            "an item with no earlier saved book gets no book"
+        );
+        assert_eq!(
+            env.cx.store.hub_reads(hub, MEXALLON, 10).expect("reads"),
+            earlier_reads,
+            "a skipped item records no new hub read"
+        );
+        assert!(
+            env.cx
+                .store
+                .hub_reads(hub, ISOGEN, 10)
+                .expect("reads")
+                .is_empty()
+        );
+
+        let trit = data
+            .books
+            .iter()
+            .find(|book| book.type_id == TRITANIUM)
+            .expect("the updated item");
+        assert_eq!(trit.fetched_at, LATER);
+        assert_eq!(
+            trit.best_ask,
+            Some(Money::parse_isk("5.50").expect("a price"))
+        );
+        let mex = data
+            .books
+            .iter()
+            .find(|book| book.type_id == MEXALLON)
+            .expect("the kept item");
+        assert_eq!(
+            mex.fetched_at, NOW,
+            "the kept book keeps its own older time"
+        );
+        assert_eq!(
+            mex.best_ask,
+            Some(Money::parse_isk("2.00").expect("a price"))
+        );
+        assert!(
+            !data.books.iter().any(|book| book.type_id == ISOGEN),
+            "an item with no earlier book has no price"
+        );
+        let mut fresh = loaded_page(&mut env.cx, hub_id);
+        load_saved(&mut env.cx, &mut fresh);
+        assert_eq!(fresh.books, data.books);
+        assert_eq!(fresh.details, data.details);
+    }
+
+    #[test]
+    fn a_failed_update_saves_nothing_and_records_no_read() {
+        let mut env = env();
+        let hub_id = stored_hub(&mut env.cx, JITA, AMARR);
+        let hub = u64::try_from(hub_id).expect("a positive id");
+        let ctx = Context::default();
+        let trit = stored_route_done(&mut env, TRITANIUM, "4.00", "5.00");
+        send_answer(
+            &ctx,
+            Answer {
+                result: Ok(trit),
+                target: Target::Hub(hub_id, JITA, AMARR),
+                from_id: JITA,
+                to_id: AMARR,
+                characters: vec![9001],
+                now: NOW,
+            },
+        );
+        tick(&mut env.cx, &ctx);
+        env.cx.notices.clear();
+        let before_revision = env.cx.store.revision();
+        let before_setting = env
+            .cx
+            .store
+            .setting(&saved_key(Target::Hub(hub_id, JITA, AMARR)))
+            .expect("setting read");
+        let before_reads = env.cx.store.hub_reads(hub, TRITANIUM, 10).expect("reads");
+
+        send_answer(
+            &ctx,
+            Answer {
+                result: Err("the structure order list failed".to_owned()),
+                target: Target::Hub(hub_id, JITA, AMARR),
+                from_id: JITA,
+                to_id: AMARR,
+                characters: vec![9001],
+                now: LATER,
+            },
+        );
+        tick(&mut env.cx, &ctx);
+
+        assert_eq!(env.cx.notices.len(), 1);
+        assert_eq!(env.cx.notices[0].level, Level::Error);
+        assert_eq!(env.cx.notices[0].text, "the structure order list failed");
+        assert_eq!(
+            env.cx.store.revision(),
+            before_revision,
+            "a full failure writes nothing"
+        );
+        assert_eq!(
+            env.cx
+                .store
+                .setting(&saved_key(Target::Hub(hub_id, JITA, AMARR)))
+                .expect("setting read"),
+            before_setting
+        );
+        assert_eq!(
+            env.cx.store.hub_reads(hub, TRITANIUM, 10).expect("reads"),
+            before_reads
+        );
     }
 }

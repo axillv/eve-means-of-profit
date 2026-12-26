@@ -20,6 +20,7 @@ pub mod inputs;
 pub mod page;
 pub mod place;
 pub mod restock_view;
+pub mod sell_ways;
 pub mod settings_store;
 
 /// The words for an age and whether it is past its limit.
