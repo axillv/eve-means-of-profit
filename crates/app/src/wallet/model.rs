@@ -256,8 +256,10 @@ fn add_entries<'a>(
     let mut paid: BTreeSet<i64> = BTreeSet::new();
     for row in &character.journal {
         let trade = lookup.trade_for(row);
+        // Only money going out pays for a trade: a sale line with the same trade does not.
         if let Some(trade) = trade
             && is_market_line(&row.ref_type)
+            && row.amount.is_some_and(|amount| amount < Money::ZERO)
         {
             paid.insert(trade.transaction_id);
         }
@@ -1524,5 +1526,43 @@ mod tests {
         );
         input.kind = Some(Kind::Purchases);
         assert_eq!(build(&input).expect("purchases").lines.len(), 1);
+    }
+
+    #[test]
+    fn a_sale_line_does_not_pay_for_a_bought_trade_of_the_same_id() {
+        let mut kessa = character(KESSA, "Kessa Dorn");
+        let mut sale = journal(1, at(8, 0), "market_transaction", Some(isk("703,998.00")));
+        sale.context_id = Some(71);
+        sale.context_id_type = Some("market_transaction_id".to_owned());
+        kessa.journal = vec![
+            sale,
+            journal(2, at(7, 0), "market_escrow", Some(isk("-703,998.00"))),
+        ];
+        kessa.transactions = vec![transaction(
+            71,
+            at(8, 0),
+            BARRAGE,
+            1_800,
+            "391.11",
+            true,
+            (ORU, 901),
+        )];
+        let history = History {
+            characters: vec![kessa],
+        };
+        let (items, places, parties) = (items(), places(), parties());
+        let input = make_input(&history, &Pick::All, Period::Day, &items, &places, &parties);
+        let ledger = build(&input).expect("model").ledger;
+        let current = |kind: Kind| {
+            ledger
+                .lines
+                .iter()
+                .find(|line| line.kind == kind)
+                .map(|line| line.current)
+        };
+        assert_eq!(current(Kind::Sales), Some(isk("703,998.00")));
+        assert_eq!(current(Kind::Purchases), Some(isk("-703,998.00")));
+        assert_eq!(current(Kind::BuyEscrow), Some(Money::ZERO));
+        assert_eq!(ledger.current, Money::ZERO);
     }
 }

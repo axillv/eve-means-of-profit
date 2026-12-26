@@ -10,7 +10,7 @@ use mop_jeve::{ReadOptions, WalletLine, WalletTrade, list_profiles, read_profile
 use mop_store::Store;
 use mop_store::wallet::{JournalRow, TransactionRow};
 
-use super::{Inner, Msg, queue, send, short_names};
+use super::{Inner, JeveWallet, Msg, queue, send, short_names};
 use crate::Shared;
 use crate::build::prices::age_text;
 use crate::session::{JEVE_PROFILE, Source, lock_eve};
@@ -20,6 +20,8 @@ use crate::table::model::{Cell, Column, ColumnKind, Row};
 
 /// The setting that keeps the profile the player picked.
 const SETTING: &str = "jeve.profile";
+/// The setting that keeps the jEve file whose wallet history was imported last.
+pub(super) const WALLET_IMPORTED: &str = "jeve.wallet_imported";
 
 /// What the worker found in jEve's folder.
 #[derive(Debug, Clone)]
@@ -40,11 +42,67 @@ pub(super) struct State {
     listing: Option<Listing>,
     /// Set while the wallet import runs on the worker.
     importing: Arc<AtomicBool>,
+    /// The jEve file whose wallet history was imported last, read once from the settings.
+    pub(super) wallet_imported: Option<String>,
+    /// Whether the saved imported path was read.
+    wallet_read: bool,
+    /// How many jEve wallet imports finished well this run.
+    pub(super) wallet_imports: u64,
 }
 
 impl State {
     pub(super) fn listed(&mut self, listing: Listing) {
         self.listing = Some(listing);
+    }
+}
+
+/// The state of jEve's wallet history for the Wallet page; starts the folder listing once by itself.
+pub(super) fn wallet_state(inner: &mut Inner, cx: &mut Shared, ctx: &Context) -> JeveWallet {
+    if !inner.jeve.wallet_read {
+        inner.jeve.wallet_read = true;
+        match cx.store.setting(WALLET_IMPORTED) {
+            Ok(path) => inner.jeve.wallet_imported = path,
+            Err(error) => cx.notices.push(Notice::error(format!(
+                "Could not read the settings: {error}"
+            ))),
+        }
+    }
+    if !inner.jeve.asked {
+        inner.jeve.asked = true;
+        let choice = saved_choice(cx);
+        start(inner, cx, ctx, choice, Read::UnlessDefault);
+    }
+    if inner.jeve.importing.load(Ordering::Relaxed) {
+        return JeveWallet::Importing;
+    }
+    let Some(file) = inner
+        .jeve
+        .listing
+        .as_ref()
+        .and_then(|listing| listing.file.as_ref())
+    else {
+        return JeveWallet::None;
+    };
+    let path = file.display().to_string();
+    if inner.jeve.wallet_imported.as_deref() == Some(path.as_str()) {
+        JeveWallet::None
+    } else {
+        JeveWallet::Ready
+    }
+}
+
+/// Imports the wallet history of the listed jEve file.
+pub(super) fn import_wallet_now(inner: &mut Inner, cx: &mut Shared, ctx: &Context) {
+    if inner.jeve.importing.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(file) = inner
+        .jeve
+        .listing
+        .as_ref()
+        .and_then(|listing| listing.file.clone())
+    {
+        start_import(inner, cx, ctx, file);
     }
 }
 
@@ -184,17 +242,23 @@ fn start_import(inner: &mut Inner, cx: &mut Shared, ctx: &Context, file: PathBuf
     let tx = inner.tx.clone();
     let ctx = ctx.clone();
     queue(inner, cx, move || {
-        let notice = match import_wallet(&file, &user_db, now) {
-            Ok(imported) => Notice::info(format!(
-                "Imported jEve's wallet history: {} journal lines and {} transactions added, {} already in the app.",
-                group_thousands(imported.lines),
-                group_thousands(imported.trades),
-                group_thousands(imported.kept),
-            )),
-            Err(error) => Notice::error(format!("Could not import jEve's wallet history: {error}")),
+        let (ok, notice) = match import_wallet(&file, &user_db, now) {
+            Ok(imported) => (
+                true,
+                Notice::info(format!(
+                    "Imported jEve's wallet history: {} journal lines and {} transactions added, {} already in the app.",
+                    group_thousands(imported.lines),
+                    group_thousands(imported.trades),
+                    group_thousands(imported.kept),
+                )),
+            ),
+            Err(error) => (
+                false,
+                Notice::error(format!("Could not import jEve's wallet history: {error}")),
+            ),
         };
         running.store(false, Ordering::Relaxed);
-        send(&tx, &ctx, Msg::Notice(notice));
+        send(&tx, &ctx, Msg::JeveImported { file, ok, notice });
     });
 }
 
