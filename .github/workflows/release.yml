@@ -64,13 +64,27 @@ jobs:
           name: eve-means-of-profit-linux-x86_64
           path: eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage
 
+  macos:
+    needs: check
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release -p eve-means-of-profit --locked
+      - run: packaging/macos/bundle.sh target/release/eve-means-of-profit "${{ needs.check.outputs.version }}" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eve-means-of-profit-macos-arm64
+          path: dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip
+
   publish:
-    needs: [check, windows, linux]
+    needs: [check, windows, linux, macos]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
-      - name: Download both builds
+      - name: Download the builds
         uses: actions/download-artifact@v4
         with:
           pattern: eve-means-of-profit-*
@@ -90,6 +104,7 @@ jobs:
           trap 'rm -f "$key"' EXIT
           minisign -S -s "$key" -m "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe" -t "eve-means-of-profit ${{ needs.check.outputs.version }} eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe"
           minisign -S -s "$key" -m "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage" -t "eve-means-of-profit ${{ needs.check.outputs.version }} eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage"
+          minisign -S -s "$key" -m "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip" -t "eve-means-of-profit ${{ needs.check.outputs.version }} eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip"
           rm -f "$key"
       - name: Publish the release
         shell: bash
@@ -101,4 +116,6 @@ jobs:
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe.minisig" \
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage" \
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage.minisig" \
+            "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip" \
+            "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip.minisig" \
             --notes "" --repo "$GITHUB_REPOSITORY"

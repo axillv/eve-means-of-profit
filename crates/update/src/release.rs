@@ -25,6 +25,7 @@ pub struct Release {
 pub enum Platform {
     Windows,
     LinuxAppImage,
+    MacApp,
 }
 
 impl Platform {
@@ -34,6 +35,8 @@ impl Platform {
             Some(Platform::Windows)
         } else if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
             Some(Platform::LinuxAppImage)
+        } else if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
+            Some(Platform::MacApp)
         } else {
             None
         }
@@ -97,6 +100,7 @@ pub fn program_name(version: Version, platform: Platform) -> String {
     let suffix = match platform {
         Platform::Windows => "windows-x86_64.exe",
         Platform::LinuxAppImage => "linux-x86_64.AppImage",
+        Platform::MacApp => "macos-arm64.zip",
     };
     format!("eve-means-of-profit-{version}-{suffix}")
 }
@@ -279,6 +283,10 @@ mod tests {
             "eve-means-of-profit-0.10.0-linux-x86_64.AppImage"
         );
         assert_eq!(
+            program_name(v, Platform::MacApp),
+            "eve-means-of-profit-0.10.0-macos-arm64.zip"
+        );
+        assert_eq!(
             signature_name("eve-means-of-profit-0.10.0-windows-x86_64.exe"),
             "eve-means-of-profit-0.10.0-windows-x86_64.exe.minisig"
         );
@@ -303,6 +311,8 @@ mod tests {
             assert_eq!(current, Some(Platform::LinuxAppImage));
         } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
             assert_eq!(current, Some(Platform::Windows));
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(current, Some(Platform::MacApp));
         } else {
             assert_eq!(current, None);
         }

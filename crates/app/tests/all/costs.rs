@@ -825,16 +825,17 @@ mod tests {
             load_industry(&env.data.join("esi"))
                 .is_ok_and(|saved| saved.systems.is_some() && saved.prices.is_some())
         });
-        // The status line shows the first notice (the start-up read error) and queues this one.
-        wait_for(&mut harness, "the queued notice", |harness| {
-            shown_containing(harness, "(1 of 2)")
-        });
-        click(&mut harness, "Dismiss");
+        // The card shows the newest error (the replacement) with the start-up read error below it.
         wait_for(&mut harness, "the replacement notice", |harness| {
             shown_containing(
                 harness,
                 "could not be read and was replaced with fresh data",
             )
+        });
+        assert!(shown_containing(&harness, "1 more"));
+        click(&mut harness, "Dismiss");
+        wait_for(&mut harness, "the start-up read error", |harness| {
+            shown_containing(harness, "Could not read the saved industry data")
         });
         let calls = lock(&state).calls.clone();
         assert_eq!(calls.len(), 2, "{calls:?}");

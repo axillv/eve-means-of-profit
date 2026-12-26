@@ -7,6 +7,14 @@ use std::path::{Path, PathBuf};
 
 use crate::UpdateError;
 
+/// The system the app is running on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum System {
+    Windows,
+    Mac,
+    Other,
+}
+
 /// The program the player started, on this system.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -14,43 +22,95 @@ pub enum Target {
     Windows(PathBuf),
     /// The AppImage file that was started.
     AppImage(PathBuf),
+    /// The `.app` bundle folder that was started.
+    MacApp(PathBuf),
 }
 
 impl Target {
     /// The program the player started, on this system.
     pub fn running() -> Result<Target, UpdateError> {
+        let system = if cfg!(windows) {
+            System::Windows
+        } else if cfg!(target_os = "macos") {
+            System::Mac
+        } else {
+            System::Other
+        };
         Target::from_parts(
-            cfg!(windows),
+            system,
             std::env::var_os("APPIMAGE"),
             std::env::current_exe(),
+            std::env::home_dir(),
         )
     }
 
     /// [`Target::running`]'s rule with its inputs passed in, for tests.
     pub fn from_parts(
-        windows: bool,
+        system: System,
         appimage: Option<OsString>,
         exe: io::Result<PathBuf>,
+        home: Option<PathBuf>,
     ) -> Result<Target, UpdateError> {
-        if windows {
-            return exe
+        match system {
+            System::Windows => exe
                 .map(Target::Windows)
-                .map_err(|error| UpdateError::Io(error.to_string()));
-        }
-        match appimage {
-            Some(path) if Path::new(&path).is_absolute() => {
-                Ok(Target::AppImage(PathBuf::from(path)))
+                .map_err(|error| UpdateError::Io(error.to_string())),
+            System::Mac => {
+                let exe = exe.map_err(|error| UpdateError::Io(error.to_string()))?;
+                let bundle = mac_bundle_path(&exe).ok_or(UpdateError::NotARelease)?;
+                if has_translocation_component(&bundle)
+                    || home.is_some_and(|home| bundle.starts_with(home.join("Downloads")))
+                {
+                    return Err(UpdateError::MoveToApplications);
+                }
+                Ok(Target::MacApp(bundle))
             }
-            _ => Err(UpdateError::NotARelease),
+            System::Other => match appimage {
+                Some(path) if Path::new(&path).is_absolute() => {
+                    Ok(Target::AppImage(PathBuf::from(path)))
+                }
+                _ => Err(UpdateError::NotARelease),
+            },
         }
     }
 
-    /// The file the player started.
+    /// The file or bundle the player started.
     pub fn program(&self) -> &Path {
         match self {
-            Target::Windows(path) | Target::AppImage(path) => path,
+            Target::Windows(path) | Target::AppImage(path) | Target::MacApp(path) => path,
         }
     }
+}
+
+/// The `.app` bundle that holds `exe` in its `Contents/MacOS`, or `None` for any other shape.
+fn mac_bundle_path(exe: &Path) -> Option<PathBuf> {
+    if !exe.is_absolute() {
+        return None;
+    }
+    let file = exe.file_name()?;
+    if file == OsStr::new(".") || file == OsStr::new("..") {
+        return None;
+    }
+    let macos = exe.parent()?;
+    if macos.file_name()? != OsStr::new("MacOS") {
+        return None;
+    }
+    let contents = macos.parent()?;
+    if contents.file_name()? != OsStr::new("Contents") {
+        return None;
+    }
+    let bundle = contents.parent()?;
+    let name = bundle.file_name()?.to_str()?;
+    if !name.ends_with(".app") || name.len() == ".app".len() {
+        return None;
+    }
+    Some(bundle.to_path_buf())
+}
+
+fn has_translocation_component(bundle: &Path) -> bool {
+    bundle
+        .components()
+        .any(|component| component.as_os_str() == OsStr::new("AppTranslocation"))
 }
 
 /// Puts `new_program` in place of `target`'s program, first copying the old program into
@@ -63,12 +123,23 @@ pub fn install(
     target: &Target,
     keep_old_in: Option<&Path>,
 ) -> Result<(), UpdateError> {
-    if let Some(dir) = keep_old_in {
-        keep_old(target.program(), dir)?;
-    }
     match target {
-        Target::Windows(_) => replace_running(new_program, target.program()),
-        Target::AppImage(program) => install_appimage(new_program, program),
+        Target::Windows(_) => {
+            keep_if_given(target.program(), keep_old_in)?;
+            replace_running(new_program, target.program())
+        }
+        Target::AppImage(program) => {
+            keep_if_given(target.program(), keep_old_in)?;
+            install_appimage(new_program, program)
+        }
+        Target::MacApp(bundle) => install_mac(new_program, bundle, keep_old_in),
+    }
+}
+
+fn keep_if_given(program: &Path, dir: Option<&Path>) -> Result<(), UpdateError> {
+    match dir {
+        Some(dir) => keep_old(program, dir),
+        None => Ok(()),
     }
 }
 
@@ -80,17 +151,97 @@ fn keep_old(program: &Path, dir: &Path) -> Result<(), UpdateError> {
     Ok(())
 }
 
-/// On Windows, lets `self-replace` put `new_program` over the running program.
+/// On Windows, replaces the running program through a synced copy beside it and a rename, so its
+/// path is never left empty.
 #[cfg(windows)]
 fn replace_running(new_program: &Path, program: &Path) -> Result<(), UpdateError> {
-    self_replace::self_replace(new_program)
-        .map_err(|error| file_error(program, folder_of(program), &error))
+    replace_windows_program(new_program, program)
 }
 
 /// A copy built for another system cannot replace the program it was started from.
 #[cfg(not(windows))]
 fn replace_running(_new_program: &Path, _program: &Path) -> Result<(), UpdateError> {
     Err(UpdateError::NotARelease)
+}
+
+/// Replaces `program` with `new_program`: copies the new program to `.<name>.new` beside it and
+/// syncs the copy, removes a left-over `.<name>.old`, renames the program to `.<name>.old`, then
+/// renames the copy over the program. A failed copy or sync removes the partial `.new`. If the last
+/// rename fails, the old program is renamed back; when that rename fails too, the old program is
+/// copied back and synced. If that also fails, both `.old` and `.new` are kept and the error names
+/// `.old`; `.new` is never removed while the program's path is empty. The first error is reported
+/// through `file_error`.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "used on Windows and by tests on every system")
+)]
+fn replace_windows_program(new_program: &Path, program: &Path) -> Result<(), UpdateError> {
+    replace_windows_program_with(
+        new_program,
+        program,
+        &mut |from, to| fs::rename(from, to),
+        &mut copy_and_sync,
+    )
+}
+
+/// Copies `from` to `to` and syncs `to`.
+fn copy_and_sync(from: &Path, to: &Path) -> io::Result<()> {
+    fs::copy(from, to)?;
+    fs::File::options().write(true).open(to)?.sync_all()
+}
+
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "used on Windows and by tests on every system")
+)]
+fn replace_windows_program_with(
+    new_program: &Path,
+    program: &Path,
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+    copy_old: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<(), UpdateError> {
+    let folder = folder_of(program);
+    let new_file = folder.join(hidden_beside(program, ".new")?);
+    let old_file = folder.join(hidden_beside(program, ".old")?);
+    if let Err(error) =
+        copy_and_sync(new_program, &new_file).map_err(|error| file_error(&new_file, folder, &error))
+    {
+        discard_new(&new_file);
+        return Err(error);
+    }
+    match fs::remove_file(&old_file) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            discard_new(&new_file);
+            return Err(file_error(&old_file, folder, &error));
+        }
+    }
+    if let Err(error) = fs::rename(program, &old_file) {
+        discard_new(&new_file);
+        return Err(file_error(program, folder, &error));
+    }
+    if let Err(error) = rename(&new_file, program) {
+        if rename(&old_file, program).is_err()
+            && let Err(copy_error) = copy_old(&old_file, program)
+        {
+            return Err(io_error(&old_file, &copy_error));
+        }
+        discard_new(&new_file);
+        return Err(file_error(&new_file, folder, &error));
+    }
+    Ok(())
+}
+
+/// Removes the left-over `.<name>.old` beside a Windows program, best effort.
+pub fn remove_replaced(target: &Target) {
+    let Target::Windows(program) = target else {
+        return;
+    };
+    let Ok(name) = hidden_beside(program, ".old") else {
+        return;
+    };
+    drop(fs::remove_file(folder_of(program).join(name)));
 }
 
 /// Copies `new_program` beside `program`, makes it executable, and renames it over `program`.
@@ -131,12 +282,17 @@ fn file_name(path: &Path) -> Result<&OsStr, UpdateError> {
         .ok_or_else(|| UpdateError::Io(format!("{}: has no file name", path.display())))
 }
 
-/// The hidden `.new` file that is renamed over `program`.
-fn new_file_name(program: &Path) -> Result<OsString, UpdateError> {
+/// The hidden file called `.<name><suffix>` beside `program`.
+fn hidden_beside(program: &Path, suffix: &str) -> Result<OsString, UpdateError> {
     let mut name = OsString::from(".");
     name.push(file_name(program)?);
-    name.push(".new");
+    name.push(suffix);
     Ok(name)
+}
+
+/// The hidden `.new` file that is renamed over `program`.
+fn new_file_name(program: &Path) -> Result<OsString, UpdateError> {
+    hidden_beside(program, ".new")
 }
 
 /// The folder that holds `path`, or the current folder when it has none.
@@ -157,8 +313,261 @@ fn io_error(path: &Path, error: &io::Error) -> UpdateError {
     UpdateError::Io(format!("{}: {error}", path.display()))
 }
 
+#[cfg(target_os = "macos")]
+const DITTO: &str = "/usr/bin/ditto";
+#[cfg(target_os = "macos")]
+const CODESIGN: &str = "/usr/bin/codesign";
+#[cfg(target_os = "macos")]
+const EPERM: i32 = 1;
+#[cfg(target_os = "macos")]
+const EACCES: i32 = 13;
+
+/// Replaces the running `.app` bundle with `new_program`, which is a checked zip or a kept app.
+#[cfg(target_os = "macos")]
+fn install_mac(
+    new_program: &Path,
+    bundle: &Path,
+    keep_old_in: Option<&Path>,
+) -> Result<(), UpdateError> {
+    let bundle_name = file_name(bundle)?;
+    let folder = folder_of(bundle);
+    let staging = folder.join(staging_name(bundle_name));
+    let result = install_mac_steps(new_program, bundle, &staging, folder, keep_old_in);
+    // A cleanup failure has nothing new to tell the player: the update's own result says it all.
+    drop(fs::remove_dir_all(&staging));
+    result
+}
+
+/// A copy built for another system cannot replace the bundle it was started from.
+#[cfg(not(target_os = "macos"))]
+fn install_mac(
+    _new_program: &Path,
+    _bundle: &Path,
+    _keep_old_in: Option<&Path>,
+) -> Result<(), UpdateError> {
+    Err(UpdateError::NotARelease)
+}
+
+#[cfg(target_os = "macos")]
+fn staging_name(bundle_name: &OsStr) -> OsString {
+    let mut name = OsString::from(".");
+    name.push(bundle_name);
+    name.push(".new");
+    name
+}
+
+#[cfg(target_os = "macos")]
+fn install_mac_steps(
+    new_program: &Path,
+    bundle: &Path,
+    staging: &Path,
+    folder: &Path,
+    keep_old_in: Option<&Path>,
+) -> Result<(), UpdateError> {
+    prepare_staging(staging, folder)?;
+    if let Some(dir) = keep_old_in {
+        keep_old_bundle(bundle, dir)?;
+    }
+    stage_new(new_program, staging)?;
+    let new_app = single_app(staging, new_program, folder)?;
+    verify_signature(&new_app)?;
+    swap_apps(&new_app, bundle, folder)
+}
+
+/// Removes a leftover staging folder and creates a fresh one beside the bundle.
+#[cfg(target_os = "macos")]
+fn prepare_staging(staging: &Path, folder: &Path) -> Result<(), UpdateError> {
+    match remove_path(staging) {
+        Ok(()) => {}
+        Err(error) => return Err(mac_error(staging, folder, &error)),
+    }
+    fs::create_dir(staging).map_err(|error| mac_error(staging, folder, &error))
+}
+
+/// Copies the running bundle into `dir` under its own name, replacing an older kept copy.
+#[cfg(target_os = "macos")]
+fn keep_old_bundle(bundle: &Path, dir: &Path) -> Result<(), UpdateError> {
+    fs::create_dir_all(dir).map_err(|error| io_error(dir, &error))?;
+    let kept = dir.join(file_name(bundle)?);
+    if let Err(error) = remove_path(&kept) {
+        return Err(io_error(&kept, &error));
+    }
+    let result = run_tool(
+        DITTO,
+        &[
+            OsStr::new("--norsrc"),
+            OsStr::new("--noextattr"),
+            bundle.as_os_str(),
+            kept.as_os_str(),
+        ],
+        &kept,
+    );
+    if result.is_err() {
+        // Never leave a half-written kept copy behind.
+        drop(remove_path(&kept));
+    }
+    result
+}
+
+/// Puts the new app into `staging`: copies a kept app folder, or extracts the checked zip.
+#[cfg(target_os = "macos")]
+fn stage_new(new_program: &Path, staging: &Path) -> Result<(), UpdateError> {
+    let metadata = fs::metadata(new_program).map_err(|error| io_error(new_program, &error))?;
+    if metadata.is_dir() {
+        let destination = staging.join(file_name(new_program)?);
+        run_tool(
+            DITTO,
+            &[
+                OsStr::new("--norsrc"),
+                OsStr::new("--noextattr"),
+                new_program.as_os_str(),
+                destination.as_os_str(),
+            ],
+            &destination,
+        )
+    } else {
+        run_tool(
+            DITTO,
+            &[
+                OsStr::new("-x"),
+                OsStr::new("-k"),
+                new_program.as_os_str(),
+                staging.as_os_str(),
+            ],
+            new_program,
+        )
+    }
+}
+
+/// Returns the one real `.app` folder in `staging`.
+#[cfg(target_os = "macos")]
+fn single_app(staging: &Path, source: &Path, folder: &Path) -> Result<PathBuf, UpdateError> {
+    let mut entries = Vec::new();
+    let read = fs::read_dir(staging).map_err(|error| mac_error(staging, folder, &error))?;
+    for entry in read {
+        let entry = entry.map_err(|error| mac_error(staging, folder, &error))?;
+        let name = entry.file_name();
+        if name.as_os_str() == OsStr::new(".DS_Store") {
+            continue;
+        }
+        entries.push(name);
+    }
+    let not_one = || {
+        UpdateError::Io(format!(
+            "{}: does not hold exactly one app",
+            source.display()
+        ))
+    };
+    let [name] = entries.as_slice() else {
+        return Err(not_one());
+    };
+    let path = staging.join(name.as_os_str());
+    let metadata = fs::symlink_metadata(&path).map_err(|error| mac_error(&path, folder, &error))?;
+    let is_app = name
+        .to_str()
+        .is_some_and(|name| name.ends_with(".app") && name.len() > ".app".len());
+    if !metadata.file_type().is_dir() || !is_app {
+        return Err(not_one());
+    }
+    Ok(path)
+}
+
+/// Checks the new bundle's code signature, so a broken bundle is never swapped in.
+#[cfg(target_os = "macos")]
+fn verify_signature(new_app: &Path) -> Result<(), UpdateError> {
+    let output = std::process::Command::new(CODESIGN)
+        .args([
+            OsStr::new("--verify"),
+            OsStr::new("--deep"),
+            OsStr::new("--strict"),
+            new_app.as_os_str(),
+        ])
+        .output()
+        .map_err(|error| io_error(new_app, &error))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(UpdateError::Io(format!(
+            "{}: its code signature is broken",
+            new_app.display()
+        )))
+    }
+}
+
+/// Swaps the staged app and the running bundle in one system call.
+#[cfg(target_os = "macos")]
+fn swap_apps(new_app: &Path, bundle: &Path, folder: &Path) -> Result<(), UpdateError> {
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        new_app,
+        rustix::fs::CWD,
+        bundle,
+        rustix::fs::RenameFlags::EXCHANGE,
+    )
+    .map_err(|error| {
+        let error = io::Error::from(error);
+        mac_error(bundle, folder, &error)
+    })
+}
+
+/// Runs `tool` with its arguments passed separately and captures its output.
+#[cfg(target_os = "macos")]
+fn run_tool(tool: &str, args: &[&OsStr], path: &Path) -> Result<(), UpdateError> {
+    let output = std::process::Command::new(tool)
+        .args(args)
+        .output()
+        .map_err(|error| io_error(path, &error))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(UpdateError::Io(format!(
+            "{}: {}",
+            path.display(),
+            stderr.trim()
+        )))
+    }
+}
+
+/// Removes `path` whether it is a folder, a file or a link; not being there is fine.
+#[cfg(target_os = "macos")]
+fn remove_path(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The error for a write or swap failure, naming macOS's refusals in their own words.
+#[cfg(target_os = "macos")]
+fn mac_error(path: &Path, folder: &Path, error: &io::Error) -> UpdateError {
+    match error.raw_os_error() {
+        Some(EPERM) => {
+            use std::os::macos::fs::MetadataExt;
+            const UF_IMMUTABLE: u32 = 0x2;
+            const SF_IMMUTABLE: u32 = 0x20000;
+            let locked = |candidate: &Path| {
+                fs::metadata(candidate)
+                    .is_ok_and(|metadata| metadata.st_flags() & (UF_IMMUTABLE | SF_IMMUTABLE) != 0)
+            };
+            if locked(path) {
+                UpdateError::Locked(path.to_path_buf())
+            } else if locked(folder) {
+                UpdateError::Locked(folder.to_path_buf())
+            } else {
+                UpdateError::BlockedBySystem
+            }
+        }
+        Some(EACCES) => UpdateError::ReadOnlyFolder(folder.to_path_buf()),
+        _ => io_error(path, error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::ffi::OsString;
     use std::fs;
     use std::io;
@@ -166,7 +575,10 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Target, install};
+    use super::{
+        System, Target, copy_and_sync, install, remove_replaced, replace_windows_program,
+        replace_windows_program_with,
+    };
     use crate::UpdateError;
 
     /// A temp folder with `apps/eve.AppImage` holding `b"old"` and `dl/new` holding `b"new"`.
@@ -276,6 +688,7 @@ mod tests {
         assert!(!app.dir.path().join("apps/.eve.AppImage.new").exists());
     }
 
+    #[cfg(unix)]
     fn running_as_root() -> bool {
         match std::process::Command::new("id").arg("-u").output() {
             Ok(output) => output.stdout == b"0\n",
@@ -298,37 +711,285 @@ mod tests {
     }
 
     #[test]
+    fn the_windows_replacement_leaves_the_exact_new_bytes_and_the_old_program_aside() {
+        let app = App::new();
+        let old_program = app.dir.path().join("apps/.eve.AppImage.old");
+
+        assert_eq!(
+            replace_windows_program(&app.new_program, &app.program),
+            Ok(())
+        );
+
+        assert_eq!(fs::read(&app.program).unwrap(), b"new");
+        assert_eq!(fs::read(&old_program).unwrap(), b"old");
+        assert!(!app.dir.path().join("apps/.eve.AppImage.new").exists());
+    }
+
+    #[test]
+    fn a_failing_last_windows_rename_puts_the_old_program_back() {
+        let app = App::new();
+        let old_program = app.dir.path().join("apps/.eve.AppImage.old");
+        let program = app.program.clone();
+        let mut renames = 0;
+
+        let result = replace_windows_program_with(
+            &app.new_program,
+            &app.program,
+            &mut |from, to| {
+                renames += 1;
+                if renames == 1 {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked"))
+                } else {
+                    fs::rename(from, to)
+                }
+            },
+            &mut copy_and_sync,
+        );
+
+        assert!(
+            matches!(result, Err(UpdateError::ReadOnlyFolder(_))),
+            "{result:?}"
+        );
+        assert_eq!(renames, 2);
+        assert_eq!(fs::read(&program).unwrap(), b"old");
+        assert!(!old_program.exists());
+        assert!(!app.dir.path().join("apps/.eve.AppImage.new").exists());
+    }
+
+    #[test]
+    fn a_failing_put_back_rename_copies_the_old_program_back() {
+        let app = App::new();
+        let old_program = app.dir.path().join("apps/.eve.AppImage.old");
+        let program = app.program.clone();
+        let mut renames = 0;
+
+        let result = replace_windows_program_with(
+            &app.new_program,
+            &app.program,
+            &mut |_from, _to| {
+                renames += 1;
+                Err(io::Error::other("rename blocked"))
+            },
+            &mut copy_and_sync,
+        );
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(renames, 2);
+        assert_eq!(fs::read(&program).unwrap(), b"old");
+        assert_eq!(fs::read(&old_program).unwrap(), b"old");
+        assert!(!app.dir.path().join("apps/.eve.AppImage.new").exists());
+    }
+
+    #[test]
+    fn when_put_back_rename_and_copy_fail_both_files_stay_and_the_error_names_old() {
+        let app = App::new();
+        let old_program = app.dir.path().join("apps/.eve.AppImage.old");
+        let new_file = app.dir.path().join("apps/.eve.AppImage.new");
+        let mut renames = 0;
+
+        let result = replace_windows_program_with(
+            &app.new_program,
+            &app.program,
+            &mut |_from, _to| {
+                renames += 1;
+                Err(io::Error::other("rename failed"))
+            },
+            &mut |_from, _to| Err(io::Error::other("disk full")),
+        );
+
+        let error = result.expect_err("everything failed");
+        assert_eq!(renames, 2);
+        assert!(
+            error
+                .to_string()
+                .contains(&old_program.display().to_string()),
+            "{error}"
+        );
+        assert_eq!(fs::read(&old_program).unwrap(), b"old");
+        assert_eq!(fs::read(&new_file).unwrap(), b"new");
+        assert!(!app.program.exists());
+    }
+
+    #[test]
+    fn a_missing_windows_replacement_source_leaves_the_program_as_it_was() {
+        let app = App::new();
+        let old_program = app.dir.path().join("apps/.eve.AppImage.old");
+        let new_program = app.dir.path().join("apps/.eve.AppImage.new");
+        fs::write(&old_program, b"older").unwrap();
+        fs::write(&new_program, b"prior").unwrap();
+        let missing = app.dir.path().join("dl/missing");
+
+        assert!(replace_windows_program(&missing, &app.program).is_err());
+
+        assert_eq!(fs::read(&app.program).unwrap(), b"old");
+        assert_eq!(fs::read(&old_program).unwrap(), b"older");
+        assert!(!new_program.exists());
+    }
+
+    #[test]
+    fn remove_replaced_removes_only_the_windows_old_file() {
+        let app = App::new();
+        let old_program = app.dir.path().join("apps/.eve.AppImage.old");
+        fs::write(&old_program, b"old").unwrap();
+
+        remove_replaced(&app.target());
+        assert_eq!(fs::read(&old_program).unwrap(), b"old");
+
+        remove_replaced(&Target::Windows(app.program));
+        assert!(!old_program.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn from_parts_picks_the_running_release_file() {
         let exe = PathBuf::from("/unused");
         assert_eq!(
             Target::from_parts(
-                false,
+                System::Other,
                 Some(OsString::from("/home/pilot/Apps/eve.AppImage")),
                 Ok(exe.clone()),
+                None,
             ),
             Ok(Target::AppImage(PathBuf::from(
                 "/home/pilot/Apps/eve.AppImage"
             )))
         );
         assert_eq!(
-            Target::from_parts(false, Some(OsString::from("eve.AppImage")), Ok(exe.clone())),
+            Target::from_parts(
+                System::Other,
+                Some(OsString::from("eve.AppImage")),
+                Ok(exe.clone()),
+                None,
+            ),
             Err(UpdateError::NotARelease)
         );
         assert_eq!(
-            Target::from_parts(false, None, Ok(exe)),
+            Target::from_parts(System::Other, None, Ok(exe), None),
             Err(UpdateError::NotARelease)
         );
+    }
+
+    #[test]
+    fn from_parts_picks_the_windows_program_file() {
         assert_eq!(
-            Target::from_parts(true, None, Ok(PathBuf::from("C:/Games/eve.exe"))),
+            Target::from_parts(
+                System::Windows,
+                None,
+                Ok(PathBuf::from("C:/Games/eve.exe")),
+                None,
+            ),
             Ok(Target::Windows(PathBuf::from("C:/Games/eve.exe")))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_parts_finds_the_mac_bundle_from_its_executable() {
+        let bundle = "/Users/pilot/Applications/EVE Means of Profit.app";
+        let exe = format!("{bundle}/Contents/MacOS/eve-means-of-profit");
+        assert_eq!(
+            Target::from_parts(
+                System::Mac,
+                None,
+                Ok(PathBuf::from(exe)),
+                Some(PathBuf::from("/Users/pilot")),
+            ),
+            Ok(Target::MacApp(PathBuf::from(bundle)))
+        );
+        assert_eq!(
+            Target::from_parts(
+                System::Mac,
+                Some(OsString::from("/opt/eve.AppImage")),
+                Ok(PathBuf::from(format!(
+                    "{bundle}/Contents/MacOS/eve-means-of-profit"
+                ))),
+                None,
+            ),
+            Ok(Target::MacApp(PathBuf::from(bundle)))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_parts_refuses_mac_executables_outside_an_app_bundle() {
+        for exe in [
+            "Applications/EVE.app/Contents/MacOS/eve-means-of-profit",
+            "/Applications/EVE.app/Contents/MacOS",
+            "/Applications/EVE.app/Contents/eve-means-of-profit",
+            "/Applications/EVE.app/MacOS/eve-means-of-profit",
+            "/Applications/EVE/Contents/MacOS/eve-means-of-profit",
+            "/Applications/.app/Contents/MacOS/eve-means-of-profit",
+            "/Applications/EVE.app/Contents/MacOS/sub/eve-means-of-profit",
+        ] {
+            assert_eq!(
+                Target::from_parts(System::Mac, None, Ok(PathBuf::from(exe)), None),
+                Err(UpdateError::NotARelease),
+                "{exe:?} should be refused"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_parts_sends_translocated_and_downloaded_mac_apps_to_applications() {
+        let home = Some(PathBuf::from("/Users/pilot"));
+        for (exe, home) in [
+            (
+                "/private/var/folders/x/T/AppTranslocation/ABC/d/EVE.app/Contents/MacOS/eve",
+                home.clone(),
+            ),
+            (
+                "/Users/pilot/Downloads/EVE.app/Contents/MacOS/eve",
+                home.clone(),
+            ),
+            (
+                "/Users/pilot/Downloads/Games/EVE.app/Contents/MacOS/eve",
+                home,
+            ),
+            (
+                "/private/var/folders/x/T/AppTranslocation/XYZ/EVE.app/Contents/MacOS/eve",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                Target::from_parts(System::Mac, None, Ok(PathBuf::from(exe)), home,),
+                Err(UpdateError::MoveToApplications),
+                "{exe:?} should be sent to Applications"
+            );
+        }
+        for exe in [
+            "/Users/pilot/Downloads-old/EVE.app/Contents/MacOS/eve",
+            "/Users/other/Downloads/EVE.app/Contents/MacOS/eve",
+            "/Users/pilot/Applications/EVE.app/Contents/MacOS/eve",
+        ] {
+            let bundle = PathBuf::from(exe)
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .map(Path::to_path_buf);
+            assert_eq!(
+                Target::from_parts(
+                    System::Mac,
+                    None,
+                    Ok(PathBuf::from(exe)),
+                    Some(PathBuf::from("/Users/pilot")),
+                ),
+                Ok(Target::MacApp(bundle.unwrap())),
+                "{exe:?} should be a normal Mac target"
+            );
+        }
     }
 
     #[test]
     fn from_parts_turns_an_exe_error_into_io() {
         let error = io::Error::new(io::ErrorKind::NotFound, "gone");
         assert_eq!(
-            Target::from_parts(true, None, Err(error)),
+            Target::from_parts(System::Windows, None, Err(error), None),
+            Err(UpdateError::Io("gone".to_owned()))
+        );
+        let error = io::Error::new(io::ErrorKind::NotFound, "gone");
+        assert_eq!(
+            Target::from_parts(System::Mac, None, Err(error), None),
             Err(UpdateError::Io("gone".to_owned()))
         );
     }
@@ -343,6 +1004,10 @@ mod tests {
             Target::AppImage(PathBuf::from("/opt/eve.AppImage")).program(),
             Path::new("/opt/eve.AppImage")
         );
+        assert_eq!(
+            Target::MacApp(PathBuf::from("/Applications/EVE.app")).program(),
+            Path::new("/Applications/EVE.app")
+        );
     }
 
     #[test]
@@ -355,5 +1020,500 @@ mod tests {
             UpdateError::ReadOnlyFolder(PathBuf::from("/opt")).to_string(),
             "the app's folder /opt cannot be written to: move the app into a folder of your own, then update again"
         );
+        assert_eq!(
+            UpdateError::MoveToApplications.to_string(),
+            "move EVE Means of Profit to the Applications folder first, then open it from there"
+        );
+        assert_eq!(
+            UpdateError::BlockedBySystem.to_string(),
+            "macOS blocked the change: allow EVE Means of Profit in System Settings > Privacy & Security > App Management, then try again"
+        );
+        assert_eq!(
+            UpdateError::Locked(PathBuf::from("/Applications/EVE.app")).to_string(),
+            "/Applications/EVE.app is locked: untick Locked in Finder's Get Info window, then try again"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    mod mac {
+        use std::fs;
+        use std::io;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+
+        use tempfile::TempDir;
+
+        use super::super::{Target, install, mac_error};
+        use crate::UpdateError;
+
+        const DITTO: &str = "/usr/bin/ditto";
+        const CODESIGN: &str = "/usr/bin/codesign";
+
+        fn codesign(path: &Path) {
+            let output = Command::new(CODESIGN)
+                .args(["--force", "--sign", "-"])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "codesign failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn verify_codesign(path: &Path) {
+            let output = Command::new(CODESIGN)
+                .args(["--verify", "--deep", "--strict"])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "codesign --verify failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn codesign_verifies(path: &Path) -> bool {
+            Command::new(CODESIGN)
+                .args(["--verify", "--deep", "--strict"])
+                .arg(path)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        }
+
+        fn has_xattr(path: &Path, name: &str) -> bool {
+            Command::new("/usr/bin/xattr")
+                .args(["-p", name])
+                .arg(path)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        }
+
+        fn chflags(path: &Path, flags: &str) {
+            let output = Command::new("/usr/bin/chflags")
+                .arg(flags)
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "chflags {flags} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn tag_with_finder_colour(path: &Path) {
+            let hex = "0000000000000000000C00000000000000000000000000000000000000000000";
+            assert_eq!(hex.len(), 64, "FinderInfo is 32 bytes of hex");
+            let output = Command::new("/usr/bin/xattr")
+                .args(["-wx", "com.apple.FinderInfo", hex])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "xattr failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn make_bundle(at: &Path, marker: &str) {
+            let contents = at.join("Contents");
+            fs::create_dir_all(contents.join("MacOS")).unwrap();
+            fs::create_dir_all(contents.join("Resources")).unwrap();
+            fs::write(
+                contents.join("Info.plist"),
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>eve-means-of-profit</string>
+<key>CFBundleIdentifier</key><string>test.example.eve</string>
+<key>CFBundleName</key><string>EVE</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+"#,
+            )
+            .unwrap();
+            let program = contents.join("MacOS/eve-means-of-profit");
+            fs::copy("/usr/bin/true", &program).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(contents.join("Resources/marker.txt"), marker).unwrap();
+            codesign(at);
+        }
+
+        fn zip_bundle(bundle: &Path, zip: &Path) {
+            let output = Command::new(DITTO)
+                .args(["-c", "-k", "--keepParent"])
+                .arg(bundle)
+                .arg(zip)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "ditto zip failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn zip_folder(folder: &Path, zip: &Path) {
+            let output = Command::new(DITTO)
+                .args(["-c", "-k"])
+                .arg(folder)
+                .arg(zip)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "ditto zip failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn marker(bundle: &Path) -> String {
+            fs::read_to_string(bundle.join("Contents/Resources/marker.txt")).unwrap()
+        }
+
+        struct MacApp {
+            dir: TempDir,
+            bundle_name: String,
+            new_name: String,
+            zip: PathBuf,
+        }
+
+        impl MacApp {
+            fn new() -> Self {
+                Self::named("EVE Means of Profit.app", "EVE Means of Profit.app")
+            }
+
+            fn named(bundle_name: &str, new_name: &str) -> Self {
+                let dir = TempDir::new().unwrap();
+                let apps = dir.path().join("Applications");
+                let dl = dir.path().join("dl");
+                let build = dir.path().join("build");
+                fs::create_dir_all(&apps).unwrap();
+                fs::create_dir_all(&dl).unwrap();
+                fs::create_dir_all(&build).unwrap();
+                make_bundle(&apps.join(bundle_name), "old");
+                let source = build.join(new_name);
+                make_bundle(&source, "new");
+                let zip = dl.join("eve-means-of-profit-0.2.0-macos-arm64.zip");
+                zip_bundle(&source, &zip);
+                Self {
+                    dir,
+                    bundle_name: bundle_name.to_owned(),
+                    new_name: new_name.to_owned(),
+                    zip,
+                }
+            }
+
+            fn apps(&self) -> PathBuf {
+                self.dir.path().join("Applications")
+            }
+
+            fn bundle(&self) -> PathBuf {
+                self.apps().join(&self.bundle_name)
+            }
+
+            fn target(&self) -> Target {
+                Target::MacApp(self.bundle())
+            }
+
+            fn keep(&self) -> PathBuf {
+                self.dir.path().join("previous")
+            }
+
+            fn staging(&self) -> PathBuf {
+                self.apps().join(format!(".{}.new", self.bundle_name))
+            }
+
+            fn staged_app(&self) -> PathBuf {
+                self.staging().join(&self.new_name)
+            }
+        }
+
+        #[test]
+        fn a_zip_install_swaps_the_bundle_and_keeps_the_old_one() {
+            let app = MacApp::new();
+            let keep = app.keep();
+            assert_eq!(install(&app.zip, &app.target(), Some(&keep)), Ok(()));
+            assert_eq!(marker(&app.bundle()), "new");
+            let program = app.bundle().join("Contents/MacOS/eve-means-of-profit");
+            let mode = fs::metadata(&program).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+            let kept = keep.join("EVE Means of Profit.app");
+            assert_eq!(marker(&kept), "old");
+            verify_codesign(&kept);
+            assert!(!app.staging().exists());
+        }
+
+        #[test]
+        fn rolling_back_from_the_kept_folder_brings_the_old_marker_back() {
+            let app = MacApp::new();
+            let keep = app.keep();
+            install(&app.zip, &app.target(), Some(&keep)).unwrap();
+            let kept = keep.join("EVE Means of Profit.app");
+            assert_eq!(install(&kept, &app.target(), None), Ok(()));
+            assert_eq!(marker(&app.bundle()), "old");
+            assert_eq!(marker(&kept), "old");
+            assert!(!app.staging().exists());
+        }
+
+        #[test]
+        fn a_finder_tag_on_the_installed_bundle_does_not_stop_update_or_rollback() {
+            let app = MacApp::new();
+            tag_with_finder_colour(&app.bundle());
+            assert!(
+                !codesign_verifies(&app.bundle()),
+                "codesign --verify should refuse a bundle with a Finder tag"
+            );
+            let keep = app.keep();
+            assert_eq!(install(&app.zip, &app.target(), Some(&keep)), Ok(()));
+            let kept = keep.join("EVE Means of Profit.app");
+            assert_eq!(marker(&kept), "old");
+            assert!(!has_xattr(&kept, "com.apple.FinderInfo"));
+            verify_codesign(&kept);
+            assert_eq!(install(&kept, &app.target(), None), Ok(()));
+            assert_eq!(marker(&app.bundle()), "old");
+            assert!(!app.staging().exists());
+        }
+
+        #[test]
+        fn a_quarantine_attribute_on_the_installed_bundle_is_not_kept() {
+            let app = MacApp::new();
+            let output = Command::new("/usr/bin/xattr")
+                .args(["-w", "com.apple.quarantine", "0081;00000000;Safari;"])
+                .arg(app.bundle())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "xattr failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(has_xattr(&app.bundle(), "com.apple.quarantine"));
+            let keep = app.keep();
+            assert_eq!(install(&app.zip, &app.target(), Some(&keep)), Ok(()));
+            let kept = keep.join("EVE Means of Profit.app");
+            assert_eq!(marker(&kept), "old");
+            assert!(!has_xattr(&kept, "com.apple.quarantine"));
+            assert_eq!(marker(&app.bundle()), "new");
+        }
+
+        #[test]
+        fn a_second_install_replaces_the_older_kept_copy() {
+            let app = MacApp::new();
+            let old_only = app.bundle().join("Contents/Resources/old-only.txt");
+            fs::write(&old_only, "old only").unwrap();
+            codesign(&app.bundle());
+            let keep = app.keep();
+            install(&app.zip, &app.target(), Some(&keep)).unwrap();
+            let kept = keep.join("EVE Means of Profit.app");
+            assert_eq!(marker(&kept), "old");
+            assert!(kept.join("Contents/Resources/old-only.txt").exists());
+
+            install(&app.zip, &app.target(), Some(&keep)).unwrap();
+            assert_eq!(marker(&kept), "new");
+            assert_eq!(marker(&app.bundle()), "new");
+            assert!(!kept.join("Contents/Resources/old-only.txt").exists());
+        }
+
+        #[test]
+        fn a_renamed_app_keeps_its_own_name() {
+            let app = MacApp::named("EVE.app", "EVE Means of Profit.app");
+            let keep = app.keep();
+            assert_eq!(install(&app.zip, &app.target(), Some(&keep)), Ok(()));
+            assert_eq!(marker(&app.bundle()), "new");
+            assert!(!app.apps().join("EVE Means of Profit.app").exists());
+            assert_eq!(marker(&keep.join("EVE.app")), "old");
+            assert!(!app.staging().exists());
+        }
+
+        #[test]
+        fn a_zip_with_two_apps_is_refused_and_changes_nothing() {
+            let app = MacApp::new();
+            let container = app.dir.path().join("two");
+            fs::create_dir_all(&container).unwrap();
+            make_bundle(&container.join("One.app"), "one");
+            make_bundle(&container.join("Two.app"), "two");
+            let zip = app.dir.path().join("dl/two.zip");
+            zip_folder(&container, &zip);
+            let error = install(&zip, &app.target(), Some(&app.keep())).unwrap_err();
+            assert_eq!(
+                error,
+                UpdateError::Io(format!("{}: does not hold exactly one app", zip.display()))
+            );
+            assert_eq!(marker(&app.bundle()), "old");
+            assert!(!app.staging().exists());
+        }
+
+        #[test]
+        fn a_zip_with_no_app_is_refused_and_changes_nothing() {
+            let app = MacApp::new();
+            let folder = app.dir.path().join("no-app");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("readme.txt"), "not an app").unwrap();
+            let zip = app.dir.path().join("dl/none.zip");
+            zip_folder(&folder, &zip);
+            let error = install(&zip, &app.target(), Some(&app.keep())).unwrap_err();
+            assert_eq!(
+                error,
+                UpdateError::Io(format!("{}: does not hold exactly one app", zip.display()))
+            );
+            assert_eq!(marker(&app.bundle()), "old");
+            assert!(!app.staging().exists());
+        }
+
+        #[test]
+        fn a_corrupted_zip_is_refused_and_changes_nothing() {
+            let app = MacApp::new();
+            let zip = app.dir.path().join("dl/broken.zip");
+            fs::write(&zip, b"not a zip").unwrap();
+            let error = install(&zip, &app.target(), Some(&app.keep())).unwrap_err();
+            let prefix = format!("{}: ", zip.display());
+            let UpdateError::Io(text) = error else {
+                panic!("expected Io, got {error:?}");
+            };
+            assert!(
+                text.starts_with(&prefix),
+                "{text:?} should start with {prefix:?}"
+            );
+            assert_eq!(marker(&app.bundle()), "old");
+            assert!(!app.staging().exists());
+        }
+
+        #[test]
+        fn a_zip_whose_app_was_changed_after_signing_is_refused() {
+            let app = MacApp::new();
+            let source = app.dir.path().join("build").join(&app.new_name);
+            fs::write(
+                source.join("Contents/Resources/marker.txt"),
+                "changed after signing",
+            )
+            .unwrap();
+            let zip = app.dir.path().join("dl/changed.zip");
+            zip_bundle(&source, &zip);
+            let error = install(&zip, &app.target(), Some(&app.keep())).unwrap_err();
+            assert_eq!(
+                error,
+                UpdateError::Io(format!(
+                    "{}: its code signature is broken",
+                    app.staged_app().display()
+                ))
+            );
+            assert_eq!(marker(&app.bundle()), "old");
+            assert!(!app.staging().exists());
+        }
+
+        #[test]
+        fn a_read_only_folder_is_named_and_the_app_stays() {
+            let app = MacApp::new();
+            let folder = app.apps();
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+            let result = install(&app.zip, &app.target(), Some(&app.keep()));
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(result, Err(UpdateError::ReadOnlyFolder(folder)));
+            assert_eq!(marker(&app.bundle()), "old");
+            assert!(!app.staging().exists());
+            assert!(!app.keep().exists());
+        }
+
+        #[test]
+        fn a_read_only_parent_of_the_kept_folder_is_an_io_error() {
+            let app = MacApp::new();
+            let parent = app.dir.path().join("readonly");
+            fs::create_dir(&parent).unwrap();
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+            let keep = parent.join("previous");
+            let result = install(&app.zip, &app.target(), Some(&keep));
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+            let error = match result {
+                Ok(()) => panic!("expected an Io error"),
+                Err(error) => error,
+            };
+            let prefix = format!("{}: ", keep.display());
+            let UpdateError::Io(text) = error else {
+                panic!("expected Io, got {error:?}");
+            };
+            assert!(
+                text.starts_with(&prefix),
+                "{text:?} should start with {prefix:?}"
+            );
+            assert_eq!(marker(&app.bundle()), "old");
+            assert!(!app.staging().exists());
+        }
+
+        #[test]
+        fn a_leftover_staging_folder_does_not_stop_an_update() {
+            let app = MacApp::new();
+            let staging = app.staging();
+            fs::create_dir_all(staging.join("junk")).unwrap();
+            fs::write(staging.join("junk/left.txt"), "from a crash").unwrap();
+            assert_eq!(install(&app.zip, &app.target(), Some(&app.keep())), Ok(()));
+            assert_eq!(marker(&app.bundle()), "new");
+            assert!(!staging.exists());
+        }
+
+        #[test]
+        fn a_dot_ds_store_beside_the_app_is_ignored() {
+            let app = MacApp::new();
+            let container = app.dir.path().join("with-store");
+            fs::create_dir_all(&container).unwrap();
+            make_bundle(&container.join(&app.new_name), "new");
+            fs::write(container.join(".DS_Store"), b"junk").unwrap();
+            let zip = app.dir.path().join("dl/store.zip");
+            zip_folder(&container, &zip);
+            assert_eq!(install(&zip, &app.target(), None), Ok(()));
+            assert_eq!(marker(&app.bundle()), "new");
+            assert!(!app.staging().exists());
+        }
+
+        #[test]
+        fn system_refusals_map_to_their_errors() {
+            let folder = Path::new("/Applications");
+            let path = Path::new("/Applications/EVE.app");
+            assert_eq!(
+                mac_error(path, folder, &io::Error::from_raw_os_error(1)),
+                UpdateError::BlockedBySystem
+            );
+            assert_eq!(
+                mac_error(path, folder, &io::Error::from_raw_os_error(13)),
+                UpdateError::ReadOnlyFolder(folder.to_path_buf())
+            );
+            assert!(matches!(
+                mac_error(path, folder, &io::Error::from_raw_os_error(2)),
+                UpdateError::Io(text) if text.starts_with("/Applications/EVE.app: ")
+            ));
+        }
+
+        #[test]
+        fn a_locked_bundle_is_named_and_keeps_the_old_marker() {
+            let app = MacApp::new();
+            let bundle = app.bundle();
+            chflags(&bundle, "uchg");
+            let result = install(&app.zip, &app.target(), Some(&app.keep()));
+            chflags(&bundle, "nouchg");
+            assert_eq!(result, Err(UpdateError::Locked(bundle)));
+            assert_eq!(marker(&app.bundle()), "old");
+            assert!(!app.staging().exists());
+        }
+
+        #[test]
+        fn a_locked_folder_is_named_and_keeps_the_old_marker() {
+            let app = MacApp::new();
+            let folder = app.apps();
+            chflags(&folder, "uchg");
+            let result = install(&app.zip, &app.target(), Some(&app.keep()));
+            chflags(&folder, "nouchg");
+            assert_eq!(result, Err(UpdateError::Locked(folder)));
+            assert_eq!(marker(&app.bundle()), "old");
+            assert!(!app.staging().exists());
+        }
     }
 }

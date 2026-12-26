@@ -1,7 +1,8 @@
 use std::env;
 use std::error::Error;
+use std::ffi::{OsStr, OsString};
 use std::panic;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -46,17 +47,24 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
-    let (mut notices, first_start) =
-        match before_window(data_dir, Version::parse(VERSION)?, Target::running()) {
-            BeforeWindow::Run {
-                notices,
-                first_start,
-            } => (notices, first_start),
-            BeforeWindow::Exit { start } => {
-                start_program(&start)?;
-                return Ok(());
-            }
-        };
+    let (before, update_lock) =
+        before_window(data_dir, Version::parse(VERSION)?, Target::running());
+    let (mut notices, first_start) = match before {
+        BeforeWindow::Run {
+            notices,
+            first_start,
+        } => (notices, first_start),
+        BeforeWindow::Exit { start } => {
+            drop(update_lock);
+            start_program(&start)?;
+            return Ok(());
+        }
+        BeforeWindow::Stop { text } => {
+            drop(update_lock);
+            show_info(&text);
+            return Ok(());
+        }
+    };
     let eve = LiveEve::open(data_dir)?;
     let closing = eve.closing_switch();
     if let Some(text) = eve.start_notice() {
@@ -85,11 +93,19 @@ fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
         "EVE Means of Profit",
         options,
         Box::new(move |cc| {
-            let mut app = App::new(&cc.egui_ctx, config)?;
+            let mut app = match App::new(&cc.egui_ctx, config) {
+                Ok(app) => app,
+                Err(error) => {
+                    drop(update_lock);
+                    return Err(error);
+                }
+            };
             app.shared_mut().notices.extend(notices);
             login_out.send(app.shared_mut().session.eve())?;
             if first_start {
-                app.clear_update_note_after_first_frame();
+                app.clear_update_note_after_first_frame(update_lock);
+            } else {
+                drop(update_lock);
             }
             app.check_for_new_version_at_start();
             app.import_sales_history_at_start(Arc::new(mop_market::http::UreqHttp::new()));
@@ -147,10 +163,52 @@ fn show_failure(text: &str) {
         .show();
 }
 
-/// Starts `program` with this program's own arguments, without waiting for it.
+/// Shows an information box with the same title as a start failure.
+fn show_info(text: &str) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Info)
+        .set_title("EVE Means of Profit")
+        .set_description(text)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+}
+
+/// Starts `program` with this program's own arguments, without waiting for it. On macOS a
+/// `.app` bundle is opened instead, and a failed open is reported.
 fn start_program(program: &Path) -> Result<(), Box<dyn Error>> {
-    Command::new(program).args(env::args_os().skip(1)).spawn()?;
-    Ok(())
+    let macos = cfg!(target_os = "macos");
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    let (command, args) = start_command(macos, program, args);
+    if is_mac_app(macos, program) {
+        let output = Command::new(command).args(args).output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(stderr.trim().to_owned().into());
+        }
+        Ok(())
+    } else {
+        Command::new(command).args(args).spawn()?;
+        Ok(())
+    }
+}
+
+/// Whether this start is a `.app` bundle on macOS, which must be opened instead of run.
+fn is_mac_app(macos: bool, program: &Path) -> bool {
+    macos && program.extension() == Some(OsStr::new("app"))
+}
+
+/// The program and arguments to run for `program` with `args`: a macOS `.app` bundle is opened
+/// with `/usr/bin/open`, and anything else runs as it is.
+fn start_command(macos: bool, program: &Path, args: Vec<OsString>) -> (PathBuf, Vec<OsString>) {
+    if !is_mac_app(macos, program) {
+        return (program.to_path_buf(), args);
+    }
+    let mut command_args = vec![OsString::from("-n"), program.as_os_str().to_os_string()];
+    if !args.is_empty() {
+        command_args.push(OsString::from("--args"));
+        command_args.extend(args);
+    }
+    (PathBuf::from("/usr/bin/open"), command_args)
 }
 
 fn system_clock() -> i64 {
@@ -163,7 +221,74 @@ fn system_clock() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{failure_text, start_line, window_icon};
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    use super::{failure_text, start_command, start_line, window_icon};
+
+    #[test]
+    fn start_command_opens_a_mac_app_with_arguments() {
+        let app = Path::new("/Applications/EVE Means of Profit.app");
+        let args = vec![OsString::from("--flag"), OsString::from("value")];
+        assert_eq!(
+            start_command(true, app, args),
+            (
+                PathBuf::from("/usr/bin/open"),
+                vec![
+                    OsString::from("-n"),
+                    OsString::from("/Applications/EVE Means of Profit.app"),
+                    OsString::from("--args"),
+                    OsString::from("--flag"),
+                    OsString::from("value"),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn start_command_opens_a_mac_app_without_arguments() {
+        let app = Path::new("/Applications/EVE.app");
+        assert_eq!(
+            start_command(true, app, Vec::new()),
+            (
+                PathBuf::from("/usr/bin/open"),
+                vec![
+                    OsString::from("-n"),
+                    OsString::from("/Applications/EVE.app")
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn start_command_runs_an_appimage_as_it_is() {
+        let program = Path::new("/opt/EVE.AppImage");
+        let args = vec![OsString::from("--flag")];
+        assert_eq!(
+            start_command(false, program, args.clone()),
+            (PathBuf::from("/opt/EVE.AppImage"), args)
+        );
+    }
+
+    #[test]
+    fn start_command_runs_a_windows_exe_as_it_is() {
+        let program = Path::new("C:/Games/eve.exe");
+        let args = vec![OsString::from("--flag")];
+        assert_eq!(
+            start_command(false, program, args.clone()),
+            (PathBuf::from("C:/Games/eve.exe"), args)
+        );
+    }
+
+    #[test]
+    fn start_command_runs_a_mac_app_as_it_is_off_macos() {
+        let program = Path::new("/Applications/EVE.app");
+        let args = vec![OsString::from("--flag")];
+        assert_eq!(
+            start_command(false, program, args.clone()),
+            (PathBuf::from("/Applications/EVE.app"), args)
+        );
+    }
 
     #[test]
     fn start_line_names_the_version_the_os_and_the_arch() {

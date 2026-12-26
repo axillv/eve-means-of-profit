@@ -617,6 +617,48 @@ fn restock_picture_shows_sold_out_and_capped_rows() {
     crate::ui::snapshot(&mut harness, "markets-restock");
 }
 
+/// The messages of the window's bottom line, over a page with its table filled.
+#[test]
+fn bottom_line_pictures_show_a_notice_an_error_and_all_messages() {
+    use eve_means_of_profit::status::{Action, Notice};
+    const REFUSED: &str = "Could not log in: EVE's login server answered 400: \
+        {\"error\":\"invalid_grant\",\"error_description\":\"The authorization code is expired, \
+        was already used, or was issued to another application.\"}";
+    let game_data = Notice::info("Game data build 3142455 is available.")
+        .with_action(Action::Update { build: 3_142_455 });
+
+    let (_env, mut harness) = market_harness();
+    harness.set_size(vec2(1280.0, 720.0));
+    harness.state_mut().shared_mut().notices = vec![game_data];
+    harness.run_steps(3);
+    crate::ui::snapshot(&mut harness, "bottom-line-notice");
+
+    rail(&mut harness, "Characters");
+    let notices = &mut harness.state_mut().shared_mut().notices;
+    notices.push(Notice::info(
+        "Character data is 2d old. Refresh it on the Characters page.",
+    ));
+    notices.push(Notice::error(REFUSED));
+    notices.push(Notice::error(REFUSED));
+    harness.run_steps(3);
+    assert!(shown(&harness, REFUSED));
+    assert!(shown(&harness, "2 more"));
+    crate::ui::snapshot(&mut harness, "bottom-line-error");
+
+    rail(&mut harness, "Markets");
+    crate::ui::click(&mut harness, "Hide");
+    assert!(shown(&harness, "3 messages"));
+    crate::ui::snapshot(&mut harness, "bottom-line-hidden");
+
+    crate::ui::click(&mut harness, "3 messages");
+    assert!(!shown(&harness, "3 messages"));
+    crate::ui::snapshot(&mut harness, "bottom-line-open");
+
+    harness.set_size(vec2(1024.0, 640.0));
+    harness.run_steps(3);
+    crate::ui::snapshot(&mut harness, "bottom-line-smallest");
+}
+
 #[test]
 fn explore_picture_shows_the_hub_rows() {
     let (_env, mut harness) = market_harness();
