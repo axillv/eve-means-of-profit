@@ -21,7 +21,7 @@ Need help or have feedback? [Join the Discord](https://discord.gg/YTbCbuYGR5).
 | --- | --- |
 | Markets | What to buy in one place and sell in another, and what to restock. More below. |
 | Orders | Your characters' market orders, each beside the best price in The Forge, Jita's region. |
-| Stockpiles | Items you want to keep in stock, what you hold, and what is short. Copy multibuy copies the shopping list for EVE's multibuy window. |
+| Stockpiles | Items you want to keep in stock, what you hold, and what is short. A target is an amount you type or follows what one of your hubs is short of. An item you build opens to its materials. Copy multibuy copies the shopping list for EVE's multibuy window. |
 | Assets | Everything your characters own and where it sits. |
 | Net worth | What your items, orders and wallets are worth, and how that changes over time. |
 | Industry jobs | Your characters' industry jobs and when they end. |
@@ -128,7 +128,7 @@ The app can read an existing jEveAssets profile and never changes it. jEveAssets
 
 The app reads jEve's `#Default.db` profile at start for its characters and their assets. On Characters you can pick another profile. After a restart, the app uses that one once you open Characters. Corporation assets are left out.
 
-On Characters, Import wallet history adds jEve's wallet journal lines and market transactions. On Net worth, Import jEve history adds jEve's net worth history points from its Tracker file. On Stockpiles, Import from jEve… adds stockpiles from a jEve stockpile XML file and lists anything it could not hold.
+On Characters, Import wallet history adds jEve's wallet journal lines and market transactions. On Net worth, Import jEve history adds jEve's net worth history points from its Tracker file. On Stockpiles, Import from jEve adds stockpiles from a jEve stockpile XML file and lists anything it could not hold.
 
 ## Licence
 
