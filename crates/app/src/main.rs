@@ -4,10 +4,11 @@ use std::ffi::{OsStr, OsString};
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use eve_means_of_profit::session::{LiveEve, close_logins};
+use eve_means_of_profit::session::{EveAccess, LiveEve, close_logins};
 use eve_means_of_profit::settings_window::VERSION;
 use eve_means_of_profit::status::{Notice, logfile};
 use eve_means_of_profit::{App, AppConfig, BeforeWindow, after_window, before_window};
@@ -15,9 +16,56 @@ use mop_sde::HttpFetch;
 use mop_update::Version;
 use mop_update::install::Target;
 
-/// How long the closing app waits for a job that is using a login.
-const LOGIN_CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// How long the closing app waits for a job that is using a login: the login request's own limit
+/// plus five seconds for its request to finish and let go.
+const LOGIN_CLOSE_WAIT: Duration =
+    Duration::from_secs(mop_esi::http::TIMEOUT.as_secs().saturating_add(5));
 const NO_HOME: &str = "no home folder to keep the data in";
+
+/// The login shared with the worker, sent once the app has opened it.
+type LoginHandle = Arc<Mutex<Box<dyn EveAccess>>>;
+/// Where the window loop leaves the login for the end steps.
+type LoginInbox = mpsc::Receiver<LoginHandle>;
+
+/// The work after the window closes, shared by the system quit hook and the code after the
+/// window loop.
+struct EndSteps {
+    data_dir: PathBuf,
+    login_in: Mutex<LoginInbox>,
+    closing: Arc<AtomicBool>,
+    ran: AtomicBool,
+}
+
+impl EndSteps {
+    fn new(data_dir: &Path, login_in: LoginInbox, closing: Arc<AtomicBool>) -> Self {
+        Self {
+            data_dir: data_dir.to_path_buf(),
+            login_in: Mutex::new(login_in),
+            closing,
+            ran: AtomicBool::new(false),
+        }
+    }
+
+    /// Marks the steps done, then closes the logins and starts the updated program.
+    fn run(&self) -> Result<(), Box<dyn Error>> {
+        self.ran.store(true, Ordering::SeqCst);
+        let inbox = self.login_in.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Ok(login) = inbox.try_recv() {
+            for line in close_logins(&login, &self.closing, LOGIN_CLOSE_WAIT) {
+                logfile::write("error", &line);
+            }
+        }
+        drop(inbox);
+        if let Some(start) = after_window(&self.data_dir) {
+            start_program(&start)?;
+        }
+        Ok(())
+    }
+
+    fn has_run(&self) -> bool {
+        self.ran.load(Ordering::SeqCst)
+    }
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
     let Some(dirs) = directories::ProjectDirs::from("", "", "eve-means-of-profit") else {
@@ -79,6 +127,8 @@ fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
         market: Box::new(mop_market::http::UreqHttp::new()),
     };
     let (login_out, login_in) = mpsc::channel();
+    let end = Arc::new(EndSteps::new(data_dir, login_in, closing));
+    let end_in_app = Arc::clone(&end);
     let icon = window_icon()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -109,16 +159,26 @@ fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
             }
             app.check_for_new_version_at_start();
             app.import_sales_history_at_start(Arc::new(mop_market::http::UreqHttp::new()));
+            app.on_system_quit(move || {
+                if let Err(error) = end_in_app.run() {
+                    logfile::write("error", &format!("Could not restart: {error}"));
+                }
+            });
+            #[cfg(target_os = "macos")]
+            {
+                app.hide_on_close(|| {
+                    let Some(mtm) = objc2::MainThreadMarker::new() else {
+                        return false;
+                    };
+                    objc2_app_kit::NSApplication::sharedApplication(mtm).hide(None);
+                    true
+                });
+            }
             Ok(Box::new(app))
         }),
     )?;
-    if let Ok(login) = login_in.try_recv() {
-        for line in close_logins(&login, &closing, LOGIN_CLOSE_WAIT) {
-            logfile::write("error", &line);
-        }
-    }
-    if let Some(start) = after_window(data_dir) {
-        start_program(&start)?;
+    if !end.has_run() {
+        end.run()?;
     }
     Ok(())
 }
@@ -223,8 +283,18 @@ fn system_clock() -> i64 {
 mod tests {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
-    use super::{failure_text, start_command, start_line, window_icon};
+    use super::{LOGIN_CLOSE_WAIT, failure_text, start_command, start_line, window_icon};
+
+    #[test]
+    fn login_close_wait_is_longer_than_the_http_timeout() {
+        assert!(LOGIN_CLOSE_WAIT > mop_esi::http::TIMEOUT);
+        assert_eq!(
+            LOGIN_CLOSE_WAIT,
+            mop_esi::http::TIMEOUT + Duration::from_secs(5)
+        );
+    }
 
     #[test]
     fn start_command_opens_a_mac_app_with_arguments() {
