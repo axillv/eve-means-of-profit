@@ -76,7 +76,19 @@ pub(crate) fn write(mut input: Input<'_>) -> Result<i64, String> {
             input.name
         ));
     };
-    let id = match input.remembered {
+    // After a restart the plan saved against the stockpile is the one to go on with.
+    let known = match input.remembered {
+        Some(id) => Some(id),
+        None => input
+            .store
+            .stockpile_plans()
+            .map_err(|error| format!("Could not read the stockpile's plans: {error}"))?
+            .into_iter()
+            .filter(|(_, stockpile)| *stockpile == input.id)
+            .map(|(plan, _)| plan)
+            .max(),
+    };
+    let id = match known {
         Some(id) => match input.store.plan(id) {
             Ok(Some(_)) => id,
             Ok(None) => new_plan(&mut input, first, &split.products)?,
@@ -285,6 +297,7 @@ mod tests {
             follows: Vec::new(),
             typed: true,
             target: Some(short),
+            unread: false,
             have: 0,
             by_source: Have::default(),
             reserved: 0,
@@ -697,7 +710,6 @@ mod tests {
             full: Some(0),
             price_rule: Default::default(),
             published_at: None,
-            now: NOW,
             materials_at,
             rows,
             footer: Footer {
@@ -835,7 +847,8 @@ mod tests {
             .set_reserve(plan, false)
             .expect("the reserve is turned off");
 
-        // Pressing again only replaces the product list.
+        // Pressing again after a restart, with nothing remembered, only replaces the product list.
+        remembered.clear();
         clicked(
             &mut remembered,
             &mut open_plan,
@@ -843,6 +856,8 @@ mod tests {
             Some(&recipes),
             &mut cx,
         );
+        assert_eq!(open_plan, Some(plan));
+        assert_eq!(cx.store.plans().expect("the plans read").len(), 1);
         assert_eq!(
             cx.store.plan_stock(plan).expect("the stock reads"),
             PlanStock::Characters(alt)

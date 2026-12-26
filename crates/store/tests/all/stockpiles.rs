@@ -629,6 +629,7 @@ mod tests {
         store.delete_hub(hub).expect("delete hub");
 
         saved.targets[0].follows = None;
+        saved.targets[0].ignore_multiplier = true;
         assert_eq!(store.stockpile(id).expect("read"), Some(saved));
     }
 

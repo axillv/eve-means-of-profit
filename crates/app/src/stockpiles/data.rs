@@ -53,6 +53,8 @@ pub(crate) struct ListRow {
 pub(crate) enum FreightCost {
     NotCounted,
     Known(Money),
+    /// The freight of the lines with a price and a volume, while others have none.
+    Partial(Money),
     Unknown(String),
 }
 
@@ -81,7 +83,6 @@ pub(crate) struct Contents {
     pub(crate) full: Option<u8>,
     pub(crate) price_rule: PriceRule,
     pub(crate) published_at: Option<i64>,
-    pub(crate) now: i64,
     pub(crate) materials_at: Place,
     pub(crate) rows: Vec<Row>,
     pub(crate) footer: Footer,
@@ -89,13 +90,20 @@ pub(crate) struct Contents {
 
 /// One item in the Contents table.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of one row, each shown on its own"
+)]
 pub(crate) struct Row {
     pub(crate) type_id: TypeId,
     pub(crate) name: String,
     pub(crate) build: bool,
     pub(crate) follows: Vec<String>,
     pub(crate) typed: bool,
+    /// The known part of the target, `None` when nothing of it is known.
     pub(crate) target: Option<u64>,
+    /// Whether a followed hub's sales were not read, so the target may be higher.
+    pub(crate) unread: bool,
     pub(crate) have: u64,
     pub(crate) by_source: Have,
     pub(crate) reserved: u64,
@@ -135,6 +143,8 @@ struct Key {
     published_at: Option<i64>,
     sde_build: Option<u64>,
     selected: Option<i64>,
+    /// A hub's own 7-day sales roll on with the clock, so the page loads again every hour.
+    hour: i64,
 }
 
 /// Everything the Stockpiles page shows, worked out once and kept.
@@ -144,6 +154,8 @@ pub(crate) struct PageData {
     pub(crate) contents: Option<Contents>,
     pub(crate) needs: Needs,
     pub(crate) loads: u64,
+    /// The hub and item pairs looked up for the editor since the last load.
+    looked_up: BTreeSet<(i64, TypeId)>,
     key: Option<Key>,
 }
 
@@ -182,7 +194,24 @@ impl PageData {
         self.groups = groups;
         self.contents = contents;
         self.needs = needs;
+        self.looked_up.clear();
         self.key = Some(key);
+    }
+
+    /// Looks up, once per load, the shortfall of each pair the editor shows and no saved stockpile
+    /// follows yet.
+    pub(crate) fn look_up(&mut self, cx: &mut Shared, pairs: BTreeSet<(i64, TypeId)>) {
+        let missing: BTreeSet<(i64, TypeId)> = pairs
+            .into_iter()
+            .filter(|pair| !self.needs.contains_key(pair) && !self.looked_up.contains(pair))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let now = (cx.clock)();
+        let found = hub_needs::load(cx, &missing, now);
+        self.needs.extend(hub_needs::core_needs(&found));
+        self.looked_up.extend(missing);
     }
 }
 
@@ -210,6 +239,7 @@ fn current_key(cx: &Shared) -> Key {
             .and_then(|sde| sde.build().ok())
             .map(|build| build.number),
         selected: cx.selection.stockpile,
+        hour: (cx.clock)().div_euclid(3_600),
     }
 }
 
@@ -601,13 +631,16 @@ fn build_contents(
             && ctx
                 .recipes
                 .is_some_and(|recipes| recipes.get(type_id).is_some());
-        let target = if line.line.unknown {
+        let unread = line.line.unknown;
+        let target = if unread && line.line.target == 0 {
             None
         } else {
             Some(line.line.target)
         };
         let have = counted_have(line, mode);
-        let row_full = target.and_then(|target| percent_full(have, target));
+        let row_full = target
+            .filter(|_| !unread)
+            .and_then(|target| percent_full(have, target));
         let low = row_full.is_some_and(|full| full < stockpile.warn_under);
         let price =
             super::live_price(type_id, ctx.snapshot.price_rule, ctx.held).map(|live| live.per_unit);
@@ -648,6 +681,7 @@ fn build_contents(
             follows,
             typed: typed.contains(&type_id),
             target,
+            unread,
             have,
             by_source: line.line.have,
             reserved: line.claimed,
@@ -706,7 +740,8 @@ fn build_contents(
     };
     let (target_value, unpriced_targets) = target_values(&rows);
     let buy = build_buy_list(ctx, &rows, &mut cache, errors);
-    let freight = freight_cost(ctx, stockpile, &buy);
+    let incomplete = unknown_materials > 0 || !buy.incomplete.is_empty();
+    let freight = freight_cost(ctx, stockpile, &buy, incomplete);
     let about = about_text(ctx, stockpile);
     let follows = rows.iter().any(|row| !row.follows.is_empty() || row.build);
     let mut sources = BTreeSet::new();
@@ -727,7 +762,6 @@ fn build_contents(
         full,
         price_rule: ctx.snapshot.price_rule,
         published_at: ctx.published_at,
-        now: ctx.snapshot.now,
         materials_at: stockpile.materials_at,
         rows,
         footer: Footer {
@@ -810,8 +844,9 @@ fn material_stock(
         ctx.sde
             .and_then(|sde| super::locate(sde, ctx.session, place))
     };
+    let kit = free_kit(ctx, stockpile, restricted, errors)?;
     let at_materials = Stock {
-        assets: &restricted,
+        assets: &kit,
         sell_orders: &[],
         buy_orders: &[],
         jobs: &[],
@@ -869,6 +904,32 @@ fn material_stock(
         }
     }
     Some(stock)
+}
+
+/// The assets that count as kit: without the units plans reserved when the stockpile leaves
+/// reserved units out.
+fn free_kit(
+    ctx: &Context<'_>,
+    stockpile: &Stockpile,
+    mut assets: Vec<ResolvedAsset>,
+    errors: &mut Vec<String>,
+) -> Option<Vec<ResolvedAsset>> {
+    if ctx.snapshot.mode(stockpile.id) == ShortMode::RightNow {
+        return Some(assets);
+    }
+    for asset in &mut assets {
+        let Some(served) = ctx.snapshot.claims.by_asset.get(&asset.asset.item_id) else {
+            continue;
+        };
+        for (_, claimed) in served {
+            let Some(left) = asset.asset.quantity.checked_sub(*claimed) else {
+                errors.push("Could not read the material stock.".to_owned());
+                return None;
+            };
+            asset.asset.quantity = left;
+        }
+    }
+    Some(assets)
 }
 
 fn add_stock(
@@ -1174,7 +1235,12 @@ fn build_buy_list(
     }
 }
 
-fn freight_cost(ctx: &Context<'_>, stockpile: &Stockpile, buy: &BuyList) -> FreightCost {
+fn freight_cost(
+    ctx: &Context<'_>,
+    stockpile: &Stockpile,
+    buy: &BuyList,
+    incomplete: bool,
+) -> FreightCost {
     if stockpile.freight.is_none() {
         return FreightCost::NotCounted;
     }
@@ -1184,7 +1250,12 @@ fn freight_cost(ctx: &Context<'_>, stockpile: &Stockpile, buy: &BuyList) -> Frei
         Ok(Some((route, service))) => {
             match service_freight_for(ctx.sde, route.from_system, route.to_system, service) {
                 Freight::Card { card, jumps, .. } => {
-                    match quote(&card, jumps, &buy.cargo(), Packing::TopUp) {
+                    let cargo = buy.cargo();
+                    if incomplete && cargo.is_empty() {
+                        return FreightCost::Unknown("No item with a price".to_owned());
+                    }
+                    match quote(&card, jumps, &cargo, Packing::TopUp) {
+                        Ok(quote) if incomplete => FreightCost::Partial(quote.total),
                         Ok(quote) => FreightCost::Known(quote.total),
                         Err(error) => FreightCost::Unknown(format!("Freight: {error}")),
                     }
@@ -1878,6 +1949,55 @@ mod tests {
     }
 
     #[test]
+    fn kit_a_linked_plan_reserved_is_bought_once() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir, Box::new(NoHttp));
+        give_assets(&mut cx, vec![asset(1, TRITANIUM, 600)]);
+        let stockpile_id = save_stockpile(
+            &mut cx,
+            stockpile_basics(
+                "Kit",
+                vec![
+                    target(RIFTER, 1, true, None),
+                    target(TRITANIUM, 600, false, None),
+                ],
+                vec![assets_filter()],
+            ),
+        );
+        let to_buy = |data: &PageData| {
+            data.contents
+                .as_ref()
+                .expect("the contents are loaded")
+                .footer
+                .buy
+                .rows
+                .iter()
+                .find(|row| row.type_id == TRITANIUM)
+                .map(|row| row.to_buy)
+        };
+        let mut data = PageData::default();
+        data.ensure(&mut cx);
+        // 600 kept and 32,000 for the Rifter, with 600 held.
+        assert_eq!(to_buy(&data), Some(32_000));
+
+        let linked = save_plan(&mut cx, "Linked", HOBGOBLIN_I, 1);
+        cx.store
+            .set_stockpile_plan(linked, stockpile_id)
+            .expect("the plan is linked");
+        cx.claims.mark_stale();
+        data.ensure(&mut cx);
+        let contents = data.contents.as_ref().expect("the contents are loaded");
+        let kept = contents
+            .rows
+            .iter()
+            .find(|row| row.type_id == TRITANIUM)
+            .expect("the Tritanium row");
+        assert_eq!(kept.reserved, 509);
+        assert_eq!(kept.short, 509);
+        assert_eq!(to_buy(&data), Some(32_000), "the reserved 509 count once");
+    }
+
+    #[test]
     fn a_followed_target_whose_hub_rate_is_unknown_has_no_target_and_nothing_to_buy() {
         let dir = TempDir::new().expect("a temp folder");
         let mut cx = shared(&dir, Box::new(NoHttp));
@@ -1960,6 +2080,66 @@ mod tests {
             contents.footer.freight,
             FreightCost::Known(isk("5,000,000.00"))
         );
+
+        // A second item without a price: the freight covers only the first one.
+        let id = contents.id;
+        let mut both = cx
+            .store
+            .stockpile(id)
+            .expect("the stockpile reads")
+            .expect("the stockpile is there");
+        both.targets.push(target(PYERITE, 10, false, None));
+        cx.store.save_stockpile(&both).expect("the item is added");
+        data.ensure(&mut cx);
+        let contents = data.contents.as_ref().expect("the contents are loaded");
+        assert_eq!(
+            contents.footer.freight,
+            FreightCost::Partial(isk("5,000,000.00"))
+        );
+
+        // Only items without a price: no freight is quoted, not 0.
+        both.targets.retain(|target| target.type_id == PYERITE);
+        cx.store.save_stockpile(&both).expect("the item is removed");
+        data.ensure(&mut cx);
+        let contents = data.contents.as_ref().expect("the contents are loaded");
+        assert_eq!(
+            contents.footer.freight,
+            FreightCost::Unknown("No item with a price".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_typed_part_beside_an_unread_hub_is_the_target_shown_and_bought() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir, Box::new(NoHttp));
+        let hub_id = cx.store.add_hub("Hub").expect("the hub is made");
+        let mut hub = cx.store.hub(hub_id).expect("the hub reads");
+        hub.to_station = JITA_4_4;
+        cx.store.save_hub(&hub).expect("the hub is saved");
+        let typed = save_stockpile(
+            &mut cx,
+            stockpile_basics("Typed", vec![target(TRITANIUM, 60, false, None)], vec![]),
+        );
+        let mut both = stockpile_basics(
+            "Both",
+            vec![target(TRITANIUM, 1, false, Some(hub_id))],
+            vec![assets_filter()],
+        );
+        both.includes = vec![mop_core::stockpile::Include {
+            stockpile_id: typed,
+            count: 1,
+        }];
+        save_stockpile(&mut cx, both);
+
+        let mut data = PageData::default();
+        data.ensure(&mut cx);
+        let contents = data.contents.as_ref().expect("the contents are loaded");
+        let row = &contents.rows[0];
+        assert!(row.unread);
+        assert_eq!(row.target, Some(60));
+        assert_eq!(row.short, 60);
+        assert_eq!(row.full, None, "the whole target is not known");
+        assert_eq!(contents.footer.buy.rows[0].to_buy, 60);
     }
 
     #[test]

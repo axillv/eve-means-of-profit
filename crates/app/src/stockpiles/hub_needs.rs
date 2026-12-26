@@ -324,10 +324,12 @@ mod tests {
     use mop_esi::industry::IndustryData;
     use mop_market::error::MarketError;
     use mop_market::fuzzwork::{BytesHttp, BytesResponse};
+    use mop_market::history::HistoryDay;
     use mop_sde::{Fetch, FetchError, Sde, import};
     use mop_store::changes::OrderRow;
     use mop_store::hub_reads::HubRead;
     use mop_store::hubs::RateMode;
+    use mop_store::wallet::TransactionRow;
     use mop_store::{Density, FeeSettings, Store};
     use tempfile::TempDir;
 
@@ -677,7 +679,104 @@ mod tests {
         let need = load(&mut cx, &wants(hub_id), NOW)
             .remove(&(hub_id, TRITANIUM))
             .expect("the need is returned");
+        assert_eq!(need.short, 9);
+        assert_eq!(restocked(&mut cx, hub_id, SalesRate::Region, Some(14)), 9);
+    }
 
+    #[test]
+    fn the_hub_need_equals_restock_at_the_players_own_sales() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        cx.session.put_character(character(MAIN, "Main"));
+        let hub_id = hub(&mut cx, RateMode::Yours);
+        choose(&mut cx, hub_id, &[MAIN]);
+        orders(&mut cx, MAIN, 1, 5);
+        // The region sold 14, the player 21: the player's own count is used.
+        save_read(&mut cx, hub_id, 14);
+        cx.store
+            .set_stock_item(hub_id, TRITANIUM)
+            .expect("the item is on the stock list");
+        let station = cx.store.hub(hub_id).expect("the hub reads").to_station;
+        cx.store
+            .save_transactions(
+                2_112_000_001,
+                NOW,
+                &[TransactionRow {
+                    transaction_id: 1,
+                    at: NOW - 3_600,
+                    client_id: 1,
+                    is_buy: false,
+                    is_personal: true,
+                    journal_ref_id: 1,
+                    location_id: station,
+                    quantity: 21,
+                    type_id: TRITANIUM,
+                    unit_price: Money::parse_isk("5.00").expect("a price"),
+                }],
+            )
+            .expect("the sale is saved");
+
+        let need = load(&mut cx, &wants(hub_id), NOW)
+            .remove(&(hub_id, TRITANIUM))
+            .expect("the need is returned");
+        assert_eq!(need.sold_a_week, Some(21));
+        assert_eq!(need.short, 16);
+        assert_eq!(restocked(&mut cx, hub_id, SalesRate::Yours, Some(14)), 16);
+    }
+
+    #[test]
+    fn the_hub_need_equals_restock_at_the_saved_price_history() {
+        const DAY: i64 = 86_400;
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        cx.session.put_character(character(MAIN, "Main"));
+        let hub_id = hub(&mut cx, RateMode::Region);
+        choose(&mut cx, hub_id, &[MAIN]);
+        orders(&mut cx, MAIN, 1, 5);
+        cx.store
+            .set_stock_item(hub_id, TRITANIUM)
+            .expect("the item is on the stock list");
+        // No hub read is saved: a week of 3 a day in the hub's region is what is known.
+        let now = 100 * DAY;
+        let price = Money::parse_isk("5.00").expect("a price");
+        let rows: Vec<(TypeId, HistoryDay)> = (93..100)
+            .map(|day| {
+                (
+                    TRITANIUM,
+                    HistoryDay {
+                        day,
+                        average: price,
+                        highest: price,
+                        lowest: price,
+                        volume: 3,
+                        orders: 1,
+                    },
+                )
+            })
+            .collect();
+        cx.store
+            .add_day_history(10_000_002, &rows)
+            .expect("the history is saved");
+        for (key, value) in [
+            ("market_data.have_from", "93"),
+            ("market_data.have_to", "99"),
+            ("market_data.have_regions", "all"),
+        ] {
+            cx.store.set_setting(key, value).expect("the days are kept");
+        }
+
+        let need = load(&mut cx, &wants(hub_id), now)
+            .remove(&(hub_id, TRITANIUM))
+            .expect("the need is returned");
+        assert_eq!(need.sold_a_week, Some(21));
+        assert_eq!(need.short, 16);
+        let week = week_sales::held(&cx, 10_000_002, now)
+            .and_then(|week| week.units.get(&TRITANIUM).copied());
+        assert_eq!(restocked(&mut cx, hub_id, SalesRate::Region, week), 16);
+    }
+
+    /// What Restock on the Markets page buys of Tritanium for the saved hub, from the same store.
+    fn restocked(cx: &mut Shared, hub_id: i64, rate: SalesRate, region_week: Option<u64>) -> u64 {
         let hub_row = cx.store.hub(hub_id).expect("the hub reads");
         let chosen = cx
             .store
@@ -700,6 +799,10 @@ mod tests {
             .store
             .station_orders(hub_row.to_station, &chosen)
             .expect("the orders read");
+        markets.sales = cx
+            .store
+            .hub_sales(hub_row.to_station, hub_row.from_station, &chosen, 0, NOW)
+            .expect("the sales read");
         markets.books = vec![Book {
             type_id: TRITANIUM,
             fetched_at: NOW,
@@ -722,7 +825,7 @@ mod tests {
             BookDetail {
                 source_middle: None,
                 source_sold_a_week: None,
-                sold_a_week: Some(14),
+                sold_a_week: region_week,
                 sell: Vec::new(),
             },
         );
@@ -740,7 +843,7 @@ mod tests {
             &Freight::NotCounted,
         );
         let settings = RestockSettings {
-            rate: SalesRate::Region,
+            rate,
             stock_days: 7,
             max_per_item: hub_row.max_per_item,
             budget: None,
@@ -749,7 +852,6 @@ mod tests {
         let restocked = restock(&built.items, &settings).expect("a restock");
         assert_eq!(restocked.rows.len(), 1);
         assert_eq!(restocked.rows[0].type_id, TRITANIUM);
-        assert_eq!(restocked.rows[0].to_buy, need.short);
-        assert_eq!(restocked.rows[0].to_buy, 9);
+        restocked.rows[0].to_buy
     }
 }

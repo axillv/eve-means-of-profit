@@ -1220,12 +1220,39 @@ mod tests {
         loaded(&mut harness);
         fetch_market(&mut harness);
         crate::ui::no_images(&mut harness);
+        // Prices that arrive late are marked in the table until it is sorted again.
+        eve_means_of_profit::table::resort_all(&harness.ctx);
+        harness.run_steps(2);
         let receipt = hover(&mut harness, "9");
         assert!(
             receipt.iter().any(|line| line == "Sold/day at Amamake"),
             "{receipt:?}"
         );
         picture(&mut harness, "stockpiles_target_hover");
+    }
+
+    #[test]
+    fn a_hub_picked_in_the_editor_shows_its_shortfall_before_saving() {
+        let env = env();
+        save_main_data(&env, NOW - 240, Vec::new(), Vec::new(), Vec::new());
+        hub_with_read(&env, TRITANIUM, NOW - 240);
+        add_stockpile(
+            &env,
+            "Kit",
+            None,
+            1,
+            vec![target(TRITANIUM, 60, None, false)],
+            vec![jobs_filter()],
+            Place::Everywhere,
+        );
+        let mut harness = start(&env);
+        loaded(&mut harness);
+        click(&mut harness, "Edit");
+        assert!(!shown(&harness, "9"));
+        click(&mut harness, "Target Tritanium Typed");
+        click(&mut harness, "Amamake");
+        harness.run_steps(2);
+        assert!(shown(&harness, "9"), "14 wanted, 5 listed");
     }
 
     #[test]

@@ -93,6 +93,7 @@ impl StockpilesPage {
 
     /// Draws the page's windows once a frame, after the page.
     pub fn show_windows(&mut self, ui: &mut Ui, cx: &mut Shared) {
+        self.data.look_up(cx, self.edit.followed());
         self.edit.show(ui, cx, &self.data.needs);
         self.import.show(ui, cx);
     }

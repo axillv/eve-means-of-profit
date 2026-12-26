@@ -101,6 +101,18 @@ impl State {
         }
     }
 
+    /// The hub and item of each target in the open form that follows a hub.
+    pub(crate) fn followed(&self) -> BTreeSet<(i64, TypeId)> {
+        self.form
+            .iter()
+            .flat_map(|form| &form.targets)
+            .filter_map(|target| match target.mode {
+                TargetMode::Hub(hub) => Some((hub, target.type_id)),
+                TargetMode::Typed | TargetMode::Fixed => None,
+            })
+            .collect()
+    }
+
     /// Draws the window while it is open, and takes the worker's save when it has arrived.
     /// `needs` is each hub's shortfall by hub id and item, for targets that follow a hub.
     pub(crate) fn show(
@@ -2023,8 +2035,20 @@ fn target_error(target: &TargetRow) -> Option<&'static str> {
     }
 }
 
-fn set_target_mode(target: &mut TargetRow, mode: TargetMode, needs: &BTreeMap<(i64, TypeId), u64>) {
+/// Switches a target to `mode`. A followed amount is never multiplied, so with a multiplier above 1
+/// it becomes a Fixed amount and stays as it was.
+fn set_target_mode(
+    target: &mut TargetRow,
+    mode: TargetMode,
+    needs: &BTreeMap<(i64, TypeId), u64>,
+    multiplied: bool,
+) {
     let was_hub = matches!(target.mode, TargetMode::Hub(_));
+    let mode = if was_hub && multiplied && mode == TargetMode::Typed {
+        TargetMode::Fixed
+    } else {
+        mode
+    };
     match mode {
         TargetMode::Typed | TargetMode::Fixed => {
             if was_hub {
@@ -2251,7 +2275,7 @@ fn target_mode_popup(draw: &mut TargetDraw<'_>, anchor: Rect, target: &mut Targe
     draw.popup.rect = rect;
     if let Some(new_mode) = picked_mode {
         close_popup(draw.popup);
-        set_target_mode(target, new_mode, draw.needs);
+        set_target_mode(target, new_mode, draw.needs, draw.multiplier_above);
     }
 }
 
@@ -2345,9 +2369,14 @@ mod target_mode_tests {
             build: false,
         };
         let unread = BTreeMap::new();
-        set_target_mode(&mut target, TargetMode::Typed, &unread);
+        set_target_mode(&mut target, TargetMode::Typed, &unread, false);
         assert_eq!(target.units, "240");
-        set_target_mode(&mut target, TargetMode::Hub(1), &unread);
+        set_target_mode(&mut target, TargetMode::Hub(1), &unread, false);
         assert_eq!(target.last_known, Some(240));
+
+        // In a stockpile kept ten times over the 240 stay 240.
+        set_target_mode(&mut target, TargetMode::Typed, &unread, true);
+        assert_eq!(target.mode, TargetMode::Fixed);
+        assert_eq!(target.units, "240");
     }
 }

@@ -7,6 +7,7 @@ use egui::{
     Align, CornerRadius, Id, Label, Layout, RichText, ScrollArea, Sense, Ui, UiBuilder, vec2,
 };
 use mop_core::money::Money;
+use mop_core::reserve::ShortMode;
 use mop_core::stockpile::Source;
 use mop_market::book::PriceRule;
 use mop_store::Density;
@@ -574,6 +575,7 @@ fn table_and_footer(
     let table_rect = table_rect.shrink2(vec2(space::S, 0.0));
     let style_copy = style;
     let sep_copy = sep;
+    let now = (cx.clock)();
     let mut clicked = None;
     {
         let mut draw = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
@@ -585,7 +587,7 @@ fn table_and_footer(
                     let Some(row) = contents.rows.get(*index) else {
                         return false;
                     };
-                    draw_top_cell(ui, &style_copy, row, contents, column, sep_copy)
+                    draw_top_cell(ui, &style_copy, row, contents, column, sep_copy, now)
                 }
                 Entry::Material(index, material) => {
                     let Some(row) = contents.rows.get(*index) else {
@@ -594,7 +596,7 @@ fn table_and_footer(
                     let Some(material) = row.materials.get(*material) else {
                         return false;
                     };
-                    draw_material_cell(ui, &style_copy, material, contents, column, sep_copy)
+                    draw_material_cell(ui, &style_copy, material, contents, column, sep_copy, now)
                 }
             }
         };
@@ -677,6 +679,30 @@ struct FooterOutcome {
     copy: Option<(String, usize)>,
 }
 
+/// The footer's freight value, its tone and its hover.
+fn freight_words(
+    freight: &super::data::FreightCost,
+    missing_text: &str,
+    sep: Separators,
+) -> (String, FrameTone, Option<String>) {
+    match freight {
+        super::data::FreightCost::NotCounted => ("Not counted".to_owned(), FrameTone::Stale, None),
+        super::data::FreightCost::Known(amount) => {
+            (fmt::short(*amount, sep), FrameTone::Plain, None)
+        }
+        super::data::FreightCost::Partial(amount) => (
+            fmt::short(*amount, sep),
+            FrameTone::Stale,
+            Some(missing_text.to_owned()),
+        ),
+        super::data::FreightCost::Unknown(reason) => (
+            fmt::MISSING.to_owned(),
+            FrameTone::Plain,
+            Some(reason.clone()),
+        ),
+    }
+}
+
 /// Draws the footer pairs and buttons.
 fn footer(
     ui: &mut Ui,
@@ -701,19 +727,16 @@ fn footer(
     } else {
         ("Items", count_text)
     };
+    let unread = contents.rows.iter().filter(|row| row.unread).count();
+    let unread_hover = match unread {
+        0 => None,
+        1 => Some("1 target not read".to_owned()),
+        many => Some(format!("{many} targets not read")),
+    };
     let volume_value = format!("{} m³", fmt::volume(buy.volume, sep));
     let cost_value = fmt::short(buy.value, sep);
-    let (freight_value, freight_tone, freight_hover) = match &contents.footer.freight {
-        super::data::FreightCost::NotCounted => ("Not counted".to_owned(), FrameTone::Stale, None),
-        super::data::FreightCost::Known(amount) => {
-            (fmt::short(*amount, sep), FrameTone::Plain, None)
-        }
-        super::data::FreightCost::Unknown(reason) => (
-            fmt::MISSING.to_owned(),
-            FrameTone::Plain,
-            Some(reason.clone()),
-        ),
-    };
+    let (freight_value, freight_tone, freight_hover) =
+        freight_words(&contents.footer.freight, &missing_text, sep);
     let (volume_tone, cost_tone) = if incomplete > 0 {
         (FrameTone::Stale, FrameTone::Stale)
     } else {
@@ -723,7 +746,11 @@ fn footer(
         Pair {
             label: first_label,
             value: &first_value,
-            tone: FrameTone::Plain,
+            tone: if unread > 0 {
+                FrameTone::Stale
+            } else {
+                FrameTone::Plain
+            },
         },
         Pair {
             label: "Volume",
@@ -742,7 +769,12 @@ fn footer(
         },
     ];
     let missing_hover = (incomplete > 0).then_some(missing_text.as_str());
-    let hovers = [None, missing_hover, missing_hover, freight_hover.as_deref()];
+    let hovers = [
+        unread_hover.as_deref(),
+        missing_hover,
+        missing_hover,
+        freight_hover.as_deref(),
+    ];
     let split = recipes.map(|recipes| build_short::split(&contents.rows, recipes));
     let build_enabled = split
         .as_ref()
@@ -977,6 +1009,7 @@ fn draw_top_cell(
     contents: &Contents,
     column: &'static str,
     sep: Separators,
+    now: i64,
 ) -> bool {
     match column {
         "item" => {
@@ -1012,22 +1045,28 @@ fn draw_top_cell(
             true
         }
         "target" => {
-            let response = draw_value(ui, style, &target_text(row.target), style.text);
-            let receipt = row_receipt(row, contents, sep);
+            // Part of the target is not known yet: the amount shown may still grow.
+            let color = if row.unread && row.target.is_some() {
+                style.stale
+            } else {
+                style.text
+            };
+            let response = draw_value(ui, style, &target_text(row.target), color);
+            let receipt = row_receipt(row, contents, sep, now);
             response.on_hover_ui(move |ui| receipt.show(ui, style));
             true
         }
         "have" => {
             let shown = have_look(row, contents, style);
             let response = draw_have(ui, style, shown);
-            let receipt = row_receipt(row, contents, sep);
+            let receipt = row_receipt(row, contents, sep, now);
             response.on_hover_ui(move |ui| receipt.show(ui, style));
             true
         }
         "full" => {
             let (text, color) = full_look(row.full, row.low, contents.warn_under, style);
             let response = draw_value(ui, style, &text, color);
-            let receipt = row_receipt(row, contents, sep);
+            let receipt = row_receipt(row, contents, sep, now);
             response.on_hover_ui(move |ui| receipt.show(ui, style));
             true
         }
@@ -1043,7 +1082,7 @@ fn draw_top_cell(
                 style.mute
             };
             let response = draw_value(ui, style, &text, color);
-            let receipt = row_receipt(row, contents, sep);
+            let receipt = row_receipt(row, contents, sep, now);
             response.on_hover_ui(move |ui| receipt.show(ui, style));
             true
         }
@@ -1071,8 +1110,19 @@ fn draw_top_cell(
             match row.cost {
                 Some(cost) => {
                     let response = draw_value(ui, style, &fmt::short(cost, sep), style.text);
-                    let receipt =
-                        cost_receipt(&row.name, row.short, row.price, Some(cost), contents, sep);
+                    let receipt = if row.build {
+                        build_cost_receipt(row, cost, contents, sep, now)
+                    } else {
+                        cost_receipt(
+                            &row.name,
+                            row.short,
+                            row.price,
+                            Some(cost),
+                            contents,
+                            sep,
+                            now,
+                        )
+                    };
                     response.on_hover_ui(move |ui| receipt.show(ui, style));
                 }
                 None => {
@@ -1093,6 +1143,7 @@ fn draw_material_cell(
     contents: &Contents,
     column: &'static str,
     sep: Separators,
+    now: i64,
 ) -> bool {
     match column {
         "item" => {
@@ -1166,6 +1217,7 @@ fn draw_material_cell(
                         Some(cost),
                         contents,
                         sep,
+                        now,
                     );
                     response.on_hover_ui(move |ui| receipt.show(ui, style));
                 }
@@ -1318,54 +1370,56 @@ fn sold_per_day(week: u64) -> f64 {
 }
 
 /// The receipt of a row's Target, Have, Full or Short cell.
-fn row_receipt(row: &Row, contents: &Contents, sep: Separators) -> OwnedReceipt {
+fn row_receipt(row: &Row, contents: &Contents, sep: Separators, now: i64) -> OwnedReceipt {
     let followed = !row.follows.is_empty() || !row.needs.is_empty();
     let mut lines = Vec::new();
     let mut source = "Stockpile".to_owned();
     if followed {
-        let (hub_name, sold, stock_days, wanted, listed, read_at) =
-            if let Some(need) = row.needs.first() {
-                (
-                    need.hub_name.clone(),
-                    need.sold_a_week,
-                    need.stock_days,
-                    need.wanted,
-                    need.listed,
-                    need.read_at,
-                )
-            } else {
-                (
-                    row.follows
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "hub".to_owned()),
-                    None,
-                    0,
-                    0,
-                    0,
-                    None,
-                )
+        let several = row.needs.len() > 1 || row.typed;
+        let mut sources = Vec::new();
+        let mut hubs_need = Some(0_u64);
+        for need in &row.needs {
+            let hub_name = &need.hub_name;
+            let sold_text = match need.sold_a_week {
+                Some(week) => fmt::per_day(sold_per_day(week), sep),
+                None => "Not read".to_owned(),
             };
-        let sold_text = match sold {
-            Some(week) => fmt::per_day(sold_per_day(week), sep),
-            None => "Not read".to_owned(),
-        };
-        push_line(&mut lines, format!("Sold/day at {hub_name}"), sold_text);
-        if let Some(_week) = sold {
-            push_line(&mut lines, "Stock", format!("{stock_days} days"));
-            push_line(&mut lines, "Wanted", super::count_text(wanted));
-            push_line(&mut lines, "Listed", minus(listed));
+            push_line(&mut lines, format!("Sold/day at {hub_name}"), sold_text);
+            if need.sold_a_week.is_some() {
+                push_line(&mut lines, "Stock", format!("{} days", need.stock_days));
+                push_line(&mut lines, "Wanted", super::count_text(need.wanted));
+                push_line(&mut lines, "Listed", minus(need.listed));
+                hubs_need = hubs_need.and_then(|sum| sum.checked_add(need.short));
+                if several {
+                    push_line(
+                        &mut lines,
+                        format!("Short at {hub_name}"),
+                        super::count_text(need.short),
+                    );
+                }
+            }
+            sources.push(match need.read_at {
+                Some(at) => format!("{hub_name} hub, {}", ago(now, at)),
+                None => format!("{hub_name} hub"),
+            });
+        }
+        if row.typed
+            && let Some(typed) = row
+                .target
+                .zip(hubs_need)
+                .and_then(|(target, hubs)| target.checked_sub(hubs))
+        {
+            push_line(&mut lines, "Typed", super::count_text(typed));
         }
         push_line(&mut lines, "Target", target_text(row.target));
-        source = match read_at {
-            Some(at) => format!("{hub_name} hub, {}", ago(contents.now, at)),
-            None => format!("{hub_name} hub"),
-        };
+        if !sources.is_empty() {
+            source = sources.join("; ");
+        }
     } else {
         push_line(&mut lines, "Target", target_text(row.target));
     }
     push_held_lines(&mut lines, row.by_source, contents);
-    if row.reserved > 0 {
+    if row.reserved > 0 && contents.mode == ShortMode::AfterPlans {
         push_line(&mut lines, "Reserved", minus(row.reserved));
         for (plan, units) in &row.reserved_by {
             push_indented(&mut lines, plan.clone(), minus(*units));
@@ -1407,6 +1461,25 @@ fn push_held_lines(
     }
 }
 
+/// The receipt of the Cost cell of a row that is built: what its missing materials cost.
+fn build_cost_receipt(
+    row: &Row,
+    cost: Money,
+    contents: &Contents,
+    sep: Separators,
+    now: i64,
+) -> OwnedReceipt {
+    let mut receipt = cost_receipt(&row.name, row.short, None, Some(cost), contents, sep, now);
+    receipt.lines.clear();
+    for material in row.materials.iter().filter(|material| material.short > 0) {
+        let value = material
+            .cost
+            .map_or_else(|| fmt::MISSING.to_owned(), |cost| fmt::short(cost, sep));
+        push_line(&mut receipt.lines, material.name.clone(), value);
+    }
+    receipt
+}
+
 fn cost_receipt(
     name: &str,
     short: u64,
@@ -1414,6 +1487,7 @@ fn cost_receipt(
     cost: Option<Money>,
     contents: &Contents,
     sep: Separators,
+    now: i64,
 ) -> OwnedReceipt {
     let mut lines = Vec::new();
     push_line(&mut lines, "Short", super::count_text(short));
@@ -1422,7 +1496,7 @@ fn cost_receipt(
     let total = cost.map_or_else(|| fmt::MISSING.to_owned(), |cost| fmt::short(cost, sep));
     let rule = price_rule_label(contents.price_rule, sep);
     let source = match contents.published_at {
-        Some(at) => format!("{rule}, {}", ago(contents.now, at)),
+        Some(at) => format!("{rule}, {}", ago(now, at)),
         None => rule,
     };
     OwnedReceipt {
@@ -1491,5 +1565,155 @@ fn free_name(taken: &[String]) -> String {
             return candidate;
         }
         number += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mop_core::stockpile::{Have, Place};
+
+    use super::*;
+    use crate::stockpiles::data::{Footer, FreightCost};
+    use crate::stockpiles::hub_needs::HubNeed;
+
+    const NOW: i64 = 1_000_000;
+
+    fn need(hub: &str, wanted: u64, listed: u64, short: u64) -> HubNeed {
+        HubNeed {
+            hub_name: hub.to_owned(),
+            sold_a_week: Some(wanted),
+            stock_days: 7,
+            wanted,
+            listed,
+            short,
+            read_at: Some(NOW - 240),
+        }
+    }
+
+    fn row(target: u64, needs: Vec<HubNeed>, typed: bool) -> Row {
+        Row {
+            type_id: 34,
+            name: "Tritanium".to_owned(),
+            build: false,
+            follows: needs.iter().map(|need| need.hub_name.clone()).collect(),
+            typed,
+            target: Some(target),
+            unread: false,
+            have: 0,
+            by_source: Have::default(),
+            reserved: 0,
+            reserved_by: Vec::new(),
+            full: Some(0),
+            low: true,
+            short: target,
+            volume: None,
+            price: None,
+            cost: None,
+            needs,
+            materials: Vec::new(),
+        }
+    }
+
+    fn contents(mode: ShortMode) -> Contents {
+        Contents {
+            id: 1,
+            name: "Kit".to_owned(),
+            about: String::new(),
+            mode,
+            no_filters: false,
+            warn_under: 50,
+            follows: true,
+            computed: BTreeSet::new(),
+            target_value: Money::ZERO,
+            unpriced_targets: 0,
+            full: Some(0),
+            price_rule: PriceRule::default(),
+            published_at: None,
+            materials_at: Place::Everywhere,
+            rows: Vec::new(),
+            footer: Footer {
+                buy: mop_core::buylist::BuyList {
+                    rows: Vec::new(),
+                    volume: mop_core::volume::Volume::default(),
+                    value: Money::ZERO,
+                    incomplete: Vec::new(),
+                    oldest_priced_at: None,
+                },
+                freight: FreightCost::NotCounted,
+                unknown_materials: 0,
+            },
+        }
+    }
+
+    fn words(receipt: &OwnedReceipt) -> Vec<(&str, &str)> {
+        receipt
+            .lines
+            .iter()
+            .map(|line| (line.label.as_str(), line.value.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn the_hover_adds_up_two_hubs_and_a_typed_part_and_its_age_goes_on() {
+        let row = row(
+            73,
+            vec![need("Amamake", 14, 5, 9), need("Rens", 6, 2, 4)],
+            true,
+        );
+        let contents = contents(ShortMode::AfterPlans);
+        let receipt = row_receipt(&row, &contents, Separators::default(), NOW);
+        assert_eq!(
+            words(&receipt),
+            [
+                ("Sold/day at Amamake", "2.0"),
+                ("Stock", "7 days"),
+                ("Wanted", "14"),
+                ("Listed", "−5"),
+                ("Short at Amamake", "9"),
+                ("Sold/day at Rens", "0.9"),
+                ("Stock", "7 days"),
+                ("Wanted", "6"),
+                ("Listed", "−2"),
+                ("Short at Rens", "4"),
+                ("Typed", "60"),
+                ("Target", "73"),
+            ]
+        );
+        assert_eq!(
+            receipt.source,
+            "Amamake hub, 4 min ago; Rens hub, 4 min ago"
+        );
+        let later = row_receipt(&row, &contents, Separators::default(), NOW + 3_600);
+        assert_eq!(later.source, "Amamake hub, 1 h ago; Rens hub, 1 h ago");
+    }
+
+    #[test]
+    fn reserved_units_are_in_the_hover_only_when_they_are_left_out() {
+        let mut row = row(100, Vec::new(), true);
+        row.by_source.assets = 100;
+        row.reserved = 40;
+        row.reserved_by = vec![("Plan".to_owned(), 40)];
+        let left_out = row_receipt(
+            &row,
+            &contents(ShortMode::AfterPlans),
+            Separators::default(),
+            NOW,
+        );
+        assert_eq!(
+            words(&left_out),
+            [
+                ("Target", "100"),
+                ("In assets", "100"),
+                ("Reserved", "−40"),
+                ("Plan", "−40"),
+            ]
+        );
+        let counted = row_receipt(
+            &row,
+            &contents(ShortMode::RightNow),
+            Separators::default(),
+            NOW,
+        );
+        assert_eq!(words(&counted), [("Target", "100"), ("In assets", "100")]);
     }
 }
