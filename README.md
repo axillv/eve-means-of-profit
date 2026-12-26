@@ -1,22 +1,147 @@
 <p align="center"><img src="docs/logo.svg" width="320" alt="EVE Means of Profit"></p>
 
-# eve-means-of-profit
+# EVE Means of Profit
 
-A desktop tool for EVE Online traders and industrialists: prices, hauling, build planning. Written in Rust with egui.
-
-Early development; nothing usable yet.
+A desktop app for EVE Online traders and industrialists, for Windows, Linux and macOS. It shows what to haul between two markets, what to restock, and what your characters own. Your data stays on your computer. There is no server behind the app.
 
 Need help or have feedback? [Join the Discord](https://discord.gg/dsj7DNgw4R).
 
+## What it does
+
+| Page | What it shows |
+| --- | --- |
+| Markets | What to buy in one place and sell in another, and what to restock. More below. |
+| Orders | Your characters' market orders, each beside the best price in The Forge, Jita's region. |
+| Stockpiles | Items you want to keep in stock, what you hold, and what is short. Copy multibuy copies the shopping list for EVE's multibuy window. |
+| Assets | Everything your characters own and where it sits. |
+| Net worth | What your items, orders and wallets are worth, and how that changes over time. |
+| Industry jobs | Your characters' industry jobs and when they end. |
+| Characters | Your EVE logins, and what the app reads from jEveAssets (jEve), if you use that tool. |
+| Settings | Fees and skills, freight services, facilities, prices, display, updates and backups. |
+
+### Markets
+
+A hub is a route you trade on: the station you buy from, the station you sell at, and how you buy and sell. Press + Hub to make one. Each hub gets its own tab. To look at a route without saving it, use the Any pair tab. It has Explore only.
+
+Press Update to read the prices, order books and sales for the route on screen.
+
+- **Restock** lists the items on the hub's stock list: how many you have listed, how many sell a day, how many days that lasts, and how many to buy.
+- **Explore** lists other items that sell at the destination, with the profit of each. Right-click an item and pick + Stock list to add it to Restock.
+
+Both show two profits per unit (Restock's Buy orders list shows what a buy order saves instead): Sell now, into the buy orders already there, and List, with your own sell order. You can set a budget and a cargo size. Copy multibuy copies the list for EVE's multibuy window.
+
+Freight is set for each hub: a hauling service, your own rates, or Self if you fly it yourself, which costs 0 ISK. A new hub starts at Not counted, and its profit then leaves freight out.
+
+## Install
+
+Downloads are on the [releases page](https://github.com/axillv/eve-means-of-profit/releases). The first version is 0.1.0. If the page is empty, it is not out yet. In the file names below, `<version>` is the version number.
+
+### Windows (64-bit)
+
+1. Download `eve-means-of-profit-<version>-windows-x86_64.exe`.
+2. Put it in a folder of your own, not in Program Files, so that it can update itself. There is no installer.
+3. Run it. The file is not signed with a Microsoft certificate, so Windows may show "Windows protected your PC". Choose More info, then Run anyway.
+
+### Linux (x86_64)
+
+The app is built on Ubuntu 22.04. An older system may not run it.
+
+1. Download `eve-means-of-profit-<version>-linux-x86_64.AppImage`.
+2. Put it in a folder of your own, so that it can update itself.
+3. Make it executable with `chmod +x`, then run it.
+
+### macOS (Apple Silicon only)
+
+You need a Mac with an Apple chip (M1 or later) and macOS 11 or newer. It does not run on Intel Macs.
+
+1. Download `eve-means-of-profit-<version>-macos-arm64.zip` and unzip it.
+2. Open `EVE Means of Profit.app`. macOS refuses the first time, because the app is not registered with Apple.
+3. Open System Settings, go to Privacy & Security, scroll down and press Open Anyway. On macOS 11 and 12, this is in System Preferences, under Security & Privacy, General.
+4. Quit the app, move it to the Applications folder and open it from there. It cannot update itself from Downloads.
+
+### Updates
+
+At start, the app asks GitHub whether a newer version is out. You can turn this off in Settings. It downloads a new version only when you press Update to `<version>` in the What's new window, and checks the file's signature before using it.
+
+## First start
+
+The app first downloads EVE's public game data: item names, volumes, recipes and the map. Then it offers two choices:
+
+- **Try without logging in** opens a page called Build, where you plan the production of one item. Build is not in the list on the left. For trading, click Markets there.
+- **Import from jEve** opens Characters, with the characters from your jEveAssets profile. Skip it if you don't use jEveAssets.
+
+Markets works without a login for NPC stations. Your own orders, sales and skills need one, and so do player structures. Your assets need a login or a jEveAssets profile.
+
+To log in, open Characters and press Add character. Choose the permissions, then press EVE's login button. You log in on EVE's own page in your browser. The app never sees your password.
+
+## Permissions
+
+The Add character window lists every permission the app can ask for. These are the ones it uses today:
+
+| Permission | What it is for |
+| --- | --- |
+| assets | Your items, on Assets and wherever the app counts what you own. |
+| structure names | The names of player structures. |
+| character orders | Your market orders, on Orders, Markets, Stockpiles and Net worth. |
+| character jobs | Your industry jobs, on Industry jobs, Stockpiles and Net worth. |
+| wallet | Your balance on Net worth, and your sales and fees on Markets. |
+| skills | Your sales tax, broker fee and invention skills. |
+| standings | Your broker fee. |
+| structure markets | The market of a player structure you use in a hub. |
+| structure search | Finding a player structure by name when you set up a hub. |
+| open windows | The Open next in game button on Markets, which opens an item's market window in EVE. |
+
+The window ticks the groups Used now and Coming features for you. Used now cannot be unticked. It includes blueprints, which the app does not use yet. Structure markets and structure search are under Coming features, although Markets already uses them. Open windows is at the bottom, under Actions in game client, and starts unticked. Nothing uses the other permissions yet, so you can untick them. The Corporation group starts unticked, and you can leave it so.
+
+To take access away, remove the character on Characters, or go to https://developers.eveonline.com/authorized-apps.
+
+## Your data
+
+The data folder is at:
+
+- Windows: `%APPDATA%\eve-means-of-profit\data`
+- Linux: `~/.local/share/eve-means-of-profit`
+- macOS: `~/Library/Application Support/eve-means-of-profit`
+
+Your own data is in `user.sqlite`. In Settings, under Display and updates, Save backup… saves a copy of it, and Open data folder opens the folder.
+
+Your EVE logins are kept in your system's password store (the keychain). If there is none, the app says so and keeps them in a plain file, `esi/tokens.json`, in the data folder. Anyone who can read that file can read your characters' data.
+
+The app talks to EVE's own servers, two player-run data sites (Fuzzwork for prices, EVE Ref for daily sales), and GitHub for updates.
+
+## jEveAssets
+
+The app can read an existing jEveAssets profile and never changes it. jEveAssets keeps its profiles in:
+
+- Windows: `%USERPROFILE%\.jeveassets\profiles`
+- Linux: `~/.jeveassets/profiles`
+- macOS: `~/Library/Preferences/JEveAssets/profiles`
+
+The app reads jEve's `#Default.db` profile at start for its characters and their assets. On Characters you can pick another profile. After a restart, the app uses that one once you open Characters. Corporation assets are left out.
+
+On Characters, Import wallet history adds jEve's wallet journal lines and market transactions. On Net worth, Import jEve history adds jEve's net worth history points from its Tracker file. On Stockpiles, Import from jEve… adds stockpiles from a jEve stockpile XML file and lists anything it could not hold.
+
+## Licence
+
+EVE Means of Profit is licensed under GPL-3.0-or-later: [LICENSE](LICENSE). You can use, share and change the code, and any version you pass on must stay under the same licence.
+
+EVE Online® and Fenris Creations™ and all related logos and other elements are trademarks of Fenris Creations. ©2026 Fenris Creations. All rights reserved.
+
+EVE Means of Profit is not made or endorsed by Fenris Creations.
+
+## For developers
+
 How the parts fit together, where data comes from and what is kept: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Build
+### Build
+
 ```
 cargo build --release
 cargo test
 ```
 
-## Contributing
+### Contributing
+
 Enable the git hooks once per clone:
 ```
 git config core.hooksPath .githooks
