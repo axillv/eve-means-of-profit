@@ -917,6 +917,7 @@ impl<'a> Table<'a> {
         ScrollArea::vertical()
             .id_salt(self.id)
             .auto_shrink([false, false])
+            .min_scrolled_height(0.0)
             .max_height(body)
             .show_viewport(ui, |ui, viewport| {
                 let view = span(viewport.min.y, viewport.height(), height, state.shown.len());

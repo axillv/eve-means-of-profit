@@ -6,6 +6,7 @@
 //! unit value. Jobs on the worker send [`Msg`]s over a channel the page owns; [`show`] takes them
 //! in at the start of the frame.
 
+pub mod accounts;
 mod jeve;
 pub mod list;
 mod permissions;
@@ -19,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use egui::{Context, Id, RichText, Ui};
+use egui::{Context, Id, Key, Label, RichText, Sense, TextEdit, Ui};
 use mop_esi::auth::CLIENT_ID;
 use mop_esi::character_data::CharacterData;
 use mop_esi::characters::Character;
@@ -201,12 +202,10 @@ struct Inner {
     keychain: Option<String>,
     keychain_asked: bool,
     jeve: jeve::State,
-    /// The Short name field being edited, if any.
-    short_edit: Option<list::ShortEdit>,
-    /// The Account menu a row opened, if any.
-    account_menu: Option<list::AccountMenu>,
-    /// What the player typed in the page's own fields.
-    typed: list::Typed,
+    /// The inline name field being edited, for a short name or an account name.
+    name_edit: Option<NameEdit>,
+    /// The Accounts card's open menus and popovers.
+    accounts_ui: accounts::State,
     /// The store revision the accounts and PLEX counts were read at.
     reads_revision: Option<u64>,
     /// Whether the last read of the accounts failed.
@@ -236,9 +235,8 @@ fn handle(ctx: &Context) -> Handle {
         keychain: None,
         keychain_asked: false,
         jeve: jeve::State::default(),
-        short_edit: None,
-        account_menu: None,
-        typed: list::Typed::default(),
+        name_edit: None,
+        accounts_ui: accounts::State::default(),
         reads_revision: None,
         accounts_failed: false,
         accounts: None,
@@ -265,11 +263,176 @@ pub fn tick(cx: &mut Shared, ctx: &Context) {
     let held = handle(ctx);
     let mut inner = lock(&held.0);
     drain(&mut inner, cx, ctx);
+    settle_undrawn_name_edit(ctx, cx, &mut inner.name_edit);
     // Any page can renew a login. A job that is using it now asks for a repaint when it ends.
     let unsaved =
         try_lock_eve(&cx.session.eve()).map_or_else(Vec::new, |mut login| login.take_unsaved());
     for login in &unsaved {
         cx.notices.push(Notice::error(unsaved_text(login)));
+    }
+}
+
+/// Which name an inline edit changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameTarget {
+    Character(u64),
+    Account(i64),
+}
+
+/// The inline name field being edited, shared by short names and account names.
+#[derive(Debug)]
+struct NameEdit {
+    target: NameTarget,
+    /// The name the field opened with: leaving it unchanged saves nothing.
+    opened_with: String,
+    text: String,
+    /// The field asks for the keyboard focus on its next draw.
+    focus_pending: bool,
+    /// After a refused save the field waits for a new Enter or a new loss of focus.
+    waiting: bool,
+    /// The frame of the last save attempt, so one attempt gives one notice.
+    attempted_frame: Option<u64>,
+    /// The frame in which the field was last drawn.
+    drawn_frame: Option<u64>,
+}
+
+impl NameEdit {
+    fn new(target: NameTarget, text: String, frame: u64) -> Self {
+        Self {
+            target,
+            opened_with: text.clone(),
+            text,
+            focus_pending: true,
+            waiting: false,
+            attempted_frame: None,
+            drawn_frame: Some(frame),
+        }
+    }
+}
+
+/// Draws one inline-editable name cell: its plain label, or the field while that name is being
+/// edited. Clicking another name saves the open one first; a refused save keeps the first field
+/// open and does not open the second.
+fn name_cell(
+    ui: &mut Ui,
+    cx: &mut Shared,
+    edit: &mut Option<NameEdit>,
+    target: NameTarget,
+    shown: &str,
+) {
+    if edit.as_ref().is_some_and(|open| open.target == target) {
+        let ctx = ui.ctx().clone();
+        let frame = ctx.cumulative_frame_nr();
+        let mut cancel = false;
+        let mut commit = false;
+        if let Some(open) = edit.as_mut() {
+            open.drawn_frame = Some(frame);
+            let response =
+                ui.add(TextEdit::singleline(&mut open.text).desired_width(ui.available_width()));
+            let requested = open.focus_pending;
+            if requested {
+                response.request_focus();
+                open.focus_pending = false;
+            }
+            let escape = ui.input(|input| input.key_pressed(Key::Escape));
+            let enter = ui.input(|input| input.key_pressed(Key::Enter));
+            let lost = response.lost_focus();
+            if open.waiting && !requested && response.has_focus() && !lost {
+                open.waiting = false;
+            }
+            if escape {
+                response.surrender_focus();
+                cancel = true;
+            } else if enter || (lost && !open.waiting) {
+                commit = true;
+            }
+        }
+        if cancel {
+            *edit = None;
+        } else if commit {
+            try_save_name(&ctx, cx, edit);
+        }
+        return;
+    }
+    let response = ui.add(
+        Label::new(shown)
+            .selectable(false)
+            .truncate()
+            .sense(Sense::click()),
+    );
+    if response.clicked() {
+        if edit.is_some() {
+            let ctx = ui.ctx().clone();
+            if !try_save_name(&ctx, cx, edit) {
+                return;
+            }
+        }
+        let frame = ui.ctx().cumulative_frame_nr();
+        *edit = Some(NameEdit::new(target, shown.to_owned(), frame));
+    }
+}
+
+/// Saves the open name edit once for the current frame's attempt. Returns whether the edit was
+/// saved and closed; a refusal keeps it open, waiting for focus and the next attempt.
+fn try_save_name(ctx: &Context, cx: &mut Shared, edit: &mut Option<NameEdit>) -> bool {
+    let Some(open) = edit.as_mut() else {
+        return true;
+    };
+    let frame = ctx.cumulative_frame_nr();
+    if open.attempted_frame == Some(frame) {
+        return false;
+    }
+    open.attempted_frame = Some(frame);
+    if open.text == open.opened_with {
+        *edit = None;
+        return true;
+    }
+    let target = open.target;
+    let text = open.text.clone();
+    let saved = match target {
+        NameTarget::Character(id) => short_names::set(ctx, cx, id, &text),
+        NameTarget::Account(id) => match cx.store.rename_account(id, &text) {
+            Ok(()) => true,
+            Err(error) => {
+                cx.notices
+                    .push(Notice::error(accounts::rename_error(&error)));
+                false
+            }
+        },
+    };
+    if saved {
+        *edit = None;
+        true
+    } else {
+        if let Some(open) = edit.as_mut() {
+            open.waiting = true;
+            open.focus_pending = true;
+        }
+        false
+    }
+}
+
+/// Saves an edit whose row was not drawn in this frame.
+fn settle_missing_name_edit(ctx: &Context, cx: &mut Shared, edit: &mut Option<NameEdit>) {
+    let frame = ctx.cumulative_frame_nr();
+    let missing = edit
+        .as_ref()
+        .is_some_and(|open| open.drawn_frame != Some(frame) && !open.waiting);
+    if missing {
+        try_save_name(ctx, cx, edit);
+    }
+}
+
+/// Saves an edit whose row has not been drawn for a whole frame, as when the page is away.
+fn settle_undrawn_name_edit(ctx: &Context, cx: &mut Shared, edit: &mut Option<NameEdit>) {
+    let frame = ctx.cumulative_frame_nr();
+    let missing = edit.as_ref().is_some_and(|open| {
+        open.drawn_frame
+            .is_some_and(|drawn| drawn.saturating_add(1) < frame)
+            && !open.waiting
+    });
+    if missing {
+        try_save_name(ctx, cx, edit);
     }
 }
 
@@ -354,7 +517,7 @@ pub fn open_permissions(cx: &mut Shared, ctx: &Context) {
     }
 }
 
-/// Draws the Characters page: header, the characters card, the account fields and jEve's data.
+/// Draws the Characters page: header, the characters card, the accounts card and jEve's data.
 pub fn show(ui: &mut Ui, cx: &mut Shared) {
     if !cx.session.loaded() {
         let style = cx.style;
@@ -377,15 +540,12 @@ pub fn show(ui: &mut Ui, cx: &mut Shared) {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 click = list::show(ui, cx, &mut inner, &ctx);
                 ui.add_space(space::M);
-                ui.label(
-                    RichText::new("jEve data")
-                        .font(crate::theme::text::TITLE.font())
-                        .color(cx.style.text),
-                );
-                ui.add_space(space::S);
+                accounts::show(ui, cx, &mut inner);
+                ui.add_space(space::M);
                 jeve::show(ui, cx, &mut inner, &ctx);
             });
         });
+    settle_missing_name_edit(&ctx, cx, &mut inner.name_edit);
     if let Some(click) = click {
         act(&mut inner, cx, &ctx, click);
     }
@@ -509,10 +669,6 @@ fn act(inner: &mut Inner, cx: &mut Shared, ctx: &Context, click: list::Click) {
             if let Some(flag) = &inner.waiting {
                 flag.store(true, Ordering::Relaxed);
             }
-        }
-        list::Click::RetryAccounts => {
-            inner.reads_revision = None;
-            ctx.request_repaint();
         }
     }
 }

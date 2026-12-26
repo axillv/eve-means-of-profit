@@ -235,7 +235,7 @@ fn the_row_update_refreshes_only_that_character() {
 }
 
 #[test]
-fn the_page_fits_a_narrow_window_and_the_table_can_scroll_sideways() {
+fn the_page_and_its_table_fit_a_narrow_window() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
@@ -275,8 +275,9 @@ fn the_page_fits_a_narrow_window_and_the_table_can_scroll_sideways() {
         .next()
         .expect("the Wallet header")
         .rect();
+    // The tight columns leave the room of the row buttons right of Wallet.
     assert!(
-        wallet.right() > window_right,
-        "the table is wider than the window and scrolls sideways: {wallet:?}"
+        wallet.right() + 156.0 <= window_right,
+        "the row buttons fit beside {wallet:?}"
     );
 }

@@ -19,9 +19,8 @@ use egui::accesskit::Role;
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable, by};
-use eve_means_of_profit::characters::list::{
-    date_text, kind_view, login_view, parse_date, plex_text, portrait_size,
-};
+use eve_means_of_profit::characters::accounts::{date_text, parse_date, plex_text};
+use eve_means_of_profit::characters::list::{kind_view, login_view, portrait_size};
 use eve_means_of_profit::characters::{
     forget_state, set_account_read_hook, set_client_id_present, set_opener,
 };

@@ -161,13 +161,13 @@ fn without_a_client_id_the_login_is_disabled_and_permissions_stays_on() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
-    assert!(shown(&harness, "New account"));
+    assert!(shown(&harness, "+ Account"));
     set_client_id_present(&harness.ctx, false);
     frames(&mut harness);
     frames(&mut harness);
     assert!(shown(&harness, "This build has no EVE login yet."));
-    assert!(!shown(&harness, "New account"));
-    assert!(!shown(&harness, "Add account"));
+    assert!(!shown(&harness, "+ Account"));
+    assert!(!shown(&harness, "Add"));
     assert!(disabled(&harness, LOGIN));
     assert!(!disabled(&harness, "Permissions"));
     assert!(!disabled(&harness, "Update"));
