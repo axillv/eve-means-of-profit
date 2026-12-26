@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use bzip2::Compression;
 use bzip2::write::BzEncoder;
-use egui::accesskit::Toggled;
-use egui_kittest::kittest::Queryable;
+use egui::accesskit::{Role, Toggled};
+use egui_kittest::kittest::{NodeT, Queryable};
 use eve_means_of_profit::markets::history_import;
 use eve_means_of_profit::status::Level;
 use mop_market::error::MarketError;
@@ -20,6 +20,7 @@ use rusqlite::{Connection, params};
 
 /// The settings keys the cards save under.
 const KEY_KEEP_DAYS: &str = "market_data.keep_days";
+const KEY_EXTRA_REGIONS: &str = "market_data.extra_regions";
 const KEY_HAVE_FROM: &str = "market_data.have_from";
 const KEY_HAVE_TO: &str = "market_data.have_to";
 const KEY_HAVE_REGIONS: &str = "market_data.have_regions";
@@ -88,18 +89,16 @@ fn saved(folders: &Folders, key: &str) -> Option<String> {
     folders.store().setting(key).expect("the setting reads")
 }
 
-/// Whether some node shows `text` as a label or as a value.
-fn has(harness: &Harness<'_, App>, text: &str) -> bool {
-    harness.query_all_by_label(text).next().is_some()
-        || harness.query_all_by_value(text).next().is_some()
-}
-
 /// The text of the field with this caption.
 fn field_text(harness: &Harness<'_, App>, caption: &str) -> Option<String> {
     harness
         .query_all_by_label(caption)
         .find(|node| node.accesskit_node().role() == Role::TextInput)
         .and_then(|node| node.value())
+}
+
+fn all_regions_checkbox<'h>(harness: &'h Harness<'_, App>) -> egui_kittest::Node<'h> {
+    harness.get_by_role_and_label(Role::CheckBox, "All regions")
 }
 
 #[test]
@@ -113,41 +112,46 @@ fn the_market_data_section_matches_its_picture() {
     let mut harness = start_at(&folders, vec2(1280.0, 720.0));
     open_section(&mut harness, "Market data");
 
-    assert!(has(&harness, "1 year"), "the keep combo starts at 1 year");
-    assert!(shown(&harness, "17.5 MB now"), "the stored size shows");
     assert!(
-        shown(&harness, "up to 21 MB with these settings"),
-        "the planned size shows"
+        shown(&harness, "Keep 1 year"),
+        "the keep dropdown starts at 1 year"
     );
     assert!(
-        shown(&harness, "Last update today at 12:46"),
-        "the saved update time shows"
+        shown(&harness, "17.5 MB"),
+        "the stored size shows in the Disk space card"
     );
     assert!(
-        shown(&harness, "All regions, all items"),
-        "the switch shows"
+        shown(&harness, "21 MB"),
+        "the planned size shows in the Disk space card"
     );
     assert!(
-        !shown(&harness, "All regions"),
-        "the switch starts off, so the route's regions show"
+        shown(&harness, "1970-01-12 12:46"),
+        "the saved update time shows in UTC"
     );
+    assert!(shown(&harness, "Update"), "the update button shows");
     assert_eq!(
-        harness
-            .get_by_label("All regions, all items")
-            .accesskit_node()
-            .toggled(),
+        all_regions_checkbox(&harness).accesskit_node().toggled(),
         Some(Toggled::False),
-        "the switch starts off"
+        "the all regions tick starts off"
     );
     assert!(
-        shown(&harness, "The Forge · Jita 4-4"),
+        shown(&harness, "+ Region"),
+        "all regions is off, so the route's regions show"
+    );
+    assert!(
+        shown(&harness, "The Forge"),
         "the route's source region shows"
     );
+    assert!(shown(&harness, "Jita 4-4"), "its station shows");
     assert!(
-        shown(&harness, "Domain · Amarr VIII"),
+        shown(&harness, "Domain"),
         "the route's destination region shows"
     );
+    assert!(shown(&harness, "Amarr VIII"), "its station shows");
+    assert!(shown(&harness, "+ Region"), "the add region button shows");
 
+    harness.remove_cursor();
+    harness.run();
     crate::ui::picture(&mut harness, "settings-market-data");
 }
 
@@ -158,28 +162,138 @@ fn keep_and_all_regions_survive_a_fresh_context() {
     let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
     open_section(&mut harness, "Market data");
 
-    click_combo(&mut harness, "1 year", 0);
-    click(&mut harness, "90 days");
-    harness.get_by_label("All regions, all items").click();
+    crate::ui::pick(&mut harness, "Keep", "90 days");
+    all_regions_checkbox(&harness).click();
     harness.run_steps(3);
 
     assert_eq!(saved(&folders, KEY_KEEP_DAYS).as_deref(), Some("90"));
     assert_eq!(saved(&folders, KEY_ALL_REGIONS).as_deref(), Some("1"));
     assert!(shown(&harness, "All regions"), "the chip says all regions");
+    assert!(
+        !shown(&harness, "+ Region"),
+        "no region button shows with all regions"
+    );
     drop(harness);
 
     let mut fresh = start_at(&folders, vec2(1280.0, 1400.0));
     open_section(&mut fresh, "Market data");
-    assert!(has(&fresh, "90 days"), "the keep combo reads back");
+    assert!(
+        shown(&fresh, "Keep 90 days"),
+        "the keep dropdown reads back"
+    );
     assert_eq!(
-        fresh
-            .get_by_label("All regions, all items")
-            .accesskit_node()
-            .toggled(),
+        all_regions_checkbox(&fresh).accesskit_node().toggled(),
         Some(Toggled::True),
-        "the switch reads back on"
+        "the tick reads back on"
     );
     assert!(shown(&fresh, "All regions"), "the chip says all regions");
+}
+
+#[test]
+fn an_extra_region_shows_with_a_remove_mark_and_saves() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    with_sinq(&folders);
+    let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
+    open_section(&mut harness, "Market data");
+
+    click(&mut harness, "+ Region");
+    type_into(&mut harness, "Search Region", "sinq");
+    click_nth(&mut harness, "Sinq Laison", 0);
+
+    assert_eq!(
+        saved(&folders, KEY_EXTRA_REGIONS).as_deref(),
+        Some("10000032"),
+        "the added region is saved as its id"
+    );
+    assert!(
+        shown(&harness, "Sinq Laison"),
+        "the added region's name shows in its chip"
+    );
+    assert!(
+        shown(&harness, "Remove Sinq Laison"),
+        "the chip has a remove mark"
+    );
+    drop(harness);
+
+    let mut fresh = start_at(&folders, vec2(1280.0, 1400.0));
+    open_section(&mut fresh, "Market data");
+    assert!(
+        shown(&fresh, "Sinq Laison"),
+        "the added region reads back from the store"
+    );
+    click(&mut fresh, "Remove Sinq Laison");
+    assert_eq!(
+        saved(&folders, KEY_EXTRA_REGIONS),
+        None,
+        "removing the last region clears the setting"
+    );
+    assert!(
+        !shown(&fresh, "Remove Sinq Laison"),
+        "the removed region chip is gone"
+    );
+}
+
+#[test]
+fn a_bad_saved_extra_region_skips_what_does_not_parse_and_merges_hub_regions() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    with_sinq(&folders);
+    save(&folders, KEY_EXTRA_REGIONS, "abc,10000032,!,10000043");
+    let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
+    open_section(&mut harness, "Market data");
+
+    assert!(shown(&harness, "Remove Sinq Laison"), "a good id shows");
+    assert!(
+        shown(&harness, "Domain") && shown(&harness, "Amarr VIII"),
+        "a region with a hub keeps its stations"
+    );
+    assert!(
+        !shown(&harness, "Remove Domain"),
+        "a region that also has a hub has no remove mark"
+    );
+}
+
+#[test]
+fn the_regions_row_grows_when_its_chips_wrap_in_a_narrow_card() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    with_sinq(&folders);
+    save(&folders, KEY_EXTRA_REGIONS, "10000032");
+    let mut harness = start_at(&folders, vec2(640.0, 900.0));
+    open_section(&mut harness, "Market data");
+
+    let first = harness.get_by_label("Jita 4-4").rect();
+    let last = harness.get_by_label("Remove Sinq Laison").rect();
+    assert!(
+        last.top() - first.top() > 10.0,
+        "the chips wrap onto more than one line: {first:?} against {last:?}"
+    );
+    let keep = harness.get_by_label("Keep").rect();
+    assert!(
+        last.bottom() < keep.top(),
+        "the wrapped row grows above the next row: {last:?} against {keep:?}"
+    );
+    assert!(
+        harness.get_by_label("Regions").rect().bottom() < keep.top(),
+        "the Regions label stays in its grown row"
+    );
+}
+
+#[test]
+fn the_disk_space_card_shows_zero_when_nothing_is_stored() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
+    open_section(&mut harness, "Market data");
+
+    assert!(shown(&harness, "Disk space"));
+    assert!(shown(&harness, "0 B"), "nothing stored is zero bytes");
+    assert!(
+        shown(&harness, "–"),
+        "the planned size is missing while rows per day are unknown"
+    );
+    assert!(!shown(&harness, "Nothing stored yet"));
 }
 
 #[test]
@@ -212,7 +326,7 @@ fn an_out_of_range_age_limit_shows_the_red_line_and_saves_nothing() {
     let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
     open_section(&mut harness, "Market data");
 
-    let message = "Prices: enter whole minutes from 1 to 1440.";
+    let message = "Prices: enter whole minutes from 1 to 1,440.";
     for value in ["0", "1.5"] {
         replace_into(&mut harness, "Prices", value);
         harness.key_press(Key::Enter);
@@ -512,12 +626,48 @@ fn the_first_run_saves_the_days_newest_first_for_the_route_regions() {
 
     click(&mut harness, Page::Setup.label());
     open_section(&mut harness, "Market data");
+    assert!(shown(&harness, "Updated"), "the section names the update");
     assert!(
-        harness
-            .query_all_by_label_contains("Last update today at")
-            .next()
-            .is_some(),
-        "the section names the last update"
+        !shown(&harness, "Not yet"),
+        "the section shows the saved time"
+    );
+}
+
+#[test]
+fn extra_regions_are_downloaded_and_bad_ids_are_skipped() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    with_sinq(&folders);
+    save(&folders, KEY_KEEP_DAYS, "90");
+    save(&folders, KEY_EXTRA_REGIONS, "abc,10000032,!");
+    let fake = Everef::new();
+    script_three_days(&fake, &[10_000_002, 10_000_043, 10_000_032]);
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let mut harness = import_harness(&folders, &clock);
+    let requests = fake.clone();
+    harness
+        .state_mut()
+        .import_sales_history_at_start(Arc::new(fake));
+
+    settle_until(&mut harness, &clock, "the first run", |h| {
+        requests.calls().len() >= 90 && !history_import::running(&h.ctx)
+    });
+
+    assert_eq!(
+        saved(&folders, KEY_HAVE_REGIONS).as_deref(),
+        Some("10000002,10000032,10000043"),
+        "the added region is fetched like the hubs' regions"
+    );
+    let store = folders.store();
+    assert_eq!(
+        store.day_history(34, 10_000_032).expect("rows").len(),
+        3,
+        "the added region's rows are kept"
+    );
+    assert!(
+        harness.state_mut().shared_mut().notices.is_empty(),
+        "a bad saved id is skipped quietly: {:?}",
+        harness.state_mut().shared_mut().notices
     );
 }
 
@@ -762,12 +912,21 @@ fn a_failed_fetch_shows_in_the_section_and_the_next_try_clears_it() {
 
     click(&mut harness, Page::Setup.label());
     open_section(&mut harness, "Market data");
+    assert!(shown(&harness, "Failed"), "the section names the failure");
+    let rect = harness
+        .query_all_by_label("Failed")
+        .next()
+        .expect("the failed text shows")
+        .rect();
     assert!(
-        shown(
-            &harness,
-            "Not fetched yet · the last try failed: ESI answered with status 500. Next try within the hour."
-        ),
-        "the section names the failure"
+        crate::ui::coloured(&mut harness, rect),
+        "Failed is drawn in the stale colour"
+    );
+    assert!(
+        crate::ui::hover(&mut harness, "Failed")
+            .iter()
+            .any(|tip| tip == "ESI answered with status 500"),
+        "the reason shows on hover"
     );
 
     let ended = clock.load(Ordering::SeqCst);
@@ -779,11 +938,15 @@ fn a_failed_fetch_shows_in_the_section_and_the_next_try_clears_it() {
 
     assert_eq!(history_import::failure(&harness.ctx), None);
     assert!(
+        !shown(&harness, "Failed"),
+        "a successful try clears the failure"
+    );
+    assert!(
         harness
-            .query_all_by_label_contains("Last update today at")
+            .query_all_by_label_contains("1970-01-")
             .next()
             .is_some(),
-        "the successful try reads as the last update"
+        "the successful try shows the saved time"
     );
 }
 

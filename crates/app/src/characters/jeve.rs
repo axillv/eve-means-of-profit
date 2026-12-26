@@ -728,10 +728,8 @@ fn table(ui: &mut Ui, cx: &Shared) {
         }
     };
     Table::new(Id::new(super::CharactersPanel::JeveData.title()), &columns)
-        .no_arrows()
-        .fill()
+        .in_card()
         .fit_rows(20)
-        .snug()
         .show_with(ui, &style, density, &rows, None, &mut draw);
     if left_out > 0 {
         let word = if left_out == 1 {

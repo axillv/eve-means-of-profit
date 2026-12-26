@@ -319,10 +319,8 @@ fn table(
         }
     };
     Table::new(Id::new("Accounts"), &columns)
-        .no_arrows()
-        .fill()
+        .in_card()
         .fit_rows(lines.len())
-        .snug()
         .show_with(ui, style, density, &rows, None, &mut draw);
 }
 
