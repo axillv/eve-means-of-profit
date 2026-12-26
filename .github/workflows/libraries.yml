@@ -1,0 +1,66 @@
+name: Libraries
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: '17 6 * * *'
+  # The release runs this same check on the tagged commit.
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  libraries:
+    name: Licences, sources and security notices
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+
+      - name: Install cargo-deny
+        id: tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          name=cargo-deny-0.22.3-x86_64-unknown-linux-musl
+          curl -fL -o "$name.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$name.tar.gz"
+          sha256sum -c - <<'SUMS'
+          f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          SUMS
+          tar -xzf "$name.tar.gz"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+
+      - name: Check licences and sources
+        run: cargo-deny --locked check licenses sources
+
+      # A new notice must not stop unrelated work, so a pull request and main only get a warning.
+      # The daily run and a release fail. An unmaintained library is a warning everywhere.
+      - name: Check security notices
+        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
+        shell: bash
+        env:
+          NOTICES_BLOCK: ${{ github.event_name == 'schedule' || github.ref_type == 'tag' }}
+        run: |
+          set -euo pipefail
+          if cargo-deny --locked check --hide-inclusion-graph --warn unmaintained advisories; then
+            exit 0
+          fi
+          if [ "$NOTICES_BLOCK" = "false" ]; then
+            echo "::warning::A library has a security notice, or the notices could not be read. See the log of this step."
+            exit 0
+          fi
+          exit 1
