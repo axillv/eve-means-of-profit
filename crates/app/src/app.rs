@@ -3044,6 +3044,10 @@ mod tests {
         run_until_version_update_answered(&ctx, &mut app);
 
         let reason = match Platform::current() {
+            // Every `.exe` can be replaced, so on Windows the update stops at the empty release.
+            Some(Platform::Windows) => {
+                "the release has no file eve-means-of-profit-0.2.0-windows-x86_64.exe"
+            }
             Some(_) => "this copy was not started from a release file, so it cannot update itself",
             None => "there is no build of the app for this system",
         };
@@ -5168,7 +5172,7 @@ mod tests {
     fn roll_back_with_the_kept_database_missing_puts_the_newest_database_back() {
         let state = build_roll_back_state(RollBackPoint::Journals);
         let live = state.data.join(USER_DB);
-        let kept = state.update.join("previous/user.sqlite");
+        let kept = state.update.join("previous").join(USER_DB);
         fs::remove_file(&kept).expect("the kept database is gone");
         let (before, update_lock) = before_window(
             &state.data,
