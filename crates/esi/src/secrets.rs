@@ -149,7 +149,11 @@ fn user(character_id: u64) -> String {
 }
 
 fn keychain_error(error: &keyring::Error) -> EsiError {
-    EsiError::Keychain(error.to_string())
+    if matches!(error, keyring::Error::NoDefaultStore) {
+        EsiError::NoKeychain
+    } else {
+        EsiError::Keychain(error.to_string())
+    }
 }
 
 impl SecretStore for KeychainStore {
@@ -515,7 +519,7 @@ mod tests {
 
         assert!(matches!(
             store.set(CHARACTER, &RefreshToken::new("abc")),
-            Err(EsiError::Keychain(_))
+            Err(EsiError::NoKeychain)
         ));
         assert!(fake.is_empty());
     }
@@ -526,7 +530,7 @@ mod tests {
         fake.fail_next_get();
         let store = store(&fake);
 
-        assert!(matches!(store.get(CHARACTER), Err(EsiError::Keychain(_))));
+        assert!(matches!(store.get(CHARACTER), Err(EsiError::NoKeychain)));
     }
 
     #[test]
@@ -535,10 +539,7 @@ mod tests {
         fake.fail_next_delete();
         let store = store(&fake);
 
-        assert!(matches!(
-            store.delete(CHARACTER),
-            Err(EsiError::Keychain(_))
-        ));
+        assert!(matches!(store.delete(CHARACTER), Err(EsiError::NoKeychain)));
     }
 
     // Catches `probe` replaced with `Ok(())`: a working keychain is accepted, so a wrong value must be rejected.
@@ -642,7 +643,7 @@ mod tests {
         fake.fail_next_set();
         let secrets = open_secrets_with(dir.path(), Box::new(Arc::clone(&fake)));
         assert!(secrets.fallback.is_some());
-        fake.fail_next_get();
+        *guard(&fake.get_failure) = Some(keyring::Error::NoStorageAccess("locked".into()));
         let mut auth = crate::auth::Auth::open(dir.path(), Box::new(Offline), secrets, "client")
             .expect("open");
 
@@ -652,5 +653,83 @@ mod tests {
         assert!(matches!(error, EsiError::Keychain(_)), "{error}");
         assert_eq!(fs::read_to_string(&list_path).expect("list"), list);
         assert_eq!(fake.text("character-90000001").as_deref(), Some("R1"));
+    }
+
+    // A computer without a keychain whose plain file lost the login: the player is told to log in.
+    #[test]
+    fn a_login_missing_everywhere_without_a_keychain_is_expired() {
+        let dir = TempDir::new().expect("temp dir");
+        let list = r#"{"version":1,"characters":[{"id":90000001,"name":"Main","scopes":[],"added_at":1,"login":"ok"}]}"#;
+        let list_path = dir.path().join("characters.json");
+        fs::write(&list_path, list).expect("list");
+        let fake = Arc::new(FakeKeychain::default());
+        fake.fail_next_set();
+        let secrets = open_secrets_with(dir.path(), Box::new(Arc::clone(&fake)));
+        fake.fail_next_get();
+        let mut auth = crate::auth::Auth::open(dir.path(), Box::new(Offline), secrets, "client")
+            .expect("open");
+
+        let error = auth
+            .access_token(CHARACTER, 1_800_000_000)
+            .expect_err("there is no key");
+        assert!(matches!(error, EsiError::LoginExpired), "{error}");
+        assert_eq!(
+            fs::read_to_string(&list_path).expect("list"),
+            list.replace(r#""login":"ok""#, r#""login":"expired""#)
+        );
+    }
+
+    // The keychain service came up late: the mark is set, but the key is kept and still works.
+    #[test]
+    fn a_late_keychain_still_holds_the_login_it_was_marked_expired_for() {
+        let dir = TempDir::new().expect("temp dir");
+        fs::write(
+            dir.path().join("characters.json"),
+            r#"{"version":1,"characters":[{"id":90000001,"name":"Main","scopes":[],"added_at":1,"login":"ok"}]}"#,
+        )
+        .expect("list");
+        let fake = Arc::new(FakeKeychain::default());
+        guard(&fake.entries).insert("character-90000001".to_owned(), "R1".to_owned());
+        fake.fail_next_set();
+        let secrets = open_secrets_with(dir.path(), Box::new(Arc::clone(&fake)));
+        fake.fail_next_get();
+        let mut auth = crate::auth::Auth::open(dir.path(), Box::new(Offline), secrets, "client")
+            .expect("open");
+        let error = auth
+            .access_token(CHARACTER, 1_800_000_000)
+            .expect_err("no keychain yet");
+        assert!(matches!(error, EsiError::LoginExpired), "{error}");
+        assert_eq!(fake.text("character-90000001").as_deref(), Some("R1"));
+
+        // The keychain answers now: the key is found and EVE is asked again.
+        let error = auth
+            .access_token(CHARACTER, 1_800_000_001)
+            .expect_err("offline");
+        assert!(matches!(error, EsiError::Network(_)), "{error}");
+    }
+
+    #[test]
+    fn a_damaged_token_file_does_not_hide_a_login_in_the_keychain() {
+        let dir = TempDir::new().expect("temp dir");
+        fs::write(dir.path().join(FILE_NAME), b"not json").expect("damaged file");
+        let fake = Arc::new(FakeKeychain::default());
+        guard(&fake.entries).insert("character-90000001".to_owned(), "R1".to_owned());
+        let secrets = open_secrets_with(dir.path(), Box::new(Arc::clone(&fake)));
+
+        let found = secrets.store.get(CHARACTER).expect("get");
+        assert_eq!(found, Some(RefreshToken::new("R1")));
+        assert!(matches!(
+            secrets.store.get(OTHER_CHARACTER),
+            Err(EsiError::BadFile { .. })
+        ));
+        secrets
+            .store
+            .set(CHARACTER, &RefreshToken::new("R2"))
+            .expect("set");
+        assert_eq!(fake.text("character-90000001").as_deref(), Some("R2"));
+        assert_eq!(
+            fs::read(dir.path().join(FILE_NAME)).expect("file"),
+            b"not json"
+        );
     }
 }

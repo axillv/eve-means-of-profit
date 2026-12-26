@@ -112,8 +112,8 @@ pub(super) struct FakeEve {
     /// Set to let the fake's login finish with Gamma.
     pub(super) release: Arc<AtomicBool>,
     pub(super) warning: Option<String>,
-    /// Characters whose login key the fake could not save.
-    pub(super) unsaved: Vec<u64>,
+    /// Logins the fake could not save and has not told the app about yet.
+    pub(super) unsaved: Arc<Mutex<Vec<UnsavedLogin>>>,
     /// Set to have a successful refresh mark the character's login Ok, as a renewal does.
     pub(super) renew_login_on_refresh: Arc<AtomicBool>,
     pub(super) failed_names: usize,
@@ -136,7 +136,7 @@ impl FakeEve {
             begin: Ok("https://login.example/start".to_owned()),
             release: Arc::new(AtomicBool::new(false)),
             warning: None,
-            unsaved: Vec::new(),
+            unsaved: Arc::default(),
             renew_login_on_refresh: Arc::new(AtomicBool::new(false)),
             failed_names: 0,
             hold: Arc::new(AtomicBool::new(false)),
@@ -210,8 +210,8 @@ impl EveAccess for FakeEve {
         results
     }
 
-    fn login_unsaved(&self, character_id: u64) -> bool {
-        self.unsaved.contains(&character_id)
+    fn take_unsaved(&mut self) -> Vec<UnsavedLogin> {
+        std::mem::take(&mut *self.unsaved.lock().expect("the unsaved logins"))
     }
 
     fn name_structures(

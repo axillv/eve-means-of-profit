@@ -6,7 +6,9 @@ pub mod eve;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use mop_core::stock::{CharacterAssets, LocationId};
 use mop_esi::character_data::CharacterData;
@@ -314,8 +316,34 @@ fn oldest_of(held: &CharacterData) -> Option<i64> {
 }
 
 /// Locks the login. A lock poisoned by a panicked job is still used.
-pub fn lock_eve(eve: &Mutex<Box<dyn EveAccess>>) -> std::sync::MutexGuard<'_, Box<dyn EveAccess>> {
+pub fn lock_eve(eve: &Mutex<Box<dyn EveAccess>>) -> MutexGuard<'_, Box<dyn EveAccess>> {
     eve.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Locks the login only when no job is using it. A lock poisoned by a panicked job is still used.
+pub fn try_lock_eve(eve: &Mutex<Box<dyn EveAccess>>) -> Option<MutexGuard<'_, Box<dyn EveAccess>>> {
+    match eve.try_lock() {
+        Ok(login) => Some(login),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Saves the logins that are not saved yet, before the program ends. Waits up to `wait` for a job
+/// that is using the login. Gives one line per login that may be lost, for the log.
+pub fn close_logins(eve: &Mutex<Box<dyn EveAccess>>, wait: Duration) -> Vec<String> {
+    let started = Instant::now();
+    loop {
+        if let Some(mut login) = try_lock_eve(eve) {
+            return login.close().iter().map(eve::unsaved_text).collect();
+        }
+        if started.elapsed() >= wait {
+            return vec![
+                "The app closed while a login was in use, so a login may not be saved.".to_owned(),
+            ];
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[cfg(test)]

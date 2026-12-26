@@ -3,10 +3,10 @@ use std::error::Error;
 use std::panic;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use eve_means_of_profit::session::LiveEve;
+use eve_means_of_profit::session::{LiveEve, close_logins};
 use eve_means_of_profit::settings_window::VERSION;
 use eve_means_of_profit::status::{Notice, logfile};
 use eve_means_of_profit::{App, AppConfig, BeforeWindow, after_window, before_window};
@@ -14,6 +14,8 @@ use mop_sde::HttpFetch;
 use mop_update::Version;
 use mop_update::install::Target;
 
+/// How long the closing app waits for a job that is using a login.
+const LOGIN_CLOSE_WAIT: Duration = Duration::from_secs(5);
 const NO_HOME: &str = "no home folder to keep the data in";
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -67,6 +69,7 @@ fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
         eve: Box::new(eve),
         market: Box::new(mop_market::http::UreqHttp::new()),
     };
+    let (login_out, login_in) = mpsc::channel();
     let icon = window_icon()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -83,6 +86,7 @@ fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
         Box::new(move |cc| {
             let mut app = App::new(&cc.egui_ctx, config)?;
             app.shared_mut().notices.extend(notices);
+            login_out.send(app.shared_mut().session.eve())?;
             if first_start {
                 app.clear_update_note_after_first_frame();
             }
@@ -91,6 +95,11 @@ fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
             Ok(Box::new(app))
         }),
     )?;
+    if let Ok(login) = login_in.try_recv() {
+        for line in close_logins(&login, LOGIN_CLOSE_WAIT) {
+            logfile::write("error", &line);
+        }
+    }
     if let Some(start) = after_window(data_dir) {
         start_program(&start)?;
     }

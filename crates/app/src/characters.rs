@@ -29,7 +29,8 @@ use mop_jeve::JeveData;
 use crate::Shared;
 use crate::build::prices::age_text;
 use crate::dock;
-use crate::session::{EveAccess, lock_eve};
+use crate::session::eve::unsaved_text;
+use crate::session::{EveAccess, lock_eve, try_lock_eve};
 use crate::status::Notice;
 
 #[derive(Debug, Default)]
@@ -155,10 +156,7 @@ enum Msg {
     Notice(Notice),
     /// The login ended without a character; the notice says why, when it needs saying.
     LoginEnded(Notice),
-    LoggedIn {
-        character: Character,
-        unsaved: bool,
-    },
+    LoggedIn(Character),
     Refreshed(Box<refresh::Outcome>),
     RefreshDone(Option<Notice>),
     Removed {
@@ -227,6 +225,12 @@ pub fn tick(cx: &mut Shared, ctx: &Context) {
     let held = handle(ctx);
     let mut inner = lock(&held.0);
     drain(&mut inner, cx, ctx);
+    // Any page can renew a login. A job that is using it now asks for a repaint when it ends.
+    let unsaved =
+        try_lock_eve(&cx.session.eve()).map_or_else(Vec::new, |mut login| login.take_unsaved());
+    for login in &unsaved {
+        cx.notices.push(Notice::error(unsaved_text(login)));
+    }
 }
 
 /// What the prices part of a player's refresh will do.
@@ -273,7 +277,7 @@ pub fn refresh_all(cx: &mut Shared, ctx: &Context, explicit: bool) {
             .iter()
             .map(|character| character.id)
             .collect();
-        start_refresh(&mut inner, cx, ctx, &ids, true);
+        start_refresh(&mut inner, cx, ctx, &ids);
     }
     if explicit {
         jeve::read_again(&mut inner, cx, ctx);
@@ -367,11 +371,11 @@ fn act(inner: &mut Inner, cx: &mut Shared, ctx: &Context, click: list::Click) {
                 .iter()
                 .map(|character| character.id)
                 .collect();
-            start_refresh(inner, cx, ctx, &ids, true);
+            start_refresh(inner, cx, ctx, &ids);
         }
         list::Click::Refresh(id) => {
             crate::table::resort_all(ctx);
-            start_refresh(inner, cx, ctx, &[id], true);
+            start_refresh(inner, cx, ctx, &[id]);
         }
         list::Click::Remove(id) => {
             let name = name_of(cx, id);
@@ -456,35 +460,14 @@ fn run_login(
             return Msg::LoginEnded(Notice::error(format!("Could not log in: {error}")));
         }
     };
-    let (finished, unsaved) = {
-        let mut login = lock_eve(eve);
-        let finished = login.finish_login(&code);
-        let unsaved = match &finished {
-            Ok(character) => login.login_unsaved(character.id),
-            Err(_) => false,
-        };
-        (finished, unsaved)
-    };
+    let finished = lock_eve(eve).finish_login(&code);
     match finished {
-        Ok(character) => Msg::LoggedIn { character, unsaved },
+        Ok(character) => Msg::LoggedIn(character),
         Err(error) => Msg::LoginEnded(Notice::error(format!("Could not log in: {error}"))),
     }
 }
 
-/// The one notice shown when a character's login key could not be saved.
-pub(super) fn unsaved_notice(name: &str) -> Notice {
-    Notice::error(format!(
-        "{name} is logged in, but the login could not be saved. Unlock your keychain, or you may have to log in again after a restart."
-    ))
-}
-
-fn start_refresh(
-    inner: &mut Inner,
-    cx: &mut Shared,
-    ctx: &Context,
-    ids: &[u64],
-    announce_unsaved: bool,
-) {
+fn start_refresh(inner: &mut Inner, cx: &mut Shared, ctx: &Context, ids: &[u64]) {
     let mut targets: Vec<refresh::Target> = cx
         .session
         .characters()
@@ -498,7 +481,6 @@ fn start_refresh(
                 .character_data(character.id)
                 .cloned()
                 .unwrap_or_else(|| CharacterData::new(character.id)),
-            announce_unsaved,
         })
         .collect();
     if targets.is_empty() {
@@ -558,16 +540,12 @@ fn apply(inner: &mut Inner, cx: &mut Shared, ctx: &Context, msg: Msg) {
             inner.waiting = None;
             cx.notices.push(notice);
         }
-        Msg::LoggedIn { character, unsaved } => {
+        Msg::LoggedIn(character) => {
             inner.busy = None;
             inner.waiting = None;
             let id = character.id;
-            let name = character.name.clone();
             cx.session.put_character(character);
-            if unsaved {
-                cx.notices.push(unsaved_notice(&name));
-            }
-            start_refresh(inner, cx, ctx, &[id], !unsaved);
+            start_refresh(inner, cx, ctx, &[id]);
         }
         Msg::Refreshed(outcome) => apply_outcome(cx, *outcome),
         Msg::RefreshDone(notice) => {

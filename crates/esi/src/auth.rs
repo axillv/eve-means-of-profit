@@ -85,7 +85,19 @@ struct Held {
 struct Unsaved {
     token: RefreshToken,
     reason: String,
+    keychain: bool,
     last_try: i64,
+    /// The player has been told.
+    told: bool,
+}
+
+/// A login that works but is not saved, as the player is told about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsavedLogin {
+    pub name: String,
+    pub reason: String,
+    /// The keychain refused it; otherwise the plain file could not be written.
+    pub keychain: bool,
 }
 
 pub struct Auth {
@@ -96,6 +108,7 @@ pub struct Auth {
     keys: Option<Jwks>,
     held: BTreeMap<u64, Held>,
     unsaved: BTreeMap<u64, Unsaved>,
+    closed: bool,
 }
 
 impl fmt::Debug for Auth {
@@ -122,6 +135,7 @@ impl Auth {
             keys: None,
             held: BTreeMap::new(),
             unsaved: BTreeMap::new(),
+            closed: false,
         })
     }
 
@@ -150,6 +164,9 @@ impl Auth {
         code: &str,
         now: i64,
     ) -> Result<Character, EsiError> {
+        if self.closed {
+            return Err(EsiError::Cancelled);
+        }
         if let Some(error) = self.characters.write_refusal() {
             return Err(error);
         }
@@ -161,22 +178,8 @@ impl Auth {
             now,
         )?;
         let claims = self.verify(tokens.access.as_str(), now)?;
-        match self.secrets.store.set(claims.character_id, &tokens.refresh) {
-            Ok(()) => {
-                self.unsaved.remove(&claims.character_id);
-            }
-            Err(error) => {
-                // A refused save must not stop the login: keep the key to retry and to use for renewal.
-                self.unsaved.insert(
-                    claims.character_id,
-                    Unsaved {
-                        token: tokens.refresh.clone(),
-                        reason: error.to_string(),
-                        last_try: now,
-                    },
-                );
-            }
-        }
+        // A refused save must not stop the login: the key is kept to retry and to renew with.
+        self.save_key(claims.character_id, tokens.refresh, now);
         let character = match self.characters.upsert(Character {
             id: claims.character_id,
             name: claims.name,
@@ -202,6 +205,9 @@ impl Auth {
 
     /// The character's access token, renewed first when it has less than a minute left.
     pub fn access_token(&mut self, character_id: u64, now: i64) -> Result<AccessToken, EsiError> {
+        if self.closed {
+            return Err(EsiError::Cancelled);
+        }
         if self.characters.get(character_id).is_none() {
             return Err(EsiError::UnknownCharacter(character_id));
         }
@@ -226,6 +232,62 @@ impl Auth {
         self.unsaved
             .get(&character_id)
             .map(|unsaved| unsaved.reason.as_str())
+    }
+
+    /// The logins whose key could not be saved, each given once until its key is saved.
+    pub fn take_unsaved(&mut self) -> Vec<UnsavedLogin> {
+        let mut fresh = Vec::new();
+        for (character_id, unsaved) in &mut self.unsaved {
+            if !unsaved.told
+                && let Some(character) = self.characters.get(*character_id)
+            {
+                unsaved.told = true;
+                fresh.push(UnsavedLogin {
+                    name: character.name.clone(),
+                    reason: unsaved.reason.clone(),
+                    keychain: unsaved.keychain,
+                });
+            }
+        }
+        fresh
+    }
+
+    /// The app is closing: tries once more to save every unsaved key and gives the logins that
+    /// stay unsaved. No key is renewed after this, so none can be lost by the exit.
+    pub fn close(&mut self) -> Vec<UnsavedLogin> {
+        self.closed = true;
+        let store = &self.secrets.store;
+        self.unsaved
+            .retain(|character_id, unsaved| store.set(*character_id, &unsaved.token).is_err());
+        for unsaved in self.unsaved.values_mut() {
+            unsaved.told = false;
+        }
+        self.take_unsaved()
+    }
+
+    /// Saves the key, or keeps it as unsaved with the reason.
+    fn save_key(&mut self, character_id: u64, token: RefreshToken, now: i64) {
+        match self.secrets.store.set(character_id, &token) {
+            Ok(()) => {
+                self.unsaved.remove(&character_id);
+            }
+            Err(error) => {
+                let told = self
+                    .unsaved
+                    .get(&character_id)
+                    .is_some_and(|unsaved| unsaved.told);
+                self.unsaved.insert(
+                    character_id,
+                    Unsaved {
+                        token,
+                        keychain: matches!(error, EsiError::Keychain(_) | EsiError::NoKeychain),
+                        reason: error.to_string(),
+                        last_try: now,
+                        told,
+                    },
+                );
+            }
+        }
     }
 
     /// Ends the login with EVE, then forgets the character. A failed revoke does not stop the removal.
@@ -298,6 +360,7 @@ impl Auth {
                     match found {
                         Ok(Some(token)) => token,
                         Ok(None) => return self.expire(character_id),
+                        Err(EsiError::NoKeychain) => return self.mark_expired(character_id),
                         Err(error) => return Err(self.lookup_error(character_id, error)),
                     }
                 }
@@ -311,21 +374,7 @@ impl Auth {
                             expires: tokens.expires,
                         },
                     );
-                    match self.secrets.store.set(character_id, &tokens.refresh) {
-                        Ok(()) => {
-                            self.unsaved.remove(&character_id);
-                        }
-                        Err(error) => {
-                            self.unsaved.insert(
-                                character_id,
-                                Unsaved {
-                                    token: tokens.refresh,
-                                    reason: error.to_string(),
-                                    last_try: now,
-                                },
-                            );
-                        }
-                    }
+                    self.save_key(character_id, tokens.refresh, now);
                     if self
                         .characters
                         .get(character_id)
@@ -368,17 +417,16 @@ impl Auth {
             return;
         }
         let token = unsaved.token.clone();
-        match self.secrets.store.set(character_id, &token) {
-            Ok(()) => {
-                self.unsaved.remove(&character_id);
-            }
-            Err(error) => {
-                if let Some(unsaved) = self.unsaved.get_mut(&character_id) {
-                    unsaved.reason = error.to_string();
-                    unsaved.last_try = now;
-                }
-            }
-        }
+        self.save_key(character_id, token, now);
+    }
+
+    /// There is no key and no keychain to look in. Nothing is deleted: a keychain service that
+    /// only started late may still hold the key, and a good renewal then clears the mark.
+    fn mark_expired(&mut self, character_id: u64) -> Result<AccessToken, EsiError> {
+        self.held.remove(&character_id);
+        self.unsaved.remove(&character_id);
+        self.characters.set_login(character_id, Login::Expired)?;
+        Err(EsiError::LoginExpired)
     }
 
     /// EVE refused the refresh token: the character stays listed, marked expired, with no stored login.
@@ -394,6 +442,9 @@ impl Auth {
 
 impl Drop for Auth {
     fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
         for (character_id, unsaved) in &self.unsaved {
             drop(self.secrets.store.set(*character_id, &unsaved.token));
         }

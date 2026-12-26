@@ -47,8 +47,10 @@ pub enum ListProblem {
     SetAside { to: PathBuf },
     /// A newer version wrote the file; it is left as it is and writes are refused.
     Newer { path: PathBuf },
-    /// The file could not be read or renamed aside; writes are refused.
+    /// The file could not be read; it is left as it is and writes are refused.
     Unreadable { path: PathBuf, reason: String },
+    /// The file is damaged and could not be renamed aside; writes are refused.
+    Stuck { path: PathBuf, reason: String },
 }
 
 /// `<dir>/characters.json`, in the order the characters were added.
@@ -69,7 +71,10 @@ impl CharacterList {
         let path = dir.join(FILE_NAME);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
+            // A link to a missing file also reads as "not found", and a write would replace it.
+            Err(error)
+                if error.kind() == ErrorKind::NotFound && fs::symlink_metadata(&path).is_err() =>
+            {
                 return Ok(Self {
                     path,
                     rows: Vec::new(),
@@ -131,6 +136,10 @@ impl CharacterList {
             Some(ListProblem::Unreadable { path, reason }) => Some(EsiError::BadFile {
                 path: path.clone(),
                 reason: format!("the list could not be read and was left unchanged: {reason}"),
+            }),
+            Some(ListProblem::Stuck { path, reason }) => Some(EsiError::BadFile {
+                path: path.clone(),
+                reason: format!("the list is damaged and could not be set aside: {reason}"),
             }),
         }
     }
@@ -205,11 +214,11 @@ fn set_aside(dir: &Path, path: PathBuf) -> CharacterList {
             problem: Some(ListProblem::SetAside { to }),
         },
         Err(error) => {
-            let reason = format!("could not set the damaged file aside: {error}");
+            let reason = error.to_string();
             CharacterList {
                 path: path.clone(),
                 rows: Vec::new(),
-                problem: Some(ListProblem::Unreadable { path, reason }),
+                problem: Some(ListProblem::Stuck { path, reason }),
             }
         }
     }

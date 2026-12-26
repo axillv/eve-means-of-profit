@@ -159,56 +159,58 @@ fn the_keychain_warning_is_a_notice_once_and_stays_above_the_table() {
     assert!(shown(&harness, KEYCHAIN));
 }
 
-#[test]
-fn a_login_that_cannot_be_saved_shows_one_error_notice() {
-    let env = env();
-    let mut eve = FakeEve::new(&env, partial);
-    eve.unsaved.push(GAMMA);
-    let mut harness = open(&env, &eve);
-    clear_notices(&mut harness);
-    harness.get_by_label("Add character").click();
-    frames(&mut harness);
-    harness.get_by_label("LOG IN with EVE Online").click();
-    until(&mut harness, "the waiting text", |h| {
-        shown(h, "Waiting for the EVE login in your browser…")
-    });
-    eve.release.store(true, Ordering::Relaxed);
-    until(&mut harness, "Gamma's row", |h| shown(h, "Gamma"));
-    until(&mut harness, "Gamma's refresh", |h| {
-        !disabled(h, "Refresh all")
-    });
-    frames(&mut harness);
-    assert_eq!(
-        notices(&mut harness),
-        vec![
-            "Gamma is logged in, but the login could not be saved. Unlock your keychain, or you may have to log in again after a restart."
-                .to_owned()
-        ]
-    );
+fn unsaved(name: &str, keychain: bool, reason: &str) -> UnsavedLogin {
+    UnsavedLogin {
+        name: name.to_owned(),
+        reason: reason.to_owned(),
+        keychain,
+    }
 }
 
 #[test]
-fn a_saved_login_shows_no_unsaved_notice() {
+fn an_unsaved_login_is_told_once_on_whatever_page_is_open() {
+    // A page may have notices of its own in this empty setup.
+    fn told(harness: &mut Harness<'_, App>) -> Vec<String> {
+        let mut all = notices(harness);
+        all.retain(|notice| notice.contains("could not be saved"));
+        all
+    }
+    for page in [Page::Characters, Page::Markets, Page::Orders] {
+        let env = env();
+        let eve = FakeEve::new(&env, partial);
+        let mut harness = open(&env, &eve);
+        clear_notices(&mut harness);
+        harness.state_mut().show_page(page);
+        frames(&mut harness);
+        assert!(told(&mut harness).is_empty(), "{page:?}");
+
+        eve.unsaved
+            .lock()
+            .expect("the unsaved logins")
+            .push(unsaved("Gamma", true, "the system keychain failed: locked"));
+        frames(&mut harness);
+        assert_eq!(
+            told(&mut harness),
+            vec!["Gamma is logged in, but the login could not be saved. Unlock your keychain, or you may have to log in again after a restart.".to_owned()],
+            "{page:?}"
+        );
+    }
+}
+
+#[test]
+fn a_login_the_disk_refused_gives_the_real_reason() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
     clear_notices(&mut harness);
-    harness.get_by_label("Add character").click();
+    eve.unsaved
+        .lock()
+        .expect("the unsaved logins")
+        .push(unsaved("Gamma", false, "the disk is full"));
     frames(&mut harness);
-    harness.get_by_label("LOG IN with EVE Online").click();
-    until(&mut harness, "the waiting text", |h| {
-        shown(h, "Waiting for the EVE login in your browser…")
-    });
-    eve.release.store(true, Ordering::Relaxed);
-    until(&mut harness, "Gamma's row", |h| shown(h, "Gamma"));
-    until(&mut harness, "Gamma's refresh", |h| {
-        !disabled(h, "Refresh all")
-    });
-    frames(&mut harness);
-    assert!(
-        notices(&mut harness)
-            .iter()
-            .all(|notice| !notice.contains("could not be saved"))
+    assert_eq!(
+        notices(&mut harness),
+        vec!["Gamma is logged in, but the login could not be saved: the disk is full. You may have to log in again after a restart.".to_owned()]
     );
 }
 

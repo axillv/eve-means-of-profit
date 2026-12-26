@@ -32,7 +32,7 @@ use eve_means_of_profit::theme::Style;
 use eve_means_of_profit::{App, AppConfig};
 use mop_core::money::Money;
 use mop_core::stock::{Asset, CharacterAssets};
-use mop_esi::auth::Auth;
+use mop_esi::auth::{Auth, UnsavedLogin};
 use mop_esi::character_data::{
     CharacterData, Fetched, Job, JobStatus, Kind, Order, OwnedAssets, Refreshed,
 };
@@ -437,6 +437,13 @@ fn start_notice_text_names_each_list_problem_exactly() {
             reason: "Is a directory (os error 21)".to_owned(),
         }),
         "The list of your logged-in characters could not be read (Is a directory (os error 21)), so the app started without it. Check that you can open this file, then restart the app. Nothing was changed: /data/esi/characters.json"
+    );
+    assert_eq!(
+        start_notice_text(&ListProblem::Stuck {
+            path: PathBuf::from("/data/esi/characters.json"),
+            reason: "Permission denied (os error 13)".to_owned(),
+        }),
+        "The list of your logged-in characters is damaged and could not be set aside (Permission denied (os error 13)), so the app started without it. Check that the app may change files in this folder, then restart the app. Nothing was changed: /data/esi/characters.json"
     );
 }
 

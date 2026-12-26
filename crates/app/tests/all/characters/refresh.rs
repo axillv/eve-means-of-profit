@@ -249,27 +249,16 @@ fn an_expired_login_found_on_refresh_is_marked() {
 }
 
 #[test]
-fn an_unsaved_login_shows_one_error_notice_per_refresh_and_none_when_saved() {
-    {
-        let env = env();
-        let mut eve = FakeEve::new(&env, partial);
-        eve.unsaved.push(MAIN);
-        let mut harness = open(&env, &eve);
-        clear_notices(&mut harness);
-        press(&mut harness, "Refresh", 1);
-        let expected = "Main is logged in, but the login could not be saved. Unlock your keychain, or you may have to log in again after a restart.";
-        assert_eq!(notices(&mut harness), vec![expected.to_owned()]);
-        clear_notices(&mut harness);
-        press(&mut harness, "Refresh", 1);
-        assert_eq!(notices(&mut harness), vec![expected.to_owned()]);
+fn an_expired_login_stays_expired_when_nothing_was_due() {
+    fn not_yet(_data: &mut CharacterData) -> Results {
+        vec![(Kind::Assets, Ok(Refreshed::NotYet { until: i64::MAX }))]
     }
-
     let env = env();
-    let eve = FakeEve::new(&env, partial);
+    let eve = FakeEve::new(&env, not_yet);
     let mut harness = open(&env, &eve);
-    clear_notices(&mut harness);
-    press(&mut harness, "Refresh", 1);
-    assert!(notices(&mut harness).is_empty());
+    assert_eq!(login_of(&mut harness, ALT), Some(Login::Expired));
+    press(&mut harness, "Refresh all", 0);
+    assert_eq!(login_of(&mut harness, ALT), Some(Login::Expired));
 }
 
 #[test]

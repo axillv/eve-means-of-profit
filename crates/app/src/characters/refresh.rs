@@ -13,7 +13,7 @@ use mop_store::hub_sales::Placement;
 use mop_store::wallet::{JournalRow, TransactionRow};
 use mop_store::{Store, StoreError};
 
-use super::{Msg, unsaved_notice};
+use super::Msg;
 use crate::build::prices::age_text;
 use crate::session::{EveAccess, lock_eve};
 use crate::status::Notice;
@@ -23,8 +23,6 @@ pub(super) struct Target {
     pub(super) id: u64,
     pub(super) name: String,
     pub(super) data: CharacterData,
-    /// False when the login itself already showed that its key could not be saved.
-    pub(super) announce_unsaved: bool,
 }
 
 /// What one character's refresh gives the page to apply.
@@ -207,12 +205,7 @@ fn refresh_one(
     now: i64,
     store: &mut Option<Store>,
 ) -> (Outcome, Tally) {
-    let Target {
-        id,
-        name,
-        mut data,
-        announce_unsaved,
-    } = target;
+    let Target { id, name, mut data } = target;
     let results = eve.refresh_all(&mut data, now);
     let mut notices = Vec::new();
     let mut tally = Tally::default();
@@ -272,9 +265,6 @@ fn refresh_one(
         )));
     }
     let named = name_structures(eve, &data, structures, now, &mut notices);
-    if announce_unsaved && eve.login_unsaved(id) {
-        notices.push(unsaved_notice(&name));
-    }
     let login = if expired {
         Some(Login::Expired)
     } else {
@@ -887,7 +877,6 @@ mod tests {
             id: CHARACTER,
             name: "Main".to_owned(),
             data: CharacterData::new(CHARACTER),
-            announce_unsaved: true,
         }
     }
 

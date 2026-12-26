@@ -1128,7 +1128,10 @@ mod tests {
         let Err(error) = auth.begin_login_with(&["esi-assets.read_assets.v1"]) else {
             panic!("begin_login should be refused");
         };
-        assert!(matches!(&error, EsiError::BadFile { path, .. } if path == &file));
+        assert!(
+            matches!(&error, EsiError::BadFile { path, reason } if path == &file && reason.starts_with("the list could not be read and was left unchanged: ")),
+            "{error:?}"
+        );
         let error = auth
             .finish_login(&start(), "code", NOW)
             .expect_err("refused");
@@ -1161,7 +1164,7 @@ mod tests {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))
             .expect("unlock the folder");
         match list.problem() {
-            Some(ListProblem::Unreadable { path, reason }) => {
+            Some(ListProblem::Stuck { path, reason }) => {
                 assert_eq!(path, &file);
                 assert!(!reason.is_empty());
             }
@@ -1170,8 +1173,123 @@ mod tests {
         assert_eq!(fs::read(&file).expect("file"), bytes);
         assert!(!dir.path().join("characters.damaged.json").exists());
         let error = list.upsert(sample_character()).expect_err("refused");
-        assert!(matches!(error, EsiError::BadFile { .. }));
+        assert!(
+            matches!(&error, EsiError::BadFile { reason, .. } if reason.starts_with("the list is damaged and could not be set aside: ")),
+            "{error:?}"
+        );
         assert_eq!(fs::read(&file).expect("file"), bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_missing_list_is_never_replaced() {
+        let dir = TempDir::new().expect("temp dir");
+        let file = dir.path().join("characters.json");
+        let target = dir.path().join("another-disk/characters.json");
+        std::os::unix::fs::symlink(&target, &file).expect("link");
+        let (auth, fake, _store) = open_scripted(dir.path(), Vec::new());
+        assert!(matches!(
+            auth.list_problem(),
+            Some(ListProblem::Unreadable { path, .. }) if path == &file
+        ));
+        assert!(
+            auth.begin_login_with(&["esi-assets.read_assets.v1"])
+                .is_err()
+        );
+        assert_eq!(fake.call_count(), 0);
+        assert_eq!(fs::read_link(&file).expect("still a link"), target);
+    }
+
+    #[test]
+    fn an_unsaved_login_is_told_once_until_it_is_saved() {
+        let mut setup = setup(vec![
+            token_reply(&character_token(), "R1"),
+            jwks_reply(),
+            token_reply("access-2", "R2"),
+            token_reply("access-3", "R3"),
+            token_reply("access-4", "R4"),
+        ]);
+        setup.store.refuse_set.store(true, Ordering::SeqCst);
+        let character = setup
+            .auth
+            .finish_login(&start(), "code", NOW)
+            .expect("login");
+        let told = setup.auth.take_unsaved();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].name, character.name);
+        assert!(told[0].keychain);
+        assert_eq!(told[0].reason, "the system keychain failed: refused");
+        assert!(setup.auth.take_unsaved().is_empty());
+
+        // Still refused at the next renewal: not told again.
+        setup.auth.access_token(CHARACTER, NOW + 1_200).expect("R2");
+        assert!(setup.auth.take_unsaved().is_empty());
+
+        // Saved, then refused again: that is news.
+        setup.store.refuse_set.store(false, Ordering::SeqCst);
+        setup.auth.access_token(CHARACTER, NOW + 2_400).expect("R3");
+        assert!(setup.auth.take_unsaved().is_empty());
+        setup.store.refuse_set.store(true, Ordering::SeqCst);
+        setup.auth.access_token(CHARACTER, NOW + 3_600).expect("R4");
+        assert_eq!(setup.auth.take_unsaved().len(), 1);
+    }
+
+    #[test]
+    fn a_login_the_plain_file_cannot_take_names_the_file() {
+        let dir = TempDir::new().expect("temp dir");
+        fs::write(dir.path().join("tokens.json"), b"not json").expect("damaged file");
+        let keychain = Memory::default();
+        keychain.refuse_get.store(true, Ordering::SeqCst);
+        keychain.refuse_set.store(true, Ordering::SeqCst);
+        let secrets = Secrets {
+            store: Box::new(keychain_first(
+                Box::new(keychain),
+                Box::new(FileStore::new(dir.path())),
+                false,
+            )),
+            fallback: Some("no keychain".to_owned()),
+        };
+        let fake = Fake::with(vec![token_reply(&character_token(), "R1"), jwks_reply()]);
+        let mut auth = Auth::open(dir.path(), Box::new(fake), secrets, CLIENT).expect("open");
+        auth.finish_login(&start(), "code", NOW).expect("login");
+        let told = auth.take_unsaved();
+        assert_eq!(told.len(), 1);
+        assert!(!told[0].keychain);
+        assert!(told[0].reason.contains("tokens.json"), "{}", told[0].reason);
+        assert_eq!(
+            fs::read(dir.path().join("tokens.json")).expect("file"),
+            b"not json"
+        );
+    }
+
+    #[test]
+    fn closing_saves_the_key_and_renews_nothing_afterwards() {
+        let mut setup = setup(vec![token_reply(&character_token(), "R1"), jwks_reply()]);
+        setup.store.refuse_set.store(true, Ordering::SeqCst);
+        setup
+            .auth
+            .finish_login(&start(), "code", NOW)
+            .expect("login");
+        assert_eq!(setup.auth.take_unsaved().len(), 1);
+        assert_eq!(setup.auth.close().len(), 1);
+        assert_eq!(setup.store.holds(CHARACTER), None);
+
+        setup.store.refuse_set.store(false, Ordering::SeqCst);
+        assert!(setup.auth.close().is_empty());
+        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R1"));
+
+        let calls = setup.fake.call_count();
+        for now in [NOW, NOW + 1_200] {
+            assert!(matches!(
+                setup.auth.access_token(CHARACTER, now),
+                Err(EsiError::Cancelled)
+            ));
+        }
+        assert!(matches!(
+            setup.auth.finish_login(&start(), "code", NOW),
+            Err(EsiError::Cancelled)
+        ));
+        assert_eq!(setup.fake.call_count(), calls);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mop_core::industry::TypeId;
 use mop_core::stock::CharacterId;
-use mop_esi::auth::{Auth, CLIENT_ID, LoginStart, SCOPES};
+use mop_esi::auth::{Auth, CLIENT_ID, LoginStart, SCOPES, UnsavedLogin};
 use mop_esi::callback;
 use mop_esi::character_data::{self, CharacterData, Kind, Refreshed};
 use mop_esi::characters::{Character, ListProblem};
@@ -77,9 +77,14 @@ pub struct StructureInfo {
 pub trait EveAccess: Send {
     /// The characters added to the login, in the order they were added.
     fn characters(&self) -> Vec<Character>;
-    /// Whether the character's login key could not be saved.
-    fn login_unsaved(&self, _character_id: u64) -> bool {
-        false
+    /// The logins that work but could not be saved, each given once until it is saved.
+    fn take_unsaved(&mut self) -> Vec<UnsavedLogin> {
+        Vec::new()
+    }
+    /// The app is closing: saves what is unsaved and gives the logins that stay unsaved. Nothing
+    /// is renewed after this.
+    fn close(&mut self) -> Vec<UnsavedLogin> {
+        Vec::new()
     }
     /// Starts a login. The pending login holds the address the browser opens and the wait for the
     /// answer. The text is what the player reads when the login cannot start.
@@ -228,6 +233,24 @@ impl LiveEve {
     }
 }
 
+/// What the player reads when a login works but could not be saved.
+pub fn unsaved_text(login: &UnsavedLogin) -> String {
+    let UnsavedLogin {
+        name,
+        reason,
+        keychain,
+    } = login;
+    if *keychain {
+        format!(
+            "{name} is logged in, but the login could not be saved. Unlock your keychain, or you may have to log in again after a restart."
+        )
+    } else {
+        format!(
+            "{name} is logged in, but the login could not be saved: {reason}. You may have to log in again after a restart."
+        )
+    }
+}
+
 /// The start-up text for a character list problem. Pure, so tests need no real keychain.
 pub fn start_notice_text(problem: &ListProblem) -> String {
     match problem {
@@ -243,6 +266,10 @@ pub fn start_notice_text(problem: &ListProblem) -> String {
             "The list of your logged-in characters could not be read ({reason}), so the app started without it. Check that you can open this file, then restart the app. Nothing was changed: {}",
             path.display()
         ),
+        ListProblem::Stuck { path, reason } => format!(
+            "The list of your logged-in characters is damaged and could not be set aside ({reason}), so the app started without it. Check that the app may change files in this folder, then restart the app. Nothing was changed: {}",
+            path.display()
+        ),
     }
 }
 
@@ -251,8 +278,12 @@ impl EveAccess for LiveEve {
         self.auth.characters().to_vec()
     }
 
-    fn login_unsaved(&self, character_id: u64) -> bool {
-        self.auth.unsaved_reason(character_id).is_some()
+    fn take_unsaved(&mut self) -> Vec<UnsavedLogin> {
+        self.auth.take_unsaved()
+    }
+
+    fn close(&mut self) -> Vec<UnsavedLogin> {
+        self.auth.close()
     }
 
     fn begin_login(&mut self) -> Result<PendingLogin, String> {
@@ -676,14 +707,17 @@ impl EveAccess for NoEve {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
     use mop_core::money::Money;
     use mop_esi::auth::TOKEN_URL;
     use mop_esi::http::{Http, HttpRequest, HttpResponse, Method};
-    use mop_esi::secrets::{FileStore, Secrets};
+    use mop_esi::secrets::{FileStore, SecretStore, Secrets};
+    use mop_esi::token::RefreshToken;
 
     use super::*;
+    use crate::session::{close_logins, lock_eve};
 
     const NOW: i64 = 1_800_000_000;
     const ONE: u64 = 90_000_001;
@@ -837,6 +871,102 @@ mod tests {
                 .pop_front()
                 .ok_or_else(|| EsiError::Network("no answer in the test".to_owned()))
         }
+    }
+
+    /// Refuses every save until `works` is set, and holds one key per character.
+    #[derive(Clone, Default)]
+    struct LockedStore {
+        works: Arc<AtomicBool>,
+        saved: Arc<Mutex<Vec<(u64, String)>>>,
+    }
+
+    impl SecretStore for LockedStore {
+        fn get(&self, character_id: u64) -> Result<Option<RefreshToken>, EsiError> {
+            Ok(Some(RefreshToken::new(format!("refresh-{character_id}"))))
+        }
+
+        fn set(&self, character_id: u64, token: &RefreshToken) -> Result<(), EsiError> {
+            if !self.works.load(Ordering::SeqCst) {
+                return Err(EsiError::Keychain("locked".to_owned()));
+            }
+            locked(&self.saved).push((character_id, token.as_str().to_owned()));
+            Ok(())
+        }
+
+        fn delete(&self, _character_id: u64) -> Result<(), EsiError> {
+            Ok(())
+        }
+    }
+
+    /// The real login over fakes, with One's key renewed and refused by the keychain.
+    fn live_with_an_unsaved_login(dir: &Path) -> (LiveEve, LockedStore) {
+        drop(open_auth(dir));
+        let store = LockedStore::default();
+        let mut auth = Auth::open(
+            dir,
+            Box::new(AuthFake {
+                calls: Arc::default(),
+            }),
+            Secrets {
+                store: Box::new(store.clone()),
+                fallback: None,
+            },
+            CLIENT_ID,
+        )
+        .expect("auth");
+        auth.access_token(ONE, NOW).expect("renewed");
+        let live = LiveEve {
+            auth,
+            http: UreqHttp::new(),
+            esi_dir: dir.to_path_buf(),
+            jeve_dir: None,
+            warning: None,
+            pending: None,
+        };
+        (live, store)
+    }
+
+    #[test]
+    fn the_real_login_tells_about_an_unsaved_login() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut live, _store) = live_with_an_unsaved_login(dir.path());
+        let told = live.take_unsaved();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].name, "One");
+        assert!(live.start_notice().is_none());
+    }
+
+    #[test]
+    fn closing_waits_for_a_running_job_and_then_saves_the_login() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (live, store) = live_with_an_unsaved_login(dir.path());
+        store.works.store(true, Ordering::SeqCst);
+        let eve: Arc<Mutex<Box<dyn EveAccess>>> = Arc::new(Mutex::new(Box::new(live)));
+        let job = Arc::clone(&eve);
+        let (held, holding) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let login = lock_eve(&job);
+            held.send(()).expect("held");
+            released.recv().expect("released");
+            drop(login);
+        });
+        holding.recv().expect("the job holds the login");
+
+        let late = close_logins(&eve, Duration::from_millis(50));
+        assert_eq!(
+            late,
+            vec!["The app closed while a login was in use, so a login may not be saved."]
+        );
+        assert!(locked(&store.saved).is_empty());
+
+        release.send(()).expect("release");
+        assert!(close_logins(&eve, Duration::from_secs(30)).is_empty());
+        assert_eq!(
+            *locked(&store.saved),
+            vec![(ONE, "refresh-90000001".to_owned())]
+        );
+        worker.join().expect("the job ends");
     }
 
     #[test]
