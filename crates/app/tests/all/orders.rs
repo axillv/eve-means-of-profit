@@ -1757,4 +1757,35 @@ mod tests {
             shown(h, "Undercut")
         });
     }
+
+    #[test]
+    fn a_structure_name_typed_while_the_page_is_known_shows_at_once() {
+        const FORT: i64 = 1_035_466_617_946;
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut placed = order(1, PAU, false, "100.00", (10, 10), NOW + 61 * DAY);
+        placed.location_id = FORT;
+        let (shared, _eve) = data_orders(
+            &env,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(KESSA, vec![placed], NOW - 240)],
+            &log,
+        );
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        assert!(!shown(&harness, "Home Fort"));
+
+        let state = harness.state_mut();
+        state
+            .shared
+            .store
+            .set_structure_name(FORT, "Home Fort", NOW)
+            .expect("the name saves");
+        state
+            .shared
+            .session
+            .set_typed_names(BTreeMap::from([(FORT, "Home Fort".to_owned())]));
+        settle(&mut harness);
+        assert!(shown(&harness, "Home Fort"));
+    }
 }

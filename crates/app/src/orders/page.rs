@@ -115,6 +115,8 @@ struct BillKey {
 /// What the names and jumps kept for the lines were read for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FactsKey {
+    /// The store's changes: a structure name typed in Settings is one.
+    hubs: u64,
     characters: Vec<(u64, u64)>,
     loaded: bool,
     sde: bool,
@@ -901,6 +903,7 @@ fn refresh_bill(page: &mut OrdersPage, cx: &mut Shared, now: i64) {
 fn refresh_lines(page: &mut OrdersPage, cx: &mut Shared, now: i64) {
     let key = LinesKey {
         facts: FactsKey {
+            hubs: page.hubs_seq,
             characters: character_revisions(cx),
             loaded: cx.session.loaded(),
             sde: cx.sde.is_some(),
@@ -916,8 +919,15 @@ fn refresh_lines(page: &mut OrdersPage, cx: &mut Shared, now: i64) {
     if page.lines_key.as_ref() == Some(&key) {
         return;
     }
-    if page.lines_key.as_ref().map(|held| &held.facts) != Some(&key.facts) {
-        page.facts = Facts::default();
+    let held = page.lines_key.as_ref().map(|held| &held.facts);
+    if held != Some(&key.facts) {
+        // Only another map changes how far two systems are apart, and that is the slow part.
+        let same_map = held.is_some_and(|held| held.star == key.facts.star);
+        let jumps = same_map.then(|| std::mem::take(&mut page.facts.jumps));
+        page.facts = Facts {
+            jumps: jumps.unwrap_or_default(),
+            ..Facts::default()
+        };
     }
     page.lines_key = Some(key);
     bump(&mut page.builds);
