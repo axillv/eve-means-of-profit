@@ -2065,6 +2065,7 @@ mod tests {
             sell_orders: Some(Money::ZERO),
             buy_escrow: Some(Money::ZERO),
             jobs_output: Some(BTreeMap::new()),
+            contracts: Some(mop_core::net_worth::ContractHoldings::default()),
         })
     }
 

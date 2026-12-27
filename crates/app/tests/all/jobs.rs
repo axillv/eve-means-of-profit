@@ -261,6 +261,7 @@ mod tests {
                 expires: None,
             }),
             wallet: None,
+            contracts: None,
         };
         saved::save_character(&esi_dir(env), &data).expect("the jobs are saved");
     }

@@ -288,6 +288,7 @@ fn save_main(env: &Env) {
         orders: None,
         jobs: Some(fetched(vec![job(501, 1, HOME_FORT), job(503, 5, JITA_4_4)])),
         wallet: None,
+        contracts: None,
     };
     save_character(env, &data);
 }
@@ -308,6 +309,7 @@ fn save_alt(env: &Env) {
         orders: None,
         jobs: None,
         wallet: None,
+        contracts: None,
     };
     save_character(env, &data);
 }

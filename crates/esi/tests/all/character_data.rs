@@ -631,12 +631,18 @@ mod tests {
 
     #[test]
     fn refresh_all_fetches_every_kind_in_order() {
-        let replies = vec![ok(&[], "[]"), ok(&[], "[]"), ok(&[], "[]"), ok(&[], "10.5")];
+        let replies = vec![
+            ok(&[], "[]"),
+            ok(&[], "[]"),
+            ok(&[], "[]"),
+            ok(&[], "10.5"),
+            ok(&[], "[]"),
+        ];
         let mut setup = setup(replies);
         let mut data = CharacterData::new(CHARACTER);
         let mut layer = Layer::open(setup.dir.path(), &setup.fake).expect("open layer");
         let results = refresh_all(&mut data, &mut setup.auth, &mut layer, NOW);
-        assert_eq!(results.len(), 4);
+        assert_eq!(results.len(), 5);
         for (_, result) in &results {
             assert!(matches!(result, Ok(Refreshed::Fetched)));
         }
@@ -649,6 +655,7 @@ mod tests {
                 "https://esi.evetech.net/characters/2112625428/orders",
                 "https://esi.evetech.net/characters/2112625428/industry/jobs?include_completed=true",
                 "https://esi.evetech.net/characters/2112625428/wallet",
+                "https://esi.evetech.net/characters/2112625428/contracts?page=1",
             ]
         );
     }
@@ -674,6 +681,10 @@ mod tests {
             Err(EsiError::NoPermission { permission }) if *permission == "Jobs"
         ));
         assert!(matches!(outcomes[3], Ok(Refreshed::Fetched)));
+        assert!(matches!(
+            outcomes[4],
+            Err(EsiError::NoPermission { permission }) if *permission == "Contracts"
+        ));
         let calls = setup.fake.esi_calls();
         let urls: Vec<&str> = calls.iter().map(|call| call.url.as_str()).collect();
         assert_eq!(

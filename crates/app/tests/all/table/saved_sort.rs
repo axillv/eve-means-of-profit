@@ -214,6 +214,7 @@ fn main_data(fetched: i64) -> CharacterData {
         }),
         jobs: None,
         wallet: None,
+        contracts: None,
     }
 }
 

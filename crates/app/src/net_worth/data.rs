@@ -158,7 +158,7 @@ mod tests {
     use mop_core::industry::TypeId;
     use mop_core::money::Money;
     use mop_core::net_worth::{
-        CharacterKey, Holdings, Member, NetWorthError, Part, Point, Snapshot,
+        CharacterKey, ContractHoldings, Holdings, Member, NetWorthError, Part, Point, Snapshot,
     };
     use mop_market::book::PriceRule;
     use mop_market::fuzzwork::{Side, SummaryRow};
@@ -227,6 +227,7 @@ mod tests {
             sell_orders: Some(isk("6,120,000.00")),
             buy_escrow: Some(isk("550,100.00")),
             jobs_output: Some(BTreeMap::from([(PAU, 10)])),
+            contracts: Some(ContractHoldings::default()),
         })
     }
 
@@ -345,6 +346,7 @@ mod tests {
             sell_orders: Some(isk("6,120,000.00")),
             buy_escrow: Some(isk("550,100.00")),
             jobs_output: Some(BTreeMap::from([(PAU, 10)])),
+            contracts: Some(ContractHoldings::default()),
         }));
         let valued = price_point(
             &with_plex_assets,

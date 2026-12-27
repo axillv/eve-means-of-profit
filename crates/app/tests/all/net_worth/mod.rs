@@ -27,7 +27,9 @@ mod tests {
     use flate2::write::GzEncoder;
     use mop_core::industry::TypeId;
     use mop_core::money::Money;
-    use mop_core::net_worth::{CharacterKey, Holdings, Part, PriceBasis, Record, Snapshot};
+    use mop_core::net_worth::{
+        CharacterKey, ContractHoldings, Holdings, Part, PriceBasis, Record, Snapshot,
+    };
     use mop_core::stock::{Asset, CharacterAssets};
     use mop_esi::character_data::{
         CharacterData, Fetched, Job, JobStatus, Kind, Order, OwnedAssets, Refreshed,

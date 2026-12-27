@@ -130,6 +130,20 @@ impl<'a> Layer<'a> {
         fetched.map(|fetch| fetch.answer)
     }
 
+    /// GET `path` without keeping the answer: the state file is written only for a pause EVE asked
+    /// for, so many single reads in a row stay cheap.
+    pub fn get_once(
+        &mut self,
+        now: i64,
+        path: &str,
+        token: Option<&AccessToken>,
+        group: &str,
+    ) -> Result<Answer, EsiError> {
+        let fetched = self.read(now, path, token, group);
+        self.save()?;
+        fetched.map(|fetch| fetch.answer)
+    }
+
     /// GET every page of a list in order. `path` has no `page` parameter.
     /// Page 1 is stored only after its count passes `max_pages`.
     pub fn all_pages(

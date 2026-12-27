@@ -27,6 +27,7 @@ fn add_two_points(store: &mut Store) {
                 sell_orders: Some(Money::ZERO),
                 buy_escrow: Some(Money::ZERO),
                 jobs_output: Some(BTreeMap::new()),
+                contracts: Some(ContractHoldings::default()),
             }),
         ))
         .expect("the first record is written");
@@ -173,6 +174,7 @@ fn an_unpriced_type_is_named_with_its_units_on_hover() {
                 sell_orders: None,
                 buy_escrow: None,
                 jobs_output: Some(BTreeMap::new()),
+                contracts: Some(ContractHoldings::default()),
             }),
         ))
         .expect("the record is written");

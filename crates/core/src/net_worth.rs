@@ -87,6 +87,17 @@ impl ItemPrices {
     }
 }
 
+/// What a character's open contracts held at one refresh.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ContractHoldings {
+    /// Asking prices of the goods on contract, and the ISK offered on contracts.
+    pub isk: Money,
+    /// Units on contracts that ask for no ISK, by type; priced on demand like assets.
+    pub items: BTreeMap<TypeId, u64>,
+    /// Collateral of the couriers sent and carried.
+    pub collateral: Money,
+}
+
 /// What the app saw of one character at one refresh.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holdings {
@@ -100,6 +111,8 @@ pub struct Holdings {
     /// Units the character's active, paused or ready manufacturing and reaction jobs will deliver.
     /// `None` when never fetched.
     pub jobs_output: Option<BTreeMap<TypeId, u64>>,
+    /// `None` when never fetched.
+    pub contracts: Option<ContractHoldings>,
 }
 
 /// One record of a character at one time.
@@ -369,6 +382,22 @@ pub fn value_member(
                     (Money::ZERO, BTreeMap::new())
                 }
             };
+            match &holdings.contracts {
+                Some(contracts) => {
+                    let (goods, goods_unpriced) = priced_units(&contracts.items, price, day)?;
+                    let sum = contracts
+                        .isk
+                        .checked_add(goods)
+                        .ok_or(NetWorthError::Overflow)?;
+                    parts.insert(Part::Contracts, sum);
+                    parts.insert(Part::ContractCollateral, contracts.collateral);
+                    unpriced.insert(Part::Contracts, goods_unpriced);
+                }
+                None => {
+                    unknown.insert(Part::Contracts);
+                    unknown.insert(Part::ContractCollateral);
+                }
+            }
             parts.insert(Part::Assets, assets);
             parts.insert(Part::IndustryJobs, jobs);
             unpriced.insert(Part::Assets, assets_unpriced);
@@ -486,6 +515,7 @@ mod tests {
             sell_orders: None,
             buy_escrow: None,
             jobs_output: Some(BTreeMap::new()),
+            contracts: Some(ContractHoldings::default()),
         })
     }
 
@@ -673,6 +703,42 @@ mod tests {
     }
 
     #[test]
+    fn contracts_count_their_isk_their_goods_and_their_collateral() {
+        let Snapshot::Seen(holdings) = seen("100.00", &[]) else {
+            panic!("a seen record");
+        };
+        let with = |contracts: Option<ContractHoldings>| {
+            let snapshot = Snapshot::Seen(Holdings {
+                contracts,
+                ..holdings.clone()
+            });
+            let records = vec![rec(a(), 200_000, snapshot)];
+            let shown = Part::ALL.into_iter().collect();
+            let price = |type_id: TypeId, _: i64| (type_id == 34).then(|| isk("3.50"));
+            value_with(&point_at(&records, 200_000), &price, &shown).unwrap()
+        };
+        let known = with(Some(ContractHoldings {
+            isk: isk("240,000,000.55"),
+            items: BTreeMap::from([(34, 1_000), (17_715, 2)]),
+            collateral: isk("210,000,000.00"),
+        }));
+        assert_eq!(known.by_part[&Part::Contracts], isk("240,003,500.55"));
+        assert_eq!(
+            known.by_part[&Part::ContractCollateral],
+            isk("210,000,000.00")
+        );
+        assert_eq!(known.total, isk("450,003,600.55"));
+        assert_eq!(known.unpriced, BTreeMap::from([(17_715, 2)]));
+        assert!(!known.unknown.contains_key(&Part::Contracts));
+
+        let never_read = with(None);
+        assert_eq!(never_read.total, isk("100.00"));
+        for part in [Part::Contracts, Part::ContractCollateral] {
+            assert_eq!(never_read.unknown[&part], BTreeSet::from([a()]));
+        }
+    }
+
+    #[test]
     fn hidden_parts_are_not_counted_as_unpriced() {
         let records = vec![rec(a(), 200_000, seen("0.00", &[(34, 1_000)]))];
         let point = point_at(&records, 200_000);
@@ -783,6 +849,7 @@ mod tests {
                 sell_orders: Some(isk("200.00")),
                 buy_escrow: Some(isk("30.00")),
                 jobs_output: Some(BTreeMap::from([(11399, 2)])),
+                contracts: Some(ContractHoldings::default()),
             }),
         )];
         let value = worth(&records, 5_000, PriceBasis::Midpoint);
@@ -816,6 +883,7 @@ mod tests {
                     sell_orders: None,
                     buy_escrow: None,
                     jobs_output: Some(BTreeMap::new()),
+                    contracts: Some(ContractHoldings::default()),
                 }),
             ),
             rec(
@@ -827,6 +895,7 @@ mod tests {
                     sell_orders: None,
                     buy_escrow: None,
                     jobs_output: Some(BTreeMap::new()),
+                    contracts: Some(ContractHoldings::default()),
                 }),
             ),
         ];
@@ -922,6 +991,7 @@ mod tests {
             sell_orders: Some(Money::ZERO),
             buy_escrow: Some(Money::ZERO),
             jobs_output: Some(BTreeMap::from([(34, 10), (11399, 3)])),
+            contracts: Some(ContractHoldings::default()),
         });
         let price = |type_id: TypeId, day: i64| {
             assert_eq!(day, 7);
@@ -938,6 +1008,7 @@ mod tests {
             BTreeMap::from([
                 (Part::Assets, BTreeMap::from([(11399, 2)])),
                 (Part::IndustryJobs, BTreeMap::from([(11399, 3)])),
+                (Part::Contracts, BTreeMap::new()),
             ])
         );
         assert!(valued.unknown.is_empty());
@@ -1016,6 +1087,7 @@ mod tests {
             sell_orders: Some(Money::ZERO),
             buy_escrow: Some(Money::ZERO),
             jobs_output: Some(BTreeMap::new()),
+            contracts: Some(ContractHoldings::default()),
         });
         let unknown_wallet = Snapshot::Seen(Holdings {
             wallet: None,
@@ -1023,6 +1095,7 @@ mod tests {
             sell_orders: Some(Money::ZERO),
             buy_escrow: Some(Money::ZERO),
             jobs_output: Some(BTreeMap::new()),
+            contracts: Some(ContractHoldings::default()),
         });
         let records = vec![rec(a(), 1_000, known), rec(b(), 1_000, unknown_wallet)];
         let point = point_at(&records, 1_000);
@@ -1050,6 +1123,7 @@ mod tests {
             sell_orders: Some(Money::ZERO),
             buy_escrow: Some(Money::ZERO),
             jobs_output: None,
+            contracts: Some(ContractHoldings::default()),
         });
         let records = vec![rec(a(), 1_000, never_fetched)];
         let point = point_at(&records, 1_000);
@@ -1078,6 +1152,7 @@ mod tests {
             sell_orders: Some(Money::ZERO),
             buy_escrow: Some(Money::ZERO),
             jobs_output: Some(BTreeMap::new()),
+            contracts: Some(ContractHoldings::default()),
         });
         let records = vec![rec(a(), 1_000, fetched_empty)];
         let point = point_at(&records, 1_000);

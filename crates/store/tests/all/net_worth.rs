@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use mop_core::money::Money;
-use mop_core::net_worth::{CharacterKey, Holdings, ItemPrices, Part, PriceBasis, Record, Snapshot};
+use mop_core::net_worth::{
+    CharacterKey, ContractHoldings, Holdings, ItemPrices, Part, PriceBasis, Record, Snapshot,
+};
 use mop_store::{NetWorthSettings, Store, StoreError};
 use rusqlite::{Connection, params};
 
@@ -48,6 +50,7 @@ mod tests {
             sell_orders: None,
             buy_escrow: None,
             jobs_output: Some(BTreeMap::new()),
+            contracts: Some(ContractHoldings::default()),
         }
     }
 
@@ -58,6 +61,7 @@ mod tests {
             sell_orders: None,
             buy_escrow: None,
             jobs_output: Some(BTreeMap::new()),
+            contracts: Some(ContractHoldings::default()),
         }
     }
 
@@ -100,6 +104,11 @@ mod tests {
                 sell_orders: Some(money("200.00")),
                 buy_escrow: None,
                 jobs_output: Some(BTreeMap::from([(2_185, 10)])),
+                contracts: Some(ContractHoldings {
+                    isk: money("240000000.55"),
+                    items: BTreeMap::from([(17_715, 1)]),
+                    collateral: money("210000000.00"),
+                }),
             },
         );
         let second = seen(b(), 2_000, wallet_only("50.00"));

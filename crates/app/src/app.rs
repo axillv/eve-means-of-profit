@@ -9,6 +9,7 @@ pub mod build;
 pub mod card_page;
 pub mod characters;
 pub mod claims;
+pub mod contracts;
 pub mod dock;
 pub mod empty;
 pub mod first_run;
@@ -1190,6 +1191,7 @@ pub struct App {
     net_worth_started: bool,
     orders_page: OrdersPage,
     wallet_page: wallet::page::WalletPage,
+    contracts_page: contracts::page::ContractsPage,
     jobs_page: JobsPage,
     stockpiles_page: StockpilesPage,
     setup_page: SetupPage,
@@ -1360,6 +1362,7 @@ impl App {
             net_worth_started: false,
             orders_page: OrdersPage::default(),
             wallet_page: wallet::page::WalletPage::default(),
+            contracts_page: contracts::page::ContractsPage::default(),
             jobs_page: JobsPage::default(),
             stockpiles_page: StockpilesPage::default(),
             setup_page: SetupPage::default(),
@@ -1742,6 +1745,9 @@ impl App {
             }
             Page::Wallet => {
                 wallet::page::show(ui, &mut self.shared, &mut self.wallet_page);
+            }
+            Page::Contracts => {
+                contracts::page::show(ui, &mut self.shared, &mut self.contracts_page);
             }
             Page::Jobs => {
                 jobs::show(ui, &mut self.shared, &mut self.jobs_page);
@@ -3700,6 +3706,7 @@ mod tests {
 
         for (last, next) in [
             (Page::Orders, Page::Orders),
+            (Page::Contracts, Page::Contracts),
             (Page::Wallet, Page::Wallet),
             (Page::Characters, Page::Characters),
             (Page::Today, Page::Markets),
@@ -4528,6 +4535,7 @@ mod tests {
         for page in [
             Page::Markets,
             Page::Orders,
+            Page::Contracts,
             Page::Wallet,
             Page::Stockpiles,
             Page::Assets,

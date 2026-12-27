@@ -381,6 +381,7 @@ mod tests {
             }),
             jobs: None,
             wallet: None,
+            contracts: None,
         }
     }
 

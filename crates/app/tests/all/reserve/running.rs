@@ -185,6 +185,7 @@ fn save_main_job(env: &Env, runs: u32, status: JobStatus) {
         orders: None,
         jobs: Some(fetched(vec![job])),
         wallet: None,
+        contracts: None,
     };
     save_character(env, &data);
 }

@@ -52,6 +52,7 @@ fn kessa_and_tamo(env: &Env, jeve: &Path) -> Harness<'static, App> {
             orders: Some(held(Vec::new(), at, None)),
             jobs: Some(held(Vec::new(), at, None)),
             wallet: Some(held(Money::ZERO, at, None)),
+            contracts: None,
         }
     }
     saved::save_character(&esi_dir(env), &read_at(MAIN, NOW - 240)).expect("Kessa's data");

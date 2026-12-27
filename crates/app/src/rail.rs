@@ -34,7 +34,7 @@ const SELECTED_BAR: f32 = 3.0;
 
 /// The rail's page groups, top to bottom, with a divider between each pair of groups.
 const GROUPS: [&[Page]; 3] = [
-    &[Page::Markets, Page::Orders, Page::Wallet],
+    &[Page::Markets, Page::Orders, Page::Contracts, Page::Wallet],
     &[Page::Stockpiles, Page::Assets, Page::NetWorth],
     &[Page::Build, Page::Jobs],
 ];
@@ -62,6 +62,7 @@ pub enum Page {
     Assets,
     NetWorth,
     Orders,
+    Contracts,
     Wallet,
     Jobs,
     Characters,
@@ -69,7 +70,7 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 12] = [
+    pub const ALL: [Page; 13] = [
         Page::Today,
         Page::Markets,
         Page::WhatToBuild,
@@ -77,6 +78,7 @@ impl Page {
         Page::Stockpiles,
         Page::Jobs,
         Page::Orders,
+        Page::Contracts,
         Page::Wallet,
         Page::Assets,
         Page::NetWorth,
@@ -94,6 +96,7 @@ impl Page {
             Self::Assets => "Assets",
             Self::NetWorth => "Net worth",
             Self::Orders => "Orders",
+            Self::Contracts => "Contracts",
             Self::Wallet => "Wallet",
             Self::Jobs => "Jobs",
             Self::Characters => "Characters",
@@ -112,6 +115,7 @@ impl Page {
             | Self::Assets
             | Self::NetWorth
             | Self::Orders
+            | Self::Contracts
             | Self::Wallet
             | Self::Jobs
             | Self::Characters
@@ -130,6 +134,7 @@ impl Page {
             Self::Assets => "assets",
             Self::NetWorth => "net-worth",
             Self::Orders => "orders",
+            Self::Contracts => "contracts",
             Self::Wallet => "wallet",
             Self::Jobs => "jobs",
             Self::Characters => "characters",
@@ -161,6 +166,7 @@ impl Page {
             Self::Assets => regular::PACKAGE,
             Self::NetWorth => regular::CHART_LINE_UP,
             Self::Orders => regular::STOREFRONT,
+            Self::Contracts => regular::FILE_TEXT,
             Self::Wallet => regular::WALLET,
             Self::Jobs => regular::CLOCK,
             Self::Characters => regular::USERS,

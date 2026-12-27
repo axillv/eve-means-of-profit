@@ -70,7 +70,7 @@ pub(super) fn run(
             let mut login = lock_eve(eve);
             refresh_one(&mut **login, target, &names, now, &mut store)
         };
-        // Cannot saturate: both counts are at most targets times four kinds, far below usize::MAX.
+        // Cannot saturate: both counts are at most targets times five kinds, far below usize::MAX.
         all.asked = all.asked.saturating_add(tally.asked);
         // Cannot saturate: not_yet is never more than asked, which is bounded as above.
         all.not_yet = all.not_yet.saturating_add(tally.not_yet);
@@ -103,6 +103,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Orders => "orders",
         Kind::Jobs => "jobs",
         Kind::Wallet => "wallet",
+        Kind::Contracts => "contracts",
     }
 }
 
@@ -183,6 +184,12 @@ fn record_fetched(
             store.record_jobs(data.character_id, held.fetched_at, &rows)
         }
         Kind::Wallet => Ok(0),
+        Kind::Contracts => {
+            let Some(held) = &data.contracts else {
+                return Ok(0);
+            };
+            store.record_contracts(data.character_id, held.fetched_at, &held.data)
+        }
     }
 }
 
@@ -206,6 +213,7 @@ fn drop_kind(data: &mut CharacterData, kind: Kind) -> bool {
         Kind::Orders => data.orders.take().is_some(),
         Kind::Jobs => data.jobs.take().is_some(),
         Kind::Wallet => data.wallet.take().is_some(),
+        Kind::Contracts => data.contracts.take().is_some(),
     }
 }
 
@@ -228,7 +236,7 @@ fn refresh_one(
         match result {
             Err(EsiError::NoPermission { .. }) => dropped |= drop_kind(&mut data, kind),
             result => {
-                // Cannot saturate: this adds one per kind, and there are only four kinds per target.
+                // Cannot saturate: this adds one per kind, and there are only five kinds per target.
                 tally.asked = tally.asked.saturating_add(1);
                 match result {
                     Ok(Refreshed::Fetched) => {
@@ -386,7 +394,7 @@ fn name_structures(
     kept
 }
 
-/// The structure ids in a character's assets, orders and jobs, sorted and without repeats.
+/// The structure ids in a character's assets, orders, jobs and contracts, sorted and without repeats.
 fn structure_ids(data: &CharacterData) -> Vec<i64> {
     let mut ids: Vec<i64> = Vec::new();
     if let Some(held) = &data.assets {
@@ -404,6 +412,14 @@ fn structure_ids(data: &CharacterData) -> Vec<i64> {
     if let Some(held) = &data.jobs {
         ids.extend(held.data.iter().map(|job| job.facility_id));
     }
+    if let Some(held) = &data.contracts {
+        ids.extend(
+            held.data
+                .iter()
+                .flat_map(|contract| [contract.start_location_id, contract.end_location_id])
+                .flatten(),
+        );
+    }
     ids.retain(|id| *id >= FIRST_STRUCTURE_ID);
     ids.sort_unstable();
     ids.dedup();
@@ -417,6 +433,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use mop_core::contracts::{
+        Availability, Contract, ContractItems, ContractKind, ContractStatus,
+    };
     use mop_core::money::Money;
     use mop_core::stock::{Asset, CharacterAssets};
     use mop_esi::character_data::{Fetched, Job, JobStatus, Order, OwnedAssets};
@@ -481,6 +500,7 @@ mod tests {
             orders: None,
             jobs: None,
             wallet: None,
+            contracts: None,
         }
     }
 
@@ -708,6 +728,53 @@ mod tests {
                 state: Some("active".to_owned()),
             })
         );
+    }
+
+    #[test]
+    fn fetched_contracts_are_kept_and_name_their_structures() {
+        let (_dir, mut store) = open_temp();
+        let mut data = CharacterData::new(CHARACTER);
+        assert_eq!(
+            record_fetched(&mut store, &data, Kind::Contracts).expect("nothing"),
+            0
+        );
+        let contract = Contract {
+            contract_id: 7,
+            kind: ContractKind::Courier,
+            status: ContractStatus::Outstanding,
+            availability: Availability::Public,
+            issuer_id: 90_000_001,
+            issuer_corporation_id: 98_000_001,
+            assignee_id: 0,
+            acceptor_id: 0,
+            for_corporation: false,
+            title: None,
+            price: None,
+            reward: Some(Money::from_ten_thousandths(50_000)),
+            collateral: None,
+            buyout: None,
+            volume: None,
+            days_to_complete: Some(3),
+            start_location_id: Some(STATION),
+            end_location_id: Some(FIRST_STRUCTURE_ID + 5),
+            issued: 800,
+            expires: 90_000,
+            accepted: None,
+            completed: None,
+            last_open: None,
+            items: ContractItems::NotGiven,
+            bids: Vec::new(),
+            bids_final: false,
+        };
+        data.contracts = Some(held(vec![contract.clone()], 1_000));
+        assert_eq!(
+            record_fetched(&mut store, &data, Kind::Contracts).expect("kept"),
+            1
+        );
+        let kept = store.contracts(CHARACTER).expect("contracts");
+        assert_eq!(kept.len(), 1);
+        assert_eq!((&kept[0].contract, kept[0].first_seen), (&contract, 1_000));
+        assert_eq!(structure_ids(&data), [FIRST_STRUCTURE_ID + 5]);
     }
 
     #[test]
@@ -1257,6 +1324,7 @@ mod tests {
                 orders: Some(held(Vec::new(), 500)),
                 jobs: Some(held(Vec::new(), 500)),
                 wallet: Some(held(Money::ZERO, 500)),
+                contracts: None,
             },
         }
     }
@@ -1288,6 +1356,16 @@ mod tests {
             (|_| refuse(Kind::Jobs), [true, true, false, true]),
             (|_| refuse(Kind::Wallet), [true, true, true, false]),
         ];
+        let mut contracts = full_target();
+        contracts.data.contracts = Some(held(Vec::new(), 900));
+        let (outcome, _) = refresh_one(
+            &mut FakeEve::new(|_| refuse(Kind::Contracts)),
+            contracts,
+            &StructureNames::new(),
+            1_000,
+            &mut None,
+        );
+        assert_eq!(outcome.data.expect("the changed data").contracts, None);
         for (script, expected) in cases {
             let mut eve = FakeEve::new(script);
             let (outcome, _) = refresh_one(

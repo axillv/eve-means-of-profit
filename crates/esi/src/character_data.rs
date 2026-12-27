@@ -1,9 +1,10 @@
-//! One character's assets, market orders, industry jobs and wallet from ESI. Each kind keeps the
+//! One character's assets, market orders, industry jobs, wallet and contracts from ESI. Each kind keeps the
 //! time it was fetched and the time EVE allows the next fetch, and a kind is only fetched when its
 //! time has come.
 
 use std::collections::BTreeMap;
 
+use mop_core::contracts::Contract;
 use mop_core::industry::TypeId;
 use mop_core::money::Money;
 use mop_core::stock::{Asset, CharacterAssets, ItemId};
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::Auth;
+use crate::contracts::read_contracts;
 use crate::error::EsiError;
 use crate::layer::{Answer, Layer, bad_data};
 
@@ -48,17 +50,25 @@ pub enum Kind {
     Orders,
     Jobs,
     Wallet,
+    Contracts,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Assets, Kind::Orders, Kind::Jobs, Kind::Wallet];
+    /// In the order they are read. Contracts come last: their items can use up what EVE allows.
+    pub const ALL: [Kind; 5] = [
+        Kind::Assets,
+        Kind::Orders,
+        Kind::Jobs,
+        Kind::Wallet,
+        Kind::Contracts,
+    ];
 
-    /// The age used when EVE gives no expiry time: assets 1 hour, orders 20 minutes, jobs 5 minutes, wallet 2 minutes.
+    /// The age used when EVE gives no expiry time: assets 1 hour, orders 20 minutes, jobs 5 minutes, wallet 2 minutes, contracts 5 minutes.
     fn default_age(self) -> i64 {
         match self {
             Kind::Assets => 3_600,
             Kind::Orders => 1_200,
-            Kind::Jobs => 300,
+            Kind::Jobs | Kind::Contracts => 300,
             Kind::Wallet => 120,
         }
     }
@@ -69,6 +79,7 @@ impl Kind {
             Kind::Orders => "orders",
             Kind::Jobs => "jobs",
             Kind::Wallet => "wallet",
+            Kind::Contracts => "contracts",
         }
     }
 }
@@ -140,6 +151,7 @@ pub struct CharacterData {
     pub orders: Option<Fetched<Vec<Order>>>,
     pub jobs: Option<Fetched<Vec<Job>>>,
     pub wallet: Option<Fetched<Money>>,
+    pub contracts: Option<Fetched<Vec<Contract>>>,
 }
 
 impl CharacterData {
@@ -150,6 +162,7 @@ impl CharacterData {
             orders: None,
             jobs: None,
             wallet: None,
+            contracts: None,
         }
     }
 }
@@ -180,6 +193,14 @@ pub fn refresh(
         Kind::Orders => data.orders = Some(fetch_orders(auth, layer, character, now)?),
         Kind::Jobs => data.jobs = Some(fetch_jobs(auth, layer, character, now)?),
         Kind::Wallet => data.wallet = Some(fetch_wallet(auth, layer, character, now)?),
+        Kind::Contracts => {
+            let token = auth.access_token(character, now)?;
+            let held = data
+                .contracts
+                .as_ref()
+                .map_or(&[][..], |held| held.data.as_slice());
+            data.contracts = Some(read_contracts(layer, &token, character, held, now)?);
+        }
     }
     Ok(Refreshed::Fetched)
 }
@@ -207,6 +228,7 @@ pub fn refresh_all(
             Kind::Orders => crate::permissions::MARKET_ORDERS,
             Kind::Jobs => crate::permissions::JOBS,
             Kind::Wallet => crate::permissions::WALLET,
+            Kind::Contracts => crate::permissions::CONTRACTS,
         };
         if let Some(character) = &character
             && !character.permits(scope)
@@ -247,6 +269,11 @@ fn next_refresh_held(data: &CharacterData, kind: Kind) -> Result<Option<i64>, Es
             .transpose(),
         Kind::Wallet => data
             .wallet
+            .as_ref()
+            .map(|held| held.next_refresh(age))
+            .transpose(),
+        Kind::Contracts => data
+            .contracts
             .as_ref()
             .map(|held| held.next_refresh(age))
             .transpose(),
@@ -507,7 +534,7 @@ pub(crate) fn field<'a>(
 }
 
 /// The field `key` when it is present and not null.
-fn optional<'a>(object: &'a Value, key: &str) -> Option<&'a Value> {
+pub(crate) fn optional<'a>(object: &'a Value, key: &str) -> Option<&'a Value> {
     object.get(key).filter(|value| !value.is_null())
 }
 
@@ -549,7 +576,7 @@ fn unsigned_of<T: TryFrom<u64>>(
         .ok_or_else(|| bad_data(route, key, &shown(value)))
 }
 
-fn optional_unsigned<T: TryFrom<u64>>(
+pub(crate) fn optional_unsigned<T: TryFrom<u64>>(
     object: &Value,
     key: &'static str,
     route: &str,
@@ -647,6 +674,17 @@ pub(crate) fn time(object: &Value, key: &'static str, route: &str) -> Result<i64
     utc_seconds(value).ok_or_else(|| bad_data(route, key, value))
 }
 
+/// The time in the field `key`, when it is present and not null.
+pub(crate) fn optional_time(
+    object: &Value,
+    key: &'static str,
+    route: &str,
+) -> Result<Option<i64>, EsiError> {
+    optional(object, key)
+        .map(|_| time(object, key, route))
+        .transpose()
+}
+
 pub(crate) fn utc_seconds(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     if bytes.len() != 20 || bytes.get(19) != Some(&b'Z') {
@@ -721,7 +759,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
 }
 
 /// A value as text for an error message: a string without its quotes, anything else as JSON.
-fn shown(value: &Value) -> String {
+pub(crate) fn shown(value: &Value) -> String {
     if let Value::String(text) = value {
         text.clone()
     } else {

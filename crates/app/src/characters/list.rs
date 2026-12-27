@@ -67,7 +67,7 @@ fn default_age(kind: Kind) -> i64 {
     match kind {
         Kind::Assets => 3_600,
         Kind::Orders => 1_200,
-        Kind::Jobs => 300,
+        Kind::Jobs | Kind::Contracts => 300,
         Kind::Wallet => 120,
     }
 }
@@ -79,6 +79,7 @@ fn kind_scope(kind: Kind) -> &'static str {
         Kind::Orders => scopes::MARKET_ORDERS,
         Kind::Jobs => scopes::JOBS,
         Kind::Wallet => scopes::WALLET,
+        Kind::Contracts => scopes::CONTRACTS,
     }
 }
 
@@ -89,6 +90,7 @@ fn kind_label(kind: Kind) -> &'static str {
         Kind::Orders => "Market orders",
         Kind::Jobs => "Jobs",
         Kind::Wallet => "Wallet",
+        Kind::Contracts => "Contracts",
     }
 }
 
