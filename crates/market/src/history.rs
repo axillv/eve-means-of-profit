@@ -172,6 +172,19 @@ fn days_from_epoch(year: i64, month: i64, day: i64) -> Option<i64> {
         .checked_sub(719_468)
 }
 
+/// The median of the daily average prices over the `window` days ending at the newest day held.
+/// `None` without a day.
+pub fn middle_over(days: &[HistoryDay], window: i64) -> Option<Money> {
+    let last_day = days.iter().map(|day| day.day).max()?;
+    let first_day = last_day.checked_sub(window.checked_sub(1)?)?;
+    let mut averages: Vec<Money> = days
+        .iter()
+        .filter(|day| first_day <= day.day)
+        .map(|day| day.average)
+        .collect();
+    median(&mut averages)
+}
+
 /// Summarises a history: units sold a day and the middle price over the 30 days ending at its
 /// newest day. Days missing from the history count as zero sales and have no price in the middle.
 pub fn summarise(days: &[HistoryDay]) -> Option<DayStat> {

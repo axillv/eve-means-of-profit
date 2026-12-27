@@ -1,14 +1,16 @@
-//! The daily sales history download: EVE Ref's one file a day for the route's regions, kept for
-//! the Keep period the Market data section saves.
+//! The daily sales history download: EVE Ref's one file a day for the route's regions, each region
+//! kept for its own period from the Market data section.
 //!
-//! The worker fetches one day at a time; the UI thread saves each answer and asks for the next
-//! day. The state lives in the egui context, as the Markets page's update does, and `App::new`
+//! One file holds every region, so a run asks for each day once and saves it for the regions that
+//! lack it. The worker fetches one day at a time; the UI thread saves each answer and asks for the
+//! next day. A region added or a period changed during a run is taken in before the next day. The state lives in the egui context, as the Markets page's update does, and `App::new`
 //! leaves it off until `App::import_sales_history_at_start` turns it on.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::RangeInclusive;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::Context;
 use mop_core::industry::TypeId;
@@ -19,6 +21,7 @@ use mop_market::history::HistoryDay;
 use mop_sde::Sde;
 use mop_store::Store;
 
+use super::hub_update;
 use crate::Shared;
 use crate::session::Session;
 use crate::setup::market_data;
@@ -32,6 +35,11 @@ const PLAN_GAP_SECS: i64 = 1;
 const IDLE_GAP_SECS: i64 = 60;
 /// The seconds after a run ends before another may start.
 const RETRY_GAP_SECS: i64 = 3_600;
+/// How long one frame spends on dropping rows, and the item ids one step covers.
+const PRUNE_SLICE: Duration = Duration::from_millis(25);
+const PRUNE_ITEMS: TypeId = 40;
+/// The seconds one [`hold`] lasts without another.
+const HOLD_SECS: i64 = 2;
 /// The seconds in a whole UTC day.
 const DAY_SECS: i64 = 86_400;
 
@@ -39,7 +47,14 @@ const KEY_HAVE_FROM: &str = "market_data.have_from";
 const KEY_HAVE_TO: &str = "market_data.have_to";
 const KEY_HAVE_REGIONS: &str = "market_data.have_regions";
 const KEY_UPDATED_AT: &str = "market_data.updated_at";
-const KEY_ROWS_PER_DAY: &str = "market_data.rows_per_day";
+/// The first and last day held of each region, as `region:from:to` joined with commas. It replaces
+/// the one range for all regions that `have_from`, `have_to` and `have_regions` held.
+const KEY_HELD: &str = "market_data.held";
+/// The region id that stands for every region. No region of the game has it.
+const EVERY_REGION: u32 = 0;
+/// The days an item on a hub keeps before its hub's last update, whatever its region's period: the
+/// 30 its prices are compared with, and two for days not published yet.
+const HUB_ITEM_DAYS: i64 = 32;
 
 /// What a day's request could not do because its date cannot be written.
 const OUT_OF_RANGE: &str = "The sales history day is out of range.";
@@ -77,6 +92,24 @@ struct Answer {
     outcome: Outcome,
 }
 
+/// The first and last day held of each region, both included. [`EVERY_REGION`] covers them all.
+type Held = BTreeMap<u32, (i64, i64)>;
+
+/// One day a run asks for and the regions that lack it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Need {
+    day: i64,
+    regions: Vec<u32>,
+}
+
+/// The regions to hold and the days to keep of each; only [`EVERY_REGION`] with every region.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Wanted {
+    keep: BTreeMap<u32, i64>,
+    /// The days to keep of a region that is not in `keep`, such as a deleted hub's.
+    others: i64,
+}
+
 /// The one run's state, kept between frames.
 struct Inner {
     tx: Sender<Answer>,
@@ -92,27 +125,32 @@ struct Inner {
     last_ended: Option<i64>,
     /// The last failure's words, shown in the Market data section.
     failure: Option<String>,
-    /// The run's region list; empty with every region.
-    regions: Vec<u32>,
-    /// The run's region list as the saved text.
-    regions_marker: String,
-    /// The days this run still asks for, in order.
-    remaining: VecDeque<i64>,
+    /// What the last plan was for, compared before each request.
+    wanted: Option<Wanted>,
+    /// The days this run still asks for, in order, each with the regions that lack it.
+    remaining: VecDeque<Need>,
+    /// The day on the worker and the regions it is for.
+    asked: Option<Need>,
     /// How many days this run asks for.
     total: usize,
     /// How many of them are done.
     done: usize,
     /// The earliest clock time the next request may start.
     next_at: i64,
-    /// The held range before this run, moved as days are saved.
-    from: Option<i64>,
-    to: Option<i64>,
+    /// The first and last day held of each region, moved as days are saved.
+    held: Held,
+    /// Days saved this run that do not touch their region's held range yet.
+    loose: BTreeMap<u32, BTreeSet<i64>>,
+    /// The rows of each region's newest days saved this run, to see whether a file was still filling.
+    recent: BTreeMap<(u32, i64), u64>,
     /// Yesterday of the run's start, for the quiet end of a missing newest day.
     yesterday: i64,
-    /// The newest day saved this run, whose rows the disk size uses.
-    newest_day: Option<i64>,
-    /// The newest day a planning pass pruned before, so it runs once per window.
-    pruned_from: Option<i64>,
+    /// The day and periods a planning pass pruned for, so it runs once for each.
+    pruned: Option<(i64, Wanted)>,
+    /// The rows on their way out.
+    pruning: Option<Pruning>,
+    /// Until when nothing is fetched or dropped, while the player is asked about a deletion.
+    hold_until: Option<i64>,
     /// The clock time of the last planning pass, so settings are read at most once a second.
     last_planned: Option<i64>,
 }
@@ -146,17 +184,19 @@ fn handle(ctx: &Context) -> Handle {
             running: false,
             last_ended: None,
             failure: None,
-            regions: Vec::new(),
-            regions_marker: String::new(),
+            wanted: None,
             remaining: VecDeque::new(),
+            asked: None,
             total: 0,
             done: 0,
             next_at: 0,
-            from: None,
-            to: None,
+            held: Held::new(),
+            loose: BTreeMap::new(),
+            recent: BTreeMap::new(),
             yesterday: 0,
-            newest_day: None,
-            pruned_from: None,
+            pruned: None,
+            pruning: None,
+            hold_until: None,
             last_planned: None,
         })),
     };
@@ -204,6 +244,11 @@ pub fn running(ctx: &Context) -> bool {
     lock(&handle(ctx).inner).running
 }
 
+/// Whether a day's request is out.
+pub(crate) fn busy(ctx: &Context) -> bool {
+    lock(&handle(ctx).inner).busy
+}
+
 /// Asks the import to plan and start at once by clearing the second between planning passes and
 /// the hour after a run. A wait EVE Ref asked for after a rate limit stays.
 pub fn request(ctx: &Context) {
@@ -212,6 +257,23 @@ pub fn request(ctx: &Context) {
         let mut inner = lock(&held.inner);
         inner.last_planned = None;
         inner.last_ended = None;
+    }
+    ctx.request_repaint();
+}
+
+/// Holds the import still for a moment, so the days a question names stay the days there are. The
+/// question asks again in each frame it shows.
+pub(crate) fn hold(ctx: &Context, now: i64) {
+    lock(&handle(ctx).inner).hold_until = now.checked_add(HOLD_SECS);
+}
+
+/// Lets the import go on at once after [`hold`], and plan with what was saved.
+pub(crate) fn release(ctx: &Context) {
+    {
+        let held = handle(ctx);
+        let mut inner = lock(&held.inner);
+        inner.hold_until = None;
+        inner.last_planned = None;
     }
     ctx.request_repaint();
 }
@@ -227,6 +289,16 @@ pub fn tick(cx: &mut Shared, ctx: &Context) {
         apply(cx, ctx, &held, answer);
     }
     let now = (cx.clock)();
+    if lock(&held.inner)
+        .hold_until
+        .is_some_and(|until| now < until)
+    {
+        ctx.request_repaint_after(Duration::from_secs(1));
+        return;
+    }
+    if let Err(text) = prune_some(cx, ctx, &held) {
+        end_run(&held, now, Some(text));
+    }
     let (busy, running) = {
         let inner = lock(&held.inner);
         (inner.busy, inner.running)
@@ -236,9 +308,17 @@ pub fn tick(cx: &mut Shared, ctx: &Context) {
         return;
     }
     if running {
-        pump(cx, ctx, &held, now);
-        wake_later(ctx, &held, now);
-        return;
+        if !changed(cx, &held, now) {
+            pump(cx, ctx, &held, now);
+            wake_later(ctx, &held, now);
+            return;
+        }
+        // Every day saved so far is in the held ranges, so the new plan only asks for the rest.
+        let mut inner = lock(&held.inner);
+        inner.running = false;
+        inner.remaining.clear();
+        inner.last_ended = None;
+        inner.last_planned = None;
     }
     // The saved hubs' structures and their systems are only known once the session has loaded.
     // Planning before then would read a structure hub as having no region and start the whole year
@@ -262,12 +342,15 @@ pub fn tick(cx: &mut Shared, ctx: &Context) {
         }
     };
     let mut inner = lock(&held.inner);
-    if inner.running || inner.busy || plan.days.is_empty() || !due(inner.last_ended, now) {
+    if inner.pruning.is_some() {
+        ctx.request_repaint();
+    }
+    if inner.running || inner.busy || plan.needs.is_empty() || !due(inner.last_ended, now) {
         drop(inner);
         wake_later(ctx, &held, now);
         return;
     }
-    begin(&mut inner, &plan, now);
+    begin(&mut inner, plan, now);
     drop(inner);
     pump(cx, ctx, &held, now);
     wake_later(ctx, &held, now);
@@ -318,177 +401,388 @@ fn wake_after(enabled: bool, running: bool, busy: bool, next_at: i64, now: i64) 
     Some(wait.clamp(0, RETRY_GAP_SECS))
 }
 
-/// What the wanted window and the held range say the next run must fetch.
-struct Plan {
-    regions: Vec<u32>,
-    marker: String,
-    wanted_to: i64,
-    from: Option<i64>,
-    to: Option<i64>,
-    days: Vec<i64>,
+/// Whether a region or a period changed since the run was planned, asked at most once a second. A
+/// read that fails leaves the run as it is.
+fn changed(cx: &mut Shared, held: &Handle, now: i64) -> bool {
+    if !plan_due(held, now) {
+        return false;
+    }
+    let planned = {
+        let mut inner = lock(&held.inner);
+        inner.last_planned = Some(now);
+        inner.wanted.clone()
+    };
+    let Ok(ranges) = load_held(cx) else {
+        return false;
+    };
+    match wanted_of(cx, &ranges) {
+        Ok(wanted) => planned != wanted,
+        Err(_) => false,
+    }
 }
 
-/// Reads the wanted window and the held range, prunes and narrows the range first, and lists the
+/// What the wanted windows and the held ranges say the next run must fetch.
+struct Plan {
+    wanted_to: i64,
+    held: Held,
+    /// The rows each region had on its newest day.
+    usual: BTreeMap<u32, u64>,
+    needs: Vec<Need>,
+}
+
+/// Reads the wanted windows and the held ranges, prunes and narrows the ranges first, and lists the
 /// days still missing.
-fn plan(cx: &mut Shared, held: &Handle) -> Result<Plan, String> {
-    let data = market_data::load(&mut cx.store, &mut cx.notices);
+fn plan(cx: &mut Shared, handle: &Handle) -> Result<Plan, String> {
     let now = (cx.clock)();
     let today = now.div_euclid(DAY_SECS);
-    let wanted_from = today
-        .checked_sub(data.keep_days)
-        .ok_or_else(|| OUT_OF_RANGE.to_owned())?;
     let wanted_to = today
         .checked_sub(1)
         .ok_or_else(|| OUT_OF_RANGE.to_owned())?;
-    let computed = regions_of(cx, data.all_regions)?;
-    let stored_marker = read_text(cx, KEY_HAVE_REGIONS)?;
-    let mut from = read_day(cx, KEY_HAVE_FROM)?;
-    let mut to = read_day(cx, KEY_HAVE_TO)?;
-    let regions = plan_regions(
-        cx,
-        held,
-        computed,
-        data.all_regions,
-        stored_marker.as_deref(),
-        &mut from,
-        &mut to,
-    )?;
-    if !regions.fetch {
-        return Ok(Plan {
-            regions: regions.regions,
-            marker: regions.marker,
-            wanted_to,
-            from: None,
-            to: None,
-            days: Vec::new(),
-        });
-    }
-    let PlanRegions {
-        regions, marker, ..
-    } = regions;
-    if from.is_none() || to.is_none() {
-        from = None;
-        to = None;
-    }
-
-    let wants_prune = lock(&held.inner).pruned_from != Some(wanted_from);
-    if wants_prune {
-        cx.store
-            .prune_day_history(wanted_from)
-            .map_err(|error| save_error(&error))?;
-        lock(&held.inner).pruned_from = Some(wanted_from);
-    }
-
-    let mut narrowed = false;
-    if let Some(held_from) = from
-        && held_from < wanted_from
-    {
-        from = Some(wanted_from);
-        narrowed = true;
-    }
-    if let Some(held_to) = to
-        && held_to > wanted_to
-    {
-        to = Some(wanted_to);
-        narrowed = true;
-    }
-    if let (Some(held_from), Some(held_to)) = (from, to)
-        && held_from > held_to
-    {
-        from = None;
-        to = None;
-        narrowed = true;
-    }
-    if narrowed {
-        match (from, to) {
-            (Some(held_from), Some(held_to)) => save_held(cx, held_from, held_to, &marker)?,
-            _ => clear_held(cx)?,
+    let mut stored = load_held(cx)?;
+    if !market_data::periods_are_settled(&cx.store)? {
+        let before = stored.clone();
+        trim_filling(cx, &mut stored)?;
+        if stored != before {
+            save_held(cx, &stored)?;
         }
     }
-
-    let days = missing_days(from, to, wanted_from, wanted_to)?;
+    let Some(wanted) = wanted_of(cx, &stored)? else {
+        // A route whose stations are not in the game data yet has no regions to fetch. The held
+        // ranges and rows stay as they are.
+        return Ok(Plan {
+            wanted_to,
+            held: stored,
+            usual: BTreeMap::new(),
+            needs: Vec::new(),
+        });
+    };
+    settle_periods(cx, &wanted, &stored)?;
+    let mut held = held_for(&wanted, &stored);
+    for (region, range) in &mut held {
+        // A region list held beside every region is cut as that one period cuts it.
+        let keep = wanted
+            .keep
+            .get(region)
+            .or_else(|| wanted.keep.get(&EVERY_REGION))
+            .copied()
+            .unwrap_or(wanted.others);
+        let from = first_day(today, keep)?;
+        *range = (range.0.max(from), range.1.min(wanted_to));
+    }
+    held.retain(|_, (from, to)| from <= to);
+    // The ranges are saved before the rows go: a crash between the two leaves rows no range names,
+    // which the next prune drops, and never a range over rows that are gone.
+    if held != stored {
+        save_held(cx, &held)?;
+    }
+    {
+        // A region added or a period changed is fetched at once, without the hour after a run.
+        let mut inner = lock(&handle.inner);
+        if inner.wanted.as_ref() != Some(&wanted) {
+            inner.last_ended = None;
+        }
+        inner.wanted = Some(wanted.clone());
+    }
+    start_prune(handle, &wanted, today);
+    let needs = needs_of(&wanted, &held, today, wanted_to)?;
     Ok(Plan {
-        regions,
-        marker,
         wanted_to,
-        from,
-        to,
-        days,
+        held,
+        usual: market_data::rows_a_day(&cx.store)?,
+        needs,
     })
 }
 
-/// The region list a plan fetches with, and whether it is ready to fetch at all.
-struct PlanRegions {
-    regions: Vec<u32>,
-    marker: String,
-    fetch: bool,
+/// The first day a period of `keep` days holds.
+fn first_day(today: i64, keep: i64) -> Result<i64, String> {
+    today
+        .checked_sub(keep)
+        .ok_or_else(|| OUT_OF_RANGE.to_owned())
 }
 
-/// Decides the region list from the saved region list, saving a narrower list or clearing the
-/// held range and marker when a region was added or changed.
-fn plan_regions(
-    cx: &mut Shared,
-    held: &Handle,
-    computed: ComputedRegions,
-    all_regions: bool,
-    stored_marker: Option<&str>,
-    from: &mut Option<i64>,
-    to: &mut Option<i64>,
-) -> Result<PlanRegions, String> {
-    let mut computed = computed;
+/// The regions to hold and their periods. `None` when no region is known yet.
+fn wanted_of(cx: &mut Shared, held: &Held) -> Result<Option<Wanted>, String> {
+    let choice = market_data::saved_periods(&mut cx.store)?;
+    let others = choice.longest();
+    if choice.all_regions {
+        return Ok(Some(Wanted {
+            keep: BTreeMap::from([(EVERY_REGION, choice.every_region())]),
+            others,
+        }));
+    }
+    let mut computed = regions_of(cx)?;
     if computed.incomplete {
         // A hub in a structure whose system is not known yet has no region to add, and may never
         // have one. Keep every held region, take the known ones, and add the missing region once
         // its structure is known.
-        let mut regions = stored_marker.and_then(held_regions).unwrap_or_default();
-        for region in &computed.regions {
-            if !regions.contains(region) {
-                regions.push(*region);
-            }
-        }
-        regions.sort_unstable();
-        computed.marker = marker_of(&regions);
-        computed.regions = regions;
-    }
-    // A route whose stations are not in the game data yet has no regions to fetch. Leave the held
-    // range alone rather than taking the empty list for a changed one.
-    if !all_regions && computed.regions.is_empty() {
-        return Ok(PlanRegions {
-            regions: computed.regions,
-            marker: computed.marker,
-            fetch: false,
-        });
-    }
-    match stored_marker {
-        None => {
-            if from.is_some() || to.is_some() {
-                clear_held(cx)?;
-                lock(&held.inner).last_ended = None;
-            }
-            *from = None;
-            *to = None;
-        }
-        Some(saved) if saved == computed.marker => {}
-        Some(saved) => {
-            if list_is_part_of(&computed.marker, saved) {
-                // A deleted hub only narrows the list. The held range stays and nothing old is
-                // fetched again.
-                save_kept_marker(cx, &computed.marker, *from, *to)?;
-            } else {
-                // A region was added or changed, so every held day lacks it. Start over at once,
-                // keeping the rows already saved for the other regions.
-                clear_held(cx)?;
-                lock(&held.inner).last_ended = None;
-                *from = None;
-                *to = None;
+        for region in held.keys().filter(|region| **region != EVERY_REGION) {
+            if !computed.regions.contains(region) {
+                computed.regions.push(*region);
             }
         }
     }
-    Ok(PlanRegions {
-        regions: computed.regions,
-        marker: computed.marker,
-        fetch: true,
-    })
+    if computed.regions.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Wanted {
+        keep: computed
+            .regions
+            .iter()
+            .map(|region| (*region, choice.of(*region)))
+            .collect(),
+        others,
+    }))
+}
+
+/// Takes the newest days off ranges an earlier version saved over files that were still filling up.
+fn trim_filling(cx: &Shared, held: &mut Held) -> Result<(), String> {
+    let mut days: BTreeMap<i64, BTreeMap<u32, u64>> = BTreeMap::new();
+    for (region, range) in held {
+        for _ in 0..2 {
+            let mut rows = Vec::new();
+            for back in 0..3 {
+                let Some(day) = range.1.checked_sub(back).filter(|day| *day >= range.0) else {
+                    break;
+                };
+                if let std::collections::btree_map::Entry::Vacant(entry) = days.entry(day) {
+                    entry.insert(
+                        cx.store
+                            .day_rows_by_region(day)
+                            .map_err(|error| save_error(&error))?,
+                    );
+                }
+                rows.push(days.get(&day).map_or(0, |found| rows_in(found, *region)));
+            }
+            let Some((newest, older)) = rows.split_first() else {
+                break;
+            };
+            if !older.iter().any(|usual| is_thin(*newest, *usual)) {
+                break;
+            }
+            let Some(before) = range.1.checked_sub(1) else {
+                break;
+            };
+            range.1 = before;
+        }
+    }
+    Ok(())
+}
+
+/// Writes down each region's period the first time a plan runs, so a region added later starts at
+/// the default instead of taking the period all regions shared. The newest held day's rows give the
+/// disk sizes their first numbers.
+fn settle_periods(cx: &mut Shared, wanted: &Wanted, held: &Held) -> Result<(), String> {
+    if market_data::periods_are_settled(&cx.store)? {
+        return Ok(());
+    }
+    let mut regions: BTreeSet<u32> = wanted.keep.keys().chain(held.keys()).copied().collect();
+    regions.remove(&EVERY_REGION);
+    // Each region's rows on its own newest day: another region's may be a day still filling up.
+    let newest: BTreeSet<i64> = held.values().map(|(_, to)| *to).collect();
+    let mut usual = BTreeMap::new();
+    for day in newest {
+        let rows = cx
+            .store
+            .day_rows_by_region(day)
+            .map_err(|error| save_error(&error))?;
+        let every = held.get(&EVERY_REGION).is_some_and(|(_, to)| *to == day);
+        usual.extend(
+            rows.into_iter()
+                .filter(|(region, _)| every || held.get(region).is_some_and(|(_, to)| *to == day)),
+        );
+    }
+    if !usual.is_empty() {
+        market_data::save_rows_a_day(&mut cx.store, &usual)?;
+    }
+    market_data::settle_periods(&mut cx.store, &regions)
+}
+
+/// The held ranges the wanted regions start from. A region no longer wanted loses its range, as its
+/// newer days stop coming. When every region was held and only some are wanted now, each takes that
+/// range.
+fn held_for(wanted: &Wanted, stored: &Held) -> Held {
+    if wanted.keep.contains_key(&EVERY_REGION) {
+        return stored.clone();
+    }
+    let every = stored.get(&EVERY_REGION).copied();
+    let mut held = Held::new();
+    for region in wanted.keep.keys() {
+        let own = stored.get(region).copied();
+        if let Some(range) = own
+            .zip(every)
+            .map_or(own.or(every), |(own, every)| Some(joined(own, every)))
+        {
+            held.insert(*region, range);
+        }
+    }
+    held
+}
+
+/// Two held ranges as one when they touch, else the longer one.
+fn joined(one: (i64, i64), other: (i64, i64)) -> (i64, i64) {
+    let (first, second) = if one.0 <= other.0 {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    if first.1.checked_add(1).is_none_or(|next| second.0 <= next) {
+        return (first.0, first.1.max(second.1));
+    }
+    let length = |range: (i64, i64)| range.1.checked_sub(range.0);
+    if length(first) > length(second) {
+        first
+    } else {
+        second
+    }
+}
+
+/// The first day each item a hub shows keeps in both ends' regions, whatever the period: the days
+/// its prices are compared with, counted back from its own last update.
+fn kept_longer(cx: &mut Shared, today: i64) -> Result<BTreeMap<(u32, TypeId), i64>, String> {
+    let mut longer = BTreeMap::new();
+    for shown in hub_update::shown_items(&mut cx.store).map_err(|error| save_error(&error))? {
+        let updated = shown.fetched_at.div_euclid(DAY_SECS);
+        // A pair nobody saved is only looked at for a while.
+        if !shown.hub && first_day(today, HUB_ITEM_DAYS)? > updated {
+            continue;
+        }
+        for (type_id, fetched_at) in &shown.items {
+            let first = first_day(fetched_at.div_euclid(DAY_SECS).min(today), HUB_ITEM_DAYS)?;
+            for region in [shown.from_region, shown.to_region] {
+                longer
+                    .entry((region, *type_id))
+                    .and_modify(|held: &mut i64| *held = first.min(*held))
+                    .or_insert(first);
+            }
+        }
+    }
+    Ok(longer)
+}
+
+/// Rows leaving in steps, so the window never waits for them. The held ranges are cut before the
+/// first step and a new start of the app prunes again, so stopping halfway loses nothing.
+struct Pruning {
+    wanted: Wanted,
+    today: i64,
+    /// The first item of the next step.
+    next: TypeId,
+}
+
+/// Starts dropping the rows outside each region's period, once for each day and list of periods.
+/// The items a hub shows keep the days their prices are compared with.
+fn start_prune(handle: &Handle, wanted: &Wanted, today: i64) {
+    {
+        let inner = lock(&handle.inner);
+        // A prune still going says what is leaving now; what an earlier one did no longer counts.
+        let last = match &inner.pruning {
+            Some(going) => Some((going.today, &going.wanted)),
+            None => inner.pruned.as_ref().map(|(day, done)| (*day, done)),
+        };
+        if last.is_some_and(|(day, periods)| day == today && periods == wanted) {
+            return;
+        }
+    }
+    let mut inner = lock(&handle.inner);
+    inner.pruned = None;
+    inner.pruning = Some(Pruning {
+        wanted: wanted.clone(),
+        today,
+        next: 0,
+    });
+}
+
+/// Drops rows for a moment, a few items at a time, and asks for the next frame while any are left.
+fn prune_some(cx: &mut Shared, ctx: &Context, handle: &Handle) -> Result<(), String> {
+    let Some(mut going) = lock(&handle.inner).pruning.take() else {
+        return Ok(());
+    };
+    // Read in each frame: a Markets update may have brought new items meanwhile.
+    let longer = kept_longer(cx, going.today)?;
+    let started = Instant::now();
+    while started.elapsed() < PRUNE_SLICE {
+        let first = cx
+            .store
+            .next_history_type(going.next)
+            .map_err(|error| save_error(&error))?;
+        let Some(first) = first else {
+            lock(&handle.inner).pruned = Some((going.today, going.wanted));
+            return Ok(());
+        };
+        let last = first.checked_add(PRUNE_ITEMS).unwrap_or(TypeId::MAX);
+        prune_rows(cx, &going, &longer, first..=last)?;
+        let Some(next) = last.checked_add(1) else {
+            lock(&handle.inner).pruned = Some((going.today, going.wanted));
+            return Ok(());
+        };
+        going.next = next;
+    }
+    lock(&handle.inner).pruning = Some(going);
+    ctx.request_repaint();
+    Ok(())
+}
+
+/// One step of a prune: every region's rows of a few items.
+fn prune_rows(
+    cx: &mut Shared,
+    going: &Pruning,
+    longer: &BTreeMap<(u32, TypeId), i64>,
+    types: RangeInclusive<TypeId>,
+) -> Result<(), String> {
+    let (wanted, today) = (&going.wanted, going.today);
+    if let Some(keep) = wanted.keep.get(&EVERY_REGION) {
+        cx.store
+            .prune_day_history(first_day(today, *keep)?, longer, types)
+            .map_err(|error| save_error(&error))?;
+        return Ok(());
+    }
+    for (region, keep) in &wanted.keep {
+        cx.store
+            .prune_region_history(*region, first_day(today, *keep)?, longer, types.clone())
+            .map_err(|error| save_error(&error))?;
+    }
+    let regions: Vec<u32> = wanted.keep.keys().copied().collect();
+    cx.store
+        .prune_other_regions(&regions, first_day(today, wanted.others)?, longer, types)
+        .map_err(|error| save_error(&error))?;
+    Ok(())
+}
+
+/// Every day some region lacks, each once with the regions that lack it: first the days newer than
+/// a held range, oldest first, then the older ones, newest first.
+fn needs_of(wanted: &Wanted, held: &Held, today: i64, wanted_to: i64) -> Result<Vec<Need>, String> {
+    let mut forward: BTreeMap<i64, Vec<u32>> = BTreeMap::new();
+    let mut back: BTreeMap<i64, Vec<u32>> = BTreeMap::new();
+    for (region, keep) in &wanted.keep {
+        let from = first_day(today, *keep)?;
+        let held_from = match held.get(region) {
+            Some((held_from, held_to)) => {
+                let next = held_to
+                    .checked_add(1)
+                    .ok_or_else(|| OUT_OF_RANGE.to_owned())?;
+                for day in next..=wanted_to {
+                    forward.entry(day).or_default().push(*region);
+                }
+                *held_from
+            }
+            None => today,
+        };
+        for day in from..held_from {
+            back.entry(day).or_default().push(*region);
+        }
+    }
+    let mut needs = Vec::new();
+    for (day, mut regions) in forward {
+        if let Some(more) = back.remove(&day) {
+            regions.extend(more);
+        }
+        needs.push(Need { day, regions });
+    }
+    needs.extend(
+        back.into_iter()
+            .rev()
+            .map(|(day, regions)| Need { day, regions }),
+    );
+    Ok(needs)
 }
 
 /// One place the daily sales history covers: the station or structure, its region's id and its
@@ -547,39 +841,21 @@ pub(crate) fn route_places(
     Ok(places)
 }
 
-/// The text a region list is saved as.
-fn marker_of(regions: &[u32]) -> String {
-    regions
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// The saved hubs' regions, sorted and deduplicated, with the marker they save as, and whether
-/// some hub's place has no known system yet.
+/// The saved hubs' regions and the extra ones, deduplicated and ascending, and whether some hub's
+/// place has no known system yet.
 struct ComputedRegions {
     regions: Vec<u32>,
-    marker: String,
     incomplete: bool,
 }
 
-/// The saved hubs' regions, deduplicated and ascending. An empty list with every region. A place
-/// whose system is not known yet, or missing game data, marks the list incomplete.
-fn regions_of(cx: &mut Shared, all_regions: bool) -> Result<ComputedRegions, String> {
-    if all_regions {
-        return Ok(ComputedRegions {
-            regions: Vec::new(),
-            marker: "all".to_owned(),
-            incomplete: false,
-        });
-    }
+/// The saved hubs' regions and the extra ones. A place whose system is not known yet, or missing
+/// game data, marks the list incomplete.
+fn regions_of(cx: &mut Shared) -> Result<ComputedRegions, String> {
     let stations = saved_stations(&mut cx.store)
         .map_err(|error| format!("Could not read the saved hubs: {error}"))?;
     let Some(sde) = cx.sde.as_ref() else {
         return Ok(ComputedRegions {
             regions: Vec::new(),
-            marker: String::new(),
             incomplete: true,
         });
     };
@@ -606,111 +882,10 @@ fn regions_of(cx: &mut Shared, all_regions: bool) -> Result<ComputedRegions, Str
         }
     }
     regions.sort_unstable();
-    let marker = marker_of(&regions);
     Ok(ComputedRegions {
         regions,
-        marker,
         incomplete,
     })
-}
-
-/// The regions a saved marker names, sorted. `all` is every region, and no other marker has an
-/// empty list meaning every region. `None` when the marker cannot name any region to fetch.
-fn held_regions(marker: &str) -> Option<Vec<u32>> {
-    if marker == "all" {
-        return Some(Vec::new());
-    }
-    if marker.is_empty() {
-        return None;
-    }
-    let mut regions = Vec::new();
-    for part in marker.split(',') {
-        let region: u32 = part.parse().ok()?;
-        if !regions.contains(&region) {
-            regions.push(region);
-        }
-    }
-    regions.sort_unstable();
-    Some(regions)
-}
-
-/// Whether `new` is the same as or a part of `held`, so no old day is missing a new region. The
-/// list `all` holds every region.
-fn list_is_part_of(new: &str, held: &str) -> bool {
-    if held == "all" {
-        return true;
-    }
-    if new == "all" || new.is_empty() {
-        return false;
-    }
-    let (Some(new), Some(held)) = (held_regions(new), held_regions(held)) else {
-        return false;
-    };
-    new.iter().all(|region| held.contains(region))
-}
-
-/// Saves a narrower region list while keeping the held range, with no re-download.
-fn save_kept_marker(
-    cx: &mut Shared,
-    marker: &str,
-    from: Option<i64>,
-    to: Option<i64>,
-) -> Result<(), String> {
-    match (from, to) {
-        (Some(held_from), Some(held_to)) => save_held(cx, held_from, held_to, marker),
-        _ => cx
-            .store
-            .set_setting(KEY_HAVE_REGIONS, marker)
-            .map_err(|error| save_error(&error)),
-    }
-}
-
-/// The days outside the held range. A held range is filled forward to yesterday, then back to the
-/// wanted window's first day; without one, yesterday downward.
-fn missing_days(
-    from: Option<i64>,
-    to: Option<i64>,
-    wanted_from: i64,
-    wanted_to: i64,
-) -> Result<Vec<i64>, String> {
-    let Some((held_from, held_to)) = from.zip(to) else {
-        let mut days = Vec::new();
-        let mut day = wanted_to;
-        loop {
-            days.push(day);
-            if day == wanted_from {
-                break;
-            }
-            day = day.checked_sub(1).ok_or_else(|| OUT_OF_RANGE.to_owned())?;
-        }
-        return Ok(days);
-    };
-    let mut days = Vec::new();
-    if held_to < wanted_to {
-        let mut day = held_to
-            .checked_add(1)
-            .ok_or_else(|| OUT_OF_RANGE.to_owned())?;
-        loop {
-            days.push(day);
-            if day == wanted_to {
-                break;
-            }
-            day = day.checked_add(1).ok_or_else(|| OUT_OF_RANGE.to_owned())?;
-        }
-    }
-    if held_from > wanted_from {
-        let mut day = held_from
-            .checked_sub(1)
-            .ok_or_else(|| OUT_OF_RANGE.to_owned())?;
-        loop {
-            days.push(day);
-            if day == wanted_from {
-                break;
-            }
-            day = day.checked_sub(1).ok_or_else(|| OUT_OF_RANGE.to_owned())?;
-        }
-    }
-    Ok(days)
 }
 
 /// Whether the hour since the last run has passed.
@@ -722,20 +897,28 @@ fn due(last_ended: Option<i64>, now: i64) -> bool {
     }
 }
 
-/// Sets the run's state up for the plan's days.
-fn begin(inner: &mut Inner, plan: &Plan, now: i64) {
-    inner.regions = plan.regions.clone();
-    inner.regions_marker = plan.marker.clone();
-    inner.remaining = plan.days.iter().copied().collect();
-    inner.total = plan.days.len();
+/// Sets the run's state up for the plan's days. A wait EVE Ref asked for stays.
+fn begin(inner: &mut Inner, plan: Plan, now: i64) {
+    // The rows of a recent newest day are kept across runs, to see later whether it was filling.
+    inner.recent = plan
+        .held
+        .iter()
+        .filter(|(_, (_, to))| is_recent(*to, plan.wanted_to))
+        .filter_map(|(region, (_, to))| {
+            let rows = rows_in(&plan.usual, *region);
+            (rows > 0).then_some(((*region, *to), rows))
+        })
+        .collect();
+    inner.total = plan.needs.len();
+    inner.remaining = plan.needs.into();
+    inner.asked = None;
     inner.done = 0;
-    inner.from = plan.from;
-    inner.to = plan.to;
+    inner.held = plan.held;
+    inner.loose.clear();
     inner.yesterday = plan.wanted_to;
-    inner.newest_day = None;
     inner.busy = false;
     inner.running = true;
-    inner.next_at = now;
+    inner.next_at = inner.next_at.max(now);
     inner.failure = None;
 }
 
@@ -745,7 +928,7 @@ fn pump(cx: &mut Shared, ctx: &Context, held: &Handle, now: i64) {
     if !inner.running || inner.busy || now < inner.next_at {
         return;
     }
-    let Some(day) = inner.remaining.pop_front() else {
+    let Some(need) = inner.remaining.pop_front() else {
         inner.running = false;
         inner.busy = false;
         inner.last_ended = Some(now);
@@ -760,7 +943,14 @@ fn pump(cx: &mut Shared, ctx: &Context, held: &Handle, now: i64) {
         return;
     };
     let tx = inner.tx.clone();
-    let regions = inner.regions.clone();
+    // An empty list asks for every region of the file.
+    let regions = if need.regions.contains(&EVERY_REGION) {
+        Vec::new()
+    } else {
+        need.regions.clone()
+    };
+    let day = need.day;
+    inner.asked = Some(need);
     inner.busy = true;
     inner.next_at = now.checked_add(REQUEST_GAP_SECS).unwrap_or(i64::MAX);
     let job = Job {
@@ -820,20 +1010,29 @@ pub(super) fn day_text(day: i64) -> Option<String> {
 /// Takes one finished day's answer.
 fn apply(cx: &mut Shared, ctx: &Context, held: &Handle, answer: Answer) {
     let now = (cx.clock)();
-    let yesterday = lock(&held.inner).yesterday;
+    let Some(need) = lock(&held.inner)
+        .asked
+        .take()
+        .filter(|need| need.day == answer.day)
+    else {
+        end_run(
+            held,
+            now,
+            Some("The sales history answer is not the day asked for.".to_owned()),
+        );
+        return;
+    };
     match answer.outcome {
-        Outcome::Rows(rows) => save_day(cx, ctx, held, answer.day, rows, now),
+        Outcome::Rows(rows) => save_day(cx, ctx, held, &need, rows, now),
         Outcome::Missing => {
-            if not_published_yet(held, answer.day, yesterday) {
-                skip_day(ctx, held, answer.day, now);
-            } else {
-                record_day(cx, ctx, held, answer.day, 0, now);
-            }
+            let (waiting, empty) = split_missing(held, &need);
+            skip_newer(held, need.day, &waiting);
+            record_day(cx, ctx, held, need.day, &empty, &BTreeMap::new(), now);
         }
         Outcome::RateLimited { seconds } => {
             let mut inner = lock(&held.inner);
             inner.busy = false;
-            inner.remaining.push_front(answer.day);
+            inner.remaining.push_front(need);
             let wait = i64::try_from(seconds).unwrap_or(i64::MAX);
             inner.next_at = now.checked_add(wait).unwrap_or(i64::MAX);
         }
@@ -841,108 +1040,142 @@ fn apply(cx: &mut Shared, ctx: &Context, held: &Handle, answer: Answer) {
     }
 }
 
-/// Whether a missing day is just not published yet: yesterday or the day before, and newer than
-/// every day held or saved so far. Such a day is left out of the held range, so the next run asks
-/// for it again.
-fn not_published_yet(held: &Handle, day: i64, yesterday: i64) -> bool {
-    let newer_than_held = lock(&held.inner).to.is_none_or(|held_to| day > held_to);
-    (day == yesterday || yesterday.checked_sub(1) == Some(day)) && newer_than_held
+/// Whether a day is yesterday or the day before, whose file may still be missing or filling up.
+fn is_recent(day: i64, yesterday: i64) -> bool {
+    day == yesterday || yesterday.checked_sub(1) == Some(day)
 }
 
-/// Counts a day EVE Ref has not published yet as done: nothing is saved and the held range does
-/// not move, so the next run asks for it again. Every newer day still waiting is dropped with it,
-/// because one of them saving later would widen the held range over the missing day and it would
-/// never be asked again.
-fn skip_day(ctx: &Context, held: &Handle, day: i64, now: i64) {
-    let finished = {
-        let mut inner = lock(&held.inner);
-        inner.busy = false;
-        let dropped = inner
-            .remaining
-            .iter()
-            .filter(|queued| **queued > day)
-            .count();
-        inner.remaining.retain(|queued| *queued <= day);
-        // Every dropped day was still waiting, so the count cannot exceed the total.
-        inner.total = inner.total.checked_sub(dropped).unwrap_or(inner.total);
-        inner.done = inner.done.checked_add(1).unwrap_or(inner.total);
-        inner.remaining.is_empty()
-    };
-    if finished {
-        end_run(held, now, None);
+/// Whether a day's rows are far fewer than another day's: EVE Ref puts a day's file up almost empty
+/// and fills it over the next hours. A quiet day has more than half the rows of a busy one.
+fn is_thin(rows: u64, usual: u64) -> bool {
+    u128::from(rows)
+        .checked_mul(2)
+        .is_some_and(|twice| twice < u128::from(usual))
+}
+
+/// A region's rows in one file, or all of them with every region.
+fn rows_in(written: &BTreeMap<u32, u64>, region: u32) -> u64 {
+    if region == EVERY_REGION {
+        // A file holds tens of thousands of rows, so this cannot saturate.
+        written
+            .values()
+            .fold(0, |sum, rows| sum.saturating_add(*rows))
+    } else {
+        written.get(&region).copied().unwrap_or(0)
     }
-    ctx.request_repaint();
 }
 
-/// Saves one day's rows per region, then moves the held range over it.
+/// Splits the regions of a recent day's file into those it is still filling up for and those it is
+/// complete for, by the rows each region usually has.
+fn split_filling(
+    cx: &Shared,
+    held: &Handle,
+    need: &Need,
+    written: &BTreeMap<u32, u64>,
+) -> Result<(Vec<u32>, Vec<u32>), String> {
+    let usual = market_data::rows_a_day(&cx.store)?;
+    let inner = lock(&held.inner);
+    let recent = is_recent(need.day, inner.yesterday);
+    Ok(need.regions.iter().partition(|region| {
+        recent
+            && is_thin(rows_in(written, **region), rows_in(&usual, **region))
+            && inner
+                .held
+                .get(region)
+                .is_none_or(|(_, held_to)| need.day > *held_to)
+    }))
+}
+
+/// Splits the regions of a day EVE Ref does not have into those it may still come for and those it
+/// is empty for. Yesterday or the day before is just not published yet for a region holding nothing
+/// newer; it stays out of that region's range, so the next run asks for it again.
+fn split_missing(held: &Handle, need: &Need) -> (Vec<u32>, Vec<u32>) {
+    let inner = lock(&held.inner);
+    let recent = is_recent(need.day, inner.yesterday);
+    need.regions.iter().partition(|region| {
+        recent
+            && inner
+                .held
+                .get(region)
+                .is_none_or(|(_, held_to)| need.day > *held_to)
+    })
+}
+
+/// Takes `regions` off every waiting day newer than `day`, because one of them saving later would
+/// widen a held range over the missing day and it would never be asked again.
+fn skip_newer(held: &Handle, day: i64, regions: &[u32]) {
+    let mut inner = lock(&held.inner);
+    let before = inner.remaining.len();
+    for need in inner.remaining.iter_mut().filter(|need| need.day > day) {
+        need.regions.retain(|region| !regions.contains(region));
+    }
+    inner.remaining.retain(|need| !need.regions.is_empty());
+    // Days are only taken away here, so this cannot saturate, and every one was still waiting, so
+    // the count cannot exceed the total.
+    let dropped = before.saturating_sub(inner.remaining.len());
+    inner.total = inner.total.checked_sub(dropped).unwrap_or(inner.total);
+}
+
+/// Saves one day's rows per region, then moves the regions' held ranges over it.
 fn save_day(
     cx: &mut Shared,
     ctx: &Context,
     held: &Handle,
-    day: i64,
+    need: &Need,
     rows: Vec<EverefRow>,
     now: i64,
 ) {
+    let every = need.regions.contains(&EVERY_REGION);
     let mut grouped: BTreeMap<u32, Vec<(TypeId, HistoryDay)>> = BTreeMap::new();
     for row in rows {
+        // A region removed while its day was on the way is not saved.
+        if !every && !need.regions.contains(&row.region) {
+            continue;
+        }
         grouped
             .entry(row.region)
             .or_default()
             .push((row.type_id, row.day));
     }
-    let mut written: u64 = 0;
+    let mut written = BTreeMap::new();
     for (region, day_rows) in &grouped {
         match cx.store.add_day_history(*region, day_rows) {
-            Ok(count) => match written.checked_add(count) {
-                Some(total) => written = total,
-                None => {
-                    end_run(
-                        held,
-                        now,
-                        Some("Could not save the sales history: too many rows.".to_owned()),
-                    );
-                    return;
-                }
-            },
+            Ok(count) => {
+                written.insert(*region, count);
+            }
             Err(error) => {
                 end_run(held, now, Some(save_error(&error)));
                 return;
             }
         }
     }
-    record_day(cx, ctx, held, day, written, now);
+    let (filling, complete) = match split_filling(cx, held, need, &written) {
+        Ok(split) => split,
+        Err(error) => {
+            end_run(held, now, Some(error));
+            return;
+        }
+    };
+    skip_newer(held, need.day, &filling);
+    record_day(cx, ctx, held, need.day, &complete, &written, now);
 }
 
-/// Moves the held range over a day and saves it, its row count and the update time. The day may
-/// have no rows, as an older missing day does.
-fn record_day(cx: &mut Shared, ctx: &Context, held: &Handle, day: i64, rows: u64, now: i64) {
-    let marker = lock(&held.inner).regions_marker.clone();
-    let (from, to) = {
-        let mut inner = lock(&held.inner);
-        let from = inner.from.map_or(day, |held_from| held_from.min(day));
-        let to = inner.to.map_or(day, |held_to| held_to.max(day));
-        inner.from = Some(from);
-        inner.to = Some(to);
-        (from, to)
-    };
-    if let Err(error) = save_held(cx, from, to, &marker) {
+/// Moves the held ranges of `regions` over a day and saves them, the day's row counts and the
+/// update time. The day may have no rows, as an older missing day does. Without regions the day
+/// only counts as done.
+fn record_day(
+    cx: &mut Shared,
+    ctx: &Context,
+    held: &Handle,
+    day: i64,
+    regions: &[u32],
+    written: &BTreeMap<u32, u64>,
+    now: i64,
+) {
+    if !regions.is_empty()
+        && let Err(error) = save_progress(cx, held, day, regions, written, now)
+    {
         end_run(held, now, Some(error));
-        return;
-    }
-    if let Err(error) = cx.store.set_setting(KEY_UPDATED_AT, &now.to_string()) {
-        end_run(held, now, Some(save_error(&error)));
-        return;
-    }
-    let newest = {
-        let mut inner = lock(&held.inner);
-        let newest = inner.newest_day.is_none_or(|saved| day >= saved);
-        if newest {
-            inner.newest_day = Some(day);
-        }
-        newest
-    };
-    if newest && let Err(error) = cx.store.set_setting(KEY_ROWS_PER_DAY, &rows.to_string()) {
-        end_run(held, now, Some(save_error(&error)));
         return;
     }
     let finished = {
@@ -955,6 +1188,89 @@ fn record_day(cx: &mut Shared, ctx: &Context, held: &Handle, day: i64, rows: u64
         end_run(held, now, None);
     }
     ctx.request_repaint();
+}
+
+/// The saving half of [`record_day`].
+fn save_progress(
+    cx: &mut Shared,
+    held: &Handle,
+    day: i64,
+    regions: &[u32],
+    written: &BTreeMap<u32, u64>,
+    now: i64,
+) -> Result<(), String> {
+    let (ranges, newest) = {
+        let mut guard = lock(&held.inner);
+        let inner = &mut *guard;
+        let mut newest = BTreeSet::new();
+        for region in regions {
+            let loose = inner.loose.entry(*region).or_default();
+            loose.insert(day);
+            let range = widened(inner.held.get(region).copied(), loose);
+            let rows = rows_in(written, *region);
+            if is_recent(day, inner.yesterday) {
+                inner.recent.insert((*region, day), rows);
+            }
+            if let Some(mut range) = range {
+                // A first download starts with the newest day and only now sees it was filling. A
+                // much older day says little about it.
+                while range.0 < range.1
+                    && range.1.checked_sub(day).is_some_and(|days| days <= 7)
+                    && inner
+                        .recent
+                        .get(&(*region, range.1))
+                        .is_some_and(|newest| is_thin(*newest, rows))
+                    && let Some(before) = range.1.checked_sub(1)
+                {
+                    range.1 = before;
+                }
+                inner.held.insert(*region, range);
+                if range.1 == day {
+                    newest.insert(*region);
+                }
+            }
+        }
+        (inner.held.clone(), newest)
+    };
+    save_held(cx, &ranges)?;
+    cx.store
+        .set_setting(KEY_UPDATED_AT, &now.to_string())
+        .map_err(|error| save_error(&error))?;
+    // The newest day's rows are the ones the disk sizes use.
+    let rows: BTreeMap<u32, u64> = written
+        .iter()
+        .filter(|(region, _)| newest.contains(region) || newest.contains(&EVERY_REGION))
+        .map(|(region, rows)| (*region, *rows))
+        .collect();
+    if !rows.is_empty() {
+        market_data::save_rows_a_day(&mut cx.store, &rows)?;
+    }
+    Ok(())
+}
+
+/// A held range grown over the loose days that touch it, which leave the set. Without a range the
+/// newest loose day starts one.
+fn widened(range: Option<(i64, i64)>, loose: &mut BTreeSet<i64>) -> Option<(i64, i64)> {
+    let (mut from, mut to) = match range {
+        Some(range) => range,
+        None => {
+            let day = loose.pop_last()?;
+            (day, day)
+        }
+    };
+    loop {
+        if let Some(next) = to.checked_add(1)
+            && loose.remove(&next)
+        {
+            to = next;
+        } else if let Some(before) = from.checked_sub(1)
+            && loose.remove(&before)
+        {
+            from = before;
+        } else {
+            return Some((from, to));
+        }
+    }
 }
 
 /// Ends the run, keeping `failure` as its last words.
@@ -962,6 +1278,7 @@ fn end_run(held: &Handle, now: i64, failure: Option<String>) {
     let mut inner = lock(&held.inner);
     inner.running = false;
     inner.busy = false;
+    inner.asked = None;
     inner.remaining.clear();
     inner.last_ended = Some(now);
     inner.failure = failure;
@@ -972,16 +1289,90 @@ fn save_error(error: &mop_store::StoreError) -> String {
 }
 
 /// The first and last day the saved history holds for a region. `None` when it does not cover it.
-pub(super) fn held_days(cx: &Shared, region: u32) -> Option<(i64, i64)> {
-    let marker = read_text(cx, KEY_HAVE_REGIONS).ok()??;
-    let regions = held_regions(&marker)?;
-    // An empty list is every region.
-    if !regions.is_empty() && !regions.contains(&region) {
-        return None;
+pub(crate) fn held_days(cx: &Shared, region: u32) -> Option<(i64, i64)> {
+    let held = read_held(cx).ok()?;
+    let own = held.get(&region).copied();
+    let every = held.get(&EVERY_REGION).copied();
+    match (own, every) {
+        (Some(own), Some(every)) => Some(joined(own, every)),
+        (own, every) => own.or(every),
     }
-    let from = read_day(cx, KEY_HAVE_FROM).ok()??;
-    let to = read_day(cx, KEY_HAVE_TO).ok()??;
-    Some((from, to))
+}
+
+/// How many days a period of `keep` days drops of one region, or of every region without one, and
+/// how many are stored. Without `keep` every day goes. The days are counted in the store with
+/// the prune's own rule, whatever the held ranges say. Days past the `saved` period are leaving
+/// already and count for neither.
+pub(crate) fn days_dropped(
+    cx: &mut Shared,
+    region: Option<u32>,
+    saved: Option<i64>,
+    keep: Option<i64>,
+) -> Result<(u64, u64), String> {
+    let fail = |error: mop_store::StoreError| format!("Could not count the saved days: {error}");
+    let today = (cx.clock)().div_euclid(DAY_SECS);
+    let from = saved.map_or(Ok(i64::MIN), |saved| first_day(today, saved))?;
+    let (before, longer) = match keep {
+        Some(keep) => (first_day(today, keep)?, kept_longer(cx, today)?),
+        None => (i64::MAX, BTreeMap::new()),
+    };
+    cx.store
+        .days_to_prune(region, from, before, &longer)
+        .map_err(fail)
+}
+
+/// Gives each of `regions` the range every region was held for, when all regions is turned off. A
+/// request still out is saved for them alone.
+pub(crate) fn split_every(
+    cx: &mut Shared,
+    ctx: &Context,
+    regions: &BTreeSet<u32>,
+) -> Result<(), String> {
+    let mut held = load_held(cx)?;
+    if let Some(every) = held.remove(&EVERY_REGION) {
+        for region in regions {
+            let range = held.get(region).map_or(every, |own| joined(*own, every));
+            held.insert(*region, range);
+        }
+        save_held(cx, &held)?;
+    }
+    let handle = handle(ctx);
+    let mut inner = lock(&handle.inner);
+    inner.held = held;
+    inner.loose.clear();
+    if let Some(asked) = &mut inner.asked
+        && asked.regions.contains(&EVERY_REGION)
+    {
+        asked.regions = regions.iter().copied().collect();
+    }
+    inner.wanted = None;
+    inner.last_planned = None;
+    Ok(())
+}
+
+/// Deletes a removed region's rows and forgets its held range, so adding it again fetches its days
+/// again. A run that was fetching the region is planned again.
+pub(crate) fn forget_region(cx: &mut Shared, ctx: &Context, region: u32) -> Result<(), String> {
+    let mut held = load_held(cx)?;
+    if held.remove(&region).is_some() {
+        save_held(cx, &held)?;
+    }
+    {
+        let handle = handle(ctx);
+        let mut inner = lock(&handle.inner);
+        inner.held.remove(&region);
+        inner.loose.remove(&region);
+        if let Some(asked) = &mut inner.asked {
+            asked.regions.retain(|asked| *asked != region);
+        }
+        inner.wanted = None;
+        inner.last_planned = None;
+        inner.last_ended = None;
+    }
+    cx.store
+        .forget_region_history(region)
+        .map_err(|error| save_error(&error))?;
+    Ok(())
 }
 
 fn read_text(cx: &Shared, key: &str) -> Result<Option<String>, String> {
@@ -992,20 +1383,66 @@ fn read_day(cx: &Shared, key: &str) -> Result<Option<i64>, String> {
     Ok(read_text(cx, key)?.and_then(|text| text.parse::<i64>().ok()))
 }
 
-fn save_held(cx: &mut Shared, from: i64, to: i64, marker: &str) -> Result<(), String> {
-    for (key, value) in [
-        (KEY_HAVE_FROM, from.to_string()),
-        (KEY_HAVE_TO, to.to_string()),
-        (KEY_HAVE_REGIONS, marker.to_owned()),
-    ] {
-        cx.store
-            .set_setting(key, &value)
-            .map_err(|error| save_error(&error))?;
+/// The held ranges as saved, or the one range an earlier version saved for its region list.
+fn read_held(cx: &Shared) -> Result<Held, String> {
+    if let Some(text) = read_text(cx, KEY_HELD)? {
+        // Text that cannot be read holds nothing: the days are fetched again.
+        return Ok(parse_held(&text).unwrap_or_default());
     }
-    Ok(())
+    let (Some(from), Some(to), Some(regions)) = (
+        read_day(cx, KEY_HAVE_FROM)?,
+        read_day(cx, KEY_HAVE_TO)?,
+        read_text(cx, KEY_HAVE_REGIONS)?,
+    ) else {
+        return Ok(Held::new());
+    };
+    if from > to {
+        return Ok(Held::new());
+    }
+    if regions == "all" {
+        return Ok(Held::from([(EVERY_REGION, (from, to))]));
+    }
+    Ok(regions
+        .split(',')
+        .filter_map(|part| part.parse::<u32>().ok())
+        .map(|region| (region, (from, to)))
+        .collect())
 }
 
-fn clear_held(cx: &mut Shared) -> Result<(), String> {
+/// The held ranges, moved to their own setting when an earlier version saved them.
+fn load_held(cx: &mut Shared) -> Result<Held, String> {
+    let held = read_held(cx)?;
+    if read_text(cx, KEY_HELD)?.is_none() && !held.is_empty() {
+        save_held(cx, &held)?;
+    }
+    Ok(held)
+}
+
+fn parse_held(text: &str) -> Option<Held> {
+    let mut held = Held::new();
+    for part in text.split(',').filter(|part| !part.is_empty()) {
+        let mut words = part.split(':');
+        let region = words.next()?.parse().ok()?;
+        let from: i64 = words.next()?.parse().ok()?;
+        let to: i64 = words.next()?.parse().ok()?;
+        if words.next().is_some() || from > to {
+            return None;
+        }
+        held.insert(region, (from, to));
+    }
+    Some(held)
+}
+
+/// Saves the held ranges and drops an earlier version's one range, which would no longer be true.
+fn save_held(cx: &mut Shared, held: &Held) -> Result<(), String> {
+    let text = held
+        .iter()
+        .map(|(region, (from, to))| format!("{region}:{from}:{to}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    cx.store
+        .set_setting(KEY_HELD, &text)
+        .map_err(|error| save_error(&error))?;
     for key in [KEY_HAVE_FROM, KEY_HAVE_TO, KEY_HAVE_REGIONS] {
         cx.store
             .clear_setting(key)
@@ -1045,6 +1482,8 @@ mod tests {
     use crate::worker::Worker;
 
     const NOW: i64 = 1_000_000;
+    /// Day 400, for tests that store days: a stored day is never before 1970.
+    const LATE: i64 = 400 * DAY_SECS;
     const STRUCTURE_DOMAIN: i64 = 1_000_000_000_001;
     const STRUCTURE_FORGE: i64 = 1_000_000_000_002;
     const JITA: i64 = 60_003_760;
@@ -1242,6 +1681,25 @@ mod tests {
         cx.store.setting(key).expect("read setting")
     }
 
+    /// The regions held, or the first or last day they all share, from the held ranges.
+    fn held_part(cx: &Shared, key: &str) -> Option<String> {
+        let held = parse_held(&saved(cx, KEY_HELD)?)?;
+        let (from, to) = *held.values().next()?;
+        assert!(
+            held.values().all(|range| *range == (from, to)),
+            "the regions hold the same days: {held:?}"
+        );
+        Some(match key {
+            KEY_HAVE_FROM => from.to_string(),
+            KEY_HAVE_TO => to.to_string(),
+            _ => held
+                .keys()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        })
+    }
+
     fn set_structures(cx: &mut Shared, structures: &[(i64, Option<u32>)]) {
         let mut names = StructureNames::new();
         for &(id, system_id) in structures {
@@ -1314,7 +1772,7 @@ mod tests {
         cx.store.add_day_history(DOMAIN, &rows).expect("the days");
         assert_eq!(held(&cx, DOMAIN, NOW), None, "nothing is marked as held");
 
-        save_held(&mut cx, today - 8, today - 1, "10000043").expect("held");
+        save_held(&mut cx, &Held::from([(10_000_043, (today - 8, today - 1))])).expect("held");
         let week = |days, units| {
             Some(WeekSales {
                 days,
@@ -1324,9 +1782,17 @@ mod tests {
         assert_eq!(held(&cx, DOMAIN, NOW), week(7, 70));
         assert_eq!(held(&cx, 10_000_002, NOW), None, "another region");
 
-        save_held(&mut cx, today - 8, today - 3, "all").expect("held");
+        save_held(
+            &mut cx,
+            &Held::from([(EVERY_REGION, (today - 8, today - 3))]),
+        )
+        .expect("held");
         assert_eq!(held(&cx, DOMAIN, NOW), week(5, 50));
-        save_held(&mut cx, today - 8, today - 4, "all").expect("held");
+        save_held(
+            &mut cx,
+            &Held::from([(EVERY_REGION, (today - 8, today - 4))]),
+        )
+        .expect("held");
         assert_eq!(held(&cx, DOMAIN, NOW), None, "four days are too few");
     }
 
@@ -1412,7 +1878,7 @@ mod tests {
     }
 
     #[test]
-    fn a_structure_hub_waits_for_the_session_and_fetches_the_year_once() {
+    fn a_structure_hub_waits_for_the_session_and_fetches_its_days_once() {
         let dir = data_dir_with_domain();
         let clock = Arc::new(AtomicI64::new(NOW));
         let ctx = Context::default();
@@ -1426,19 +1892,23 @@ mod tests {
             fake.calls().is_empty(),
             "nothing is planned before the saved session loads"
         );
-        assert_eq!(saved(&cx, KEY_HAVE_FROM), None);
+        assert_eq!(saved(&cx, KEY_HELD), None);
 
         load_session(&mut cx, &[(STRUCTURE_DOMAIN, Some(AMARR_SYSTEM))]);
-        settle_until(&mut cx, &ctx, &clock, "the first year", |_, ctx| {
+        settle_until(&mut cx, &ctx, &clock, "the first run", |_, ctx| {
             !running(ctx)
         });
-        assert_eq!(fake.calls().len(), 365, "one year, not two");
         assert_eq!(
-            saved(&cx, KEY_HAVE_REGIONS).as_deref(),
+            fake.calls().len(),
+            30,
+            "a new install starts at 30 days, fetched once"
+        );
+        assert_eq!(
+            held_part(&cx, KEY_HAVE_REGIONS).as_deref(),
             Some("10000002,10000043")
         );
-        assert_eq!(saved(&cx, KEY_HAVE_FROM).as_deref(), Some("-354"));
-        assert_eq!(saved(&cx, KEY_HAVE_TO).as_deref(), Some("10"));
+        assert_eq!(held_part(&cx, KEY_HAVE_FROM).as_deref(), Some("-19"));
+        assert_eq!(held_part(&cx, KEY_HAVE_TO).as_deref(), Some("10"));
         drop(cx);
 
         let clock = Arc::new(AtomicI64::new(NOW));
@@ -1459,8 +1929,8 @@ mod tests {
             ["1970-01-12".to_owned()],
             "only the new day is asked for"
         );
-        assert_eq!(saved(&again, KEY_HAVE_FROM).as_deref(), Some("-353"));
-        assert_eq!(saved(&again, KEY_HAVE_TO).as_deref(), Some("11"));
+        assert_eq!(held_part(&again, KEY_HAVE_FROM).as_deref(), Some("-18"));
+        assert_eq!(held_part(&again, KEY_HAVE_TO).as_deref(), Some("11"));
     }
 
     #[test]
@@ -1480,12 +1950,12 @@ mod tests {
         run_frames(&mut cx, &ctx, &clock, 10);
         assert!(fake.calls().is_empty(), "no year starts over");
         assert_eq!(
-            saved(&cx, KEY_HAVE_REGIONS).as_deref(),
+            held_part(&cx, KEY_HAVE_REGIONS).as_deref(),
             Some("10000002,10000043"),
             "the held list stays while the structure has no system"
         );
-        assert_eq!(saved(&cx, KEY_HAVE_FROM).as_deref(), Some("-354"));
-        assert_eq!(saved(&cx, KEY_HAVE_TO).as_deref(), Some("10"));
+        assert_eq!(held_part(&cx, KEY_HAVE_FROM).as_deref(), Some("-354"));
+        assert_eq!(held_part(&cx, KEY_HAVE_TO).as_deref(), Some("10"));
 
         clock.store(clock.load(Ordering::SeqCst) + DAY_SECS, Ordering::SeqCst);
         settle_until(&mut cx, &ctx, &clock, "the new day", |_, ctx| !running(ctx));
@@ -1495,11 +1965,11 @@ mod tests {
             "only the new day is fetched for the held regions"
         );
         assert_eq!(
-            saved(&cx, KEY_HAVE_REGIONS).as_deref(),
+            held_part(&cx, KEY_HAVE_REGIONS).as_deref(),
             Some("10000002,10000043")
         );
-        assert_eq!(saved(&cx, KEY_HAVE_FROM).as_deref(), Some("-353"));
-        assert_eq!(saved(&cx, KEY_HAVE_TO).as_deref(), Some("11"));
+        assert_eq!(held_part(&cx, KEY_HAVE_FROM).as_deref(), Some("-353"));
+        assert_eq!(held_part(&cx, KEY_HAVE_TO).as_deref(), Some("11"));
 
         set_structures(&mut cx, &[(STRUCTURE_DOMAIN, Some(AMARR_SYSTEM))]);
         run_frames(&mut cx, &ctx, &clock, 10);
@@ -1520,12 +1990,15 @@ mod tests {
         load_session(&mut cx, &[(STRUCTURE_DOMAIN, None)]);
         let fake = FakeHistory::new();
         enable(&mut cx, &ctx, Arc::new(fake.clone()));
-        settle_until(&mut cx, &ctx, &clock, "The Forge's year", |_, ctx| {
-            fake.calls().len() >= 365 && !running(ctx)
+        settle_until(&mut cx, &ctx, &clock, "The Forge's days", |_, ctx| {
+            fake.calls().len() >= 30 && !running(ctx)
         });
         run_frames(&mut cx, &ctx, &clock, 10);
-        assert_eq!(fake.calls().len(), 365, "Jita's region is fetched, once");
-        assert_eq!(saved(&cx, KEY_HAVE_REGIONS).as_deref(), Some("10000002"));
+        assert_eq!(fake.calls().len(), 30, "Jita's region is fetched, once");
+        assert_eq!(
+            held_part(&cx, KEY_HAVE_REGIONS).as_deref(),
+            Some("10000002")
+        );
     }
 
     #[test]
@@ -1563,21 +2036,25 @@ mod tests {
             fake.calls().is_empty(),
             "nothing is fetched for a missing region"
         );
-        assert_eq!(saved(&cx, KEY_HAVE_REGIONS).as_deref(), Some("10000002"));
+        assert_eq!(
+            held_part(&cx, KEY_HAVE_REGIONS).as_deref(),
+            Some("10000002")
+        );
 
         set_structures(&mut cx, &[(STRUCTURE_DOMAIN, Some(AMARR_SYSTEM))]);
         settle_until(&mut cx, &ctx, &clock, "the added region", |_, ctx| {
-            fake.calls().len() >= 365 && !running(ctx)
+            fake.calls().len() >= 30 && !running(ctx)
         });
-        assert_eq!(fake.calls().len(), 365, "the range is fetched once");
+        assert_eq!(fake.calls().len(), 30, "the new region starts at 30 days");
         run_frames(&mut cx, &ctx, &clock, 10);
-        assert_eq!(fake.calls().len(), 365, "no second run follows");
+        assert_eq!(fake.calls().len(), 30, "no second run follows");
         assert_eq!(
-            saved(&cx, KEY_HAVE_REGIONS).as_deref(),
-            Some("10000002,10000043")
+            saved(&cx, KEY_HELD).as_deref(),
+            Some("10000002:-354:10,10000043:-19:10"),
+            "the year already held stays beside the new region's days"
         );
-        assert_eq!(saved(&cx, KEY_HAVE_FROM).as_deref(), Some("-354"));
-        assert_eq!(saved(&cx, KEY_HAVE_TO).as_deref(), Some("10"));
+        assert_eq!(held_days(&cx, 10_000_002), Some((-354, 10)));
+        assert_eq!(held_days(&cx, 10_000_043), Some((-19, 10)));
         let old = cx.store.day_history(34, 10_000_002).expect("old rows");
         assert_eq!(old.len(), 1, "the day already held stays");
         assert_eq!(old.first().map(|day| day.day), Some(5));
@@ -1602,11 +2079,11 @@ mod tests {
         run_frames(&mut cx, &ctx, &clock, 10);
         assert!(fake.calls().is_empty(), "a deleted hub downloads nothing");
         assert_eq!(
-            saved(&cx, KEY_HAVE_REGIONS).as_deref(),
+            held_part(&cx, KEY_HAVE_REGIONS).as_deref(),
             Some("10000002,10000043")
         );
-        assert_eq!(saved(&cx, KEY_HAVE_FROM).as_deref(), Some("-354"));
-        assert_eq!(saved(&cx, KEY_HAVE_TO).as_deref(), Some("10"));
+        assert_eq!(held_part(&cx, KEY_HAVE_FROM).as_deref(), Some("-354"));
+        assert_eq!(held_part(&cx, KEY_HAVE_TO).as_deref(), Some("10"));
     }
 
     #[test]
@@ -1651,11 +2128,11 @@ mod tests {
             "never a second run for the same added regions"
         );
         assert_eq!(
-            saved(&cx, KEY_HAVE_REGIONS).as_deref(),
+            held_part(&cx, KEY_HAVE_REGIONS).as_deref(),
             Some("10000002,10000032,10000043")
         );
-        assert_eq!(saved(&cx, KEY_HAVE_FROM).as_deref(), Some("-354"));
-        assert_eq!(saved(&cx, KEY_HAVE_TO).as_deref(), Some("10"));
+        assert_eq!(held_part(&cx, KEY_HAVE_FROM).as_deref(), Some("-354"));
+        assert_eq!(held_part(&cx, KEY_HAVE_TO).as_deref(), Some("10"));
         let old = cx.store.day_history(34, 10_000_002).expect("old rows");
         assert_eq!(old.len(), 1, "the day already held stays");
         assert_eq!(old.first().map(|day| day.day), Some(5));
@@ -1710,5 +2187,462 @@ mod tests {
         assert_eq!(inner.last_planned, None, "the planning wait is cleared");
         assert_eq!(inner.last_ended, None, "the hour wait is cleared");
         assert_eq!(inner.next_at, NOW + 120, "EVE Ref's rate-limit wait stays");
+    }
+
+    fn price_day(day: i64) -> HistoryDay {
+        HistoryDay {
+            day,
+            average: Money::from_ten_thousandths(10_000),
+            highest: Money::from_ten_thousandths(10_000),
+            lowest: Money::from_ten_thousandths(10_000),
+            volume: 1,
+            orders: 1,
+        }
+    }
+
+    fn wanted(keep: &[(u32, i64)]) -> Wanted {
+        Wanted {
+            keep: keep.iter().copied().collect(),
+            others: 365,
+        }
+    }
+
+    fn need(day: i64, regions: &[u32]) -> Need {
+        Need {
+            day,
+            regions: regions.to_vec(),
+        }
+    }
+
+    #[test]
+    fn each_day_is_asked_once_for_the_regions_that_lack_it() {
+        // Today is day 100. Region 1 holds up to 97 of its 5 days, region 2 nothing of its 7.
+        let wanted = wanted(&[(1, 5), (2, 7)]);
+        let held = Held::from([(1, (95, 97))]);
+        assert_eq!(
+            needs_of(&wanted, &held, 100, 99).expect("needs"),
+            [
+                need(98, &[1, 2]),
+                need(99, &[1, 2]),
+                need(97, &[2]),
+                need(96, &[2]),
+                need(95, &[2]),
+                need(94, &[2]),
+                need(93, &[2]),
+            ]
+        );
+        let full = Held::from([(1, (95, 99)), (2, (93, 99))]);
+        assert_eq!(needs_of(&wanted, &full, 100, 99).expect("needs"), []);
+    }
+
+    #[test]
+    fn a_held_range_grows_only_over_days_that_touch_it() {
+        let mut loose = BTreeSet::from([12, 14]);
+        assert_eq!(widened(Some((15, 20)), &mut loose), Some((14, 20)));
+        assert_eq!(loose, BTreeSet::from([12]), "13 is missing");
+        loose.insert(13);
+        assert_eq!(widened(Some((14, 20)), &mut loose), Some((12, 20)));
+        assert!(loose.is_empty());
+        assert_eq!(widened(None, &mut BTreeSet::from([9])), Some((9, 9)));
+        assert_eq!(widened(None, &mut BTreeSet::new()), None);
+    }
+
+    #[test]
+    fn two_ranges_join_only_when_they_touch() {
+        assert_eq!(joined((1, 5), (6, 9)), (1, 9));
+        assert_eq!(joined((4, 9), (1, 5)), (1, 9));
+        assert_eq!(joined((1, 5), (7, 20)), (7, 20), "the longer one");
+        assert_eq!(joined((1, 9), (11, 12)), (1, 9));
+    }
+
+    #[test]
+    fn held_text_that_does_not_parse_holds_nothing() {
+        assert_eq!(parse_held(""), Some(Held::new()));
+        assert_eq!(
+            parse_held("1:-3:4,2:5:5"),
+            Some(Held::from([(1, (-3, 4)), (2, (5, 5))]))
+        );
+        for bad in ["1:2", "1:5:4", "1:2:3:4", "x:1:2"] {
+            assert_eq!(parse_held(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_region_added_during_a_run_joins_it_and_no_day_is_lost() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let ctx = Context::default();
+        let mut cx = shared(&dir, ctx.clone(), &clock);
+        add_hub(&mut cx.store, "Forge", JITA, JITA);
+        load_session(&mut cx, &[]);
+        let fake = FakeHistory::new();
+        enable(&mut cx, &ctx, Arc::new(fake.clone()));
+        settle_until(&mut cx, &ctx, &clock, "ten days", |_, _| {
+            fake.calls().len() >= 10
+        });
+        assert!(running(&ctx));
+
+        save_setting(&mut cx, "market_data.extra_regions", "10000032");
+        run_frames(&mut cx, &ctx, &clock, 3);
+        save_setting(&mut cx, "market_data.extra_regions", "10000032,10000043");
+        settle_until(&mut cx, &ctx, &clock, "the run", |_, ctx| !running(ctx));
+        run_frames(&mut cx, &ctx, &clock, 10);
+
+        assert_eq!(
+            saved(&cx, KEY_HELD).as_deref(),
+            Some("10000002:-19:10,10000032:-19:10,10000043:-19:10")
+        );
+        let calls = fake.calls();
+        let mut times: BTreeMap<&str, usize> = BTreeMap::new();
+        for day in &calls {
+            *times.entry(day.as_str()).or_default() += 1;
+        }
+        assert_eq!(times.len(), 30, "the 30 days and no other");
+        let twice = calls.len() - times.len();
+        assert!(
+            (10..=16).contains(&twice),
+            "only the days fetched before both regions were in are asked again: {twice}"
+        );
+    }
+
+    #[test]
+    fn a_shorter_period_drops_one_regions_days_and_no_other() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(LATE));
+        let ctx = Context::default();
+        let mut cx = shared(&dir, ctx.clone(), &clock);
+        add_hub(&mut cx.store, "Forge and Domain", JITA, AMARR);
+        let rows: Vec<(TypeId, HistoryDay)> = (310..=399).map(|day| (34, price_day(day))).collect();
+        for region in [10_000_002, 10_000_043, 10_000_032] {
+            cx.store.add_day_history(region, &rows).expect("rows");
+        }
+        save_setting(&mut cx, KEY_HELD, "10000002:310:399,10000043:310:399");
+        save_setting(&mut cx, "market_data.keep_days", "90");
+        save_setting(
+            &mut cx,
+            "market_data.keep_regions",
+            "10000002=90,10000043=7",
+        );
+        load_session(&mut cx, &[]);
+        let fake = FakeHistory::new();
+        enable(&mut cx, &ctx, Arc::new(fake.clone()));
+        run_frames(&mut cx, &ctx, &clock, 5);
+
+        assert!(fake.calls().is_empty(), "nothing is missing");
+        assert_eq!(
+            saved(&cx, KEY_HELD).as_deref(),
+            Some("10000002:310:399,10000043:393:399")
+        );
+        let days = |region| cx.store.day_history(34, region).expect("days").len();
+        assert_eq!(days(10_000_002), 90);
+        assert_eq!(days(10_000_043), 7);
+        assert_eq!(
+            days(10_000_032),
+            90,
+            "a region not in use keeps the longest"
+        );
+    }
+
+    #[test]
+    fn items_on_a_hub_keep_the_days_their_prices_are_compared_with() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(LATE));
+        let ctx = Context::default();
+        let mut cx = shared(&dir, ctx.clone(), &clock);
+        let hub = add_hub(&mut cx.store, "Forge and Domain", JITA, AMARR);
+        let rows: Vec<(TypeId, HistoryDay)> = (310..=399)
+            .flat_map(|day| [34, 35].map(|id| (id, price_day(day))))
+            .collect();
+        for region in [10_000_002, 10_000_043] {
+            cx.store.add_day_history(region, &rows).expect("rows");
+        }
+        // The hub was last updated two days ago and shows item 34; a deleted hub shows 35.
+        let shown = |item: u32| {
+            format!(
+                r#"{{"prices_at":null,"fetched_at":{},"from":[30000142,10000002],"to":[30002187,10000043],"items":[{item}],"kept":[]}}"#,
+                LATE - 2 * DAY_SECS
+            )
+        };
+        save_setting(
+            &mut cx,
+            &format!("markets.saved.hub.{hub}.{JITA}.{AMARR}"),
+            &shown(34),
+        );
+        save_setting(
+            &mut cx,
+            &format!("markets.saved.hub.{}.{JITA}.{AMARR}", hub + 1),
+            &shown(35),
+        );
+        save_setting(&mut cx, "market_data.keep_regions", "10000002=7,10000043=7");
+        save_setting(&mut cx, KEY_HELD, "10000002:310:399,10000043:310:399");
+        load_session(&mut cx, &[]);
+        enable(&mut cx, &ctx, Arc::new(FakeHistory::new()));
+        run_frames(&mut cx, &ctx, &clock, 5);
+
+        for region in [10_000_002, 10_000_043] {
+            let first = |item| {
+                cx.store
+                    .day_history(item, region)
+                    .expect("days")
+                    .first()
+                    .map(|day| day.day)
+            };
+            assert_eq!(first(34), Some(398 - 32), "32 days before the hub's update");
+            assert_eq!(first(35), Some(393), "7 days");
+        }
+    }
+
+    #[test]
+    fn all_regions_off_keeps_the_days_each_region_had() {
+        let stored = Held::from([(EVERY_REGION, (-79, 10)), (10_000_002, (-354, -80))]);
+        let wanted = wanted(&[(10_000_002, 365), (10_000_043, 90)]);
+        assert_eq!(
+            held_for(&wanted, &stored),
+            Held::from([(10_000_002, (-354, 10)), (10_000_043, (-79, 10))])
+        );
+    }
+
+    #[test]
+    fn a_removed_region_is_deleted_and_fetched_again_when_added_back() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(LATE));
+        let ctx = Context::default();
+        let mut cx = shared(&dir, ctx.clone(), &clock);
+        add_hub(&mut cx.store, "Forge", JITA, JITA);
+        let rows: Vec<(TypeId, HistoryDay)> = (370..=399).map(|day| (34, price_day(day))).collect();
+        cx.store.add_day_history(10_000_043, &rows).expect("rows");
+        save_setting(&mut cx, KEY_HELD, "10000002:370:399,10000043:370:399");
+        save_setting(
+            &mut cx,
+            "market_data.keep_regions",
+            "10000002=30,10000043=30",
+        );
+        load_session(&mut cx, &[]);
+        assert_eq!(
+            days_dropped(&mut cx, Some(10_000_043), Some(30), None),
+            Ok((30, 30))
+        );
+        assert_eq!(
+            days_dropped(&mut cx, Some(10_000_043), Some(30), Some(7)),
+            Ok((23, 30))
+        );
+        assert_eq!(
+            days_dropped(&mut cx, Some(10_000_043), Some(30), Some(90)),
+            Ok((0, 30))
+        );
+        assert_eq!(
+            days_dropped(&mut cx, Some(10_000_032), Some(30), Some(7)),
+            Ok((0, 0))
+        );
+
+        forget_region(&mut cx, &ctx, 10_000_043).expect("forgotten");
+        assert_eq!(saved(&cx, KEY_HELD).as_deref(), Some("10000002:370:399"));
+        let left = cx.store.day_history(34, 10_000_043).expect("days");
+        assert!(left.is_empty());
+
+        save_setting(&mut cx, "market_data.extra_regions", "10000043");
+        let fake = FakeHistory::new();
+        enable(&mut cx, &ctx, Arc::new(fake.clone()));
+        settle_until(&mut cx, &ctx, &clock, "the region", |_, ctx| {
+            fake.calls().len() >= 30 && !running(ctx)
+        });
+        assert_eq!(fake.calls().len(), 30);
+    }
+
+    #[test]
+    fn an_item_whose_update_failed_keeps_the_days_of_its_own_book() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(LATE));
+        let mut cx = shared(&dir, Context::default(), &clock);
+        let hub = add_hub(&mut cx.store, "Forge and Domain", JITA, AMARR);
+        for region in [10_000_002, 10_000_043] {
+            cx.store
+                .save_order_book(region, 34, LATE - 10 * DAY_SECS, &[])
+                .expect("an older book");
+        }
+        save_setting(
+            &mut cx,
+            &format!("markets.saved.hub.{hub}.{JITA}.{AMARR}"),
+            &format!(
+                r#"{{"prices_at":null,"fetched_at":{LATE},"from":[30000142,10000002],"to":[30002187,10000043],"items":[34,35],"kept":[34]}}"#
+            ),
+        );
+        let longer = kept_longer(&mut cx, 400).expect("items");
+        assert_eq!(longer.get(&(10_000_043, 34)), Some(&(390 - 32)));
+        assert_eq!(longer.get(&(10_000_043, 35)), Some(&(400 - 32)));
+    }
+
+    #[test]
+    fn a_region_removed_right_after_all_regions_off_is_not_held() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(LATE));
+        let ctx = Context::default();
+        let mut cx = shared(&dir, ctx.clone(), &clock);
+        save_setting(&mut cx, KEY_HELD, "0:370:399");
+        {
+            let held = handle(&ctx);
+            let mut inner = lock(&held.inner);
+            inner.held = Held::from([(EVERY_REGION, (370, 399))]);
+            inner.asked = Some(need(369, &[EVERY_REGION]));
+        }
+        let shown = BTreeSet::from([10_000_002, 10_000_032]);
+        split_every(&mut cx, &ctx, &shown).expect("split");
+        assert_eq!(
+            saved(&cx, KEY_HELD).as_deref(),
+            Some("10000002:370:399,10000032:370:399")
+        );
+        forget_region(&mut cx, &ctx, 10_000_032).expect("forgotten");
+
+        // The answer still out is for The Forge alone.
+        let held = handle(&ctx);
+        apply(
+            &mut cx,
+            &ctx,
+            &held,
+            Answer {
+                day: 369,
+                outcome: Outcome::Rows(Vec::new()),
+            },
+        );
+        assert_eq!(saved(&cx, KEY_HELD).as_deref(), Some("10000002:369:399"));
+        assert_eq!(held_days(&cx, 10_000_032), None);
+    }
+
+    /// Runs one plan and answers each request with `rows` rows for The Forge on that day.
+    fn answer_all(cx: &mut Shared, ctx: &Context, rows: impl Fn(i64) -> u32) -> Vec<i64> {
+        let held = handle(ctx);
+        let mut asked = Vec::new();
+        let made = plan(cx, &held).expect("a plan");
+        begin(&mut lock(&held.inner), made, (cx.clock)());
+        loop {
+            let next = lock(&held.inner).remaining.pop_front();
+            let Some(next) = next else {
+                return asked;
+            };
+            let day = next.day;
+            asked.push(day);
+            lock(&held.inner).asked = Some(next);
+            let rows = (0..rows(day))
+                .map(|index| EverefRow {
+                    type_id: 34 + index,
+                    region: 10_000_002,
+                    day: price_day(day),
+                })
+                .collect();
+            apply(
+                cx,
+                ctx,
+                &held,
+                Answer {
+                    day,
+                    outcome: Outcome::Rows(rows),
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn a_newest_file_still_filling_up_is_asked_again() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(LATE));
+        let ctx = Context::default();
+        let mut cx = shared(&dir, ctx.clone(), &clock);
+        add_hub(&mut cx.store, "Forge", JITA, JITA);
+        save_setting(&mut cx, "market_data.keep_regions", "10000002=7");
+        save_setting(&mut cx, "market_data.keep_days", "30");
+
+        // A first download, not knowing yet how many rows are usual.
+        let asked = answer_all(&mut cx, &ctx, |day| if day == 399 { 3 } else { 10 });
+        assert_eq!(asked, [399, 398, 397, 396, 395, 394, 393]);
+        assert_eq!(saved(&cx, KEY_HELD).as_deref(), Some("10000002:393:398"));
+        assert_eq!(
+            saved(&cx, "market_data.rows_by_region").as_deref(),
+            Some("10000002=10")
+        );
+
+        // Still empty an hour later, then a quiet but complete day.
+        assert_eq!(answer_all(&mut cx, &ctx, |_| 0), [399]);
+        assert_eq!(saved(&cx, KEY_HELD).as_deref(), Some("10000002:393:398"));
+        assert_eq!(answer_all(&mut cx, &ctx, |_| 6), [399]);
+        assert_eq!(saved(&cx, KEY_HELD).as_deref(), Some("10000002:393:399"));
+        assert_eq!(answer_all(&mut cx, &ctx, |_| 6), [0_i64; 0]);
+    }
+
+    #[test]
+    fn an_earlier_installs_empty_newest_day_is_fetched_again() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(LATE));
+        let ctx = Context::default();
+        let mut cx = shared(&dir, ctx.clone(), &clock);
+        add_hub(&mut cx.store, "Forge", JITA, JITA);
+        for day in 35..399 {
+            let rows: Vec<_> = (34..38).map(|id| (id, price_day(day))).collect();
+            cx.store.add_day_history(10_000_002, &rows).expect("rows");
+        }
+        save_setting(&mut cx, KEY_HAVE_FROM, "35");
+        save_setting(&mut cx, KEY_HAVE_TO, "399");
+        save_setting(&mut cx, KEY_HAVE_REGIONS, "10000002");
+        assert_eq!(answer_all(&mut cx, &ctx, |_| 4), [399]);
+        assert_eq!(saved(&cx, KEY_HELD).as_deref(), Some("10000002:35:399"));
+    }
+
+    #[test]
+    fn a_period_put_back_stops_the_days_from_leaving() {
+        let ctx = Context::default();
+        let held = handle(&ctx);
+        let (year, month) = (wanted(&[(10_000_002, 365)]), wanted(&[(10_000_002, 30)]));
+        lock(&held.inner).pruned = Some((400, year.clone()));
+        start_prune(&held, &year, 400);
+        assert!(lock(&held.inner).pruning.is_none(), "done today");
+        start_prune(&held, &month, 400);
+        // The player takes it back while the days are still leaving.
+        start_prune(&held, &year, 400);
+        let inner = lock(&held.inner);
+        let going = inner.pruning.as_ref().expect("a new pass");
+        assert_eq!(going.wanted, year);
+    }
+
+    #[test]
+    fn a_thin_first_day_is_seen_after_a_stop() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(LATE));
+        let ctx = Context::default();
+        let mut cx = shared(&dir, ctx.clone(), &clock);
+        add_hub(&mut cx.store, "Forge", JITA, JITA);
+        save_setting(&mut cx, "market_data.keep_regions", "10000002=7");
+        save_setting(&mut cx, "market_data.keep_days", "30");
+        // The app closed after the newest day alone was saved, with 3 rows.
+        save_setting(&mut cx, KEY_HELD, "10000002:399:399");
+        save_setting(&mut cx, "market_data.rows_by_region", "10000002=3");
+        answer_all(&mut cx, &ctx, |_| 10);
+        assert_eq!(saved(&cx, KEY_HELD).as_deref(), Some("10000002:393:398"));
+    }
+
+    #[test]
+    fn a_region_counts_its_rows_on_its_own_newest_day() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(LATE));
+        let ctx = Context::default();
+        let mut cx = shared(&dir, ctx.clone(), &clock);
+        add_hub(&mut cx.store, "Forge and Domain", JITA, AMARR);
+        for day in 390..400 {
+            let forge = if day == 399 { 1 } else { 10 };
+            let rows: Vec<_> = (34..34 + forge).map(|id| (id, price_day(day))).collect();
+            cx.store.add_day_history(10_000_002, &rows).expect("rows");
+            let rows: Vec<_> = (34..36).map(|id| (id, price_day(day))).collect();
+            cx.store.add_day_history(10_000_043, &rows).expect("rows");
+        }
+        save_setting(&mut cx, KEY_HAVE_FROM, "390");
+        save_setting(&mut cx, KEY_HAVE_TO, "399");
+        save_setting(&mut cx, KEY_HAVE_REGIONS, "10000002,10000043");
+        plan(&mut cx, &handle(&ctx)).expect("a plan");
+        assert_eq!(
+            saved(&cx, KEY_HELD).as_deref(),
+            Some("10000002:390:398,10000043:390:399")
+        );
+        assert_eq!(
+            saved(&cx, "market_data.rows_by_region").as_deref(),
+            Some("10000002=10,10000043=2")
+        );
     }
 }
