@@ -1,493 +1,479 @@
-//! The `Add character` dialog: the EVE permissions the login asks for, in four groups. A new
-//! dialog ticks what the app uses now and the features that are coming, leaves the corporation and
-//! in-game action scopes unticked, and returns the ticked scopes when the player presses CCP's
-//! login image.
+//! The Permissions window: every EVE permission the app knows, one tick row each in four cards.
+//! The ticks are read once when the window opens; the window only changes its own copy until Save.
 
-use egui::{Checkbox, Context, Sense, Ui, Window, vec2};
+use std::cell::Cell;
+use std::collections::BTreeSet;
 
-use crate::images::{self, Picture};
+use egui::{
+    Align, Align2, Context, CornerRadius, Id, Key, Layout, Modifiers, Rect, Response, Sense, Shape,
+    Stroke, StrokeKind, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
+};
+use mop_esi::permissions::{GROUPS, Group, Permission};
 
-/// One permission: what it is called, the scope EVE is asked for, and the plain line under it.
-pub(super) struct Permission {
-    pub(super) label: &'static str,
-    pub(super) scope: &'static str,
-    pub(super) line: &'static str,
-}
+use crate::kit::cards::{self, dialog_form_card};
+use crate::kit::{ButtonKind, add_button, add_enabled_button};
+use crate::permissions::defaults;
+use crate::theme::{Style, height, space, text};
 
-/// A group of permissions with the title above them and, sometimes, a line about what it needs.
-pub(super) struct Group {
-    pub(super) title: &'static str,
-    pub(super) note: Option<&'static str>,
-    pub(super) items: &'static [Permission],
-}
+/// The narrowest body that still fits the four cards in one row.
+const NARROW_BODY: f32 = 760.0;
 
-/// What a ticked group means for the dialog's first frame.
-const DEFAULT_TICKED: [bool; 4] = [true, true, false, false];
+/// The side of a permission's tick box, in points.
+const TICK_SIZE: f32 = 14.0;
 
-/// The one group the app cannot work without, so the player cannot untick it.
-const NEEDED_TITLE: &str = "Used now";
-const NEEDED: &str = "The app needs this to work.";
+/// The space above the first and under the last tick row of a card, in points.
+const CARD_PAD: f32 = 4.0;
 
-pub(super) const GROUPS: [Group; 4] = [
-    Group {
-        title: NEEDED_TITLE,
-        note: None,
-        items: &[
-            Permission {
-                label: "assets",
-                scope: "esi-assets.read_assets.v1",
-                line: "Items.",
-            },
-            Permission {
-                label: "structure names",
-                scope: "esi-universe.read_structures.v1",
-                line: "Structure names.",
-            },
-            Permission {
-                label: "character orders",
-                scope: "esi-markets.read_character_orders.v1",
-                line: "Market orders.",
-            },
-            Permission {
-                label: "character jobs",
-                scope: "esi-industry.read_character_jobs.v1",
-                line: "Industry jobs.",
-            },
-            Permission {
-                label: "wallet",
-                scope: "esi-wallet.read_character_wallet.v1",
-                line: "Wallet.",
-            },
-            Permission {
-                label: "skills",
-                scope: "esi-skills.read_skills.v1",
-                line: "Skills.",
-            },
-            Permission {
-                label: "blueprints",
-                scope: "esi-characters.read_blueprints.v1",
-                line: "Blueprints.",
-            },
-            Permission {
-                label: "standings",
-                scope: "esi-characters.read_standings.v1",
-                line: "Standings.",
-            },
-        ],
-    },
-    Group {
-        title: "Coming features",
-        note: None,
-        items: &[
-            Permission {
-                label: "structure markets",
-                scope: "esi-markets.structure_markets.v1",
-                line: "Structure markets.",
-            },
-            Permission {
-                label: "structure search",
-                scope: "esi-search.search_structures.v1",
-                line: "Structure search.",
-            },
-            Permission {
-                label: "contracts",
-                scope: "esi-contracts.read_character_contracts.v1",
-                line: "Contracts.",
-            },
-            Permission {
-                label: "mining ledger",
-                scope: "esi-industry.read_character_mining.v1",
-                line: "Mining ledger.",
-            },
-            Permission {
-                label: "loyalty",
-                scope: "esi-characters.read_loyalty.v1",
-                line: "Loyalty points.",
-            },
-            Permission {
-                label: "planets",
-                scope: "esi-planets.manage_planets.v1",
-                line: "Planetary colonies.",
-            },
-            Permission {
-                label: "location",
-                scope: "esi-location.read_location.v1",
-                line: "Location.",
-            },
-            Permission {
-                label: "implants",
-                scope: "esi-clones.read_implants.v1",
-                line: "Implants.",
-            },
-            Permission {
-                label: "clones",
-                scope: "esi-clones.read_clones.v1",
-                line: "Clones.",
-            },
-            Permission {
-                label: "skill queue",
-                scope: "esi-skills.read_skillqueue.v1",
-                line: "Skill queue.",
-            },
-            Permission {
-                label: "fittings",
-                scope: "esi-fittings.read_fittings.v1",
-                line: "Fittings.",
-            },
-            Permission {
-                label: "R&D agents",
-                scope: "esi-characters.read_agents_research.v1",
-                line: "R&D agents.",
-            },
-        ],
-    },
-    Group {
-        title: "Corporation",
-        note: Some("Needs director-like roles in the corporation."),
-        items: &[
-            Permission {
-                label: "roles",
-                scope: "esi-characters.read_corporation_roles.v1",
-                line: "Roles.",
-            },
-            Permission {
-                label: "assets",
-                scope: "esi-assets.read_corporation_assets.v1",
-                line: "Items.",
-            },
-            Permission {
-                label: "blueprints",
-                scope: "esi-corporations.read_blueprints.v1",
-                line: "Blueprints.",
-            },
-            Permission {
-                label: "jobs",
-                scope: "esi-industry.read_corporation_jobs.v1",
-                line: "Jobs.",
-            },
-            Permission {
-                label: "orders",
-                scope: "esi-markets.read_corporation_orders.v1",
-                line: "Orders.",
-            },
-            Permission {
-                label: "contracts",
-                scope: "esi-contracts.read_corporation_contracts.v1",
-                line: "Contracts.",
-            },
-            Permission {
-                label: "wallets",
-                scope: "esi-wallet.read_corporation_wallets.v1",
-                line: "Wallets.",
-            },
-            Permission {
-                label: "divisions",
-                scope: "esi-corporations.read_divisions.v1",
-                line: "Division names.",
-            },
-            Permission {
-                label: "structures",
-                scope: "esi-corporations.read_structures.v1",
-                line: "Structures.",
-            },
-            Permission {
-                label: "mining",
-                scope: "esi-industry.read_corporation_mining.v1",
-                line: "Mining.",
-            },
-        ],
-    },
-    Group {
-        title: "Actions in game client",
-        note: None,
-        items: &[
-            Permission {
-                label: "open windows",
-                scope: "esi-ui.open_window.v1",
-                line: "Opens item windows.",
-            },
-            Permission {
-                label: "set waypoints",
-                scope: "esi-ui.write_waypoint.v1",
-                line: "Sets waypoints.",
-            },
-        ],
-    },
-];
+/// What the Save button says on hover while no permission is ticked.
+const TICK_ONE: &str = "Tick at least one.";
 
-/// The dialog's state: one tick per permission, in group order.
+/// The window's state: one tick per permission scope, in no particular order.
 #[derive(Debug)]
 pub(super) struct Dialog {
-    ticked: Vec<Vec<bool>>,
+    ticked: BTreeSet<&'static str>,
 }
 
 impl Dialog {
-    /// A dialog with the app's own groups ticked and the optional ones clear.
-    pub(super) fn new() -> Self {
-        let ticked = GROUPS
-            .iter()
-            .zip(DEFAULT_TICKED)
-            .map(|(group, on)| vec![on; group.items.len()])
-            .collect();
+    /// A window that starts with `ticked`, as read from the store when it opens.
+    pub(super) fn new(ticked: BTreeSet<&'static str>) -> Self {
         Self { ticked }
     }
 
-    /// The ticked scopes, in group order.
-    pub(super) fn scopes(&self) -> Vec<&'static str> {
-        let mut scopes = Vec::new();
-        for (group, ticked) in GROUPS.iter().zip(&self.ticked) {
-            for (item, on) in group.items.iter().zip(ticked) {
-                if *on {
-                    scopes.push(item.scope);
-                }
-            }
-        }
-        scopes
+    /// Ticks the defaults again, without saving anything.
+    fn reset(&mut self) {
+        self.ticked = defaults();
     }
 }
 
-/// What the player did with the dialog.
+/// What the player did with the window.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Outcome {
     None,
-    Cancel,
-    Login(Vec<&'static str>),
+    Close,
+    Save(BTreeSet<&'static str>),
 }
 
-/// Draws the dialog and says what the player pressed. The login image is the last control, so the
-/// groups scroll above it while it stays in reach.
-pub(super) fn show(ctx: &Context, dialog: &mut Dialog) -> Outcome {
-    let mut open = true;
-    let mut outcome = Outcome::None;
-    Window::new("Add character")
-        .collapsible(false)
-        .fixed_size(vec2(340.0, 640.0))
-        .open(&mut open)
-        .show(ctx, |ui| {
-            ui.set_min_width(320.0);
-            egui::ScrollArea::vertical()
-                .max_height(560.0)
-                .show(ui, |ui| {
-                    for (group, ticked) in GROUPS.iter().zip(dialog.ticked.iter_mut()) {
-                        group_header(ui, group, ticked);
-                        if let Some(note) = group.note {
-                            ui.label(note);
-                        }
-                        ui.indent(group.title, |ui| {
-                            for (item, on) in group.items.iter().zip(ticked.iter_mut()) {
-                                row(ui, item, on, group.title == NEEDED_TITLE);
-                            }
-                        });
-                        ui.add_space(4.0);
-                    }
+/// Draws the window and says what the player pressed.
+pub(super) fn show(ctx: &Context, style: &Style, dialog: &mut Dialog) -> Outcome {
+    if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+        return Outcome::Close;
+    }
+    let mut reset = false;
+    let mut cancel = false;
+    let mut save = false;
+    let any_ticked = Cell::new(!dialog.ticked.is_empty());
+    let close = cards::dialog(
+        ctx,
+        style,
+        Id::new("permissions"),
+        "Permissions",
+        |ui| {
+            draw_cards(ui, style, dialog);
+            any_ticked.set(!dialog.ticked.is_empty());
+        },
+        |ui| {
+            if add_button(ui, style, "Reset", ButtonKind::Plain).clicked() {
+                reset = true;
+            }
+        },
+        |ui| {
+            let enabled = any_ticked.get();
+            let response = add_enabled_button(ui, style, enabled, "Save", ButtonKind::Primary);
+            let response = if enabled {
+                response
+            } else {
+                response.on_disabled_hover_text(TICK_ONE)
+            };
+            if response.clicked() {
+                save = true;
+            }
+            if add_button(ui, style, "Cancel", ButtonKind::Plain).clicked() {
+                cancel = true;
+            }
+        },
+    );
+    if close || cancel {
+        return Outcome::Close;
+    }
+    if save {
+        return Outcome::Save(dialog.ticked.clone());
+    }
+    if reset {
+        dialog.reset();
+    }
+    Outcome::None
+}
+
+/// Draws the four permission cards: four equal columns, or two rows of two when the body is
+/// narrower than [`NARROW_BODY`].
+fn draw_cards(ui: &mut Ui, style: &Style, dialog: &mut Dialog) {
+    let gap = space::M;
+    let narrow = ui.available_width() < NARROW_BODY;
+    let across = if narrow { 2 } else { 4 };
+    let columns: f32 = if narrow { 2.0 } else { 4.0 };
+    ui.spacing_mut().item_spacing = vec2(gap, gap);
+    let width = (ui.available_width() - gap * (columns - 1.0)) / columns;
+    for row in GROUPS.chunks(across) {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for group in row {
+                ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                    card(ui, style, group, dialog);
                 });
-            let picture = images::show_at(
-                ui,
-                Picture::Login {
-                    dark: ui.visuals().dark_mode,
-                },
-                vec2(270.0, 45.0),
-                Sense::click(),
-            );
-            if picture.clicked() {
-                outcome = Outcome::Login(dialog.scopes());
             }
         });
-    if !open {
-        return Outcome::Cancel;
-    }
-    outcome
-}
-
-/// The group's one checkbox and its title: indeterminate when some of its rows are ticked, and a
-/// click ticks every row, or clears them all when every row was ticked.
-fn group_header(ui: &mut Ui, group: &Group, ticked: &mut [bool]) {
-    let needed = group.title == NEEDED_TITLE;
-    let count = ticked.iter().filter(|on| **on).count();
-    let all = count == ticked.len();
-    let mut value = all;
-    let response = ui.add_enabled(
-        !needed,
-        Checkbox::new(&mut value, group.title).indeterminate(count > 0 && !all),
-    );
-    if needed {
-        response.on_disabled_hover_text(NEEDED);
-    } else if response.clicked() {
-        for on in ticked.iter_mut() {
-            *on = !all;
-        }
     }
 }
 
-/// One permission: its checkbox, then its plain line.
-fn row(ui: &mut Ui, item: &Permission, ticked: &mut bool, needed: bool) {
-    ui.horizontal(|ui| {
-        let response = ui.add_enabled(!needed, Checkbox::new(ticked, item.label));
-        if needed {
-            response.on_disabled_hover_text(NEEDED);
+/// One group of permissions: its card title, then its tick rows with four points above and below.
+fn card(ui: &mut Ui, style: &Style, group: &Group, dialog: &mut Dialog) {
+    dialog_form_card(ui, style, group.title, |rows| {
+        let ui = rows.ui();
+        ui.add_space(CARD_PAD);
+        for item in group.items {
+            let accessible = accessible_name(group, item);
+            let ticked = dialog.ticked.contains(item.scope);
+            if tick_row(ui, style, item.label, &accessible, ticked).clicked() {
+                if ticked {
+                    dialog.ticked.remove(item.scope);
+                } else {
+                    dialog.ticked.insert(item.scope);
+                }
+            }
         }
-        ui.label(item.line);
+        ui.add_space(CARD_PAD);
     });
+}
+
+/// The Corporation group's copies of a scope that is also offered elsewhere, such as
+/// `Corporation: Assets`; every other tick's accessible name is its own label.
+fn accessible_name(group: &Group, item: &Permission) -> String {
+    if group.title != "Corporation" {
+        return item.label.to_owned();
+    }
+    let repeated = GROUPS
+        .iter()
+        .filter(|other| other.title != group.title)
+        .flat_map(|other| other.items.iter())
+        .any(|other| other.label == item.label);
+    if repeated {
+        format!("{}: {}", group.title, item.label)
+    } else {
+        item.label.to_owned()
+    }
+}
+
+/// One permission: a 28 point tick row with a 14 point box on the left and its label beside it.
+fn tick_row(ui: &mut Ui, style: &Style, label: &str, accessible: &str, ticked: bool) -> Response {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height::CONTROL), Sense::click());
+    let box_rect = Rect::from_center_size(
+        pos2(rect.left() + space::L + TICK_SIZE / 2.0, rect.center().y),
+        Vec2::splat(TICK_SIZE),
+    );
+    let outline = if ticked || response.hovered() {
+        style.accent
+    } else {
+        style.tick
+    };
+    ui.painter().rect(
+        box_rect,
+        CornerRadius::same(style.icon_radius),
+        style.panel,
+        Stroke::new(1.0, outline),
+        StrokeKind::Inside,
+    );
+    if ticked {
+        let check = vec![
+            pos2(box_rect.left() + 3.0, box_rect.center().y),
+            pos2(box_rect.center().x - 0.5, box_rect.bottom() - 3.5),
+            pos2(box_rect.right() - 2.5, box_rect.top() + 3.5),
+        ];
+        ui.painter()
+            .add(Shape::line(check, Stroke::new(1.5, style.accent)));
+    }
+    ui.painter().text(
+        pos2(box_rect.right() + space::XS, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        text::BODY.font(),
+        style.text,
+    );
+    response.widget_info(|| {
+        WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), ticked, accessible)
+    });
+    response
 }
 
 #[cfg(test)]
 mod tests {
-    use egui::vec2;
+    use egui::accesskit::{Role, Toggled};
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     use super::*;
+    use crate::permissions::{defaults, in_order};
 
-    /// Every scope the dialog can ask for, in group order.
-    fn all_scopes() -> Vec<&'static str> {
+    /// The 22 non-default scopes, in group order, as a set.
+    fn other_scopes() -> BTreeSet<&'static str> {
+        let defaults = defaults();
         GROUPS
             .iter()
-            .flat_map(|group| group.items.iter().map(|item| item.scope))
-            .collect()
-    }
-
-    /// The 20 scopes a new dialog ticks, in group order.
-    fn default_scopes() -> Vec<&'static str> {
-        GROUPS
-            .iter()
-            .zip(DEFAULT_TICKED)
-            .filter(|(_, on)| *on)
-            .flat_map(|(group, _)| group.items.iter().map(|item| item.scope))
+            .flat_map(|group| group.items.iter())
+            .map(|item| item.scope)
+            .filter(|scope| !defaults.contains(scope))
             .collect()
     }
 
     struct Screen {
         dialog: Dialog,
         outcome: Option<Outcome>,
+        ready: bool,
     }
 
-    fn screen() -> Harness<'static, Screen> {
-        Harness::builder()
-            .with_size(vec2(360.0, 800.0))
-            .build_ui_state(
-                |ui, screen: &mut Screen| {
-                    let outcome = show(ui.ctx(), &mut screen.dialog);
-                    if outcome != Outcome::None {
-                        screen.outcome = Some(outcome);
-                    }
-                },
-                Screen {
-                    dialog: Dialog::new(),
-                    outcome: None,
-                },
-            )
+    fn screen(ticked: BTreeSet<&'static str>, size: Vec2) -> Harness<'static, Screen> {
+        let style = Style::eve_dense();
+        Harness::builder().with_size(size).build_ui_state(
+            move |ui, screen: &mut Screen| {
+                style.apply(ui.ctx());
+                if !screen.ready {
+                    screen.ready = true;
+                    return;
+                }
+                let outcome = show(ui.ctx(), &style, &mut screen.dialog);
+                if outcome != Outcome::None {
+                    screen.outcome = Some(outcome);
+                }
+            },
+            Screen {
+                dialog: Dialog::new(ticked),
+                outcome: None,
+                ready: false,
+            },
+        )
+    }
+
+    fn wide(ticked: BTreeSet<&'static str>) -> Harness<'static, Screen> {
+        screen(ticked, vec2(1280.0, 720.0))
+    }
+
+    fn accessible_names() -> Vec<String> {
+        GROUPS
+            .iter()
+            .flat_map(|group| {
+                group
+                    .items
+                    .iter()
+                    .map(move |item| accessible_name(group, item))
+            })
+            .collect()
+    }
+
+    fn toggled(harness: &Harness<'static, Screen>, label: &str) -> Option<Toggled> {
+        harness.get_by_label(label).accesskit_node().toggled()
     }
 
     #[test]
-    fn the_groups_hold_the_32_scopes_in_order_once_each() {
-        let lengths: Vec<usize> = GROUPS.iter().map(|group| group.items.len()).collect();
-        assert_eq!(lengths, vec![8, 12, 10, 2]);
-        let titles: Vec<&str> = GROUPS.iter().map(|group| group.title).collect();
+    fn the_window_shows_every_scope_once_and_names_repeats_by_group() {
+        let mut harness = wide(defaults());
+        harness.run_steps(2);
+        for title in ["Used now", "Not used yet", "Corporation", "In-game actions"] {
+            assert!(harness.query_by_label(title).is_some(), "{title}");
+        }
         assert_eq!(
-            titles,
-            vec![
-                "Used now",
-                "Coming features",
-                "Corporation",
-                "Actions in game client"
-            ]
+            harness.get_all_by_role(Role::CheckBox).count(),
+            GROUPS.iter().map(|group| group.items.len()).sum::<usize>()
         );
-        let note = GROUPS.iter().find_map(|group| group.note);
-        assert_eq!(note, Some("Needs director-like roles in the corporation."));
-
-        let scopes = all_scopes();
-        assert_eq!(
-            scopes,
-            vec![
-                "esi-assets.read_assets.v1",
-                "esi-universe.read_structures.v1",
-                "esi-markets.read_character_orders.v1",
-                "esi-industry.read_character_jobs.v1",
-                "esi-wallet.read_character_wallet.v1",
-                "esi-skills.read_skills.v1",
-                "esi-characters.read_blueprints.v1",
-                "esi-characters.read_standings.v1",
-                "esi-markets.structure_markets.v1",
-                "esi-search.search_structures.v1",
-                "esi-contracts.read_character_contracts.v1",
-                "esi-industry.read_character_mining.v1",
-                "esi-characters.read_loyalty.v1",
-                "esi-planets.manage_planets.v1",
-                "esi-location.read_location.v1",
-                "esi-clones.read_implants.v1",
-                "esi-clones.read_clones.v1",
-                "esi-skills.read_skillqueue.v1",
-                "esi-fittings.read_fittings.v1",
-                "esi-characters.read_agents_research.v1",
-                "esi-characters.read_corporation_roles.v1",
-                "esi-assets.read_corporation_assets.v1",
-                "esi-corporations.read_blueprints.v1",
-                "esi-industry.read_corporation_jobs.v1",
-                "esi-markets.read_corporation_orders.v1",
-                "esi-contracts.read_corporation_contracts.v1",
-                "esi-wallet.read_corporation_wallets.v1",
-                "esi-corporations.read_divisions.v1",
-                "esi-corporations.read_structures.v1",
-                "esi-industry.read_corporation_mining.v1",
-                "esi-ui.open_window.v1",
-                "esi-ui.write_waypoint.v1",
-            ]
-        );
-        let unique: std::collections::BTreeSet<&str> = scopes.iter().copied().collect();
+        for name in [
+            "Corporation: Assets",
+            "Corporation: Blueprints",
+            "Corporation: Jobs",
+            "Corporation: Contracts",
+        ] {
+            assert!(harness.query_by_label(name).is_some(), "{name}");
+        }
+        assert!(harness.query_by_label("Assets").is_some());
+        assert!(harness.query_by_label("Corporation: Wallets").is_none());
+        let names = accessible_names();
+        assert_eq!(names.len(), 32);
+        let unique: BTreeSet<&str> = names.iter().map(String::as_str).collect();
         assert_eq!(unique.len(), 32);
-    }
-
-    #[test]
-    fn a_new_dialog_ticks_the_live_groups_and_the_headers_toggle_their_rows() {
-        let dialog = Dialog::new();
-        assert_eq!(dialog.scopes(), default_scopes());
-        assert_eq!(dialog.scopes().len(), 20);
-
-        let mut harness = screen();
-        harness.run_steps(2);
-        harness.get_by_label("Corporation").click();
-        harness.run_steps(2);
-        let expected: Vec<&str> = all_scopes().into_iter().take(30).collect();
-        assert_eq!(harness.state().dialog.scopes(), expected);
-
-        // The app's own group cannot be cleared: neither its header nor its rows react.
-        harness.get_by_label("Used now").click();
-        harness.run_steps(2);
-        assert_eq!(harness.state().dialog.scopes().len(), 30);
-        harness
-            .get_all_by_label("assets")
-            .next()
-            .expect("the first assets row")
-            .click();
-        harness.run_steps(2);
-        assert_eq!(harness.state().dialog.scopes().len(), 30);
-    }
-
-    #[test]
-    fn every_permission_says_what_it_is_and_what_it_does() {
         for group in &GROUPS {
             for item in group.items {
-                assert!(!item.label.is_empty(), "{} has no label", item.scope);
-                assert!(!item.line.is_empty(), "{} has no line", item.scope);
+                let name = accessible_name(group, item);
+                let expected = if defaults().contains(item.scope) {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                };
+                assert_eq!(toggled(&harness, &name), Some(expected), "{name}");
             }
         }
-        let assets = GROUPS
-            .iter()
-            .flat_map(|group| group.items)
-            .find(|item| item.label == "assets")
-            .expect("the assets row");
-        assert_eq!(assets.line, "Items.");
     }
 
     #[test]
-    fn the_login_image_returns_the_default_scopes_in_group_order() {
-        let mut harness = screen();
+    fn every_tick_can_be_changed_with_no_locked_group() {
+        let mut harness = wide(BTreeSet::new());
         harness.run_steps(2);
-        harness.get_by_label("LOG IN with EVE Online").click();
+        for group in &GROUPS {
+            for item in group.items {
+                let name = accessible_name(group, item);
+                harness.get_by_label(&name).click();
+                harness.run_steps(1);
+                assert!(harness.state().dialog.ticked.contains(item.scope), "{name}");
+            }
+        }
+        assert_eq!(harness.state().dialog.ticked.len(), 32);
+        for group in &GROUPS {
+            for item in group.items {
+                let name = accessible_name(group, item);
+                harness.get_by_label(&name).click();
+                harness.run_steps(1);
+                assert!(
+                    !harness.state().dialog.ticked.contains(item.scope),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cards_are_four_equal_columns_on_a_wide_body_and_two_on_a_narrow_one() {
+        let mut wide_harness = wide(defaults());
+        wide_harness.run_steps(2);
+        let titles: Vec<Rect> = ["Used now", "Not used yet", "Corporation", "In-game actions"]
+            .iter()
+            .map(|title| wide_harness.get_by_label(title).rect())
+            .collect();
+        for pair in titles.windows(2) {
+            assert!((pair[0].top() - pair[1].top()).abs() < 0.5);
+            assert!(pair[0].left() < pair[1].left());
+        }
+        let rows: Vec<Rect> = ["Assets", "Waypoints", "Corporation: Assets", "Item windows"]
+            .iter()
+            .map(|name| wide_harness.get_by_label(name).rect())
+            .collect();
+        for row in &rows {
+            assert!((row.height() - height::CONTROL).abs() < 0.01);
+        }
+        for pair in rows.windows(2) {
+            assert!((pair[0].width() - pair[1].width()).abs() < 0.5);
+            // The row rects sit one point inside each card's border, so the cards are M apart.
+            assert!((pair[1].left() - pair[0].right() - (space::M + 2.0)).abs() < 0.5);
+        }
+        let second = wide_harness.get_by_label("Roles").rect();
+        let first = wide_harness.get_by_label("Assets").rect();
+        assert!((second.top() - first.top()).abs() < 0.5);
+
+        // Rows are 28 high with no gap between them.
+        let assets = wide_harness.get_by_label("Assets").rect();
+        let structure = wide_harness.get_by_label("Structure names").rect();
+        assert!((structure.top() - assets.bottom()).abs() < 0.5);
+
+        let mut narrow = screen(defaults(), vec2(700.0, 720.0));
+        narrow.run_steps(2);
+        let used = narrow.get_by_label("Used now").rect();
+        let not_yet = narrow.get_by_label("Not used yet").rect();
+        let corporation = narrow.get_by_label("Corporation").rect();
+        let actions = narrow.get_by_label("In-game actions").rect();
+        assert!((used.top() - not_yet.top()).abs() < 0.5);
+        assert!(used.left() < not_yet.left());
+        assert!(corporation.top() > used.bottom());
+        assert!((corporation.left() - used.left()).abs() < 0.5);
+        assert!((actions.top() - corporation.top()).abs() < 0.5);
+        assert!((actions.left() - not_yet.left()).abs() < 0.5);
+        let a = narrow.get_by_label("Assets").rect();
+        let b = narrow.get_by_label("Waypoints").rect();
+        assert!((a.width() - b.width()).abs() < 0.5);
+        assert!((b.left() - a.right() - (space::M + 2.0)).abs() < 0.5);
+    }
+
+    #[test]
+    fn save_is_off_with_nothing_ticked_and_on_with_one() {
+        let mut harness = wide(BTreeSet::new());
+        harness.run_steps(2);
+        let save = harness.get_by_label("Save").accesskit_node().is_disabled();
+        assert!(save);
+        harness.get_by_label("Save").hover();
+        harness.run_steps(4);
+        assert!(harness.query_by_label(TICK_ONE).is_some());
+
+        harness.get_by_label("Assets").click();
+        harness.run_steps(2);
+        assert!(!harness.get_by_label("Save").accesskit_node().is_disabled());
+        harness.get_by_label("Save").click();
+        harness.run_steps(2);
+        let expected: BTreeSet<&str> = ["esi-assets.read_assets.v1"].into_iter().collect();
+        assert_eq!(harness.state().outcome, Some(Outcome::Save(expected)));
+    }
+
+    #[test]
+    fn reset_ticks_the_defaults_without_saving_and_the_closers_save_nothing() {
+        let mut harness = wide(other_scopes());
+        harness.run_steps(2);
+        assert_eq!(toggled(&harness, "Waypoints"), Some(Toggled::True));
+        harness.get_by_label("Reset").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().dialog.ticked, defaults());
+        assert_eq!(toggled(&harness, "Assets"), Some(Toggled::True));
+        assert_eq!(toggled(&harness, "Waypoints"), Some(Toggled::False));
+        assert!(harness.state().outcome.is_none());
+
+        // Ticking something else, then closing with Cancel, leaves no Save outcome.
+        harness.get_by_label("Waypoints").click();
+        harness.run_steps(2);
+        harness.get_by_label("Cancel").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().outcome, Some(Outcome::Close));
+
+        let mut close = wide(other_scopes());
+        close.run_steps(2);
+        close.get_by_label("Reset").click();
+        close.run_steps(2);
+        close.get_by_label("Close").click();
+        close.run_steps(2);
+        assert_eq!(close.state().outcome, Some(Outcome::Close));
+
+        let mut escape = wide(other_scopes());
+        escape.run_steps(2);
+        escape.get_by_label("Reset").click();
+        escape.run_steps(2);
+        escape.key_press(Key::Escape);
+        escape.run_steps(2);
+        assert_eq!(escape.state().outcome, Some(Outcome::Close));
+    }
+
+    #[test]
+    fn reset_then_save_returns_the_default_scopes_and_save_keeps_group_order() {
+        let mut harness = wide(other_scopes());
+        harness.run_steps(2);
+        harness.get_by_label("Reset").click();
+        harness.run_steps(2);
+        harness.get_by_label("Save").click();
         harness.run_steps(2);
         assert_eq!(
-            harness.state().outcome.as_ref(),
-            Some(&Outcome::Login(default_scopes()))
+            harness.state().outcome,
+            Some(Outcome::Save(defaults().clone()))
+        );
+
+        let mut picked = wide(BTreeSet::new());
+        picked.run_steps(2);
+        for name in ["Item windows", "Wallet", "Assets"] {
+            picked.get_by_label(name).click();
+            picked.run_steps(1);
+        }
+        picked.get_by_label("Save").click();
+        picked.run_steps(2);
+        let Some(Outcome::Save(ticked)) = &picked.state().outcome else {
+            panic!("Save was not pressed");
+        };
+        assert_eq!(
+            in_order(ticked),
+            vec![
+                "esi-assets.read_assets.v1",
+                "esi-wallet.read_character_wallet.v1",
+                "esi-ui.open_window.v1",
+            ]
         );
     }
 }

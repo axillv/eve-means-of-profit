@@ -99,6 +99,8 @@ pub(super) struct Log {
     pub(super) removed: Vec<u64>,
     pub(super) opened: Vec<String>,
     pub(super) begun: usize,
+    /// The scopes each `begin_login_with` asked for, in order.
+    pub(super) scopes: Vec<Vec<String>>,
     pub(super) keychain: usize,
     /// How often the app let the keychain ask again.
     pub(super) asked_again: usize,
@@ -163,7 +165,15 @@ impl EveAccess for FakeEve {
     }
 
     fn begin_login(&mut self) -> Result<PendingLogin, String> {
-        self.write(|log| log.begun += 1);
+        self.begin_login_with(&[])
+    }
+
+    fn begin_login_with(&mut self, scopes: &[&str]) -> Result<PendingLogin, String> {
+        self.write(|log| {
+            log.begun += 1;
+            log.scopes
+                .push(scopes.iter().map(|scope| (*scope).to_owned()).collect());
+        });
         let url = self.begin.clone()?;
         let release = Arc::clone(&self.release);
         let cancels_alone = self.cancels_alone;

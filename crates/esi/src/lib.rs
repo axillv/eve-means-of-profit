@@ -13,6 +13,7 @@ pub mod layer;
 #[cfg(target_os = "macos")]
 mod mac_keychain;
 pub mod names;
+pub mod permissions;
 pub mod pkce;
 pub mod places;
 pub mod saved;
