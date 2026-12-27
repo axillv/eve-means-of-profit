@@ -232,10 +232,21 @@ fn a_hidden_window_still_puts_the_new_game_data_in_place() {
     // A hidden window draws no frame: only `logic` runs.
     let ctx = harness.ctx.clone();
     let mut frame = eframe::Frame::_new_kittest();
+    let hidden = egui::RawInput {
+        viewports: std::iter::once((
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                minimized: Some(true),
+                ..Default::default()
+            },
+        ))
+        .collect(),
+        ..Default::default()
+    };
     let started = Instant::now();
     loop {
         let app = harness.state_mut();
-        eframe::App::logic(app, &ctx, &mut frame);
+        drop(ctx.run_logic(&hidden, |ctx| eframe::App::logic(app, ctx, &mut frame)));
         let sde = app
             .shared_mut()
             .sde

@@ -1254,6 +1254,8 @@ pub struct App {
     /// Saves the readings of the downloads; the Setup panel reads the history through the shared store.
     recorder: Arc<history::Recorder>,
     events: Receiver<Event>,
+    /// Results read while the window was hidden, for the next shown frame.
+    held_events: Vec<Event>,
     events_tx: Sender<Event>,
     page: Page,
     what_to_build_page: WhatToBuildPage,
@@ -1430,6 +1432,7 @@ impl App {
             new_release: None,
             recorder,
             events,
+            held_events: Vec::new(),
             events_tx,
             page,
             page_saved: page,
@@ -1961,7 +1964,26 @@ impl App {
         }
     }
 
+    /// Puts a downloaded game data update in place while the window is hidden, because the worker
+    /// waits for it. Every other result is kept for the next shown frame, so a hidden window
+    /// starts no new work.
+    fn install_ready_update(&mut self) {
+        while let Ok(event) = self.events.try_recv() {
+            if let Event::Finished {
+                answer: Some(_), ..
+            } = event
+            {
+                self.apply(event);
+            } else {
+                self.held_events.push(event);
+            }
+        }
+    }
+
     fn drain_events(&mut self) {
+        for event in std::mem::take(&mut self.held_events) {
+            self.apply(event);
+        }
         while let Ok(event) = self.events.try_recv() {
             self.apply(event);
         }
@@ -2590,17 +2612,15 @@ impl App {
 }
 
 impl eframe::App for App {
-    /// Also runs while the window is minimised or covered, when no frame is drawn. A finished job
-    /// is always taken in, so the worker is not held up; the timers run only while the
-    /// keep-refreshing setting is on.
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        self.drain_events();
         if ctx.input(|input| input.viewport().visible()) != Some(false) {
             return;
         }
         self.remember_window_if_closing(ctx);
         if self.shared.refresh_while_open {
             self.background();
+        } else {
+            self.install_ready_update();
         }
     }
 
@@ -4398,6 +4418,32 @@ mod tests {
 
         assert_eq!(app.refresh_at, Some(NOW), "the refresh time is unchanged");
         assert!(!app.shared.market.running(), "no refresh starts");
+    }
+
+    #[test]
+    fn a_result_that_arrives_while_hidden_with_the_setting_off_waits_for_the_next_shown_frame() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (ctx, mut app) = loaded_app(&dir);
+        app.shared.refresh_while_open = false;
+        app.startup = Startup::Checking;
+        app.events_tx
+            .send(Event::Checked {
+                first_run: true,
+                result: Err(FetchError::Cancelled),
+            })
+            .expect("the app takes events");
+
+        drop(logic_output(&ctx, &mut app, hidden_viewport()));
+        assert!(
+            matches!(app.startup, Startup::Checking),
+            "a hidden window leaves the result alone"
+        );
+
+        app.drain_events();
+        assert!(
+            matches!(app.startup, Startup::Failed(_)),
+            "the next shown frame takes it in"
+        );
     }
 
     #[test]
