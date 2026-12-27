@@ -204,7 +204,7 @@ fn main_data(fetched: i64) -> CharacterData {
                     true,
                     Money::from_ten_thousandths(21_000_000),
                     (10, 10),
-                    NOW - 5,
+                    NOW + 260_000,
                 ),
                 corp,
             ],

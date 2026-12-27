@@ -41,6 +41,9 @@ pub struct PlanProducts {
     pub build: BTreeSet<TypeId>,
     pub modifiers: BTreeMap<TypeId, Modifier>,
     pub stock: BTreeMap<TypeId, u64>,
+    /// The units of each product that are already made or being made for this plan. A product is
+    /// never taken from `stock`, so this is all that comes off its quantity.
+    pub made: BTreeMap<TypeId, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +115,7 @@ pub fn plan(input: &PlanInput, recipes: &RecipeBook) -> Result<Plan, PlanError> 
             build: input.build.clone(),
             modifiers: input.modifiers.clone(),
             stock: input.stock.clone(),
+            made: BTreeMap::new(),
         },
         recipes,
     )
@@ -159,11 +163,12 @@ pub fn plan_products(input: &PlanProducts, recipes: &RecipeBook) -> Result<Plan,
     let mut buy = Vec::new();
     for (d, t) in order {
         let needed = demand.get(&t).copied().unwrap_or(0);
-        let owned = if products.contains(&t) {
-            0
+        let source = if products.contains(&t) {
+            &input.made
         } else {
-            input.stock.get(&t).copied().unwrap_or(0)
+            &input.stock
         };
+        let owned = source.get(&t).copied().unwrap_or(0);
         let from_stock = owned.min(needed);
         used_from_stock.insert(t, from_stock);
         if built.contains(&t) {
@@ -191,7 +196,12 @@ pub fn plan_products(input: &PlanProducts, recipes: &RecipeBook) -> Result<Plan,
         .stock
         .iter()
         .filter_map(|(t, owned)| {
-            let used = used_from_stock.get(t).copied().unwrap_or(0);
+            // A product's units come from `made`, never from the stock.
+            let used = if products.contains(t) {
+                0
+            } else {
+                used_from_stock.get(t).copied().unwrap_or(0)
+            };
             // Cannot saturate: used is this type's from_stock, min(owned, needed), so used <= owned.
             let left = owned.saturating_sub(used);
             (left > 0).then_some((*t, left))
@@ -542,6 +552,7 @@ mod tests {
             build: build.iter().copied().collect(),
             modifiers: modifiers.iter().copied().collect(),
             stock: stock.iter().copied().collect(),
+            made: BTreeMap::new(),
         }
     }
 
@@ -1166,5 +1177,33 @@ mod tests {
             ),
             Err(PlanError::Overflow)
         );
+    }
+
+    #[test]
+    fn units_already_made_come_off_a_product_and_its_materials() {
+        let one = Modifier::one();
+        let mut input = products_input(&[(2454, 9)], &[], &[(2454, one)], &[(2454, 50)]);
+        input.made = BTreeMap::from([(2454, 5)]);
+        let plan = plan_products(&input, &game_book()).expect("the plan");
+        let step = &plan.steps[0];
+        assert_eq!(
+            (step.needed, step.from_stock, step.to_build, step.runs),
+            (9, 5, 4, 4)
+        );
+        // 4 runs of Hobgoblin I at 509 Tritanium each.
+        let tritanium = plan.buy.iter().find(|line| line.type_id == 34).unwrap();
+        assert_eq!(tritanium.to_buy, 2_036);
+        // The 50 in the hangar are not the plan's to take.
+        assert_eq!(plan.unused_stock, [(2454, 50)]);
+    }
+
+    #[test]
+    fn a_product_made_in_full_needs_nothing_more() {
+        let one = Modifier::one();
+        let mut input = products_input(&[(2454, 9)], &[], &[(2454, one)], &[]);
+        input.made = BTreeMap::from([(2454, 12)]);
+        let plan = plan_products(&input, &game_book()).expect("the plan");
+        assert_eq!((plan.steps[0].from_stock, plan.steps[0].to_build), (9, 0));
+        assert!(plan.buy.iter().all(|line| line.to_buy == 0));
     }
 }

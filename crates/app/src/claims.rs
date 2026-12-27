@@ -1,13 +1,13 @@
 //! The live reservations and the running manufacturing and reaction jobs, shared by every page.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use mop_core::industry::{Recipe, RecipeBook};
+use mop_core::industry::{Recipe, RecipeBook, TypeId};
 use mop_core::plan::PlanProduct;
 use mop_core::reserve::{Claims, ReserveError, RunningJob};
-use mop_core::stock::{CharacterId, ResolvedAsset};
+use mop_core::stock::{CharacterId, LocationId, ResolvedAsset};
 use mop_esi::character_data::{CharacterData, Job, JobStatus};
-use mop_store::{PlanRecord, PlanStock, PlanSummary};
+use mop_store::{PlanRecord, PlanStock, PlanSummary, Store};
 
 use crate::Shared;
 use crate::build::state::push_error;
@@ -23,6 +23,8 @@ pub struct ClaimsState {
     pub running: Vec<RunningJob>,
     /// Job id to plan id.
     pub assignments: BTreeMap<i64, i64>,
+    /// The units of each plan's own products that its linked jobs make or have made, by plan id.
+    made: BTreeMap<i64, BTreeMap<TypeId, u64>>,
     stale: bool,
     key: Vec<[u64; 4]>,
     plan_reads: Vec<PlanRead>,
@@ -44,6 +46,7 @@ impl Default for ClaimsState {
             claims: Claims::default(),
             running: Vec::new(),
             assignments: BTreeMap::new(),
+            made: BTreeMap::new(),
             stale: true,
             key: Vec::new(),
             plan_reads: Vec::new(),
@@ -80,6 +83,16 @@ impl ClaimsState {
     /// The cached plan reads, in the order of the summaries they were read for.
     pub fn plan_reads(&self) -> &[PlanRead] {
         &self.plan_reads
+    }
+
+    /// The units of a plan's own products that its linked jobs make or have made.
+    pub fn made(&self, plan: i64) -> BTreeMap<TypeId, u64> {
+        self.made.get(&plan).cloned().unwrap_or_default()
+    }
+
+    /// Stores what the linked jobs make, by plan id.
+    pub fn set_made(&mut self, made: BTreeMap<i64, BTreeMap<TypeId, u64>>) {
+        self.made = made;
     }
 
     /// Stores a computed result. An error keeps the last good claims and reports the error once.
@@ -162,6 +175,163 @@ pub fn running_jobs(
     (running, messages)
 }
 
+/// A job linked to a plan, running or delivered, with the units it makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkedJob {
+    pub job_id: i64,
+    pub plan_id: i64,
+    pub product: TypeId,
+    pub units: u64,
+}
+
+/// The manufacturing and reaction jobs linked to a plan that make or have made something. EVE lists a
+/// delivered job for 90 days, so it stays off the plan while the plan is worked on.
+pub fn linked_jobs(
+    characters: &[&CharacterData],
+    assignments: &BTreeMap<i64, i64>,
+    recipes: &RecipeBook,
+) -> Vec<LinkedJob> {
+    let mut linked = Vec::new();
+    for job in characters
+        .iter()
+        .filter_map(|data| data.jobs.as_ref())
+        .flat_map(|jobs| &jobs.data)
+    {
+        let counts = PRODUCTION.contains(&job.activity_id)
+            && !matches!(job.status, JobStatus::Cancelled | JobStatus::Reverted);
+        let Some(&plan_id) = assignments.get(&job.job_id).filter(|_| counts) else {
+            continue;
+        };
+        let Some(product) = job.product_type_id else {
+            continue;
+        };
+        let units = recipes
+            .get(product)
+            .and_then(|recipe| u64::from(job.runs).checked_mul(recipe.output_per_run));
+        if let Some(units) = units {
+            linked.push(LinkedJob {
+                job_id: job.job_id,
+                plan_id,
+                product,
+                units,
+            });
+        }
+    }
+    linked
+}
+
+/// The units of each plan's own products that its linked jobs make or have made. A job the plan's
+/// stockpile had already counted when it set the quantities is left out: those quantities are what
+/// was short after that job, so taking it off again would count it twice.
+pub fn made_by_plan(
+    store: &mut Store,
+    linked: &[LinkedJob],
+) -> Result<BTreeMap<i64, BTreeMap<TypeId, u64>>, String> {
+    let mut made: BTreeMap<i64, BTreeMap<TypeId, u64>> = BTreeMap::new();
+    let plans: BTreeSet<i64> = linked.iter().map(|job| job.plan_id).collect();
+    for plan in plans {
+        let products = store
+            .plan_products(plan)
+            .map_err(|error| error.to_string())?;
+        let counted = counted_jobs(store, plan).map_err(|error| error.to_string())?;
+        for job in linked.iter().filter(|job| {
+            job.plan_id == plan
+                && !counted.contains(&job.job_id)
+                && products
+                    .iter()
+                    .any(|product| product.type_id == job.product)
+        }) {
+            let units = made
+                .entry(plan)
+                .or_default()
+                .entry(job.product)
+                .or_insert(0);
+            *units = units
+                .checked_add(job.units)
+                .ok_or("the linked jobs do not fit the supported range")?;
+        }
+    }
+    Ok(made)
+}
+
+/// The name the jobs a plan's stockpile had counted are saved under.
+fn counted_key(plan: i64) -> String {
+    format!("plan.{plan}.counted_jobs")
+}
+
+/// The jobs a plan's stockpile had already counted when it set the plan's quantities.
+pub fn counted_jobs(store: &Store, plan: i64) -> mop_store::Result<BTreeSet<i64>> {
+    let saved = store.setting(&counted_key(plan))?.unwrap_or_default();
+    Ok(saved.split(',').filter_map(|id| id.parse().ok()).collect())
+}
+
+/// Saves the jobs a stockpile counted when it set a plan's quantities, in place of the last ones.
+pub fn save_counted_jobs(
+    store: &mut Store,
+    plan: i64,
+    jobs: &BTreeSet<i64>,
+) -> mop_store::Result<()> {
+    if jobs.is_empty() {
+        return forget_counted_jobs(store, plan);
+    }
+    let text = jobs
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    store.set_setting(&counted_key(plan), &text)
+}
+
+/// Drops the saved jobs of a plan, as when it is deleted.
+pub fn forget_counted_jobs(store: &mut Store, plan: i64) -> mop_store::Result<()> {
+    store.clear_setting(&counted_key(plan))
+}
+
+/// The jobs a stockpile's shortfall already takes into account for a plan's `products`: the `running`
+/// ones it counted, and the delivered ones linked to the plan whose units were in a hangar it counts
+/// when that hangar was last read. `counts_hangar` says whether it counts one of a character's places.
+pub fn jobs_already_counted(
+    characters: &[&CharacterData],
+    assignments: &BTreeMap<i64, i64>,
+    plan: i64,
+    products: &BTreeSet<TypeId>,
+    running: &BTreeSet<i64>,
+    counts_hangar: &dyn Fn(&CharacterData, &Job) -> bool,
+) -> BTreeSet<i64> {
+    let mut counted = running.clone();
+    for data in characters {
+        let (Some(jobs), Some(assets)) = (&data.jobs, &data.assets) else {
+            continue;
+        };
+        // EVE hands out a copy of the hangar that can be older than the moment it was fetched.
+        let read_at = assets.last_modified.unwrap_or(assets.fetched_at);
+        counted.extend(
+            jobs.data
+                .iter()
+                .filter(|job| {
+                    job.status == JobStatus::Delivered
+                        && PRODUCTION.contains(&job.activity_id)
+                        && assignments.get(&job.job_id) == Some(&plan)
+                        && job
+                            .product_type_id
+                            .is_some_and(|product| products.contains(&product))
+                        && read_at >= job.completed.unwrap_or(job.end)
+                        && counts_hangar(data, job)
+                })
+                .map(|job| job.job_id),
+        );
+    }
+    counted
+}
+
+/// The place a job delivers to: the station or structure around the hangar or container it names.
+pub fn job_place(job: &Job, assets: &[ResolvedAsset]) -> LocationId {
+    assets
+        .iter()
+        .find(|asset| asset.asset.item_id == job.output_location_id)
+        .map_or(job.output_location_id, |asset| asset.place)
+}
+
 fn is_running(status: JobStatus) -> bool {
     matches!(status, JobStatus::Active | JobStatus::Ready)
 }
@@ -176,10 +346,7 @@ fn counted_job(
 ) -> Option<RunningJob> {
     let units = u64::from(job.runs).checked_mul(recipe.output_per_run)?;
     let character_id = CharacterId::try_from(character).ok()?;
-    let place = assets
-        .iter()
-        .find(|asset| asset.asset.item_id == job.output_location_id)
-        .map_or(job.output_location_id, |asset| asset.place);
+    let place = job_place(job, assets);
     Some(RunningJob {
         job_id: job.job_id,
         character_id,
@@ -220,6 +387,7 @@ mod tests {
             status,
             start: 0,
             end: 0,
+            completed: None,
             facility_id: 0,
             station_id: 0,
             output_location_id: at,
@@ -434,6 +602,152 @@ mod tests {
         assert_eq!(
             notices[0].text,
             "Could not work out plan reservations: number out of range"
+        );
+    }
+
+    fn plan_of(store: &mut Store, product: TypeId, quantity: u64) -> i64 {
+        let first = PlanProduct {
+            type_id: product,
+            quantity,
+        };
+        let record = crate::build::data::first_record(
+            format!("Plan of {product}"),
+            first,
+            Default::default(),
+            BTreeSet::new(),
+        );
+        store.create_plan(&record, 1).expect("the plan is saved")
+    }
+
+    fn open_store(dir: &tempfile::TempDir) -> Store {
+        Store::open(&dir.path().join("user.sqlite"), 1)
+            .expect("the store opens")
+            .store
+    }
+
+    #[test]
+    fn a_linked_product_job_counts_running_and_delivered() {
+        let dir = tempfile::TempDir::new().expect("a temp folder");
+        let mut store = open_store(&dir);
+        let plan = plan_of(&mut store, 2454, 9);
+        let main = character(MAIN, main_jobs());
+        let links: BTreeMap<i64, i64> = [501, 503, 505, 506, 508]
+            .into_iter()
+            .map(|job| (job, plan))
+            .collect();
+        let linked = linked_jobs(&[&main], &links, &recipes(1));
+        // 501 runs 1, 503 is ready with 5 and 505 is delivered with 1. The reaction makes a part,
+        // not the product, and 508 makes something the plan does not hold.
+        let made = made_by_plan(&mut store, &linked).expect("the jobs add up");
+        assert_eq!(made, BTreeMap::from([(plan, BTreeMap::from([(2454, 7)]))]));
+    }
+
+    #[test]
+    fn a_job_the_stockpile_counted_is_not_taken_off_again() {
+        // The stockpile wants 9 and counts job 503 (5 units), so it is 4 short and its plan is for 4.
+        let dir = tempfile::TempDir::new().expect("a temp folder");
+        let mut store = open_store(&dir);
+        let plan = plan_of(&mut store, 2454, 4);
+        let main = character(MAIN, main_jobs());
+        let counted = jobs_already_counted(
+            &[&main],
+            &BTreeMap::new(),
+            plan,
+            &BTreeSet::from([2454]),
+            &BTreeSet::from([503]),
+            &|_, _| true,
+        );
+        assert_eq!(counted, BTreeSet::from([503]));
+        save_counted_jobs(&mut store, plan, &counted).expect("the jobs are saved");
+
+        // Linking 503 afterwards leaves all 4 to build, and a job started later comes off.
+        let mut jobs = main_jobs();
+        jobs.push(job(510, 1, Some(2454), 3, JobStatus::Active, P1));
+        let main = character(MAIN, jobs);
+        let links = BTreeMap::from([(503, plan), (510, plan)]);
+        let linked = linked_jobs(&[&main], &links, &recipes(1));
+        let made = made_by_plan(&mut store, &linked).expect("the jobs add up");
+        assert_eq!(made, BTreeMap::from([(plan, BTreeMap::from([(2454, 3)]))]));
+    }
+
+    #[test]
+    fn a_delivered_job_counts_once_the_hangar_was_read_after_it() {
+        let drones = BTreeSet::from([2454]);
+        let none = BTreeSet::new();
+        // Job 505 is delivered and linked to plan 7; 503 still runs and the stockpile left it out.
+        let links = BTreeMap::from([(503, 7), (505, 7)]);
+        let mut jobs = main_jobs();
+        for job in &mut jobs {
+            job.end = 500;
+            job.completed = Some(1_000);
+        }
+        let mut main = character(MAIN, jobs);
+        let counted = |main: &CharacterData, plan| {
+            jobs_already_counted(&[main], &links, plan, &drones, &none, &|_, _| true)
+        };
+        let hangar = |at| {
+            Some(Fetched {
+                data: mop_esi::character_data::OwnedAssets {
+                    assets: mop_core::stock::CharacterAssets {
+                        character_id: MAIN_ID,
+                        updated: None,
+                        assets: Vec::new(),
+                    },
+                    names: BTreeMap::new(),
+                },
+                fetched_at: at,
+                last_modified: None,
+                expires: None,
+            })
+        };
+        main.assets = hangar(999);
+        assert_eq!(counted(&main, 7), BTreeSet::new());
+        main.assets = hangar(1_000);
+        assert_eq!(counted(&main, 7), BTreeSet::from([505]));
+        // The stockpile does not count that hangar, or it was never read.
+        let elsewhere = jobs_already_counted(&[&main], &links, 7, &drones, &none, &|_, _| false);
+        assert_eq!(elsewhere, BTreeSet::new());
+        // The copy EVE gave was made before the delivery, though it was fetched after it.
+        if let Some(assets) = main.assets.as_mut() {
+            assets.last_modified = Some(999);
+        }
+        assert_eq!(counted(&main, 7), BTreeSet::new());
+        main.assets = None;
+        assert_eq!(counted(&main, 7), BTreeSet::new());
+        main.assets = hangar(1_000);
+        // It is linked to plan 7 alone.
+        assert_eq!(counted(&main, 8), BTreeSet::new());
+    }
+
+    #[test]
+    fn the_counted_jobs_are_replaced_and_forgotten() {
+        let dir = tempfile::TempDir::new().expect("a temp folder");
+        let mut store = open_store(&dir);
+        save_counted_jobs(&mut store, 3, &BTreeSet::from([501, 503])).expect("saved");
+        assert_eq!(
+            counted_jobs(&store, 3).expect("read"),
+            BTreeSet::from([501, 503])
+        );
+        save_counted_jobs(&mut store, 3, &BTreeSet::from([510])).expect("saved");
+        assert_eq!(
+            counted_jobs(&store, 3).expect("read"),
+            BTreeSet::from([510])
+        );
+        forget_counted_jobs(&mut store, 3).expect("forgotten");
+        assert_eq!(counted_jobs(&store, 3).expect("read"), BTreeSet::new());
+    }
+
+    #[test]
+    fn linked_jobs_that_do_not_fit_are_an_error() {
+        let dir = tempfile::TempDir::new().expect("a temp folder");
+        let mut store = open_store(&dir);
+        let plan = plan_of(&mut store, 2454, 9);
+        let main = character(MAIN, main_jobs());
+        let links = BTreeMap::from([(501, plan), (505, plan)]);
+        let linked = linked_jobs(&[&main], &links, &recipes(u64::MAX));
+        assert_eq!(
+            made_by_plan(&mut store, &linked),
+            Err("the linked jobs do not fit the supported range".to_owned())
         );
     }
 }

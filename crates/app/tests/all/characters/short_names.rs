@@ -56,6 +56,7 @@ fn active_job() -> Job {
         status: JobStatus::Active,
         start: NOW - 86_400,
         end: NOW + 7_500,
+        completed: None,
         facility_id: HOME_FORT,
         station_id: HOME_FORT,
         output_location_id: HOME_FORT,
@@ -361,6 +362,8 @@ fn every_table_draws_the_short_name_with_the_full_name_on_hover() {
 
     rail(&mut harness, "Orders");
     until(&mut harness, "Main's order row", |h| shown(h, "Indy 2"));
+    // The fee bill's numbers arrive after the rows; a hover would take them for its own text.
+    crate::ui::wait_for_app(&mut harness);
     assert_eq!(hover(&mut harness, "Indy 2"), vec!["Main".to_owned()]);
 
     rail(&mut harness, "Industry jobs");

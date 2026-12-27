@@ -54,6 +54,7 @@ pub fn materials(
             build: build.clone(),
             modifiers: modifiers.clone(),
             stock: stock.clone(),
+            made: BTreeMap::new(),
         };
         let plan = plan_products(&input, recipes)?;
         let list = plan

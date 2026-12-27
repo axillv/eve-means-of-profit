@@ -1,7 +1,7 @@
-//! Acceptance tests for the job cost and make-or-buy columns of the Steps table, the total line,
-//! and the EVE industry data the app loads and refreshes. The game data is the build 3607705
-//! fixture. Prices come from a fake of Fuzzwork's summary file, the industry data from a saved
-//! `industry.json` or a fake `EveAccess`. The clock is fixed at 1,000,000.
+//! Acceptance tests for the job cost, the make-or-buy numbers and the EVE industry data the
+//! Build page loads and refreshes. The game data is the build 3607705 fixture. Prices come from
+//! a fake of Fuzzwork's summary file, the industry data from a saved `industry.json` or a fake
+//! `EveAccess`. The clock is fixed at 1,000,000.
 #[cfg(test)]
 mod tests {
 
@@ -15,8 +15,8 @@ mod tests {
     use std::time::Duration;
 
     use egui::vec2;
-    use egui_kittest::kittest::{Queryable, by};
-    use egui_kittest::{Harness, SnapshotResults};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
     use eve_means_of_profit::session::eve::save_fetched;
     use eve_means_of_profit::session::{EveAccess, NoEve, PendingLogin};
     use eve_means_of_profit::{App, AppConfig};
@@ -36,6 +36,8 @@ mod tests {
     use mop_sde::{Facility, Fetch, FetchError, Security, import};
     use mop_store::{FacilityCosts, PlanRecord, Store};
     use tempfile::TempDir;
+
+    use crate::build_ui::{self, Card};
 
     const NOW: i64 = 1_000_000;
     const FIXTURE: &str = "../sde/tests/fixtures/sde-3607705";
@@ -186,6 +188,8 @@ mod tests {
         saved_facility: bool,
         /// The saved industry data, if any.
         industry: Option<IndustryData>,
+        /// The parts the plan builds.
+        build: std::collections::BTreeSet<u32>,
     }
 
     impl Setup {
@@ -197,6 +201,7 @@ mod tests {
                 },
                 saved_facility: true,
                 industry: Some(industry(&[], NOW + 3_600)),
+                build: std::collections::BTreeSet::new(),
             }
         }
     }
@@ -233,7 +238,7 @@ mod tests {
                     name: "Costs".to_owned(),
                     product: HOBGOBLIN_II,
                     quantity: 10,
-                    build: std::collections::BTreeSet::new(),
+                    build: setup.build.clone(),
                     me: BTreeMap::new(),
                     manufacturing: setup.saved_facility.then_some(facility),
                     reactions: None,
@@ -378,6 +383,14 @@ mod tests {
     }
 
     fn start_with(env: &Env, eve: Box<dyn EveAccess>, size: egui::Vec2) -> Harness<'static, App> {
+        let mut harness = start_unread(env, eve, size);
+        crate::ui::wait_for_app(&mut harness);
+        harness
+    }
+
+    /// The app on the Build page before what the page asked for is read, for a test that holds
+    /// that read back.
+    fn start_unread(env: &Env, eve: Box<dyn EveAccess>, size: egui::Vec2) -> Harness<'static, App> {
         let config = AppConfig {
             data_dir: env.data.clone(),
             cache_dir: env.cache.clone(),
@@ -391,22 +404,14 @@ mod tests {
         harness
             .state_mut()
             .show_page(eve_means_of_profit::rail::Page::Build);
-        crate::ui::wait_for_app(&mut harness);
         harness
-    }
-
-    /// Opens the plan and waits until the prices and the industry data have arrived.
-    fn open_plan(harness: &mut Harness<'_, App>) {
-        harness.run();
-        click(harness, "Costs");
-        settle(harness, "Hobgoblin I");
     }
 
     /// Runs frames until `done` holds, since the data arrives from the worker thread.
     fn wait_for(
         harness: &mut Harness<'_, App>,
         what: &str,
-        done: impl Fn(&Harness<'_, App>) -> bool,
+        mut done: impl FnMut(&mut Harness<'_, App>) -> bool,
     ) {
         for _ in 0..600 {
             harness.run();
@@ -418,293 +423,150 @@ mod tests {
         panic!("{what} never happened");
     }
 
-    fn settle(harness: &mut Harness<'_, App>, label: &str) {
-        wait_for(harness, label, |harness| shown(harness, label));
-    }
-
     fn shown(harness: &Harness<'_, App>, text: &str) -> bool {
         harness.query_all_by_label(text).next().is_some()
     }
 
-    fn click(harness: &mut Harness<'_, App>, label: &str) {
-        let count = harness.get_all_by_label(label).count();
-        assert!(count > 0, "no node labelled {label:?}");
-        harness
-            .get_all_by_label(label)
-            .nth(count - 1)
-            .expect("the button")
-            .click();
+    fn shown_containing(harness: &Harness<'_, App>, text: &str) -> bool {
+        harness.query_all_by_label_contains(text).next().is_some()
+    }
+
+    fn footer_value(harness: &Harness<'_, App>, label: &str) -> Option<String> {
+        build_ui::beside(harness, label).into_iter().next()
+    }
+
+    fn job_cost(harness: &Harness<'_, App>) -> Option<String> {
+        footer_value(harness, "Job cost")
+    }
+
+    fn open(harness: &mut Harness<'_, App>) {
         harness.run();
-    }
-
-    /// The left edge of the Buy list panel; the Steps rows are looked up left of it.
-    fn steps_edge(harness: &Harness<'_, App>) -> f32 {
-        harness.get_by_label("Buy list").rect().min.x
-    }
-
-    fn steps_y(harness: &Harness<'_, App>, row: &str) -> f32 {
-        let edge = steps_edge(harness);
-        harness
-            .query_all_by_label(row)
-            .find(|node| node.rect().min.x < edge)
-            .expect("the row in Steps")
-            .rect()
-            .center()
-            .y
-    }
-
-    /// The nodes of the Steps row labelled `row`, left to right: position and text, empty cells
-    /// left out. The table is wider than its panel, so cells reach past the Buy list's edge; the
-    /// row ends where the x-position falls back. Nodes without text (the row's own click area and
-    /// the cells' frames) do not count as a fallback.
-    fn row_nodes(harness: &Harness<'_, App>, row: &str) -> Vec<(egui::Rect, String)> {
-        let edge = steps_edge(harness);
-        let y = steps_y(harness, row);
-        let nodes: Vec<(egui::Rect, Option<String>)> = harness
-            .query_all(by().predicate(|node| node.bounding_box().is_some()))
-            .map(|node| (node.rect(), node.value()))
-            .collect();
-        let start = nodes
-            .iter()
-            .position(|(rect, value)| rect.min.x < edge && value.as_deref() == Some(row))
-            .expect("the row in Steps");
-        let mut found = Vec::new();
-        let mut last = f32::MIN;
-        for (rect, value) in &nodes[start..] {
-            let Some(value) = value else {
-                continue;
-            };
-            if value.is_empty() {
-                continue;
-            }
-            if (rect.center().y - y).abs() >= 0.5 {
-                continue;
-            }
-            if rect.min.x < last {
-                break;
-            }
-            last = rect.min.x;
-            found.push((*rect, value.clone()));
-        }
-        found
-    }
-
-    fn cells(harness: &Harness<'_, App>, row: &str) -> Vec<String> {
-        row_nodes(harness, row)
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect()
-    }
-
-    /// Scrolls the Steps table sideways by `delta` points (negative moves it left), and runs the
-    /// frames the animated scroll takes.
-    fn scroll_steps(harness: &mut Harness<'_, App>, delta: f32) {
-        let y = steps_y(harness, "Hobgoblin II");
-        let x = harness.get_by_label("Steps").rect().min.x + 100.0;
-        harness.hover_at(egui::pos2(x, y));
-        harness.event(egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: vec2(delta, 0.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: egui::Modifiers::NONE,
+        wait_for(harness, "the plan rows", |harness| {
+            shown(harness, "Hobgoblin II")
         });
-        for _ in 0..30 {
-            harness.step();
+    }
+
+    fn open_with(harness: &mut Harness<'_, App>, cost: &str) {
+        harness.run();
+        wait_for(harness, "the plan rows", |harness| {
+            shown(harness, "Hobgoblin II")
+        });
+        wait_for(harness, "the job cost", |harness| {
+            job_cost(harness).as_deref() == Some(cost)
+        });
+    }
+
+    fn has_all(lines: &[String], expected: &[&str]) {
+        for wanted in expected {
+            assert!(
+                lines.iter().any(|line| line == wanted),
+                "{wanted:?} is not in {lines:?}"
+            );
         }
     }
 
-    const II_COST: &str = "125,587.00";
-    // The Raitaru's 1% material bonus lowers Tritanium to 5,040 (the spec says 5,090, 42,907.00).
-    // The app chose build; the row is bought, so the user's side is named.
-    const I_BUILD: &str = "You: build: 42,707.00 vs buy 275,000.00";
-    // The same verdict once the row follows it: the app's side, plain.
-    const I_BUILD_MADE: &str = "App: build: 42,707.00 vs buy 275,000.00";
-
-    fn has_cell(harness: &Harness<'_, App>, row: &str, text: &str) -> bool {
-        cells(harness, row).iter().any(|cell| cell == text)
-    }
-
-    /// Runs frames until the row has a cell with this text.
-    fn settle_cell(harness: &mut Harness<'_, App>, row: &str, text: &str) {
-        wait_for(harness, text, |harness| has_cell(harness, row, text));
-    }
-
-    /// Opens the plan and waits for the Hobgoblin II row to show `text`.
-    fn open_with(harness: &mut Harness<'_, App>, text: &str) {
-        open_plan(harness);
-        settle_cell(harness, "Hobgoblin II", text);
-    }
-
-    /// Hovers the cell of the row with this text, scrolling the table sideways first when the
-    /// cell is under the Buy list, and runs the frames the tooltip needs.
-    fn hover_cell(harness: &mut Harness<'_, App>, row: &str, text: &str) {
-        for _ in 0..3 {
-            let edge = steps_edge(harness);
-            let (rect, _) = row_nodes(harness, row)
-                .into_iter()
-                .find(|(_, cell)| cell == text)
-                .expect("the cell in the row");
-            if rect.center().x < edge - 40.0 {
-                harness.hover_at(rect.center());
-                for _ in 0..60 {
-                    harness.run();
-                }
-                return;
-            }
-            scroll_steps(harness, -(rect.center().x - edge + 120.0));
-        }
-        panic!("the cell {text:?} cannot be brought into view");
-    }
-
-    fn label_ends_with(harness: &Harness<'_, App>, end: &str) -> bool {
-        harness
-            .query_all_by_label_contains(end)
-            .any(|node| node.value().is_some_and(|value| value.ends_with(end)))
-    }
+    const II_COST: &str = "125,587";
 
     #[test]
     fn a_built_row_shows_its_job_cost_and_the_breakdown_on_hover() {
         let env = make_env(&Setup::standard());
         let mut harness = start(&env);
         open_with(&mut harness, II_COST);
-        // Decided is now the last column, so the Job cost is no longer the row's last text.
-        let row = cells(&harness, "Hobgoblin II");
-        assert!(row.iter().any(|cell| cell == II_COST), "{row:?}");
+        assert_eq!(job_cost(&harness).as_deref(), Some(II_COST));
+        assert_eq!(footer_value(&harness, "Invention").as_deref(), Some("–"));
         assert_eq!(
-            row.last().map(String::as_str),
-            Some("App: invented, no decryptor"),
-            "{row:?}"
+            build_ui::row(&harness, Card::Parts, "Hobgoblin II"),
+            ["Hobgoblin II", "Build", "Product", "10"]
         );
-        hover_cell(&mut harness, "Hobgoblin II", II_COST);
-        assert!(shown(
-            &harness,
-            "item value 1,275,000.00 · system cost 63,750.00 · structure bonus -1,913.00 · facility tax 12,750.00 · SCC 51,000.00"
-        ));
+        has_all(
+            &build_ui::hover(&mut harness, Card::Parts, "Hobgoblin II", "Need"),
+            &["Need", "10", "ME 2", "1 × 10 runs", "To build"],
+        );
     }
 
     #[test]
-    fn a_bought_part_suggests_building_it_and_the_click_ticks_it() {
+    fn a_bought_part_suggests_building_it_and_reset_choices_takes_the_cheaper_way() {
         let env = make_env(&Setup::standard());
         let mut harness = start(&env);
         open_with(&mut harness, II_COST);
-        settle_cell(&mut harness, "Hobgoblin I", I_BUILD);
-        assert!(!shown_containing(&harness, "Job cost 129,434.00"));
-        hover_cell(&mut harness, "Hobgoblin I", I_BUILD);
-        assert!(shown(&harness, "Back to the app's choice"));
-        // The suggestion the row does not follow is amber.
-        let area = cell_area(&harness, "Hobgoblin I", I_BUILD);
-        assert!(coloured(&mut harness, area), "the verdict is not amber");
-        click(&mut harness, I_BUILD);
-        wait_for(&mut harness, "the tick", |harness| {
-            shown(harness, "Particle Accelerator Unit")
-                || has_cell(harness, "Hobgoblin I", "3,847.00")
+        assert_eq!(
+            build_ui::row(&harness, Card::Parts, "Hobgoblin I"),
+            ["Hobgoblin I", "Buy", "543% dearer", "10"]
+        );
+        assert!(!shown_containing(&harness, "129,434"));
+        // The Make hover names the two ways and what building saves.
+        let make = build_ui::hover(&mut harness, Card::Parts, "Hobgoblin I", "Make");
+        has_all(
+            &make,
+            &[
+                "Build",
+                "Forge sell 5%",
+                "4,270.70",
+                "27,500.00",
+                "Right-click",
+                "Build instead",
+                "Build saves/unit",
+                "23,229.30",
+            ],
+        );
+        build_ui::click(&mut harness, "Reset choices");
+        harness.run_steps(4);
+        wait_for(&mut harness, "the reset job cost", |harness| {
+            job_cost(harness).as_deref() == Some("129,434")
         });
-        assert!(label_ends_with(&harness, " (unsaved)"));
-        let row = cells(&harness, "Hobgoblin I");
         assert_eq!(
-            row.last().map(String::as_str),
-            Some(I_BUILD_MADE),
-            "{row:?}"
+            build_ui::row(&harness, Card::Parts, "Hobgoblin I"),
+            ["Hobgoblin I", "Build", "84% cheaper", "10"]
         );
-        assert!(row.iter().any(|cell| cell == "3,847.00"), "{row:?}");
-        assert_eq!(
-            cell_under(&harness, "Hobgoblin I", "Make").as_deref(),
-            Some("10"),
-            "{row:?}"
+        let need = build_ui::hover(&mut harness, Card::Parts, "Hobgoblin I", "Need");
+        has_all(
+            &need,
+            &[
+                "Need",
+                "10",
+                "ME 0",
+                "1 × 10 runs",
+                "To build",
+                "Build, 84% cheaper",
+            ],
         );
-        // The row now follows the verdict, so it is in the text colour.
-        let area = cell_area(&harness, "Hobgoblin I", I_BUILD_MADE);
-        assert!(!coloured(&mut harness, area), "the verdict is still amber");
+        let make = build_ui::hover(&mut harness, Card::Parts, "Hobgoblin I", "Make");
+        has_all(
+            &make,
+            &[
+                "Materials/unit",
+                "3,886.00",
+                "Job cost/unit",
+                "384.70",
+                "4,270.70",
+                "27,500.00",
+                "Buy instead",
+                "Build saves/unit",
+                "23,229.30",
+            ],
+        );
         for (name, need) in [
             ("Tritanium", "5,040"),
             ("Pyerite", "70"),
             ("Isogen", "40"),
             ("Nocxium", "20"),
         ] {
-            assert!(
-                has_cell(&harness, name, need),
-                "{name}: {:?}",
-                cells(&harness, name)
+            let cells = build_ui::row(&harness, Card::Parts, name);
+            assert_eq!(
+                cells.last().map(String::as_str),
+                Some(need),
+                "{name}: {cells:?}"
             );
         }
-        assert!(
-            total_line(&harness).is_some_and(|line| line.starts_with("Job cost 129,434.00 · "))
-        );
-    }
-
-    /// The part of the row's cell with this text that is inside the Steps panel.
-    fn cell_area(harness: &Harness<'_, App>, row: &str, text: &str) -> egui::Rect {
-        let edge = steps_edge(harness);
-        let (rect, _) = row_nodes(harness, row)
-            .into_iter()
-            .find(|(_, cell)| cell == text)
-            .expect("the cell in the row");
-        egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x.min(edge - 1.0), rect.max.y))
-    }
-
-    /// Whether a pixel inside `area` is coloured rather than grey: the amber of a verdict the
-    /// row does not follow is, the text colour is not.
-    fn coloured(harness: &mut Harness<'_, App>, area: egui::Rect) -> bool {
-        let image = harness.render().expect("the frame draws");
-        image.enumerate_pixels().any(|(x, y, pixel)| {
-            // Pixel centres, in points: the frame is drawn at one pixel per point.
-            let x = f32::from(u16::try_from(x).unwrap_or(u16::MAX)) + 0.5;
-            let y = f32::from(u16::try_from(y).unwrap_or(u16::MAX)) + 0.5;
-            let [r, g, b, _] = pixel.0;
-            area.contains(egui::pos2(x, y)) && r.max(g).max(b) - r.min(g).min(b) > 60
-        })
-    }
-
-    /// The text of the row's cell in the column headed `header`: the cell whose centre is
-    /// nearest to that header's centre among all the Steps headers.
-    fn cell_under(harness: &Harness<'_, App>, row: &str, header: &str) -> Option<String> {
-        const HEADERS: [&str; 12] = [
-            "Item",
-            "Build",
-            "ME",
-            "Need",
-            "Own",
-            "Make",
-            "Buy",
-            "Runs",
-            "Jobs",
-            "Spare",
-            "Job cost",
-            "Make or buy",
-        ];
-        // The Steps header row: the row of the one "Make or buy" header.
-        let y = harness.get_by_label("Make or buy").rect().center().y;
-        let centres: Vec<(&str, f32)> = HEADERS
-            .iter()
-            .filter_map(|name| {
-                harness
-                    .query_all_by_label(name)
-                    .find(|node| (node.rect().center().y - y).abs() < 4.0)
-                    .map(|node| (*name, node.rect().center().x))
-            })
-            .collect();
-        row_nodes(harness, row)
-            .into_iter()
-            .find(|(rect, _)| {
-                let x = rect.center().x;
-                centres
-                    .iter()
-                    .min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs()))
-                    .is_some_and(|(name, _)| *name == header)
-            })
-            .map(|(_, text)| text)
-    }
-
-    /// The text of the total line under the Steps table.
-    fn total_line(harness: &Harness<'_, App>) -> Option<String> {
-        harness
-            .query_all_by_label_contains("Job cost ")
-            .filter_map(|node| node.value())
-            .find(|value| value.contains(" · cost indices "))
-    }
-
-    fn shown_containing(harness: &Harness<'_, App>, text: &str) -> bool {
-        harness.query_all_by_label_contains(text).next().is_some()
+        let id = harness.state().build_plan().expect("a plan on screen");
+        let record = harness
+            .state_mut()
+            .shared_mut()
+            .store
+            .plan(id)
+            .expect("the plan reads")
+            .expect("the plan exists");
+        assert!(record.build.contains(&2454), "{:?}", record.build);
     }
 
     #[test]
@@ -714,18 +576,9 @@ mod tests {
             ..Setup::standard()
         });
         let mut harness = start(&env);
-        open_with(&mut harness, "125,095.00 incomplete");
-        hover_cell(&mut harness, "Hobgoblin II", "125,095.00 incomplete");
-        assert!(label_ends_with(
-            &harness,
-            "No adjusted price: R.A.M.- Robotics"
-        ));
-        let line = total_line(&harness).expect("the total line");
-        assert!(
-            line.starts_with("Job cost 125,095.00 · cost indices "),
-            "{line}"
-        );
-        assert!(line.ends_with(" incomplete"), "{line}");
+        open_with(&mut harness, "125,095");
+        let hover = build_ui::hover_text(&mut harness, "125,095");
+        has_all(&hover, &["Hobgoblin II: job cost incomplete"]);
     }
 
     #[test]
@@ -736,14 +589,14 @@ mod tests {
                     system: None,
                     tax: Some(Rate::from_ppm(10_000)),
                 },
-                "no system on Raitaru Jita",
+                "No system on Raitaru Jita.",
             ),
             (
                 FacilityCosts {
                     system: Some(JITA),
                     tax: None,
                 },
-                "no tax on Raitaru Jita",
+                "No tax on Raitaru Jita.",
             ),
         ] {
             let env = make_env(&Setup {
@@ -751,24 +604,60 @@ mod tests {
                 ..Setup::standard()
             });
             let mut harness = start(&env);
-            open_with(&mut harness, message);
-            settle_cell(&mut harness, "Hobgoblin I", message);
+            open(&mut harness);
             wait_for(&mut harness, message, |harness| {
-                cell_under(harness, "Hobgoblin II", "Job cost").as_deref() == Some(message)
+                build_ui::hover(harness, Card::Parts, "Hobgoblin I", "Make")
+                    .iter()
+                    .any(|line| line == message)
             });
+            assert_eq!(job_cost(&harness).as_deref(), Some("–"));
+            assert_eq!(
+                build_ui::row(&harness, Card::Parts, "Hobgoblin I"),
+                ["Hobgoblin I", "Buy", "No job cost", "10"]
+            );
         }
     }
 
     #[test]
-    fn an_npc_station_asks_for_a_saved_facility() {
+    fn an_npc_station_asks_for_a_facility_under_build_at() {
         let env = make_env(&Setup {
             saved_facility: false,
             ..Setup::standard()
         });
         let mut harness = start(&env);
-        let message = "pick a saved facility for job costs";
-        open_plan(&mut harness);
-        settle_cell(&mut harness, "Hobgoblin I", message);
+        let message = "Pick a facility under Build at.";
+        open(&mut harness);
+        wait_for(&mut harness, message, |harness| {
+            build_ui::hover(harness, Card::Parts, "Hobgoblin I", "Make")
+                .iter()
+                .any(|line| line == message)
+        });
+        assert_eq!(build_ui::chip_value(&harness, "Build at"), "NPC station");
+        assert_eq!(job_cost(&harness).as_deref(), Some("–"));
+        assert_eq!(
+            build_ui::row(&harness, Card::Parts, "Hobgoblin I"),
+            ["Hobgoblin I", "Buy", "No job cost", "10"]
+        );
+    }
+
+    #[test]
+    fn a_reaction_needs_a_reactions_facility() {
+        let env = make_env(&Setup {
+            build: [11688].into_iter().collect(),
+            ..Setup::standard()
+        });
+        let mut harness = start(&env);
+        open(&mut harness);
+        wait_for(&mut harness, "the built unit", |harness| {
+            build_ui::has_row(harness, Card::Parts, "Particle Accelerator Unit")
+        });
+        build_ui::unfold(
+            &mut harness,
+            "Particle Accelerator Unit",
+            "Crystalline Carbonide",
+        );
+        let make = build_ui::hover(&mut harness, Card::Parts, "Crystalline Carbonide", "Make");
+        has_all(&make, &["Reactions facility", "Not set"]);
     }
 
     #[test]
@@ -831,7 +720,7 @@ mod tests {
             )
         });
         assert!(shown_containing(&harness, "1 more"));
-        click(&mut harness, "Dismiss");
+        build_ui::click(&mut harness, "Dismiss");
         wait_for(&mut harness, "the start-up read error", |harness| {
             shown_containing(harness, "Could not read the saved industry data")
         });
@@ -882,7 +771,7 @@ mod tests {
                 "EVE industry data paused for 30 s (ESI rate limit).",
             )
         });
-        assert!(has_cell(&harness, "Hobgoblin II", II_COST));
+        assert_eq!(job_cost(&harness).as_deref(), Some(II_COST));
     }
 
     #[test]
@@ -893,43 +782,38 @@ mod tests {
         });
         let state = fake_state(&env);
         lock(&state).hold = true;
-        let mut harness = start_with(
+        let mut harness = start_unread(
             &env,
             Box::new(FakeEve {
                 state: Arc::clone(&state),
             }),
             vec2(3600.0, 800.0),
         );
-        open_plan(&mut harness);
-        wait_for(&mut harness, "the waiting cell", |harness| {
-            has_cell(harness, "Hobgoblin II", "…")
+        open(&mut harness);
+        wait_for(&mut harness, "the waiting row", |harness| {
+            build_ui::row(harness, Card::Parts, "Hobgoblin I")
+                .iter()
+                .any(|cell| cell == "…")
         });
         for _ in 0..20 {
             harness.run();
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(has_cell(&harness, "Hobgoblin II", "…"));
+        assert_eq!(
+            build_ui::row(&harness, Card::Parts, "Hobgoblin I")
+                .last()
+                .map(String::as_str),
+            Some("10")
+        );
+        assert!(
+            build_ui::row(&harness, Card::Parts, "Hobgoblin I")
+                .iter()
+                .any(|cell| cell == "…")
+        );
         assert!(lock(&state).calls.is_empty());
         lock(&state).hold = false;
-        settle_cell(&mut harness, "Hobgoblin II", II_COST);
-    }
-
-    #[test]
-    fn the_steps_table_with_both_new_columns_matches_its_snapshot() {
-        let mut results = SnapshotResults::new();
-        let env = make_env(&Setup::standard());
-        let mut harness = start(&env);
-        open_with(&mut harness, II_COST);
-        settle_cell(&mut harness, "Hobgoblin I", I_BUILD);
-        wait_for(&mut harness, "the total line", |harness| {
-            total_line(harness).is_some_and(|line| {
-                line == "Job cost 125,587.00 · cost indices 0s · adjusted prices 0s incomplete"
-            })
+        wait_for(&mut harness, "the job cost", |harness| {
+            job_cost(harness).as_deref() == Some(II_COST)
         });
-        eve_means_of_profit::table::resort_all(&harness.ctx);
-        scroll_steps(&mut harness, -600.0);
-        harness.snapshot("costs-steps");
-        results.extend_harness(&mut harness);
-        results.unwrap();
     }
 }

@@ -1,62 +1,13 @@
 use super::*;
 
-/// The cell texts of the row labelled `row`, left to right: the item name, then each column
-/// that has text (the Build box has none). Spare 0 is an empty text.
-fn cells(harness: &Harness<'_, App>, row: &str) -> Vec<String> {
-    let edge = steps_edge(harness);
-    let y = steps_y(harness, row);
-    let nodes: Vec<(f32, f32, Option<String>)> = harness
-        .query_all(by().predicate(|node| node.bounding_box().is_some()))
-        .map(|node| (node.rect().min.x, node.rect().center().y, node.value()))
-        .collect();
-    // The Steps table is wider than its panel and scrolls sideways, so its cells can reach past
-    // the Buy list's edge. Nodes come in drawing order, left to right within a row; the row ends
-    // where the x-position falls back, which is where the Buy list's first node starts.
-    let start = nodes
-        .iter()
-        .position(|(x, _, value)| *x < edge && value.as_deref() == Some(row))
-        .expect("the row in Steps");
-    let mut found: Vec<String> = Vec::new();
-    let mut last = f32::MIN;
-    for (x, node_y, value) in &nodes[start..] {
-        if (node_y - y).abs() >= 4.0 {
-            continue;
-        }
-        if *x < last {
-            break;
-        }
-        last = *x;
-        if let Some(value) = value
-            && !value.is_empty()
-        {
-            found.push(value.clone());
-        }
+/// Checks that every text of `expected` is a line of `lines`.
+fn has_all(lines: &[String], expected: &[&str]) {
+    for wanted in expected {
+        assert!(
+            lines.iter().any(|line| line == wanted),
+            "{wanted:?} is not in {lines:?}"
+        );
     }
-    found
-}
-
-/// Whether the Build box on the row labelled `row` is disabled.
-fn tick_disabled(harness: &Harness<'_, App>, row: &str) -> bool {
-    let edge = steps_edge(harness);
-    let y = steps_y(harness, row);
-    harness
-        .get_all_by_role(Role::CheckBox)
-        .find(|node| node.rect().min.x < edge && (node.rect().center().y - y).abs() < 4.0)
-        .expect("a Build box on the row")
-        .accesskit_node()
-        .is_disabled()
-}
-
-/// Hovers the Build box on the row labelled `row`.
-fn hover_tick(harness: &mut Harness<'_, App>, row: &str) {
-    let edge = steps_edge(harness);
-    let y = steps_y(harness, row);
-    harness
-        .get_all_by_role(Role::CheckBox)
-        .find(|node| node.rect().min.x < edge && (node.rect().center().y - y).abs() < 4.0)
-        .expect("a Build box on the row")
-        .hover();
-    harness.run();
 }
 
 #[test]
@@ -65,7 +16,8 @@ fn hobgoblin_ii_shows_its_six_parts_in_recipe_order() {
     let mut harness = start(&env);
     harness.run();
     hobgoblin_ii_plan(&mut harness);
-    assert!(shown(&harness, "PLAN  Hobgoblin II × 10 (unsaved)"));
+    assert!(shown(&harness, "Hobgoblin II × 10"));
+    assert_eq!(chip_value(&harness, "Products"), "× 10");
     let parts = [
         "Morphite",
         "Particle Accelerator Unit",
@@ -74,15 +26,39 @@ fn hobgoblin_ii_shows_its_six_parts_in_recipe_order() {
         "Robotics",
         "R.A.M.- Robotics",
     ];
-    let tops: Vec<f32> = parts.iter().map(|part| top_of(&harness, part)).collect();
+    let tops: Vec<f32> = parts
+        .iter()
+        .map(|part| row_top(&harness, Card::Parts, part))
+        .collect();
     assert!(tops.windows(2).all(|pair| pair[0] < pair[1]));
     assert_eq!(
-        cells(&harness, "Hobgoblin II"),
-        ["Hobgoblin II", "2", "10", "0", "10", "—", "10", "1", "…"]
+        row(&harness, Card::Parts, "Hobgoblin II"),
+        ["Hobgoblin II", "Build", "Product", "10"]
     );
-    for part in parts {
-        assert_eq!(cells(&harness, part), [part, "—", "10", "0", "—", "10"]);
-    }
+    assert_eq!(
+        row(&harness, Card::Parts, "Morphite"),
+        ["Morphite", "Buy", "Mineral", "10"]
+    );
+    assert_eq!(
+        row(&harness, Card::Parts, "Particle Accelerator Unit"),
+        ["Particle Accelerator Unit", "Build", "…", "10"]
+    );
+    assert_eq!(
+        row(&harness, Card::Parts, "Guidance Systems"),
+        ["Guidance Systems", "Buy", "Planetary", "10"]
+    );
+    assert_eq!(
+        row(&harness, Card::Parts, "Hobgoblin I"),
+        ["Hobgoblin I", "Buy", "…", "10"]
+    );
+    assert_eq!(
+        row(&harness, Card::Parts, "Robotics"),
+        ["Robotics", "Buy", "Planetary", "10"]
+    );
+    assert_eq!(
+        row(&harness, Card::Parts, "R.A.M.- Robotics"),
+        ["R.A.M.- Robotics", "Buy", "…", "10"]
+    );
 }
 
 #[rustfmt::skip]
@@ -92,67 +68,95 @@ fn p3_steps_and_stock_numbers() {
     let mut harness = start(&env);
     harness.run();
     p3_plan(&mut harness);
+    unfold(&mut harness, "Particle Accelerator Unit", "Crystalline Carbonide");
+
     assert_eq!(
-        cells(&harness, "Hobgoblin II"),
-        ["Hobgoblin II", "2", "10", "0", "10", "—", "10", "1", "…"]
+        row(&harness, Card::Parts, "Hobgoblin II"),
+        ["Hobgoblin II", "Build", "Product", "10"]
     );
     assert_eq!(
-        cells(&harness, "Hobgoblin I"),
-        ["Hobgoblin I", "10", "10", "0", "10", "—", "10", "1", "…"]
+        row(&harness, Card::Parts, "Hobgoblin I"),
+        ["Hobgoblin I", "Build", "…", "10"]
     );
     assert_eq!(
-        cells(&harness, "Particle Accelerator Unit"),
-        [
-            "Particle Accelerator Unit",
-            "10",
-            "10",
-            "4",
-            "6",
-            "—",
-            "6",
-            "1",
-            "…"
-        ]
+        row(&harness, Card::Parts, "Particle Accelerator Unit"),
+        ["Particle Accelerator Unit", "Build", "…", "10"]
     );
     assert_eq!(
-        cells(&harness, "Tritanium"),
-        ["Tritanium", "—", "4,307", "1,000", "—", "3,307"]
+        row(&harness, Card::Parts, "Tritanium"),
+        ["Tritanium", "Buy", "Mineral", "4,307"]
     );
     assert_eq!(
-        cells(&harness, "Pyerite"),
-        ["Pyerite", "—", "60", "0", "—", "60"]
+        row(&harness, Card::Parts, "Pyerite"),
+        ["Pyerite", "Buy", "Mineral", "60"]
     );
     assert_eq!(
-        cells(&harness, "Isogen"),
-        ["Isogen", "—", "34", "0", "—", "34"]
+        row(&harness, Card::Parts, "Isogen"),
+        ["Isogen", "Buy", "Mineral", "34"]
     );
     assert_eq!(
-        cells(&harness, "Nocxium"),
-        ["Nocxium", "—", "17", "0", "—", "17"]
+        row(&harness, Card::Parts, "Nocxium"),
+        ["Nocxium", "Buy", "Mineral", "17"]
     );
     assert_eq!(
-        cells(&harness, "Crystalline Carbonide"),
-        ["Crystalline Carbonide", "—", "166", "0", "—", "166"]
+        row(&harness, Card::Parts, "Crystalline Carbonide"),
+        ["Crystalline Carbonide", "Buy", "…", "166"]
     );
     assert_eq!(
-        cells(&harness, "Fullerides"),
-        ["Fullerides", "—", "59", "0", "—", "59"]
+        row(&harness, Card::Parts, "Fullerides"),
+        ["Fullerides", "Buy", "Composite", "59"]
     );
     assert_eq!(
-        cells(&harness, "Hypersynaptic Fibers"),
-        ["Hypersynaptic Fibers", "—", "6", "0", "—", "6"]
+        row(&harness, Card::Parts, "Hypersynaptic Fibers"),
+        ["Hypersynaptic Fibers", "Buy", "Composite", "6"]
     );
+
+    has_all(
+        &hover(&mut harness, Card::Parts, "Hobgoblin II", "Need"),
+        &["Need", "10", "Blueprint", "ME 2", "Runs", "Jobs", "1 × 10 runs", "To build", "Build, Product"],
+    );
+    has_all(
+        &hover(&mut harness, Card::Parts, "Hobgoblin I", "Need"),
+        &["Need", "10", "Blueprint", "ME 10", "Runs", "Jobs", "1 × 10 runs", "To build", "Build, …"],
+    );
+    has_all(
+        &hover(&mut harness, Card::Parts, "Particle Accelerator Unit", "Need"),
+        &["Need", "10", "Own", "4", "6", "Blueprint", "ME 10", "Jobs", "1 × 6 runs", "To build", "Build, …"],
+    );
+    has_all(
+        &hover(&mut harness, Card::Parts, "Tritanium", "Need"),
+        &["Need", "4,307", "Own", "1,000", "3,307", "To buy", "Buy, Mineral"],
+    );
+    for (name, need) in [
+        ("Pyerite", "60"),
+        ("Isogen", "34"),
+        ("Nocxium", "17"),
+        ("Crystalline Carbonide", "166"),
+        ("Fullerides", "59"),
+        ("Hypersynaptic Fibers", "6"),
+    ] {
+        has_all(
+            &hover(&mut harness, Card::Parts, name, "Need"),
+            &["Need", need, "To buy"],
+        );
+    }
+
     // The materials of Hobgoblin I sit between it and the next part; those of the unit sit
     // between the unit and the part after it.
-    assert!(top_of(&harness, "Hobgoblin I") < top_of(&harness, "Tritanium"));
-    assert!(top_of(&harness, "Nocxium") < top_of(&harness, "Robotics"));
+    assert!(row_top(&harness, Card::Parts, "Hobgoblin I") < row_top(&harness, Card::Parts, "Tritanium"));
+    assert!(row_top(&harness, Card::Parts, "Nocxium") < row_top(&harness, Card::Parts, "Robotics"));
     assert!(
-        top_of(&harness, "Particle Accelerator Unit")
-            < top_of(&harness, "Crystalline Carbonide")
+        row_top(&harness, Card::Parts, "Particle Accelerator Unit")
+            < row_top(&harness, Card::Parts, "Crystalline Carbonide")
     );
-    assert!(top_of(&harness, "Hypersynaptic Fibers") < top_of(&harness, "Guidance Systems"));
-    assert!(!shown(&harness, "Left out, could not be read:"));
-    assert!(!shown(&harness, "does not use"));
+    assert!(
+        row_top(&harness, Card::Parts, "Hypersynaptic Fibers")
+            < row_top(&harness, Card::Parts, "Guidance Systems")
+    );
+    open_chip(&mut harness, "Stock");
+    assert!(!shown(&harness, "Not read"));
+    assert!(!shown(&harness, "Not used"));
+    close(&mut harness);
 }
 
 #[test]
@@ -164,14 +168,12 @@ fn paste_problems_are_counted_and_listed() {
         &mut harness,
         "Particle Accelerator Unit\t4\nTritanium\t1,000\nNo Such Thing\t4\nRifter\t2",
     );
-    click(&mut harness, "Pasted stock…");
-    assert!(shown(&harness, "Left out, could not be read:"));
-    assert!(shown(
-        &harness,
-        "Line 3: \"No Such Thing\t4\" (unknown item)"
-    ));
-    assert!(shown(&harness, "Pasted, but this plan does not use:"));
+    open_chip(&mut harness, "Stock");
+    assert!(shown(&harness, "Not read"));
+    assert!(shown(&harness, "Line 3: No Such Thing\t4 (unknown item)"));
+    assert!(shown(&harness, "Not used"));
     assert!(shown(&harness, "Rifter 2"));
+    close(&mut harness);
 }
 
 #[test]
@@ -180,17 +182,27 @@ fn quantity_errors_keep_the_last_good_plan() {
     let mut harness = start(&env);
     harness.run();
     hobgoblin_ii_plan(&mut harness);
-    let last_good = cells(&harness, "Hobgoblin II");
-    let mut shown_now = "10";
+    let last_good = row(&harness, Card::Parts, "Hobgoblin II");
+    open_chip(&mut harness, "Products");
     for bad in ["0", "abc"] {
-        type_into(&mut harness, shown_now, bad);
-        shown_now = bad;
-        assert!(shown(
-            &harness,
-            "Quantity must be a whole number of 1 or more"
-        ));
-        assert!(shown(&harness, "PLAN  Hobgoblin II × 10 (unsaved)"));
-        assert_eq!(cells(&harness, "Hobgoblin II"), last_good);
+        enter(&mut harness, "Quantity Hobgoblin II", bad);
+        assert!(shown(&harness, "Whole number, 1 or more"));
+        assert!(shown(&harness, "Hobgoblin II × 10"));
+        assert_eq!(chip_value(&harness, "Products"), "× 10");
+        assert_eq!(row(&harness, Card::Parts, "Hobgoblin II"), last_good);
+        let id = harness.state().build_plan().expect("the plan is open");
+        assert_eq!(
+            harness
+                .state_mut()
+                .shared_mut()
+                .store
+                .plan_products(id)
+                .expect("the products"),
+            [mop_core::plan::PlanProduct {
+                type_id: 2456,
+                quantity: 10,
+            }]
+        );
     }
 }
 
@@ -200,12 +212,7 @@ fn a_facility_with_the_wrong_rig_shows_the_plan_error() {
     let mut harness = start(&env);
     harness.run();
     hobgoblin_ii_plan(&mut harness);
-    pick(
-        &mut harness,
-        "NPC station · high sec",
-        "Raitaru bad · Raitaru · null sec · 1 rigs",
-    );
-    click(&mut harness, "Save");
+    set_build_at(&mut harness, "Raitaru bad");
     drop(harness);
 
     let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
@@ -219,12 +226,6 @@ fn a_facility_with_the_wrong_rig_shows_the_plan_error() {
 
     let mut restarted = start(&env);
     restarted.run();
-    restarted
-        .get_all_by_label("New plan")
-        .next()
-        .expect("the saved plan's row")
-        .click();
-    restarted.run_steps(6);
     assert!(shown(
         &restarted,
         "Could not work out the plan: rig 46487 does not fit structure 35825"
@@ -237,41 +238,46 @@ fn reactions_tick_waits_for_a_reactions_facility() {
     let mut harness = start(&env);
     harness.run();
     p3_plan(&mut harness);
-    assert!(tick_disabled(&harness, "Crystalline Carbonide"));
-    hover_tick(&mut harness, "Crystalline Carbonide");
-    assert!(shown(&harness, "Pick a reactions facility first"));
-    pick(
+    unfold(
         &mut harness,
-        "None",
-        "Athanor null · Athanor · null sec · 1 rigs",
-    );
-    tick_row(&mut harness, "Crystalline Carbonide");
-    assert_eq!(
-        cells(&harness, "Crystalline Carbonide"),
-        [
-            "Crystalline Carbonide",
-            "—",
-            "166",
-            "0",
-            "166",
-            "—",
-            "1",
-            "1",
-            "9,834",
-            "…"
-        ]
+        "Particle Accelerator Unit",
+        "Crystalline Carbonide",
     );
     assert_eq!(
-        cells(&harness, "Helium Fuel Block"),
-        ["Helium Fuel Block", "—", "5", "0", "—", "5"]
+        row(&harness, Card::Parts, "Crystalline Carbonide"),
+        ["Crystalline Carbonide", "Buy", "…", "166"]
+    );
+
+    // Without a reactions facility the row cannot be built: its menu has no Build instead.
+    menu(&mut harness, Card::Parts, "Crystalline Carbonide", &[]);
+    assert!(!shown(&harness, "Build instead"));
+    close(&mut harness);
+    set_build_at(&mut harness, "Athanor null");
+    menu(
+        &mut harness,
+        Card::Parts,
+        "Crystalline Carbonide",
+        &["Build instead"],
     );
     assert_eq!(
-        cells(&harness, "Crystallite Alloy"),
-        ["Crystallite Alloy", "—", "98", "0", "—", "98"]
+        row(&harness, Card::Parts, "Crystalline Carbonide"),
+        ["Crystalline Carbonide", "Build", "…", "166"]
+    );
+    let lines = hover(&mut harness, Card::Parts, "Crystalline Carbonide", "Need");
+    has_all(&lines, &["Need", "166", "To build"]);
+
+    unfold(&mut harness, "Crystalline Carbonide", "Helium Fuel Block");
+    assert_eq!(
+        row(&harness, Card::Parts, "Helium Fuel Block"),
+        ["Helium Fuel Block", "Buy", "…", "5"]
     );
     assert_eq!(
-        cells(&harness, "Carbon Polymers"),
-        ["Carbon Polymers", "—", "98", "0", "—", "98"]
+        row(&harness, Card::Parts, "Crystallite Alloy"),
+        ["Crystallite Alloy", "Buy", "…", "98"]
+    );
+    assert_eq!(
+        row(&harness, Card::Parts, "Carbon Polymers"),
+        ["Carbon Polymers", "Buy", "…", "98"]
     );
 }
 
@@ -281,60 +287,108 @@ fn saved_plan_comes_back_the_same_after_a_restart() {
     let mut harness = start(&env);
     harness.run();
     p3_plan(&mut harness);
+    open_chip(&mut harness, "Plans");
     click(&mut harness, "Rename");
-    type_into(&mut harness, "New plan", "Hobgoblin 10");
-    click(&mut harness, "Rename");
+    set_field(&mut harness, "Plan name", "Hobgoblin 10");
     click(&mut harness, "Save");
-    assert!(!shown(&harness, "PLAN  Hobgoblin II × 10 (unsaved)"));
-    click(&mut harness, "New");
+    assert!(shown(&harness, "Hobgoblin 10"));
+    assert!(!shown(&harness, "(unsaved)"));
+    close(&mut harness);
     drop(harness);
 
     let mut restarted = start(&env);
     restarted.run();
-    assert!(!shown(&restarted, "PLAN  Hobgoblin II × 10"));
-    click(&mut restarted, "Hobgoblin 10");
-    assert!(shown(&restarted, "PLAN  Hobgoblin II × 10"));
-    assert_eq!(
-        cells(&restarted, "Hobgoblin I"),
-        ["Hobgoblin I", "10", "10", "0", "10", "—", "10", "1", "…"]
-    );
-    assert_eq!(
-        cells(&restarted, "Particle Accelerator Unit"),
-        [
-            "Particle Accelerator Unit",
-            "10",
-            "10",
-            "4",
-            "6",
-            "—",
-            "6",
-            "1",
-            "…"
-        ]
-    );
-    assert!(has_value(
-        &restarted,
-        "Raitaru null · Raitaru · null sec · 1 rigs"
-    ));
-    assert!(has_value(&restarted, "Forge sell, 5% price"));
+    assert!(shown(&restarted, "Hobgoblin 10"));
+    assert_eq!(chip_value(&restarted, "Build at"), "Raitaru null");
+    assert_eq!(chip_value(&restarted, "Prices"), "Forge sell 5%");
     assert_eq!(
         stored_rule(&env, "Hobgoblin 10"),
         PriceRule::SellFivePercent
     );
-    click(&mut restarted, "Pasted stock…");
-    assert!(has_value(
-        &restarted,
+    assert_eq!(
+        row(&restarted, Card::Parts, "Hobgoblin I"),
+        ["Hobgoblin I", "Build", "…", "10"]
+    );
+    assert_eq!(
+        row(&restarted, Card::Parts, "Particle Accelerator Unit"),
+        ["Particle Accelerator Unit", "Build", "…", "10"]
+    );
+    unfold(&mut restarted, "Hobgoblin I", "Tritanium");
+    unfold(
+        &mut restarted,
+        "Particle Accelerator Unit",
+        "Crystalline Carbonide",
+    );
+    has_all(
+        &hover(&mut restarted, Card::Parts, "Hobgoblin I", "Need"),
+        &[
+            "Need",
+            "10",
+            "Blueprint",
+            "ME 10",
+            "Runs",
+            "Jobs",
+            "1 × 10 runs",
+            "To build",
+        ],
+    );
+    has_all(
+        &hover(
+            &mut restarted,
+            Card::Parts,
+            "Particle Accelerator Unit",
+            "Need",
+        ),
+        &[
+            "Need",
+            "10",
+            "Own",
+            "4",
+            "Blueprint",
+            "ME 10",
+            "Jobs",
+            "1 × 6 runs",
+            "To build",
+        ],
+    );
+    has_all(
+        &hover(&mut restarted, Card::Parts, "Tritanium", "Need"),
+        &["Need", "4,307", "Own", "1,000", "3,307", "To buy"],
+    );
+    open_chip(&mut restarted, "Stock");
+    assert_eq!(
+        field_text(&restarted, "Paste what you own"),
         "Particle Accelerator Unit\t4\nTritanium\t1,000"
-    ));
-    restarted.get_by_label("Close window").click();
-    restarted.run();
+    );
+    close(&mut restarted);
+    an_edit_is_saved_at_once(&mut restarted);
+}
 
-    type_into(&mut restarted, "10", "11");
-    assert!(shown(&restarted, "PLAN  Hobgoblin II × 11 (unsaved)"));
-    click(&mut restarted, "New plan");
-    assert!(shown(&restarted, "Save changes to Hobgoblin 10?"));
-    click(&mut restarted, "Discard");
-    click(&mut restarted, "Hobgoblin 10");
-    assert!(shown(&restarted, "PLAN  Hobgoblin II × 10"));
-    assert!(!shown(&restarted, "PLAN  Hobgoblin II × 11 (unsaved)"));
+/// Changes the quantity of the plan on screen to 11, then leaves the plan and comes back to it.
+fn an_edit_is_saved_at_once(restarted: &mut Harness<'_, App>) {
+    open_chip(restarted, "Products");
+    enter(restarted, "Quantity Hobgoblin II", "11");
+    close(restarted);
+    assert_eq!(chip_value(restarted, "Products"), "× 11");
+    assert!(!shown(restarted, "(unsaved)"));
+    assert!(!shown(restarted, "Save"));
+    let id = restarted.state().build_plan().expect("the plan is open");
+    assert_eq!(
+        restarted
+            .state_mut()
+            .shared_mut()
+            .store
+            .plan_products(id)
+            .expect("the products"),
+        [mop_core::plan::PlanProduct {
+            type_id: 2456,
+            quantity: 11,
+        }]
+    );
+    open_chip(restarted, "Plans");
+    click(restarted, "+ Plan");
+    assert!(!shown(restarted, "Save changes to Hobgoblin 10?"));
+    click(restarted, "Cancel");
+    assert_eq!(chip_value(restarted, "Products"), "× 11");
+    assert!(shown(restarted, "Hobgoblin 10"));
 }

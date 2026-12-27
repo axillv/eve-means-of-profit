@@ -4,8 +4,6 @@
 use mop_core::money::Money;
 use mop_core::price_history::day_of;
 
-use super::data::ValuedPoint;
-
 /// A signed change, with its size against the earlier total.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Change {
@@ -60,41 +58,40 @@ pub enum SummaryError {
     Overflow,
 }
 
-/// The headline numbers of `points`, oldest first.
+/// The headline numbers of `points`, oldest first, each a moment and its total.
 ///
-/// `previous_at_latest_prices` is the point before the last valued at the last point's prices: with
-/// it, [`Summary::since`] splits the change since that point into price moves and everything else.
-/// Without points there is nothing to summarise.
+/// `previous_at_latest_prices` is the total of the point before the last valued at the last
+/// point's prices: with it, [`Summary::since`] splits the change since that point into price moves
+/// and everything else. Without points there is nothing to summarise.
 pub fn summarise(
-    points: &[ValuedPoint],
-    previous_at_latest_prices: Option<&ValuedPoint>,
+    points: &[(i64, Money)],
+    previous_at_latest_prices: Option<Money>,
 ) -> Result<Option<Summary>, SummaryError> {
     let Some((last, before)) = points.split_last() else {
         return Ok(None);
     };
 
     let over_range = match before.first() {
-        Some(first) => Some(RangeChange {
-            from_at: first.value.at,
-            change: change(first.total, last.total)?,
+        Some(&(from_at, total)) => Some(RangeChange {
+            from_at,
+            change: change(total, last.1)?,
         }),
         None => None,
     };
 
     let since = match (before.last(), previous_at_latest_prices) {
-        (Some(previous), Some(repriced)) => {
-            let change = change(previous.total, last.total)?;
-            let price_moves = repriced
-                .total
-                .checked_sub(previous.total)
+        (Some(&(from_at, previous_total)), Some(repriced_total)) => {
+            let change = change(previous_total, last.1)?;
+            let price_moves = repriced_total
+                .checked_sub(previous_total)
                 .ok_or(SummaryError::Overflow)?;
             let everything_else = last
-                .total
-                .checked_sub(repriced.total)
+                .1
+                .checked_sub(repriced_total)
                 .ok_or(SummaryError::Overflow)?;
             Some(Since {
-                from_at: previous.value.at,
-                from_day: day_of(previous.value.at),
+                from_at,
+                from_day: day_of(from_at),
                 change,
                 price_moves,
                 everything_else,
@@ -104,7 +101,7 @@ pub fn summarise(
     };
 
     Ok(Some(Summary {
-        total: last.total,
+        total: last.1,
         since,
         over_range,
     }))
@@ -147,38 +144,16 @@ fn percent(amount: Money, base: Money) -> Result<Option<i64>, SummaryError> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use mop_core::money::Money;
-    use mop_core::net_worth::PointValue;
 
     use super::{Summary, SummaryError, summarise};
-    use crate::net_worth::data::ValuedPoint;
-    use crate::net_worth::data::pricer::PriceSource;
 
     fn isk(text: &str) -> Money {
         Money::parse_isk(text).expect("test amount")
     }
 
-    /// A point with only its moment and total set.
-    fn point(at: i64, total: Money) -> ValuedPoint {
-        ValuedPoint {
-            value: PointValue {
-                at,
-                by_part: BTreeMap::new(),
-                by_character: BTreeMap::new(),
-                total: Money::ZERO,
-                unknown: BTreeMap::new(),
-                unpriced: BTreeMap::new(),
-                stale: Vec::new(),
-            },
-            plex_units: 0,
-            plex_value: Money::ZERO,
-            total,
-            unpriced: BTreeMap::new(),
-            source: PriceSource::Copy { published_at: None },
-            members: BTreeMap::new(),
-        }
+    fn point(at: i64, total: Money) -> (i64, Money) {
+        (at, total)
     }
 
     fn summarise_two(first: Money, last: Money) -> Result<Option<Summary>, SummaryError> {
@@ -191,7 +166,7 @@ mod tests {
         let last = point(1_000_000_000, isk("11,404,000.00"));
         let repriced = point(999_914_400, isk("10,792,000.00"));
 
-        let summary = summarise(&[previous, last], Some(&repriced))
+        let summary = summarise(&[previous, last], Some(repriced.1))
             .expect("summary")
             .expect("points");
         assert_eq!(summary.total, isk("11,404,000.00"));
@@ -224,7 +199,7 @@ mod tests {
         let repriced = point(999_914_400, isk("10,300,000.00"));
         let points = [first, previous, last];
 
-        let summary = summarise(&points, Some(&repriced))
+        let summary = summarise(&points, Some(repriced.1))
             .expect("summary")
             .expect("points");
         let since = summary.since.expect("since");
@@ -250,7 +225,7 @@ mod tests {
         let one = point(999_914_400, isk("10,600,000.00"));
         let repriced = point(999_914_400, isk("10,000,000.00"));
 
-        let summary = summarise(&[one], Some(&repriced))
+        let summary = summarise(&[one], Some(repriced.1))
             .expect("summary")
             .expect("points");
         assert_eq!(summary.total, isk("10,600,000.00"));

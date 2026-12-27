@@ -12,18 +12,6 @@ pub(super) fn copy_multibuy(harness: &mut Harness<'_, App>) -> String {
     copied_text(harness).expect("the multibuy text")
 }
 
-/// Opens the pasted stock window from the Stock row, then pastes `text` into its box.
-pub(super) fn paste(harness: &mut Harness<'_, App>, text: &str) {
-    click(harness, "Pasted stock…");
-    harness
-        .get_by(|node| node.role() == Role::MultilineTextInput)
-        .click();
-    harness.event(Event::Paste(text.to_owned()));
-    harness.run();
-    harness.get_by_label("Close window").click();
-    harness.run();
-}
-
 /// The text put on the clipboard by the frame just drawn, if any.
 pub(super) fn copied_text(harness: &Harness<'_, App>) -> Option<String> {
     harness
@@ -51,18 +39,7 @@ fn copy_multibuy_puts_the_lines_on_the_clipboard() {
         .click();
     // The copy is made in the frame of the click, and `run` would leave only the last frame's output.
     harness.step();
-    let copied = harness
-        .output()
-        .platform_output
-        .commands
-        .iter()
-        .find_map(|command| {
-            if let OutputCommand::CopyText(text) = command {
-                Some(text.clone())
-            } else {
-                None
-            }
-        });
+    let copied = copied_text(&harness);
     assert_eq!(
         copied.as_deref(),
         Some(

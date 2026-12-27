@@ -79,6 +79,7 @@ pub fn load(
     };
 
     let empty_rules = BTreeMap::new();
+    let empty_plex = BTreeMap::new();
     let mut valued = Vec::with_capacity(days.len());
     for point in &days {
         let rules = inputs.rules.get(&point.at).unwrap_or(&empty_rules);
@@ -94,7 +95,7 @@ pub fn load(
             value_point(
                 point,
                 &pricer,
-                inputs.plex_units(point.at),
+                inputs.plex.get(&point.at).unwrap_or(&empty_plex),
                 shown,
                 show_plex,
             )
@@ -117,7 +118,7 @@ pub fn load(
                 value_point(
                     previous,
                     &pricer,
-                    inputs.plex_units(previous.at),
+                    inputs.plex.get(&previous.at).unwrap_or(&empty_plex),
                     shown,
                     show_plex,
                 )
@@ -140,8 +141,8 @@ struct PriceInputs {
     copies: BTreeMap<i64, PointPrices>,
     /// The price rules in force at each point, by the point's time.
     rules: BTreeMap<i64, BTreeMap<RuleTarget, RuleValue>>,
-    /// The PLEX units of each point, summed over accounts, by the point's time.
-    plex: BTreeMap<i64, u64>,
+    /// The PLEX counts by account of each point, by the point's time.
+    plex: BTreeMap<i64, BTreeMap<i64, u64>>,
     /// The app-wide price for a type with no rule of its own.
     app_wide: PriceRule,
     /// The group and category of each type the game data holds.
@@ -178,11 +179,7 @@ impl PriceInputs {
                     .map_err(|error| error.to_string())?,
             );
             let counts = store.plex_at(point.at).map_err(|error| error.to_string())?;
-            let units = counts
-                .values()
-                .try_fold(0u64, |sum, count| sum.checked_add(*count))
-                .ok_or_else(|| "the PLEX count is too large".to_owned())?;
-            plex.insert(point.at, units);
+            plex.insert(point.at, counts);
         }
         let app_wide = store.value_price().map_err(|error| error.to_string())?;
         let types = priced_types(points);
@@ -215,11 +212,6 @@ impl PriceInputs {
             groups: TypeGroups::new(),
             history: History::new(),
         }
-    }
-
-    /// The point's PLEX units; 0 when the reading failed or the point had none.
-    fn plex_units(&self, at: i64) -> u64 {
-        self.plex.get(&at).copied().unwrap_or(0)
     }
 }
 

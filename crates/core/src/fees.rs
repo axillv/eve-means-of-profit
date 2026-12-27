@@ -13,6 +13,8 @@ use crate::money::{Money, Rate};
 
 /// Ten-thousandths of ISK per 0.01 ISK, times 1,000,000 ppm: divides a product to get cents.
 const CENT_RATE_DIVISOR: i128 = 100 * 1_000_000;
+/// As `CENT_RATE_DIVISOR`, with a second 1,000,000 ppm for a rate times a rate: relist cents.
+const RELIST_CENT_DIVISOR: i128 = 100 * 1_000_000 * 1_000_000;
 /// The broker part of an order is never below 100.00 ISK.
 const MINIMUM_BROKER_FEE: Money = Money::from_ten_thousandths(1_000_000);
 /// The structure SCC part, 0.5% unless the owner's setting says otherwise.
@@ -252,6 +254,55 @@ pub fn instant_sell(gross: Money, tax: Rate) -> Result<SellFees, FeeError> {
 /// A buy order: the broker fee when placed, nothing more.
 pub fn buy_order(value: Money, fee: BrokerFee) -> Result<BrokerCharge, FeeError> {
     broker_charge(value, fee)
+}
+
+/// The broker fee to change an order from `old_value` to `new_value`, at `advanced` Advanced
+/// Broker Relations level: the broker rate on the rise (never below zero) plus the broker rate
+/// times (50% less 6 percentage points per level) of the new value, rounded once to 0.01 ISK,
+/// and at least 100.00 ISK.
+pub fn relist_fee(
+    old_value: Money,
+    new_value: Money,
+    fee: BrokerFee,
+    advanced: u8,
+) -> Result<Money, FeeError> {
+    if old_value < Money::ZERO || new_value < Money::ZERO {
+        return Err(FeeError::Negative);
+    }
+    check_level(advanced)?;
+    let broker = match fee {
+        BrokerFee::Npc(rate) => i128::from(rate.ppm()),
+        BrokerFee::Structure { owner, scc } => i128::from(owner.ppm())
+            .checked_add(i128::from(scc.ppm()))
+            .ok_or(FeeError::Overflow)?,
+    };
+    let old = i128::from(old_value.ten_thousandths());
+    let new = i128::from(new_value.ten_thousandths());
+    let raise = new.checked_sub(old).ok_or(FeeError::Overflow)?.max(0);
+    // The relist discount in parts per million: 50% at level 0, 20% at level 5.
+    let discount = i128::from(advanced)
+        .checked_mul(60_000)
+        .ok_or(FeeError::Overflow)?;
+    let rate_factor = 500_000i128
+        .checked_sub(discount)
+        .ok_or(FeeError::Overflow)?;
+    // Both terms are kept in ten-thousandths over 1,000,000,000,000 so the sum is rounded once.
+    let raise_term = raise
+        .checked_mul(broker)
+        .and_then(|value| value.checked_mul(1_000_000))
+        .ok_or(FeeError::Overflow)?;
+    let new_term = new
+        .checked_mul(broker)
+        .and_then(|value| value.checked_mul(rate_factor))
+        .ok_or(FeeError::Overflow)?;
+    let total = raise_term.checked_add(new_term).ok_or(FeeError::Overflow)?;
+    let cents = div_round(total, RELIST_CENT_DIVISOR).ok_or(FeeError::Overflow)?;
+    let ten_thousandths = cents.checked_mul(100).ok_or(FeeError::Overflow)?;
+    let charge = i64::try_from(ten_thousandths)
+        .ok()
+        .map(Money::from_ten_thousandths)
+        .ok_or(FeeError::Overflow)?;
+    Ok(charge.max(MINIMUM_BROKER_FEE))
 }
 
 /// `value` times `rate`, rounded half away from zero to 0.01 ISK.
@@ -624,6 +675,91 @@ mod tests {
         assert_eq!(
             super::instant_sell(isk("-1.00"), ppm(75_000)),
             Err(FeeError::Negative)
+        );
+    }
+
+    #[test]
+    fn relist_fee_charges_the_new_value_discount_by_level() {
+        let fee = BrokerFee::Npc(ppm(10_000));
+        assert_eq!(
+            super::relist_fee(isk("23,958,000.00"), isk("23,716,000.00"), fee, 5),
+            Ok(isk("47,432.00"))
+        );
+        assert_eq!(
+            super::relist_fee(isk("23,958,000.00"), isk("23,716,000.00"), fee, 0),
+            Ok(isk("118,580.00"))
+        );
+    }
+
+    #[test]
+    fn relist_fee_does_not_round_its_two_parts_on_their_own() {
+        // 0.005 ISK on the rise and 100.005 ISK on the new value: 100.01, not 0.01 + 100.01.
+        let fee = BrokerFee::Npc(ppm(10_000));
+        assert_eq!(
+            super::relist_fee(isk("50,002.00"), isk("50,002.50"), fee, 5),
+            Ok(isk("100.01"))
+        );
+    }
+
+    #[test]
+    fn relist_fee_on_a_raise_rounds_the_whole_sum_once_to_cents() {
+        // The rise (6,499.95 ISK) at 1% is 64.9995 ISK and the new value (2,206,500.00 ISK)
+        // at 1% times 20% is 4,413.00 ISK; the exact 4,477.9995 ISK rounds half away to 4,478.00.
+        assert_eq!(
+            super::relist_fee(
+                isk("2,200,000.05"),
+                isk("2,206,500.00"),
+                BrokerFee::Npc(ppm(10_000)),
+                5
+            ),
+            Ok(isk("4,478.00"))
+        );
+    }
+
+    #[test]
+    fn relist_fee_is_never_below_100_isk() {
+        assert_eq!(
+            super::relist_fee(isk("50.00"), isk("50.00"), BrokerFee::Npc(ppm(10_000)), 5),
+            Ok(isk("100.00"))
+        );
+    }
+
+    #[test]
+    fn structure_relist_fee_adds_scc_to_the_broker_rate() {
+        let fee = BrokerFee::Structure {
+            owner: ppm(10_000),
+            scc: ppm(5_000),
+        };
+        // 1.5% times 20% of 23,716,000.00 ISK is 71,148.00 ISK.
+        assert_eq!(
+            super::relist_fee(isk("23,958,000.00"), isk("23,716,000.00"), fee, 5),
+            Ok(isk("71,148.00"))
+        );
+    }
+
+    #[test]
+    fn relist_fee_rejects_bad_levels_and_negative_values() {
+        let fee = BrokerFee::Npc(ppm(10_000));
+        assert_eq!(
+            super::relist_fee(isk("1.00"), isk("1.00"), fee, 6),
+            Err(FeeError::SkillLevel(6))
+        );
+        assert_eq!(
+            super::relist_fee(isk("-0.01"), isk("1.00"), fee, 5),
+            Err(FeeError::Negative)
+        );
+        assert_eq!(
+            super::relist_fee(isk("1.00"), isk("-0.01"), fee, 5),
+            Err(FeeError::Negative)
+        );
+    }
+
+    #[test]
+    fn relist_fee_overflow_is_an_error() {
+        let max = Money::from_ten_thousandths(i64::MAX);
+        assert_eq!(
+            super::relist_fee(Money::ZERO, max, BrokerFee::Npc(ppm(1_000_000)), 0),
+            Err(FeeError::Overflow)
         );
     }
 

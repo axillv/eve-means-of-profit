@@ -11,6 +11,8 @@ mod contracts;
 mod login;
 mod markets;
 mod net_worth;
+mod net_worth_pictures;
+mod orders;
 mod rail;
 mod today;
 mod wallet;
@@ -666,6 +668,7 @@ fn job(
         status,
         start: end - 86_400,
         end,
+        completed: None,
         facility_id: HOME_FORT,
         station_id: HOME_FORT,
         output_location_id: HOME_FORT,
@@ -983,7 +986,6 @@ fn rail(harness: &mut Harness<'_, App>, label: &str) {
     let hidden = match label {
         "Today" => Some(Page::Today),
         "What to build" => Some(Page::WhatToBuild),
-        "Build" => Some(Page::Build),
         _ => None,
     };
     if let Some(page) = hidden {

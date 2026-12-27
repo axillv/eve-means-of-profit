@@ -339,7 +339,7 @@ const CASES: [Case; 14] = [
         page: Page::NetWorth,
         missing: scopes::WALLET,
         line: "Not permitted: Wallet (Kessa Dorn)",
-        marker: "Right now",
+        marker: "No net worth history yet.",
     },
     Case {
         page: Page::Stockpiles,
@@ -351,7 +351,7 @@ const CASES: [Case; 14] = [
         page: Page::Build,
         missing: scopes::JOBS,
         line: "Not permitted: Jobs (Kessa Dorn)",
-        marker: "Plans",
+        marker: "New plan",
     },
     Case {
         page: Page::Markets,

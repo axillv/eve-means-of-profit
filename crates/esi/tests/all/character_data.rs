@@ -419,6 +419,40 @@ mod tests {
     }
 
     #[test]
+    fn a_delivered_job_keeps_when_it_was_delivered() {
+        // It ended at 10:30 and was delivered at 10:45.
+        let delivered = JOB.replace(
+            r#""status":"active""#,
+            r#""status":"delivered","completed_date":"2026-10-19T10:45:00Z""#,
+        );
+        let mut setup = setup(vec![ok(&[], &format!("[{delivered}]"))]);
+        let mut data = CharacterData::new(CHARACTER);
+        run(&mut setup, &mut data, Kind::Jobs, NOW).expect("jobs");
+        let job = data.jobs.expect("jobs held").data.remove(0);
+        assert_eq!(job.status, JobStatus::Delivered);
+        assert_eq!(
+            (job.end, job.completed),
+            (1_792_405_800, Some(1_792_406_700))
+        );
+
+        // A job saved before the app read that date still loads.
+        let mut saved = serde_json::to_value(&job).expect("the job is written");
+        saved
+            .as_object_mut()
+            .expect("an object")
+            .remove("completed")
+            .expect("the date is saved");
+        let old: Job = serde_json::from_value(saved).expect("the old job loads");
+        assert_eq!(
+            old,
+            Job {
+                completed: None,
+                ..job
+            }
+        );
+    }
+
+    #[test]
     fn jobs_are_read_with_finished_ones() {
         let body = format!("[{JOB}]");
         let mut setup = setup(vec![ok(&[], &body)]);
@@ -436,6 +470,7 @@ mod tests {
                 status: JobStatus::Active,
                 start: 1_792_402_200,
                 end: 1_792_405_800,
+                completed: None,
                 facility_id: 60_003_760,
                 station_id: 60_003_760,
                 output_location_id: 60_003_760,

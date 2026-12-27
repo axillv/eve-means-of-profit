@@ -200,6 +200,47 @@ impl Store {
         Ok(records)
     }
 
+    /// Every character with any record, once each: ids in rising order, then names in order.
+    pub fn net_worth_characters(&self) -> Result<Vec<CharacterKey>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT character_id, character_name FROM net_worth_records")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, Option<i64>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        let mut ids = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        for (index, (id, name)) in rows.into_iter().enumerate() {
+            match (id, name) {
+                (Some(id), None) => {
+                    let position = i64::try_from(index).map_err(|error| {
+                        StoreError::BadData(format!("{RECORDS} has too many rows: {error}"))
+                    })?;
+                    ids.insert(from_stored(id, RECORDS, position, "character_id")?);
+                }
+                (None, Some(name)) => {
+                    names.insert(name);
+                }
+                _ => {
+                    return Err(StoreError::BadData(format!(
+                        "{RECORDS} row {index}, column character_id: needs exactly one of an id or a name"
+                    )));
+                }
+            }
+        }
+        Ok(ids
+            .into_iter()
+            .map(CharacterKey::Id)
+            .chain(names.into_iter().map(CharacterKey::Name))
+            .collect())
+    }
+
     /// Saves the prices of `day`. A price that is `None` keeps the stored value of that day.
     pub fn save_prices(&mut self, day: i64, prices: &[(TypeId, ItemPrices)]) -> Result<()> {
         let tx = self.conn.transaction()?;
@@ -961,6 +1002,58 @@ mod tests {
         assert_eq!(
             store.plex_counts(a).expect("counts"),
             vec![(1_000_000_000, 500), (1_000_604_800, 650)]
+        );
+    }
+
+    #[test]
+    fn net_worth_characters_lists_ids_then_names_once_each() {
+        let (_dir, _path, mut store) = open_temp();
+        let seen = Snapshot::Seen(Holdings {
+            wallet: Some(Money::from_ten_thousandths(100)),
+            assets: Some(BTreeMap::new()),
+            sell_orders: None,
+            buy_escrow: None,
+            jobs_output: Some(BTreeMap::new()),
+            contracts: Some(mop_core::net_worth::ContractHoldings::default()),
+        });
+        let records = [
+            (CharacterKey::Id(2), 100, seen.clone()),
+            (CharacterKey::Id(1), 200, seen.clone()),
+            (CharacterKey::Id(2), 300, seen),
+            (CharacterKey::Id(1), 400, Snapshot::Removed),
+        ];
+        for (character, at, snapshot) in records {
+            store
+                .add_record(&Record {
+                    character,
+                    at,
+                    snapshot,
+                })
+                .expect("the record is written");
+        }
+        let imported = Snapshot::Imported(BTreeMap::from([(
+            Part::Wallet,
+            Money::from_ten_thousandths(5),
+        )]));
+        let named = CharacterKey::Name("Zed".to_owned());
+        store
+            .import_records(&[
+                Record {
+                    character: named.clone(),
+                    at: 50,
+                    snapshot: imported.clone(),
+                },
+                Record {
+                    character: named.clone(),
+                    at: 60,
+                    snapshot: imported,
+                },
+            ])
+            .expect("the imported records are written");
+
+        assert_eq!(
+            store.net_worth_characters().expect("characters"),
+            vec![CharacterKey::Id(1), CharacterKey::Id(2), named]
         );
     }
 

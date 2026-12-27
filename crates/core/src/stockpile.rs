@@ -415,7 +415,7 @@ pub fn percent_full(have: u64, target: u64) -> Option<u8> {
 }
 
 /// True when some filter takes this entry: its character, its place and the entry's source.
-pub(crate) fn matches_any(
+pub fn matches_any(
     filters: &[Filter],
     character: CharacterId,
     place: LocationId,

@@ -1,13 +1,16 @@
 pub mod load;
 pub mod pricer;
+pub mod read;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use mop_core::industry::TypeId;
 use mop_core::money::Money;
 use mop_core::net_worth::{
-    CharacterKey, Member, NetWorthError, Part, Point, PointValue, Snapshot, value_with,
+    CharacterKey, Member, NetWorthError, Part, Point, PointValue, Snapshot, value_member,
+    value_with,
 };
+use mop_core::price_history::day_of;
 use mop_market::plex::PLEX;
 
 use self::pricer::{PriceSource, Pricer};
@@ -18,8 +21,12 @@ use self::pricer::{PriceSource, Pricer};
 pub struct ValuedPoint {
     /// The point's parts and characters, priced with the pricer.
     pub value: PointValue,
-    /// The typed PLEX count of the point's day, as given.
+    /// The typed PLEX count of the point's day, summed over accounts.
     pub plex_units: u64,
+    /// The typed PLEX count of each account of the point's day, as given.
+    pub plex_by_account: BTreeMap<i64, u64>,
+    /// The PLEX price used for the vault; `None` when it is not shown, has no units, or is unpriced.
+    pub plex_price: Option<Money>,
     /// The vault's value: the PLEX price times the units, or 0 when it is not shown or unpriced.
     pub plex_value: Money,
     /// The value of the shown parts plus the vault.
@@ -43,24 +50,34 @@ pub struct MemberValue {
     pub imported: bool,
     /// Parts whose amount is not known.
     pub unknown: BTreeSet<Part>,
+    /// Units with no price at the basis, by part and type; only parts with unpriced units are listed.
+    pub unpriced: BTreeMap<Part, BTreeMap<TypeId, u64>>,
 }
 
 /// Values one point with `pricer`, whose day is the point's own, and adds the PLEX vault.
 ///
-/// `plex_units` is the typed PLEX count of the point's day, summed over accounts by the caller.
-/// With `show_plex` true and units to add, the vault is priced like any type: no price leaves its
-/// units in `unpriced` instead. PLEX items in the point's own assets are valued apart from the
-/// vault, which is extra.
+/// `plex` is the typed PLEX count of each account on the point's day; they are summed, and a sum
+/// that does not fit is an overflow. With `show_plex` true and units to add, the vault is priced
+/// like any type: no price leaves its units in `unpriced` instead. PLEX items in the point's own
+/// assets are valued apart from the vault, which is extra.
 pub fn value_point(
     point: &Point,
     pricer: &Pricer,
-    plex_units: u64,
+    plex: &BTreeMap<i64, u64>,
     shown: &BTreeSet<Part>,
     show_plex: bool,
 ) -> Result<ValuedPoint, NetWorthError> {
     let price = |type_id: TypeId, _day: i64| pricer.price(type_id);
     let value = value_with(point, &price, shown)?;
 
+    let mut plex_units = 0u64;
+    for &count in plex.values() {
+        plex_units = plex_units
+            .checked_add(count)
+            .ok_or(NetWorthError::Overflow)?;
+    }
+
+    let mut plex_price = None;
     let mut plex_value = Money::ZERO;
     let mut unpriced = value.unpriced.clone();
     if show_plex && plex_units > 0 {
@@ -69,6 +86,7 @@ pub fn value_point(
                 plex_value = price
                     .checked_mul_qty(plex_units)
                     .ok_or(NetWorthError::Overflow)?;
+                plex_price = Some(price);
             }
             None => {
                 let units = unpriced.entry(PLEX).or_insert(0);
@@ -90,6 +108,8 @@ pub fn value_point(
     Ok(ValuedPoint {
         value,
         plex_units,
+        plex_by_account: plex.clone(),
+        plex_price,
         plex_value,
         total,
         unpriced,
@@ -103,22 +123,23 @@ fn member_values(
     point: &Point,
     price: &dyn Fn(TypeId, i64) -> Option<Money>,
 ) -> Result<BTreeMap<CharacterKey, MemberValue>, NetWorthError> {
-    let all_shown: BTreeSet<Part> = Part::ALL.iter().copied().collect();
+    let day = day_of(point.at);
     let mut values = BTreeMap::new();
     for (key, member) in &point.members {
-        let one = Point {
-            at: point.at,
-            members: BTreeMap::from([(key.clone(), member.clone())]),
-        };
-        let valued = value_with(&one, price, &all_shown)?;
-        let unknown = valued.unknown.into_keys().collect();
+        let valued = value_member(&member.snapshot, price, day)?;
+        let unpriced = valued
+            .unpriced
+            .into_iter()
+            .filter(|(_, units)| !units.is_empty())
+            .collect();
         values.insert(
             key.clone(),
             MemberValue {
-                parts: valued.by_part,
+                parts: valued.parts,
                 record_at: member.record_at,
                 imported: is_imported(member),
-                unknown,
+                unknown: valued.unknown,
+                unpriced,
             },
         );
     }
@@ -164,6 +185,10 @@ mod tests {
 
     fn all_parts() -> BTreeSet<Part> {
         Part::ALL.iter().copied().collect()
+    }
+
+    fn counts(pairs: &[(i64, u64)]) -> BTreeMap<i64, u64> {
+        pairs.iter().copied().collect()
     }
 
     fn row(five_percent: &str) -> SummaryRow {
@@ -227,7 +252,7 @@ mod tests {
     fn price_point(
         point: &Point,
         copy: &PointPrices,
-        plex_units: u64,
+        plex: &BTreeMap<i64, u64>,
         shown: &BTreeSet<Part>,
         show_plex: bool,
     ) -> Result<ValuedPoint, NetWorthError> {
@@ -242,7 +267,7 @@ mod tests {
             PriceRule::SellFivePercent,
             &groups,
         );
-        value_point(point, &pricer, plex_units, shown, show_plex)
+        value_point(point, &pricer, plex, shown, show_plex)
     }
 
     #[test]
@@ -250,10 +275,12 @@ mod tests {
         let point = main_point();
         let copy = copy(true);
         let all = all_parts();
-        let valued = price_point(&point, &copy, 500, &all, true).expect("value");
+        let valued = price_point(&point, &copy, &counts(&[(1, 500)]), &all, true).expect("value");
 
         assert_eq!(valued.value.total, isk("18,308,667.89"));
         assert_eq!(valued.plex_units, 500);
+        assert_eq!(valued.plex_by_account, counts(&[(1, 500)]));
+        assert_eq!(valued.plex_price, Some(isk("5,200,000.00")));
         assert_eq!(valued.plex_value, isk("2,600,000,000.00"));
         assert_eq!(valued.total, isk("2,618,308,667.89"));
         assert!(valued.unpriced.is_empty());
@@ -270,7 +297,7 @@ mod tests {
             .copied()
             .filter(|&part| part != Part::SellOrders)
             .collect();
-        let valued = price_point(&point, &copy, 500, &shown, true).expect("value");
+        let valued = price_point(&point, &copy, &counts(&[(1, 500)]), &shown, true).expect("value");
         assert_eq!(valued.value.total, isk("12,188,667.89"));
         assert_eq!(valued.total, isk("2,612,188,667.89"));
         assert_eq!(valued.value.by_part[&Part::SellOrders], isk("6,120,000.00"));
@@ -282,15 +309,17 @@ mod tests {
         let copy = copy(true);
         let all = all_parts();
 
-        let hidden = price_point(&point, &copy, 500, &all, false).expect("value");
+        let hidden = price_point(&point, &copy, &counts(&[(1, 500)]), &all, false).expect("value");
         assert_eq!(hidden.plex_units, 500);
+        assert_eq!(hidden.plex_price, None);
         assert_eq!(hidden.plex_value, Money::ZERO);
         assert_eq!(hidden.total, isk("18,308,667.89"));
         assert!(hidden.unpriced.is_empty());
 
         for show_plex in [false, true] {
-            let none = price_point(&point, &copy, 0, &all, show_plex).expect("value");
+            let none = price_point(&point, &copy, &counts(&[]), &all, show_plex).expect("value");
             assert_eq!(none.plex_units, 0);
+            assert_eq!(none.plex_price, None);
             assert_eq!(none.plex_value, Money::ZERO);
             assert_eq!(none.total, isk("18,308,667.89"));
             assert!(!none.unpriced.contains_key(&PLEX));
@@ -303,7 +332,9 @@ mod tests {
         let all = all_parts();
         let unpriced_copy = copy(false);
 
-        let valued = price_point(&point, &unpriced_copy, 500, &all, true).expect("value");
+        let valued =
+            price_point(&point, &unpriced_copy, &counts(&[(1, 500)]), &all, true).expect("value");
+        assert_eq!(valued.plex_price, None);
         assert_eq!(valued.plex_value, Money::ZERO);
         assert_eq!(valued.total, isk("18,308,667.89"));
         assert_eq!(valued.unpriced, BTreeMap::from([(PLEX, 500)]));
@@ -317,12 +348,26 @@ mod tests {
             jobs_output: Some(BTreeMap::from([(PAU, 10)])),
             contracts: Some(ContractHoldings::default()),
         }));
-        let valued =
-            price_point(&with_plex_assets, &unpriced_copy, 500, &all, true).expect("value");
+        let valued = price_point(
+            &with_plex_assets,
+            &unpriced_copy,
+            &counts(&[(1, 500)]),
+            &all,
+            true,
+        )
+        .expect("value");
+        assert_eq!(valued.plex_price, None);
         assert_eq!(valued.unpriced, BTreeMap::from([(PLEX, 502)]));
 
         // With PLEX's row back the asset items are priced like any other, and the vault too.
-        let valued = price_point(&with_plex_assets, &copy(true), 500, &all, true).expect("value");
+        let valued = price_point(
+            &with_plex_assets,
+            &copy(true),
+            &counts(&[(1, 500)]),
+            &all,
+            true,
+        )
+        .expect("value");
         assert!(valued.unpriced.is_empty());
         assert_eq!(valued.plex_value, isk("2,600,000,000.00"));
         assert_eq!(valued.value.by_part[&Part::Assets], isk("20,192,000.00"));
@@ -341,10 +386,11 @@ mod tests {
         let mut point = main_point();
         let copy = copy(true);
         let all = all_parts();
-        let valued = price_point(&point, &copy, 500, &all, true).expect("value");
+        let valued = price_point(&point, &copy, &counts(&[(1, 500)]), &all, true).expect("value");
 
         let main = &valued.members[&main_key()];
         assert_eq!(main.parts.len(), 8);
+        assert!(main.unpriced.is_empty());
         assert_eq!(main.parts[&Part::Wallet], isk("1,234,567.89"));
         assert_eq!(main.parts[&Part::Assets], isk("9,792,000.00"));
         assert_eq!(main.parts[&Part::SellOrders], isk("6,120,000.00"));
@@ -367,7 +413,7 @@ mod tests {
                 ])),
             },
         );
-        let valued = price_point(&point, &copy, 500, &all, true).expect("value");
+        let valued = price_point(&point, &copy, &counts(&[(1, 500)]), &all, true).expect("value");
 
         let imported = &valued.members[&name];
         assert_eq!(imported.parts.len(), 8);
@@ -412,7 +458,7 @@ mod tests {
             PriceRule::SellFivePercent,
             &groups,
         );
-        let valued = value_point(&point, &pricer, 0, &all_parts(), true).expect("value");
+        let valued = value_point(&point, &pricer, &counts(&[]), &all_parts(), true).expect("value");
         assert_eq!(
             valued.source,
             PriceSource::History {
@@ -426,7 +472,7 @@ mod tests {
         let point = main_point();
         let copy = copy(true);
         assert_eq!(
-            price_point(&point, &copy, 1 << 40, &all_parts(), true),
+            price_point(&point, &copy, &counts(&[(1, 1 << 40)]), &all_parts(), true),
             Err(NetWorthError::Overflow)
         );
     }
@@ -450,7 +496,37 @@ mod tests {
             &groups,
         );
         assert_eq!(
-            value_point(&point, &pricer, 1, &all_parts(), true),
+            value_point(&point, &pricer, &counts(&[(1, 1)]), &all_parts(), true),
+            Err(NetWorthError::Overflow)
+        );
+    }
+
+    #[test]
+    fn plex_units_are_summed_over_accounts() {
+        let point = main_point();
+        let copy = copy(true);
+        let all = all_parts();
+        let valued = price_point(&point, &copy, &counts(&[(10, 300), (20, 200)]), &all, true)
+            .expect("value");
+        assert_eq!(valued.plex_units, 500);
+        assert_eq!(valued.plex_by_account, counts(&[(10, 300), (20, 200)]));
+        assert_eq!(valued.plex_price, Some(isk("5,200,000.00")));
+        assert_eq!(valued.plex_value, isk("2,600,000,000.00"));
+        assert_eq!(valued.total, isk("2,618,308,667.89"));
+    }
+
+    #[test]
+    fn plex_counts_that_overflow_are_an_error() {
+        let point = main_point();
+        let copy = copy(true);
+        assert_eq!(
+            price_point(
+                &point,
+                &copy,
+                &counts(&[(1, u64::MAX), (2, u64::MAX)]),
+                &all_parts(),
+                true
+            ),
             Err(NetWorthError::Overflow)
         );
     }

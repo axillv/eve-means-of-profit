@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn a_plan_shows_its_rule_and_a_pick_is_unsaved_until_it_is_saved() {
+fn a_plan_shows_its_rule_and_a_pick_saves_it_at_once() {
     let env = make_env(&standard_facilities());
     let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
         .expect("the store opens")
@@ -31,26 +31,18 @@ fn a_plan_shows_its_rule_and_a_pick_is_unsaved_until_it_is_saved() {
     drop(store);
     let mut harness = start(&env);
     harness.run();
-    click(&mut harness, "Buy rule");
-    assert!(has_value(&harness, "Forge buy, highest"));
+    assert!(shown(&harness, "Buy rule"));
+    assert_eq!(chip_value(&harness, "Prices"), "Forge buy highest");
 
-    pick(
-        &mut harness,
-        "Forge buy, highest",
-        "Forge sell, weighted average",
-    );
-    assert!(
-        harness
-            .query_all_by_label_contains("(unsaved)")
-            .next()
-            .is_some(),
-        "the plan is marked unsaved"
-    );
-    click(&mut harness, "Save");
+    open_chip(&mut harness, "Prices");
+    click(&mut harness, "Forge sell, weighted average");
+    assert_eq!(chip_value(&harness, "Prices"), "Forge sell average");
     assert_eq!(
         stored_rule(&env, "Buy rule"),
         PriceRule::SellWeightedAverage
     );
+    assert!(!shown(&harness, "(unsaved)"));
+    assert!(!shown(&harness, "Save"));
 }
 
 #[test]
@@ -93,12 +85,13 @@ fn a_new_plan_takes_the_default_rule_and_an_older_plan_keeps_its_own() {
     let mut harness = start(&env);
     harness.run();
 
-    click(&mut harness, "New");
-    assert!(has_value(&harness, "Forge buy, middle"));
+    create_plan(&mut harness, "hobgoblin", "Hobgoblin II", "10");
+    assert_eq!(chip_value(&harness, "Prices"), "Forge buy middle");
+    assert_eq!(stored_rule(&env, "Hobgoblin II × 10"), PriceRule::BuyMedian);
 
-    click(&mut harness, "Old buy");
-    assert!(has_value(&harness, "Forge buy, highest"));
+    open_plan(&mut harness, "Old buy");
+    assert_eq!(chip_value(&harness, "Prices"), "Forge buy highest");
 
-    click(&mut harness, "Old walk");
-    assert!(has_value(&harness, "Forge sell, 5% price"));
+    open_plan(&mut harness, "Old walk");
+    assert_eq!(chip_value(&harness, "Prices"), "Forge sell 5%");
 }

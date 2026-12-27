@@ -65,12 +65,12 @@ use mop_update::release::{Platform, Release};
 use mop_update::{UpdateError, Version, flow, pending, verify};
 
 use assets::AssetsPage;
-use build::{BuildPage, BuildPanel};
+use build::BuildPage;
 use claims::ClaimsState;
 use first_run::{Reply, Startup};
 use jobs::{JobsPage, JobsPanel};
-use net_worth::{NetWorthPage, NetWorthPanel};
-use orders::{OrdersPage, OrdersPanel};
+use net_worth::NetWorthPage;
+use orders::OrdersPage;
 use rail::Page;
 use selection::Selection;
 use session::{EveAccess, Loaded, Session};
@@ -203,7 +203,7 @@ pub struct Shared {
     pub session: Session,
     /// The item, place and character picked on the pages. Not saved.
     pub selection: Selection,
-    /// The EVE industry data the Steps table reads: cost indices and adjusted prices.
+    /// The EVE industry data the Build page reads: cost indices and adjusted prices.
     pub industry: IndustryData,
     /// The live plan reservations and the running jobs, read by every page.
     pub claims: ClaimsState,
@@ -269,51 +269,14 @@ impl Shared {
     }
 }
 
-/// Saves the open panels of `page` under `panels.<page>`; `None` is no change and saves nothing. A
-/// save that fails becomes an error notice.
-fn save_panels(cx: &mut Shared, page: &str, text: Option<String>) {
-    let Some(text) = text else {
-        return;
-    };
-    if let Err(error) = cx.store.set_setting(&format!("panels.{page}"), &text) {
-        cx.notices.push(Notice::error(format!(
-            "Could not save the settings: {error}"
-        )));
-    }
-}
-
 /// The page docks, each shaped by its saved panel list.
 struct Docks {
-    build: DockState<BuildPanel>,
-    net_worth: DockState<NetWorthPanel>,
-    orders: DockState<OrdersPanel>,
     jobs: DockState<JobsPanel>,
 }
 
 /// Builds every page's dock from its default layout and the panel list saved for it.
 fn saved_docks(store: &Store) -> Result<Docks, mop_store::StoreError> {
     Ok(Docks {
-        build: dock::with_saved(
-            store,
-            "build",
-            dock::build_layout(),
-            &dock::BUILD_PANELS,
-            BuildPanel::title,
-        )?,
-        net_worth: dock::with_saved(
-            store,
-            "net_worth",
-            dock::net_worth_layout(),
-            &dock::NET_WORTH_PANELS,
-            NetWorthPanel::title,
-        )?,
-        orders: dock::with_saved(
-            store,
-            "orders",
-            dock::orders_layout(),
-            &[OrdersPanel::Orders],
-            OrdersPanel::title,
-        )?,
         jobs: dock::with_saved(
             store,
             "jobs",
@@ -1234,14 +1197,11 @@ pub struct App {
     page: Page,
     what_to_build_page: WhatToBuildPage,
     build_page: BuildPage,
-    build_dock: DockState<BuildPanel>,
     assets_page: AssetsPage,
     net_worth_page: NetWorthPage,
-    net_worth_dock: DockState<NetWorthPanel>,
     net_worth_seen: BTreeMap<u64, u64>,
     net_worth_started: bool,
     orders_page: OrdersPage,
-    orders_dock: DockState<OrdersPanel>,
     wallet_page: wallet::page::WalletPage,
     contracts_page: contracts::page::ContractsPage,
     jobs_page: JobsPage,
@@ -1408,14 +1368,11 @@ impl App {
             page_saved: page,
             what_to_build_page: WhatToBuildPage::default(),
             build_page: BuildPage::default(),
-            build_dock: docks.build,
             assets_page: AssetsPage::default(),
             net_worth_page: NetWorthPage::default(),
-            net_worth_dock: docks.net_worth,
             net_worth_seen: BTreeMap::new(),
             net_worth_started: false,
-            orders_page: OrdersPage,
-            orders_dock: docks.orders,
+            orders_page: OrdersPage::default(),
             wallet_page: wallet::page::WalletPage::default(),
             contracts_page: contracts::page::ContractsPage::default(),
             jobs_page: JobsPage,
@@ -1463,6 +1420,16 @@ impl App {
     /// How many times the Stockpiles page data was rebuilt.
     pub fn stockpiles_loads(&self) -> u64 {
         self.stockpiles_page.loads()
+    }
+
+    /// The plan on screen on the Build page.
+    pub fn build_plan(&self) -> Option<i64> {
+        self.build_page.selected
+    }
+
+    /// How many times the Build page was worked out.
+    pub fn build_loads(&self) -> u64 {
+        self.build_page.loads()
     }
 
     /// Sets what hides the app on a close request; returning false lets the close go through.
@@ -1767,41 +1734,23 @@ impl App {
             Page::Markets => markets::page::show(ui, &mut self.shared),
             Page::WhatToBuild => self.show_what_to_build(ui),
             Page::Build => {
-                let text = dock::show_page(
+                build::show(
+                    &mut self.build_page,
+                    &mut self.stockpiles_page,
                     ui,
-                    &style,
-                    "build",
-                    &dock::BUILD_PANELS,
-                    &mut self.build_dock,
-                    BuildPanel::title,
-                    |ui, panel| build::show(&mut self.build_page, panel, ui, &mut self.shared),
+                    &mut self.shared,
                 );
-                save_panels(&mut self.shared, "build", text);
+                self.open_built_plan();
             }
             Page::Assets => {
                 assets::page::show(ui, &mut self.shared, &mut self.assets_page);
             }
             Page::NetWorth => {
-                let text = dock::show_page(
-                    ui,
-                    &style,
-                    "net_worth",
-                    &dock::NET_WORTH_PANELS,
-                    &mut self.net_worth_dock,
-                    NetWorthPanel::title,
-                    |ui, panel| {
-                        net_worth::show(&mut self.net_worth_page, panel, ui, &mut self.shared);
-                    },
-                );
-                save_panels(&mut self.shared, "net_worth", text);
+                net_worth::page::show(ui, &mut self.shared, &mut self.net_worth_page);
             }
-            Page::Orders => dock::show_locked(
-                ui,
-                &style,
-                &mut self.orders_dock,
-                OrdersPanel::title,
-                |ui, panel| orders::show(&mut self.orders_page, panel, ui, &mut self.shared),
-            ),
+            Page::Orders => {
+                orders::page::show(ui, &mut self.shared, &mut self.orders_page);
+            }
             Page::Wallet => {
                 wallet::page::show(ui, &mut self.shared, &mut self.wallet_page);
             }
@@ -1838,25 +1787,14 @@ impl App {
         }
     }
 
-    /// Opens the plan a `Build what is short` click made, once the Stockpiles page has been drawn.
-    /// A request skips a plan already on screen, so that one is loaded directly; a plan with
-    /// unsaved edits asks about leaving first.
+    /// Opens the plan a `Build what is short` click made, once the page it was clicked on is drawn.
     fn open_built_plan(&mut self) {
         let Some(id) = self.stockpiles_page.open_plan.take() else {
             return;
         };
         self.go_to(Page::Build);
-        if self.build_page.selected == Some(id) {
-            if self.build_page.dirty {
-                self.build_page.dialog =
-                    Some(build::state::Dialog::Leave(build::state::Next::Select(id)));
-            } else {
-                self.build_page.load(id, &mut self.shared);
-            }
-        } else {
-            self.build_page
-                .request(build::state::Next::Select(id), &mut self.shared);
-        }
+        self.build_page.open_plan(id);
+        self.ctx.request_repaint();
     }
 
     fn first_run_screen(&mut self, ui: &mut Ui) {
@@ -1926,6 +1864,7 @@ impl App {
         characters::tick(&mut self.shared, &self.ctx);
         markets::history_import::tick(&mut self.shared, &self.ctx);
         markets::hub_update::tick(&mut self.shared, &self.ctx);
+        orders::page::tick(&mut self.shared, &self.ctx, &mut self.orders_page);
         // The keep-refreshing setting's own tick: one quiet refresh each time its gap runs out.
         self.refresh_when_due();
         self.refresh_industry_when_due();
@@ -2232,7 +2171,7 @@ impl App {
     fn refresh_industry_when_due(&mut self) {
         if !self.industry_loaded
             || !matches!(self.page, Page::Build)
-            || self.build_page.record.is_none()
+            || self.build_page.selected.is_none()
         {
             return;
         }
@@ -3402,44 +3341,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tick_saves_the_open_panels_under_the_page_key() {
-        let dir = TempDir::new().expect("a temp folder");
-        let mut cx = shared(&dir);
-        save_panels(&mut cx, "build", Some("Plans,Buy list".to_owned()));
-        assert_eq!(
-            cx.store
-                .setting("panels.build")
-                .expect("the setting reads")
-                .as_deref(),
-            Some("Plans,Buy list")
-        );
-        save_panels(&mut cx, "build", None);
-        assert_eq!(
-            cx.store
-                .setting("panels.build")
-                .expect("the setting reads")
-                .as_deref(),
-            Some("Plans,Buy list"),
-            "no tick saves nothing"
-        );
-    }
-
-    #[test]
-    fn a_failed_panel_save_becomes_an_error_notice() {
-        let dir = TempDir::new().expect("a temp folder");
-        let mut cx = shared(&dir);
-        // A space is not allowed in a setting name, so the store refuses the key.
-        save_panels(&mut cx, "Build page", Some("Plans".to_owned()));
-        assert_eq!(cx.notices.len(), 1);
-        assert!(
-            cx.notices[0]
-                .text
-                .starts_with("Could not save the settings:"),
-            "the notice names the save failure"
-        );
-    }
-
-    #[test]
     fn a_window_geometry_parses_and_writes_back_its_text() {
         let geometry = WindowGeometry::parse("1280x800@100,50").expect("the geometry parses");
         assert_eq!(geometry.size, vec2(1280.0, 800.0));
@@ -4156,45 +4057,18 @@ mod tests {
         assert_eq!(app.build_page.selected, Some(id));
         assert_eq!(app.stockpiles_page.open_plan, None);
 
-        // The plan is on screen with an unsaved edit: the leave dialog asks first.
-        app.build_page.dirty = true;
-        app.page = Page::Stockpiles;
-        app.stockpiles_page.open_plan = Some(id);
-        app.open_built_plan();
-        assert_eq!(app.page, Page::Build);
-        assert_eq!(
-            app.build_page.dialog,
-            Some(build::state::Dialog::Leave(build::state::Next::Select(id)))
-        );
-
-        // Leaving loads the plan again and drops the edit.
-        app.build_page
-            .go(build::state::Next::Select(id), &mut app.shared);
-        assert!(!app.build_page.dirty);
-        assert_eq!(app.build_page.selected, Some(id));
-
-        // A different plan on screen with unsaved edits is asked about through the usual request.
+        // Another click opens the plan it made over the one on screen.
         let other = app
             .shared
             .store
             .create_plan(&record("Kit (short) 2"), NOW)
             .expect("the other plan is saved");
-        app.build_page.dirty = true;
         app.page = Page::Stockpiles;
         app.stockpiles_page.open_plan = Some(other);
         app.open_built_plan();
         assert_eq!(app.page, Page::Build);
-        assert_eq!(
-            app.build_page.dialog,
-            Some(build::state::Dialog::Leave(build::state::Next::Select(
-                other
-            )))
-        );
-        assert_eq!(
-            app.build_page.selected,
-            Some(id),
-            "the plan on screen waits for the answer"
-        );
+        assert_eq!(app.build_page.selected, Some(other));
+        assert_eq!(app.stockpiles_page.open_plan, None);
     }
 
     #[test]
@@ -4632,20 +4506,16 @@ mod tests {
                 page.label()
             );
         }
-        harness.state_mut().show_page(Page::Setup);
-        harness.run_steps(2);
-        assert_eq!(
-            harness.query_all_by_label("Panels").count(),
-            0,
-            "Settings draws no Panels menu"
-        );
-        harness.state_mut().show_page(Page::Build);
-        harness.run_steps(2);
-        assert_eq!(
-            harness.query_all_by_label("Panels").count(),
-            1,
-            "Build keeps its Panels menu"
-        );
+        for page in [Page::Setup, Page::Build, Page::Stockpiles] {
+            harness.state_mut().show_page(page);
+            harness.run_steps(2);
+            assert_eq!(
+                harness.query_all_by_label("Panels").count(),
+                0,
+                "{} draws no Panels menu",
+                page.label()
+            );
+        }
     }
 
     #[test]

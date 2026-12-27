@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-//! Acceptance tests for the Build page: the plans, the plan inputs, the pasted stock and the steps.
+//! Acceptance tests for the Build page: the plans, the plan inputs, the pasted stock and the parts.
 //! The game data is the build 3607705 fixture, imported in the test. The user data is a temp store
 //! with the facilities the plans use. The clock is fixed at 1,000,000.
 
@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::accesskit::Role;
-use egui::{Event, Key, Modifiers, vec2};
+use egui::vec2;
 use egui_kittest::Harness;
-use egui_kittest::kittest::{NodeT, Queryable, by};
+use egui_kittest::kittest::{Queryable, by};
 use eve_means_of_profit::build::prices::Prices;
 use eve_means_of_profit::session::NoEve;
 use eve_means_of_profit::{App, AppConfig};
@@ -26,11 +26,14 @@ use mop_sde::{Facility, Fetch, FetchError, Security, import};
 use mop_store::Store;
 use tempfile::TempDir;
 
+use crate::build_ui::{
+    Card, chip_value, click, close, enter, field_text, has_row, hover, menu, open_chip, open_plan,
+    paste_into, pick, row, row_top, set_field, type_in, unfold,
+};
+
 mod plans;
 mod rules;
-mod shots;
 mod steps;
-mod strip;
 
 const NOW: i64 = 1_000_000;
 const FIXTURE: &str = "../sde/tests/fixtures/sde-3607705";
@@ -186,122 +189,59 @@ fn shown(harness: &Harness<'_, App>, text: &str) -> bool {
     harness.query_all_by_label(text).next().is_some()
 }
 
-/// Clicks the button labelled `label`; when several are, the last one drawn (a dialog's button).
-fn click(harness: &mut Harness<'_, App>, label: &str) {
-    let count = harness.get_all_by_label(label).count();
-    assert!(count > 0, "no node labelled {label:?}");
-    let last = count - 1;
+/// Whether a text field or input with the accessible name `name` is on screen.
+fn has_field(harness: &Harness<'_, App>, name: &str) -> bool {
     harness
-        .get_all_by_label(label)
-        .nth(last)
-        .expect("the button")
-        .click();
-    // Steps, not `run`: the background industry job can keep the page repainting.
-    harness.run_steps(6);
-}
-
-/// Opens the dropdown that shows `current` and picks `option` from it.
-fn pick(harness: &mut Harness<'_, App>, current: &str, option: &str) {
-    harness
-        .get_by(|node| node.value().is_some_and(|value| value == current))
-        .click();
-    harness.run();
-    click(harness, option);
-}
-
-/// Clicks the single-line box that holds `value`, selects its text and types `text` over it.
-fn type_into(harness: &mut Harness<'_, App>, value: &str, text: &str) {
-    harness
-        .get_by(|node| node.role() == Role::TextInput && node.value().as_deref() == Some(value))
-        .click();
-    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    harness.event(Event::Text(text.to_owned()));
-    harness.run();
-}
-
-/// Opens the pasted stock window from the Stock row, then pastes `text` into its box.
-fn paste(harness: &mut Harness<'_, App>, text: &str) {
-    click(harness, "Pasted stock…");
-    harness
-        .get_by(|node| node.role() == Role::MultilineTextInput)
-        .click();
-    harness.event(Event::Paste(text.to_owned()));
-    harness.run();
-    harness.get_by_label("Close window").click();
-    harness.run();
-}
-
-/// Whether some node shows `text` as its value: a box's text or a dropdown's chosen item.
-fn has_value(harness: &Harness<'_, App>, text: &str) -> bool {
-    harness
-        .query_all(by().predicate(|node| node.value().is_some_and(|value| value == text)))
+        .query_all(by().predicate(|node| {
+            matches!(node.role(), Role::TextInput | Role::MultilineTextInput)
+                && node.label().as_deref() == Some(name)
+        }))
         .next()
         .is_some()
 }
 
-/// The left edge of the Buy list panel, which sits right of the Steps panel. The Buy list shows
-/// the same item names, so the Steps rows are looked up left of this edge.
-fn steps_edge(harness: &Harness<'_, App>) -> f32 {
-    harness.get_by_label("Buy list").rect().min.x
+/// Shows the first step of a new plan.
+fn open_new_plan(harness: &mut Harness<'_, App>) {
+    if !has_field(harness, "Search items") {
+        open_chip(harness, "Plans");
+        click(harness, "+ Plan");
+    }
+    assert!(has_field(harness, "Search items"), "the first step shows");
 }
 
-/// The height of the Steps row labelled `row`.
-fn steps_y(harness: &Harness<'_, App>, row: &str) -> f32 {
-    let edge = steps_edge(harness);
-    harness
-        .query_all_by_label(row)
-        .find(|node| node.rect().min.x < edge)
-        .expect("the row in Steps")
-        .rect()
-        .center()
-        .y
+/// Makes a plan for the item found by `search`, through the first step.
+fn create_plan(harness: &mut Harness<'_, App>, search: &str, item: &str, quantity: &str) {
+    open_new_plan(harness);
+    type_in(harness, "Search items", search);
+    click(harness, item);
+    type_in(harness, "Quantity", quantity);
+    click(harness, "Plan");
 }
 
-/// The top edge of the first node labelled `label`, to check the order of rows.
-fn top_of(harness: &Harness<'_, App>, label: &str) -> f32 {
-    let edge = steps_edge(harness);
-    harness
-        .query_all_by_label(label)
-        .find(|node| node.rect().min.x < edge)
-        .expect("the row in Steps")
-        .rect()
-        .min
-        .y
-}
-
-/// Ticks the Build box on the row labelled `row`, or the ME box of that row.
-fn tick_row(harness: &mut Harness<'_, App>, row: &str) {
-    let edge = steps_edge(harness);
-    let y = steps_y(harness, row);
-    harness
-        .get_all_by_role(Role::CheckBox)
-        .find(|node| node.rect().min.x < edge && (node.rect().center().y - y).abs() < 4.0)
-        .expect("a Build box on the row")
-        .click();
-    harness.run();
-}
-
-/// Sets the ME box of the row labelled `row` to `me`.
-fn set_me(harness: &mut Harness<'_, App>, row: &str, me: &str) {
-    let edge = steps_edge(harness);
-    let y = steps_y(harness, row);
-    harness
-        .get_all_by_role(Role::SpinButton)
-        .find(|node| node.rect().min.x < edge && (node.rect().center().y - y).abs() < 4.0)
-        .expect("an ME box on the row")
-        .click();
-    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    harness.event(Event::Text(me.to_owned()));
-    harness.key_press(Key::Enter);
-    harness.run();
-}
-
-/// Makes a plan (named `New plan`) for Hobgoblin II, quantity 10, built at the NPC station.
+/// Makes a plan for Hobgoblin II, quantity 10, through the first step.
 fn hobgoblin_ii_plan(harness: &mut Harness<'_, App>) {
-    click(harness, "New plan");
-    type_into(harness, "", "hobgoblin");
-    click(harness, "Hobgoblin II");
-    type_into(harness, "1", "10");
+    create_plan(harness, "hobgoblin", "Hobgoblin II", "10");
+}
+
+/// Makes sure the part is on the built side of the plan on screen.
+fn ensure_built(harness: &mut Harness<'_, App>, name: &str) {
+    let cells = row(harness, Card::Parts, name);
+    if cells.get(1).map(String::as_str) != Some("Build") {
+        menu(harness, Card::Parts, name, &["Build instead"]);
+    }
+}
+
+/// Picks a facility in the Build at chip, or "None" among the reactions.
+fn set_build_at(harness: &mut Harness<'_, App>, facility: &str) {
+    pick(harness, "Build at", facility);
+}
+
+/// Pastes `text` into the Stock chip's pasted field and closes it, saving the paste.
+fn paste(harness: &mut Harness<'_, App>, text: &str) {
+    open_chip(harness, "Stock");
+    click(harness, "Pasted");
+    paste_into(harness, "Paste what you own", text);
+    close(harness);
 }
 
 /// Hobgoblin II built at Raitaru null, with Hobgoblin I and Particle Accelerator Unit built at
@@ -313,14 +253,15 @@ fn p3_plan(harness: &mut Harness<'_, App>) {
 /// The P3 plan with `pasted` in the stock box.
 fn p3_plan_with(harness: &mut Harness<'_, App>, pasted: &str) {
     hobgoblin_ii_plan(harness);
-    pick(
+    set_build_at(harness, "Raitaru null");
+    ensure_built(harness, "Hobgoblin I");
+    ensure_built(harness, "Particle Accelerator Unit");
+    menu(harness, Card::Parts, "Hobgoblin I", &["Blueprint ME", "10"]);
+    menu(
         harness,
-        "NPC station · high sec",
-        "Raitaru null · Raitaru · null sec · 1 rigs",
+        Card::Parts,
+        "Particle Accelerator Unit",
+        &["Blueprint ME", "10"],
     );
-    tick_row(harness, "Hobgoblin I");
-    tick_row(harness, "Particle Accelerator Unit");
-    set_me(harness, "Hobgoblin I", "10");
-    set_me(harness, "Particle Accelerator Unit", "10");
     paste(harness, pasted);
 }
