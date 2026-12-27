@@ -2,6 +2,15 @@ use super::*;
 
 const NEW_BUILD: u64 = 3_607_800;
 
+/// Clicks Update in the notice at the bottom of the window; a page can have an Update of its own.
+fn click_update(harness: &mut Harness<'_, App>) {
+    harness
+        .query_all_by_label("Update")
+        .max_by(|a, b| a.rect().max.y.total_cmp(&b.rect().max.y))
+        .expect("the notice's Update")
+        .click();
+}
+
 #[test]
 fn a_newer_build_replaces_the_installed_game_data() {
     let folders = Folders::new();
@@ -25,7 +34,7 @@ fn a_newer_build_replaces_the_installed_game_data() {
         BUILD
     );
 
-    harness.get_by_label("Update").click();
+    click_update(&mut harness);
     until(&mut harness, "the updated notice", |h| {
         shown(h, "Game data updated to build 3607800.")
     });
@@ -62,7 +71,7 @@ fn a_failed_swap_keeps_the_old_game_data_and_shows_the_error() {
     until(&mut harness, "the update notice", |h| {
         shown(h, "Game data build 3607800 is available.")
     });
-    harness.get_by_label("Update").click();
+    click_update(&mut harness);
     until(&mut harness, "the update progress", |h| {
         h.query_all_by_label_contains("Updating game data:")
             .next()
@@ -115,7 +124,7 @@ fn a_job_queued_behind_the_update_sees_the_new_build_in_the_database() {
     until(&mut harness, "the update notice", |h| {
         shown(h, "Game data build 3607800 is available.")
     });
-    harness.get_by_label("Update").click();
+    click_update(&mut harness);
     until(&mut harness, "the update progress", |h| {
         h.query_all_by_label_contains("Updating game data:")
             .next()
@@ -173,7 +182,7 @@ fn closing_the_app_after_the_download_does_not_wait_for_the_timeout() {
     until(&mut harness, "the update notice", |h| {
         shown(h, "Game data build 3607800 is available.")
     });
-    harness.get_by_label("Update").click();
+    click_update(&mut harness);
     until(&mut harness, "the update progress", |h| {
         h.query_all_by_label_contains("Updating game data:")
             .next()
@@ -219,7 +228,7 @@ fn a_hidden_window_still_puts_the_new_game_data_in_place() {
     until(&mut harness, "the update notice", |h| {
         shown(h, "Game data build 3607800 is available.")
     });
-    harness.get_by_label("Update").click();
+    click_update(&mut harness);
     until(&mut harness, "the update progress", |h| {
         h.query_all_by_label_contains("Updating game data:")
             .next()

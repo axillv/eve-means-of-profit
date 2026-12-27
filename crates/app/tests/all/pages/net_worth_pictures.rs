@@ -205,7 +205,7 @@ fn seen(
         sell_orders: Some(sell_orders),
         buy_escrow: Some(buy_escrow),
         jobs_output: Some(jobs_output),
-        contracts: Some(mop_core::net_worth::ContractHoldings::default()),
+        contracts: Some(ContractHoldings::default()),
     })
 }
 

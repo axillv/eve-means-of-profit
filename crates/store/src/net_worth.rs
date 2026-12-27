@@ -1014,7 +1014,7 @@ mod tests {
             sell_orders: None,
             buy_escrow: None,
             jobs_output: Some(BTreeMap::new()),
-            contracts: Some(mop_core::net_worth::ContractHoldings::default()),
+            contracts: Some(ContractHoldings::default()),
         });
         let records = [
             (CharacterKey::Id(2), 100, seen.clone()),

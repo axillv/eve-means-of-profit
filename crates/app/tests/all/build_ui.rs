@@ -57,7 +57,13 @@ fn within(harness: &Harness<'_, App>, card: Card, rect: Rect) -> bool {
         Card::Parts => rect.min.x < split - 20.0,
         Card::Buy => rect.min.x >= split - 20.0,
     };
-    side && rect.min.y > header
+    // The side bar's names can sit level with a row.
+    let rail = harness
+        .query_all_by_label("Markets")
+        .map(|node| node.rect().max.x)
+        .reduce(f32::min)
+        .unwrap_or(0.0);
+    side && rect.min.x > rail && rect.min.y > header
 }
 
 /// The texts of the row named `row` in `card`, left to right: the name, then its cells.

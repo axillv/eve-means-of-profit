@@ -989,7 +989,7 @@ mod tests {
             sell_orders: Some(Money::ZERO),
             buy_escrow: Some(Money::ZERO),
             jobs_output: Some(BTreeMap::from([(34, 10), (11399, 3)])),
-            contracts: Some(mop_core::net_worth::ContractHoldings::default()),
+            contracts: Some(ContractHoldings::default()),
         });
         let price = |type_id: TypeId, day: i64| {
             assert_eq!(day, 7);

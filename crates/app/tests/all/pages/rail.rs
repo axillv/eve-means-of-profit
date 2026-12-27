@@ -3,7 +3,7 @@ use super::*;
 use eve_means_of_profit::rail;
 
 /// The pages on the rail, top to bottom, with Characters and Settings at the bottom.
-fn rail_pages() -> [Page; 10] {
+fn rail_pages() -> [Page; 11] {
     [
         Page::Markets,
         Page::Orders,
