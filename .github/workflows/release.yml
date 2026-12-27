@@ -47,6 +47,9 @@ jobs:
         run: |
           set -euo pipefail
           cp target/release/eve-means-of-profit.exe eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe
+      - name: Start the finished program
+        shell: pwsh
+        run: ./.github/start-check.ps1 "eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe" "${{ needs.check.outputs.version }}"
       - uses: actions/upload-artifact@v4
         with:
           name: eve-means-of-profit-windows-x86_64
@@ -81,6 +84,19 @@ jobs:
           ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 \
             ./appimagetool-x86_64.AppImage --runtime-file runtime-x86_64 \
             AppDir eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage
+      - name: Install what the start check needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb imagemagick mesa-vulkan-drivers libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 libxrandr2
+      - name: Start the finished program
+        shell: bash
+        env:
+          # The build machine may not be able to mount an AppImage.
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          set -euo pipefail
+          chmod +x "eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage"
+          .github/start-check.sh "./eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage" "${{ needs.check.outputs.version }}"
       - uses: actions/upload-artifact@v4
         with:
           name: eve-means-of-profit-linux-x86_64
@@ -96,6 +112,12 @@ jobs:
       - run: rustup toolchain install 1.100.1 --profile minimal
       - run: cargo build --release -p eve-means-of-profit --locked
       - run: packaging/macos/bundle.sh target/release/eve-means-of-profit "${{ needs.check.outputs.version }}" dist
+      - name: Start the finished program
+        shell: bash
+        run: |
+          set -euo pipefail
+          ditto -x -k "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip" "$RUNNER_TEMP/finished"
+          .github/start-check.sh "$RUNNER_TEMP/finished/EVE Means of Profit.app/Contents/MacOS/eve-means-of-profit" "${{ needs.check.outputs.version }}"
       - uses: actions/upload-artifact@v4
         with:
           name: eve-means-of-profit-macos-arm64
