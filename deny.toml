@@ -41,4 +41,10 @@ allow-git = []
 [advisories]
 yanked = "warn"
 unmaintained = "all"
-ignore = []
+# All three come with the library that checks EVE's login answer. The app only checks RS256 and
+# ES256 signatures with EVE's public keys and holds no private key of its own.
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "rsa: leaks a private key through timing. Only public keys are used here. No version with the fix fits jsonwebtoken 11." },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint: leaks secret numbers through timing. Only public keys are used here. No version with the fix fits elliptic-curve 0.13." },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek: wrong results with AVX-512, which version 4.1 turns on only with a nightly compiler. The app is built with a fixed stable one." },
+]

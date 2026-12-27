@@ -298,6 +298,22 @@ mod gates {
         rest.split("\n      - ").next()
     }
 
+    /// The condition and the script of the step that decides whether a security notice blocks.
+    const NOTICES_STEP: &str = r#"        if: ${{ !cancelled() && steps.tool.outcome == 'success' }}
+        shell: bash
+        env:
+          NOTICES_BLOCK: ${{ github.event_name == 'schedule' || github.ref_type == 'tag' }}
+        run: |
+          set -euo pipefail
+          if cargo-deny --locked check --hide-inclusion-graph --warn unmaintained advisories; then
+            exit 0
+          fi
+          if [ "$NOTICES_BLOCK" = "false" ]; then
+            echo "::warning::A library has a security notice, or the notices could not be read. See the log of this step."
+            exit 0
+          fi
+          exit 1"#;
+
     /// Why these checks could pass although one of them failed, if they could.
     fn checks_gap(checks: &str, libraries: &str) -> Option<String> {
         for text in [checks, libraries] {
@@ -311,6 +327,40 @@ mod gates {
         };
         if setting(&checks, "if").is_some() || setting(&libraries, "if").is_some() {
             return Some("a job can be skipped".to_owned());
+        }
+        if checks.contains("exclude:") {
+            return Some("a system can be left out".to_owned());
+        }
+        // The checks run only after these steps, so a skipped one would skip them without a failure.
+        // Later conditions name them by id: a step without its id skips the checks as well.
+        for (job, name, id, condition) in [
+            (&checks, "Check out", Some("checkout"), None),
+            (&checks, "Install Rust toolchain", Some("toolchain"), None),
+            (
+                &checks,
+                "Install Linux system packages",
+                Some("deps"),
+                Some("runner.os == 'Linux'"),
+            ),
+            (&libraries, "Check out", None, None),
+            (&libraries, "Install Rust toolchain", None, None),
+            (&libraries, "Install cargo-deny", Some("tool"), None),
+        ] {
+            let Some(step) = step(job, name) else {
+                return Some(format!("there is no step {name}"));
+            };
+            let value = |key: &str| step.lines().find_map(|line| line.trim().strip_prefix(key));
+            if value("if: ") != condition {
+                return Some(format!("{name} can be skipped"));
+            }
+            if value("id: ") != id {
+                return Some(format!(
+                    "{name} lost its id, so the checks after it are skipped"
+                ));
+            }
+        }
+        if step(&libraries, "Check security notices").map(str::trim_end) != Some(NOTICES_STEP) {
+            return Some("a security notice may not stop a release".to_owned());
         }
         for (job, name, command, condition) in [
             (&checks, "Check formatting", "cargo fmt --all --check", None),
@@ -413,6 +463,48 @@ mod gates {
             checks_gap(&skipped, LIBRARIES).as_deref(),
             Some("Lint can be skipped")
         );
+        for (from, to, gap) in [
+            (
+                "        id: toolchain\n",
+                "        id: toolchain\n        if: runner.os != 'macOS'\n",
+                "Install Rust toolchain can be skipped",
+            ),
+            (
+                "        os:\n",
+                "        exclude:\n          - os: macos-latest\n        os:\n",
+                "a system can be left out",
+            ),
+        ] {
+            assert!(CHECKS.contains(from), "the checks have no {from}");
+            let changed = CHECKS.replacen(from, to, 1);
+            assert_eq!(checks_gap(&changed, LIBRARIES).as_deref(), Some(gap));
+        }
+        for (id, name) in [
+            ("checkout", "Check out"),
+            ("toolchain", "Install Rust toolchain"),
+            ("deps", "Install Linux system packages"),
+            ("tool", "Install cargo-deny"),
+        ] {
+            let from = format!("        id: {id}\n");
+            let gap = format!("{name} lost its id, so the checks after it are skipped");
+            let without = |text: &str| text.replacen(&from, "", 1);
+            assert!(CHECKS.contains(&from) || LIBRARIES.contains(&from), "{id}");
+            assert_eq!(checks_gap(&without(CHECKS), &without(LIBRARIES)), Some(gap));
+        }
+        for (from, to) in [
+            (
+                "        if: ${{ !cancelled() && steps.tool",
+                "        if: ${{ github.ref_type != 'tag' && steps.tool",
+            ),
+            ("          exit 1", "          exit 0"),
+        ] {
+            assert!(LIBRARIES.contains(from), "the library check has no {from}");
+            let changed = LIBRARIES.replacen(from, to, 1);
+            assert_eq!(
+                checks_gap(CHECKS, &changed).as_deref(),
+                Some("a security notice may not stop a release")
+            );
+        }
         let ignored = LIBRARIES.replace(
             "check licenses sources\n",
             "check licenses sources || true\n",
