@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mop_core::industry::TypeId;
 use mop_core::net_worth::{
-    CharacterKey, Part, Point, Snapshot, daily, leave_out, long_carried, points,
+    CharacterKey, NetWorthError, Part, Point, Snapshot, daily, leave_out, long_carried, points,
 };
 use mop_market::book::PriceRule;
 use mop_market::fuzzwork::{FORGE, Side, SummaryRow};
@@ -185,7 +185,10 @@ pub fn load_hidden(store: &mut Store, sde: Option<&Sde>) -> Result<Vec<HiddenPoi
         );
         let plex = inputs.plex.get(&at).unwrap_or(&empty_plex);
         // A sum too large to show must not keep the player from putting the point back.
-        let valued = value_point(&point, &pricer, plex, &shown, true).ok();
+        let valued = match value_point(&point, &pricer, plex, &shown, true) {
+            Ok(valued) => Some(valued),
+            Err(NetWorthError::Overflow) => None,
+        };
         out.push(HiddenPoint { at, valued });
     }
     Ok(out)
