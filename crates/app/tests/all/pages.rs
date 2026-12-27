@@ -10,6 +10,7 @@ mod build;
 mod login;
 mod markets;
 mod net_worth;
+mod net_worth_pictures;
 mod orders;
 mod rail;
 mod today;

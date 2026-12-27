@@ -13,6 +13,19 @@ use egui::{
 /// The name of the text style for big numbers.
 pub const BIG: &str = "Big";
 
+/// The stacked band colours of the Net worth chart, in `Band::ALL` order.
+pub const BAND_COLORS: [Color32; 9] = [
+    Color32::from_rgb(0x8f, 0x8e, 0x8a),
+    Color32::from_rgb(0x6b, 0x6c, 0x6d),
+    Color32::from_rgb(0x4c, 0x4e, 0x51),
+    Color32::from_rgb(0x35, 0x37, 0x3b),
+    Color32::from_rgb(0x7b, 0x7c, 0x7e),
+    Color32::from_rgb(0xb3, 0xb1, 0xab),
+    Color32::from_rgb(0x5d, 0x5f, 0x63),
+    Color32::from_rgb(0xa0, 0x9e, 0x99),
+    Color32::from_rgb(0x44, 0x46, 0x4a),
+];
+
 /// The name of the family of the bundled semibold face.
 pub const SEMIBOLD: &str = "Semibold";
 

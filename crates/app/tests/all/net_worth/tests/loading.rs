@@ -1,6 +1,8 @@
+use eve_means_of_profit::net_worth::data::read::read;
+
 use super::*;
 
-// The loading tests below use M1-134's PAU (12,612), which the game-data fixture does not
+// The loading tests below use another PAU (12,612), which the game-data fixture does not
 // hold: the app-wide price and the type's own rules price it all the same.
 pub(super) const LOAD_PAU: u32 = 12_612;
 /// The first record's time: exactly 604,800 seconds before `NOW`.
@@ -102,7 +104,7 @@ pub(super) fn add_alt(store: &mut Store, at: i64) {
         .expect("the alt record is written");
 }
 
-/// PAU's Forge history: the two sell readings and the two buy readings of M1-134.
+/// PAU's Forge history: the two sell readings and the two buy readings.
 pub(super) fn seed_history(store: &mut Store) {
     let market = forge_id(store);
     store
@@ -298,12 +300,16 @@ fn each_points_plex_count_is_priced_at_its_own_moment() {
     let loaded = load_range(&mut store, &sde, LOAD_FROM, &BTreeSet::new());
     let first = &loaded.points[0];
     assert_eq!(first.plex_units, 500);
+    assert_eq!(first.plex_by_account, BTreeMap::from([(a, 500)]));
+    assert_eq!(first.plex_price, None);
     assert_eq!(first.plex_value, Money::ZERO);
     assert_eq!(first.unpriced, BTreeMap::from([(PLEX, 500)]));
     assert_eq!(first.total, isk("10,600,000.00"));
 
     let latest = &loaded.points[1];
     assert_eq!(latest.plex_units, 1_150);
+    assert_eq!(latest.plex_by_account, BTreeMap::from([(a, 500), (b, 650)]));
+    assert_eq!(latest.plex_price, Some(isk("5,200,000.00")));
     assert_eq!(latest.plex_value, isk("5,980,000,000.00"));
     assert_eq!(latest.total, isk("5,998,308,667.89"));
 
@@ -382,6 +388,41 @@ fn a_fresher_left_out_character_still_counts() {
         loaded.points.last().expect("the latest point").total,
         isk("18,808,667.89")
     );
+}
+
+#[test]
+fn read_on_a_temp_folder_returns_the_same_points_as_load() {
+    let (dir, mut store, sde) = load_store();
+    add_main_first(&mut store);
+    add_main_latest(&mut store);
+    add_alt(&mut store, FIRST_AT);
+    seed_history(&mut store);
+    store
+        .save_point_prices(&load_copy(true))
+        .expect("the copy is saved");
+    let a = store.add_account("A").expect("the account");
+    store.set_account(MAIN, Some(a)).expect("Main in A");
+    store.set_plex(a, 500, FIRST_AT).expect("A's count");
+
+    let expected = load_range(&mut store, &sde, LOAD_FROM, &BTreeSet::new());
+    let root = dir.path().join("data");
+    let found = read(
+        &root.join("user.sqlite"),
+        &root.join("sde.sqlite"),
+        LOAD_FROM,
+        NOW,
+    )
+    .expect("the range reads");
+    assert_eq!(found.points, expected.points);
+    assert_eq!(found.repriced, expected.previous_at_latest_prices);
+    assert_eq!(found.price_error, expected.error);
+    assert_eq!(
+        found.characters,
+        vec![CharacterKey::Id(MAIN), CharacterKey::Id(ALT)]
+    );
+    assert_eq!(found.accounts.len(), 1);
+    assert_eq!(found.accounts[0].name, "A");
+    assert_eq!(found.accounts[0].characters, vec![MAIN]);
 }
 
 // The controls tests below open the Net worth page by its rail label. The controls save at

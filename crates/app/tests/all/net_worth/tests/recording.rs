@@ -623,13 +623,21 @@ fn wallet_only_data_shows_assets_and_jobs_as_incomplete_dashes() {
         }
     }
     open_net_worth(&mut harness);
-    harness.run();
-    assert!(on_row(&harness, "Assets", &["— · incomplete"]));
-    assert!(on_row(&harness, "Industry jobs", &["— · incomplete"]));
+    settle(&mut harness, "the net worth tables", |h| {
+        shown(h, "Other parts")
+    });
+    let missing = "–";
+    assert!(on_row(&harness, "Main", &["5", missing]));
+    assert!(on_row(&harness, "Assets", &[missing]));
+    assert!(on_row(&harness, "Jobs", &[missing]));
+    assert_eq!(
+        hover(&mut harness, missing),
+        vec!["Not fetched yet".to_owned()]
+    );
 }
 
 #[test]
-fn fetched_empty_assets_and_jobs_are_known_zero_with_no_incomplete_note() {
+fn fetched_empty_assets_and_jobs_are_known_zero_with_no_incomplete_hover() {
     let dir = TempDir::new().expect("a temp folder");
     let mut harness = start(&dir);
     let mut data = main_with_wallet(Money::from_ten_thousandths(50_000));
@@ -658,11 +666,17 @@ fn fetched_empty_assets_and_jobs_are_known_zero_with_no_incomplete_note() {
         }
     }
     open_net_worth(&mut harness);
-    harness.run();
+    settle(&mut harness, "the net worth tables", |h| {
+        shown(h, "Other parts")
+    });
     assert!(
         harness
             .query_all_by_label_contains("incomplete")
             .next()
             .is_none()
+    );
+    assert!(
+        hover(&mut harness, "–").is_empty(),
+        "a known zero has no hover"
     );
 }

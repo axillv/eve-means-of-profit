@@ -12,9 +12,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use crate::ui::{
-        coloured, hover, hover_at, on_row, shown, snapshot, wait_for_app, wait_for_worker,
-    };
+    use crate::ui::{coloured, hover, hover_at, on_row, shown, wait_for_app, wait_for_worker};
     use egui::accesskit::{Role, Toggled};
     use egui::{pos2, vec2};
     use egui_kittest::Harness;
@@ -292,6 +290,7 @@ mod tests {
         };
         let mut harness = Harness::builder()
             .with_size(vec2(1280.0, 800.0))
+            .with_max_steps(crate::SETTLE_STEPS)
             .build_eframe(move |cc| {
                 let mut app = crate::ui::start_on_today(&cc.egui_ctx, config);
                 wait_for_worker(app.shared_mut());
@@ -471,7 +470,7 @@ mod tests {
         mut done: impl FnMut(&mut Harness<'static, App>) -> bool,
     ) {
         for _ in 0..500 {
-            harness.run();
+            harness.step();
             if done(harness) {
                 return;
             }
@@ -674,24 +673,13 @@ mod tests {
     /// Opens the Net worth page by its rail entry. The Today page has a shortcut with the same
     /// label, and the rail is drawn first.
     fn open_net_worth(harness: &mut Harness<'static, App>) {
-        harness
+        let entry = harness
             .get_all_by_label("Net worth")
             .next()
-            .expect("a rail entry")
-            .click();
-        harness.run();
-    }
-
-    /// Whether a dropdown shows `value`. A combo box has no label of its own, only its value.
-    fn has_combo(harness: &Harness<'static, App>, value: &str) -> bool {
-        fn find(node: &egui_kittest::Node<'_>, value: &str) -> bool {
-            let accesskit = node.accesskit_node();
-            if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-                return true;
-            }
-            node.children().any(|child| find(&child, value))
-        }
-        find(&harness.root(), value)
+            .expect("a rail entry");
+        assert_eq!(entry.accesskit_node().role(), Role::Button);
+        entry.click();
+        harness.step();
     }
 
     /// Whether any drawn label starts with `prefix`.
@@ -747,76 +735,6 @@ mod tests {
             target.click();
         }
         harness.run_steps(3);
-    }
-
-    /// Clicks the `index`th combo box that shows `value`, counting from the top of the page.
-    fn click_combo(harness: &mut Harness<'static, App>, value: &str, index: usize) {
-        let mut seen = 0;
-        let found = reveal_combo_in(&harness.root(), value, index, &mut seen);
-        assert!(found, "no combo box shows {value} number {index}");
-        harness.run_steps(2);
-        // A drop-down that was just closed by a pick is still open for a frame: move onto this one
-        // and let that frame pass before the press, or the press only closes the old list.
-        let mut seen = 0;
-        hover_combo_in(&harness.root(), value, index, &mut seen);
-        harness.run_steps(2);
-        let mut seen = 0;
-        click_combo_in(&harness.root(), value, index, &mut seen);
-        harness.run_steps(3);
-    }
-
-    fn hover_combo_in(
-        node: &egui_kittest::Node<'_>,
-        value: &str,
-        index: usize,
-        seen: &mut usize,
-    ) -> bool {
-        let accesskit = node.accesskit_node();
-        if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-            if *seen == index {
-                node.hover();
-                return true;
-            }
-            *seen += 1;
-        }
-        node.children()
-            .any(|child| hover_combo_in(&child, value, index, seen))
-    }
-
-    fn reveal_combo_in(
-        node: &egui_kittest::Node<'_>,
-        value: &str,
-        index: usize,
-        seen: &mut usize,
-    ) -> bool {
-        let accesskit = node.accesskit_node();
-        if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-            if *seen == index {
-                node.scroll_to_me();
-                return true;
-            }
-            *seen += 1;
-        }
-        node.children()
-            .any(|child| reveal_combo_in(&child, value, index, seen))
-    }
-
-    fn click_combo_in(
-        node: &egui_kittest::Node<'_>,
-        value: &str,
-        index: usize,
-        seen: &mut usize,
-    ) -> bool {
-        let accesskit = node.accesskit_node();
-        if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-            if *seen == index {
-                node.click();
-                return true;
-            }
-            *seen += 1;
-        }
-        node.children()
-            .any(|child| click_combo_in(&child, value, index, seen))
     }
 
     mod chart;
