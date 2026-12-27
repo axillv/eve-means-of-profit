@@ -15,6 +15,8 @@ pub const STRUCTURE_SEARCH: &str = "esi-search.search_structures.v1";
 pub const JOBS: &str = "esi-industry.read_character_jobs.v1";
 /// The scope that reads a character's wallet.
 pub const WALLET: &str = "esi-wallet.read_character_wallet.v1";
+/// The scope that reads a character's contracts.
+pub const CONTRACTS: &str = "esi-contracts.read_character_contracts.v1";
 /// The scope that reads a character's skills.
 pub const SKILLS: &str = "esi-skills.read_skills.v1";
 /// The scope that reads a character's standings.
@@ -67,6 +69,10 @@ pub const GROUPS: [Group; 4] = [
                 scope: WALLET,
             },
             Permission {
+                label: "Contracts",
+                scope: CONTRACTS,
+            },
+            Permission {
                 label: "Skills",
                 scope: SKILLS,
             },
@@ -86,10 +92,6 @@ pub const GROUPS: [Group; 4] = [
             Permission {
                 label: "Blueprints",
                 scope: "esi-characters.read_blueprints.v1",
-            },
-            Permission {
-                label: "Contracts",
-                scope: "esi-contracts.read_character_contracts.v1",
             },
             Permission {
                 label: "Mining ledger",
@@ -204,7 +206,7 @@ mod tests {
     #[test]
     fn the_table_holds_all_32_scopes_once_in_the_four_groups() {
         let lengths: Vec<usize> = GROUPS.iter().map(|group| group.items.len()).collect();
-        assert_eq!(lengths, vec![9, 12, 10, 1]);
+        assert_eq!(lengths, vec![10, 11, 10, 1]);
         let titles: Vec<&str> = GROUPS.iter().map(|group| group.title).collect();
         assert_eq!(
             titles,
@@ -224,11 +226,11 @@ mod tests {
                 ("Structure search", "esi-search.search_structures.v1"),
                 ("Jobs", "esi-industry.read_character_jobs.v1"),
                 ("Wallet", "esi-wallet.read_character_wallet.v1"),
+                ("Contracts", "esi-contracts.read_character_contracts.v1"),
                 ("Skills", "esi-skills.read_skills.v1"),
                 ("Standings", "esi-characters.read_standings.v1"),
                 ("Waypoints", "esi-ui.write_waypoint.v1"),
                 ("Blueprints", "esi-characters.read_blueprints.v1"),
-                ("Contracts", "esi-contracts.read_character_contracts.v1"),
                 ("Mining ledger", "esi-industry.read_character_mining.v1"),
                 ("Loyalty points", "esi-characters.read_loyalty.v1"),
                 ("Planetary colonies", "esi-planets.manage_planets.v1"),

@@ -17,6 +17,7 @@
 
 pub mod blueprints;
 pub mod changes;
+pub mod contracts;
 pub mod costs;
 pub mod error;
 pub mod facilities;

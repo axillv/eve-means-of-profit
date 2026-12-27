@@ -39,6 +39,7 @@ fn nw_seen(
         sell_orders: sell_orders.map(nw_isk),
         buy_escrow: buy_escrow.map(nw_isk),
         jobs_output: Some(jobs.iter().copied().collect()),
+        contracts: Some(ContractHoldings::default()),
     })
 }
 

@@ -466,6 +466,7 @@ fn stock_data(
         orders: None,
         jobs: None,
         wallet: None,
+        contracts: None,
     }
 }
 

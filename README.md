@@ -23,10 +23,11 @@ Need help or have feedback? [Join the Discord](https://discord.gg/YTbCbuYGR5).
 | --- | --- |
 | Markets | What to buy in one place and sell in another, and what to restock. More below. |
 | Orders | Your characters' market orders, each beside the best price in its own market, and what broker fees and sales tax cost you. |
+| Contracts | Your characters' contracts: what they sell, buy, auction or ship, their state, and what is in them. More below. |
 | Wallet | What you earned and spent by type, your trades and your wallet journal, for the characters you tick. |
 | Stockpiles | Items you want to keep in stock, what you hold, and what is short. A target is an amount you type or follows what one of your hubs is short of. An item you build opens to its materials. Copy multibuy copies the shopping list for EVE's multibuy window. |
 | Assets | Everything your characters own, where it sits and what it is worth. |
-| Net worth | What your items, orders and wallets are worth, and how that changes over time. |
+| Net worth | What your items, orders, contracts and wallets are worth, and how that changes over time. |
 | Build | Plans for producing items: products and quantities, which parts are cheaper to build or buy, the buy list for EVE's multibuy window, and cost and profit. |
 | Jobs | Your characters' industry jobs, when they end and what they cost. Link a job to a Build plan, and the plan stops asking for what that job makes. |
 | Characters | Your EVE logins, and what the app reads from jEveAssets (jEve), if you use that tool. |
@@ -46,6 +47,17 @@ Both show two profits per unit (Restock's Buy orders list shows what a buy order
 The 7d, 30d and 90d switch sets the days Sold/day covers. In Settings, Market data sets how long each region's daily sales are kept: 30 days to start with, up to 2 years.
 
 Freight is set for each hub: a hauling service, your own rates, or Self if you fly it yourself, which costs 0 ISK. A new hub starts at Not counted, and its profit then leaves freight out.
+
+### Contracts
+
+EVE lists a contract for about 30 days. The app keeps every contract it has read, with its items, so the page reaches further back the longer you use the app. A contract that holds more than one kind of item opens to show them. EVE does not say what is inside a courier package.
+
+Net worth counts your open contracts in two lines:
+
+- Contracts: the asking price of what you sell, an auction's highest bid (or its starting bid), and the ISK you offer. EVE takes that ISK from your wallet when you make the contract. Items on a contract that asks for no ISK count at their own price.
+- Contract collateral: the collateral of couriers you sent, which stands in for the goods, and the collateral you locked for couriers you carry.
+
+Contracts offered to you count once you accept them. Contracts you made for your corporation do not count.
 
 ## Install
 
@@ -100,6 +112,7 @@ The Add character window lists every permission the app can ask for. These are t
 | character orders | Your market orders, on Orders, Markets, Stockpiles and Net worth. |
 | character jobs | Your industry jobs, on Jobs, Build, Stockpiles and Net worth. |
 | wallet | Your wallet journal and trades on Wallet, your balance on Net worth, and your sales and fees on Markets. |
+| contracts | Your contracts, on Contracts and Net worth. |
 | skills | Your sales tax, broker fee and invention skills. |
 | standings | Your broker fee. |
 | structure markets | The market of a player structure you use in a hub. |

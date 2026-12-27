@@ -232,6 +232,9 @@ fn priced_types(points: &[Point]) -> BTreeSet<TypeId> {
                 if let Some(jobs) = &holdings.jobs_output {
                     types.extend(jobs.keys().copied());
                 }
+                if let Some(contracts) = &holdings.contracts {
+                    types.extend(contracts.items.keys().copied());
+                }
             }
         }
     }
@@ -272,4 +275,37 @@ fn forge_history(store: &Store, types: &BTreeSet<TypeId>) -> Result<History, Str
         }
     }
     Ok(history)
+}
+
+#[cfg(test)]
+mod tests {
+    use mop_core::net_worth::{CharacterKey, ContractHoldings, Holdings, Member};
+
+    use super::*;
+
+    #[test]
+    fn goods_on_contract_are_priced_too() {
+        let goods = Holdings {
+            wallet: None,
+            assets: None,
+            sell_orders: None,
+            buy_escrow: None,
+            jobs_output: None,
+            contracts: Some(ContractHoldings {
+                items: BTreeMap::from([(17_715, 1)]),
+                ..ContractHoldings::default()
+            }),
+        };
+        let point = Point {
+            at: 1,
+            members: BTreeMap::from([(
+                CharacterKey::Id(1),
+                Member {
+                    record_at: 1,
+                    snapshot: Snapshot::Seen(goods),
+                },
+            )]),
+        };
+        assert_eq!(priced_types(&[point]), BTreeSet::from([PLEX, 17_715]));
+    }
 }

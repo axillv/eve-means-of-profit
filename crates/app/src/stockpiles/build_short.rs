@@ -766,6 +766,7 @@ mod tests {
             orders: None,
             jobs: None,
             wallet: None,
+            contracts: None,
         };
         cx.session.put_character(character);
         cx.session.replace(data);

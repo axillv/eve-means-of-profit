@@ -18,8 +18,8 @@ const PRIOR_AT: i64 = 1_795_608_000;
 /// 2024-11-28 12:00 UTC: the oldest kept line, before both windows.
 const OLD_AT: i64 = 1_732_795_200;
 
-const JITA: i64 = 60_003_760;
-const AMAMAKE: i64 = 60_010_001;
+pub(super) const JITA: i64 = 60_003_760;
+pub(super) const AMAMAKE: i64 = 60_010_001;
 const RENS: i64 = 60_010_002;
 
 const TRITANIUM: u32 = 34;
@@ -52,11 +52,11 @@ fn at(hour: i64, minute: i64) -> i64 {
     DAY_START + hour * 3_600 + minute * 60
 }
 
-fn isk(text: &str) -> Money {
+pub(super) fn isk(text: &str) -> Money {
     Money::parse_isk(text).expect("a test amount")
 }
 
-fn character_id(id: u64) -> i64 {
+pub(super) fn character_id(id: u64) -> i64 {
     i64::try_from(id).expect("a character id that fits")
 }
 
@@ -73,6 +73,7 @@ fn wallet_data(id: u64, balance: &str) -> CharacterData {
             last_modified: None,
             expires: None,
         }),
+        contracts: None,
     }
 }
 
@@ -721,6 +722,7 @@ fn seed_store(env: &Env, old_anchor: bool, imported: bool, jeve: &Path) {
                     sell_orders: None,
                     buy_escrow: None,
                     jobs_output: None,
+                    contracts: None,
                 }),
             })
             .expect("the net worth point is written");

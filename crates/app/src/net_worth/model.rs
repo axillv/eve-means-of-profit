@@ -694,19 +694,21 @@ enum Known {
 
 /// Whether both days know `part` of one character.
 fn part_known(before: &MemberValue, after: &MemberValue, part: Part) -> Known {
-    // Only jEve's history holds these three. The app's own days give them as zero, which is no
-    // loss where jEve's days end.
-    let jeve_only = matches!(
-        part,
-        Part::Contracts | Part::ContractCollateral | Part::Implants
-    );
-    if jeve_only && before.imported != after.imported {
-        let held = [before, after].into_iter().any(|member| {
-            member
-                .parts
-                .get(&part)
-                .is_some_and(|amount| *amount != Money::ZERO)
-        });
+    let held = [before, after].into_iter().any(|member| {
+        member
+            .parts
+            .get(&part)
+            .is_some_and(|amount| *amount != Money::ZERO)
+    });
+    // Only jEve's history holds implants. The app's own days give them as zero, which is no loss
+    // where jEve's days end.
+    if part == Part::Implants && before.imported != after.imported {
+        return if held { Known::One } else { Known::Neither };
+    }
+    // The app's days from before it read contracts do not know them. That is worth naming only
+    // beside a day that had some.
+    let contracts = matches!(part, Part::Contracts | Part::ContractCollateral);
+    if contracts && before.unknown.contains(&part) != after.unknown.contains(&part) {
         return if held { Known::One } else { Known::Neither };
     }
     match (
@@ -2635,7 +2637,15 @@ mod tests {
             |at: i64, held: MemberValue| point(at, vec![(kessa(), held)], &[], None, copy_source());
         let points = [
             day(BASE, member(BASE, &jeve, true, &[])),
-            day(BASE + DAY, member(BASE + DAY, &[wallet], false, &[])),
+            day(
+                BASE + DAY,
+                member(
+                    BASE + DAY,
+                    &[wallet],
+                    false,
+                    &[Part::Contracts, Part::ContractCollateral],
+                ),
+            ),
         ];
         let model = build_default(
             &points,
@@ -2657,6 +2667,51 @@ mod tests {
                 left_out: vec!["Kessa Dorn: Contracts, Implants".to_owned()],
             }
         );
+    }
+
+    #[test]
+    fn contracts_the_app_read_are_compared_with_jeves() {
+        let wallet = (Part::Wallet, "5,000,000,000.00");
+        let day =
+            |at: i64, held: MemberValue| point(at, vec![(kessa(), held)], &[], None, copy_source());
+        let points = [
+            day(
+                BASE,
+                member(
+                    BASE,
+                    &[wallet, (Part::Contracts, "500,000,000.00")],
+                    true,
+                    &[],
+                ),
+            ),
+            day(
+                BASE + DAY,
+                member(
+                    BASE + DAY,
+                    &[wallet, (Part::Contracts, "740,000,000.00")],
+                    false,
+                    &[],
+                ),
+            ),
+        ];
+        let model = build_default(
+            &points,
+            Some(&points[0]),
+            &Pick::All,
+            &all_bands(),
+            BASE,
+            Some(90),
+        )
+        .expect("model")
+        .expect("points");
+        let ChangeResult::Change {
+            amount, left_out, ..
+        } = model.since.expect("since").change
+        else {
+            panic!("a change");
+        };
+        assert_eq!(amount, isk("240,000,000.00"));
+        assert_eq!(left_out, Vec::<String>::new());
     }
 
     #[test]

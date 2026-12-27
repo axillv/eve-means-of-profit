@@ -275,6 +275,7 @@ fn save_jobs(env: &Env, character_id: u64, jobs: Vec<Job>) {
             expires: None,
         }),
         wallet: None,
+        contracts: None,
     };
     saved::save_character(&esi_dir(env), &data).expect("the jobs are saved");
 }

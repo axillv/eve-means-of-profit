@@ -13,6 +13,7 @@
 
 pub mod blueprint_offers;
 pub mod buylist;
+pub mod contracts;
 pub mod decimal;
 pub mod explore;
 pub mod fees;

@@ -623,6 +623,7 @@ mod tests {
                         sell_orders: None,
                         buy_escrow: None,
                         jobs_output: None,
+                        contracts: None,
                     }),
                 })
                 .expect("point record");

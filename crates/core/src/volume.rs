@@ -6,7 +6,7 @@
     clippy::integer_division
 )]
 
-use crate::decimal::{Grammar, ParseNumberError, fixed_2, parse_scaled, plain};
+use crate::decimal::{Grammar, ParseNumberError, fixed_2, parse_rounded, parse_scaled, plain};
 
 /// A volume, counted in ten-thousandths of a cubic metre (0.0001 m³).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -31,6 +31,17 @@ impl Volume {
             game_data: true,
         };
         parse_scaled(text.trim(), grammar).map(Volume)
+    }
+
+    /// Parses a volume EVE added up as a float, such as `12345.600000000001`, rounded once to
+    /// 0.0001 m³.
+    pub fn parse_decimal_rounded(text: &str) -> Result<Volume, ParseNumberError> {
+        let grammar = Grammar {
+            negative: false,
+            grouping: false,
+            game_data: true,
+        };
+        parse_rounded(text.trim(), grammar).map(Volume)
     }
 
     pub fn checked_add(self, other: Volume) -> Option<Volume> {
@@ -125,5 +136,16 @@ mod tests {
         assert_eq!(v(i64::MAX).checked_mul_qty(1), Some(v(i64::MAX)));
         assert_eq!(v(i64::MAX).checked_add(v(1)), None);
         assert_eq!(v(3).checked_add(v(4)), Some(v(7)));
+    }
+
+    #[test]
+    fn a_float_sum_rounds_to_the_ten_thousandth() {
+        let read = Volume::parse_decimal_rounded;
+        assert_eq!(
+            read("12345.600000000001"),
+            Ok(Volume::from_ten_thousandths(123_456_000))
+        );
+        assert_eq!(read("0.00005"), Ok(Volume::from_ten_thousandths(1)));
+        assert_eq!(read("-1"), Err(Invalid));
     }
 }

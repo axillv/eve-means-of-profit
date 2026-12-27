@@ -43,7 +43,7 @@ pub enum Event {
 }
 
 impl Event {
-    fn code(self) -> i64 {
+    pub(crate) fn code(self) -> i64 {
         match self {
             Self::Appeared => 0,
             Self::Changed => 1,
@@ -51,7 +51,7 @@ impl Event {
         }
     }
 
-    fn from_code(code: i64) -> Option<Self> {
+    pub(crate) fn from_code(code: i64) -> Option<Self> {
         match code {
             0 => Some(Self::Appeared),
             1 => Some(Self::Changed),

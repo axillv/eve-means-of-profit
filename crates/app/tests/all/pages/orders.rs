@@ -564,6 +564,7 @@ fn orders_data(id: u64, orders: Vec<Order>, balance: &str) -> CharacterData {
             last_modified: None,
             expires: None,
         }),
+        contracts: None,
     }
 }
 

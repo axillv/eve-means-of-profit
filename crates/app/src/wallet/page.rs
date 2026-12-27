@@ -722,10 +722,14 @@ fn age_text(cx: &Shared, page: &WalletPage) -> (String, bool) {
             oldest = Some(oldest.map_or(*at, |held| held.min(*at)));
         }
     }
-    let Some(at) = oldest else {
+    updated_words(oldest, (cx.clock)())
+}
+
+/// How long ago `at` was, for a page header, and whether that is more than a day.
+pub(crate) fn updated_words(at: Option<i64>, now: i64) -> (String, bool) {
+    let Some(at) = at else {
         return ("Not updated yet".to_owned(), false);
     };
-    let now = (cx.clock)();
     // A floor at 0 is meant: a wallet fetch stamped after now (clock skew) reads as just now.
     let age = now.saturating_sub(at).max(0);
     let stale = age > ONE_DAY;
@@ -1198,7 +1202,7 @@ fn kind_label(kind: Kind) -> &'static str {
 
 /// A cell of this page. Its copy value stays empty, since the shared table reads a changed copy
 /// value under the same row key as fresh data, and here only the filters move the rows.
-fn cell(shown: impl Into<String>, key: SortKey) -> Cell {
+pub(crate) fn cell(shown: impl Into<String>, key: SortKey) -> Cell {
     Cell {
         text: shown.into(),
         lead: None,
@@ -1250,7 +1254,7 @@ fn plain_isk(amount: Money, sep: Separators) -> String {
     with_minus(fmt::isk(amount, sep))
 }
 
-fn grouped_units(value: u64, sep: Separators) -> String {
+pub(crate) fn grouped_units(value: u64, sep: Separators) -> String {
     let digits = value.to_string();
     let len = digits.len();
     let mut out = String::with_capacity(len + len / 3);
@@ -1311,7 +1315,7 @@ fn tone_of(amount: Money) -> ValueTone {
     }
 }
 
-fn column(id: &'static str, label: &str, kind: ColumnKind, width: f32) -> Column {
+pub(crate) fn column(id: &'static str, label: &str, kind: ColumnKind, width: f32) -> Column {
     Column {
         id,
         label: label.to_owned(),
@@ -1332,7 +1336,7 @@ fn cell_font(semibold: bool) -> egui::FontId {
     }
 }
 
-fn paint_cell(ui: &mut Ui, text: &str, color: Color32, semibold: bool) -> Response {
+pub(crate) fn paint_cell(ui: &mut Ui, text: &str, color: Color32, semibold: bool) -> Response {
     let rich = RichText::new(text).font(cell_font(semibold)).color(color);
     ui.add(Label::new(rich).selectable(false))
 }
@@ -2033,6 +2037,7 @@ mod tests {
                     last_modified: None,
                     expires: None,
                 }),
+                contracts: None,
             })
             .collect();
         shared.session.set_saved(Saved {
