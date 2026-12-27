@@ -38,6 +38,8 @@ pub struct ReservingPlan {
     pub input: PlanInput,
     pub scope: StockScope,
     pub assigned: BTreeMap<TypeId, u64>,
+    /// The units of the plan's own products that its linked jobs make or have made.
+    pub made: BTreeMap<TypeId, u64>,
 }
 
 /// Every plan's claim on the hangar entries, in serving order.
@@ -159,6 +161,7 @@ pub fn claims_many(
             build: reserving.input.build.clone(),
             modifiers: reserving.input.modifiers.clone(),
             stock,
+            made: reserving.made.clone(),
         };
         let computed =
             crate::plan::plan_products(&input, recipes).map_err(|error| ReserveError::Plan {
@@ -176,8 +179,13 @@ pub fn claims_many(
         let mut from_jobs = BTreeMap::new();
         let mut from_assets = BTreeMap::new();
         for (&type_id, &units) in &used {
-            let assigned = reserving.assigned.get(&type_id).copied().unwrap_or(0);
-            let jobs = units.min(assigned);
+            // A product takes nothing from the hangar: all it is credited with comes from jobs.
+            let from = if products.iter().any(|product| product.type_id == type_id) {
+                &reserving.made
+            } else {
+                &reserving.assigned
+            };
+            let jobs = units.min(from.get(&type_id).copied().unwrap_or(0));
             let hangar = units.checked_sub(jobs).ok_or(ReserveError::OutOfRange)?;
             if jobs > 0 {
                 from_jobs.insert(type_id, jobs);
@@ -545,6 +553,7 @@ mod tests {
             input: widget_input(5),
             scope: scope(&[MAIN, ALT], only(&[P1])),
             assigned: BTreeMap::new(),
+            made: BTreeMap::new(),
         }
     }
 
@@ -554,6 +563,7 @@ mod tests {
             input: widget_input(2),
             scope: scope(&[MAIN], Places::All),
             assigned: BTreeMap::from([(200, 1)]),
+            made: BTreeMap::new(),
         }
     }
 
@@ -712,6 +722,7 @@ mod tests {
             },
             scope: scope(&[MAIN], Places::All),
             assigned: BTreeMap::new(),
+            made: BTreeMap::new(),
         };
         let rows = vec![asset(1, 900201, MAIN, P1, 50, true)];
         let products = vec![
@@ -875,6 +886,7 @@ mod tests {
             },
             scope: scope(&[MAIN], Places::All),
             assigned: BTreeMap::new(),
+            made: BTreeMap::new(),
         };
         assert_eq!(
             claims(&[no_recipe], &assets(), &book()),
@@ -1116,6 +1128,35 @@ mod tests {
     }
 
     #[test]
+    fn units_made_come_off_the_product_and_never_off_the_hangar() {
+        // Widgets x 5 with 3 made by jobs: 2 are left, and the 4 Widgets in the hangar stay free.
+        let made = ReservingPlan {
+            made: BTreeMap::from([(100, 3)]),
+            ..plan_a()
+        };
+        let products = [vec![PlanProduct {
+            type_id: 100,
+            quantity: 5,
+        }]];
+        let mut rows = assets();
+        let mut widgets = rows[0].clone();
+        widgets.asset.item_id = 99;
+        widgets.asset.type_id = 100;
+        widgets.asset.quantity = 4;
+        rows.push(widgets);
+        let got = claims_many(&[made], &products, &rows, &book()).expect("claims");
+        let claim = &got.by_plan[&11];
+        let step = &claim.plan.steps[0];
+        assert_eq!(
+            (step.type_id, step.needed, step.from_stock, step.to_build),
+            (100, 5, 3, 2)
+        );
+        assert_eq!(claim.from_jobs.get(&100), Some(&3));
+        assert_eq!(claim.from_assets.get(&100), None);
+        assert!(!got.by_asset.contains_key(&99));
+    }
+
+    #[test]
     fn a_product_job_counts_against_the_stockpile_whether_it_is_linked_or_not() {
         let jobs = [RunningJob {
             job_id: 501,
@@ -1140,6 +1181,7 @@ mod tests {
             },
             scope: scope(&[MAIN], Places::All),
             assigned: BTreeMap::from([(100, 4)]),
+            made: BTreeMap::new(),
         };
         let stockpiles = jobs_stockpile(100, 9);
         let rows: Vec<ResolvedAsset> = Vec::new();
