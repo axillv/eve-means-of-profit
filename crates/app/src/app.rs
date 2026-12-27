@@ -2041,6 +2041,7 @@ impl App {
                 Ok(sde) => {
                     self.shared.sde = Some(sde);
                     self.installed = Some(build);
+                    self.assets_page.game_data_changed();
                     if update {
                         self.shared
                             .notices

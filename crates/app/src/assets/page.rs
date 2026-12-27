@@ -211,6 +211,13 @@ impl Default for AssetsPage {
     }
 }
 
+impl AssetsPage {
+    /// Reads the names and volumes again: another build of the game data is in.
+    pub fn game_data_changed(&mut self) {
+        self.facts_key = None;
+    }
+}
+
 /// Draws the Assets page: header, setup card, Places and Items.
 pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage) {
     let ctx = ui.ctx().clone();
@@ -348,6 +355,10 @@ fn refresh_facts(ctx: &Context, cx: &mut Shared, page: &mut AssetsPage) {
             Ok(inputs) => {
                 page.store_loaded = true;
                 page.last_store_rev = Some(revision);
+                if page.facts_error.is_some() {
+                    // The store changed since the failed read: try again, else the error stays.
+                    page.facts_key = None;
+                }
                 if page.store_inputs != inputs {
                     page.store_inputs = inputs;
                 }
@@ -620,8 +631,11 @@ fn draw_setup(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage, actions: &mut
         || fmt::MISSING.to_owned(),
         |volume| format!("{} m³", fmt::volume(volume, sep)),
     );
+    // Nothing here has a price, so the sum is not known; it is not zero.
+    let nothing_priced = !totals.unpriced.is_empty() && totals.value == Some(Money::ZERO);
     let value_text = totals
         .value
+        .filter(|_| !nothing_priced)
         .map_or_else(|| fmt::MISSING.to_owned(), |value| fmt::short(value, sep));
     let unpriced_count = totals.unpriced.len();
     let unpriced_text = grouped_units(u64::try_from(unpriced_count).unwrap_or(u64::MAX), sep);
@@ -672,6 +686,7 @@ fn draw_setup(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage, actions: &mut
                 .and_then(|totals| totals.get(&owner.id))
                 .copied()
                 .flatten()
+                .filter(|amount| page.market_rows || *amount != Money::ZERO)
                 .map(|amount| fmt::short(amount, sep));
             (owner.id, value)
         })
@@ -686,7 +701,9 @@ fn draw_setup(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage, actions: &mut
             value: value.as_deref(),
         })
         .collect();
-    let all_value = total_of(page.by_character.as_ref(), sep);
+    let all_value = total_of(page.by_character.as_ref())
+        .filter(|amount| page.market_rows || *amount != Money::ZERO)
+        .map(|amount| fmt::short(amount, sep));
     let pick = page.pick.clone();
     let rule_shown = if page.store_inputs.value_price == PriceRule::WalkSell {
         PriceRule::SellFivePercent
@@ -818,17 +835,14 @@ fn unpriced_source(page: &AssetsPage, facts: &Facts, totals: &Totals) -> String 
     }
 }
 
-fn total_of(
-    by_character: Option<&BTreeMap<u64, Option<Money>>>,
-    sep: Separators,
-) -> Option<String> {
+fn total_of(by_character: Option<&BTreeMap<u64, Option<Money>>>) -> Option<Money> {
     let totals = by_character?;
     let mut sum = Money::ZERO;
     for value in totals.values() {
         let value = (*value)?;
         sum = sum.checked_add(value)?;
     }
-    Some(fmt::short(sum, sep))
+    Some(sum)
 }
 
 fn draw_cards(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage, actions: &mut Actions) {
@@ -2202,5 +2216,108 @@ mod tests {
         harness.run_steps(3);
         assert_eq!(harness.state().page.fact_reads, reads + 1);
         assert_eq!(harness.state().page.spot, Spot::All);
+    }
+
+    #[test]
+    fn a_failed_load_says_so_keeps_the_last_numbers_and_loads_again() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        set_main(&mut cx);
+        let mut harness = harness(cx);
+        let failed = |harness: &Harness<'_, Bench>| harness.query_by_label(LOAD_ERROR).is_some();
+        assert!(!failed(&harness));
+        let stacks = |harness: &Harness<'_, Bench>| {
+            let page = &harness.state().page;
+            page.items.as_ref().map(|items| items.totals.stacks)
+        };
+        let before = stacks(&harness);
+        assert!(before.is_some_and(|stacks| stacks > 0));
+
+        let rename = |from: &str, to: &str| {
+            rusqlite::Connection::open(dir.path().join("user.sqlite"))
+                .expect("the file opens")
+                .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                .expect("the table is renamed");
+        };
+        let touch = |harness: &mut Harness<'_, Bench>, value: &str| {
+            harness
+                .state_mut()
+                .shared
+                .store
+                .set_setting("a.test", value)
+                .expect("the setting saves");
+        };
+        rename("structure_names", "away");
+        touch(&mut harness, "1");
+        harness.run_steps(3);
+        assert!(failed(&harness), "the page says the load failed");
+        assert_eq!(stacks(&harness), before, "the last numbers stay");
+        let notices = harness.state().shared.notices.len();
+        harness.run_steps(5);
+        assert_eq!(
+            harness.state().shared.notices.len(),
+            notices,
+            "one notice, not one a frame"
+        );
+
+        harness.get_by_label("Retry").click();
+        harness.run_steps(3);
+        assert!(failed(&harness), "still failing after Retry");
+
+        rename("away", "structure_names");
+        harness.get_by_label("Retry").click();
+        harness.run_steps(3);
+        assert!(!failed(&harness), "Retry loads the page again");
+        assert_eq!(stacks(&harness), before);
+
+        rename("structure_names", "away");
+        touch(&mut harness, "2");
+        harness.run_steps(3);
+        assert!(failed(&harness));
+        rename("away", "structure_names");
+        touch(&mut harness, "3");
+        harness.run_steps(3);
+        assert!(!failed(&harness), "the next saved change loads it too");
+    }
+
+    #[test]
+    fn new_game_data_is_read_once() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        set_main(&mut cx);
+        let mut harness = harness(cx);
+        let reads = harness.state().page.fact_reads;
+        harness.state_mut().page.game_data_changed();
+        harness.run_steps(5);
+        assert_eq!(harness.state().page.fact_reads, reads + 1);
+    }
+
+    #[test]
+    fn before_any_price_the_value_is_a_dash_and_not_zero() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        set_main(&mut cx);
+        let mut harness = harness(cx);
+        let beside_value = |harness: &Harness<'_, Bench>, text: &str| {
+            let label = harness
+                .query_all_by_label("Value")
+                .map(|node| node.rect())
+                .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+                .expect("the Value label");
+            harness.query_all_by_label(text).any(|node| {
+                let rect = node.rect();
+                (rect.center().y - label.center().y).abs() < 4.0
+                    && rect.min.x > label.max.x
+                    && rect.min.x < label.max.x + 40.0
+            })
+        };
+        assert!(beside_value(&harness, fmt::MISSING));
+        assert!(!beside_value(&harness, "0"));
+        harness.get_by_label("Characters All").click();
+        harness.run_steps(3);
+        assert!(
+            harness.query_by_label("0").is_none(),
+            "no character is worth 0 either"
+        );
     }
 }
