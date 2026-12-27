@@ -405,6 +405,10 @@ fn order_parts(line: &Line, now: i64, sep: Separators) -> Parts {
     let standing = line.compared.standing;
     let verb = if line.sell { "Undercut" } else { "Outbid" };
     let side = if line.sell { "sell" } else { "buy" };
+    // An old book can still say that the order was beaten only elsewhere in the region.
+    if let (Standing::Stale, Some(near)) = (standing, line.compared.near) {
+        return near_parts(line, now, sep, verb, side, near.jumps);
+    }
     match standing {
         Standing::Behind | Standing::First | Standing::Stale => {
             market_parts(line, now, sep, verb, side, standing == Standing::First)
@@ -1954,5 +1958,25 @@ mod tests {
         };
         let parts = fee_parts(&bill, Period::Month, NOW, Separators::CommaDot);
         assert_eq!(parts.source, format!("{reason}\nWallet journal"));
+    }
+
+    #[test]
+    fn a_stale_order_beaten_only_in_the_region_names_that_price() {
+        let mut line = picture_a_lines().remove(4);
+        line.compared.standing = Standing::Stale;
+        line.near_system = Some("Perimeter".to_owned());
+        let parts = order_parts(&line, NOW, Separators::CommaDot);
+        let value = |label: &str| {
+            parts
+                .lines
+                .iter()
+                .find(|line| line.0 == label)
+                .map(|line| line.1.as_str())
+        };
+        assert_eq!(value("Region best"), Some("396.20"));
+        assert_eq!(value("System"), Some("Perimeter, 1 jump"));
+        assert_eq!(parts.total.0, "Outbid by");
+        assert_eq!(parts.total.1, "5.09");
+        assert_eq!(parts.subtitle, "Stale");
     }
 }
