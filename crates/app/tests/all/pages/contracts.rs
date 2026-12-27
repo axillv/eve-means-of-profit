@@ -533,5 +533,12 @@ fn contracts_fit_a_zoomed_screen() {
     let env = contracts_env();
     let mut harness = open_contracts(&env, vec2(840.0, 509.0));
     assert!(shown(&harness, "All 13") && shown(&harness, "Ended 5"));
-    crate::ui::snapshot(&mut harness, "contracts-zoomed");
+    // The table's faded edges blend a little differently on each system. A changed digit still
+    // differs by far more.
+    harness.remove_cursor();
+    harness.run();
+    harness.snapshot_options(
+        "contracts-zoomed",
+        &egui_kittest::SnapshotOptions::default().threshold(3.0),
+    );
 }
