@@ -10,11 +10,15 @@ pub mod http;
 pub mod industry;
 pub mod jwt;
 pub mod layer;
+#[cfg(target_os = "macos")]
+mod mac_keychain;
 pub mod names;
 pub mod pkce;
 pub mod places;
 pub mod saved;
 pub mod secrets;
+#[cfg(any(target_os = "macos", test))]
+mod shared_logins;
 pub mod skills;
 pub mod token;
 pub mod wallet;

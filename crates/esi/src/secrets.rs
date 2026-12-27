@@ -4,15 +4,18 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+#[cfg(any(not(target_os = "macos"), test))]
 use std::sync::Arc;
 
+#[cfg(not(target_os = "macos"))]
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
 
 use crate::error::EsiError;
 use crate::token::RefreshToken;
 
-const SERVICE: &str = "eve-means-of-profit";
+pub(crate) const SERVICE: &str = "eve-means-of-profit";
+#[cfg(any(not(target_os = "macos"), test))]
 const PROBE_USER: &str = "probe";
 const FILE_NAME: &str = "tokens.json";
 
@@ -31,6 +34,11 @@ pub trait SecretStore: Send {
             Some(token) if refused.contains(&token) => Ok(None),
             other => Ok(other),
         }
+    }
+
+    /// Whether the store itself, not a copy in memory, can give the character's login right now.
+    fn readable(&self, character_id: u64) -> bool {
+        matches!(self.get(character_id), Ok(Some(_)))
     }
 
     /// Checks that the store can write, read back and remove a probe entry.
@@ -57,42 +65,41 @@ pub struct Secrets {
 }
 
 /// Probes the keychain once. The same store keeps both places: the plain file is used only while the keychain is away.
+/// macOS keeps all logins in one entry, because it asks the player about each entry; Windows and Linux keep one per character.
 pub fn open_secrets(dir: &Path) -> Secrets {
-    open_secrets_with(dir, Box::new(Platform))
+    #[cfg(target_os = "macos")]
+    let keychain =
+        crate::shared_logins::SharedStore::new(Box::new(crate::mac_keychain::MacKeychain));
+    #[cfg(not(target_os = "macos"))]
+    let keychain = KeychainStore::new(Arc::new(Platform));
+    open_store(dir, Box::new(keychain))
 }
 
-fn open_secrets_with(dir: &Path, keychain: Box<dyn Keychain>) -> Secrets {
-    let keychain: Arc<dyn Keychain> = Arc::from(keychain);
-    match probe(keychain.as_ref()) {
-        Ok(()) => Secrets {
-            store: Box::new(KeychainFirst {
-                keychain: Box::new(KeychainStore::new(Arc::clone(&keychain))),
-                file: Box::new(FileStore::new(dir)),
-                keychain_worked: true,
-            }),
-            fallback: None,
-        },
-        Err(reason) => Secrets {
-            store: Box::new(KeychainFirst {
-                keychain: Box::new(KeychainStore::new(keychain)),
-                file: Box::new(FileStore::new(dir)),
-                keychain_worked: false,
-            }),
-            fallback: Some(reason),
-        },
+pub(crate) fn open_store(dir: &Path, keychain: Box<dyn SecretStore>) -> Secrets {
+    let fallback = keychain.probe().err();
+    Secrets {
+        store: Box::new(KeychainFirst {
+            keychain,
+            file: Box::new(FileStore::new(dir)),
+            keychain_worked: fallback.is_none(),
+        }),
+        fallback,
     }
 }
 
 /// The one seam to the keychain, so the store can be tested without a platform keychain.
-trait Keychain: Send + Sync {
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) trait Keychain: Send + Sync {
     fn set_password(&self, user: &str, password: &str) -> keyring::Result<()>;
     fn get_password(&self, user: &str) -> keyring::Result<String>;
     fn delete_credential(&self, user: &str) -> keyring::Result<()>;
 }
 
 /// The real system keychain. It is the only code that opens a `keyring::Entry`.
+#[cfg(not(target_os = "macos"))]
 struct Platform;
 
+#[cfg(not(target_os = "macos"))]
 impl Keychain for Platform {
     fn set_password(&self, user: &str, password: &str) -> keyring::Result<()> {
         Entry::new(SERVICE, user)?.set_password(password)
@@ -107,6 +114,7 @@ impl Keychain for Platform {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn probe(keychain: &dyn Keychain) -> Result<(), String> {
     keychain
         .set_password(PROBE_USER, "probe")
@@ -133,21 +141,25 @@ pub fn fallback_warning(dir: impl AsRef<Path>, reason: &str) -> String {
     )
 }
 
-/// The system keychain, one entry per character.
+/// The system keychain, one entry per character: Windows and Linux.
+#[cfg(any(not(target_os = "macos"), test))]
 pub struct KeychainStore {
     keychain: Arc<dyn Keychain>,
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 impl KeychainStore {
-    fn new(keychain: Arc<dyn Keychain>) -> Self {
+    pub(crate) fn new(keychain: Arc<dyn Keychain>) -> Self {
         Self { keychain }
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn user(character_id: u64) -> String {
     format!("character-{character_id}")
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn keychain_error(error: &keyring::Error) -> EsiError {
     if matches!(error, keyring::Error::NoDefaultStore) {
         EsiError::NoKeychain
@@ -156,6 +168,7 @@ fn keychain_error(error: &keyring::Error) -> EsiError {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 impl SecretStore for KeychainStore {
     fn get(&self, character_id: u64) -> Result<Option<RefreshToken>, EsiError> {
         match self.keychain.get_password(&user(character_id)) {
@@ -215,9 +228,9 @@ impl SecretStore for KeychainFirst {
             Ok(None) => {}
             Err(error) => file_error = Some(error),
         }
-        match self.keychain.get(character_id) {
-            Ok(Some(token)) if !refused.contains(&token) => Ok(Some(token)),
-            Ok(_) => match file_error {
+        match self.keychain.get_other(character_id, refused) {
+            Ok(Some(token)) => Ok(Some(token)),
+            Ok(None) => match file_error {
                 Some(error) => Err(error),
                 None => Ok(None),
             },
@@ -248,7 +261,7 @@ impl SecretStore for KeychainFirst {
             Err(reason) => {
                 let file_has_copy = matches!(self.file.get(character_id), Ok(Some(_)));
                 // A readable keychain login is never moved into the plain file.
-                if !file_has_copy && matches!(self.keychain.get(character_id), Ok(Some(_))) {
+                if !file_has_copy && self.keychain.readable(character_id) {
                     return Err(EsiError::Keychain(reason));
                 }
                 self.file.set(character_id, token)
@@ -487,6 +500,10 @@ mod tests {
         }
     }
 
+    fn open_secrets_with(dir: &Path, keychain: Arc<FakeKeychain>) -> Secrets {
+        open_store(dir, Box::new(KeychainStore::new(keychain)))
+    }
+
     fn store(fake: &Arc<FakeKeychain>) -> KeychainStore {
         let owned: Arc<FakeKeychain> = Arc::clone(fake);
         let keychain: Arc<dyn Keychain> = owned;
@@ -585,7 +602,7 @@ mod tests {
     fn opening_with_a_working_keychain_keeps_the_token_out_of_the_file() {
         let dir = TempDir::new().expect("temp dir");
         let fake = Arc::new(FakeKeychain::default());
-        let secrets = open_secrets_with(dir.path(), Box::new(Arc::clone(&fake)));
+        let secrets = open_secrets_with(dir.path(), Arc::clone(&fake));
         assert_eq!(secrets.fallback, None);
         let token = RefreshToken::new("probe-check");
 
@@ -604,7 +621,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let fake = Arc::new(FakeKeychain::default());
         fake.fail_next_set();
-        let secrets = open_secrets_with(dir.path(), Box::new(Arc::clone(&fake)));
+        let secrets = open_secrets_with(dir.path(), Arc::clone(&fake));
         assert_eq!(secrets.fallback.as_deref(), Some(NO_DEFAULT_STORE));
         let token = RefreshToken::new("probe-check");
         // Still away when the token is saved, so the file is used.
@@ -641,7 +658,7 @@ mod tests {
         let fake = Arc::new(FakeKeychain::default());
         guard(&fake.entries).insert("character-90000001".to_owned(), "R1".to_owned());
         fake.fail_next_set();
-        let secrets = open_secrets_with(dir.path(), Box::new(Arc::clone(&fake)));
+        let secrets = open_secrets_with(dir.path(), Arc::clone(&fake));
         assert!(secrets.fallback.is_some());
         *guard(&fake.get_failure) = Some(keyring::Error::NoStorageAccess("locked".into()));
         let mut auth = crate::auth::Auth::open(dir.path(), Box::new(Offline), secrets, "client")
@@ -664,7 +681,7 @@ mod tests {
         fs::write(&list_path, list).expect("list");
         let fake = Arc::new(FakeKeychain::default());
         fake.fail_next_set();
-        let secrets = open_secrets_with(dir.path(), Box::new(Arc::clone(&fake)));
+        let secrets = open_secrets_with(dir.path(), Arc::clone(&fake));
         fake.fail_next_get();
         let mut auth = crate::auth::Auth::open(dir.path(), Box::new(Offline), secrets, "client")
             .expect("open");
@@ -691,7 +708,7 @@ mod tests {
         let fake = Arc::new(FakeKeychain::default());
         guard(&fake.entries).insert("character-90000001".to_owned(), "R1".to_owned());
         fake.fail_next_set();
-        let secrets = open_secrets_with(dir.path(), Box::new(Arc::clone(&fake)));
+        let secrets = open_secrets_with(dir.path(), Arc::clone(&fake));
         fake.fail_next_get();
         let mut auth = crate::auth::Auth::open(dir.path(), Box::new(Offline), secrets, "client")
             .expect("open");
@@ -714,7 +731,7 @@ mod tests {
         fs::write(dir.path().join(FILE_NAME), b"not json").expect("damaged file");
         let fake = Arc::new(FakeKeychain::default());
         guard(&fake.entries).insert("character-90000001".to_owned(), "R1".to_owned());
-        let secrets = open_secrets_with(dir.path(), Box::new(Arc::clone(&fake)));
+        let secrets = open_secrets_with(dir.path(), Arc::clone(&fake));
 
         let found = secrets.store.get(CHARACTER).expect("get");
         assert_eq!(found, Some(RefreshToken::new("R1")));
