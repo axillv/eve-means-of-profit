@@ -47,12 +47,14 @@ use mop_core::freight::Packing;
 use mop_core::money::Money;
 use mop_core::net_worth::{CharacterKey, Holdings, Record, Snapshot};
 use mop_core::stock::{Asset, CharacterAssets};
+use mop_core::volume::Volume;
 use mop_esi::character_data::{
     CharacterData, Fetched, Job, JobStatus, Kind, Order, OwnedAssets, Refreshed,
 };
 use mop_esi::characters::{Character, Login};
 use mop_esi::error::EsiError;
 use mop_esi::industry::IndustryData;
+use mop_esi::names::{PartyName, PartyNames};
 use mop_esi::places::{NamingReport, StructureNames};
 use mop_esi::saved;
 use mop_market::book::PriceRule;
@@ -62,7 +64,7 @@ use mop_sde::{Fetch, FetchError, import};
 use mop_store::blueprints::BlueprintDefault;
 use mop_store::price_history::{MarketKind, PointPrices};
 use mop_store::{Density, PlanRecord, Store};
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
 const NOW: i64 = 1_000_000;
@@ -70,6 +72,34 @@ const FIXTURE: &str = "../sde/tests/fixtures/sde-3607705";
 const MAIN: u64 = 2_112_000_001;
 const ALT: u64 = 2_112_000_002;
 const HAULER: u64 = 2_112_000_003;
+/// The two login characters and the jEve character of the Wallet and Assets pictures.
+const KESSA: u64 = 2_112_000_011;
+const TAMO: u64 = 2_112_000_012;
+const ORIN: u64 = 2_112_000_013;
+/// 2026-12-25 20:00 UTC.
+const W_NOW: i64 = 1_798_228_800;
+/// The wallet and assets fetch time: four minutes before the clock.
+const W_FETCHED: i64 = W_NOW - 240;
+const VARR: i64 = 5_001;
+const ILSE: i64 = 5_002;
+const DACE: i64 = 5_003;
+const NIM: i64 = 5_004;
+const ORU: i64 = 5_005;
+const LYRA: i64 = 5_006;
+const PELL: i64 = 5_007;
+const JORY: i64 = 5_008;
+const SCC: i64 = 1_000_012;
+const PARTIES: &[(i64, &str)] = &[
+    (VARR, "Varr Oksaen"),
+    (ILSE, "Ilse Marn"),
+    (DACE, "Dace Tolmar"),
+    (NIM, "Nim Harkon"),
+    (ORU, "Oru Sentek"),
+    (LYRA, "Lyra Voss"),
+    (PELL, "Pell Arcun"),
+    (JORY, "Jory Kess"),
+    (SCC, "the SCC"),
+];
 const JITA_4_4: i64 = 60_003_760;
 const HOME_FORT: i64 = 1_035_466_617_946;
 const REFUSED: i64 = 1_035_466_617_999;
@@ -291,6 +321,285 @@ fn character(id: u64, name: &str) -> Character {
         added_at: NOW,
         login: Login::Ok,
     }
+}
+
+/// The fake login of the page pictures: Kessa Dorn and Tamo Rhul, the names of the wallet's
+/// trade parties, and an optional jEve folder.
+#[derive(Clone)]
+struct PagesEve {
+    characters: Vec<Character>,
+    jeve: Option<PathBuf>,
+    parties: BTreeMap<i64, String>,
+    refreshes: Arc<Mutex<usize>>,
+}
+
+impl PagesEve {
+    fn new(jeve: Option<PathBuf>) -> Self {
+        Self {
+            characters: vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
+            jeve,
+            parties: PARTIES
+                .iter()
+                .map(|(id, name)| (*id, (*name).to_owned()))
+                .collect(),
+            refreshes: Arc::new(Mutex::new(0)),
+        }
+    }
+
+    fn refreshes(&self) -> Arc<Mutex<usize>> {
+        Arc::clone(&self.refreshes)
+    }
+}
+
+impl EveAccess for PagesEve {
+    fn characters(&self) -> Vec<Character> {
+        self.characters.clone()
+    }
+
+    fn begin_login(&mut self) -> Result<PendingLogin, String> {
+        Err("Logins are not started in these tests.".to_owned())
+    }
+
+    fn finish_login(&mut self, _code: &str) -> Result<Character, EsiError> {
+        Err(EsiError::Cancelled)
+    }
+
+    fn refresh_all(
+        &mut self,
+        _data: &mut CharacterData,
+        _now: i64,
+    ) -> Vec<(Kind, Result<Refreshed, EsiError>)> {
+        *self
+            .refreshes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) += 1;
+        Vec::new()
+    }
+
+    fn name_structures(
+        &mut self,
+        _names: &mut StructureNames,
+        _ids: &[i64],
+        _now: i64,
+    ) -> Result<NamingReport, EsiError> {
+        Ok(NamingReport {
+            asked: 0,
+            failed: Vec::new(),
+        })
+    }
+
+    fn name_parties(&mut self, ids: &BTreeSet<i64>, now: i64) -> Result<PartyNames, EsiError> {
+        Ok(ids
+            .iter()
+            .filter_map(|id| {
+                self.parties.get(id).map(|name| {
+                    (
+                        *id,
+                        PartyName {
+                            name: Some(name.clone()),
+                            checked_at: now,
+                        },
+                    )
+                })
+            })
+            .collect())
+    }
+
+    fn save_character(&mut self, _data: &CharacterData) -> Result<(), EsiError> {
+        Ok(())
+    }
+
+    fn remove(&mut self, character_id: u64) -> Result<(), EsiError> {
+        Err(EsiError::UnknownCharacter(character_id))
+    }
+
+    fn keychain_warning(&self) -> Option<String> {
+        None
+    }
+
+    fn jeve_folder(&self) -> Option<PathBuf> {
+        self.jeve.clone()
+    }
+}
+
+/// Adds the given items and stations to the test game data, using the first group of the fixture.
+fn seed_game_data(env: &Env, items: &[(u32, &str)], stations: &[(i64, &str)]) {
+    let db = Connection::open(env.data.join("sde.sqlite")).expect("the game data opens");
+    let group: i64 = db
+        .query_row(
+            "SELECT group_id FROM groups ORDER BY group_id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("a group in the test game data");
+    for (type_id, name) in items {
+        let lower = name.to_lowercase();
+        db.execute(
+            "INSERT INTO types (type_id, name, name_lower, group_id, published, volume, \
+             packaged_volume, portion_size) VALUES (?1, ?2, ?3, ?4, 1, 0, NULL, 1)",
+            params![i64::from(*type_id), *name, lower, group],
+        )
+        .expect("the item is added to the game data");
+    }
+    for (id, name) in stations {
+        db.execute(
+            "INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, ?3)",
+            params![*id, *name, 30_000_142_i64],
+        )
+        .expect("the station is added to the game data");
+    }
+}
+
+/// Adds one item to the test game data in a group of `category`, with its per-unit volume and
+/// optional packaged volume in m³.
+fn seed_type(
+    env: &Env,
+    type_id: u32,
+    name: &str,
+    category: i64,
+    volume: &str,
+    packaged_volume: Option<&str>,
+) {
+    let db = Connection::open(env.data.join("sde.sqlite")).expect("the game data opens");
+    let group: i64 = db
+        .query_row(
+            "SELECT group_id FROM groups WHERE category_id = ?1 ORDER BY group_id LIMIT 1",
+            params![category],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|_| panic!("a group in category {category}"));
+    let volume = Volume::parse_decimal(volume).expect("a test volume");
+    let packaged = packaged_volume.map(|text| {
+        Volume::parse_decimal(text)
+            .expect("a test packaged volume")
+            .ten_thousandths()
+    });
+    db.execute(
+        "INSERT INTO types (type_id, name, name_lower, group_id, published, volume, \
+         packaged_volume, portion_size) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, 1)",
+        params![
+            i64::from(type_id),
+            name,
+            name.to_lowercase(),
+            group,
+            volume.ten_thousandths(),
+            packaged
+        ],
+    )
+    .expect("the item is added to the game data");
+}
+
+/// Adds a region to the test game data.
+fn seed_region(env: &Env, id: i64, name: &str) {
+    let db = Connection::open(env.data.join("sde.sqlite")).expect("the game data opens");
+    db.execute(
+        "INSERT INTO regions (region_id, name) VALUES (?1, ?2)",
+        params![id, name],
+    )
+    .expect("the region is added to the game data");
+}
+
+/// Adds a solar system in `region` to the test game data.
+fn seed_system(env: &Env, id: i64, name: &str, region: i64) {
+    let db = Connection::open(env.data.join("sde.sqlite")).expect("the game data opens");
+    db.execute(
+        "INSERT INTO systems (system_id, name, name_lower, region_id, security_millionths) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id, name, name.to_lowercase(), region, 500_000_i32],
+    )
+    .expect("the system is added to the game data");
+}
+
+/// Adds a station in `system` to the test game data.
+fn seed_station(env: &Env, id: i64, name: &str, system: i64) {
+    let db = Connection::open(env.data.join("sde.sqlite")).expect("the game data opens");
+    db.execute(
+        "INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, ?3)",
+        params![id, name, system],
+    )
+    .expect("the station is added to the game data");
+}
+
+/// One asset row of a jEve profile.
+struct JeveAsset {
+    item_id: i64,
+    type_id: u32,
+    location_id: i64,
+    units: u64,
+}
+
+/// A jEve profile folder holding Orin Vask and the given assets.
+fn seed_jeve(env: &Env, assets: &[JeveAsset]) -> PathBuf {
+    let folder = env.data.join("jeve");
+    fs::create_dir_all(&folder).expect("the jEve folder");
+    let db = Connection::open(folder.join("#Default.db")).expect("the jEve profile");
+    let sql = format!(
+        "CREATE TABLE owners (accountid TEXT, ownerid INTEGER, name TEXT, corp TEXT, show NUMERIC, \
+         invalid NUMERIC, assetslastupdate INTEGER, assetsnextupdate INTEGER, scopes TEXT, \
+         UNIQUE(accountid));
+         CREATE TABLE assets (accountid TEXT, count INTEGER, flagid INTEGER, flagstring TEXT, \
+         itemid INTEGER, typeid INTEGER, locationid INTEGER, singleton NUMERIC, rawquantity INTEGER, \
+         UNIQUE(accountid, itemid));
+         CREATE TABLE blueprints (accountid TEXT, itemid INTEGER, locationid INTEGER, typeid INTEGER, \
+         flagid INTEGER, flagstring TEXT, quantity INTEGER, timeefficiency INTEGER, \
+         materialefficiency INTEGER, runs NUMERIC, UNIQUE(accountid, itemid));
+         INSERT INTO owners (accountid, ownerid, name, show, invalid, assetslastupdate, scopes) \
+         VALUES ('j4', {ORIN}, 'Orin Vask', 1, 0, 700000000, 'esi-assets.read_assets.v1');"
+    );
+    db.execute_batch(&sql).expect("the jEve profile builds");
+    for asset in assets {
+        db.execute(
+            "INSERT INTO assets (accountid, itemid, typeid, locationid, flagid, flagstring, \
+             count, singleton, rawquantity) VALUES ('j4', ?1, ?2, ?3, 4, 'Hangar', ?4, 0, NULL)",
+            params![
+                asset.item_id,
+                i64::from(asset.type_id),
+                asset.location_id,
+                i64::try_from(asset.units).expect("a count that fits")
+            ],
+        )
+        .expect("the jEve asset is added");
+    }
+    drop(db);
+    folder
+}
+
+/// Saves a hub named `name` ending at `station`.
+fn add_hub(store: &mut Store, name: &str, station: i64) {
+    let id = store.add_hub(name).expect("the hub is saved");
+    let mut hub = store.hub(id).expect("the hub reads");
+    hub.from_station = JITA_4_4;
+    hub.to_station = station;
+    store.save_hub(&hub).expect("the hub saves");
+}
+
+/// Opens the app window at `size` on the clock with the fake login and the market given.
+fn start_window(
+    env: &Env,
+    eve: PagesEve,
+    market: Arc<Prices>,
+    clock: i64,
+    size: egui::Vec2,
+) -> Harness<'static, App> {
+    let config = AppConfig {
+        data_dir: env.data.clone(),
+        cache_dir: env.cache.clone(),
+        fetch: Box::new(NoNetwork),
+        clock: Box::new(move || clock),
+        eve: Box::new(eve),
+        market: Box::new(crate::offline::Offline),
+    };
+    let mut harness = Harness::builder()
+        .with_size(size)
+        .with_max_steps(crate::SETTLE_STEPS)
+        .build_eframe(move |cc| {
+            let mut app = App::new(&cc.egui_ctx, config).expect("the app starts");
+            crate::ui::wait_for_worker(app.shared_mut());
+            app
+        });
+    crate::ui::no_images(&mut harness);
+    harness.state_mut().shared_mut().market = market;
+    harness
 }
 
 fn asset(item_id: i64, location_id: i64, quantity: u64) -> Asset {

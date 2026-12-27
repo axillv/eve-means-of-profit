@@ -1,10 +1,15 @@
 //! The `Name this structure` window: names a structure that EVE gives no name for, or clears the name
 //! the player typed so EVE's name shows again.
 
-use egui::{Context, Key, Modifiers, TextEdit, Window};
+use egui::{Align, Context, Key, Modifiers, Window};
 use mop_esi::places;
 
+use crate::kit::controls::text_input;
+use crate::kit::{ButtonKind, add_button};
 use crate::{Notice, Shared};
+
+/// The width of the structure name field, in points.
+const NAME_FIELD_WIDTH: f32 = 280.0;
 
 /// The window's state: the structure, the text being typed, and the error of the last save.
 #[derive(Debug, Clone)]
@@ -27,6 +32,7 @@ impl Dialog {
 /// Draws the window while one is open. Save stores the name and reloads the names the session shows;
 /// a save that fails keeps the window open with the error under the field. Cancel and Esc close it.
 pub(super) fn show(dialog: &mut Option<Dialog>, ctx: &Context, cx: &mut Shared) {
+    let style = cx.style;
     let Some(state) = dialog.as_mut() else {
         return;
     };
@@ -37,14 +43,21 @@ pub(super) fn show(dialog: &mut Option<Dialog>, ctx: &Context, cx: &mut Shared) 
         .collapsible(false)
         .resizable(false)
         .show(ctx, |ui| {
-            ui.add(TextEdit::singleline(&mut state.text).desired_width(280.0));
-            ui.colored_label(cx.style.mute, format!("EVE's name: {eve_name}"));
+            text_input(
+                ui,
+                &style,
+                &mut state.text,
+                "Name",
+                NAME_FIELD_WIDTH,
+                Align::Min,
+            );
+            ui.colored_label(style.mute, format!("EVE's name: {eve_name}"));
             if let Some(error) = &state.error {
-                ui.colored_label(cx.style.neg, error.as_str());
+                ui.colored_label(style.neg, error.as_str());
             }
             ui.horizontal(|ui| {
-                save = ui.button("Save").clicked();
-                cancel |= ui.button("Cancel").clicked();
+                save = add_button(ui, &style, "Save", ButtonKind::Primary).clicked();
+                cancel |= add_button(ui, &style, "Cancel", ButtonKind::Plain).clicked();
             });
         });
     if cancel {

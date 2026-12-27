@@ -352,7 +352,13 @@ fn popup_body(
 }
 
 /// One row of the list: a tick box, a name and an optional value. Returns whether it was clicked.
-fn row(ui: &mut Ui, style: &Style, name: &str, value: Option<&str>, ticked: bool) -> bool {
+pub(crate) fn row(
+    ui: &mut Ui,
+    style: &Style,
+    name: &str,
+    value: Option<&str>,
+    ticked: bool,
+) -> bool {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), height::CONTROL), Sense::click());
     if response.hovered() {

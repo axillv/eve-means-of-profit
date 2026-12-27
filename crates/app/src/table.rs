@@ -765,6 +765,12 @@ impl<'a> Table<'a> {
         self
     }
 
+    /// Keeps the fold arrows of a table [`Table::in_card`] draws, for one with groups.
+    pub fn with_arrows(mut self) -> Self {
+        self.no_arrows = false;
+        self
+    }
+
     /// Stretches the first column to take whatever width the other columns leave, so the table
     /// ends at the panel's right edge instead of leaving a gap or cutting a column off.
     pub fn fill(mut self) -> Self {

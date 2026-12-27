@@ -12,7 +12,6 @@ use mop_store::Store;
 use mop_store::StoreError;
 
 use crate::Shared;
-use crate::assets::AssetsPanel;
 use crate::build::BuildPanel;
 use crate::characters::CharactersPanel;
 use crate::jobs::JobsPanel;
@@ -29,8 +28,6 @@ pub const BUILD_PANELS: [BuildPanel; 4] = [
     BuildPanel::BuyList,
 ];
 
-/// The Assets panels the Panels menu lists. The Item inspector floats outside the dock.
-pub const ASSETS_PANELS: [AssetsPanel; 2] = [AssetsPanel::Places, AssetsPanel::Assets];
 
 /// The Characters panels the Panels menu lists.
 pub const CHARACTERS_PANELS: [CharactersPanel; 2] =
@@ -44,14 +41,6 @@ pub fn build_layout() -> DockState<BuildPanel> {
     let [_plans, plan] = surface.split_right(NodeIndex::root(), 0.2, vec![BuildPanel::Plan]);
     let [_plan, lower] = surface.split_below(plan, 0.35, vec![BuildPanel::Steps]);
     surface.split_right(lower, 0.5, vec![BuildPanel::BuyList]);
-    dock
-}
-
-/// The Assets page: Places at 25%, Assets at 75%.
-pub fn assets_layout() -> DockState<AssetsPanel> {
-    let mut dock = DockState::new(vec![AssetsPanel::Places]);
-    let surface = dock.main_surface_mut();
-    surface.split_right(NodeIndex::root(), 0.25, vec![AssetsPanel::Assets]);
     dock
 }
 
@@ -668,13 +657,6 @@ mod tests {
         let layout = build_layout();
         assert_eq!(tabs(&layout).len(), BUILD_PANELS.len());
         each_page_lists_each_panel_once(&layout, &BUILD_PANELS, BuildPanel::title);
-    }
-
-    #[test]
-    fn the_assets_page_lists_each_panel_once() {
-        let layout = assets_layout();
-        assert_eq!(tabs(&layout).len(), ASSETS_PANELS.len());
-        each_page_lists_each_panel_once(&layout, &ASSETS_PANELS, AssetsPanel::title);
     }
 
     #[test]

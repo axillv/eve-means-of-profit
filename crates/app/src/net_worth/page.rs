@@ -28,6 +28,7 @@ use crate::kit::fmt::{self, Separators};
 use crate::kit::frame::{self, Header, ValueTone};
 use crate::kit::notes;
 use crate::kit::numbers;
+use crate::kit::one_of::one_of;
 use crate::kit::{self, ButtonKind};
 use crate::net_worth::data::MemberValue;
 use crate::net_worth::data::read::{self, Read};
@@ -43,7 +44,6 @@ use crate::table::model::{Cell, Column, ColumnKind, Row, SortKey, row_height};
 use crate::table::{HEADER_HEIGHT, Table};
 use crate::theme::{Style, height, space, text};
 use crate::wallet::data::rule_label;
-use crate::wallet::page::one_of;
 
 /// One day, in seconds.
 const ONE_DAY: i64 = 86_400;
@@ -1020,24 +1020,28 @@ fn draw_chips(
         if let Some(picked) = one_of(
             ui,
             &style,
+            "net worth",
             "Range",
             range.label(),
             &range_options,
             &mut open_range,
             &mut range_rect,
             false,
+            None,
         ) {
             new_range = Some(picked);
         }
         if let Some(picked) = one_of(
             ui,
             &style,
+            "net worth",
             "Prices",
             rule_label(price),
             &price_options,
             &mut open_price,
             &mut price_rect,
             false,
+            None,
         ) {
             new_price = Some(picked);
         }
