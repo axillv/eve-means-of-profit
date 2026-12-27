@@ -12,7 +12,9 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use crate::ui::{coloured, hover, hover_at, on_row, shown, snapshot, wait_for_worker};
+    use crate::ui::{
+        coloured, hover, hover_at, on_row, shown, snapshot, wait_for_app, wait_for_worker,
+    };
     use egui::accesskit::{Role, Toggled};
     use egui::{pos2, vec2};
     use egui_kittest::Harness;
@@ -319,6 +321,7 @@ mod tests {
             harness.state_mut().shared_mut().session.loaded(),
             "the start-up read arrives"
         );
+        wait_for_app(&mut harness);
         harness
     }
 
