@@ -6,12 +6,12 @@ use std::path::Path;
 
 use mop_core::money::Money;
 use mop_core::net_worth::{CharacterKey, Part};
-use mop_market::book::PriceRule;
 use mop_store::Store;
 use mop_store::hub_sales::Placement;
 use mop_store::wallet::{JournalRow, TransactionRow};
 
 use crate::Shared;
+use crate::build::inputs::rule_name;
 use crate::net_worth::data::load as net_worth_load;
 use crate::session::{Session, Source};
 
@@ -151,7 +151,7 @@ pub fn worth(cx: &mut Shared) -> Result<Worth, String> {
         .store
         .value_price()
         .map_err(|error| format!("Could not read the value price: {error}"))?;
-    let label = format!("Assets at {}", rule_label(rule));
+    let label = format!("Assets at {}", rule_name(rule));
     let now = (cx.clock)();
     // The records of one moment carry each character's latest one before it.
     let latest = cx
@@ -196,20 +196,6 @@ pub fn worth(cx: &mut Shared) -> Result<Worth, String> {
     })
 }
 
-/// The saved price rule in the short words the setup card uses.
-pub(crate) fn rule_label(rule: PriceRule) -> &'static str {
-    match rule {
-        PriceRule::WalkSell | PriceRule::SellFivePercent => "Forge sell 5%",
-        PriceRule::LowestSell => "Forge sell min",
-        PriceRule::SellWeightedAverage => "Forge sell average",
-        PriceRule::SellMedian => "Forge sell median",
-        PriceRule::HighestBuy => "Forge buy max",
-        PriceRule::BuyFivePercent => "Forge buy 5%",
-        PriceRule::BuyWeightedAverage => "Forge buy average",
-        PriceRule::BuyMedian => "Forge buy median",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -237,7 +223,7 @@ mod tests {
     use mop_store::wallet::{JournalRow, TransactionRow};
     use tempfile::TempDir;
 
-    use super::{History, Listed, listed, party_ids, read_history, rule_label, worth};
+    use super::{History, Listed, listed, party_ids, read_history, worth};
     use crate::Shared;
     use crate::build::prices::Prices;
     use crate::claims::ClaimsState;
@@ -592,20 +578,25 @@ mod tests {
     }
 
     #[test]
-    fn every_saved_price_rule_has_short_words() {
-        let expected = [
-            (PriceRule::WalkSell, "Forge sell 5%"),
-            (PriceRule::LowestSell, "Forge sell min"),
-            (PriceRule::SellFivePercent, "Forge sell 5%"),
-            (PriceRule::SellWeightedAverage, "Forge sell average"),
-            (PriceRule::SellMedian, "Forge sell median"),
-            (PriceRule::HighestBuy, "Forge buy max"),
-            (PriceRule::BuyFivePercent, "Forge buy 5%"),
-            (PriceRule::BuyWeightedAverage, "Forge buy average"),
-            (PriceRule::BuyMedian, "Forge buy median"),
-        ];
-        for (rule, label) in expected {
-            assert_eq!(rule_label(rule), label, "{rule:?}");
+    fn the_worth_label_names_the_saved_rule_as_settings_does() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut cx = shared(&dir);
+        for (rule, label) in [
+            (PriceRule::WalkSell, "Assets at Forge sell 5%"),
+            (PriceRule::SellFivePercent, "Assets at Forge sell 5%"),
+            (PriceRule::LowestSell, "Assets at Forge sell min"),
+            (
+                PriceRule::SellWeightedAverage,
+                "Assets at Forge sell average",
+            ),
+            (PriceRule::SellMedian, "Assets at Forge sell median"),
+            (PriceRule::HighestBuy, "Assets at Forge buy max"),
+            (PriceRule::BuyFivePercent, "Assets at Forge buy 5%"),
+            (PriceRule::BuyWeightedAverage, "Assets at Forge buy average"),
+            (PriceRule::BuyMedian, "Assets at Forge buy median"),
+        ] {
+            cx.store.set_value_price(rule).expect("saved rule");
+            assert_eq!(worth(&mut cx).expect("worth").label, label, "{rule:?}");
         }
     }
 

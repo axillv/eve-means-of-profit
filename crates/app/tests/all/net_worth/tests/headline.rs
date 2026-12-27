@@ -148,9 +148,7 @@ fn an_empty_range_says_so_and_a_later_record_shows_after_leaving_and_returning()
     assert!(shown(&harness, "ISK"));
     let drawn = labels(&harness);
     assert!(
-        !drawn
-            .iter()
-            .any(|text| text.starts_with("Forge sell, 5% price ·")),
+        !drawn.iter().any(|text| text.starts_with("Forge sell 5% ·")),
         "no publication time is named for a source without one"
     );
     assert!(!drawn.iter().any(|text| text.starts_with("Price moves")));

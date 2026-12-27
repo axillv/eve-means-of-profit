@@ -12,7 +12,9 @@ use mop_core::money::Money;
 use mop_core::stock::{ItemId, LocationId, ResolvedAsset, is_fitted};
 use mop_core::volume::Volume;
 use mop_esi::places::FIRST_STRUCTURE_ID;
+use mop_market::book::PriceRule;
 
+use crate::build::inputs::rule_name;
 use crate::kit::character_filter::Pick;
 use crate::kit::fmt::{self, Separators};
 use crate::table::model::{Cell, Row, SortKey};
@@ -767,15 +769,15 @@ pub(super) struct PriceColumn {
 pub(super) const PRICE_COLUMNS: [PriceColumn; 3] = [
     PriceColumn {
         id: "forge_sell",
-        label: "Forge sell",
+        label: rule_name(PriceRule::LowestSell),
     },
     PriceColumn {
         id: "forge_buy",
-        label: "Forge buy",
+        label: rule_name(PriceRule::HighestBuy),
     },
     PriceColumn {
         id: "sell_average",
-        label: "Sell average",
+        label: rule_name(PriceRule::SellWeightedAverage),
     },
 ];
 
@@ -1659,7 +1661,7 @@ mod tests {
             name: "R.A.M.- Robotics".to_owned(),
             valued: true,
             price,
-            price_note: "Forge buy, middle".to_owned(),
+            price_note: "Forge buy median".to_owned(),
             forge_sell: Some(money(RAM_FORGE_SELL)),
             forge_buy: Some(money(RAM_BUY)),
             sell_average: Some(money(RAM_SELL_AVERAGE)),
@@ -1673,7 +1675,7 @@ mod tests {
             name: "Rifter".to_owned(),
             valued: true,
             price,
-            price_note: "Forge buy, middle".to_owned(),
+            price_note: "Forge buy median".to_owned(),
             forge_sell: Some(money(RIFTER_FORGE_SELL)),
             forge_buy: None,
             sell_average: Some(money(RIFTER_SELL_AVERAGE)),
@@ -1687,7 +1689,7 @@ mod tests {
             name: "Station Container".to_owned(),
             valued: true,
             price,
-            price_note: "Forge buy, middle".to_owned(),
+            price_note: "Forge buy median".to_owned(),
             forge_sell: Some(money(11_000_000)),
             forge_buy: Some(money(9_000_000)),
             sell_average: Some(money(10_000_000)),

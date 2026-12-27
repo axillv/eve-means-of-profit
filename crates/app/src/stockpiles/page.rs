@@ -9,10 +9,10 @@ use egui::{
 use mop_core::money::Money;
 use mop_core::reserve::ShortMode;
 use mop_core::stockpile::Source;
-use mop_market::book::PriceRule;
 use mop_store::Density;
 
 use crate::Shared;
+use crate::build::inputs::rule_name;
 use crate::build::state::push_error;
 use crate::characters;
 use crate::kit::cards::{Setup, setup_card_line, table_card};
@@ -512,7 +512,7 @@ fn table_and_footer(
     actions: &mut Actions,
 ) {
     let style = cx.style;
-    let columns = columns(contents, sep);
+    let columns = columns(contents);
     let full_index = columns
         .iter()
         .position(|column| column.id == "full")
@@ -808,7 +808,7 @@ fn footer(
 }
 
 /// The table columns for a stockpile that follows hubs or holds a build row, or for a typed one.
-fn columns(contents: &Contents, sep: Separators) -> Vec<Column> {
+fn columns(contents: &Contents) -> Vec<Column> {
     let mut columns = vec![column("item", "Item", ColumnKind::Text, 190.0)];
     if contents.follows {
         columns.extend([
@@ -828,7 +828,7 @@ fn columns(contents: &Contents, sep: Separators) -> Vec<Column> {
             column("m3", "m³", ColumnKind::Number, 70.0),
             column(
                 "rule",
-                &price_rule_label(contents.price_rule, sep),
+                rule_name(contents.price_rule),
                 ColumnKind::Money,
                 124.0,
             ),
@@ -845,21 +845,6 @@ fn column(id: &'static str, label: &str, kind: ColumnKind, width: f32) -> Column
         kind,
         width,
     }
-}
-
-/// The price rule's short name, as the table column and the Cost hover name it.
-fn price_rule_label(rule: PriceRule, _sep: Separators) -> String {
-    match rule {
-        PriceRule::WalkSell | PriceRule::SellFivePercent => "Forge sell 5%",
-        PriceRule::LowestSell => "Forge sell cheapest",
-        PriceRule::SellWeightedAverage => "Forge sell weighted average",
-        PriceRule::SellMedian => "Forge sell middle",
-        PriceRule::HighestBuy => "Forge buy highest",
-        PriceRule::BuyFivePercent => "Forge buy 5%",
-        PriceRule::BuyWeightedAverage => "Forge buy weighted average",
-        PriceRule::BuyMedian => "Forge buy middle",
-    }
-    .to_owned()
 }
 
 /// The key of a material's row: the same however the rows are ordered, so the table never takes one
@@ -1501,10 +1486,10 @@ fn cost_receipt(
     let price_text = price.map_or_else(|| fmt::MISSING.to_owned(), |price| fmt::isk(price, sep));
     push_line(&mut lines, "Price", price_text);
     let total = cost.map_or_else(|| fmt::MISSING.to_owned(), |cost| fmt::short(cost, sep));
-    let rule = price_rule_label(contents.price_rule, sep);
+    let rule = rule_name(contents.price_rule);
     let source = match contents.published_at {
         Some(at) => format!("{rule}, {}", ago(now, at)),
-        None => rule,
+        None => rule.to_owned(),
     };
     OwnedReceipt {
         title: name.to_owned(),
@@ -1578,6 +1563,7 @@ fn free_name(taken: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use mop_core::stockpile::{Have, Place};
+    use mop_market::book::PriceRule;
 
     use super::*;
     use crate::stockpiles::data::{Footer, FreightCost};
@@ -1649,6 +1635,32 @@ mod tests {
                 freight: FreightCost::NotCounted,
                 unknown_materials: 0,
             },
+        }
+    }
+
+    #[test]
+    fn the_price_column_and_the_cost_hover_use_the_name_from_settings() {
+        for (rule, name) in [
+            (PriceRule::LowestSell, "Forge sell min"),
+            (PriceRule::SellWeightedAverage, "Forge sell average"),
+            (PriceRule::BuyMedian, "Forge buy median"),
+        ] {
+            let mut contents = contents(ShortMode::AfterPlans);
+            contents.follows = false;
+            contents.price_rule = rule;
+            let columns = columns(&contents);
+            let price = columns.iter().find(|column| column.id == "rule");
+            assert_eq!(price.map(|column| column.label.as_str()), Some(name));
+            let receipt = cost_receipt(
+                "Tritanium",
+                1,
+                None,
+                None,
+                &contents,
+                Separators::CommaDot,
+                NOW,
+            );
+            assert_eq!(receipt.source, name);
         }
     }
 

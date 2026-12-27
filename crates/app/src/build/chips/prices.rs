@@ -7,12 +7,12 @@ use crate::build::actions::{Action, Change};
 use crate::build::data::Shown;
 use crate::build::page::Look;
 use crate::build::popover::{self, Chip, Open, Which};
-use crate::build::{PRICE_RULES, price_text, price_word};
+use crate::build::{PRICE_RULES, rule_name};
 use crate::theme::width;
 
 /// The chip's value and whether it warns.
 fn value(rule: PriceRule) -> (&'static str, bool) {
-    (price_word(rule), false)
+    (rule_name(rule), false)
 }
 
 /// Whether `rule` is the same rule the chip shows, counting the old default as the new one.
@@ -46,7 +46,7 @@ pub(super) fn chip(
             let mut picked = None;
             for rule in PRICE_RULES {
                 let marked = same_rule(shown.price_rule, rule);
-                if popover::option_row(ui, &look.style, price_text(rule), "", marked).clicked() {
+                if popover::option_row(ui, &look.style, rule_name(rule), "", marked).clicked() {
                     picked = Some(rule);
                 }
             }
@@ -68,13 +68,13 @@ mod tests {
         let expected = [
             (PriceRule::WalkSell, "Forge sell 5%"),
             (PriceRule::SellFivePercent, "Forge sell 5%"),
-            (PriceRule::LowestSell, "Forge sell cheapest"),
+            (PriceRule::LowestSell, "Forge sell min"),
             (PriceRule::SellWeightedAverage, "Forge sell average"),
-            (PriceRule::SellMedian, "Forge sell middle"),
-            (PriceRule::HighestBuy, "Forge buy highest"),
+            (PriceRule::SellMedian, "Forge sell median"),
+            (PriceRule::HighestBuy, "Forge buy max"),
             (PriceRule::BuyFivePercent, "Forge buy 5%"),
             (PriceRule::BuyWeightedAverage, "Forge buy average"),
-            (PriceRule::BuyMedian, "Forge buy middle"),
+            (PriceRule::BuyMedian, "Forge buy median"),
         ];
         for (rule, word) in expected {
             assert_eq!(value(rule), (word, false));

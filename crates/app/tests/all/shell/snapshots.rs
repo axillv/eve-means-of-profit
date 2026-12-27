@@ -116,3 +116,101 @@ fn update_downloads_in_the_background_and_a_bad_download_is_reported() {
         "the status line's Update is gone; only the Build page's own remains"
     );
 }
+
+/// A click at the middle of the first node labelled `label`.
+fn press_on(harness: &mut Harness<'_, App>, label: &str) {
+    let at = harness
+        .query_all_by_label(label)
+        .next()
+        .unwrap_or_else(|| panic!("no {label:?}"))
+        .rect()
+        .center();
+    harness.hover_at(at);
+    harness.run_steps(2);
+    for pressed in [true, false] {
+        harness.event(Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        harness.run_steps(1);
+    }
+    harness.run_steps(3);
+}
+
+#[test]
+fn the_error_card_picture_over_an_open_dialog_is_taken() {
+    use eve_means_of_profit::status::Notice;
+    let folders = Folders::new();
+    folders.install_game_data();
+    folders.set_last_check(990_000);
+    let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
+    harness.set_size(vec2(1280.0, 720.0));
+    settle(&mut harness);
+    harness.state_mut().show_page(Page::Stockpiles);
+    settle(&mut harness);
+    press_on(&mut harness, "+ Stockpile");
+    until(&mut harness, "the editor", |h| shown(h, "Edit stockpile"));
+    drop_price_failure(&mut harness);
+    let notices = &mut harness.state_mut().shared_mut().notices;
+    notices.push(Notice::info(
+        "Character data is 2d old. Refresh it on the Characters page.",
+    ));
+    notices.push(Notice::error(
+        "Could not get market prices: the server answered with status 503",
+    ));
+    settle(&mut harness);
+    press_on(&mut harness, "Edit stockpile");
+    crate::ui::snapshot(&mut harness, "bottom-line-dialog");
+}
+
+#[test]
+fn the_bottom_line_pictures_at_200_percent_in_the_smallest_window_are_taken() {
+    use eve_means_of_profit::status::{Action, Notice};
+    let folders = Folders::new();
+    folders.install_game_data();
+    folders.set_last_check(900_000);
+    let (release, gate) = mpsc::channel();
+    let fake = Fake::new(Latest::Body(latest_body(3_607_800)))
+        .serving_build(3_607_800)
+        .held(2, gate);
+    let mut harness = start(fake, &folders);
+    until(&mut harness, "the notice", |h| {
+        shown(h, "Game data build 3607800 is available.")
+    });
+    drop_price_failure(&mut harness);
+    harness.run_steps(2);
+    click_notice_update(&mut harness);
+    until(&mut harness, "the download", |h| {
+        h.query_all_by_label_contains("Updating game data: ")
+            .next()
+            .is_some()
+    });
+    settle(&mut harness);
+    drop_price_failure(&mut harness);
+    // 1024x640 at 200%: half the points, twice the pixels for each.
+    harness.set_pixels_per_point(2.0);
+    harness.run_steps(2);
+    harness.set_size(vec2(512.0, 320.0));
+    harness.state_mut().shared_mut().notices = vec![
+        Notice::info("Version 0.1.2 is installed. Restart to use it.")
+            .with_action(Action::RestartForUpdate),
+    ];
+    settle(&mut harness);
+    crate::ui::snapshot(&mut harness, "bottom-line-narrow-download");
+    release
+        .send(())
+        .expect("the download is waiting for the release");
+    until(&mut harness, "the end of the download", |h| {
+        h.query_all_by_label_contains("Updating game data: ")
+            .next()
+            .is_none()
+    });
+    harness.state_mut().shared_mut().notices = vec![
+        Notice::info("Version 0.1.2 is installed. Restart to use it.")
+            .with_action(Action::RestartForUpdate),
+    ];
+    settle(&mut harness);
+    crate::ui::snapshot(&mut harness, "bottom-line-narrow-message");
+}

@@ -179,6 +179,31 @@ mod gates {
             .map(str::trim)
     }
 
+    /// The only condition publish may have: every result by name, and skipped checks only when they
+    /// already passed.
+    const PUBLISH_IF: &str = "${{ !cancelled() && needs.check.result == 'success' && needs.passed-before.result == 'success' && (needs.system-checks.result == 'success' || (needs.system-checks.result == 'skipped' && needs.passed-before.outputs.passed == 'true')) && needs.libraries.result == 'success' && needs.windows.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success' }}";
+
+    /// The whole job that asks whether the tagged commit already passed the checks on main.
+    const PASSED_BEFORE: &str = r#"    needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      passed: ${{ steps.passed.outputs.passed }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: passed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          passed=false
+          if .github/passed-checks.sh "$commit"; then passed=true; fi
+          echo "passed=$passed" >> "$GITHUB_OUTPUT""#;
+
     /// Why this release file could publish without passing checks, if it could.
     fn publish_gap(release: &str) -> Option<String> {
         let Some(publish) = job(release, "publish") else {
@@ -192,6 +217,7 @@ mod gates {
             .collect();
         for name in [
             "check",
+            "passed-before",
             "system-checks",
             "libraries",
             "windows",
@@ -220,8 +246,17 @@ mod gates {
         if release.contains("write-all") {
             return Some("every job may publish".to_owned());
         }
-        if setting(&publish, "if").is_some() {
-            return Some("publish has a condition, so it can run after a failure".to_owned());
+        if setting(&publish, "if") != Some(PUBLISH_IF) {
+            return Some("publish can run after a failure".to_owned());
+        }
+        if job(release, "passed-before").as_deref().map(str::trim_end) != Some(PASSED_BEFORE) {
+            return Some("the earlier checks are not looked up for the tagged commit".to_owned());
+        }
+        let skippable = job(release, "system-checks").unwrap_or_default();
+        if setting(&skippable, "if") != Some("${{ needs.passed-before.outputs.passed != 'true' }}")
+            || setting(&skippable, "needs") != Some("[check, passed-before]")
+        {
+            return Some("the checks can be skipped without an earlier pass".to_owned());
         }
         for (name, file) in [("system-checks", "checks"), ("libraries", "libraries")] {
             let called = job(release, name).unwrap_or_default();
@@ -240,23 +275,64 @@ mod gates {
 
     #[test]
     fn a_release_file_that_skips_the_checks_is_caught() {
-        let needs = "needs: [check, system-checks, libraries, windows, linux, macos]";
+        let needs =
+            "needs: [check, passed-before, system-checks, libraries, windows, linux, macos]";
         let checks = "uses: ./.github/workflows/checks.yml";
         for (from, to, gap) in [
             (
                 needs,
-                "needs: [check, libraries, windows, linux, macos]",
+                "needs: [check, passed-before, libraries, windows, linux, macos]",
                 "publish does not wait for system-checks",
             ),
             (
                 needs,
-                "needs: [check, system-checks, windows, linux, macos]",
+                "needs: [check, passed-before, system-checks, windows, linux, macos]",
                 "publish does not wait for libraries",
             ),
             (
                 needs,
-                "needs: [check, system-checks, libraries, windows, linux, macos]\n    if: ${{ always() }}",
-                "publish has a condition, so it can run after a failure",
+                "needs: [check, system-checks, libraries, windows, linux, macos]",
+                "publish does not wait for passed-before",
+            ),
+            (
+                "if: ${{ !cancelled() && needs.check",
+                "if: ${{ always() || needs.check",
+                "publish can run after a failure",
+            ),
+            (
+                " && needs.passed-before.outputs.passed == 'true'",
+                "",
+                "publish can run after a failure",
+            ),
+            (
+                "(needs.system-checks.result == 'success' || ",
+                "(needs.system-checks.result != 'cancelled' || ",
+                "publish can run after a failure",
+            ),
+            (
+                "outputs.passed != 'true' }}",
+                "outputs.passed == 'false' }}",
+                "the checks can be skipped without an earlier pass",
+            ),
+            (
+                "    needs: [check, passed-before]\n",
+                "    needs: check\n",
+                "the checks can be skipped without an earlier pass",
+            ),
+            (
+                "passed-checks.sh \"$commit\"; then",
+                "passed-checks.sh \"$commit\" || true; then",
+                "the earlier checks are not looked up for the tagged commit",
+            ),
+            (
+                "commit=$(git rev-parse HEAD)",
+                "commit=$(git rev-parse origin/main)",
+                "the earlier checks are not looked up for the tagged commit",
+            ),
+            (
+                "          passed=false\n",
+                "          passed=true\n",
+                "the earlier checks are not looked up for the tagged commit",
             ),
             (
                 checks,
@@ -749,6 +825,252 @@ mod gates {
             linux.contains("--runtime-file runtime-x86_64"),
             "the packaging tool downloads a file of its own"
         );
+    }
+}
+
+/// The two scripts that decide whether checks count as passed, run against made-up GitHub answers.
+#[cfg(unix)]
+#[cfg(test)]
+mod earlier_checks {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const COMMIT: &str = "00c1834c6b118bd7496d058304030cc76819fc21";
+    const OTHER: &str = "1bf6d99e80e3863f65e2afdb1f157d664ac4a93a";
+    const ALL: [&str; 3] = ["ubuntu-24.04", "windows-latest", "macos-latest"];
+
+    /// Stands in for `gh`: answers an address from a file, and applies `--jq` like `gh` does.
+    const GH: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+address="" filter=""
+shift
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --jq) filter="$2"; shift 2 ;;
+    --paginate) shift ;;
+    *) address="$1"; shift ;;
+  esac
+done
+case "$address" in
+  */workflows/checks.yml/runs\?*) file=runs ;;
+  */actions/runs/7/jobs*) file=main-jobs ;;
+  */actions/runs/9/jobs*) file=release-jobs ;;
+  */actions/runs/9) file=release-run ;;
+  */commits/refs/tags/v0.1.0) file=tag ;;
+  */releases\?*) file=releases ;;
+  *) echo "no answer for $address" >&2; exit 1 ;;
+esac
+if [ -n "$filter" ]; then jq -r "$filter" "$ANSWERS/$file"; else cat "$ANSWERS/$file"; fi
+"#;
+
+    struct GitHub(tempfile::TempDir);
+
+    impl GitHub {
+        /// Run 7 passed the checks on main; run 9 built v0.1.0 and skipped them.
+        fn new() -> Self {
+            let github = Self(tempfile::tempdir().expect("a temporary folder"));
+            let gh = github.0.path().join("gh");
+            fs::write(&gh, GH).expect("write gh");
+            fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).expect("make gh runnable");
+            github.runs(&[run(COMMIT, "main", "push", "completed", "\"success\"")]);
+            github.main_jobs(&ALL);
+            github.answer("tag", &format!(r#"{{"sha":"{COMMIT}"}}"#));
+            github.answer(
+                "release-run",
+                &format!(
+                    r#"{{"path":".github/workflows/release.yml","event":"push","head_branch":"v0.1.0","head_sha":"{COMMIT}"}}"#
+                ),
+            );
+            github.release_jobs(&[("system-checks", "skipped")]);
+            github.answer("releases", "[]");
+            github
+        }
+
+        fn answer(&self, file: &str, text: &str) {
+            fs::write(self.0.path().join(file), text).expect("write an answer");
+        }
+
+        fn runs(&self, runs: &[String]) {
+            self.answer(
+                "runs",
+                &format!(r#"{{"workflow_runs":[{}]}}"#, runs.join(",")),
+            );
+        }
+
+        fn main_jobs(&self, passed: &[&str]) {
+            let jobs: Vec<String> = passed
+                .iter()
+                .map(|system| format!(r#"{{"name":"Checks ({system})","conclusion":"success"}}"#))
+                .collect();
+            self.answer("main-jobs", &format!(r#"{{"jobs":[{}]}}"#, jobs.join(",")));
+        }
+
+        /// The jobs every release run has, and these.
+        fn release_jobs(&self, more: &[(&str, &str)]) {
+            let always = [
+                "check",
+                "libraries / Licences, sources and security notices",
+                "windows",
+                "linux",
+                "macos",
+            ];
+            let jobs: Vec<String> = always
+                .iter()
+                .map(|name| (*name, "success"))
+                .chain(more.iter().copied())
+                .map(|(name, conclusion)| {
+                    format!(r#"{{"name":"{name}","conclusion":"{conclusion}"}}"#)
+                })
+                .collect();
+            self.answer(
+                "release-jobs",
+                &format!(r#"{{"jobs":[{}]}}"#, jobs.join(",")),
+            );
+        }
+
+        /// Whether the script said yes, and all it printed.
+        fn ask(&self, script: &str, arguments: &[&str]) -> (bool, String) {
+            let folder = self.0.path();
+            let path = std::env::var("PATH").expect("a PATH");
+            let output = Command::new(root().join(script))
+                .args(arguments)
+                .env("PATH", format!("{}:{path}", folder.display()))
+                .env("ANSWERS", folder)
+                .env("GITHUB_REPOSITORY", "owner/app")
+                .output()
+                .expect("run the script");
+            let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
+            said.push_str(&String::from_utf8_lossy(&output.stderr));
+            (output.status.success(), said)
+        }
+
+        fn refuses(&self, reason: &str) {
+            let (passed, said) = self.ask(".github/passed-checks.sh", &[COMMIT]);
+            assert!(!passed, "taken for a pass instead of: {reason}");
+            assert!(
+                said.contains(reason),
+                "expected {reason}, but it said {said}"
+            );
+        }
+
+        fn finished(&self) -> (bool, String) {
+            self.ask(".github/finished-build-check.sh", &["0.1.0", "9"])
+        }
+    }
+
+    fn root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn run(commit: &str, branch: &str, event: &str, status: &str, conclusion: &str) -> String {
+        format!(
+            r#"{{"id":7,"path":".github/workflows/checks.yml","head_sha":"{commit}","head_branch":"{branch}","event":"{event}","status":"{status}","conclusion":{conclusion}}}"#
+        )
+    }
+
+    #[test]
+    fn a_pass_on_main_for_the_same_commit_counts() {
+        let (passed, said) = GitHub::new().ask(".github/passed-checks.sh", &[COMMIT]);
+        assert!(passed, "{said}");
+    }
+
+    #[test]
+    fn a_commit_without_a_run_on_main_does_not_count() {
+        let github = GitHub::new();
+        let none = "there is no Checks run on main";
+        github.runs(&[]);
+        github.refuses(none);
+        // Even if GitHub answered with runs that were not asked for.
+        for (commit, branch, event) in [
+            (OTHER, "main", "push"),
+            (COMMIT, "v0.1.0", "push"),
+            (COMMIT, "main", "pull_request"),
+        ] {
+            github.runs(&[run(commit, branch, event, "completed", "\"success\"")]);
+            github.refuses(none);
+        }
+        let other_file = run(COMMIT, "main", "push", "completed", "\"success\"")
+            .replace("checks.yml", "libraries.yml");
+        github.runs(&[other_file]);
+        github.refuses(none);
+    }
+
+    #[test]
+    fn a_failed_cancelled_or_running_run_does_not_count() {
+        let github = GitHub::new();
+        for (status, conclusion) in [
+            ("completed", "\"failure\""),
+            ("completed", "\"cancelled\""),
+            ("completed", "\"skipped\""),
+            ("completed", "\"timed_out\""),
+            ("in_progress", "null"),
+            ("queued", "null"),
+        ] {
+            let bad = run(COMMIT, "main", "push", status, conclusion);
+            github.runs(std::slice::from_ref(&bad));
+            github.refuses("run 7 for");
+            // Nor does a pass beside it hide it, in either order.
+            let good = run(COMMIT, "main", "push", "completed", "\"success\"");
+            github.runs(&[good.clone(), bad.clone()]);
+            github.refuses("run 7 for");
+            github.runs(&[bad, good]);
+            github.refuses("run 7 for");
+        }
+    }
+
+    #[test]
+    fn a_run_that_left_out_a_system_does_not_count() {
+        let github = GitHub::new();
+        github.main_jobs(&["ubuntu-24.04", "macos-latest"]);
+        github.refuses("did not pass on windows-latest");
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_read_or_a_name_does_not_count() {
+        let github = GitHub::new();
+        for text in ["", "{}", "not an answer"] {
+            github.answer("runs", text);
+            let (passed, said) = github.ask(".github/passed-checks.sh", &[COMMIT]);
+            assert!(!passed, "{text:?} is taken for a pass: {said}");
+        }
+        fs::remove_file(github.0.path().join("runs")).expect("remove the answer");
+        github.refuses("the runs cannot be read");
+        for name in ["", "main", "v0.1.0", "00c1834"] {
+            let (passed, said) = GitHub::new().ask(".github/passed-checks.sh", &[name]);
+            assert!(!passed && said.contains("not a full commit id"), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_finished_build_may_have_skipped_only_checks_that_passed() {
+        let github = GitHub::new();
+        let (passed, said) = github.finished();
+        assert!(passed, "{said}");
+
+        github.runs(&[]);
+        let (passed, said) = github.finished();
+        assert!(!passed && said.contains("skipped the checks"), "{said}");
+
+        // Checks that ran in the release itself must have passed there, whatever main says.
+        let github = GitHub::new();
+        let ran = |windows| {
+            [
+                ("system-checks / Checks (ubuntu-24.04)", "success"),
+                ("system-checks / Checks (windows-latest)", windows),
+                ("system-checks / Checks (macos-latest)", "success"),
+            ]
+        };
+        github.release_jobs(&ran("success"));
+        let (passed, said) = github.finished();
+        assert!(passed, "{said}");
+        github.release_jobs(&ran("failure"));
+        let (passed, said) = github.finished();
+        assert!(!passed && said.contains("windows-latest"), "{said}");
+        github.release_jobs(&[]);
+        let (passed, said) = github.finished();
+        assert!(!passed && said.contains("did not pass on"), "{said}");
     }
 }
 

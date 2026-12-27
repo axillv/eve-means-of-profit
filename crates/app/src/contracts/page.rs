@@ -15,6 +15,7 @@ use super::data::{self, CharacterContracts, Listed};
 use super::model::{self, Input, Item, Line, Model, Note, Role, Segment, State, left_text};
 use crate::Shared;
 use crate::assets::worth::Worth;
+use crate::build::inputs::rule_name;
 use crate::build::state::type_name;
 use crate::characters;
 use crate::empty;
@@ -32,7 +33,6 @@ use crate::status::Notice;
 use crate::table::Table;
 use crate::table::model::{Cell, Column, ColumnKind, Row, SortKey, row_height};
 use crate::theme::{Style, height, space, text};
-use crate::wallet::data::rule_label;
 use crate::wallet::model::Period;
 use crate::wallet::page::{cell, column, cut_cell, grouped_units, paint_cell, updated_words};
 
@@ -364,7 +364,7 @@ fn refresh_model(cx: &mut Shared, page: &mut ContractsPage, now: i64) {
         },
         None => None,
     };
-    page.price_label = worth.as_ref().map_or("", |worth| rule_label(worth.rule()));
+    page.price_label = worth.as_ref().map_or("", |worth| rule_name(worth.rule()));
     page.published_at = worth.as_ref().and_then(Worth::published_at);
     let built = model::build(&Input {
         characters: held,

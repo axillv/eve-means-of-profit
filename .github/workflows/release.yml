@@ -28,8 +28,32 @@ jobs:
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-  system-checks:
+  # Whether this exact commit already passed the checks on main.
+  passed-before:
     needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      passed: ${{ steps.passed.outputs.passed }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: passed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          passed=false
+          if .github/passed-checks.sh "$commit"; then passed=true; fi
+          echo "passed=$passed" >> "$GITHUB_OUTPUT"
+
+  # Skipped only when they already passed; publish below asks for that same answer.
+  system-checks:
+    needs: [check, passed-before]
+    if: ${{ needs.passed-before.outputs.passed != 'true' }}
     uses: ./.github/workflows/checks.yml
 
   libraries:
@@ -127,7 +151,9 @@ jobs:
           path: dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip
 
   publish:
-    needs: [check, system-checks, libraries, windows, linux, macos]
+    needs: [check, passed-before, system-checks, libraries, windows, linux, macos]
+    # GitHub skips a job after a skipped one, so every result that must be there is named.
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.passed-before.result == 'success' && (needs.system-checks.result == 'success' || (needs.system-checks.result == 'skipped' && needs.passed-before.outputs.passed == 'true')) && needs.libraries.result == 'success' && needs.windows.result == 'success' && needs.linux.result == 'success' && needs.macos.result == 'success' }}
     # The signing tool is in the package list of Ubuntu 24.04, not of 22.04.
     runs-on: ubuntu-24.04
     permissions:

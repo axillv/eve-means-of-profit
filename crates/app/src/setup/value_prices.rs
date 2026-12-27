@@ -9,9 +9,8 @@ use mop_sde::{Sde, SdeError};
 use mop_store::settings::{RuleTarget, RuleValue};
 
 use super::parts::{self, button_card, mute};
-use super::price_rule::rule_name;
 use crate::Shared;
-use crate::build::inputs::PRICE_RULES;
+use crate::build::inputs::{PRICE_RULES, rule_name};
 use crate::kit::cards::{dialog_footer, form_rows, table_card};
 use crate::kit::controls::{choices, text_input};
 use crate::kit::fmt::{self, Separators};

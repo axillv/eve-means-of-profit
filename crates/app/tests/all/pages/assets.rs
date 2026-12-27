@@ -1113,14 +1113,14 @@ fn assets_grouped_picture_groups_by_character_with_forge_sell() {
     click_role_label(&mut harness, Role::Button, "Character");
     harness.run_steps(2);
     click(&mut harness, "Columns Standard");
-    click_role_label(&mut harness, Role::CheckBox, "Forge sell");
+    click_role_label(&mut harness, Role::CheckBox, "Forge sell min");
     harness.key_press(Key::Escape);
     harness.run_steps(2);
 
     for text in [
         "Group Character",
         "Columns Standard +1",
-        "Forge sell",
+        "Forge sell min",
         "Kessa Dorn",
         "3.6B",
         "216,685",
