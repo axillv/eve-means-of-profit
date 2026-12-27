@@ -102,6 +102,11 @@ pub(super) struct Log {
     /// The scopes each `begin_login_with` asked for, in order.
     pub(super) scopes: Vec<Vec<String>>,
     pub(super) keychain: usize,
+    /// How often the app let the keychain ask again.
+    pub(super) asked_again: usize,
+    /// Whether the keychain may ask at this moment, and whether it could at each refresh.
+    pub(super) may_ask: bool,
+    pub(super) could_ask: Vec<bool>,
 }
 
 #[derive(Clone)]
@@ -202,8 +207,20 @@ impl EveAccess for FakeEve {
         Ok(character(GAMMA, "Gamma", Login::Ok))
     }
 
+    fn let_keychain_ask(&mut self, may: bool) {
+        self.write(|log| {
+            if may {
+                log.asked_again += 1;
+            }
+            log.may_ask = may;
+        });
+    }
+
     fn refresh_all(&mut self, data: &mut CharacterData, _now: i64) -> Results {
-        self.write(|log| log.refreshed.push(data.character_id));
+        self.write(|log| {
+            log.refreshed.push(data.character_id);
+            log.could_ask.push(log.may_ask);
+        });
         while self.hold.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(5));
         }

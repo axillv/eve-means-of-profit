@@ -3,6 +3,17 @@
 //!
 //! [`Store::open`] creates the file, or sets an earlier test-build file aside and creates a new one. Each method runs in one transaction. Names are
 //! trimmed and unique ignoring case. Money, volumes and rates are whole numbers.
+// Plain sums, decimal arithmetic, `as` and `/` are refused in this crate, so that a number that does
+// not fit cannot become a wrong amount. Tests are left out, but a file may name these lints for its own.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::float_arithmetic,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 pub mod blueprints;
 pub mod changes;

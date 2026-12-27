@@ -8,7 +8,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::thread::{self, sleep};
     use std::time::{Duration, Instant};
@@ -134,6 +134,10 @@ mod tests {
         tokens: Arc<Mutex<BTreeMap<u64, String>>>,
         refuse_get: Arc<AtomicBool>,
         refuse_set: Arc<AtomicBool>,
+        asked_again: Arc<AtomicUsize>,
+        /// Refuses reads and writes, except between `ask_again` and `stop_asking`.
+        closed: Arc<AtomicBool>,
+        may_ask: Arc<AtomicBool>,
     }
 
     impl Memory {
@@ -147,6 +151,15 @@ mod tests {
     }
 
     impl SecretStore for Memory {
+        fn ask_again(&self) {
+            self.asked_again.fetch_add(1, Ordering::SeqCst);
+            self.may_ask.store(true, Ordering::SeqCst);
+        }
+
+        fn stop_asking(&self) {
+            self.may_ask.store(false, Ordering::SeqCst);
+        }
+
         fn get(&self, character_id: u64) -> Result<Option<RefreshToken>, EsiError> {
             if self.refuse_get.load(Ordering::SeqCst) {
                 return Err(EsiError::Keychain("unavailable".to_owned()));
@@ -157,7 +170,8 @@ mod tests {
         }
 
         fn set(&self, character_id: u64, token: &RefreshToken) -> Result<(), EsiError> {
-            if self.refuse_set.load(Ordering::SeqCst) {
+            let closed = self.closed.load(Ordering::SeqCst) && !self.may_ask.load(Ordering::SeqCst);
+            if closed || self.refuse_set.load(Ordering::SeqCst) {
                 return Err(EsiError::Keychain("refused".to_owned()));
             }
             locked(&self.tokens).insert(character_id, token.as_str().to_owned());
@@ -1321,6 +1335,36 @@ mod tests {
     }
 
     #[test]
+    fn a_pressed_refresh_opens_no_keychain_question_once_the_app_closes() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "ok");
+        let store = Memory::default();
+        store.seed(CHARACTER, "R1");
+        store.closed.store(true, Ordering::SeqCst);
+        let switch = Arc::new(Mutex::new(None));
+        let http = ClosesDuringRenewal {
+            answers: Fake::with(vec![token_reply("access-2", "R2")]),
+            switch: Arc::clone(&switch),
+        };
+        let secrets = Secrets {
+            store: Box::new(store.clone()),
+            fallback: None,
+        };
+        let mut auth = Auth::open(dir.path(), Box::new(http), secrets, CLIENT).expect("open");
+        *locked(&switch) = Some(auth.closing_switch());
+
+        auth.ask_again();
+        auth.access_token(CHARACTER, NOW).expect("the renewal ends");
+        assert!(!store.may_ask.load(Ordering::SeqCst));
+        assert_eq!(store.holds(CHARACTER).as_deref(), Some("R1"));
+
+        // The same for the last save, when the press has not ended yet.
+        auth.ask_again();
+        assert_eq!(auth.close().len(), 1);
+        assert_eq!(store.holds(CHARACTER).as_deref(), Some("R1"));
+    }
+
+    #[test]
     fn closing_saves_the_key_and_renews_nothing_afterwards() {
         let mut setup = setup(vec![token_reply(&character_token(), "R1"), jwks_reply()]);
         setup.store.refuse_set.store(true, Ordering::SeqCst);
@@ -1544,6 +1588,29 @@ mod tests {
         assert_eq!(refresh.len(), 2);
         assert!(body_text(&refresh[0]).contains("refresh_token=R_file"));
         assert!(body_text(&refresh[1]).contains("refresh_token=R_key"));
+    }
+
+    #[test]
+    fn a_new_login_lets_the_keychain_ask_again_and_a_renewal_does_not() {
+        let mut setup = setup(vec![
+            token_reply(&character_token(), "R1"),
+            jwks_reply(),
+            token_reply("fresh-access", "R2"),
+        ]);
+        let asked = Arc::clone(&setup.store.asked_again);
+        setup.store.closed.store(true, Ordering::SeqCst);
+        setup
+            .auth
+            .finish_login(&start(), "code", NOW)
+            .expect("login");
+        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R1"));
+        setup
+            .auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect("renewal");
+        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R1"));
+        assert!(unsaved_reason(&setup.auth, CHARACTER).is_some());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     #[test]

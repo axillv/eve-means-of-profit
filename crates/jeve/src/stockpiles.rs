@@ -846,7 +846,7 @@ impl Decimal {
         let head = self.digits.get(..split)?;
         let tail = self.digits.get(split..)?;
         // Zeros the exponent adds after the digits written before the point.
-        let zeros = u32::try_from((before - i128::try_from(split).ok()?).max(0)).ok()?;
+        let zeros = u32::try_from(before.checked_sub(i128::try_from(split).ok()?)?.max(0)).ok()?;
         let whole = if head.is_empty() {
             0
         } else {
@@ -871,7 +871,11 @@ fn parse_exponent(text: &str) -> Option<i128> {
         .parse::<i128>()
         .unwrap_or(EXPONENT_CAP)
         .min(EXPONENT_CAP);
-    Some(if negative { -magnitude } else { magnitude })
+    if negative {
+        magnitude.checked_neg()
+    } else {
+        Some(magnitude)
+    }
 }
 
 #[cfg(test)]

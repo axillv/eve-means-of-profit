@@ -142,7 +142,7 @@ fn record(entry: &Entry<'_>, character: CharacterKey) -> Result<Record, JeveErro
         .filter(|date| *date >= 0)
         .ok_or_else(|| entry.bad("date"))?;
     // Not negative, so the division rounds down to the second.
-    let at = date / MILLIS_PER_SECOND;
+    let at = date.div_euclid(MILLIS_PER_SECOND);
 
     // jEve's reader requires these fields; escrowstocover is checked but not used (ISK still to
     // add to buy orders is not owned).

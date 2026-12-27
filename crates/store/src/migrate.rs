@@ -816,11 +816,10 @@ fn prune_backups(backups: &Path) -> Result<()> {
         };
         kept.push((now, entry.file_name().to_string_lossy().into_owned(), path));
     }
-    if kept.len() <= KEPT_BACKUPS {
+    let Some(excess @ 1..) = kept.len().checked_sub(KEPT_BACKUPS) else {
         return Ok(());
-    }
+    };
     kept.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-    let excess = kept.len() - KEPT_BACKUPS;
     for (_, _, path) in kept.drain(..excess) {
         std::fs::remove_file(&path).map_err(|source| io_error(&path, source))?;
     }
@@ -887,14 +886,16 @@ fn open_with(path: &Path, now: i64, steps: &[Step]) -> Result<OpenedStore> {
             1
         }
     };
-    if step as usize > steps.len() {
+    // A step too large for this system is newer than any step this app knows.
+    let done = usize::try_from(step).map_err(|_outside| StoreError::NewerVersion)?;
+    if done > steps.len() {
         return Err(StoreError::NewerVersion);
     }
     if layout_of(&store.conn)?.as_deref() != Some(LAYOUT) {
         drop(store);
         return aside_and_create(path, now, steps);
     }
-    if (step as usize) < steps.len() {
+    if done < steps.len() {
         drop(store);
         return upgrade(path, now, steps, step);
     }
@@ -980,7 +981,10 @@ fn step_of(conn: &Connection) -> Result<Option<u32>> {
 
 /// Records that the open file is at `step`.
 fn set_step(conn: &Connection, step: u32) -> Result<()> {
-    conn.pragma_update(None, "application_id", MARK + step.cast_signed())?;
+    let id = MARK
+        .checked_add(step.cast_signed())
+        .ok_or_else(|| StoreError::BadData(format!("step {step} is outside the file's mark")))?;
+    conn.pragma_update(None, "application_id", id)?;
     Ok(())
 }
 

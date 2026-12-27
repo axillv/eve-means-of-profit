@@ -328,7 +328,8 @@ fn fetch_assets(
             return Err(EsiError::Inconsistent { route });
         }
         layer.forget(&route);
-        run += 1;
+        // The second run is the last: the check above ends it.
+        run = 2;
     };
     let assets = rows
         .iter()
@@ -716,7 +717,9 @@ pub(crate) fn utc_seconds(text: &str) -> Option<i64> {
     }
     days_from_civil(year, month, day)?
         .checked_mul(DAY_SECONDS)?
-        .checked_add(hour * 3_600 + minute * 60 + second)
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)
 }
 
 fn days_in_month(year: i64, month: i64) -> i64 {
@@ -738,12 +741,17 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
     };
     let era = year.div_euclid(400);
     let year_of_era = year.checked_sub(era.checked_mul(400)?)?;
-    let shifted_month = (month + 9) % 12;
-    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let shifted_month = month.checked_add(9)?.rem_euclid(12);
+    let day_of_year = shifted_month
+        .checked_mul(153)?
+        .checked_add(2)?
+        .div_euclid(5)
+        .checked_add(day)?
+        .checked_sub(1)?;
     let day_of_era = year_of_era
         .checked_mul(365)?
-        .checked_add(year_of_era / 4)?
-        .checked_sub(year_of_era / 100)?
+        .checked_add(year_of_era.div_euclid(4))?
+        .checked_sub(year_of_era.div_euclid(100))?
         .checked_add(day_of_year)?;
     era.checked_mul(146_097)?
         .checked_add(day_of_era)?

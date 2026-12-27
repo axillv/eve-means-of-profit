@@ -11,13 +11,19 @@ httpdate = "1.0.3"
 getrandom = "0.4.3"
 mop-core = { path = "../core" }
 jsonwebtoken = { version = "11.1.0", default-features = false, features = ["rust_crypto"] }
-keyring = "4.2.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["arbitrary_precision"] }
 sha2 = "0.11.1"
 ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+keyring = "4.2.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7.0"
+
 [dev-dependencies]
+keyring = "4.2.0"
 tempfile = "3.27.0"
 
 [lints]

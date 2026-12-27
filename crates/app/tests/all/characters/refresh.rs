@@ -71,6 +71,35 @@ fn the_session_load_refreshes_every_character_and_the_prices_once() {
 }
 
 #[test]
+fn only_a_pressed_refresh_lets_the_keychain_ask_again() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open_raw(&env, &eve);
+    drop(settle_start(&mut harness));
+    assert_eq!(eve.log(|log| log.refreshed.clone()), vec![ALT, MAIN]);
+    assert_eq!(
+        eve.log(|log| log.could_ask.clone()),
+        vec![false, false],
+        "the refresh at the start"
+    );
+
+    press(&mut harness, "Refresh all", 0);
+    press_update(&mut harness);
+    assert_eq!(
+        eve.log(|log| log.could_ask.clone()),
+        vec![false, false, true, true, true, true],
+        "the status line's button and the page's"
+    );
+    press_row(&mut harness, "Main", "Update");
+    assert_eq!(eve.log(|log| log.could_ask.last().copied()), Some(true));
+    assert_eq!(eve.log(|log| log.asked_again), 3);
+    // The page hears of the end a moment before the job itself is over.
+    until(&mut harness, "quiet again after the job", |_| {
+        !eve.log(|log| log.may_ask)
+    });
+}
+
+#[test]
 fn the_status_line_and_the_page_each_refresh_all() {
     let env = env();
     let eve = FakeEve::new(&env, partial);

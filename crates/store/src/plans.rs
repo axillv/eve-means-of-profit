@@ -686,7 +686,9 @@ impl Store {
             if !is_taken(&taken, &candidate, None) {
                 break candidate;
             }
-            copy += 1;
+            copy = copy
+                .checked_add(1)
+                .ok_or_else(|| StoreError::BadData("a plan has too many copies".to_owned()))?;
         };
         let new_id = insert_plan(&tx, &plan, &name, now)?;
         copy_products(&tx, id, new_id)?;

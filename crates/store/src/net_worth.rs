@@ -144,7 +144,8 @@ impl Store {
                 |row| row.get(0),
             )?;
             if imported_at > 0 {
-                report.duplicates += 1;
+                // Counts records of one import, far from the top of its type.
+                report.duplicates = report.duplicates.saturating_add(1);
                 continue;
             }
             let first_seen: Option<i64> = tx.query_row(
@@ -154,7 +155,8 @@ impl Store {
                 |row| row.get(0),
             )?;
             if first_seen.is_some_and(|first| record.at >= first) {
-                report.after_app_data += 1;
+                // Counts records of one import, far from the top of its type.
+                report.after_app_data = report.after_app_data.saturating_add(1);
                 continue;
             }
             let id = insert_record(
@@ -170,7 +172,8 @@ impl Store {
                     params![id, part_code(*part), amount.ten_thousandths()],
                 )?;
             }
-            report.added += 1;
+            // Counts records of one import, far from the top of its type.
+            report.added = report.added.saturating_add(1);
         }
         tx.commit()?;
         Ok(report)
