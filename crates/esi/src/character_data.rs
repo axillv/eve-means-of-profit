@@ -181,17 +181,36 @@ pub fn refresh(
     Ok(Refreshed::Fetched)
 }
 
-/// Refreshes every kind in order and gives one result per kind. After an `ErrorLimited` answer the
-/// kinds after it are not sent; each of them gets the same `ErrorLimited`.
+/// Refreshes every kind in order and gives one result per kind. A kind whose permission the login
+/// does not hold fails with `NoPermission` and sends nothing; the kinds after it still run. After
+/// an `ErrorLimited` answer the kinds after it are not sent; each of them gets the same
+/// `ErrorLimited`.
 pub fn refresh_all(
     data: &mut CharacterData,
     auth: &mut Auth,
     layer: &mut Layer<'_>,
     now: i64,
 ) -> Vec<(Kind, Result<Refreshed, EsiError>)> {
+    let character = auth
+        .characters()
+        .iter()
+        .find(|character| character.id == data.character_id)
+        .cloned();
     let mut results = Vec::with_capacity(Kind::ALL.len());
     let mut limit: Option<u64> = None;
     for kind in Kind::ALL {
+        let scope = match kind {
+            Kind::Assets => crate::permissions::ASSETS,
+            Kind::Orders => crate::permissions::MARKET_ORDERS,
+            Kind::Jobs => crate::permissions::JOBS,
+            Kind::Wallet => crate::permissions::WALLET,
+        };
+        if let Some(character) = &character
+            && !character.permits(scope)
+        {
+            results.push((kind, Err(EsiError::no_permission(scope))));
+            continue;
+        }
         if let Some(reset_seconds) = limit {
             results.push((kind, Err(EsiError::ErrorLimited { reset_seconds })));
             continue;

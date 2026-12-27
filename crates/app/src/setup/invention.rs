@@ -221,7 +221,7 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     let mut picked_skill: Option<(TypeId, u8)> = None;
     let current_rule = *rule;
     dialog_form_card(ui, &style, "Invention skills", |rows| {
-        super::read_row(rows, character, reading, cx);
+        super::read_row(rows, character, reading, cx, super::Needs::Skills);
         rows.narrow("Attempts", |ui| {
             picked_rule = attempts_choices(ui, &style, current_rule);
         });

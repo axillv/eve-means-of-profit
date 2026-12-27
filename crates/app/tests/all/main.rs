@@ -16,6 +16,7 @@ mod net_worth;
 mod offline;
 mod orders;
 mod pages;
+mod permission_line;
 mod reserve;
 mod setup;
 mod setup_costs;

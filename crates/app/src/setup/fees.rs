@@ -154,7 +154,13 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
         &fmt::typed(&panel.override_text, panel.sep),
     );
     dialog_form_card(ui, &style, "Seller", |rows| {
-        super::read_row(rows, &mut panel.character, &mut panel.reading, cx);
+        super::read_row(
+            rows,
+            &mut panel.character,
+            &mut panel.reading,
+            cx,
+            super::Needs::SkillsAndStandings,
+        );
         skill_row(rows, &style, "Accounting", &mut panel.accounting);
         skill_row(
             rows,
