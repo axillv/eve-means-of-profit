@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{Align, Color32, Id, Label, Layout, Rect, RichText, Sense, Ui, UiBuilder, vec2};
 
+use mop_esi::character_data::JobStatus;
+
 use crate::Shared;
 use crate::build::popover::{self, Open, Which};
 use crate::build::state::report;
@@ -102,6 +104,7 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut JobsPage) {
     // The list of plans closes when another page was on screen since.
     if page
         .frame
+        // A count of frames cannot reach the top of u64 in the life of a window.
         .is_some_and(|last| frame > last.saturating_add(1))
     {
         page.open.close();
@@ -166,6 +169,7 @@ fn refresh(page: &mut JobsPage, cx: &mut Shared, now: i64) {
     }
     rows::advance_stages(cx);
     page.entries = rows::entries(cx, now);
+    // Nor can a count of reads.
     page.reads = page.reads.saturating_add(1);
     // Taken after the read: raising a stage is a change of the store too.
     page.key = Some(data_key(cx, now));
@@ -222,6 +226,7 @@ fn age(cx: &Shared, page: &JobsPage, now: i64) -> (String, bool) {
         .map(|jobs| jobs.fetched_at)
         .min();
     match oldest {
+        // Two times in seconds since 1970 are never so far apart that this caps.
         Some(at) => (
             format!("Updated {}", ago(now, at)),
             now.saturating_sub(at) > ONE_DAY,
@@ -516,7 +521,10 @@ fn plan_cell(
     let id = Id::new(("jobs plan", entry.job_id));
     let choices = match &entry.plan {
         PlanCell::None => {
-            if PRODUCTION.contains(&entry.activity_id) && !entry.finished {
+            if PRODUCTION.contains(&entry.activity_id)
+                && !entry.finished
+                && entry.status != JobStatus::Paused
+            {
                 ui.interact(cell, id, Sense::hover())
                     .on_hover_text("No plan builds this item.");
             }

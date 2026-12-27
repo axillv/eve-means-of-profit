@@ -198,8 +198,8 @@ fn plan_cell(
 }
 
 /// The plans that can use a job: those that build what it makes, for a character they accept. What a
-/// delivered job made is in the hangar, where a part is counted already, so only a plan for that very
-/// item can still use it.
+/// delivered job made is in the hangar, where a part is counted already, and what a paused job makes is
+/// no part until it runs again, so only a plan for that very item can use those.
 fn usable_plans(job: &Job, character: u64, plans: &[Listed]) -> BTreeSet<i64> {
     let (Some(product), Ok(character_id)) = (job.product_type_id, CharacterId::try_from(character))
     else {
@@ -217,10 +217,10 @@ fn usable_plans(job: &Job, character: u64, plans: &[Listed]) -> BTreeSet<i64> {
         units: 0,
         place: job.output_location_id,
     };
-    let delivered = job.status == JobStatus::Delivered;
+    let product_only = matches!(job.status, JobStatus::Delivered | JobStatus::Paused);
     let for_jobs: Vec<PlanForJobs> = plans
         .iter()
-        .filter(|plan| !delivered || plan.products.contains(&product))
+        .filter(|plan| !product_only || plan.products.contains(&product))
         .map(|plan| plan.for_jobs.clone())
         .collect();
     // A linked job can move to another plan, so its own link does not count here.
@@ -483,7 +483,11 @@ mod tests {
                 PlanCell::None
             );
         }
-        // A paused job goes on later.
+        // A paused job counts for a plan of its item, but not as a part.
+        assert_eq!(
+            plan_cell(&job(502, 2454, JobStatus::Paused), MAIN, &plans, &none),
+            PlanCell::None
+        );
         assert!(matches!(
             plan_cell(&job(502, 2456, JobStatus::Paused), MAIN, &plans, &none),
             PlanCell::Open(_)

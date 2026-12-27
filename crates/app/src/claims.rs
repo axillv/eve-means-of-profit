@@ -288,38 +288,78 @@ pub fn forget_counted_jobs(store: &mut Store, plan: i64) -> mop_store::Result<()
 }
 
 /// The jobs a stockpile's shortfall already takes into account for a plan's `products`: the `running`
-/// ones it counted, and the delivered ones whose units were in a hangar it counts when that hangar was
-/// last read. A delivered job counts whether it is linked to a plan or not, since the player can link
-/// it later. `counts_hangar` says whether the stockpile counts one of a character's places.
+/// ones it counted, and the delivered ones, since the shortfall was worked out with what is left of
+/// their units. Two kinds of delivered job stay out: one delivered after the hangar was last read, and
+/// one whose units still lie where it delivered them, in a hangar the stockpile does not count. A job
+/// counts whether it is linked to a plan or not, since the player can link it later. `counts_hangar`
+/// says whether the stockpile counts the hangar a job delivered to; `assets` are what the characters hold.
 pub fn jobs_already_counted(
     characters: &[&CharacterData],
     products: &BTreeSet<TypeId>,
     running: &BTreeSet<i64>,
+    assets: &[ResolvedAsset],
+    recipes: &RecipeBook,
     counts_hangar: &dyn Fn(&CharacterData, &Job) -> bool,
 ) -> BTreeSet<i64> {
     let mut counted = running.clone();
     for data in characters {
-        let (Some(jobs), Some(assets)) = (&data.jobs, &data.assets) else {
+        let (Some(jobs), Some(held)) = (&data.jobs, &data.assets) else {
             continue;
         };
         // EVE hands out a copy of the hangar that can be older than the moment it was fetched.
-        let read_at = assets.last_modified.unwrap_or(assets.fetched_at);
-        counted.extend(
-            jobs.data
-                .iter()
-                .filter(|job| {
-                    job.status == JobStatus::Delivered
-                        && PRODUCTION.contains(&job.activity_id)
-                        && job
-                            .product_type_id
-                            .is_some_and(|product| products.contains(&product))
-                        && read_at >= job.completed.unwrap_or(job.end)
-                        && counts_hangar(data, job)
-                })
-                .map(|job| job.job_id),
-        );
+        let read_at = held.last_modified.unwrap_or(held.fetched_at);
+        let delivered_at = |job: &Job| job.completed.unwrap_or(job.end);
+        let mut elsewhere: Vec<(&Job, TypeId)> = Vec::new();
+        for job in &jobs.data {
+            let Some(product) = job.product_type_id.filter(|id| products.contains(id)) else {
+                continue;
+            };
+            if job.status != JobStatus::Delivered
+                || !PRODUCTION.contains(&job.activity_id)
+                || read_at < delivered_at(job)
+            {
+                continue;
+            }
+            if counts_hangar(data, job) {
+                counted.insert(job.job_id);
+            } else {
+                elsewhere.push((job, product));
+            }
+        }
+        // Units of the last job delivered are the likeliest to lie there still.
+        elsewhere.sort_by_key(|(job, _)| std::cmp::Reverse((delivered_at(job), job.job_id)));
+        let mut lying: BTreeMap<(LocationId, TypeId), u64> = BTreeMap::new();
+        for (job, product) in elsewhere {
+            let place = job_place(job, assets);
+            let left = lying
+                .entry((place, product))
+                .or_insert_with(|| units_at(data.character_id, place, product, assets));
+            let units = recipes
+                .get(product)
+                .and_then(|recipe| u64::from(job.runs).checked_mul(recipe.output_per_run));
+            match units.and_then(|units| left.checked_sub(units)) {
+                Some(rest) => *left = rest,
+                None => {
+                    *left = 0;
+                    counted.insert(job.job_id);
+                }
+            }
+        }
     }
     counted
+}
+
+/// The units of an item a character holds at a place.
+fn units_at(character: u64, place: LocationId, item: TypeId, assets: &[ResolvedAsset]) -> u64 {
+    assets
+        .iter()
+        .filter(|asset| {
+            u64::try_from(asset.character_id) == Ok(character)
+                && asset.place == place
+                && asset.asset.type_id == item
+        })
+        // A total past u64 is more than any job made, so the cap changes no answer.
+        .fold(0, |total, asset| total.saturating_add(asset.asset.quantity))
 }
 
 /// The place a job delivers to: the station or structure around the hangar or container it names.
@@ -650,6 +690,8 @@ mod tests {
             &[&main],
             &BTreeSet::from([2454]),
             &BTreeSet::from([503]),
+            &[],
+            &recipes(1),
             &|_, _| true,
         );
         assert_eq!(counted, BTreeSet::from([503]));
@@ -676,8 +718,9 @@ mod tests {
             job.completed = Some(1_000);
         }
         let mut main = character(MAIN, jobs);
-        let counted =
-            |main: &CharacterData| jobs_already_counted(&[main], &drones, &none, &|_, _| true);
+        let counted = |main: &CharacterData| {
+            jobs_already_counted(&[main], &drones, &none, &[], &recipes(1), &|_, _| true)
+        };
         let hangar = |at| {
             Some(Fetched {
                 data: mop_esi::character_data::OwnedAssets {
@@ -697,9 +740,6 @@ mod tests {
         assert_eq!(counted(&main), BTreeSet::new());
         main.assets = hangar(1_000);
         assert_eq!(counted(&main), BTreeSet::from([505]));
-        // The stockpile does not count that hangar, or it was never read.
-        let elsewhere = jobs_already_counted(&[&main], &drones, &none, &|_, _| false);
-        assert_eq!(elsewhere, BTreeSet::new());
         // The copy EVE gave was made before the delivery, though it was fetched after it.
         if let Some(assets) = main.assets.as_mut() {
             assets.last_modified = Some(999);
@@ -710,8 +750,53 @@ mod tests {
         main.assets = hangar(1_000);
         // It made a drone, so a plan for something else is not concerned.
         let ships = BTreeSet::from([587]);
-        let other = jobs_already_counted(&[&main], &ships, &none, &|_, _| true);
+        let other = jobs_already_counted(&[&main], &ships, &none, &[], &recipes(1), &|_, _| true);
         assert_eq!(other, BTreeSet::new());
+    }
+
+    #[test]
+    fn units_moved_out_of_an_uncounted_hangar_are_counted_and_units_left_there_are_not() {
+        let drones = BTreeSet::from([2454]);
+        let none = BTreeSet::new();
+        // Two jobs delivered at P1, which the stockpile does not count: 3 units, then 5.
+        let mut first = job(601, 1, Some(2454), 3, JobStatus::Delivered, P1);
+        first.completed = Some(100);
+        let mut last = job(602, 1, Some(2454), 5, JobStatus::Delivered, P1);
+        last.completed = Some(200);
+        let mut main = character(MAIN, vec![first, last]);
+        main.assets = Some(Fetched {
+            data: mop_esi::character_data::OwnedAssets {
+                assets: mop_core::stock::CharacterAssets {
+                    character_id: MAIN_ID,
+                    updated: None,
+                    assets: Vec::new(),
+                },
+                names: BTreeMap::new(),
+            },
+            fetched_at: 1_000,
+            last_modified: None,
+            expires: None,
+        });
+        for (left_at_p1, expected) in [
+            (0, vec![601, 602]),
+            (4, vec![601, 602]),
+            (5, vec![601]),
+            (7, vec![601]),
+            (8, vec![]),
+        ] {
+            let mut held = assets();
+            for asset in &mut held {
+                asset.asset.type_id = 2454;
+                asset.asset.quantity = left_at_p1;
+            }
+            let counted =
+                jobs_already_counted(&[&main], &drones, &none, &held, &recipes(1), &|_, _| false);
+            assert_eq!(
+                counted,
+                expected.into_iter().collect::<BTreeSet<i64>>(),
+                "{left_at_p1} units left where they were delivered"
+            );
+        }
     }
 
     #[test]

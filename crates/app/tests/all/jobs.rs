@@ -857,7 +857,8 @@ mod tests {
         let env = env();
         let mut jobs = main_jobs();
         for job in &mut jobs {
-            job.cost = mop_core::money::Money::parse_isk("1,846,200.00").ok();
+            let cost = mop_core::money::Money::parse_isk("1,846,200.00").expect("an amount");
+            job.cost = Some(cost);
         }
         save_jobs(&env, jobs);
         let mut harness = open(&env, main_only());
@@ -884,6 +885,69 @@ mod tests {
         let tip = hover(&mut harness, "Copying");
         assert!(!tip.iter().any(|text| text == "Ends in"), "{tip:?}");
         assert!(tip.iter().any(|text| text == "Ends"), "{tip:?}");
+        // The row says Paused once and the hover says it again, not the end EVE had planned.
+        assert!(tip.iter().any(|text| text == "Paused"), "{tip:?}");
+        assert!(
+            !tip.iter().any(|text| text == "1970-01-12 19:20"),
+            "{tip:?}"
+        );
+    }
+
+    #[test]
+    fn new_data_from_eve_shows_while_the_page_is_open() {
+        let env = env();
+        save_jobs(&env, main_jobs());
+        let mut harness = open(&env, main_only());
+        assert!(shown(&harness, "Active 4"));
+        assert!(shown(&harness, "Ready 2"));
+        assert!(shown(&harness, "Finished 1"));
+        // The player delivers the reaction and starts nothing new.
+        let mut jobs = main_jobs();
+        for job in &mut jobs {
+            if job.status == JobStatus::Ready {
+                job.status = JobStatus::Delivered;
+            }
+        }
+        let cx = harness.state_mut().shared_mut();
+        let mut data = cx
+            .session
+            .character_data(MAIN)
+            .expect("Main's data")
+            .clone();
+        data.jobs = Some(Fetched {
+            data: jobs,
+            fetched_at: NOW,
+            last_modified: None,
+            expires: None,
+        });
+        cx.session.replace(data);
+        harness.run_steps(3);
+        assert!(shown(&harness, "Active 3"));
+        assert!(shown(&harness, "Ready 1"));
+        assert!(shown(&harness, "Finished 2"));
+        assert!(!shown(&harness, "Reactions"));
+    }
+
+    #[test]
+    fn a_job_becomes_ready_when_its_time_is_up() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let env = env();
+        save_jobs(&env, main_jobs());
+        let mut harness = open(&env, main_only());
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let read = Arc::clone(&clock);
+        harness.state_mut().shared_mut().clock = Box::new(move || read.load(Ordering::Relaxed));
+        assert!(on_row(&harness, "Manufacturing", &["2h 05m"]));
+        clock.store(NOW + 3_600, Ordering::Relaxed);
+        harness.run_steps(3);
+        assert!(on_row(&harness, "Manufacturing", &["1h 05m"]));
+        assert!(shown(&harness, "Ready 2"));
+        clock.store(NOW + 7_560, Ordering::Relaxed);
+        harness.run_steps(3);
+        assert!(on_row(&harness, "Manufacturing", &["Ready"]));
+        assert!(shown(&harness, "Ready 3"));
+        assert!(on_row(&harness, "Next", &["–"]));
     }
 
     #[test]

@@ -1033,7 +1033,7 @@ mod tests {
     /// The stockpile wants 9 Rifters. Presses Build what is short, links job 501 to the plan on the
     /// Jobs page, and goes back to Build. Returns the Tritanium to buy before and after the link:
     /// a Rifter takes 32,000, so nine take 288,000 and four take 128,000.
-    fn link_after_the_plan(env: &Env, sources: BTreeSet<Source>) -> (String, String) {
+    fn link_after_the_plan(env: &Env, place: Place, sources: BTreeSet<Source>) -> (String, String) {
         use eve_means_of_profit::rail::Page;
         add_stockpile(
             env,
@@ -1043,7 +1043,7 @@ mod tests {
             vec![target(RIFTER, 9, None, true)],
             vec![Filter {
                 characters: Characters::All,
-                place: Place::Everywhere,
+                place,
                 sources,
             }],
             Place::Everywhere,
@@ -1084,7 +1084,7 @@ mod tests {
         save_main_data(&env, NOW, Vec::new(), Vec::new(), jobs);
         let assets = BTreeSet::from([Source::Assets]);
         assert_eq!(
-            link_after_the_plan(&env, assets),
+            link_after_the_plan(&env, Place::Everywhere, assets),
             ("288,000".to_owned(), "128,000".to_owned())
         );
     }
@@ -1096,7 +1096,7 @@ mod tests {
         save_main_data(&env, NOW, Vec::new(), Vec::new(), jobs);
         let both = BTreeSet::from([Source::Assets, Source::Jobs]);
         assert_eq!(
-            link_after_the_plan(&env, both),
+            link_after_the_plan(&env, Place::Everywhere, both),
             ("128,000".to_owned(), "128,000".to_owned())
         );
     }
@@ -1112,8 +1112,37 @@ mod tests {
         save_main_data(&env, NOW, hangar, Vec::new(), vec![done]);
         let assets = BTreeSet::from([Source::Assets]);
         assert_eq!(
-            link_after_the_plan(&env, assets),
+            link_after_the_plan(&env, Place::Everywhere, assets),
             ("128,000".to_owned(), "128,000".to_owned())
+        );
+    }
+
+    /// Five Rifters delivered in Amamake and now lying at `now_at`, for a stockpile that counts Jita.
+    fn delivered_in_amamake(now_at: i64) -> (String, String) {
+        let env = env();
+        let mut done = job(501, RIFTER, 5, JobStatus::Delivered);
+        done.output_location_id = HOME_FORT;
+        done.end = NOW - 7_200;
+        done.completed = Some(NOW - 3_600);
+        let hangar = vec![asset(1, RIFTER, now_at, 5)];
+        save_main_data(&env, NOW, hangar, Vec::new(), vec![done]);
+        let assets = BTreeSet::from([Source::Assets]);
+        link_after_the_plan(&env, Place::Location(JITA_4_4), assets)
+    }
+
+    #[test]
+    fn a_delivered_job_hauled_to_the_stockpile_is_not_taken_off_again() {
+        assert_eq!(
+            delivered_in_amamake(JITA_4_4),
+            ("128,000".to_owned(), "128,000".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_delivered_job_still_lying_elsewhere_comes_off_the_plan() {
+        assert_eq!(
+            delivered_in_amamake(HOME_FORT),
+            ("288,000".to_owned(), "128,000".to_owned())
         );
     }
 

@@ -215,13 +215,19 @@ pub(crate) fn plan_word(plan: &PlanCell) -> &str {
     }
 }
 
+/// The seconds from one time to a later one. Times in seconds since 1970 are never so far apart that
+/// this caps.
+fn between(from: i64, to: i64) -> i64 {
+    to.saturating_sub(from)
+}
+
 fn ends_word(entry: &Entry, now: i64) -> String {
     if entry.ready {
         "Ready".to_owned()
     } else if entry.status == JobStatus::Paused {
         "Paused".to_owned()
     } else {
-        duration(entry.end.saturating_sub(now))
+        duration(between(now, entry.end))
     }
 }
 
@@ -257,7 +263,7 @@ pub(crate) fn footer(shown: &[&Entry], view: View, now: i64) -> Vec<(&'static st
                 "Next",
                 next.map_or_else(
                     || fmt::MISSING.to_owned(),
-                    |end| duration(end.saturating_sub(now)),
+                    |end| duration(between(now, end)),
                 ),
             ));
         }
@@ -293,7 +299,7 @@ fn receipt_lines(entry: &Entry, sep: Separators) -> [(&'static str, String); 5] 
                 utc_text(entry.end)
             },
         ),
-        ("Duration", duration(entry.end.saturating_sub(entry.start))),
+        ("Duration", duration(between(entry.start, entry.end))),
     ]
 }
 
