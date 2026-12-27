@@ -10,6 +10,7 @@ use mop_esi::http::Http;
 use mop_esi::layer::Layer;
 use mop_esi::places::FIRST_STRUCTURE_ID;
 use mop_market::book::{self, Order};
+use mop_market::plex::GLOBAL_PLEX_REGION;
 use mop_sde::Sde;
 use mop_store::{OrderBook, Store};
 
@@ -153,11 +154,13 @@ fn distinct_pairs(wanted: &[Wanted]) -> Vec<(u32, TypeId)> {
     pairs
 }
 
-/// The structures to read once each, with the character that placed an order there.
+/// The structures to read once each, with the character that placed an order there. PLEX trades in
+/// one market for all of EVE, which needs no login, so its orders name no structure.
 fn structures_to_read(request: &Request) -> BTreeMap<i64, u64> {
     let mut structures = BTreeMap::new();
     for item in &request.wanted {
-        if item.location_id >= FIRST_STRUCTURE_ID {
+        let global = u64::from(item.region) == GLOBAL_PLEX_REGION;
+        if item.location_id >= FIRST_STRUCTURE_ID && !global {
             structures
                 .entry(item.location_id)
                 .or_insert(item.character_id);
@@ -1040,6 +1043,45 @@ mod tests {
             .find(|order| order.order_id == 1)
             .expect("order 1");
         assert_eq!(duplicate.price, Money::parse_isk("4.00").expect("a price"));
+    }
+
+    #[test]
+    fn a_plex_order_at_a_structure_reads_only_the_market_of_all_of_eve() {
+        let env = env();
+        let region = u32::try_from(GLOBAL_PLEX_REGION).expect("a region id");
+        let plex = mop_market::plex::PLEX;
+        let esi = EsiFake::new(BTreeMap::from([(
+            (region, plex),
+            Reply::orders(&[esi_order(
+                1,
+                plex,
+                JITA,
+                JITA_SYSTEM,
+                true,
+                "5166000.00",
+                110,
+            )]),
+        )]));
+        let eve = EveFake::default();
+        eve.set_info(111, STRUCTURE, Ok(Some(structure_info(JITA_SYSTEM))));
+        eve.set_orders(111, id_u64(STRUCTURE), Err("down".to_owned()));
+        let asked = request(&env, vec![wanted(plex, region, STRUCTURE, 111)]);
+        let outcome = update(&asked, &esi, &login(&eve)).expect("the update answers");
+        assert_eq!((outcome.read, outcome.stopped), (1, None));
+        assert!(outcome.skipped.is_empty());
+        assert!(outcome.refused.is_empty());
+        assert!(eve.info_calls().is_empty());
+        assert!(eve.order_calls().is_empty());
+        let keys = BTreeSet::from([(region, plex)]);
+        let books = load(&env.user_db, &env.books_file, NOW, &keys)
+            .expect("the books load")
+            .books;
+        let held = &books[&(region, plex)][0].orders;
+        assert_eq!(held.len(), 1);
+        assert_eq!(
+            held[0].price,
+            Money::parse_isk("5166000.00").expect("a price")
+        );
     }
 
     #[test]
