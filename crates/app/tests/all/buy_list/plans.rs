@@ -2,7 +2,7 @@ use super::*;
 
 use super::copy::copy_multibuy;
 use egui::Id;
-use eve_means_of_profit::table::has_table;
+use eve_means_of_profit::table::{has_table, shown_order};
 
 /// The two datacores the invention buys for the whole attempts of Hobgoblin II.
 pub(super) fn assert_datacore_rows(harness: &mut Harness<'_, App>) {
@@ -62,6 +62,23 @@ fn the_rows_are_sorted_by_item() {
         tops.windows(2).all(|pair| pair[0] < pair[1]),
         "the rows are out of order: {tops:?}"
     );
+}
+
+#[test]
+fn rows_a_switched_part_adds_go_to_their_place() {
+    let world = World::new();
+    let mut harness = complete_list(&world, &standard_services());
+    let plan = harness.state().build_plan().expect("a plan on screen");
+    let list = Id::new(("build buys", plan));
+    // The second switch adds Mexallon and also needs more of the minerals already on the list.
+    for part in ["Hobgoblin I", "R.A.M.- Robotics"] {
+        build_ui::menu(&mut harness, Card::Parts, part, &["Build instead"]);
+    }
+    let order = shown_order(&harness.ctx, list).expect("a drawn list");
+    let place = |type_id: u64| order.iter().position(|key| *key == type_id);
+    let (mexallon, morphite) = (place(36), place(11399));
+    assert!(mexallon.is_some(), "Mexallon is not in {order:?}");
+    assert!(mexallon < morphite, "Mexallon is out of place: {order:?}");
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! The Build page: the plan's setup card with its chips, its parts and its buy list. Drawing reads
 //! only the kept [`PageData`]; every control asks for an [`Action`], applied after the page is drawn.
 
-use egui::{Align, Layout, RichText, ScrollArea, Ui, vec2};
+use egui::{Align, Id, Layout, RichText, ScrollArea, Ui, vec2};
 use mop_core::money::Money;
 
 use super::actions::{self, Action};
@@ -18,7 +18,7 @@ use crate::kit::tabs::view_tabs;
 use crate::setup::{self, Reading};
 use crate::status::Notice;
 use crate::stockpiles::StockpilesPage;
-use crate::table::resort_request;
+use crate::table::{marked_resort_request, resort_request};
 use crate::theme::{Style, space, text};
 
 /// The least height of the two cards. A lower window scrolls the page instead.
@@ -100,7 +100,7 @@ pub fn show(page: &mut BuildPage, stockpiles: &mut StockpilesPage, ui: &mut Ui, 
     page.drawn = page.data.loads;
     let by_player = std::mem::take(&mut page.changed);
     if loaded {
-        sort_again(page.selected, ui);
+        sort_again(page.selected, marked_resort_request, ui);
     }
     let look = Look {
         style: cx.style,
@@ -143,7 +143,7 @@ pub fn show(page: &mut BuildPage, stockpiles: &mut StockpilesPage, ui: &mut Ui, 
         page.controls.undo = None;
         // The tint marks what the player's last change moved. Data that came in moved nothing of
         // theirs, so the next frame starts without it.
-        sort_again(page.selected, ui);
+        sort_again(page.selected, resort_request, ui);
         ui.ctx().request_repaint();
     }
     if !asked.is_empty() {
@@ -154,14 +154,15 @@ pub fn show(page: &mut BuildPage, stockpiles: &mut StockpilesPage, ui: &mut Ui, 
     }
 }
 
-/// Sorts both tables with the values just worked out. A table keeps its order while values change
-/// under it, but here they change only when the player or an update asked for it.
-fn sort_again(plan: Option<i64>, ui: &Ui) {
+/// Sorts both tables with the values just worked out, by the request key `request` gives. A table
+/// keeps its order while values change under it, but here they change only when the player or an
+/// update asked for it.
+fn sort_again(plan: Option<i64>, request: fn(Id) -> Id, ui: &Ui) {
     let Some(plan) = plan else {
         return;
     };
     for table in [parts::table_id(plan), buys::table_id(plan)] {
-        ui.data_mut(|data| data.insert_temp(resort_request(table), true));
+        ui.data_mut(|data| data.insert_temp(request(table), true));
     }
 }
 
