@@ -52,6 +52,9 @@ pub mod preset_list;
 /// The Characters filter chip and its popover.
 pub mod character_filter;
 
+/// The one-of chip and its list popover.
+pub mod one_of;
+
 /// The kit gallery picture, built only for its picture test.
 #[cfg(test)]
 mod gallery;

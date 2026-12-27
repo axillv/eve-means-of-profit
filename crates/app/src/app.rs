@@ -63,7 +63,7 @@ use mop_update::install::{Target, install, remove_replaced};
 use mop_update::release::{Platform, Release};
 use mop_update::{UpdateError, Version, flow, pending, verify};
 
-use assets::{AssetsPage, AssetsPanel};
+use assets::AssetsPage;
 use build::{BuildPage, BuildPanel};
 use claims::ClaimsState;
 use first_run::{Reply, Startup};
@@ -289,7 +289,6 @@ fn save_panels(cx: &mut Shared, page: &str, text: Option<String>) {
 /// The page docks, each shaped by its saved panel list.
 struct Docks {
     build: DockState<BuildPanel>,
-    assets: DockState<AssetsPanel>,
     net_worth: DockState<NetWorthPanel>,
     orders: DockState<OrdersPanel>,
     jobs: DockState<JobsPanel>,
@@ -304,13 +303,6 @@ fn saved_docks(store: &Store) -> Result<Docks, mop_store::StoreError> {
             dock::build_layout(),
             &dock::BUILD_PANELS,
             BuildPanel::title,
-        )?,
-        assets: dock::with_saved(
-            store,
-            "assets",
-            dock::assets_layout(),
-            &dock::ASSETS_PANELS,
-            AssetsPanel::title,
         )?,
         net_worth: dock::with_saved(
             store,
@@ -733,14 +725,22 @@ fn came_back(
     }
     match pending::clear(folder) {
         Ok(()) => {
+            // Without this the start-up check would offer the failed version again at once. Going back
+            // matters more, so a failed write only reaches the log.
+            if let Err(error) = pending::write_failed(folder, failed_version) {
+                status::logfile::write("error", &format!("Update: {error}"));
+            }
             if let Ok(target) = target {
                 remove_replaced(target);
             }
             (
                 BeforeWindow::Run {
-                    notices: vec![Notice::info(format!(
-                        "Version {failed_version} did not start, so the app went back to {back_on}."
-                    ))],
+                    notices: vec![
+                        Notice::info(format!(
+                            "Version {failed_version} did not start, so the app went back to {back_on}."
+                        ))
+                        .in_view(),
+                    ],
                     first_start: false,
                 },
                 None,
@@ -1242,7 +1242,6 @@ pub struct App {
     build_page: BuildPage,
     build_dock: DockState<BuildPanel>,
     assets_page: AssetsPage,
-    assets_dock: DockState<AssetsPanel>,
     net_worth_page: NetWorthPage,
     net_worth_dock: DockState<NetWorthPanel>,
     net_worth_seen: BTreeMap<u64, u64>,
@@ -1416,8 +1415,7 @@ impl App {
             what_to_build_page: WhatToBuildPage::default(),
             build_page: BuildPage::default(),
             build_dock: docks.build,
-            assets_page: AssetsPage,
-            assets_dock: docks.assets,
+            assets_page: AssetsPage::default(),
             net_worth_page: NetWorthPage::default(),
             net_worth_dock: docks.net_worth,
             net_worth_seen: BTreeMap::new(),
@@ -1786,16 +1784,7 @@ impl App {
                 save_panels(&mut self.shared, "build", text);
             }
             Page::Assets => {
-                let text = dock::show_page(
-                    ui,
-                    &style,
-                    "assets",
-                    &dock::ASSETS_PANELS,
-                    &mut self.assets_dock,
-                    AssetsPanel::title,
-                    |ui, panel| assets::show(&mut self.assets_page, panel, ui, &mut self.shared),
-                );
-                save_panels(&mut self.shared, "assets", text);
+                assets::page::show(ui, &mut self.shared, &mut self.assets_page);
             }
             Page::NetWorth => {
                 let text = dock::show_page(
@@ -2136,6 +2125,7 @@ impl App {
                         Ok(sde) => {
                             self.shared.sde = Some(sde);
                             self.installed = Some(build);
+                            self.assets_page.game_data_changed();
                             if update {
                                 self.shared.notices.push(Notice::info(format!(
                                     "Game data updated to build {build}."
@@ -2470,7 +2460,7 @@ impl App {
     }
 
     /// Takes a finished check. The player's own request always answers; the automatic one speaks
-    /// only of news it has not already shown.
+    /// only of news it has not already shown, and never of a version that failed to start here.
     fn new_version(&mut self, manual: bool, result: Result<Check, UpdateError>) {
         let manual = manual || self.version_check.answer;
         self.version_check = VersionCheck::default();
@@ -2480,15 +2470,20 @@ impl App {
                     .new_release
                     .as_ref()
                     .is_some_and(|found| found.version == release.version);
-                if manual || !already {
-                    self.shared.notices.push(
-                        Notice::info(format!(
-                            "Version {} is out (you have {}).",
-                            release.version,
-                            settings_window::VERSION
-                        ))
-                        .with_action(Action::WhatsNew),
+                let failed = pending::read_failed(&update_folder(&self.shared.data_dir))
+                    == Some(release.version);
+                if manual || !(already || failed) {
+                    let mut text = format!(
+                        "Version {} is out (you have {}).",
+                        release.version,
+                        settings_window::VERSION
                     );
+                    if failed {
+                        text.push_str(" It did not start last time.");
+                    }
+                    self.shared
+                        .notices
+                        .push(Notice::info(text).with_action(Action::WhatsNew));
                 }
                 self.new_release = Some(release);
             }
@@ -3196,6 +3191,56 @@ mod tests {
             ctx.data(|data| data.get_temp::<bool>(new_version_check_id()))
                 .is_none(),
             "the flag is used once"
+        );
+    }
+
+    #[test]
+    fn a_version_that_did_not_start_is_offered_only_when_asked_for() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+        let update = update_folder(&app.shared.data_dir);
+        pending::write_failed(
+            &update,
+            Version::parse("0.2.0").expect("the version parses"),
+        )
+        .expect("the failed version is saved");
+
+        app.check_for_new_version(false);
+        run_until_answered(&ctx, &mut app);
+        assert!(app.shared.notices.is_empty(), "not offered again unasked");
+
+        app.check_for_new_version(true);
+        run_until_answered(&ctx, &mut app);
+        assert_eq!(
+            app.shared.notices,
+            vec![
+                Notice::info("Version 0.2.0 is out (you have 0.1.0). It did not start last time.")
+                    .with_action(Action::WhatsNew)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_release_after_the_one_that_did_not_start_is_announced() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+        let update = update_folder(&app.shared.data_dir);
+        pending::write_failed(
+            &update,
+            Version::parse("0.1.9").expect("the version parses"),
+        )
+        .expect("the failed version is saved");
+
+        app.check_for_new_version(false);
+        run_until_answered(&ctx, &mut app);
+        assert_eq!(
+            app.shared.notices,
+            vec![
+                Notice::info("Version 0.2.0 is out (you have 0.1.0).")
+                    .with_action(Action::WhatsNew)
+            ]
         );
     }
 
@@ -6559,7 +6604,45 @@ mod tests {
         );
         assert!(update_lock.is_none());
         assert_eq!(pending::read(&state.update), Ok(None));
+        assert_eq!(
+            pending::read_failed(&state.update),
+            Some(update_version("0.2.0"))
+        );
         assert_eq!(fs::read(&state.program).expect("the program"), b"old");
+    }
+
+    #[test]
+    fn coming_back_works_when_the_failed_version_cannot_be_saved() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::RolledBack, true))
+            .expect("the note is written");
+        fs::create_dir(update.join(pending::FAILED_FILE)).expect("the obstacle folder");
+
+        let (before, update_lock) = before_window(
+            &data,
+            update_version("0.1.0"),
+            Ok(Target::AppImage(program)),
+        );
+        let BeforeWindow::Run { notices, .. } = &before else {
+            panic!("the window does not open: {before:?}");
+        };
+        assert!(
+            notices.iter().all(Notice::must_show),
+            "an error may not cover the message"
+        );
+        assert_eq!(
+            before,
+            BeforeWindow::Run {
+                notices: vec![Notice::info(
+                    "Version 0.2.0 did not start, so the app went back to 0.1.0."
+                )],
+                first_start: false,
+            }
+        );
+        assert!(update_lock.is_none());
+        assert_eq!(pending::read(&update), Ok(None));
+        assert_eq!(pending::read_failed(&update), None);
     }
 
     #[test]

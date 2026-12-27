@@ -197,16 +197,16 @@ pub fn worth(cx: &mut Shared) -> Result<Worth, String> {
 }
 
 /// The saved price rule in the short words the setup card uses.
-fn rule_label(rule: PriceRule) -> &'static str {
+pub(crate) fn rule_label(rule: PriceRule) -> &'static str {
     match rule {
         PriceRule::WalkSell | PriceRule::SellFivePercent => "Forge sell 5%",
-        PriceRule::LowestSell => "Forge sell cheapest",
+        PriceRule::LowestSell => "Forge sell min",
         PriceRule::SellWeightedAverage => "Forge sell average",
-        PriceRule::SellMedian => "Forge sell middle",
-        PriceRule::HighestBuy => "Forge buy highest",
+        PriceRule::SellMedian => "Forge sell median",
+        PriceRule::HighestBuy => "Forge buy max",
         PriceRule::BuyFivePercent => "Forge buy 5%",
         PriceRule::BuyWeightedAverage => "Forge buy average",
-        PriceRule::BuyMedian => "Forge buy middle",
+        PriceRule::BuyMedian => "Forge buy median",
     }
 }
 
@@ -595,14 +595,14 @@ mod tests {
     fn every_saved_price_rule_has_short_words() {
         let expected = [
             (PriceRule::WalkSell, "Forge sell 5%"),
-            (PriceRule::LowestSell, "Forge sell cheapest"),
+            (PriceRule::LowestSell, "Forge sell min"),
             (PriceRule::SellFivePercent, "Forge sell 5%"),
             (PriceRule::SellWeightedAverage, "Forge sell average"),
-            (PriceRule::SellMedian, "Forge sell middle"),
-            (PriceRule::HighestBuy, "Forge buy highest"),
+            (PriceRule::SellMedian, "Forge sell median"),
+            (PriceRule::HighestBuy, "Forge buy max"),
             (PriceRule::BuyFivePercent, "Forge buy 5%"),
             (PriceRule::BuyWeightedAverage, "Forge buy average"),
-            (PriceRule::BuyMedian, "Forge buy middle"),
+            (PriceRule::BuyMedian, "Forge buy median"),
         ];
         for (rule, label) in expected {
             assert_eq!(rule_label(rule), label, "{rule:?}");
