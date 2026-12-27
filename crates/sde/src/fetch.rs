@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::error::SdeError;
-use crate::import::{ImportReport, import};
+use crate::import::{ImportReport, install, prepare};
 use crate::query::SdeBuild;
 
 /// The current build, as a single line of JSON.
@@ -249,14 +249,15 @@ pub fn needs_update(installed: Option<u64>, latest: u64) -> bool {
     installed.is_none_or(|build| latest > build)
 }
 
-/// Downloads `build` into `work_dir`, checks it is that build and imports it into `db`.
+/// Downloads `build` into `work_dir`, checks it is that build and writes the complete new
+/// database beside `db`, at `sde.sqlite.new` when `db` is `sde.sqlite`. `db` is left as it was.
 ///
 /// The download goes to a `.part` file, then to a zip. A zip of `build` already in `work_dir` is
 /// used without downloading again. The zip is kept when the import fails on what the game data
 /// holds, so the next try reads it again; on any other error, and on success, both files are
-/// removed. Zips of other builds in `work_dir` are removed first. `db` is written only after the
-/// zip has been checked.
-pub fn download_and_import(
+/// removed. Zips of other builds in `work_dir` are removed first. The new database is written only
+/// after the zip has been checked.
+pub fn download_and_prepare(
     f: &dyn Fetch,
     build: u64,
     work_dir: &Path,
@@ -268,7 +269,7 @@ pub fn download_and_import(
     if let Err(error) = ready_zip(f, build, work_dir, &part, &zip, progress) {
         return Err(discard(&part, &zip, error));
     }
-    match import(&zip, db) {
+    match prepare(&zip, db) {
         Ok(report) => {
             remove(&zip).map_err(|source| io_error(&zip, source))?;
             Ok(report)
@@ -276,6 +277,21 @@ pub fn download_and_import(
         Err(error) if keeps_download(&error) => Err(FetchError::Import(error)),
         Err(error) => Err(discard(&part, &zip, FetchError::Import(error))),
     }
+}
+
+/// Downloads `build` into `work_dir`, checks it is that build and imports it into `db`.
+///
+/// [`download_and_prepare`] writes the new file beside `db`, then it is put in place of `db`.
+pub fn download_and_import(
+    f: &dyn Fetch,
+    build: u64,
+    work_dir: &Path,
+    db: &Path,
+    progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
+) -> Result<ImportReport, FetchError> {
+    let report = download_and_prepare(f, build, work_dir, db, progress)?;
+    install(db).map_err(FetchError::Import)?;
+    Ok(report)
 }
 
 /// Leaves a checked zip of `build` at `zip`: the one already there, or a new download.
