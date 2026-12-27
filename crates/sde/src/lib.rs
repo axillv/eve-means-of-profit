@@ -18,10 +18,10 @@ pub use facility::{
     Facility, FacilityError, FacilityNeed, Rig, Security, Structure, StructureKind,
 };
 pub use fetch::{
-    Fetch, FetchError, HttpFetch, LATEST_URL, download_and_import, latest_build, needs_update,
-    update_due, zip_url,
+    Fetch, FetchError, HttpFetch, LATEST_URL, download_and_import, download_and_prepare,
+    latest_build, needs_update, update_due, zip_url,
 };
-pub use import::{ImportReport, import};
+pub use import::{ImportReport, import, install, prepare};
 pub use invention::{InventionActivity, InventionProduct, SkillRequirement};
 pub use map::{MapError, RouteKind, SolarSystem, StarMap};
 pub use query::{Item, Sde, SdeBuild};

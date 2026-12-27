@@ -95,23 +95,47 @@ pub struct ImportReport {
     pub invention_activities: usize,
 }
 
-/// Reads the download at `source` and writes a fresh database at `db`.
+/// Reads the download at `source` and writes the complete new database beside `db`, at
+/// `sde.sqlite.new` when `db` is `sde.sqlite`. `db` is left as it was.
 ///
 /// `source` is a directory of `.jsonl` files, or a zip with them at its root. Nothing is written
-/// until the whole download has been read and checked. On an error, `db` is left as it was.
-pub fn import(source: &Path, db: &Path) -> Result<ImportReport, SdeError> {
+/// until the whole download has been read and checked. On an error, the new file is removed.
+pub fn prepare(source: &Path, db: &Path) -> Result<ImportReport, SdeError> {
     let pending = pending_path(db);
     remove_if_exists(&pending)?;
     let download = Download::read(&mut Source::open(source)?)?;
     let report = download.report();
     check_parts(&report)?;
-    match write_pending(&pending, &download).and_then(|()| rename_over(&pending, db)) {
+    match write_pending(&pending, &download) {
         Ok(()) => Ok(report),
         Err(error) => Err(match try_remove(&pending) {
             Ok(()) => error,
             Err(cleanup) => cleanup_failed(&pending, &cleanup, &error),
         }),
     }
+}
+
+/// Puts the new database prepared beside `db` in place of `db`. On an error, `db` is left as it
+/// was and the new file is removed.
+pub fn install(db: &Path) -> Result<(), SdeError> {
+    let pending = pending_path(db);
+    match rename_over(&pending, db) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(match try_remove(&pending) {
+            Ok(()) => error,
+            Err(cleanup) => cleanup_failed(&pending, &cleanup, &error),
+        }),
+    }
+}
+
+/// Reads the download at `source` and writes a fresh database at `db`.
+///
+/// `source` is a directory of `.jsonl` files, or a zip with them at its root. Nothing is written
+/// until the whole download has been read and checked. On an error, `db` is left as it was.
+pub fn import(source: &Path, db: &Path) -> Result<ImportReport, SdeError> {
+    let report = prepare(source, db)?;
+    install(db)?;
+    Ok(report)
 }
 
 /// Refuses a download in which a whole part of the game data is empty. The parts are checked in a
@@ -857,7 +881,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::write::pending_path;
-    use super::{Download, ImportReport, Source, check_parts, import};
+    use super::{Download, ImportReport, Source, check_parts, import, install, prepare};
     use crate::SdeError;
 
     type EmptiedPart = (&'static str, fn(&mut ImportReport));
@@ -1024,5 +1048,34 @@ mod tests {
             "Jita IV - Moon 4 - Caldari Navy Assembly Plant"
         );
         assert!(!pending_path(&db).exists());
+    }
+
+    #[test]
+    fn preparing_leaves_an_existing_database_unchanged_until_it_is_installed() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("sde.sqlite");
+        import(&fixture(), &db).unwrap();
+        let before = fs::read(&db).unwrap();
+
+        let source = fixture_copy(&dir);
+        let build_line =
+            r#"{"_key": "sde", "buildNumber": 3607800, "releaseDate": "2026-10-01T00:00:00Z"}"#;
+        fs::write(source.join("_sde.jsonl"), format!("{build_line}\n")).unwrap();
+
+        let report = prepare(&source, &db).unwrap();
+        assert_eq!(report.build_number, 3_607_800);
+        assert_eq!(fs::read(&db).unwrap(), before);
+        assert_eq!(
+            crate::Sde::open(&db).unwrap().build().unwrap().number,
+            3_607_705
+        );
+        assert!(pending_path(&db).is_file());
+
+        install(&db).unwrap();
+        assert!(!pending_path(&db).exists());
+        assert_eq!(
+            crate::Sde::open(&db).unwrap().build().unwrap().number,
+            3_607_800
+        );
     }
 }
