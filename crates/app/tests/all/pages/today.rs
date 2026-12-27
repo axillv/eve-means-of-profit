@@ -161,7 +161,7 @@ fn today_lists_the_ready_jobs_oldest_first() {
 
     crate::ui::click(&mut harness, "Deliver 5 × Crystalline Carbonide");
     assert!(
-        shown(&harness, "4 jobs · 2 ready to deliver"),
+        shown(&harness, "Active 4") && shown(&harness, "Ready 2"),
         "a job row shows Jobs"
     );
 }

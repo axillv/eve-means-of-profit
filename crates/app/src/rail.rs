@@ -98,7 +98,7 @@ impl Page {
             Self::Orders => "Orders",
             Self::Contracts => "Contracts",
             Self::Wallet => "Wallet",
-            Self::Jobs => "Industry jobs",
+            Self::Jobs => "Jobs",
             Self::Characters => "Characters",
             Self::Setup => "Settings",
         }
@@ -168,7 +168,7 @@ impl Page {
             Self::Orders => regular::STOREFRONT,
             Self::Contracts => regular::FILE_TEXT,
             Self::Wallet => regular::WALLET,
-            Self::Jobs => regular::FACTORY,
+            Self::Jobs => regular::CLOCK,
             Self::Characters => regular::USERS,
             Self::Setup => regular::GEAR,
         }

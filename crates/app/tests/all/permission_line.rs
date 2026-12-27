@@ -333,7 +333,7 @@ const CASES: [Case; 14] = [
         page: Page::Jobs,
         missing: scopes::JOBS,
         line: "Not permitted: Jobs (Kessa Dorn)",
-        marker: "No industry jobs.",
+        marker: "No jobs yet.",
     },
     Case {
         page: Page::NetWorth,

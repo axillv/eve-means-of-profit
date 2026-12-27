@@ -166,7 +166,7 @@ pub(crate) fn clicked(
     });
     match made {
         Ok(plan) => {
-            if let Err(error) = remember_counted(plan, &filters, &products, &running, cx) {
+            if let Err(error) = remember_counted(plan, &filters, &products, &running, recipes, cx) {
                 report(cx, format!("Could not save the plan: {error}"));
             }
             cx.claims.mark_stale();
@@ -218,9 +218,9 @@ fn remember_counted(
     filters: &[Filter],
     products: &BTreeSet<TypeId>,
     running: &BTreeSet<i64>,
+    recipes: &RecipeBook,
     cx: &mut Shared,
 ) -> mop_store::Result<()> {
-    let assignments = cx.store.job_assignments()?;
     let assets = resolve(&cx.session.stock_characters()).assets;
     let sde = cx.sde.as_ref();
     let locate = |place| sde.and_then(|sde| super::locate(sde, &cx.session, place));
@@ -238,10 +238,10 @@ fn remember_counted(
         .collect();
     let jobs = claims::jobs_already_counted(
         &characters,
-        &assignments,
-        plan,
         products,
         running,
+        &assets,
+        recipes,
         &counts_hangar,
     );
     claims::save_counted_jobs(&mut cx.store, plan, &jobs)
@@ -1065,8 +1065,15 @@ mod tests {
         let stockpile = cx.store.stockpile(kit).expect("read").expect("the kit");
         let running = running_counted(&stockpile.filters, &products, &mut cx).expect("counted");
         assert_eq!(running, BTreeSet::from([501]));
-        remember_counted(plan, &stockpile.filters, &products, &running, &mut cx)
-            .expect("the jobs are saved");
+        remember_counted(
+            plan,
+            &stockpile.filters,
+            &products,
+            &running,
+            &RecipeBook::new(),
+            &mut cx,
+        )
+        .expect("the jobs are saved");
         assert_eq!(
             claims::counted_jobs(&cx.store, plan).expect("the jobs read"),
             BTreeSet::from([501])

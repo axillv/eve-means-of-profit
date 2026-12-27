@@ -8,6 +8,7 @@
 mod assets;
 mod build;
 mod contracts;
+mod jobs;
 mod login;
 mod markets;
 mod net_worth;

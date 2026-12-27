@@ -1,355 +1,574 @@
-//! The Industry jobs page: every job of the login characters, with what it makes and when it ends.
-//! The rows are in `rows.rs`; this file draws the table and its chip.
+//! The Jobs page: every industry job of the login characters, when it ends and the plan it is linked
+//! to. The data is in `rows.rs`, the cells and the hover in `view.rs`; this file keeps the state and
+//! draws. Drawing reads only what is kept, which is worked out again when something changed.
 
 pub(crate) mod rows;
+pub(crate) mod view;
 
-use egui::{Button, ComboBox, Id, RichText, Ui};
+use std::collections::{BTreeMap, BTreeSet};
+
+use egui::{Align, Color32, Id, Label, Layout, Rect, RichText, Sense, Ui, UiBuilder, vec2};
+
+use mop_esi::character_data::JobStatus;
 
 use crate::Shared;
+use crate::build::popover::{self, Open, Which};
 use crate::build::state::report;
-use crate::characters::short_names;
-use crate::empty::{self, Fill};
-use crate::orders::rows::grouped;
+use crate::characters::{self, short_names};
+use crate::claims::PRODUCTION;
+use crate::empty;
+use crate::kit::cards::table_card;
+use crate::kit::character_filter::{self, Entry as FilterEntry, Pick, Words};
+use crate::kit::controls;
+use crate::kit::fmt::Separators;
+use crate::kit::frame::{self, Header, Pair, ValueTone};
+use crate::kit::{notes, numbers};
 use crate::rail::Page;
-use crate::table::model::{Cell, Column, ColumnKind, Row};
-use crate::table::{self, Level, Table, hidden_from_text};
-use rows::{Entry, PlanCell, footer, status_text};
+use crate::stockpiles::ago;
+use crate::table::Table;
+use crate::table::model::Row;
+use crate::theme::{Style, height, space, text, width};
+use crate::wallet::page::cut_cell;
+use rows::{Entry, PlanCell};
+use view::View;
 
-/// The table's name for its saved hidden columns: `columns.jobs`.
-const TABLE: &str = "jobs";
-/// The setting that keeps the chip: `finished` when finished jobs are shown, else empty.
-const CHIPS: &str = "jobs.chips";
-/// The columns Summary shows, in their order: the five a builder checks.
-const SUMMARY: [&str; 5] = ["product", "activity", "runs", "character", "ends"];
+/// The setting holding the view on show.
+const VIEW_SETTING: &str = "jobs.view";
+/// The setting holding the ticked characters.
+const CHARACTERS_SETTING: &str = "jobs.characters";
+/// The setting holding the ticked activities.
+const ACTIVITIES_SETTING: &str = "jobs.activities";
+/// Seconds in one day: jobs read longer ago are out of date.
+const ONE_DAY: i64 = 86_400;
 
-/// Why the page has no rows and what fills it: no characters, no fetched jobs, or fetched jobs
-/// that hold none.
-fn blank(cx: &Shared) -> (&'static str, &'static str, Option<Fill>) {
-    let characters = cx.session.characters();
-    if characters.is_empty() {
-        return (
-            "No characters yet.",
-            "Jobs are fetched from EVE for each character you add.",
-            Some(Fill {
-                label: "Add character",
-                page: Some(Page::Characters),
-            }),
-        );
-    }
-    let fetched = characters.iter().any(|character| {
-        cx.session
-            .character_data(character.id)
-            .and_then(|data| data.jobs.as_ref())
-            .is_some()
-    });
-    if !fetched {
-        return (
-            "No industry jobs.",
-            "Refresh a character on the Characters page to fetch them.",
-            Some(Fill {
-                label: "Refresh a character",
-                page: Some(Page::Characters),
-            }),
-        );
-    }
-    (
-        "No industry jobs.",
-        "You have none running right now. Start one in EVE, then refresh.",
-        None,
-    )
+const CHARACTER_WORDS: Words = Words {
+    chip: "Character",
+    all_row: "All characters",
+    all_word: "All",
+};
+const ACTIVITY_WORDS: Words = Words {
+    chip: "Activity",
+    all_row: "All activities",
+    all_word: "All",
+};
+
+/// What the jobs held were read for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DataKey {
+    characters: Vec<(u64, u64)>,
+    /// The store's changes: a plan, a link and a typed structure name are some.
+    store: u64,
+    sde: bool,
+    minute: i64,
 }
 
-#[derive(Debug, Default)]
-pub struct JobsPage;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JobsPanel {
-    IndustryJobs,
+/// Everything the Jobs page holds between frames.
+#[derive(Default)]
+pub struct JobsPage {
+    started: bool,
+    view: View,
+    characters: Pick,
+    activities: Pick,
+    key: Option<DataKey>,
+    entries: Vec<Entry>,
+    /// The open list of plans.
+    open: Open,
+    frame: Option<u64>,
+    /// A plan to show on Build, taken by the app after the page is drawn.
+    pub(crate) open_plan: Option<i64>,
+    /// How many times the jobs were read.
+    pub reads: u64,
 }
 
-impl JobsPanel {
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::IndustryJobs => "Industry jobs",
-        }
+/// What the player asked for in one frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Action {
+    Update,
+    AddCharacter,
+    View(View),
+    Characters(Pick),
+    Activities(Pick),
+    Link { job: i64, plan: i64 },
+    Unlink(i64),
+    OpenPlan(i64),
+    Select(u32),
+}
+
+/// Draws the page and does what its controls asked for.
+pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut JobsPage) {
+    if !page.started {
+        page.started = true;
+        read_settings(cx, page);
     }
-}
-
-/// Draws the body of the panel of this page.
-pub fn show(_page: &mut JobsPage, panel: JobsPanel, ui: &mut Ui, cx: &mut Shared) {
+    let frame = ui.ctx().cumulative_frame_nr();
+    // The list of plans closes when another page was on screen since.
+    if page
+        .frame
+        // A count of frames cannot reach the top of u64 in the life of a window.
+        .is_some_and(|last| frame > last.saturating_add(1))
+    {
+        page.open.close();
+    }
+    page.frame = Some(frame);
     let now = (cx.clock)();
-    let all = rows::entries(cx, now);
-    if all.is_empty() {
-        let (why, what, fill) = blank(cx);
-        empty::show(ui, &cx.style, why, what, fill);
+    refresh(page, cx, now);
+    let sep = numbers::style(ui.ctx()).separators;
+    let mut asked = Vec::new();
+    draw(ui, cx, page, now, sep, &mut asked);
+    if !asked.is_empty() {
+        ui.ctx().request_repaint();
+    }
+    for action in asked {
+        apply(action, ui, cx, page);
+    }
+}
+
+fn read_settings(cx: &mut Shared, page: &mut JobsPage) {
+    let mut read = |key: &str| match cx.store.setting(key) {
+        Ok(text) => text,
+        Err(error) => {
+            report(cx, format!("Could not read the settings: {error}"));
+            None
+        }
+    };
+    if let Some(view) = read(VIEW_SETTING).and_then(|code| View::from_code(&code)) {
+        page.view = view;
+    }
+    if let Some(text) = read(CHARACTERS_SETTING) {
+        page.characters = Pick::from_text(&text);
+    }
+    if let Some(text) = read(ACTIVITIES_SETTING) {
+        page.activities = Pick::from_text(&text);
+    }
+}
+
+fn save_setting(cx: &mut Shared, key: &str, value: &str) {
+    if let Err(error) = cx.store.set_setting(key, value) {
+        report(cx, format!("Could not save the settings: {error}"));
+    }
+}
+
+fn data_key(cx: &Shared, now: i64) -> DataKey {
+    DataKey {
+        characters: cx
+            .session
+            .characters()
+            .iter()
+            .map(|character| (character.id, cx.session.revision(character.id)))
+            .collect(),
+        store: cx.store.revision(),
+        sde: cx.sde.is_some(),
+        minute: now.div_euclid(60),
+    }
+}
+
+/// Reads the jobs and their plans again when something they show changed.
+fn refresh(page: &mut JobsPage, cx: &mut Shared, now: i64) {
+    if page.key.as_ref() == Some(&data_key(cx, now)) {
         return;
     }
-    let finished_shown = chip(ui, cx);
-    let mut shown_flag = finished_shown;
-    ui.horizontal(|ui| {
-        if ui.toggle_value(&mut shown_flag, "Show finished").changed() {
-            ui.data_mut(|data| data.insert_temp(chip_key(), shown_flag));
-            let text = if shown_flag { "finished" } else { "" };
-            if let Err(error) = cx.store.set_setting(CHIPS, text) {
-                report(cx, format!("Could not save the settings: {error}"));
+    rows::advance_stages(cx);
+    page.entries = rows::entries(cx, now);
+    // Nor can a count of reads.
+    page.reads = page.reads.saturating_add(1);
+    // Taken after the read: raising a stage is a change of the store too.
+    page.key = Some(data_key(cx, now));
+}
+
+fn apply(action: Action, ui: &Ui, cx: &mut Shared, page: &mut JobsPage) {
+    match action {
+        Action::Update => characters::refresh_all(cx, ui.ctx(), true),
+        Action::AddCharacter => empty::request(ui.ctx(), Page::Characters),
+        Action::View(view) => {
+            page.view = view;
+            page.open.close();
+            save_setting(cx, VIEW_SETTING, view.code());
+        }
+        Action::Characters(pick) => {
+            page.characters = pick;
+            save_setting(cx, CHARACTERS_SETTING, &page.characters.to_text());
+        }
+        Action::Activities(pick) => {
+            page.activities = pick;
+            save_setting(cx, ACTIVITIES_SETTING, &page.activities.to_text());
+        }
+        Action::Link { job, plan } => {
+            page.open.close();
+            let now = (cx.clock)();
+            match cx.store.assign_job(job, plan, now) {
+                Ok(()) => cx.claims.mark_stale(),
+                Err(error) => report(cx, format!("Could not link the job: {error}")),
             }
         }
-    });
-    let shown: Vec<&Entry> = all
-        .iter()
-        .filter(|entry| shown_flag || !entry.finished)
-        .collect();
-    ui.label(RichText::new(footer(&shown)).size(16.0));
+        Action::Unlink(job) => {
+            page.open.close();
+            match cx.store.unassign_job(job) {
+                Ok(()) => cx.claims.mark_stale(),
+                Err(error) => report(cx, format!("Could not unlink the job: {error}")),
+            }
+        }
+        Action::OpenPlan(plan) => {
+            page.open.close();
+            page.open_plan = Some(plan);
+        }
+        Action::Select(type_id) => cx.selection.item = Some(type_id),
+    }
+}
 
-    let id = Id::new(panel.title());
-    let mut level = table::level(ui, id, Level::Summary);
-    let all_columns = columns();
-    let mut hidden = hidden_columns(ui, cx);
-    let (hidden_changed, picked) = column_menu(ui, level, &all_columns, &mut hidden);
-    if let Some(picked) = picked {
-        level = picked;
-        table::set_level(ui, id, picked);
-    }
-    if hidden_changed {
-        ui.data_mut(|data| data.insert_temp(hidden_key(), hidden.clone()));
-        cx.save_hidden_columns(TABLE, &hidden);
-    }
-    let columns = columns_for(level, &all_columns, &hidden);
-    let table_rows: Vec<Row> = shown
+/// The age of the oldest jobs on show, and whether they are out of date.
+fn age(cx: &Shared, page: &JobsPage, now: i64) -> (String, bool) {
+    let oldest = cx
+        .session
+        .characters()
         .iter()
-        .enumerate()
-        .map(|(index, entry)| Row {
-            key: u64::try_from(index).unwrap_or(u64::MAX),
-            depth: 0,
-            cells: cells(entry, &columns),
+        .filter(|character| page.characters.holds(character.id))
+        .filter_map(|character| cx.session.character_data(character.id)?.jobs.as_ref())
+        .map(|jobs| jobs.fetched_at)
+        .min();
+    match oldest {
+        // Two times in seconds since 1970 are never so far apart that this caps.
+        Some(at) => (
+            format!("Updated {}", ago(now, at)),
+            now.saturating_sub(at) > ONE_DAY,
+        ),
+        None => ("Not updated yet".to_owned(), false),
+    }
+}
+
+fn draw(
+    ui: &mut Ui,
+    cx: &mut Shared,
+    page: &mut JobsPage,
+    now: i64,
+    sep: Separators,
+    asked: &mut Vec<Action>,
+) {
+    let style = cx.style;
+    let (age, age_stale) = age(cx, page, now);
+    let updating = characters::refreshing(ui.ctx());
+    let header = Header {
+        title: "Jobs",
+        age: Some(&age),
+        age_stale,
+        age_hover: None,
+        action: Some(if updating { "Updating…" } else { "Update" }),
+    };
+    if frame::page_header(ui, &style, header, |_| {}) && !updating {
+        asked.push(Action::Update);
+    }
+    let (shown, counts) =
+        view::picked(&page.entries, &page.characters, &page.activities, page.view);
+    let (view, open) = (page.view, &mut page.open);
+    let (characters, activities) = (&page.characters, &page.activities);
+    let any = !page.entries.is_empty();
+    let names: Vec<(u64, String)> = cx
+        .session
+        .characters()
+        .iter()
+        .map(|character| (character.id, character.name.clone()))
+        .collect();
+    let mut picked = Vec::new();
+    let mut new_view = None;
+    table_card(
+        ui,
+        &style,
+        |ui| {
+            if any {
+                picked = filters(ui, &style, &names, characters, activities, &page.entries);
+            }
+        },
+        |ui| {
+            if any {
+                let items: Vec<(&str, usize)> = View::ALL
+                    .into_iter()
+                    .zip(counts)
+                    .map(|(view, count)| (view.label(), count))
+                    .collect();
+                let at = View::ALL.iter().position(|shown| *shown == view);
+                let clicked = controls::segments(ui, &style, &items, at.unwrap_or(0));
+                new_view = clicked.and_then(|index| View::ALL.get(index).copied());
+            }
+        },
+        |ui| {
+            if !any {
+                nothing(ui, &style, cx, asked);
+            } else if shown.is_empty() {
+                notes::empty(ui, &style, view.empty(), None);
+            } else {
+                table(ui, cx, &shown, view, now, sep, open, asked);
+            }
+        },
+    );
+    asked.append(&mut picked);
+    asked.extend(new_view.map(Action::View));
+}
+
+/// The card's one sentence when no character has a job, and what fills it.
+fn nothing(ui: &mut Ui, style: &Style, cx: &Shared, asked: &mut Vec<Action>) {
+    if !cx.session.loaded() {
+        notes::empty(ui, style, "Loading character data.", None);
+        return;
+    }
+    let characters = cx.session.characters();
+    if characters.is_empty() {
+        if notes::empty(ui, style, "No characters yet.", Some("Add character")) {
+            asked.push(Action::AddCharacter);
+        }
+        return;
+    }
+    let read = characters.iter().any(|character| {
+        cx.session
+            .character_data(character.id)
+            .is_some_and(|data| data.jobs.is_some())
+    });
+    if read {
+        notes::empty(ui, style, "No jobs.", None);
+    } else if notes::empty(ui, style, "No jobs yet.", Some("Update")) {
+        asked.push(Action::Update);
+    }
+}
+
+/// The two filter chips of the card header.
+fn filters(
+    ui: &mut Ui,
+    style: &Style,
+    names: &[(u64, String)],
+    characters: &Pick,
+    activities: &Pick,
+    entries: &[Entry],
+) -> Vec<Action> {
+    let mut asked = Vec::new();
+    let names: Vec<FilterEntry<'_>> = names
+        .iter()
+        .map(|(id, name)| FilterEntry {
+            id: *id,
+            name,
+            value: None,
         })
         .collect();
+    if let Some(pick) = character_filter::compact_filter(
+        ui,
+        style,
+        CHARACTER_WORDS,
+        CHARACTERS_SETTING,
+        characters,
+        &names,
+    ) {
+        asked.push(Action::Characters(pick));
+    }
+    let kinds = view::activities(entries);
+    let kinds: Vec<FilterEntry<'_>> = kinds
+        .iter()
+        .map(|(id, name)| FilterEntry {
+            id: u64::from(*id),
+            name,
+            value: None,
+        })
+        .collect();
+    if let Some(pick) = character_filter::compact_filter(
+        ui,
+        style,
+        ACTIVITY_WORDS,
+        ACTIVITIES_SETTING,
+        activities,
+        &kinds,
+    ) {
+        asked.push(Action::Activities(pick));
+    }
+    asked
+}
+
+/// The table's name for its kept sort: the finished jobs have other columns, so a sort of their own.
+fn table_id(view: View) -> Id {
+    match view {
+        View::Active | View::Ready => Id::new("Jobs"),
+        View::Finished => Id::new("Jobs finished"),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one table: its rows, view, clock, number style, open list and what was asked"
+)]
+fn table(
+    ui: &mut Ui,
+    cx: &mut Shared,
+    shown: &[&Entry],
+    view: View,
+    now: i64,
+    sep: Separators,
+    open: &mut Open,
+    asked: &mut Vec<Action>,
+) {
     let style = cx.style;
     let density = cx.density;
+    let table_rows: Vec<Row> = view::rows(shown, view, now, sep);
+    let by_key: BTreeMap<u64, &Entry> = shown
+        .iter()
+        .map(|entry| (entry.job_id.cast_unsigned(), *entry))
+        .collect();
+    let texts: BTreeMap<u64, &Row> = table_rows.iter().map(|row| (row.key, row)).collect();
+    let room = ui.available_width();
+    // The table keeps the card's side padding outside its cells.
+    let columns = view::columns(view, room - space::L);
+    let at: BTreeMap<&str, usize> = columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| (column.id, index))
+        .collect();
+    let (sorted, direction) = view::start_sort(view);
+    let start = at.get(sorted).map(|index| (*index, direction));
+    let table_height = (ui.available_height() - (height::CARD_FOOTER + 1.0)).max(0.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(room, table_height), Sense::hover());
     let mut draw = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
-        if column != "plan" && column != "character" {
-            return false;
-        }
-        let Some(entry) = usize::try_from(key).ok().and_then(|key| shown.get(key)) else {
+        let Some(entry) = by_key.get(&key).copied() else {
             return false;
         };
+        let words = texts
+            .get(&key)
+            .and_then(|row| row.cells.get(*at.get(column)?))
+            .map_or("", |cell| cell.text.as_str());
+        let cell = ui.max_rect();
         match column {
-            "character" => short_names::label(ui, cx, entry.character.as_str()),
-            _ => draw_plan(ui, entry, cx),
-        }
-    };
-    let response = Table::new(id, &columns)
-        .level(level)
-        .icons("product", &|key| {
-            usize::try_from(key)
-                .ok()
-                .and_then(|index| shown.get(index))
-                .map(|entry| entry.type_id)
-        })
-        .show_with(ui, &style, density, &table_rows, None, &mut draw);
-    if let Some(key) = response.clicked {
-        let picked = usize::try_from(key)
-            .ok()
-            .and_then(|key| shown.get(key))
-            .map(|entry| entry.type_id);
-        if let Some(type_id) = picked {
-            cx.selection.item = Some(type_id);
-        }
-    }
-}
-
-/// The columns the table can have. Every one of them can be hidden from the Columns menu.
-fn columns() -> Vec<Column> {
-    vec![
-        column("product", "Product", ColumnKind::Text, 220.0),
-        column("activity", "Activity", ColumnKind::Text, 150.0),
-        column("plan", "Plan", ColumnKind::Text, 150.0),
-        column("runs", "Runs", ColumnKind::Number, 70.0),
-        column("character", "Character", ColumnKind::Text, 120.0),
-        column("location", "Location", ColumnKind::Text, 180.0),
-        column("ends", "Ends", ColumnKind::Number, 140.0),
-    ]
-}
-
-/// The columns to draw at `level`, after `hidden` is removed: the five Summary columns in their
-/// order, else the full set in `all`'s order.
-fn columns_for(level: Level, all: &[Column], hidden: &[String]) -> Vec<Column> {
-    let shown = |column: &&Column| !hidden.iter().any(|id| id == column.id);
-    match level {
-        Level::Summary => SUMMARY
-            .iter()
-            .filter_map(|id| all.iter().find(|column| column.id == *id))
-            .filter(shown)
-            .cloned()
-            .collect(),
-        Level::Standard | Level::Technical => all.iter().filter(shown).cloned().collect(),
-    }
-}
-
-/// The cells of one job in `columns` order: a lookup by column id.
-fn cells(entry: &Entry, columns: &[Column]) -> Vec<Cell> {
-    let plan = match &entry.plan {
-        PlanCell::Assigned { name, .. } => name.clone(),
-        PlanCell::None | PlanCell::Suggest(_) => String::new(),
-    };
-    columns
-        .iter()
-        .filter_map(|column| match column.id {
-            "product" => Some(Cell::text(&entry.product)),
-            "activity" => Some(Cell::text(&entry.activity)),
-            "plan" => Some(Cell::text(plan.clone())),
-            "runs" => Some(Cell::int(
-                i128::from(entry.runs),
-                grouped(u64::from(entry.runs)),
-            )),
-            "character" => Some(Cell::text(&entry.character)),
-            "location" => Some(Cell::text(&entry.location)),
-            "ends" => Some(Cell::int(
-                i128::from(entry.end),
-                status_and_ends(entry).as_str(),
-            )),
-            _ => None,
-        })
-        .collect()
-}
-
-/// The Ends cell of a job: its status and end date once it is over, else when it ends.
-fn status_and_ends(entry: &Entry) -> String {
-    if entry.finished {
-        format!("{} {}", status_text(entry.status), entry.ends)
-    } else {
-        entry.ends.clone()
-    }
-}
-
-/// Draws the Plan cell of one row. Returns whether it drew the cell.
-fn draw_plan(ui: &mut Ui, entry: &Entry, cx: &mut Shared) -> bool {
-    match &entry.plan {
-        PlanCell::None => false,
-        PlanCell::Assigned { name, .. } => {
-            ui.label(name.as_str());
-            if ui
-                .add(Button::new("×").small())
-                .on_hover_text("Take the job off its plan")
-                .clicked()
-            {
-                unassign(entry.job_id, cx);
+            "item" => {
+                crate::table::cell_icon(ui, cell.height(), entry.type_id);
+                cut_cell(ui, words, style.text);
             }
-            true
-        }
-        PlanCell::Suggest(plans) if plans.is_empty() => {
-            ui.label(RichText::new("no plan builds this").color(cx.style.mute));
-            true
-        }
-        PlanCell::Suggest(plans) => {
-            let mut picked = None;
-            ComboBox::from_id_salt(("jobs plan", entry.job_id))
-                .selected_text("Assign…")
-                .show_ui(ui, |ui| {
-                    for (plan_id, name) in plans {
-                        if ui.selectable_label(false, name.as_str()).clicked() {
-                            picked = Some(*plan_id);
-                        }
-                    }
-                });
-            if let Some(plan_id) = picked {
-                assign(entry.job_id, plan_id, cx);
+            "plan" => {
+                plan_cell(ui, &style, entry, words, open, asked);
+                return true;
             }
-            true
-        }
-    }
-}
-
-/// Assigns a job to a plan, then asks for the claims to be worked out again.
-fn assign(job_id: i64, plan_id: i64, cx: &mut Shared) {
-    let now = (cx.clock)();
-    match cx.store.assign_job(job_id, plan_id, now) {
-        Ok(()) => cx.claims.mark_stale(),
-        Err(error) => report(cx, format!("Could not assign the job: {error}")),
-    }
-}
-
-/// Takes a job off its plan, then asks for the claims to be worked out again.
-fn unassign(job_id: i64, cx: &mut Shared) {
-    match cx.store.unassign_job(job_id) {
-        Ok(()) => cx.claims.mark_stale(),
-        Err(error) => report(cx, format!("Could not take the job off its plan: {error}")),
-    }
-}
-
-/// Whether the finished jobs are shown: the saved setting on the first frame, then the frame memory.
-fn chip(ui: &Ui, cx: &mut Shared) -> bool {
-    if let Some(shown) = ui.data(|data| data.get_temp::<bool>(chip_key())) {
-        return shown;
-    }
-    let shown = match cx.store.setting(CHIPS) {
-        Ok(text) => text.as_deref() == Some("finished"),
-        Err(error) => {
-            report(cx, format!("Could not read the settings: {error}"));
-            false
-        }
-    };
-    ui.data_mut(|data| data.insert_temp(chip_key(), shown));
-    shown
-}
-
-fn chip_key() -> Id {
-    Id::new("jobs chip")
-}
-
-/// The hidden columns of this session: the saved setting on the first frame, then the frame memory.
-fn hidden_columns(ui: &Ui, cx: &mut Shared) -> Vec<String> {
-    if let Some(hidden) = ui.data(|data| data.get_temp::<Vec<String>>(hidden_key())) {
-        return hidden;
-    }
-    let hidden = match cx.store.setting(&format!("columns.{TABLE}")) {
-        Ok(Some(text)) => hidden_from_text(&text),
-        Ok(None) => Vec::new(),
-        Err(error) => {
-            report(cx, format!("Could not read the settings: {error}"));
-            Vec::new()
-        }
-    };
-    ui.data_mut(|data| data.insert_temp(hidden_key(), hidden.clone()));
-    hidden
-}
-
-fn hidden_key() -> Id {
-    Id::new("jobs hidden columns")
-}
-
-/// The Columns menu: the levels, then a tick per column. Returns whether a tick changed and the
-/// level picked.
-fn column_menu(
-    ui: &mut Ui,
-    level: Level,
-    all: &[Column],
-    hidden: &mut Vec<String>,
-) -> (bool, Option<Level>) {
-    let mut changed = false;
-    let mut picked = None;
-    ui.menu_button("Columns", |ui| {
-        picked = table::level_choices(ui, level);
-        for column in all {
-            let mut shown = !hidden.iter().any(|id| id == column.id);
-            if ui.checkbox(&mut shown, column.label.as_str()).changed() {
-                changed = true;
-                if shown {
-                    hidden.retain(|id| id != column.id);
-                } else {
-                    hidden.push(column.id.to_owned());
+            "character" => {
+                let short =
+                    short_names::current(ui.ctx(), cx, entry.character_id, &entry.character);
+                let (response, cut) = cut_cell(ui, &short, style.text);
+                if cut || short != entry.character {
+                    response.on_hover_text(&entry.character);
                 }
+                return true;
+            }
+            "location" => {
+                let (response, cut) = cut_cell(ui, words, style.text);
+                if cut || entry.location != entry.location_full {
+                    response.on_hover_text(&entry.location_full);
+                }
+                return true;
+            }
+            "ends" => plain(ui, words, view::ends_color(&style, entry)),
+            _ => plain(ui, words, style.text),
+        }
+        ui.interact(cell, Id::new(("jobs cell", key, column)), Sense::hover())
+            .on_hover_ui(|ui| view::receipt(ui, &style, entry, now, sep));
+        true
+    };
+    let clicked = ui
+        .scope_builder(
+            UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                Table::new(table_id(view), &columns)
+                    .in_card()
+                    .start(BTreeSet::new(), start)
+                    .show_with(ui, &style, density, &table_rows, None, &mut draw)
+                    .clicked
+            },
+        )
+        .inner;
+    if let Some(entry) = clicked.and_then(|key| by_key.get(&key)) {
+        asked.push(Action::Select(entry.type_id));
+    }
+    let numbers = view::footer(shown, view, now);
+    let pairs: Vec<Pair<'_>> = numbers
+        .iter()
+        .map(|(label, value)| Pair {
+            label,
+            value,
+            tone: if *label == "Ready" && value != "0" {
+                ValueTone::Good
+            } else {
+                ValueTone::Plain
+            },
+        })
+        .collect();
+    frame::footer(ui, &style, &pairs, None);
+}
+
+fn plain(ui: &mut Ui, words: &str, color: Color32) {
+    ui.add(Label::new(RichText::new(words).font(text::BODY.font()).color(color)).selectable(false));
+}
+
+/// The Plan cell: the plan the job is linked to, or None, with the list that changes it.
+fn plan_cell(
+    ui: &mut Ui,
+    style: &Style,
+    entry: &Entry,
+    words: &str,
+    open: &mut Open,
+    asked: &mut Vec<Action>,
+) {
+    let cell: Rect = ui.max_rect();
+    let linked = match &entry.plan {
+        PlanCell::Linked { plan_id, .. } => Some(*plan_id),
+        PlanCell::None | PlanCell::Open(_) => None,
+    };
+    let color = if linked.is_some() {
+        style.text
+    } else {
+        style.mute
+    };
+    let (_, cut) = cut_cell(ui, words, color);
+    let id = Id::new(("jobs plan", entry.job_id));
+    let choices = match &entry.plan {
+        PlanCell::None => {
+            if PRODUCTION.contains(&entry.activity_id)
+                && !entry.finished
+                && entry.status != JobStatus::Paused
+            {
+                ui.interact(cell, id, Sense::hover())
+                    .on_hover_text("No plan builds this item.");
+            }
+            return;
+        }
+        PlanCell::Open(choices) | PlanCell::Linked { choices, .. } => choices,
+    };
+    let which = Which::Job(entry.job_id);
+    let anchor = ui.interact(cell, id, Sense::click());
+    anchor.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("Plan of {}: {words}", entry.product),
+        )
+    });
+    if anchor.clicked() {
+        open.toggle(which);
+    }
+    let anchor = if cut && !open.is(which) {
+        anchor.on_hover_text(words)
+    } else {
+        anchor
+    };
+    popover::popover(ui, style, open, which, &anchor, width::POPOVER, |ui| {
+        if popover::option_row(ui, style, "None", "", linked.is_none()).clicked() {
+            asked.push(Action::Unlink(entry.job_id));
+        }
+        popover::separator(ui, style);
+        for choice in choices {
+            let picked = linked == Some(choice.plan_id);
+            let row = popover::option_row(ui, style, &choice.name, choice.stage.label(), picked);
+            if row.clicked() {
+                asked.push(Action::Link {
+                    job: entry.job_id,
+                    plan: choice.plan_id,
+                });
+            }
+        }
+        if let Some(plan) = linked {
+            popover::separator(ui, style);
+            if popover::option_row(ui, style, "Open plan", "", false).clicked() {
+                asked.push(Action::OpenPlan(plan));
             }
         }
     });
-    (changed, picked)
-}
-
-fn column(id: &'static str, label: &str, kind: ColumnKind, width: f32) -> Column {
-    Column {
-        id,
-        label: label.to_owned(),
-        kind,
-        width,
-    }
 }
