@@ -1,0 +1,93 @@
+name: Mutation run
+
+# Changes the code in small ways and checks that a test fails. A change no test notices is listed
+# as missed. It only reports: a missed change does not fail the run.
+on:
+  push:
+    branches:
+      - 'mutants/**'
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: 1.100.1
+  # Only code changed since this commit, the end of the last full run.
+  SINCE: 41addf1
+
+jobs:
+  mutants:
+    name: ${{ matrix.crate }} ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      # Leaves machines free for the checks of pull requests.
+      max-parallel: 12
+      matrix:
+        include:
+          - { crate: core, part: 0/4 }
+          - { crate: core, part: 1/4 }
+          - { crate: core, part: 2/4 }
+          - { crate: core, part: 3/4 }
+          - { crate: store, part: 0/4 }
+          - { crate: store, part: 1/4 }
+          - { crate: store, part: 2/4 }
+          - { crate: store, part: 3/4 }
+          - { crate: esi, part: 0/4 }
+          - { crate: esi, part: 1/4 }
+          - { crate: esi, part: 2/4 }
+          - { crate: esi, part: 3/4 }
+          - { crate: market, part: 0/1 }
+          - { crate: sde, part: 0/1 }
+          - { crate: jeve, part: 0/1 }
+          - { crate: update, part: 0/2 }
+          - { crate: update, part: 1/2 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - run: rustup toolchain install 1.100.1 --profile minimal
+
+      - name: Install cargo-mutants
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          name=cargo-mutants-x86_64-unknown-linux-gnu.tar.gz
+          curl -fL -o "$name" "https://github.com/sourcefrog/cargo-mutants/releases/download/v27.1.0/$name"
+          sha256sum -c - <<'SUMS'
+          dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e  cargo-mutants-x86_64-unknown-linux-gnu.tar.gz
+          SUMS
+          mkdir tool && tar -xzf "$name" -C tool
+          echo "$RUNNER_TEMP/tool" >> "$GITHUB_PATH"
+
+      - name: Try the changes
+        env:
+          CRATE: mop-${{ matrix.crate }}
+          PART: ${{ matrix.part }}
+        run: |
+          set -uo pipefail
+          git diff "$SINCE"..HEAD -- crates > "$RUNNER_TEMP/since.diff" || exit 1
+          cargo mutants --in-diff "$RUNNER_TEMP/since.diff" --package "$CRATE" --shard "$PART" \
+            --test-workspace=false --jobs 1 --minimum-test-timeout 60 --output "$RUNNER_TEMP/out"
+          code=$?
+          {
+            echo "### $CRATE, part $PART"
+            for list in missed timeout; do
+              echo "$list: $(wc -l < "$RUNNER_TEMP/out/mutants.out/$list.txt")"
+              echo '```'; cat "$RUNNER_TEMP/out/mutants.out/$list.txt"; echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          # 2: some were missed. 3: some ran too long. Anything else means the run itself broke.
+          case $code in 0|2|3) exit 0 ;; *) exit "$code" ;; esac
+
+      - name: Keep the lists
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutants-${{ matrix.crate }}-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/out/mutants.out/*.txt
+            ${{ runner.temp }}/out/mutants.out/outcomes.json
