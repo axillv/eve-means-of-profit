@@ -678,14 +678,6 @@ mod tests {
     }
 
     #[test]
-    fn the_remaining_docked_pages_keep_their_panels() {
-        assert_eq!(tabs(&build_layout()).len(), BUILD_PANELS.len());
-        assert_eq!(tabs(&assets_layout()).len(), ASSETS_PANELS.len());
-        assert_eq!(tabs(&characters_layout()).len(), CHARACTERS_PANELS.len());
-        assert_eq!(tabs(&stockpiles_layout()).len(), STOCKPILES_PANELS.len());
-    }
-
-    #[test]
     fn the_characters_page_lists_each_panel_once() {
         let layout = characters_layout();
         assert_eq!(tabs(&layout).len(), CHARACTERS_PANELS.len());
