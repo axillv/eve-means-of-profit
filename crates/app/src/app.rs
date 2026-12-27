@@ -69,7 +69,7 @@ use claims::ClaimsState;
 use first_run::{Reply, Startup};
 use jobs::{JobsPage, JobsPanel};
 use net_worth::NetWorthPage;
-use orders::{OrdersPage, OrdersPanel};
+use orders::OrdersPage;
 use rail::Page;
 use selection::Selection;
 use session::{EveAccess, Loaded, Session};
@@ -284,7 +284,6 @@ fn save_panels(cx: &mut Shared, page: &str, text: Option<String>) {
 /// The page docks, each shaped by its saved panel list.
 struct Docks {
     build: DockState<BuildPanel>,
-    orders: DockState<OrdersPanel>,
     jobs: DockState<JobsPanel>,
 }
 
@@ -297,13 +296,6 @@ fn saved_docks(store: &Store) -> Result<Docks, mop_store::StoreError> {
             dock::build_layout(),
             &dock::BUILD_PANELS,
             BuildPanel::title,
-        )?,
-        orders: dock::with_saved(
-            store,
-            "orders",
-            dock::orders_layout(),
-            &[OrdersPanel::Orders],
-            OrdersPanel::title,
         )?,
         jobs: dock::with_saved(
             store,
@@ -1223,7 +1215,6 @@ pub struct App {
     net_worth_seen: BTreeMap<u64, u64>,
     net_worth_started: bool,
     orders_page: OrdersPage,
-    orders_dock: DockState<OrdersPanel>,
     wallet_page: wallet::page::WalletPage,
     jobs_page: JobsPage,
     jobs_dock: DockState<JobsPanel>,
@@ -1394,8 +1385,7 @@ impl App {
             net_worth_page: NetWorthPage::default(),
             net_worth_seen: BTreeMap::new(),
             net_worth_started: false,
-            orders_page: OrdersPage,
-            orders_dock: docks.orders,
+            orders_page: OrdersPage::default(),
             wallet_page: wallet::page::WalletPage::default(),
             jobs_page: JobsPage,
             jobs_dock: docks.jobs,
@@ -1763,13 +1753,9 @@ impl App {
             Page::NetWorth => {
                 net_worth::page::show(ui, &mut self.shared, &mut self.net_worth_page);
             }
-            Page::Orders => dock::show_locked(
-                ui,
-                &style,
-                &mut self.orders_dock,
-                OrdersPanel::title,
-                |ui, panel| orders::show(&mut self.orders_page, panel, ui, &mut self.shared),
-            ),
+            Page::Orders => {
+                orders::page::show(ui, &mut self.shared, &mut self.orders_page);
+            }
             Page::Wallet => {
                 wallet::page::show(ui, &mut self.shared, &mut self.wallet_page);
             }
@@ -1891,6 +1877,7 @@ impl App {
         characters::tick(&mut self.shared, &self.ctx);
         markets::history_import::tick(&mut self.shared, &self.ctx);
         markets::hub_update::tick(&mut self.shared, &self.ctx);
+        orders::page::tick(&mut self.shared, &self.ctx, &mut self.orders_page);
         // The keep-refreshing setting's own tick: one quiet refresh each time its gap runs out.
         self.refresh_when_due();
         self.refresh_industry_when_due();

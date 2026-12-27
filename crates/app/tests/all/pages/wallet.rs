@@ -798,17 +798,17 @@ fn choose_period(harness: &mut Harness<'_, App>, label: &str) {
     assert!(shown(harness, &format!("Period {label}")));
 }
 
-fn count(harness: &Harness<'_, App>, label: &str) -> usize {
+pub(super) fn count(harness: &Harness<'_, App>, label: &str) -> usize {
     harness.query_all_by_label(label).count()
 }
 
-fn assert_all_shown(harness: &Harness<'_, App>, texts: &[&str]) {
+pub(super) fn assert_all_shown(harness: &Harness<'_, App>, texts: &[&str]) {
     for text in texts {
         assert!(shown(harness, text), "{text:?} is shown");
     }
 }
 
-fn assert_footer(harness: &Harness<'_, App>, pairs: &[(&str, &str)]) {
+pub(super) fn assert_footer(harness: &Harness<'_, App>, pairs: &[(&str, &str)]) {
     for (label, value) in pairs {
         assert!(shown(harness, label), "the footer label {label:?} shows");
         assert_eq!(

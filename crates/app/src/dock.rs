@@ -16,7 +16,6 @@ use crate::build::BuildPanel;
 use crate::characters::CharactersPanel;
 use crate::jobs::JobsPanel;
 use crate::kit::{self, ButtonKind, SheetHeader, add_small_button};
-use crate::orders::OrdersPanel;
 use crate::table::{copy_request, has_table, resort_request, rows_moved};
 use crate::theme::Style;
 
@@ -27,7 +26,6 @@ pub const BUILD_PANELS: [BuildPanel; 4] = [
     BuildPanel::Steps,
     BuildPanel::BuyList,
 ];
-
 
 /// The Characters panels the Panels menu lists.
 pub const CHARACTERS_PANELS: [CharactersPanel; 2] =
@@ -42,11 +40,6 @@ pub fn build_layout() -> DockState<BuildPanel> {
     let [_plan, lower] = surface.split_below(plan, 0.35, vec![BuildPanel::Steps]);
     surface.split_right(lower, 0.5, vec![BuildPanel::BuyList]);
     dock
-}
-
-/// The Orders page: one panel.
-pub fn orders_layout() -> DockState<OrdersPanel> {
-    DockState::new(vec![OrdersPanel::Orders])
 }
 
 /// The Industry jobs page: one panel.
@@ -425,12 +418,12 @@ mod tests {
         assert_eq!(open.len(), 3, "three tabs are left");
         assert!(!open.contains(&BuildPanel::BuyList), "Buy list is gone");
 
-        let mut orders = DockState::new(vec![OrdersPanel::Orders]);
+        let mut jobs = jobs_layout();
         assert!(
-            !toggle(&mut orders, OrdersPanel::Orders),
+            !toggle(&mut jobs, JobsPanel::IndustryJobs),
             "the last tab stays"
         );
-        assert_eq!(tabs(&orders), [OrdersPanel::Orders]);
+        assert_eq!(tabs(&jobs), [JobsPanel::IndustryJobs]);
     }
 
     #[test]
