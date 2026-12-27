@@ -6,19 +6,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
-use egui::{ComboBox, Context, Id, RichText, Ui};
+use egui::{Area, Button, Context, Id, Key, Label, Order, Rect, RichText, Ui, pos2, vec2};
 use mop_core::format::group_thousands;
 use mop_jeve::{ReadOptions, WalletLine, WalletTrade, list_profiles, read_profile, read_wallet};
 use mop_store::Store;
 use mop_store::wallet::{JournalRow, TransactionRow};
 
-use super::{Inner, JeveWallet, Msg, queue, send, short_names};
+use super::{Inner, JeveWallet, Msg, queue, send};
 use crate::Shared;
 use crate::build::prices::age_text;
+use crate::images::{self, Picture};
+use crate::kit;
+use crate::kit::cards::table_card;
+use crate::kit::controls::{self, ChipState};
+use crate::kit::fmt::MISSING;
+use crate::kit::notes;
 use crate::session::{JEVE_PROFILE, Source, lock_eve};
 use crate::status::Notice;
 use crate::table::Table;
 use crate::table::model::{Cell, Column, ColumnKind, Row};
+use crate::theme::{Style, space, text, width};
 
 /// The setting that keeps the profile the player picked.
 const SETTING: &str = "jeve.profile";
@@ -83,6 +90,8 @@ pub(super) struct State {
     listing: Option<Listing>,
     /// Set while the wallet import runs on the worker.
     importing: Arc<AtomicBool>,
+    /// The open profile list and the rectangles that close it.
+    popover: Option<ProfilePopover>,
     /// The jEve file whose wallet history was imported last, read once from the settings.
     pub(super) wallet_imported: Option<ImportedFile>,
     /// Whether the saved imported file was read.
@@ -91,6 +100,13 @@ pub(super) struct State {
     wallet_frame: Option<u64>,
     /// How many jEve wallet imports finished this run.
     pub(super) wallet_imports: u64,
+}
+
+/// The open Profile list: what it hangs from and what it covered last frame.
+#[derive(Debug)]
+struct ProfilePopover {
+    anchor: Rect,
+    popup: Rect,
 }
 
 impl State {
@@ -445,90 +461,192 @@ fn transaction_row(trade: &WalletTrade) -> TransactionRow {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one card: its header, profile list and table in one frame"
+)]
 pub(super) fn show(ui: &mut Ui, cx: &mut Shared, inner: &mut Inner, ctx: &Context) {
     if !inner.jeve.asked {
         inner.jeve.asked = true;
         let choice = saved_choice(cx);
         start(inner, cx, ctx, choice, Read::UnlessDefault);
     }
-    let Some(listing) = inner.jeve.listing.clone() else {
-        return;
+    let listing = inner.jeve.listing.clone();
+    let style = cx.style;
+    let has_file = cx.session.jeve().is_some();
+    // A profile that cannot be read must not hide the way to pick another one.
+    let has_profiles = listing
+        .as_ref()
+        .is_some_and(|listing| !listing.names.is_empty());
+    if !has_profiles {
+        inner.jeve.popover = None;
+    }
+    let mut chip_click = None;
+    let mut again = false;
+    let mut import = false;
+    ui.push_id("jeve card", |ui| {
+        table_card(
+            ui,
+            &style,
+            |ui| {
+                ui.label(
+                    RichText::new(super::CharactersPanel::JeveData.title())
+                        .font(text::TITLE.font())
+                        .color(style.text),
+                );
+                if has_profiles
+                    && let Some(listing) = &listing
+                    && let Some(file) = &listing.file
+                {
+                    let state = if inner.jeve.popover.is_some() {
+                        ChipState::Open
+                    } else {
+                        ChipState::Plain
+                    };
+                    let name = listing.chosen.as_deref().unwrap_or("");
+                    let response = controls::compact_chip(ui, &style, "Profile", name, state)
+                        .on_hover_text(file.display().to_string());
+                    if response.clicked() {
+                        chip_click = Some(response.rect);
+                    }
+                }
+            },
+            |ui| {
+                if has_file
+                    && let Some(listing) = &listing
+                    && listing.file.is_some()
+                {
+                    let importing = inner.jeve.importing.load(Ordering::Relaxed);
+                    let label = if importing {
+                        "Importing…"
+                    } else {
+                        "Import wallet history"
+                    };
+                    let response = ui
+                        .scope(|ui| {
+                            if importing {
+                                ui.disable();
+                            }
+                            kit::add_small_button(ui, &style, label, kit::ButtonKind::Plain)
+                        })
+                        .inner;
+                    if response.clicked() {
+                        import = true;
+                    }
+                }
+                if kit::add_small_button(ui, &style, "Read again", kit::ButtonKind::Plain).clicked()
+                {
+                    again = true;
+                }
+            },
+            |ui| {
+                if has_file {
+                    table(ui, cx);
+                } else if let Some(listing) = &listing {
+                    let response = ui.scope_builder(
+                        egui::UiBuilder::new().sense(egui::Sense::hover()),
+                        |ui| {
+                            notes::empty(ui, &style, "No jEve data file.", None);
+                        },
+                    );
+                    if let Some(folder) = &listing.folder {
+                        ui.interact(
+                            response.response.rect,
+                            ui.id().with("jeve no file hover"),
+                            egui::Sense::hover(),
+                        )
+                        .on_hover_text(folder.display().to_string());
+                    }
+                }
+            },
+        );
+    });
+    if let Some(anchor) = chip_click {
+        if inner.jeve.popover.is_some() {
+            inner.jeve.popover = None;
+        } else {
+            inner.jeve.popover = Some(ProfilePopover {
+                anchor,
+                popup: Rect::NOTHING,
+            });
+        }
+    }
+    let picked = if has_profiles {
+        listing
+            .as_ref()
+            .and_then(|listing| profile_popover(ui, &style, &mut inner.jeve, listing))
+    } else {
+        None
     };
-    let (picked, again, import) = controls(ui, cx, &listing, &inner.jeve);
-    let choice = picked.clone().or_else(|| listing.chosen.clone());
     if let Some(name) = picked {
         if let Err(error) = cx.store.set_setting(SETTING, &name) {
             cx.notices.push(Notice::error(format!(
                 "Could not save the settings: {error}"
             )));
         }
-        start(inner, cx, ctx, choice, Read::Always);
+        start(inner, cx, ctx, Some(name), Read::Always);
     } else if again {
         read_again(inner, cx, ctx);
     }
-    if import && let Some(file) = listing.file.clone() {
+    if import
+        && let Some(listing) = listing.as_ref()
+        && let Some(file) = listing.file.clone()
+    {
         start_import(inner, cx, ctx, file, listing.stamp.clone());
     }
-    if cx.session.jeve().is_none() {
-        let text = match &listing.folder {
-            Some(folder) => format!(
-                "No jEve data file found at {}.",
-                crate::shown_path_text(ui, folder)
-            ),
-            None => "No jEve data file found.".to_owned(),
-        };
-        ui.label(RichText::new(text).color(cx.style.mute));
-        return;
-    }
-    table(ui, cx);
 }
 
-/// The file, the profile dropdown, `Read again` and `Import wallet history`. Returns the profile
-/// picked, whether `Read again` was pressed and whether the import was asked for.
-fn controls(
+/// Draws the open profile list under the chip. Returns the profile clicked.
+fn profile_popover(
     ui: &mut Ui,
-    cx: &Shared,
+    style: &Style,
+    state: &mut State,
     listing: &Listing,
-    state: &State,
-) -> (Option<String>, bool, bool) {
-    let mut picked: Option<String> = None;
-    let mut again = false;
-    let mut import = false;
-    ui.horizontal(|ui| {
-        if cx.session.jeve().is_some()
-            && let Some(file) = &listing.file
-        {
-            ui.label(format!("File: {}", crate::shown_path_text(ui, file)));
-        }
-        if listing.names.len() > 1 {
-            let shown = listing.chosen.clone().unwrap_or_default();
-            ComboBox::from_id_salt("jeve-profile")
-                .selected_text(shown.as_str())
-                .show_ui(ui, |ui| {
-                    for name in &listing.names {
-                        if ui.selectable_label(shown == *name, name.as_str()).clicked() {
-                            picked = Some(name.clone());
-                        }
-                    }
-                });
-        }
-        again = ui.button("Read again").clicked();
-        if cx.session.jeve().is_some() && listing.file.is_some() {
-            let importing = state.importing.load(Ordering::Relaxed);
-            let label = if importing {
-                "Importing…"
-            } else {
-                "Import wallet history"
-            };
-            import = ui
-                .add_enabled(!importing, egui::Button::new(label))
-                .clicked();
-        }
+) -> Option<String> {
+    let popover = state.popover.as_ref()?;
+    let anchor = popover.anchor;
+    let popup = popover.popup;
+    let escape = ui.input(|input| input.key_pressed(Key::Escape));
+    let outside = ui.input(|input| {
+        input.pointer.primary_clicked()
+            && input
+                .pointer
+                .interact_pos()
+                .is_some_and(|at| !anchor.contains(at) && !popup.contains(at))
     });
-    (picked, again, import)
+    if escape || outside {
+        state.popover = None;
+        return None;
+    }
+    let mut picked = None;
+    let chosen = listing.chosen.as_deref().unwrap_or("");
+    let shown = Area::new(Id::new("characters jeve profiles"))
+        .order(Order::Foreground)
+        .fixed_pos(pos2(anchor.left(), anchor.bottom() + space::XS))
+        .show(ui.ctx(), |ui| {
+            kit::sheet_body(ui, style, vec2(space::XS, space::XS), |ui| {
+                ui.set_width(width::POPOVER);
+                ui.spacing_mut().item_spacing.y = space::XS;
+                for name in &listing.names {
+                    if ui
+                        .add(Button::selectable(chosen == name.as_str(), name.as_str()))
+                        .clicked()
+                    {
+                        picked = Some(name.clone());
+                    }
+                }
+            });
+        });
+    if let Some(popover) = state.popover.as_mut() {
+        popover.popup = shown.response.rect;
+    }
+    if picked.is_some() {
+        state.popover = None;
+    }
+    picked
 }
 
-fn table(ui: &mut Ui, cx: &mut Shared) {
+fn table(ui: &mut Ui, cx: &Shared) {
     let Some(jeve) = cx.session.jeve() else {
         return;
     };
@@ -536,59 +654,81 @@ fn table(ui: &mut Ui, cx: &mut Shared) {
     let density = cx.density;
     let now = (cx.clock)();
     let columns = [
-        column("character", "Character", 200.0),
-        column("updated", "Assets updated", 140.0),
-        column("used", "Used", 360.0),
+        column("character", "Character", 200.0, ColumnKind::Text),
+        column("assets", "Assets", 120.0, ColumnKind::Number),
+        column("used", "Used", 340.0, ColumnKind::Text),
     ];
+    let lines: Vec<JeveLine> = jeve
+        .characters
+        .iter()
+        .map(|held| {
+            let muted = u64::try_from(held.character_id)
+                .is_ok_and(|id| cx.session.source(id) == Some(Source::Login));
+            let used = if muted {
+                "Logged in"
+            } else if held.login_expired {
+                "Yes, login expired in jEve"
+            } else {
+                "Yes"
+            };
+            JeveLine {
+                character_id: u64::try_from(held.character_id).unwrap_or(0),
+                name: held.name.clone(),
+                used,
+                muted,
+            }
+        })
+        .collect();
     let rows: Vec<Row> = jeve
         .characters
         .iter()
+        .zip(&lines)
         .enumerate()
-        .map(|(position, held)| {
+        .map(|(position, (held, line))| {
             // A floor at 0 is meant here: an assets fetch time after `now` (clock set back) shows as age zero.
             let updated = held
                 .assets_updated
-                .map_or_else(|| "never".to_owned(), |at| age_text(now.saturating_sub(at)));
-            let by_login = u64::try_from(held.character_id)
-                .ok()
-                .and_then(|id| cx.session.source(id))
-                == Some(Source::Login);
-            let mut used = if by_login {
-                "no: logged in to the app".to_owned()
-            } else {
-                "yes".to_owned()
-            };
-            if held.login_expired {
-                used.push_str(" · login expired in jEve");
-            }
+                .map_or_else(|| MISSING.to_owned(), |at| age_text(now.saturating_sub(at)));
             Row {
                 key: u64::try_from(position).unwrap_or(u64::MAX),
                 depth: 0,
                 cells: vec![
-                    Cell::text(held.name.as_str()),
+                    Cell::text(line.name.as_str()),
                     Cell::text(updated),
-                    Cell::text(used),
+                    Cell::text(line.used),
                 ],
             }
         })
         .collect();
-    // The rows end the borrow of the session, so the draw closure can take `&mut Shared`.
-    let names: Vec<String> = jeve
-        .characters
-        .iter()
-        .map(|held| held.name.clone())
-        .collect();
     let left_out = jeve.skipped_corporations;
+    let portrait = super::list::portrait_size(density);
     let mut draw = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
-        if column != "character" {
-            return false;
-        }
-        let Some(name) = usize::try_from(key).ok().and_then(|key| names.get(key)) else {
+        let line = match usize::try_from(key) {
+            Ok(index) => lines.get(index),
+            Err(_) => None,
+        };
+        let Some(line) = line else {
             return false;
         };
-        short_names::label(ui, cx, name.as_str())
+        match column {
+            "character" => {
+                if line.character_id != 0 {
+                    images::show(ui, Picture::Character(line.character_id), portrait);
+                    ui.add_space(space::XS);
+                }
+                ui.add(Label::new(line.name.as_str()).selectable(false));
+                true
+            }
+            "used" => {
+                let color = if line.muted { style.mute } else { style.text };
+                ui.add(Label::new(RichText::new(line.used).color(color)).selectable(false));
+                true
+            }
+            _ => false,
+        }
     };
     Table::new(Id::new(super::CharactersPanel::JeveData.title()), &columns)
+        .in_card()
         .fit_rows(20)
         .show_with(ui, &style, density, &rows, None, &mut draw);
     if left_out > 0 {
@@ -597,15 +737,26 @@ fn table(ui: &mut Ui, cx: &mut Shared) {
         } else {
             "corporations"
         };
-        ui.label(RichText::new(format!("{left_out} {word} left out")).color(style.mute));
+        ui.add_space(space::S);
+        ui.horizontal(|ui| {
+            ui.add_space(space::L);
+            ui.label(RichText::new(format!("{left_out} {word} left out")).color(style.mute));
+        });
     }
 }
 
-fn column(id: &'static str, label: &str, width: f32) -> Column {
+struct JeveLine {
+    character_id: u64,
+    name: String,
+    used: &'static str,
+    muted: bool,
+}
+
+fn column(id: &'static str, label: &str, width: f32, kind: ColumnKind) -> Column {
     Column {
         id,
         label: label.to_owned(),
-        kind: ColumnKind::Text,
+        kind,
         width,
     }
 }

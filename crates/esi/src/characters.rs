@@ -28,6 +28,14 @@ pub struct Character {
     pub login: Login,
 }
 
+impl Character {
+    /// Whether this login holds `scope`. An empty `scopes` means the list is not known, so every
+    /// scope is permitted: the app never starts a login that asks for nothing.
+    pub fn permits(&self, scope: &str) -> bool {
+        self.scopes.is_empty() || self.scopes.contains(scope)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct CharacterFile {
     version: u32,

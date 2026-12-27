@@ -114,6 +114,7 @@ impl From<EsiError> for MarketError {
             | EsiError::NoKeychain
             | EsiError::ListRefused { .. }
             | EsiError::UnknownCharacter(_)
+            | EsiError::NoPermission { .. }
             | EsiError::Random(_)
             | EsiError::Inconsistent { .. }) => Self::Json(other.to_string()),
         }
