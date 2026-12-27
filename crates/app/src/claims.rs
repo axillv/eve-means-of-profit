@@ -14,7 +14,7 @@ use crate::build::state::push_error;
 use crate::status::Notice;
 
 /// The activity ids of manufacturing (1) and the two reaction activities (9 and 11).
-const PRODUCTION: [u32; 3] = [1, 9, 11];
+pub(crate) const PRODUCTION: [u32; 3] = [1, 9, 11];
 
 /// The reservations and running jobs the pages read. Refreshed when its key changes or it is marked stale.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,12 +288,11 @@ pub fn forget_counted_jobs(store: &mut Store, plan: i64) -> mop_store::Result<()
 }
 
 /// The jobs a stockpile's shortfall already takes into account for a plan's `products`: the `running`
-/// ones it counted, and the delivered ones linked to the plan whose units were in a hangar it counts
-/// when that hangar was last read. `counts_hangar` says whether it counts one of a character's places.
+/// ones it counted, and the delivered ones whose units were in a hangar it counts when that hangar was
+/// last read. A delivered job counts whether it is linked to a plan or not, since the player can link
+/// it later. `counts_hangar` says whether the stockpile counts one of a character's places.
 pub fn jobs_already_counted(
     characters: &[&CharacterData],
-    assignments: &BTreeMap<i64, i64>,
-    plan: i64,
     products: &BTreeSet<TypeId>,
     running: &BTreeSet<i64>,
     counts_hangar: &dyn Fn(&CharacterData, &Job) -> bool,
@@ -311,7 +310,6 @@ pub fn jobs_already_counted(
                 .filter(|job| {
                     job.status == JobStatus::Delivered
                         && PRODUCTION.contains(&job.activity_id)
-                        && assignments.get(&job.job_id) == Some(&plan)
                         && job
                             .product_type_id
                             .is_some_and(|product| products.contains(&product))
@@ -650,8 +648,6 @@ mod tests {
         let main = character(MAIN, main_jobs());
         let counted = jobs_already_counted(
             &[&main],
-            &BTreeMap::new(),
-            plan,
             &BTreeSet::from([2454]),
             &BTreeSet::from([503]),
             &|_, _| true,
@@ -673,17 +669,15 @@ mod tests {
     fn a_delivered_job_counts_once_the_hangar_was_read_after_it() {
         let drones = BTreeSet::from([2454]);
         let none = BTreeSet::new();
-        // Job 505 is delivered and linked to plan 7; 503 still runs and the stockpile left it out.
-        let links = BTreeMap::from([(503, 7), (505, 7)]);
+        // Job 505 is delivered, linked to no plan; 503 still runs and the stockpile left it out.
         let mut jobs = main_jobs();
         for job in &mut jobs {
             job.end = 500;
             job.completed = Some(1_000);
         }
         let mut main = character(MAIN, jobs);
-        let counted = |main: &CharacterData, plan| {
-            jobs_already_counted(&[main], &links, plan, &drones, &none, &|_, _| true)
-        };
+        let counted =
+            |main: &CharacterData| jobs_already_counted(&[main], &drones, &none, &|_, _| true);
         let hangar = |at| {
             Some(Fetched {
                 data: mop_esi::character_data::OwnedAssets {
@@ -700,22 +694,24 @@ mod tests {
             })
         };
         main.assets = hangar(999);
-        assert_eq!(counted(&main, 7), BTreeSet::new());
+        assert_eq!(counted(&main), BTreeSet::new());
         main.assets = hangar(1_000);
-        assert_eq!(counted(&main, 7), BTreeSet::from([505]));
+        assert_eq!(counted(&main), BTreeSet::from([505]));
         // The stockpile does not count that hangar, or it was never read.
-        let elsewhere = jobs_already_counted(&[&main], &links, 7, &drones, &none, &|_, _| false);
+        let elsewhere = jobs_already_counted(&[&main], &drones, &none, &|_, _| false);
         assert_eq!(elsewhere, BTreeSet::new());
         // The copy EVE gave was made before the delivery, though it was fetched after it.
         if let Some(assets) = main.assets.as_mut() {
             assets.last_modified = Some(999);
         }
-        assert_eq!(counted(&main, 7), BTreeSet::new());
+        assert_eq!(counted(&main), BTreeSet::new());
         main.assets = None;
-        assert_eq!(counted(&main, 7), BTreeSet::new());
+        assert_eq!(counted(&main), BTreeSet::new());
         main.assets = hangar(1_000);
-        // It is linked to plan 7 alone.
-        assert_eq!(counted(&main, 8), BTreeSet::new());
+        // It made a drone, so a plan for something else is not concerned.
+        let ships = BTreeSet::from([587]);
+        let other = jobs_already_counted(&[&main], &ships, &none, &|_, _| true);
+        assert_eq!(other, BTreeSet::new());
     }
 
     #[test]

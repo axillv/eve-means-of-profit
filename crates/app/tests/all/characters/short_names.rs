@@ -366,7 +366,7 @@ fn every_table_draws_the_short_name_with_the_full_name_on_hover() {
     crate::ui::wait_for_app(&mut harness);
     assert_eq!(hover(&mut harness, "Indy 2"), vec!["Main".to_owned()]);
 
-    rail(&mut harness, "Industry jobs");
+    rail(&mut harness, "Jobs");
     until(&mut harness, "Main's job row", |h| shown(h, "Indy 2"));
     assert_eq!(hover(&mut harness, "Indy 2"), vec!["Main".to_owned()]);
 

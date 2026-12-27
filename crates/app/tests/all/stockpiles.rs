@@ -1030,6 +1030,93 @@ mod tests {
         );
     }
 
+    /// The stockpile wants 9 Rifters. Presses Build what is short, links job 501 to the plan on the
+    /// Jobs page, and goes back to Build. Returns the Tritanium to buy before and after the link:
+    /// a Rifter takes 32,000, so nine take 288,000 and four take 128,000.
+    fn link_after_the_plan(env: &Env, sources: BTreeSet<Source>) -> (String, String) {
+        use eve_means_of_profit::rail::Page;
+        add_stockpile(
+            env,
+            "Amamake builds",
+            None,
+            1,
+            vec![target(RIFTER, 9, None, true)],
+            vec![Filter {
+                characters: Characters::All,
+                place: Place::Everywhere,
+                sources,
+            }],
+            Place::Everywhere,
+        );
+        let mut harness = start(env);
+        loaded(&mut harness);
+        click(&mut harness, "Build what is short");
+        let plan = harness.state().build_plan().expect("a plan on screen");
+        let tritanium = |harness: &Harness<'_, App>| {
+            build_ui::row(harness, Card::Buy, "Tritanium")
+                .get(1)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let before = tritanium(&harness);
+
+        harness.state_mut().show_page(Page::Jobs);
+        harness.run_steps(4);
+        if !shown(&harness, "Plan of Rifter: None") {
+            click(&mut harness, "Finished 1");
+        }
+        click(&mut harness, "Plan of Rifter: None");
+        click(&mut harness, "Amamake builds (short)");
+        assert_eq!(
+            store(env).job_assignments().expect("the links read"),
+            BTreeMap::from([(501, plan)])
+        );
+        harness.state_mut().show_page(Page::Build);
+        harness.run_steps(6);
+        assert_eq!(harness.state().build_plan(), Some(plan));
+        (before, tritanium(&harness))
+    }
+
+    #[test]
+    fn a_running_job_the_stockpile_did_not_count_comes_off_the_plan() {
+        let env = env();
+        let jobs = vec![job(501, RIFTER, 5, JobStatus::Active)];
+        save_main_data(&env, NOW, Vec::new(), Vec::new(), jobs);
+        let assets = BTreeSet::from([Source::Assets]);
+        assert_eq!(
+            link_after_the_plan(&env, assets),
+            ("288,000".to_owned(), "128,000".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_running_job_the_stockpile_counted_is_not_taken_off_again() {
+        let env = env();
+        let jobs = vec![job(501, RIFTER, 5, JobStatus::Active)];
+        save_main_data(&env, NOW, Vec::new(), Vec::new(), jobs);
+        let both = BTreeSet::from([Source::Assets, Source::Jobs]);
+        assert_eq!(
+            link_after_the_plan(&env, both),
+            ("128,000".to_owned(), "128,000".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_delivered_job_already_in_the_hangar_is_not_taken_off_again() {
+        // The job was linked to nothing when the stockpile counted its 5 Rifters in the hangar.
+        let env = env();
+        let mut done = job(501, RIFTER, 5, JobStatus::Delivered);
+        done.end = NOW - 7_200;
+        done.completed = Some(NOW - 3_600);
+        let hangar = vec![asset(1, RIFTER, JITA_4_4, 5)];
+        save_main_data(&env, NOW, hangar, Vec::new(), vec![done]);
+        let assets = BTreeSet::from([Source::Assets]);
+        assert_eq!(
+            link_after_the_plan(&env, assets),
+            ("128,000".to_owned(), "128,000".to_owned())
+        );
+    }
+
     #[test]
     fn what_a_hub_is_short_of_becomes_a_plan_on_build() {
         // The hub sells 14 Rifters a week, wants 7 days of them and lists 5: it is 9 short.

@@ -13,7 +13,6 @@ use mop_store::StoreError;
 
 use crate::Shared;
 use crate::characters::CharactersPanel;
-use crate::jobs::JobsPanel;
 use crate::kit::{self, ButtonKind, SheetHeader, add_small_button};
 use crate::table::{copy_request, has_table, resort_request, rows_moved};
 use crate::theme::Style;
@@ -21,11 +20,6 @@ use crate::theme::Style;
 /// The Characters panels the Panels menu lists.
 pub const CHARACTERS_PANELS: [CharactersPanel; 2] =
     [CharactersPanel::Characters, CharactersPanel::JeveData];
-
-/// The Industry jobs page: one panel.
-pub fn jobs_layout() -> DockState<JobsPanel> {
-    DockState::new(vec![JobsPanel::IndustryJobs])
-}
 
 /// The Characters page: Characters above jEve data.
 pub fn characters_layout() -> DockState<CharactersPanel> {
@@ -435,12 +429,9 @@ mod tests {
         assert_eq!(open.len(), 3, "three tabs are left");
         assert!(!open.contains(&SamplePanel::BuyList), "Buy list is gone");
 
-        let mut jobs = jobs_layout();
-        assert!(
-            !toggle(&mut jobs, JobsPanel::IndustryJobs),
-            "the last tab stays"
-        );
-        assert_eq!(tabs(&jobs), [JobsPanel::IndustryJobs]);
+        let mut one = DockState::new(vec![SamplePanel::Plans]);
+        assert!(!toggle(&mut one, SamplePanel::Plans), "the last tab stays");
+        assert_eq!(tabs(&one), [SamplePanel::Plans]);
     }
 
     #[test]

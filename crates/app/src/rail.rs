@@ -95,7 +95,7 @@ impl Page {
             Self::NetWorth => "Net worth",
             Self::Orders => "Orders",
             Self::Wallet => "Wallet",
-            Self::Jobs => "Industry jobs",
+            Self::Jobs => "Jobs",
             Self::Characters => "Characters",
             Self::Setup => "Settings",
         }
@@ -162,7 +162,7 @@ impl Page {
             Self::NetWorth => regular::CHART_LINE_UP,
             Self::Orders => regular::STOREFRONT,
             Self::Wallet => regular::WALLET,
-            Self::Jobs => regular::FACTORY,
+            Self::Jobs => regular::CLOCK,
             Self::Characters => regular::USERS,
             Self::Setup => regular::GEAR,
         }

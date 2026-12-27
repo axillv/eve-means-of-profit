@@ -5,11 +5,12 @@
 use std::collections::BTreeSet;
 
 use egui::{
-    Area, Color32, CornerRadius, Frame, Id, Key, Order, Pos2, Rect, RichText, ScrollArea, Sense,
-    Shape, Stroke, StrokeKind, TextWrapMode, Ui, WidgetInfo, WidgetText, WidgetType, pos2, vec2,
+    Area, Color32, CornerRadius, Frame, Id, Key, Order, Pos2, Rect, Response, RichText, ScrollArea,
+    Sense, Shape, Stroke, StrokeKind, TextWrapMode, Ui, WidgetInfo, WidgetText, WidgetType, pos2,
+    vec2,
 };
 
-use crate::kit::controls::{ChipState, chip};
+use crate::kit::controls::{ChipState, chip, compact_chip};
 use crate::theme::{Style, height, space, text, width};
 
 /// The label on the chip.
@@ -188,6 +189,38 @@ pub fn tick_filter(
     entries: &[Entry<'_>],
     all_value: Option<&str>,
 ) -> Option<Pick> {
+    filter(ui, style, words, salt, pick, entries, all_value, chip)
+}
+
+/// Draws the same filter with the small chip of a card header.
+pub fn compact_filter(
+    ui: &mut Ui,
+    style: &Style,
+    words: Words,
+    salt: impl std::hash::Hash,
+    pick: &Pick,
+    entries: &[Entry<'_>],
+) -> Option<Pick> {
+    filter(ui, style, words, salt, pick, entries, None, compact_chip)
+}
+
+/// How a chip is drawn: with its label, value and state.
+type DrawChip = fn(&mut Ui, &Style, &str, &str, ChipState) -> Response;
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments of `tick_filter`, and which chip opens it"
+)]
+fn filter(
+    ui: &mut Ui,
+    style: &Style,
+    words: Words,
+    salt: impl std::hash::Hash,
+    pick: &Pick,
+    entries: &[Entry<'_>],
+    all_value: Option<&str>,
+    draw_chip: DrawChip,
+) -> Option<Pick> {
     let frame = ui.ctx().cumulative_frame_nr();
     let id = filter_id(ui, salt);
     let listed: Vec<u64> = entries.iter().map(|entry| entry.id).collect();
@@ -209,7 +242,7 @@ pub fn tick_filter(
     } else {
         ChipState::Plain
     };
-    let anchor = chip(ui, style, words.chip, &value, state);
+    let anchor = draw_chip(ui, style, words.chip, &value, state);
     if anchor.clicked() {
         open = !open;
         ui.data_mut(|data| data.insert_temp(id.with(OPEN), open));

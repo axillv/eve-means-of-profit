@@ -82,7 +82,6 @@ const ALLOWED: &[(&str, usize)] = &[
     ("card_page.rs", 1),
     ("dock.rs", 1),
     ("first_run.rs", 4),
-    ("jobs.rs", 1),
     ("net_worth/today.rs", 1),
     ("rail.rs", 1),
     ("table.rs", 5),

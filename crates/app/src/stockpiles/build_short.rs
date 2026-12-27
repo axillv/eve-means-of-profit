@@ -220,7 +220,6 @@ fn remember_counted(
     running: &BTreeSet<i64>,
     cx: &mut Shared,
 ) -> mop_store::Result<()> {
-    let assignments = cx.store.job_assignments()?;
     let assets = resolve(&cx.session.stock_characters()).assets;
     let sde = cx.sde.as_ref();
     let locate = |place| sde.and_then(|sde| super::locate(sde, &cx.session, place));
@@ -236,14 +235,7 @@ fn remember_counted(
         .iter()
         .filter_map(|character| cx.session.character_data(character.id))
         .collect();
-    let jobs = claims::jobs_already_counted(
-        &characters,
-        &assignments,
-        plan,
-        products,
-        running,
-        &counts_hangar,
-    );
+    let jobs = claims::jobs_already_counted(&characters, products, running, &counts_hangar);
     claims::save_counted_jobs(&mut cx.store, plan, &jobs)
 }
 
