@@ -211,6 +211,13 @@ impl Default for AssetsPage {
     }
 }
 
+impl AssetsPage {
+    /// Reads the names and volumes again: another build of the game data is in.
+    pub fn game_data_changed(&mut self) {
+        self.facts_key = None;
+    }
+}
+
 /// Draws the Assets page: header, setup card, Places and Items.
 pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage) {
     let ctx = ui.ctx().clone();
@@ -348,6 +355,10 @@ fn refresh_facts(ctx: &Context, cx: &mut Shared, page: &mut AssetsPage) {
             Ok(inputs) => {
                 page.store_loaded = true;
                 page.last_store_rev = Some(revision);
+                if page.facts_error.is_some() {
+                    // The store changed since the failed read: try again, else the error stays.
+                    page.facts_key = None;
+                }
                 if page.store_inputs != inputs {
                     page.store_inputs = inputs;
                 }
@@ -2202,5 +2213,79 @@ mod tests {
         harness.run_steps(3);
         assert_eq!(harness.state().page.fact_reads, reads + 1);
         assert_eq!(harness.state().page.spot, Spot::All);
+    }
+
+    #[test]
+    fn a_failed_load_says_so_keeps_the_last_numbers_and_loads_again() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        set_main(&mut cx);
+        let mut harness = harness(cx);
+        let failed = |harness: &Harness<'_, Bench>| harness.query_by_label(LOAD_ERROR).is_some();
+        assert!(!failed(&harness));
+        let stacks = |harness: &Harness<'_, Bench>| {
+            let page = &harness.state().page;
+            page.items.as_ref().map(|items| items.totals.stacks)
+        };
+        let before = stacks(&harness);
+        assert!(before.is_some_and(|stacks| stacks > 0));
+
+        let rename = |from: &str, to: &str| {
+            rusqlite::Connection::open(dir.path().join("user.sqlite"))
+                .expect("the file opens")
+                .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                .expect("the table is renamed");
+        };
+        let touch = |harness: &mut Harness<'_, Bench>, value: &str| {
+            harness
+                .state_mut()
+                .shared
+                .store
+                .set_setting("a.test", value)
+                .expect("the setting saves");
+        };
+        rename("structure_names", "away");
+        touch(&mut harness, "1");
+        harness.run_steps(3);
+        assert!(failed(&harness), "the page says the load failed");
+        assert_eq!(stacks(&harness), before, "the last numbers stay");
+        let notices = harness.state().shared.notices.len();
+        harness.run_steps(5);
+        assert_eq!(
+            harness.state().shared.notices.len(),
+            notices,
+            "one notice, not one a frame"
+        );
+
+        harness.get_by_label("Retry").click();
+        harness.run_steps(3);
+        assert!(failed(&harness), "still failing after Retry");
+
+        rename("away", "structure_names");
+        harness.get_by_label("Retry").click();
+        harness.run_steps(3);
+        assert!(!failed(&harness), "Retry loads the page again");
+        assert_eq!(stacks(&harness), before);
+
+        rename("structure_names", "away");
+        touch(&mut harness, "2");
+        harness.run_steps(3);
+        assert!(failed(&harness));
+        rename("away", "structure_names");
+        touch(&mut harness, "3");
+        harness.run_steps(3);
+        assert!(!failed(&harness), "the next saved change loads it too");
+    }
+
+    #[test]
+    fn new_game_data_is_read_once() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        set_main(&mut cx);
+        let mut harness = harness(cx);
+        let reads = harness.state().page.fact_reads;
+        harness.state_mut().page.game_data_changed();
+        harness.run_steps(5);
+        assert_eq!(harness.state().page.fact_reads, reads + 1);
     }
 }
