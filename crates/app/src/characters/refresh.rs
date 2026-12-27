@@ -28,7 +28,7 @@ pub(super) struct Target {
 /// What one character's refresh gives the page to apply.
 pub(super) struct Outcome {
     pub(super) id: u64,
-    /// The new data, when at least one kind was fetched.
+    /// The new data, when at least one kind was fetched or dropped.
     pub(super) data: Option<CharacterData>,
     /// The structure names after naming, when naming ran and EVE answered.
     pub(super) structures: Option<StructureNames>,
@@ -198,6 +198,17 @@ fn job_status_name(status: JobStatus) -> &'static str {
     }
 }
 
+/// Forgets a kind the login may no longer read, so an old amount is never shown or recorded as
+/// today's. Returns whether there was anything to forget.
+fn drop_kind(data: &mut CharacterData, kind: Kind) -> bool {
+    match kind {
+        Kind::Assets => data.assets.take().is_some(),
+        Kind::Orders => data.orders.take().is_some(),
+        Kind::Jobs => data.jobs.take().is_some(),
+        Kind::Wallet => data.wallet.take().is_some(),
+    }
+}
+
 fn refresh_one(
     eve: &mut dyn EveAccess,
     target: Target,
@@ -210,43 +221,50 @@ fn refresh_one(
     let mut notices = Vec::new();
     let mut tally = Tally::default();
     let mut fetched = false;
+    let mut dropped = false;
     let mut expired = false;
     let mut limited: Option<u64> = None;
     for (kind, result) in results {
-        // Cannot saturate: this adds one per kind, and there are only four kinds per target.
-        tally.asked = tally.asked.saturating_add(1);
         match result {
-            Ok(Refreshed::Fetched) => {
-                fetched = true;
-                if let Some(store) = store.as_mut() {
-                    if let Err(error) = record_fetched(store, &data, kind) {
-                        notices.push(Notice::error(format!(
-                            "Could not record the {} of {name}: {error}",
-                            kind_name(kind)
-                        )));
+            Err(EsiError::NoPermission { .. }) => dropped |= drop_kind(&mut data, kind),
+            result => {
+                // Cannot saturate: this adds one per kind, and there are only four kinds per target.
+                tally.asked = tally.asked.saturating_add(1);
+                match result {
+                    Ok(Refreshed::Fetched) => {
+                        fetched = true;
+                        if let Some(store) = store.as_mut() {
+                            if let Err(error) = record_fetched(store, &data, kind) {
+                                notices.push(Notice::error(format!(
+                                    "Could not record the {} of {name}: {error}",
+                                    kind_name(kind)
+                                )));
+                            }
+                            if kind == Kind::Wallet
+                                && let Err(text) = save_wallet_history(eve, store, id, now)
+                            {
+                                notices.push(Notice::error(format!(
+                                    "Could not save the wallet history of {name}: {text}"
+                                )));
+                            }
+                        }
                     }
-                    if kind == Kind::Wallet
-                        && let Err(text) = save_wallet_history(eve, store, id, now)
-                    {
-                        notices.push(Notice::error(format!(
-                            "Could not save the wallet history of {name}: {text}"
-                        )));
+                    Ok(Refreshed::NotYet { until }) => {
+                        // Cannot saturate: not_yet counts at most the same kinds that asked counts.
+                        tally.not_yet = tally.not_yet.saturating_add(1);
+                        tally.soonest =
+                            Some(tally.soonest.map_or(until, |soonest| soonest.min(until)));
                     }
+                    Err(EsiError::LoginExpired) => expired = true,
+                    Err(EsiError::ErrorLimited { reset_seconds }) => {
+                        limited = limited.or(Some(reset_seconds));
+                    }
+                    Err(error) => notices.push(Notice::error(format!(
+                        "Could not refresh {name} {}: {error}",
+                        kind_name(kind)
+                    ))),
                 }
             }
-            Ok(Refreshed::NotYet { until }) => {
-                // Cannot saturate: not_yet counts at most the same kinds that asked counts.
-                tally.not_yet = tally.not_yet.saturating_add(1);
-                tally.soonest = Some(tally.soonest.map_or(until, |soonest| soonest.min(until)));
-            }
-            Err(EsiError::LoginExpired) => expired = true,
-            Err(EsiError::ErrorLimited { reset_seconds }) => {
-                limited = limited.or(Some(reset_seconds));
-            }
-            Err(error) => notices.push(Notice::error(format!(
-                "Could not refresh {name} {}: {error}",
-                kind_name(kind)
-            ))),
         }
     }
     if let Some(seconds) = limited {
@@ -259,7 +277,8 @@ fn refresh_one(
             "Could not refresh {name}: login expired, log in again."
         )));
     }
-    if fetched && let Err(error) = eve.save_character(&data) {
+    let changed = fetched || dropped;
+    if changed && let Err(error) = eve.save_character(&data) {
         notices.push(Notice::error(format!(
             "Could not save the data of {name}: {error}"
         )));
@@ -275,7 +294,7 @@ fn refresh_one(
     };
     let outcome = Outcome {
         id,
-        data: fetched.then_some(data),
+        data: changed.then_some(data),
         structures: named,
         notices,
         login,
@@ -356,6 +375,7 @@ fn name_structures(
     let mut names = structures.clone();
     let (failed, kept) = match eve.name_structures(&mut names, &ids, now) {
         Ok(report) => (report.failed.len(), Some(names)),
+        Err(EsiError::NoPermission { .. }) => (0, Some(names)),
         Err(_) => (ids.len(), None),
     };
     if failed > 0 {
@@ -1071,5 +1091,240 @@ mod tests {
             .filter(|msg| matches!(msg, Msg::Notice(_)))
             .count();
         assert_eq!(notices, 1);
+    }
+
+    #[test]
+    fn a_kind_without_permission_gives_no_notice_and_counts_in_neither_tally() {
+        fn refused(_data: &mut CharacterData) -> Results {
+            vec![
+                (
+                    Kind::Assets,
+                    Err(EsiError::NoPermission {
+                        permission: "Assets",
+                    }),
+                ),
+                (
+                    Kind::Orders,
+                    Err(EsiError::NoPermission {
+                        permission: "Market orders",
+                    }),
+                ),
+            ]
+        }
+        let (_dir, store) = open_temp();
+        let mut slot = Some(store);
+        let mut eve = FakeEve::new(refused);
+        let (outcome, tally) =
+            refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        assert!(outcome.notices.is_empty());
+        assert_eq!(tally.asked, 0);
+        assert_eq!(tally.not_yet, 0);
+        assert_eq!(tally.soonest, None);
+    }
+
+    #[test]
+    fn two_permitted_kinds_not_due_still_say_nothing_to_refresh_yet() {
+        fn two_permitted(_data: &mut CharacterData) -> Results {
+            vec![
+                (
+                    Kind::Assets,
+                    Err(EsiError::NoPermission {
+                        permission: "Assets",
+                    }),
+                ),
+                (Kind::Orders, Ok(Refreshed::NotYet { until: 1_120 })),
+                (Kind::Jobs, Ok(Refreshed::NotYet { until: 1_180 })),
+                (
+                    Kind::Wallet,
+                    Err(EsiError::NoPermission {
+                        permission: "Wallet",
+                    }),
+                ),
+            ]
+        }
+        let (_dir, store) = open_temp();
+        let mut slot = Some(store);
+        let mut eve = FakeEve::new(two_permitted);
+        let (outcome, tally) =
+            refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        assert!(outcome.notices.is_empty());
+        assert_eq!(tally.asked, 2);
+        assert_eq!(tally.not_yet, 2);
+        assert_eq!(tally.soonest, Some(1_120));
+
+        let dir = TempDir::new().expect("a temp folder");
+        let eve: Mutex<Box<dyn EveAccess>> = Mutex::new(Box::new(FakeEve::new(two_permitted)));
+        let seen = RefCell::new(Vec::new());
+        run(
+            &eve,
+            vec![target()],
+            StructureNames::new(),
+            dir.path(),
+            1_000,
+            &|msg| seen.borrow_mut().push(msg),
+        );
+        let done = seen.borrow().iter().find_map(|msg| {
+            if let Msg::RefreshDone(notice) = msg {
+                Some(notice.clone())
+            } else {
+                None
+            }
+        });
+        let notice = done.expect("the refresh finishes").expect("a notice");
+        assert!(
+            notice
+                .text
+                .starts_with("Nothing to refresh yet: EVE allows it again in ")
+        );
+    }
+
+    #[test]
+    fn no_permitted_kind_at_all_says_nothing_to_refresh() {
+        fn all_refused(_data: &mut CharacterData) -> Results {
+            vec![
+                (
+                    Kind::Assets,
+                    Err(EsiError::NoPermission {
+                        permission: "Assets",
+                    }),
+                ),
+                (
+                    Kind::Orders,
+                    Err(EsiError::NoPermission {
+                        permission: "Market orders",
+                    }),
+                ),
+                (
+                    Kind::Jobs,
+                    Err(EsiError::NoPermission { permission: "Jobs" }),
+                ),
+                (
+                    Kind::Wallet,
+                    Err(EsiError::NoPermission {
+                        permission: "Wallet",
+                    }),
+                ),
+            ]
+        }
+        let dir = TempDir::new().expect("a temp folder");
+        let eve: Mutex<Box<dyn EveAccess>> = Mutex::new(Box::new(FakeEve::new(all_refused)));
+        let seen = RefCell::new(Vec::new());
+        run(
+            &eve,
+            vec![target()],
+            StructureNames::new(),
+            dir.path(),
+            1_000,
+            &|msg| seen.borrow_mut().push(msg),
+        );
+        let done = seen.borrow().iter().find_map(|msg| {
+            if let Msg::RefreshDone(notice) = msg {
+                Some(notice.clone())
+            } else {
+                None
+            }
+        });
+        assert!(matches!(done, Some(None)));
+    }
+
+    /// A target that holds all four kinds, read at 500.
+    fn full_target() -> Target {
+        Target {
+            id: CHARACTER,
+            name: "Main".to_owned(),
+            data: CharacterData {
+                character_id: CHARACTER,
+                assets: Some(held(
+                    OwnedAssets {
+                        assets: CharacterAssets {
+                            character_id: 90_000_001,
+                            updated: Some(500),
+                            assets: Vec::new(),
+                        },
+                        names: BTreeMap::new(),
+                    },
+                    500,
+                )),
+                orders: Some(held(Vec::new(), 500)),
+                jobs: Some(held(Vec::new(), 500)),
+                wallet: Some(held(Money::ZERO, 500)),
+            },
+        }
+    }
+
+    /// Which of assets, orders, jobs and wallet are held.
+    fn kinds_held(data: &CharacterData) -> [bool; 4] {
+        [
+            data.assets.is_some(),
+            data.orders.is_some(),
+            data.jobs.is_some(),
+            data.wallet.is_some(),
+        ]
+    }
+
+    #[test]
+    fn only_the_kind_without_permission_is_forgotten() {
+        fn refuse(kind: Kind) -> Results {
+            vec![(
+                kind,
+                Err(EsiError::NoPermission {
+                    permission: "the kind",
+                }),
+            )]
+        }
+        type Case = (fn(&mut CharacterData) -> Results, [bool; 4]);
+        let cases: [Case; 4] = [
+            (|_| refuse(Kind::Assets), [false, true, true, true]),
+            (|_| refuse(Kind::Orders), [true, false, true, true]),
+            (|_| refuse(Kind::Jobs), [true, true, false, true]),
+            (|_| refuse(Kind::Wallet), [true, true, true, false]),
+        ];
+        for (script, expected) in cases {
+            let mut eve = FakeEve::new(script);
+            let (outcome, _) = refresh_one(
+                &mut eve,
+                full_target(),
+                &StructureNames::new(),
+                1_000,
+                &mut None,
+            );
+            let data = outcome.data.expect("the changed data");
+            assert_eq!(kinds_held(&data), expected);
+        }
+    }
+
+    #[test]
+    fn a_failed_refresh_never_makes_data_disappear() {
+        fn all(error: fn() -> EsiError) -> Results {
+            Kind::ALL
+                .into_iter()
+                .map(|kind| (kind, Err(error())))
+                .collect()
+        }
+        let scripts: [fn(&mut CharacterData) -> Results; 5] = [
+            |_| all(|| EsiError::Network("offline".to_owned())),
+            |_| {
+                all(|| EsiError::Forbidden {
+                    route: "/wallet".to_owned(),
+                })
+            },
+            |_| all(|| EsiError::LoginExpired),
+            |_| all(|| EsiError::Keychain("locked".to_owned())),
+            |_| all(|| EsiError::ErrorLimited { reset_seconds: 30 }),
+        ];
+        for script in scripts {
+            let mut eve = FakeEve::new(script);
+            let (outcome, _) = refresh_one(
+                &mut eve,
+                full_target(),
+                &StructureNames::new(),
+                1_000,
+                &mut None,
+            );
+            assert!(
+                outcome.data.is_none(),
+                "nothing changed, so the page keeps what it holds"
+            );
+        }
     }
 }

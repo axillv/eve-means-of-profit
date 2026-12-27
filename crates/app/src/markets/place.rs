@@ -6,6 +6,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 use egui::{Area, Context, Id, Key, Order, Rect, TextEdit, Ui, WidgetInfo, WidgetType, pos2, vec2};
+use mop_esi::characters::Character;
+use mop_esi::error::EsiError;
+use mop_esi::permissions;
 
 use crate::Shared;
 use crate::kit::controls::{ChipState, chip};
@@ -147,10 +150,9 @@ impl PlaceSearch {
         if query.chars().count() < 3 || query == self.asked {
             return;
         }
-        let Some(character) = cx.session.characters().first() else {
+        let Some(character_id) = searcher(cx.session.characters()) else {
             return;
         };
-        let character_id = character.id;
         self.asked = query.clone();
         self.structures.clear();
         let eve = cx.session.eve();
@@ -249,6 +251,19 @@ pub fn place_chip(
     None
 }
 
+/// The character to search with: the first that may both search structures and read their names,
+/// else the first one, whose refusal then says what is missing.
+fn searcher(characters: &[Character]) -> Option<u64> {
+    characters
+        .iter()
+        .find(|character| {
+            character.permits(permissions::STRUCTURE_SEARCH)
+                && character.permits(permissions::STRUCTURE_NAMES)
+        })
+        .or_else(|| characters.first())
+        .map(|character| character.id)
+}
+
 fn search_structures(
     eve: &Arc<Mutex<Box<dyn EveAccess>>>,
     character_id: u64,
@@ -261,9 +276,40 @@ fn search_structures(
         .map_err(|error| error.to_string())?;
     let mut found = Vec::new();
     for id in ids.into_iter().take(8) {
-        if let Ok(Some(info)) = login.structure_info(character_id, id, now) {
-            found.push((id, info.name));
+        match login.structure_info(character_id, id, now) {
+            Ok(Some(info)) => found.push((id, info.name)),
+            // Without the permission every name is refused, so the player is told once.
+            Err(error @ EsiError::NoPermission { .. }) => return Err(error.to_string()),
+            Ok(None) | Err(_) => {}
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use mop_esi::characters::Login;
+
+    use super::*;
+
+    fn login(id: u64, scopes: &[&str]) -> Character {
+        Character {
+            id,
+            name: format!("Character {id}"),
+            scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+            added_at: 0,
+            login: Login::Ok,
+        }
+    }
+
+    #[test]
+    fn the_search_uses_a_character_that_may_also_read_the_names() {
+        let search = permissions::STRUCTURE_SEARCH;
+        let names = permissions::STRUCTURE_NAMES;
+        let kessa = login(1, &[search]);
+        let tamo = login(2, &[search, names]);
+        assert_eq!(searcher(&[kessa.clone(), tamo]), Some(2));
+        assert_eq!(searcher(&[kessa, login(3, &[names])]), Some(1));
+        assert_eq!(searcher(&[]), None);
+    }
 }

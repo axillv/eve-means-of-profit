@@ -84,9 +84,9 @@ fn the_jeve_panel_lists_its_characters_and_whether_the_app_uses_them() {
             .any(|node| (node.rect().center().y - y).abs() < 2.0)
     };
     assert!(on_row(&harness, "Alt", "3d"));
-    assert!(on_row(&harness, "Alt", "yes"));
-    assert!(on_row(&harness, "Hauler", "never"));
-    assert!(on_row(&harness, "Hauler", "yes"));
+    assert!(on_row(&harness, "Alt", "Yes"));
+    assert!(on_row(&harness, "Hauler", "–"));
+    assert!(on_row(&harness, "Hauler", "Yes"));
 
     let alt_assets = CharacterData {
         character_id: ALT,
@@ -98,15 +98,20 @@ fn the_jeve_panel_lists_its_characters_and_whether_the_app_uses_them() {
     harness.state_mut().shared_mut().session.replace(alt_assets);
     frames(&mut harness);
     assert!(on_row(&harness, "Alt", "3d"));
-    assert!(on_row(&harness, "Alt", "no: logged in to the app"));
+    assert!(on_row(&harness, "Alt", "Logged in"));
 
     fs::remove_file(jeve.path().join("#Default.db")).expect("the file goes");
     harness.get_by_label("Read again").click();
-    let message = format!("No jEve data file found at {}.", jeve.path().display());
-    until(&mut harness, "the message", |h| shown(h, &message));
+    until(&mut harness, "the message", |h| {
+        shown(h, "No jEve data file.")
+    });
+    let tip = hover(&mut harness, "No jEve data file.");
+    let folder = jeve.path().display().to_string();
+    assert!(tip.iter().any(|line| line == &folder), "{tip:?}");
     assert!(!shown(&harness, "Hauler"));
-    // Only Alt's login row is left; the jEve row and its age are gone.
-    assert_eq!(count(&harness, "Alt"), 1);
+    // Only Alt's login row is left, drawn in the Character and Short name columns; the jEve row
+    // and its age are gone.
+    assert_eq!(count(&harness, "Alt"), 2);
     assert!(!shown(&harness, "3d"));
     assert!(harness.state_mut().shared_mut().session.jeve().is_none());
 }
@@ -119,21 +124,17 @@ fn a_jeve_read_during_a_login_wait_does_not_wait_for_the_login() {
     eve.jeve = Some(jeve.path().to_path_buf());
     let mut harness = open(&env, &eve);
     until(&mut harness, "the jEve rows", |h| shown(h, "Hauler"));
-    harness.get_by_label("Add character").click();
-    frames(&mut harness);
-    harness.get_by_label("LOG IN with EVE Online").click();
+    harness.get_by_label(LOGIN).click();
     until(&mut harness, "the waiting text", |h| {
-        shown(h, "Waiting for the EVE login in your browser…")
+        shown(h, "Waiting for the EVE login in the browser.")
     });
     let slot = harness.state_mut().shared_mut().session.eve();
     fs::remove_file(jeve.path().join("#Default.db")).expect("the file goes");
     harness.get_by_label("Read again").click();
-    let message = format!("No jEve data file found at {}.", jeve.path().display());
-    until(&mut harness, "the message", |h| shown(h, &message));
-    assert!(shown(
-        &harness,
-        "Waiting for the EVE login in your browser…"
-    ));
+    until(&mut harness, "the message", |h| {
+        shown(h, "No jEve data file.")
+    });
+    assert!(shown(&harness, "Waiting for the EVE login in the browser."));
     // The wait holds no lock on the login.
     drop(slot.try_lock().expect("the login is free"));
     eve.release.store(true, Ordering::Relaxed);
@@ -172,14 +173,10 @@ fn picking_a_profile_reads_it_and_keeps_the_choice() {
     let mut eve = FakeEve::new(&env, partial);
     eve.jeve = Some(jeve.path().to_path_buf());
     let mut harness = open(&env, &eve);
-    until(&mut harness, "Hauler", |h| shown(h, "Hauler"));
-    // The Characters panel's account dropdowns come first in the tree; the jEve panel's
-    // profile dropdown is the last one.
-    harness
-        .query_all(by().role(Role::ComboBox))
-        .last()
-        .expect("the profile dropdown")
-        .click();
+    until(&mut harness, "the profile chip", |h| {
+        shown(h, "Profile Default")
+    });
+    harness.get_by_label("Profile Default").click();
     frames(&mut harness);
     harness.get_by_label("Other").click();
     until(&mut harness, "Zed", |h| shown(h, "Zed"));
@@ -199,9 +196,7 @@ fn a_cancel_the_player_did_not_cause_is_an_error() {
     eve.cancels_alone = true;
     let mut harness = open(&env, &eve);
     harness.state_mut().shared_mut().notices.clear();
-    harness.get_by_label("Add character").click();
-    frames(&mut harness);
-    harness.get_by_label("LOG IN with EVE Online").click();
+    harness.get_by_label(LOGIN).click();
     let expected = format!("Could not log in: {}", EsiError::Cancelled);
     until_notice_text(&mut harness, &expected);
     let held = &harness.state_mut().shared_mut().notices;
@@ -222,9 +217,7 @@ fn a_browser_that_will_not_open_is_an_error_and_the_login_goes_on() {
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
     set_opener(&harness.ctx, Arc::new(|_| Err("no browser".to_owned())));
-    harness.get_by_label("Add character").click();
-    frames(&mut harness);
-    harness.get_by_label("LOG IN with EVE Online").click();
+    harness.get_by_label(LOGIN).click();
     until_notice(&mut harness);
     let held = &harness.state_mut().shared_mut().notices;
     assert_eq!(
@@ -235,13 +228,10 @@ fn a_browser_that_will_not_open_is_an_error_and_the_login_goes_on() {
     );
     assert_eq!(held.first().map(|n| n.level), Some(Level::Error));
     frames(&mut harness);
-    assert!(shown(
-        &harness,
-        "Waiting for the EVE login in your browser…"
-    ));
+    assert!(shown(&harness, "Waiting for the EVE login in the browser."));
     harness.get_by_label("Cancel").click();
     until(&mut harness, "the end of the wait", |h| {
-        !shown(h, "Waiting for the EVE login in your browser…")
+        !shown(h, "Waiting for the EVE login in the browser.")
     });
 }
 
@@ -251,22 +241,17 @@ fn the_buttons_say_what_is_running_while_it_runs() {
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
     eve.hold.store(true, Ordering::Relaxed);
+    click_row_button(&mut harness, "Main", "Update");
+    assert!(disabled(&harness, "Update"));
     harness
-        .get_all_by_label("Refresh")
-        .nth(1)
-        .expect("Main's button")
-        .click();
-    frames(&mut harness);
-    assert!(disabled(&harness, "Refresh all"));
-    refresh_buttons(&harness)
-        .into_iter()
-        .next()
-        .expect("the page's button")
+        .get_all_by_label("Update")
+        .find(|node| node.accesskit_node().role() == Role::Button)
+        .expect("the header's Update button")
         .hover();
     frames(&mut harness);
     assert!(shown(&harness, "Busy: refreshing Main"));
     eve.hold.store(false, Ordering::Relaxed);
-    until(&mut harness, "the refresh", |h| !disabled(h, "Refresh all"));
+    until(&mut harness, "the refresh", |h| !disabled(h, "Update"));
 }
 
 #[test]
@@ -274,13 +259,16 @@ fn this_build_has_an_eve_login_and_the_page_knows_it_without_a_hook() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open_with(&env, &eve, false);
-    until(&mut harness, "the login buttons", |h| {
-        !disabled(h, "Add character") && !disabled(h, "Log in again")
+    until(&mut harness, "the login button", |h| {
+        !disabled(h, LOGIN) && !shown(h, "This build has no EVE login yet.")
     });
-    assert!(!disabled(&harness, "Add character"));
-    assert!(!disabled(&harness, "Log in again"));
-    harness.get_by_label("Add character").hover();
-    frames(&mut harness);
+    assert!(!disabled(&harness, LOGIN));
+    assert!(!shown(&harness, "This build has no EVE login yet."));
+    harness.get_by_label(LOGIN).hover();
+    until(&mut harness, "the login hover", |h| {
+        !disabled(h, LOGIN) && !shown(h, "This build has no EVE login yet.")
+    });
+    assert!(!disabled(&harness, LOGIN));
     assert!(!shown(&harness, "This build has no EVE login yet."));
     assert_eq!(eve.log(|log| log.begun), 0);
 }
@@ -339,9 +327,11 @@ fn without_a_jeve_folder_the_panel_says_there_is_no_file() {
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
     until(&mut harness, "the message", |h| {
-        shown(h, "No jEve data file found.")
+        shown(h, "No jEve data file.")
     });
     assert!(shown(&harness, "Read again"));
+    assert!(!shown(&harness, "Import wallet history"));
+    assert_eq!(harness.query_all_by_label_contains("Profile").count(), 0);
 }
 
 /// Starts a login that waits, then makes the page forget its state, so that its first
@@ -352,11 +342,9 @@ fn first_show_during_a_login(eve: &FakeEve, env: &Env) -> Harness<'static, App> 
         // The start-up ask may still be on its way; let it land before the state is forgotten.
         until(&mut harness, "the keychain notice", |h| shown(h, KEYCHAIN));
     }
-    harness.get_by_label("Add character").click();
-    frames(&mut harness);
-    harness.get_by_label("LOG IN with EVE Online").click();
+    harness.get_by_label(LOGIN).click();
     until(&mut harness, "the waiting text", |h| {
-        shown(h, "Waiting for the EVE login in your browser…")
+        shown(h, "Waiting for the EVE login in the browser.")
     });
     forget_state(&harness.ctx);
     harness
@@ -370,9 +358,15 @@ fn the_jeve_panel_listed_during_a_login_wait_finds_the_real_folder() {
     eve.jeve = Some(jeve.path().to_path_buf());
     let mut harness = first_show_during_a_login(&eve, &env);
     let file = jeve.path().join("#Default.db");
-    let line = format!("File: {}", file.display());
-    until(&mut harness, "the file line", |h| shown(h, &line));
-    assert!(!shown(&harness, "No jEve data file found."));
+    until(&mut harness, "the profile chip", |h| {
+        shown(h, "Profile Default")
+    });
+    let tip = hover(&mut harness, "Profile Default");
+    assert!(
+        tip.iter().any(|line| line == &file.display().to_string()),
+        "{tip:?}"
+    );
+    assert!(!shown(&harness, "No jEve data file."));
     eve.release.store(true, Ordering::Relaxed);
 }
 
@@ -416,9 +410,7 @@ fn a_login_that_panics_ends_the_wait_with_an_error() {
     let mut eve = FakeEve::new(&env, partial);
     eve.panics = true;
     let mut harness = open(&env, &eve);
-    harness.get_by_label("Add character").click();
-    frames(&mut harness);
-    harness.get_by_label("LOG IN with EVE Online").click();
+    harness.get_by_label(LOGIN).click();
     until_notice(&mut harness);
     frames(&mut harness);
     let held = &harness.state_mut().shared_mut().notices;
@@ -429,11 +421,11 @@ fn a_login_that_panics_ends_the_wait_with_an_error() {
     assert_eq!(held.first().map(|n| n.level), Some(Level::Error));
     assert!(!shown(
         &harness,
-        "Waiting for the EVE login in your browser…"
+        "Waiting for the EVE login in the browser."
     ));
     assert!(!shown(&harness, "Cancel"));
-    assert!(!disabled(&harness, "Add character"));
-    assert!(!disabled(&harness, "Refresh all"));
+    assert!(!disabled(&harness, LOGIN));
+    assert!(!disabled(&harness, "Update"));
 }
 
 /// Adds jEve's wallet tables, holding Alt's two journal lines and one sell trade, then `extra`.
