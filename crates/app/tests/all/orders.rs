@@ -50,7 +50,7 @@ mod tests {
     use rusqlite::Connection;
     use tempfile::TempDir;
 
-    use crate::ui::{click, coloured, hover, on_row, shown, until};
+    use crate::ui::{click, coloured, hover, on_row, shown};
 
     const NOW: i64 = 1_000_000;
     const DAY: i64 = 86_400;
@@ -512,6 +512,24 @@ mod tests {
         harness
     }
 
+    /// Runs single frames until `done` holds, with a pause between them for the worker. A read
+    /// that ends asks for a frame at any moment, so the frames are not expected to go quiet.
+    fn until(
+        harness: &mut Harness<'_, Bench>,
+        what: &str,
+        done: impl Fn(&Harness<'_, Bench>) -> bool,
+    ) {
+        for _ in 0..1_000 {
+            harness.step();
+            if done(harness) {
+                harness.run_steps(2);
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{what} did not show");
+    }
+
     /// Runs frames until the reads settle and nothing has been rebuilt for a while.
     fn settle(harness: &mut Harness<'_, Bench>) {
         let mut last = (u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX);
@@ -697,9 +715,7 @@ mod tests {
         );
         let mut harness = page_harness(shared);
         settle(&mut harness);
-        for _ in 0..20 {
-            harness.run();
-        }
+        harness.run_steps(20);
         assert!(http.calls().is_empty());
         assert!(!shown(&harness, "Updating…"));
     }
@@ -1849,6 +1865,28 @@ mod tests {
         settle(&mut harness);
         assert!(shown(&harness, "Market"), "the hub made meanwhile");
         assert!(shown(&harness, "60,000.00"));
+    }
+
+    #[test]
+    fn a_long_character_name_stays_inside_the_table() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let name = "Vibigan Belleldar the Trader";
+        let placed = order(1, PAU, false, "100.00", (10, 10), NOW + 61 * DAY);
+        let (shared, _eve) = data_orders(
+            &env,
+            vec![character(KESSA, name)],
+            vec![data_with(KESSA, vec![placed], NOW - 240)],
+            &log,
+        );
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        let name_right = harness.get_by_label(name).rect().right();
+        let card_right = harness.get_by_label("Update").rect().right();
+        assert!(
+            name_right <= card_right - 8.0,
+            "the name ends at {name_right}, the page at {card_right}"
+        );
     }
 
     #[test]
