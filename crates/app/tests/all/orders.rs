@@ -1868,6 +1868,28 @@ mod tests {
     }
 
     #[test]
+    fn a_long_character_name_stays_inside_the_table() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let name = "Vibigan Belleldar the Trader";
+        let placed = order(1, PAU, false, "100.00", (10, 10), NOW + 61 * DAY);
+        let (shared, _eve) = data_orders(
+            &env,
+            vec![character(KESSA, name)],
+            vec![data_with(KESSA, vec![placed], NOW - 240)],
+            &log,
+        );
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        let name_right = harness.get_by_label(name).rect().right();
+        let card_right = harness.get_by_label("Update").rect().right();
+        assert!(
+            name_right <= card_right - 8.0,
+            "the name ends at {name_right}, the page at {card_right}"
+        );
+    }
+
+    #[test]
     fn two_failed_reads_each_keep_their_own_line() {
         let env = env();
         let log = Arc::new(Mutex::new(Vec::new()));
