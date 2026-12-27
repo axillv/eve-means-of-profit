@@ -161,6 +161,41 @@ pub fn receipt(ui: &mut Ui, style: &Style, receipt: &Receipt<'_>) {
     );
 }
 
+/// Draws a short hover list: the title, one row per line with its value against the right edge,
+/// then the source. It has no rule and no total.
+pub fn list(ui: &mut Ui, style: &Style, title_text: &str, lines: &[(&str, &str)], source: &str) {
+    let rows: Vec<DetailLine<'_>> = lines
+        .iter()
+        .map(|(label, value)| DetailLine {
+            label,
+            value,
+            tone: ValueTone::Plain,
+            indent: false,
+        })
+        .collect();
+    Frame::new()
+        .inner_margin(margin(space::M, space::S))
+        .show(ui, |ui| {
+            let mut width = RECEIPT_WIDTH;
+            for line in &rows {
+                width = width.max(line_width(ui, style, line, false));
+            }
+            ui.set_min_width(width);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            title(ui, style, title_text, None);
+            ui.add_space(space::S);
+            for line in &rows {
+                row(ui, style, width, line, false);
+            }
+            ui.add_space(space::XS);
+            ui.label(
+                RichText::new(source)
+                    .font(text::SMALL.font())
+                    .color(style.mute),
+            );
+        });
+}
+
 /// Draws a hover receipt with indented muted lines and a tone per value.
 pub fn detailed_receipt(ui: &mut Ui, style: &Style, receipt: &DetailReceipt<'_>) {
     detailed(

@@ -6,16 +6,9 @@ use crate::ui::on_row;
 use egui::vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use eve_means_of_profit::session::{EveAccess, PendingLogin};
-use mop_esi::names::{PartyName, PartyNames};
 use mop_store::hub_sales::Placement;
 use mop_store::wallet::{JournalRow, TransactionRow};
-use rusqlite::params;
 
-/// 2026-12-25 20:00 UTC.
-const W_NOW: i64 = 1_798_228_800;
-/// The wallet fetch time: four minutes before the clock.
-const W_FETCHED: i64 = W_NOW - 240;
 /// 2026-12-25 00:00 UTC, the day of the 24-hour pictures.
 const DAY_START: i64 = 1_798_156_800;
 /// 2026-12-10 12:00 UTC: inside the 30-day window, outside the 24-hour one.
@@ -24,10 +17,6 @@ const EXTRA_AT: i64 = 1_796_904_000;
 const PRIOR_AT: i64 = 1_795_608_000;
 /// 2024-11-28 12:00 UTC: the oldest kept line, before both windows.
 const OLD_AT: i64 = 1_732_795_200;
-
-const KESSA: u64 = 2_112_000_011;
-const TAMO: u64 = 2_112_000_012;
-const ORIN: u64 = 2_112_000_013;
 
 const JITA: i64 = 60_003_760;
 const AMAMAKE: i64 = 60_010_001;
@@ -59,28 +48,6 @@ const STATIONS: &[(i64, &str)] = &[
     (RENS, "Rens VI - Moon 8 - Brutor Tribe Treasury"),
 ];
 
-const VARR: i64 = 5_001;
-const ILSE: i64 = 5_002;
-const DACE: i64 = 5_003;
-const NIM: i64 = 5_004;
-const ORU: i64 = 5_005;
-const LYRA: i64 = 5_006;
-const PELL: i64 = 5_007;
-const JORY: i64 = 5_008;
-const SCC: i64 = 1_000_012;
-
-const PARTIES: &[(i64, &str)] = &[
-    (VARR, "Varr Oksaen"),
-    (ILSE, "Ilse Marn"),
-    (DACE, "Dace Tolmar"),
-    (NIM, "Nim Harkon"),
-    (ORU, "Oru Sentek"),
-    (LYRA, "Lyra Voss"),
-    (PELL, "Pell Arcun"),
-    (JORY, "Jory Kess"),
-    (SCC, "the SCC"),
-];
-
 fn at(hour: i64, minute: i64) -> i64 {
     DAY_START + hour * 3_600 + minute * 60
 }
@@ -91,145 +58,6 @@ fn isk(text: &str) -> Money {
 
 fn character_id(id: u64) -> i64 {
     i64::try_from(id).expect("a character id that fits")
-}
-
-/// The fake login: two characters, the names of the trade parties, and optional jEve folder.
-#[derive(Clone)]
-struct WalletEve {
-    characters: Vec<Character>,
-    jeve: Option<PathBuf>,
-    parties: BTreeMap<i64, String>,
-}
-
-impl WalletEve {
-    fn new(jeve: Option<PathBuf>) -> Self {
-        Self {
-            characters: vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
-            jeve,
-            parties: PARTIES
-                .iter()
-                .map(|(id, name)| (*id, (*name).to_owned()))
-                .collect(),
-        }
-    }
-}
-
-impl EveAccess for WalletEve {
-    fn characters(&self) -> Vec<Character> {
-        self.characters.clone()
-    }
-
-    fn begin_login(&mut self) -> Result<PendingLogin, String> {
-        Err("Logins are not started in these tests.".to_owned())
-    }
-
-    fn finish_login(&mut self, _code: &str) -> Result<Character, EsiError> {
-        Err(EsiError::Cancelled)
-    }
-
-    fn refresh_all(
-        &mut self,
-        _data: &mut CharacterData,
-        _now: i64,
-    ) -> Vec<(Kind, Result<Refreshed, EsiError>)> {
-        Vec::new()
-    }
-
-    fn name_structures(
-        &mut self,
-        _names: &mut StructureNames,
-        _ids: &[i64],
-        _now: i64,
-    ) -> Result<NamingReport, EsiError> {
-        Ok(NamingReport {
-            asked: 0,
-            failed: Vec::new(),
-        })
-    }
-
-    fn name_parties(&mut self, ids: &BTreeSet<i64>, now: i64) -> Result<PartyNames, EsiError> {
-        Ok(ids
-            .iter()
-            .filter_map(|id| {
-                self.parties.get(id).map(|name| {
-                    (
-                        *id,
-                        PartyName {
-                            name: Some(name.clone()),
-                            checked_at: now,
-                        },
-                    )
-                })
-            })
-            .collect())
-    }
-
-    fn save_character(&mut self, _data: &CharacterData) -> Result<(), EsiError> {
-        Ok(())
-    }
-
-    fn remove(&mut self, character_id: u64) -> Result<(), EsiError> {
-        Err(EsiError::UnknownCharacter(character_id))
-    }
-
-    fn keychain_warning(&self) -> Option<String> {
-        None
-    }
-
-    fn jeve_folder(&self) -> Option<PathBuf> {
-        self.jeve.clone()
-    }
-}
-
-/// Adds the items and stations the Wallet pictures name to the test game data.
-fn seed_game_data(env: &Env) {
-    let db = Connection::open(env.data.join("sde.sqlite")).expect("the game data opens");
-    let group: i64 = db
-        .query_row(
-            "SELECT group_id FROM groups ORDER BY group_id LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .expect("a group in the test game data");
-    for (type_id, name) in ITEMS {
-        let lower = name.to_lowercase();
-        db.execute(
-            "INSERT INTO types (type_id, name, name_lower, group_id, published, volume, \
-             packaged_volume, portion_size) VALUES (?1, ?2, ?3, ?4, 1, 0, NULL, 1)",
-            params![i64::from(*type_id), *name, lower, group],
-        )
-        .expect("the item is added to the game data");
-    }
-    for (id, name) in STATIONS {
-        db.execute(
-            "INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, ?3)",
-            params![*id, *name, 30_000_142_i64],
-        )
-        .expect("the station is added to the game data");
-    }
-}
-
-/// A jEve profile folder holding Orin Vask, whose assets the All characters total counts.
-fn seed_jeve(env: &Env) -> PathBuf {
-    let folder = env.data.join("jeve");
-    fs::create_dir_all(&folder).expect("the jEve folder");
-    let db = Connection::open(folder.join("#Default.db")).expect("the jEve profile");
-    let sql = format!(
-        "CREATE TABLE owners (accountid TEXT, ownerid INTEGER, name TEXT, corp TEXT, show NUMERIC, \
-         invalid NUMERIC, assetslastupdate INTEGER, assetsnextupdate INTEGER, scopes TEXT, \
-         UNIQUE(accountid));
-         CREATE TABLE assets (accountid TEXT, count INTEGER, flagid INTEGER, flagstring TEXT, \
-         itemid INTEGER, typeid INTEGER, locationid INTEGER, singleton NUMERIC, rawquantity INTEGER, \
-         UNIQUE(accountid, itemid));
-         CREATE TABLE blueprints (accountid TEXT, itemid INTEGER, locationid INTEGER, typeid INTEGER, \
-         flagid INTEGER, flagstring TEXT, quantity INTEGER, timeefficiency INTEGER, \
-         materialefficiency INTEGER, runs NUMERIC, UNIQUE(accountid, itemid));
-         INSERT INTO owners (accountid, ownerid, name, show, invalid, assetslastupdate, scopes) \
-         VALUES ('j4', {ORIN}, 'Orin Vask', 1, 0, 700000000, 'esi-assets.read_assets.v1');"
-    );
-    db.execute_batch(&sql).expect("the jEve profile builds");
-    drop(db);
-    folder
 }
 
 /// One character's saved login data with only a wallet fetched four minutes before the clock.
@@ -855,14 +683,6 @@ fn price_row(price: &str) -> SummaryRow {
     }
 }
 
-fn add_hub(store: &mut Store, name: &str, station: i64) {
-    let id = store.add_hub(name).expect("the hub is saved");
-    let mut hub = store.hub(id).expect("the hub reads");
-    hub.from_station = JITA;
-    hub.to_station = station;
-    store.save_hub(&hub).expect("the hub saves");
-}
-
 fn seed_store(env: &Env, old_anchor: bool, imported: bool, jeve: &Path) {
     let mut store = Store::open(&env.data.join("user.sqlite"), W_NOW)
         .expect("the store opens")
@@ -935,8 +755,8 @@ fn seed_store(env: &Env, old_anchor: bool, imported: bool, jeve: &Path) {
 /// wallet rows and the net worth point that gives the setup card its asset values.
 fn wallet_env(old_anchor: bool, imported: bool) -> (Env, PathBuf) {
     let env = env();
-    seed_game_data(&env);
-    let jeve = seed_jeve(&env);
+    seed_game_data(&env, ITEMS, STATIONS);
+    let jeve = seed_jeve(&env, &[]);
     saved::save_character(
         &env.data.join("esi"),
         &wallet_data(KESSA, "1,412,806,551.27"),
@@ -949,25 +769,13 @@ fn wallet_env(old_anchor: bool, imported: bool) -> (Env, PathBuf) {
 }
 
 fn wallet_start(env: &Env, jeve: Option<PathBuf>) -> Harness<'static, App> {
-    let config = AppConfig {
-        data_dir: env.data.clone(),
-        cache_dir: env.cache.clone(),
-        fetch: Box::new(NoNetwork),
-        clock: Box::new(|| W_NOW),
-        eve: Box::new(WalletEve::new(jeve)),
-        market: Box::new(crate::offline::Offline),
-    };
-    let mut harness = Harness::builder()
-        .with_size(vec2(1280.0, 720.0))
-        .with_max_steps(crate::SETTLE_STEPS)
-        .build_eframe(move |cc| {
-            let mut app = App::new(&cc.egui_ctx, config).expect("the app starts");
-            crate::ui::wait_for_worker(app.shared_mut());
-            app
-        });
-    crate::ui::no_images(&mut harness);
-    harness.state_mut().shared_mut().market = Arc::new(Prices::new(Box::new(EmptyForge)));
-    harness
+    start_window(
+        env,
+        PagesEve::new(jeve),
+        Arc::new(Prices::new(Box::new(EmptyForge))),
+        W_NOW,
+        vec2(1280.0, 720.0),
+    )
 }
 
 fn open_wallet(harness: &mut Harness<'_, App>, ready: &str) {
