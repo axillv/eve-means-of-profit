@@ -9,6 +9,9 @@ use crate::{UpdateError, Version};
 /// The note's name inside the app's update folder.
 pub const PENDING_FILE: &str = "pending.txt";
 
+/// The file naming the version that last failed to start, inside the app's update folder.
+pub const FAILED_FILE: &str = "failed.txt";
+
 /// How far the update that wrote the note has got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -126,6 +129,20 @@ pub fn clear(dir: &Path) -> Result<(), UpdateError> {
     }
 }
 
+/// Remembers in `dir` that `version` was installed and did not start, replacing any older one.
+pub fn write_failed(dir: &Path, version: Version) -> Result<(), UpdateError> {
+    fs::create_dir_all(dir).map_err(|error| io_error(dir, &error))?;
+    let path = dir.join(FAILED_FILE);
+    fs::write(&path, format!("{version}\n")).map_err(|error| io_error(&path, &error))
+}
+
+/// The version that last failed to start, or `None` when there is none or it cannot be read. A
+/// damaged file must never hide a release, so it counts as none.
+pub fn read_failed(dir: &Path) -> Option<Version> {
+    let text = fs::read_to_string(dir.join(FAILED_FILE)).ok()?;
+    Version::parse(text.trim_end()).ok()
+}
+
 /// Decides what this start is, given the note and the running version.
 pub fn start_step(pending: Option<&Pending>, running: Version) -> StartStep {
     let Some(pending) = pending else {
@@ -220,7 +237,10 @@ fn io_error(path: &Path, error: &std::io::Error) -> UpdateError {
 
 #[cfg(test)]
 mod tests {
-    use super::{PENDING_FILE, Pending, Stage, StartStep, clear, read, start_step, write};
+    use super::{
+        FAILED_FILE, PENDING_FILE, Pending, Stage, StartStep, clear, read, read_failed, start_step,
+        write, write_failed,
+    };
     use crate::{UpdateError, Version};
     use std::fs;
     use std::path::PathBuf;
@@ -450,5 +470,26 @@ mod tests {
         .unwrap();
 
         assert_eq!(read(&dir), Err(UpdateError::BadPending(3)));
+    }
+
+    #[test]
+    fn the_version_that_did_not_start_is_remembered_and_replaced() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().join("update");
+        assert_eq!(read_failed(&dir), None);
+
+        write_failed(&dir, version("0.2.0")).unwrap();
+        assert_eq!(read_failed(&dir), Some(version("0.2.0")));
+        write_failed(&dir, version("0.3.0")).unwrap();
+        assert_eq!(read_failed(&dir), Some(version("0.3.0")));
+    }
+
+    #[test]
+    fn a_damaged_failed_version_counts_as_none() {
+        let temp = tempdir().unwrap();
+        for bytes in [&b""[..], b"0.2", b"0.2.0\n0.3.0\n", b"\xff"] {
+            fs::write(temp.path().join(FAILED_FILE), bytes).unwrap();
+            assert_eq!(read_failed(temp.path()), None, "{bytes:?}");
+        }
     }
 }
