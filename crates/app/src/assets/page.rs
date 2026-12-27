@@ -631,8 +631,11 @@ fn draw_setup(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage, actions: &mut
         || fmt::MISSING.to_owned(),
         |volume| format!("{} m³", fmt::volume(volume, sep)),
     );
+    // Nothing here has a price, so the sum is not known; it is not zero.
+    let nothing_priced = !totals.unpriced.is_empty() && totals.value == Some(Money::ZERO);
     let value_text = totals
         .value
+        .filter(|_| !nothing_priced)
         .map_or_else(|| fmt::MISSING.to_owned(), |value| fmt::short(value, sep));
     let unpriced_count = totals.unpriced.len();
     let unpriced_text = grouped_units(u64::try_from(unpriced_count).unwrap_or(u64::MAX), sep);
@@ -683,6 +686,7 @@ fn draw_setup(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage, actions: &mut
                 .and_then(|totals| totals.get(&owner.id))
                 .copied()
                 .flatten()
+                .filter(|amount| page.market_rows || *amount != Money::ZERO)
                 .map(|amount| fmt::short(amount, sep));
             (owner.id, value)
         })
@@ -697,7 +701,9 @@ fn draw_setup(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage, actions: &mut
             value: value.as_deref(),
         })
         .collect();
-    let all_value = total_of(page.by_character.as_ref(), sep);
+    let all_value = total_of(page.by_character.as_ref())
+        .filter(|amount| page.market_rows || *amount != Money::ZERO)
+        .map(|amount| fmt::short(amount, sep));
     let pick = page.pick.clone();
     let rule_shown = if page.store_inputs.value_price == PriceRule::WalkSell {
         PriceRule::SellFivePercent
@@ -829,17 +835,14 @@ fn unpriced_source(page: &AssetsPage, facts: &Facts, totals: &Totals) -> String 
     }
 }
 
-fn total_of(
-    by_character: Option<&BTreeMap<u64, Option<Money>>>,
-    sep: Separators,
-) -> Option<String> {
+fn total_of(by_character: Option<&BTreeMap<u64, Option<Money>>>) -> Option<Money> {
     let totals = by_character?;
     let mut sum = Money::ZERO;
     for value in totals.values() {
         let value = (*value)?;
         sum = sum.checked_add(value)?;
     }
-    Some(fmt::short(sum, sep))
+    Some(sum)
 }
 
 fn draw_cards(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage, actions: &mut Actions) {
@@ -2287,5 +2290,34 @@ mod tests {
         harness.state_mut().page.game_data_changed();
         harness.run_steps(5);
         assert_eq!(harness.state().page.fact_reads, reads + 1);
+    }
+
+    #[test]
+    fn before_any_price_the_value_is_a_dash_and_not_zero() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        set_main(&mut cx);
+        let mut harness = harness(cx);
+        let beside_value = |harness: &Harness<'_, Bench>, text: &str| {
+            let label = harness
+                .query_all_by_label("Value")
+                .map(|node| node.rect())
+                .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+                .expect("the Value label");
+            harness.query_all_by_label(text).any(|node| {
+                let rect = node.rect();
+                (rect.center().y - label.center().y).abs() < 4.0
+                    && rect.min.x > label.max.x
+                    && rect.min.x < label.max.x + 40.0
+            })
+        };
+        assert!(beside_value(&harness, fmt::MISSING));
+        assert!(!beside_value(&harness, "0"));
+        harness.get_by_label("Characters All").click();
+        harness.run_steps(3);
+        assert!(
+            harness.query_by_label("0").is_none(),
+            "no character is worth 0 either"
+        );
     }
 }
