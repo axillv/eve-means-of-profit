@@ -79,11 +79,11 @@ enum UpdateState {
     UpdatingBooks,
 }
 
-/// Which read left an error line above the table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PageError {
-    History,
-    Books,
+/// Which of the page's two reads failed last. Each has its own line with its own Retry.
+#[derive(Debug, Default)]
+struct Failed {
+    history: bool,
+    books: bool,
 }
 
 /// The characters, revisions and import count the held history was read for.
@@ -227,7 +227,7 @@ pub struct OrdersPage {
     history_rx: Option<Receiver<Result<History, String>>>,
     history: Option<History>,
     history_seq: u64,
-    error: Option<PageError>,
+    failed: Failed,
     star: Option<StarMap>,
     star_rx: Option<Receiver<Result<StarMap, String>>>,
     star_tried: bool,
@@ -286,7 +286,7 @@ impl Default for OrdersPage {
             history_rx: None,
             history: None,
             history_seq: 0,
-            error: None,
+            failed: Failed::default(),
             star: None,
             star_rx: None,
             star_tried: false,
@@ -488,7 +488,7 @@ fn start_history_read(
     if cx.worker.run(job) {
         page.history_rx = Some(rx);
     } else {
-        page.error = Some(PageError::History);
+        page.failed.history = true;
         cx.notices.push(Notice::error(
             "The background worker has stopped. Restart the app.",
         ));
@@ -509,12 +509,10 @@ fn drain_history(page: &mut OrdersPage, cx: &mut Shared) {
         Ok(history) => {
             page.history = Some(history);
             bump(&mut page.history_seq);
-            if page.error == Some(PageError::History) {
-                page.error = None;
-            }
+            page.failed.history = false;
         }
         Err(error) => {
-            page.error = Some(PageError::History);
+            page.failed.history = true;
             if error.is_empty() {
                 cx.notices.push(Notice::error(
                     "The background worker has stopped. Restart the app.",
@@ -639,6 +637,7 @@ fn refresh_books(
     if desired.keys.is_empty() {
         page.books = Some(Loaded::default());
         page.books_key = Some(desired);
+        page.failed.books = false;
         bump(&mut page.books_seq);
         return;
     }
@@ -681,13 +680,11 @@ fn drain_books(page: &mut OrdersPage, cx: &mut Shared) {
             page.books = Some(books);
             page.books_key = job_key;
             bump(&mut page.books_seq);
-            if page.error == Some(PageError::Books) {
-                page.error = None;
-            }
+            page.failed.books = false;
         }
         Err(error) => {
             page.books_key = job_key;
-            page.error = Some(PageError::Books);
+            page.failed.books = true;
             if error.is_empty() {
                 cx.notices.push(Notice::error(
                     "The background worker has stopped. Restart the app.",
@@ -1239,12 +1236,12 @@ fn draw(
         return;
     }
     draw_setup(ui, cx, page, listed, now, sep);
-    if page.error == Some(PageError::History) && notes::error_line(ui, &style, HISTORY_LOAD_ERROR) {
-        page.error = None;
+    if page.failed.history && notes::error_line(ui, &style, HISTORY_LOAD_ERROR) {
+        page.failed.history = false;
         page.read_key = None;
     }
-    if page.error == Some(PageError::Books) && notes::error_line(ui, &style, BOOKS_LOAD_ERROR) {
-        page.error = None;
+    if page.failed.books && notes::error_line(ui, &style, BOOKS_LOAD_ERROR) {
+        page.failed.books = false;
         page.books_key = None;
     }
     ui.add_space(space::M);

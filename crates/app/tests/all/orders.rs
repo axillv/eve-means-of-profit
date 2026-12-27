@@ -47,6 +47,7 @@ mod tests {
     use mop_store::hubs::Reach;
     use mop_store::wallet::JournalRow;
     use mop_store::{Density, FeeSettings, Store};
+    use rusqlite::Connection;
     use tempfile::TempDir;
 
     use crate::ui::{click, coloured, hover, on_row, shown, until};
@@ -1848,5 +1849,28 @@ mod tests {
         settle(&mut harness);
         assert!(shown(&harness, "Market"), "the hub made meanwhile");
         assert!(shown(&harness, "60,000.00"));
+    }
+
+    #[test]
+    fn two_failed_reads_each_keep_their_own_line() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let placed = order(1, PAU, false, "100.00", (10, 10), NOW + 61 * DAY);
+        let (shared, _eve) = data_orders(
+            &env,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(KESSA, vec![placed], NOW - 240)],
+            &log,
+        );
+        let db = Connection::open(env.data.join("user.sqlite")).expect("the database opens");
+        db.execute_batch(
+            "DROP TABLE wallet_journal; DROP TABLE order_book_orders; DROP TABLE order_books;",
+        )
+        .expect("the tables go");
+        drop(db);
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        assert!(shown(&harness, "Wallet history failed to load."));
+        assert!(shown(&harness, "Order books failed to load."));
     }
 }
