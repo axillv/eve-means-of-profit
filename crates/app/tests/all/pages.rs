@@ -577,6 +577,8 @@ fn hold_forge(harness: &mut Harness<'_, App>) {
     until(harness, "the Forge file", |_| {
         market.published_at().is_some()
     });
+    // The pages count with the new prices from the next frames on.
+    crate::ui::wait_for_app(harness);
 }
 
 /// The text the last drawn frame put on the clipboard, if any.
@@ -624,6 +626,7 @@ fn settle_start(harness: &mut Harness<'_, App>, refreshes: &Arc<Mutex<usize>>) {
         let done = *refreshes.lock().unwrap_or_else(PoisonError::into_inner) >= 1
             && !harness.state_mut().shared_mut().market.running();
         if done {
+            crate::ui::wait_for_app(harness);
             return;
         }
         thread::sleep(Duration::from_millis(10));

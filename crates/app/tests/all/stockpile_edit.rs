@@ -347,13 +347,11 @@ mod tests {
             }),
             market: Box::new(NoPrices),
         };
-        let mut harness = Harness::builder()
-            .with_size(vec2(1280.0, 720.0))
-            .with_max_steps(crate::SETTLE_STEPS)
-            .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
+        let mut harness = crate::ui::start_app(vec2(1280.0, 720.0), config);
         harness
             .state_mut()
             .show_page(eve_means_of_profit::rail::Page::Stockpiles);
+        crate::ui::wait_for_app(&mut harness);
         harness
     }
 
@@ -1021,6 +1019,8 @@ mod tests {
         click(&mut harness, "Amamake builds");
         click(&mut harness, "Edit");
         assert!(shown(&harness, "Edit stockpile"));
+        // The window is centred with the size of the frame before: let it settle first.
+        crate::ui::wait_for_app(&mut harness);
         snapshot(&mut harness, "stockpile_edit");
     }
 }

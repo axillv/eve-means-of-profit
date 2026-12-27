@@ -90,9 +90,7 @@ fn the_start_refreshes_the_characters_and_old_data_is_noticed() {
     let refreshes = eve.refreshes();
     let mut harness = start(&env, eve, 1_100_000);
     loaded(&mut harness);
-    for _ in 0..10 {
-        harness.run();
-    }
+    settle_start(&mut harness, &refreshes);
     assert_eq!(*refreshes.lock().unwrap_or_else(PoisonError::into_inner), 1);
     assert!(
         notices(&mut harness).contains(&OLD_NOTICE.to_owned()),

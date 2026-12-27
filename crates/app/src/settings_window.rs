@@ -188,7 +188,8 @@ fn data_rows(rows: &mut FormRows<'_>, cx: &mut Shared) {
             if parts::small(ui, &style, "Copy path") {
                 ui.ctx().copy_text(data_dir.display().to_string());
             }
-            cut_text(ui, &shown_folder(&data_dir), style.text);
+            let folder = crate::shown_path_or(ui, || shown_folder(&data_dir));
+            cut_text(ui, &folder, style.text);
         });
     });
     rows.narrow("Backup", |ui| {

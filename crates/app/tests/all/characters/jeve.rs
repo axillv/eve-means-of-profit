@@ -391,6 +391,8 @@ fn the_keychain_warning_asked_during_a_login_wait_is_shown() {
         }
         thread::sleep(Duration::from_millis(10));
     }
+    // The bottom line joins a repeated message when it is next drawn.
+    frames(&mut harness);
     assert_eq!(
         notices(&mut harness),
         vec![KEYCHAIN.to_owned()],
