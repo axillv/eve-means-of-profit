@@ -59,7 +59,7 @@ mod tests {
 
     /// A data folder with the fixture imported as the installed game data, and an empty store.
     struct Folders {
-        _dir: Option<TempDir>,
+        _dir: TempDir,
         data: PathBuf,
         cache: PathBuf,
     }
@@ -67,21 +67,8 @@ mod tests {
     impl Folders {
         fn new() -> Self {
             let dir = TempDir::new().unwrap();
-            let root = dir.path().to_path_buf();
-            Self::at(&root, Some(dir))
-        }
-
-        /// A folder with a path that does not change between runs, for the picture: the page shows
-        /// the data folder, and a temp name would make the picture differ every time.
-        fn fixed() -> Self {
-            let root = std::env::temp_dir().join("eve-means-of-profit-price-rules-snapshots");
-            drop(fs::remove_dir_all(&root));
-            Self::at(&root, None)
-        }
-
-        fn at(root: &Path, dir: Option<TempDir>) -> Self {
-            let data = root.join("data");
-            let cache = root.join("cache");
+            let data = dir.path().join("data");
+            let cache = dir.path().join("cache");
             fs::create_dir_all(&data).unwrap();
             import(&fixture(), &data.join("sde.sqlite")).unwrap();
             let folders = Self {
@@ -773,7 +760,7 @@ mod tests {
 
     #[test]
     fn the_value_prices_picture_is_taken_for_the_owner() {
-        let folders = Folders::fixed();
+        let folders = Folders::new();
         seed_picture_rules(&folders);
         let mut harness = start_at(&folders, vec2(1280.0, 720.0));
         open_section(&mut harness, "Price rules");

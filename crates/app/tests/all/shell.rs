@@ -215,7 +215,7 @@ impl Fetch for Fake {
 
 /// Where one test keeps its files.
 struct Folders {
-    _dir: Option<TempDir>,
+    _dir: TempDir,
     data: PathBuf,
     cache: PathBuf,
 }
@@ -226,27 +226,9 @@ impl Folders {
         let data = dir.path().join("data");
         let cache = dir.path().join("cache");
         Self {
-            _dir: Some(dir),
+            _dir: dir,
             data,
             cache,
-        }
-    }
-
-    /// A folder with the same name every run, for the screenshots: the data folder shows in the
-    /// settings page, so a random name would change the picture.
-    fn fixed() -> Self {
-        // The reference pictures show `/tmp/...`; unix uses `/tmp` itself, other systems their temp folder.
-        let base = if cfg!(unix) {
-            PathBuf::from("/tmp")
-        } else {
-            std::env::temp_dir()
-        };
-        let root = base.join("eve-means-of-profit-shell-snapshots");
-        drop(fs::remove_dir_all(&root));
-        Self {
-            _dir: None,
-            data: root.join("data"),
-            cache: root.join("cache"),
         }
     }
 
