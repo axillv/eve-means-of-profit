@@ -18,6 +18,7 @@ fn the_screenshots_of_the_buy_list_are_taken() {
     let env = make_env(&standard_services());
     let mut harness = start(&env, &world);
     harness.run();
+    crate::ui::wait_for_app(&mut harness);
     buy_list_for(&mut harness);
     settle(&mut harness, "687,036.00");
     harness.snapshot("buylist-incomplete");

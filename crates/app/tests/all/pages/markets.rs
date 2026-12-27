@@ -634,6 +634,10 @@ fn bottom_line_pictures_show_a_notice_an_error_and_all_messages() {
     crate::ui::snapshot(&mut harness, "bottom-line-notice");
 
     rail(&mut harness, "Characters");
+    // The page looks for jEve data on the worker: wait for its answer, which the picture shows.
+    until(&mut harness, "the jEve answer", |h| {
+        shown(h, "No jEve data file.")
+    });
     let notices = &mut harness.state_mut().shared_mut().notices;
     notices.push(Notice::info(
         "Character data is 2d old. Refresh it on the Characters page.",
