@@ -103,6 +103,15 @@ impl Periods {
         self.every
     }
 
+    /// The period a row of the page shows: a region's own, or the one of them all.
+    fn shown(&self, region: u32) -> i64 {
+        if region == EVERY_REGION {
+            self.every
+        } else {
+            self.of(region)
+        }
+    }
+
     /// The longest period saved, which a region no longer in use keeps.
     pub(crate) fn longest(&self) -> i64 {
         self.regions
@@ -895,7 +904,9 @@ fn region_row(
 /// The question a request needs, or `None` when it deletes nothing.
 fn ask_for(cx: &mut Shared, snapshot: &Snapshot, request: &Request) -> Result<Option<Ask>, String> {
     let region = (request.region != EVERY_REGION).then_some(request.region);
-    let (dropped, stored) = markets::history_import::days_dropped(cx, region, request.keep)?;
+    let saved = snapshot.data.periods.shown(request.region);
+    let (dropped, stored) =
+        markets::history_import::days_dropped(cx, region, Some(saved), request.keep)?;
     if dropped == 0 {
         return Ok(None);
     }
@@ -921,12 +932,7 @@ fn weigh(
     request: &Request,
     saves: &mut Saves,
 ) {
-    let periods = &snapshot.data.periods;
-    let now = if request.region == EVERY_REGION {
-        periods.every_region()
-    } else {
-        periods.of(request.region)
-    };
+    let now = snapshot.data.periods.shown(request.region);
     // A longer period drops nothing: days already past the one in use leave on their own.
     if request.keep.is_some_and(|keep| keep >= now) {
         saves.accept(request);
@@ -1308,7 +1314,7 @@ fn save_all_regions(
     if on {
         let own = shown.iter().map(|region| periods.of(*region)).max();
         let own = own.unwrap_or(periods.every);
-        let (dropped, _) = days_dropped(cx, None, Some(own))?;
+        let (dropped, _) = days_dropped(cx, None, None, Some(own))?;
         let days = if dropped == 0 { own } else { periods.longest() };
         save_period(&mut cx.store, shown, EVERY_REGION, days)?;
     } else {
@@ -1325,7 +1331,7 @@ fn save_all_regions(
         }
         for region in shown {
             let own = periods.of(*region);
-            let (dropped, _) = days_dropped(cx, Some(*region), Some(own))?;
+            let (dropped, _) = days_dropped(cx, Some(*region), Some(periods.every), Some(own))?;
             let longer = own.max(periods.every);
             regions.insert(*region, if dropped > 0 { longer } else { own });
         }

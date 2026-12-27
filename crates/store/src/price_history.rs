@@ -820,27 +820,42 @@ impl Store {
     }
 
     /// How many different days a prune of one region, or of every region, would drop rows from, and
-    /// how many are saved. Nothing is dropped.
+    /// how many are saved. Days before `from_day` are on their way out already and count for neither.
+    /// Nothing is dropped.
     pub fn days_to_prune(
         &mut self,
         region: Option<u32>,
+        from_day: i64,
         before_day: i64,
         longer: &BTreeMap<(u32, TypeId), i64>,
     ) -> Result<(u64, u64)> {
         let area = region.map_or(PruneArea::Every, PruneArea::Only);
+        let changes = self.conn.total_changes();
         let tx = self.conn.transaction()?;
         let only = prepare_prune(&tx, area, before_day, longer)?;
         let (dropped, saved): (i64, i64) = tx.query_row(
             &format!(
                 "SELECT COUNT(DISTINCT CASE WHEN {DROPPED} THEN day END), COUNT(DISTINCT day)
-                 FROM market_history WHERE ?2 IS NULL OR region = ?2"
+                 FROM market_history WHERE day >= ?3 AND (?2 IS NULL OR region = ?2)"
             ),
-            params![before_day, only],
+            params![before_day, only, from_day],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         tx.commit()?;
+        self.leave_out_since(changes)?;
         let count = |days: i64| u64::try_from(days).ok().ok_or(StoreError::TooLarge);
         Ok((count(dropped)?, count(saved)?))
+    }
+
+    /// Leaves the changes made since the total was `changes` out of the revision.
+    fn leave_out_since(&mut self, changes: u64) -> Result<()> {
+        self.quiet_changes = self
+            .conn
+            .total_changes()
+            .checked_sub(changes)
+            .and_then(|made| self.quiet_changes.checked_add(made))
+            .ok_or(StoreError::TooLarge)?;
+        Ok(())
     }
 
     /// The regions with any saved day.
@@ -878,6 +893,7 @@ impl Store {
         longer: &BTreeMap<(u32, TypeId), i64>,
         types: RangeInclusive<TypeId>,
     ) -> Result<u64> {
+        let changes = self.conn.total_changes();
         let tx = self.conn.transaction()?;
         let only = prepare_prune(&tx, area, before_day, longer)?;
         let removed = tx.execute(
@@ -890,6 +906,7 @@ impl Store {
             ],
         )?;
         tx.commit()?;
+        self.leave_out_since(changes)?;
         u64::try_from(removed).ok().ok_or(StoreError::TooLarge)
     }
 
@@ -2134,14 +2151,23 @@ mod tests {
         ]);
 
         let counted = store
-            .days_to_prune(Some(FORGE_REGION), 103, &longer)
+            .days_to_prune(Some(FORGE_REGION), 0, 103, &longer)
             .expect("count");
         assert_eq!(counted, (3, 5), "100, 101 and 102, each once, of five");
         assert_eq!(
-            store.days_to_prune(None, 104, &longer).expect("count"),
+            store.days_to_prune(None, 0, 104, &longer).expect("count"),
             (4, 5),
             "a day of several regions counts once"
         );
+        let revision = store.revision();
+        assert_eq!(
+            store
+                .days_to_prune(Some(FORGE_REGION), 102, 104, &BTreeMap::new())
+                .expect("count"),
+            (2, 3),
+            "100 and 101 are leaving already"
+        );
+        assert_eq!(store.revision(), revision, "counting changes nothing");
         assert_eq!(store.day_history_rows().expect("rows"), 30, "none dropped");
         assert_eq!(store.history_span().expect("span"), 5);
         assert_eq!(
@@ -2153,6 +2179,7 @@ mod tests {
             .prune_region_history(FORGE_REGION, 103, &longer, 0..=TypeId::MAX)
             .expect("prune");
 
+        assert_eq!(store.revision(), revision, "no page shows what left");
         assert_eq!(removed, 4, "34 loses 100 to 102, 35 only 100");
         assert_eq!(days_of(&store, 34, FORGE_REGION), [103, 104]);
         assert_eq!(days_of(&store, 35, FORGE_REGION), [101, 102, 103, 104]);

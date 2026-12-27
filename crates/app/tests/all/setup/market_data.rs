@@ -434,6 +434,7 @@ fn days_that_arrive_behind_the_question_change_its_number() {
     let folders = Folders::new();
     with_amarr(&folders);
     hold_ninety_days(&folders);
+    save(&folders, KEY_KEEP_REGIONS, "10000002=90,10000043=365");
     let mut harness = start_late(&folders);
     crate::ui::pick(&mut harness, "Keep Domain", "30 days");
     assert!(shown(&harness, "Delete 60 days of sales history?"));
@@ -447,7 +448,7 @@ fn days_that_arrive_behind_the_question_change_its_number() {
     assert!(shown(&harness, "Delete 70 days of sales history?"));
     assert_eq!(
         saved(&folders, KEY_KEEP_REGIONS).as_deref(),
-        Some("10000002=90,10000043=90")
+        Some("10000002=90,10000043=365")
     );
     harness.run_steps(20);
     click(&mut harness, "Delete");

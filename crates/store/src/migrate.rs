@@ -605,6 +605,8 @@ const MARK: i32 = 0x4D4F_5000;
 #[derive(Debug)]
 pub struct Store {
     pub(crate) conn: Connection,
+    /// Changes [`Store::revision`] leaves out: old history leaving, which no page shows.
+    pub(crate) quiet_changes: u64,
 }
 
 /// The store, and what happened to the file that was there before.
@@ -626,9 +628,11 @@ impl Store {
         open_with(path, now, STEPS)
     }
 
-    /// Rises with every insert, update or delete this connection makes, and not with reads.
+    /// Rises with every insert, update or delete this connection makes, and not with reads or while
+    /// sales history past its period leaves.
     pub fn revision(&self) -> u64 {
-        self.conn.total_changes()
+        // The quiet changes are part of the total, so this cannot saturate.
+        self.conn.total_changes().saturating_sub(self.quiet_changes)
     }
 
     /// SQLite's data version: changes when another connection commits a write.
@@ -795,6 +799,7 @@ fn open_with(path: &Path, now: i64, steps: &[Step]) -> Result<OpenedStore> {
     }
     let mut store = Store {
         conn: open_connection(path)?,
+        quiet_changes: 0,
     };
     let step = match step_of(&store.conn)? {
         Some(step) => step,
@@ -850,7 +855,10 @@ fn upgrade(path: &Path, now: i64, steps: &[Step], read_step: u32) -> Result<Open
     if current == total {
         tx.rollback()?;
         return Ok(OpenedStore {
-            store: Store { conn },
+            store: Store {
+                conn,
+                quiet_changes: 0,
+            },
             started_fresh: None,
         });
     }
@@ -865,7 +873,10 @@ fn upgrade(path: &Path, now: i64, steps: &[Step], read_step: u32) -> Result<Open
     set_step(&tx, total)?;
     tx.commit()?;
     Ok(OpenedStore {
-        store: Store { conn },
+        store: Store {
+            conn,
+            quiet_changes: 0,
+        },
         started_fresh: None,
     })
 }
@@ -973,7 +984,10 @@ fn create_layout(path: &Path, now: i64, steps: &[Step]) -> Result<Store> {
         u32::try_from(steps.len()).map_err(|_e| StoreError::TooLarge)?,
     )?;
     tx.commit()?;
-    Ok(Store { conn })
+    Ok(Store {
+        conn,
+        quiet_changes: 0,
+    })
 }
 
 /// One old trade-route setup, read before copying it to `hubs`.
