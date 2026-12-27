@@ -47,7 +47,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use egui::{Context, InputState, Key, Modifiers, Ui, ViewportCommand, vec2};
-use egui_dock::DockState;
 use mop_esi::character_data::Refreshed;
 use mop_esi::error::EsiError;
 use mop_esi::http::Http;
@@ -67,7 +66,7 @@ use assets::AssetsPage;
 use build::BuildPage;
 use claims::ClaimsState;
 use first_run::{Reply, Startup};
-use jobs::{JobsPage, JobsPanel};
+use jobs::JobsPage;
 use net_worth::NetWorthPage;
 use orders::OrdersPage;
 use rail::Page;
@@ -271,24 +270,6 @@ impl Shared {
             }
         }
     }
-}
-
-/// The page docks, each shaped by its saved panel list.
-struct Docks {
-    jobs: DockState<JobsPanel>,
-}
-
-/// Builds every page's dock from its default layout and the panel list saved for it.
-fn saved_docks(store: &Store) -> Result<Docks, mop_store::StoreError> {
-    Ok(Docks {
-        jobs: dock::with_saved(
-            store,
-            "jobs",
-            dock::jobs_layout(),
-            &[JobsPanel::IndustryJobs],
-            JobsPanel::title,
-        )?,
-    })
 }
 
 /// Asks the next frame to check for a new version as the player's own request.
@@ -1210,7 +1191,6 @@ pub struct App {
     orders_page: OrdersPage,
     wallet_page: wallet::page::WalletPage,
     jobs_page: JobsPage,
-    jobs_dock: DockState<JobsPanel>,
     stockpiles_page: StockpilesPage,
     setup_page: SetupPage,
     /// The saved interface size, shown as the zoom factor.
@@ -1333,7 +1313,7 @@ impl App {
         let style = start_style(ctx, settings.interface_size.percent());
         let page = saved_page(&store)?;
         setup::number_style::start(ctx, &store)?;
-        let (docks, (events_tx, events)) = (saved_docks(&store)?, mpsc::channel());
+        let (events_tx, events) = mpsc::channel();
         let mut app = Self {
             ctx: ctx.clone(),
             shared: Shared {
@@ -1380,8 +1360,7 @@ impl App {
             net_worth_started: false,
             orders_page: OrdersPage::default(),
             wallet_page: wallet::page::WalletPage::default(),
-            jobs_page: JobsPage,
-            jobs_dock: docks.jobs,
+            jobs_page: JobsPage::default(),
             stockpiles_page: StockpilesPage::default(),
             setup_page: SetupPage::default(),
             interface_size: settings.interface_size,
@@ -1425,6 +1404,11 @@ impl App {
     /// How many times the Stockpiles page data was rebuilt.
     pub fn stockpiles_loads(&self) -> u64 {
         self.stockpiles_page.loads()
+    }
+
+    /// How many times the Jobs page read its jobs.
+    pub fn jobs_reads(&self) -> u64 {
+        self.jobs_page.reads
     }
 
     /// The plan on screen on the Build page.
@@ -1759,13 +1743,12 @@ impl App {
             Page::Wallet => {
                 wallet::page::show(ui, &mut self.shared, &mut self.wallet_page);
             }
-            Page::Jobs => dock::show_locked(
-                ui,
-                &style,
-                &mut self.jobs_dock,
-                JobsPanel::title,
-                |ui, panel| jobs::show(&mut self.jobs_page, panel, ui, &mut self.shared),
-            ),
+            Page::Jobs => {
+                jobs::show(ui, &mut self.shared, &mut self.jobs_page);
+                if let Some(id) = self.jobs_page.open_plan.take() {
+                    self.show_plan(id);
+                }
+            }
             Page::Characters => {
                 characters::show(ui, &mut self.shared);
             }
@@ -1794,6 +1777,11 @@ impl App {
         let Some(id) = self.stockpiles_page.open_plan.take() else {
             return;
         };
+        self.show_plan(id);
+    }
+
+    /// Goes to Build with a saved plan on screen.
+    fn show_plan(&mut self, id: i64) {
         self.go_to(Page::Build);
         self.build_page.open_plan(id);
         self.ctx.request_repaint();

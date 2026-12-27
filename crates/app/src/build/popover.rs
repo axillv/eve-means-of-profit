@@ -16,7 +16,7 @@ const DETAIL_SHARE: f32 = 0.65;
 /// The width of the gold bar beside the picked row, in points.
 const PICK_BAR: f32 = 3.0;
 
-/// The popovers of the page.
+/// The popovers of the Build page, and the one of the Jobs page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Which {
     Plans,
@@ -29,6 +29,8 @@ pub(crate) enum Which {
     Blueprints,
     Freight,
     Stockpile,
+    /// The plans the job with this id can be linked to, on the Jobs page.
+    Job(i64),
 }
 
 /// Which popover is open, and where it was last drawn.
@@ -48,7 +50,7 @@ impl Open {
         self.rect = None;
     }
 
-    fn toggle(&mut self, which: Which) {
+    pub(crate) fn toggle(&mut self, which: Which) {
         let open = self.is(which);
         self.close();
         if !open {

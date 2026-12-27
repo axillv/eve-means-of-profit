@@ -28,7 +28,7 @@ fn page_panels(page: Page) -> &'static [&'static str] {
         Page::Markets | Page::NetWorth | Page::Stockpiles | Page::Wallet | Page::Assets => &[],
         Page::WhatToBuild => &["What could I build?"],
         Page::Build => &["New plan"],
-        Page::Jobs => &["Industry jobs"],
+        Page::Jobs => &["Jobs"],
         Page::Orders => &["Orders"],
         Page::Characters => &["Accounts", "jEve data"],
         Page::Setup => &["Facilities", "Freight services", "Price rules"],

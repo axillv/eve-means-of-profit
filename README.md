@@ -28,7 +28,7 @@ Need help or have feedback? [Join the Discord](https://discord.gg/YTbCbuYGR5).
 | Assets | Everything your characters own, where it sits and what it is worth. |
 | Net worth | What your items, orders and wallets are worth, and how that changes over time. |
 | Build | Plans for producing items: products and quantities, which parts are cheaper to build or buy, the buy list for EVE's multibuy window, and cost and profit. |
-| Industry jobs | Your characters' industry jobs and when they end. |
+| Jobs | Your characters' industry jobs, when they end and what they cost. Link a job to a Build plan, and the plan stops asking for what that job makes. |
 | Characters | Your EVE logins, and what the app reads from jEveAssets (jEve), if you use that tool. |
 | Settings | Fees and skills, freight services, facilities, prices, display, updates and backups. |
 
@@ -98,7 +98,7 @@ The Add character window lists every permission the app can ask for. These are t
 | assets | Your items, on Assets and wherever the app counts what you own. |
 | structure names | The names of player structures. |
 | character orders | Your market orders, on Orders, Markets, Stockpiles and Net worth. |
-| character jobs | Your industry jobs, on Industry jobs, Stockpiles and Net worth. |
+| character jobs | Your industry jobs, on Jobs, Build, Stockpiles and Net worth. |
 | wallet | Your wallet journal and trades on Wallet, your balance on Net worth, and your sales and fees on Markets. |
 | skills | Your sales tax, broker fee and invention skills. |
 | standings | Your broker fee. |
