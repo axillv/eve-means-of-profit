@@ -126,19 +126,18 @@ fn a_typed_price_on_a_saved_plan_is_kept_across_a_restart_until_it_is_cleared() 
 
 #[test]
 fn a_typed_price_that_cannot_be_saved_is_reported_and_stays_on_screen() {
-    use std::os::unix::fs::PermissionsExt;
-
     let world = World::new();
     let mut harness = complete_list(&world, &standard_services());
     let data = lock_folders(&world)[0].data.clone();
-    // A data folder that cannot be written to makes the journal, and so the save, fail.
-    let writable = fs::metadata(&data).expect("the data folder").permissions();
-    let mut read_only = writable.clone();
-    read_only.set_mode(0o555);
-    fs::set_permissions(&data, read_only).expect("the data folder is read-only");
+    // Another connection holding the database's write lock makes the save fail on every system.
+    let held = rusqlite::Connection::open(data.join("user.sqlite")).expect("the database opens");
+    held.execute_batch("BEGIN IMMEDIATE")
+        .expect("the write lock is held");
 
     type_price(&mut harness, "Robotics", "1,000,000,000.00");
-    fs::set_permissions(&data, writable).expect("the data folder is writable again");
+    held.execute_batch("ROLLBACK")
+        .expect("the write lock is released");
+    drop(held);
 
     assert!(
         harness

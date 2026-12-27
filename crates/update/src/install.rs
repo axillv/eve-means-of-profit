@@ -783,7 +783,7 @@ mod tests {
     #[test]
     fn when_put_back_rename_and_copy_fail_both_files_stay_and_the_error_names_old() {
         let app = App::new();
-        let old_program = app.dir.path().join("apps/.eve.AppImage.old");
+        let old_program = app.dir.path().join("apps").join(".eve.AppImage.old");
         let new_file = app.dir.path().join("apps/.eve.AppImage.new");
         let mut renames = 0;
 
