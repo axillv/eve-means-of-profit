@@ -120,6 +120,9 @@ pub struct Job {
     pub status: JobStatus,
     pub start: i64,
     pub end: i64,
+    /// When the player delivered it. Data saved before the app read it has none.
+    #[serde(default)]
+    pub completed: Option<i64>,
     pub facility_id: i64,
     pub station_id: i64,
     pub output_location_id: i64,
@@ -466,6 +469,9 @@ fn job(row: &Value, route: &str) -> Result<Job, EsiError> {
         status: job_status(row, route)?,
         start: time(row, "start_date", route)?,
         end: time(row, "end_date", route)?,
+        completed: optional(row, "completed_date")
+            .map(|_| time(row, "completed_date", route))
+            .transpose()?,
         facility_id: signed(row, "facility_id", route)?,
         station_id: signed(row, "station_id", route)?,
         output_location_id: signed(row, "output_location_id", route)?,

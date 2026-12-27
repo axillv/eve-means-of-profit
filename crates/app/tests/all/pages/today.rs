@@ -229,7 +229,7 @@ fn a_filling_button_goes_to_its_page() {
     loaded(&mut harness);
 
     crate::ui::click(&mut harness, "Plans: Pick a product");
-    assert!(shown(&harness, "Steps"), "Pick a product shows Build");
+    assert!(shown(&harness, "New plan"), "Pick a product shows Build");
 
     rail(&mut harness, "Today");
     crate::ui::click(&mut harness, "Jobs: Add character");

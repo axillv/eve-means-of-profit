@@ -348,9 +348,39 @@ fn settle(harness: &mut Harness<'_, App>) {
 }
 
 fn build_page_shown(harness: &Harness<'_, App>) -> bool {
-    ["Plans", "Plan", "Steps", "Buy list"]
-        .iter()
-        .all(|panel| shown(harness, panel))
+    // The folders of these tests hold no plan, so Build shows the first step of one.
+    shown(harness, "New plan")
+}
+
+/// Clicks the Update button of the status line, the lower of the two when Build is on screen.
+fn click_notice_update(harness: &mut Harness<'_, App>) {
+    let at = harness
+        .query_all_by_label("Update")
+        .max_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
+        .expect("an Update button")
+        .rect()
+        .center();
+    harness.hover_at(at);
+    harness.run_steps(2);
+    for pressed in [true, false] {
+        harness.event(Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        harness.run_steps(1);
+    }
+    harness.run_steps(2);
+}
+
+/// Drops the price failure the Build page shows at start when the test market is offline.
+fn drop_price_failure(harness: &mut Harness<'_, App>) {
+    harness
+        .state_mut()
+        .shared_mut()
+        .notices
+        .retain(|notice| !notice.text.starts_with("Could not get market prices"));
 }
 
 /// Finishes a first run: shows Today, waits for the welcome, then takes

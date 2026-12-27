@@ -1,10 +1,9 @@
-//! The job cost of each built step and the build-or-buy decision of each part, for the Steps table.
+//! The job cost of each built step and the build-or-buy decision of each part, for the Parts table.
 //! Each activity's set-up comes from the facility the plan picks; a set-up that cannot be made
 //! gives the message the table shows instead of a figure.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use egui::{Context, Id, Ui};
 use mop_core::industry::{Activity, Modifier, Recipe, RecipeBook, TypeId};
 use mop_core::invention::{AttemptRule, Decryptor, Skills};
 use mop_core::job_cost::{CostSetup, SCC_SURCHARGE, StepCost, job_cost, step_cost};
@@ -14,26 +13,30 @@ use mop_core::plan::{Plan, PlanProduct};
 use mop_core::volume::Volume;
 use mop_sde::invention::{InventionActivity, InventionProduct, split_skills};
 use mop_sde::{Facility, Sde, Security};
-use mop_store::{FacilityCosts, FacilityRow, InventionChoice, PlanRecord};
+use mop_store::{FacilityRow, InventionChoice, PlanRecord};
 
 use super::buy_list;
 use super::invention::{
     InventionInput, InventionLine, Numbers, fee_per_attempt, invention_numbers, skills_for,
 };
-use super::prices::{self, Held};
-use super::state::{BuildPage, NO_REACTIONS, me_with, type_name};
+use super::prices;
+use super::sources::Sources;
+use super::state::{Loaded, NO_REACTIONS, me_with, type_name};
 use crate::Shared;
 
+/// Why a cost is missing until EVE's industry data is in.
+pub(crate) const NOT_LOADED: &str = "EVE's cost data is not loaded yet";
+
 /// Shown while the industry data is still loading.
-pub const PENDING: &str = "…";
+pub(crate) const PENDING: &str = "…";
 
 /// The text for a part whose invention skills cannot be split into two sciences and an
 /// encryption skill.
 const SKILLS_UNUSABLE: &str = "Invention: this item needs skills the app cannot use yet.";
 
-/// What the Steps table shows of one T2 part's invention: its numbers, or why it has none.
+/// What the Parts table shows of one T2 part's invention: its numbers, or why it has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InventionShown {
+pub(crate) enum InventionShown {
     /// The plan does not invent the part.
     Not,
     /// The numbers cannot be worked out; the text says why.
@@ -50,13 +53,19 @@ pub enum InventionShown {
 
 /// The invention of every T2 part the plan builds.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Inventions {
+pub(crate) struct Inventions {
     /// The shown numbers of each part, or why it has none.
-    pub parts: BTreeMap<TypeId, InventionShown>,
+    pub(crate) parts: BTreeMap<TypeId, InventionShown>,
     /// A shown part has a skill with no saved level. A level of 0 that was typed is saved.
-    pub skills_unset: bool,
+    pub(crate) skills_unset: bool,
+    /// The skills the shown parts need, by id and name.
+    pub(crate) skills: Vec<(TypeId, String)>,
     /// How many attempts the plan buys.
-    pub rule: AttemptRule,
+    pub(crate) rule: AttemptRule,
+    /// What each part without a price for its attempts still needs bought.
+    pub(crate) unpriced: Vec<InventionLine>,
+    /// Why a part's datacores are not on the buy list at all, one line each.
+    pub(crate) left_out: Vec<String>,
 }
 
 impl Default for Inventions {
@@ -64,31 +73,34 @@ impl Default for Inventions {
         Self {
             parts: BTreeMap::new(),
             skills_unset: false,
+            skills: Vec::new(),
             rule: AttemptRule::Expected,
+            unpriced: Vec::new(),
+            left_out: Vec::new(),
         }
     }
 }
 
 /// What one part's invention numbers are worked out from.
-pub struct CountInput<'a> {
+pub(crate) struct CountInput<'a> {
     /// The T2 part the plan builds. The line names it; the product names the blueprint invented.
-    pub type_id: TypeId,
-    pub activity: &'a InventionActivity,
-    pub product: &'a InventionProduct,
-    pub t2_runs: u64,
-    pub choice: InventionChoice,
-    pub skills: Option<Skills>,
-    pub rule: AttemptRule,
+    pub(crate) type_id: TypeId,
+    pub(crate) activity: &'a InventionActivity,
+    pub(crate) product: &'a InventionProduct,
+    pub(crate) t2_runs: u64,
+    pub(crate) choice: InventionChoice,
+    pub(crate) skills: Option<Skills>,
+    pub(crate) rule: AttemptRule,
     /// The datacores an attempt uses: quantity per attempt and unit price, in file order.
-    pub datacores: &'a [(u64, Money)],
-    pub decryptor: Option<&'a Decryptor>,
-    pub decryptor_price: Option<Money>,
+    pub(crate) datacores: &'a [(u64, Money)],
+    pub(crate) decryptor: Option<&'a Decryptor>,
+    pub(crate) decryptor_price: Option<Money>,
     /// The fee of one attempt, or why it could not be worked out.
-    pub fee: Result<Money, String>,
+    pub(crate) fee: Result<Money, String>,
 }
 
 /// The invention numbers of one part, or why it has none.
-pub fn count_part(input: &CountInput<'_>) -> InventionShown {
+pub(crate) fn count_part(input: &CountInput<'_>) -> InventionShown {
     if !input.choice.invent {
         return InventionShown::Not;
     }
@@ -134,13 +146,10 @@ pub fn count_part(input: &CountInput<'_>) -> InventionShown {
 /// What every part of a plan is worked out from.
 struct PartSetup<'a> {
     record: &'a PlanRecord,
-    saved_facilities: &'a SavedFacilities,
+    sources: &'a Sources,
     manufacturing: &'a Result<CostSetup, String>,
-    adjusted: &'a BTreeMap<TypeId, Money>,
     prices: &'a BTreeMap<TypeId, Money>,
-    saved_skills: &'a BTreeMap<TypeId, u8>,
     rule: AttemptRule,
-    recipes: &'a RecipeBook,
 }
 
 /// One T2 part the plan builds, with what its invention is worked out from.
@@ -153,32 +162,26 @@ struct Part {
     decryptor: Option<Decryptor>,
 }
 
-/// What the cost code worked out for the Steps table this frame.
+/// What the cost code worked out for one plan.
 #[derive(Debug, Default)]
-pub struct Costs {
+pub(crate) struct Costs {
     /// The job cost of each built step, or the message that says why it has none.
-    pub jobs: BTreeMap<TypeId, Result<StepCost, String>>,
+    pub(crate) jobs: BTreeMap<TypeId, Result<StepCost, String>>,
     /// The decision of each part that has a recipe.
-    pub decisions: BTreeMap<TypeId, Decision>,
-    /// The reason line of each decision, with item names.
-    pub reasons: BTreeMap<TypeId, String>,
+    pub(crate) decisions: BTreeMap<TypeId, Decision>,
     /// The set-up message of each part whose activity cannot be costed.
-    pub messages: BTreeMap<TypeId, String>,
+    pub(crate) messages: BTreeMap<TypeId, String>,
     /// The invention numbers of each built T2 part.
-    pub inventions: Inventions,
-    /// Seconds since the cost indices were fetched, `None` when not fetched.
-    pub systems_age: Option<i64>,
-    /// Seconds since the adjusted prices were fetched, `None` when not fetched.
-    pub prices_age: Option<i64>,
+    pub(crate) inventions: Inventions,
     /// Industry data is still loading: the figures show as pending and the total stays plain.
-    pub pending: bool,
+    pub(crate) pending: bool,
     /// A cost or comparison that could not be worked out; the figures are then empty.
-    pub error: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 impl Costs {
     /// The sum of the built steps' totals, and whether any of them is incomplete.
-    pub fn total(&self) -> (Option<Money>, bool) {
+    pub(crate) fn total(&self) -> (Option<Money>, bool) {
         let mut sum = Some(Money::from_ten_thousandths(0));
         let mut incomplete = !self.messages.is_empty();
         for outcome in self.jobs.values() {
@@ -226,57 +229,11 @@ const NPC_STATION: Facility = Facility {
     rigs: Vec::new(),
 };
 
-/// How long the saved facilities and their costs are kept before the store is read again. The
-/// frames in between reuse the last read, like the Buy list's freight services.
-const FACILITIES_KEPT_SECS: f64 = 1.0;
-
-/// The saved facilities and each one's system and tax (or why they cannot be read), and when
-/// they were read.
-#[derive(Clone)]
-pub(super) struct SavedFacilities {
-    read_at: f64,
-    rows: Vec<FacilityRow>,
-    costs: BTreeMap<i64, Result<FacilityCosts, String>>,
-}
-
-fn facilities_key() -> Id {
-    Id::new("build costs saved facilities")
-}
-
-/// The saved facilities and their costs, read from the store at most once a second.
-fn saved_facilities(ctx: &Context, cx: &mut Shared) -> Result<SavedFacilities, String> {
-    let now = ctx.input(|input| input.time);
-    let kept = ctx.data(|data| data.get_temp::<SavedFacilities>(facilities_key()));
-    if let Some(kept) = kept
-        && now - kept.read_at < FACILITIES_KEPT_SECS
-    {
-        return Ok(kept);
-    }
-    let rows = cx.store.facilities().map_err(|error| error.to_string())?;
-    let costs = rows
-        .iter()
-        .map(|row| {
-            let costs = cx
-                .store
-                .facility_costs(row.id)
-                .map_err(|error| error.to_string());
-            (row.id, costs)
-        })
-        .collect();
-    let read = SavedFacilities {
-        read_at: now,
-        rows,
-        costs,
-    };
-    ctx.data_mut(|data| data.insert_temp(facilities_key(), read.clone()));
-    Ok(read)
-}
-
 /// The job cost set-up of one activity, or the message that says why it cannot be made.
-pub(super) fn setup(
+fn setup(
     activity: Activity,
     record: &PlanRecord,
-    saved_facilities: &SavedFacilities,
+    sources: &Sources,
     cx: &Shared,
 ) -> Result<CostSetup, String> {
     let saved = match activity {
@@ -285,18 +242,18 @@ pub(super) fn setup(
     };
     let Some(id) = saved else {
         return Err(match activity {
-            Activity::Manufacturing => "pick a saved facility for job costs".to_owned(),
+            Activity::Manufacturing => "pick a facility under Build at".to_owned(),
             Activity::Reaction => NO_REACTIONS.to_owned(),
         });
     };
     let gone = || "the facility is no longer saved".to_owned();
-    let row = saved_facilities
-        .rows
+    let row = sources
+        .facilities
         .iter()
         .find(|row| row.id == id)
         .ok_or_else(gone)?;
     let facility = row.facility.clone();
-    let costs = saved_facilities.costs.get(&id).ok_or_else(gone)?.clone()?;
+    let costs = sources.facility_costs.get(&id).ok_or_else(gone)?.clone()?;
     let system = costs
         .system
         .ok_or_else(|| format!("no system on {}", row.name))?;
@@ -387,37 +344,31 @@ fn modifiers(
 
 /// The invention numbers of every T2 part the plan builds, worked out from the saved facilities,
 /// the manufacturing set-up and the prices held. Empty while the industry data loads.
-///
-/// The buy list calls this too; it is not part of [`compute`], so that the two can share it
-/// without either working everything out.
-pub fn invention_lines(
-    ui: &Ui,
-    page: &BuildPage,
-    record: &PlanRecord,
+fn invention_lines(
+    loaded: &Loaded,
+    sources: &Sources,
     plan: &Plan,
+    manufacturing: &Result<CostSetup, String>,
     cx: &mut Shared,
-    held: &Held,
 ) -> Result<Inventions, String> {
-    let rule = cx.store.attempt_rule().map_err(|error| error.to_string())?;
+    let record = &loaded.record;
+    let rule = sources.rule;
+    let sde = cx.sde.as_ref().ok_or("the game data is not loaded yet")?;
+    let parts = part_sources(plan, loaded, sources, sde);
+    let mut skills = Vec::new();
+    for skill in parts.iter().flat_map(|part| &part.activity.skills) {
+        if !skills.iter().any(|(listed, _)| *listed == skill.type_id) {
+            skills.push((skill.type_id, skill.name.clone()));
+        }
+    }
     let mut inventions = Inventions {
         rule,
+        skills_unset: parts
+            .iter()
+            .any(|part| skills_missing(&part.activity, &sources.skills)),
+        skills,
         ..Inventions::default()
     };
-    if cx.industry.systems.is_none() || cx.industry.prices.is_none() || cx.sde.is_none() {
-        return Ok(inventions);
-    }
-    let saved_facilities = saved_facilities(ui.ctx(), cx)?;
-    let manufacturing = setup(Activity::Manufacturing, record, &saved_facilities, cx);
-    let adjusted = cx.industry.adjusted_prices();
-    let saved_skills = cx
-        .store
-        .invention_skills()
-        .map_err(|error| error.to_string())?;
-    let sde = cx.sde.as_ref().ok_or("the game data is not loaded yet")?;
-    let parts = part_sources(plan, page, sde);
-    inventions.skills_unset = parts
-        .iter()
-        .any(|part| skills_missing(&part.activity, &saved_skills));
     let mut types = BTreeSet::new();
     for part in &parts {
         types.extend(part.activity.materials.iter().map(|(type_id, _)| *type_id));
@@ -426,24 +377,31 @@ pub fn invention_lines(
         }
     }
     let prices = prices::decision_prices(
-        held,
+        &sources.held,
         record.price_rule,
         types,
         |_| 1,
-        |type_id| cx.market.manual(record.id, type_id),
+        |type_id| loaded.typed.get(&type_id).copied(),
     );
     let setup = PartSetup {
         record,
-        saved_facilities: &saved_facilities,
-        manufacturing: &manufacturing,
-        adjusted: &adjusted,
+        sources,
+        manufacturing,
         prices: &prices,
-        saved_skills: &saved_skills,
         rule,
-        recipes: &page.recipes,
     };
     for part in &parts {
         let shown = shown_part(part, &setup, cx);
+        if let InventionShown::Unavailable(reason) = &shown {
+            // How many attempts a part needs does not hang on prices, so the list still names them.
+            match unpriced_line(part, &setup) {
+                Some(line) => inventions.unpriced.push(line),
+                None => {
+                    let name = type_name(part.type_id, cx.sde.as_ref(), &mut cx.notices);
+                    inventions.left_out.push(format!("{name}: {reason}"));
+                }
+            }
+        }
         inventions.parts.insert(part.type_id, shown);
     }
     Ok(inventions)
@@ -451,7 +409,7 @@ pub fn invention_lines(
 
 /// The lines the Buy list shows: the counted invention of each part, with the parts the plan
 /// does not invent or cannot count left out.
-fn counted_lines(inventions: &Inventions) -> Vec<InventionLine> {
+pub(crate) fn counted_lines(inventions: &Inventions) -> Vec<InventionLine> {
     inventions
         .parts
         .values()
@@ -459,6 +417,7 @@ fn counted_lines(inventions: &Inventions) -> Vec<InventionLine> {
             InventionShown::Counted { line, .. } => Some(line.clone()),
             InventionShown::Not | InventionShown::Unavailable(_) => None,
         })
+        .chain(inventions.unpriced.iter().cloned())
         .collect()
 }
 
@@ -480,13 +439,13 @@ fn t2_steps(plan: &Plan, recipes: &RecipeBook) -> Vec<(TypeId, u64)> {
 }
 
 /// The plan's T2 parts, with their invention activities, products, choices and decryptors.
-fn part_sources(plan: &Plan, page: &BuildPage, sde: &Sde) -> Vec<Part> {
+fn part_sources(plan: &Plan, loaded: &Loaded, sources: &Sources, sde: &Sde) -> Vec<Part> {
     let mut parts = BTreeMap::new();
-    for (type_id, runs) in t2_steps(plan, &page.recipes) {
+    for (type_id, runs) in t2_steps(plan, &sources.recipes) {
         let Ok(Some((activity, product))) = sde.invention_for(type_id) else {
             continue;
         };
-        let choice = page.invention.get(&type_id).copied().unwrap_or_default();
+        let choice = loaded.invention.get(&type_id).copied().unwrap_or_default();
         let decryptor = match choice.decryptor {
             Some(id) if choice.invent => sde.decryptor(id).unwrap_or_default(),
             _ => None,
@@ -520,7 +479,7 @@ fn shown_part(part: &Part, setup: &PartSetup<'_>, cx: &mut Shared) -> InventionS
     if !part.choice.invent {
         return InventionShown::Not;
     }
-    let skills = skills_for(&part.activity, setup.saved_skills);
+    let skills = skills_for(&part.activity, &setup.sources.skills);
     if skills.is_none() {
         return InventionShown::Unavailable(SKILLS_UNUSABLE.to_owned());
     }
@@ -546,7 +505,7 @@ fn shown_part(part: &Part, setup: &PartSetup<'_>, cx: &mut Shared) -> InventionS
         },
         None => None,
     };
-    let fee = match setup.recipes.get(part.type_id) {
+    let fee = match setup.sources.recipes.get(part.type_id) {
         Some(recipe) => attempt_fee(setup, recipe, cx),
         None => Err("the part has no recipe".to_owned()),
     };
@@ -563,6 +522,34 @@ fn shown_part(part: &Part, setup: &PartSetup<'_>, cx: &mut Shared) -> InventionS
         decryptor_price,
         fee,
     })
+}
+
+/// What a part's attempts need bought, worked out with every price at zero: only the amounts are
+/// read from it.
+fn unpriced_line(part: &Part, setup: &PartSetup<'_>) -> Option<InventionLine> {
+    let datacores: Vec<(u64, Money)> = part
+        .activity
+        .materials
+        .iter()
+        .map(|&(_, quantity)| (quantity, Money::ZERO))
+        .collect();
+    let shown = count_part(&CountInput {
+        type_id: part.type_id,
+        activity: &part.activity,
+        product: &part.product,
+        t2_runs: part.runs,
+        choice: part.choice,
+        skills: skills_for(&part.activity, &setup.sources.skills),
+        rule: setup.rule,
+        datacores: &datacores,
+        decryptor: part.decryptor.as_ref(),
+        decryptor_price: part.decryptor.as_ref().map(|_| Money::ZERO),
+        fee: Ok(Money::ZERO),
+    });
+    match shown {
+        InventionShown::Counted { line, .. } => Some(line),
+        InventionShown::Not | InventionShown::Unavailable(_) => None,
+    }
 }
 
 /// The unit prices of an activity's datacores, in file order, with the first type without one.
@@ -589,11 +576,11 @@ fn no_price(name: &str) -> String {
 /// set-up, charged at the invention cost index of the facility's system.
 fn attempt_fee(setup: &PartSetup<'_>, recipe: &Recipe, cx: &Shared) -> Result<Money, String> {
     let manufacturing = setup.manufacturing.as_ref().map_err(|text| text.clone())?;
-    let item_value = job_cost(&recipe.materials, 1, setup.adjusted, manufacturing)
+    let item_value = job_cost(&recipe.materials, 1, &setup.sources.adjusted, manufacturing)
         .map_err(|error| error.to_string())?
         .cost
         .item_value;
-    let system = manufacturing_system(setup.record, setup.saved_facilities)?;
+    let system = manufacturing_system(setup.record, setup.sources)?;
     let index = cx.industry.invention_index(system).ok_or_else(|| {
         format!(
             "no invention cost index for {}",
@@ -604,17 +591,17 @@ fn attempt_fee(setup: &PartSetup<'_>, recipe: &Recipe, cx: &Shared) -> Result<Mo
 }
 
 /// The system of the plan's saved manufacturing facility, or why it has none.
-fn manufacturing_system(record: &PlanRecord, saved: &SavedFacilities) -> Result<u32, String> {
+fn manufacturing_system(record: &PlanRecord, sources: &Sources) -> Result<u32, String> {
     let Some(id) = record.manufacturing else {
-        return Err("pick a saved facility for job costs".to_owned());
+        return Err("pick a facility under Build at".to_owned());
     };
     let gone = || "the facility is no longer saved".to_owned();
-    let row = saved
-        .rows
+    let row = sources
+        .facilities
         .iter()
         .find(|row| row.id == id)
         .ok_or_else(gone)?;
-    let costs = saved.costs.get(&id).ok_or_else(gone)?.clone()?;
+    let costs = sources.facility_costs.get(&id).ok_or_else(gone)?.clone()?;
     costs
         .system
         .ok_or_else(|| format!("no system on {}", row.name))
@@ -626,36 +613,17 @@ fn system_name(sde: Option<&Sde>, system: u32) -> String {
         .map_or_else(|| system.to_string(), |found| found.name)
 }
 
-/// Works out the costs and decisions of the plan shown. Nothing is requested here: the industry
-/// data and the prices are read from what is held.
-pub fn compute(
-    ui: &Ui,
-    page: &BuildPage,
-    record: &PlanRecord,
-    plan: &Plan,
-    cx: &mut Shared,
-    now: i64,
-) -> Costs {
+/// Works out the costs and decisions of a plan. Nothing is requested here: the industry data and
+/// the prices are read from what is held.
+pub(crate) fn compute(loaded: &Loaded, sources: &Sources, plan: &Plan, cx: &mut Shared) -> Costs {
     let mut costs = Costs {
-        systems_age: cx
-            .industry
-            .systems
-            .as_ref()
-            .map(|fetched| now - fetched.fetched_at),
-        prices_age: cx
-            .industry
-            .prices
-            .as_ref()
-            .map(|fetched| now - fetched.fetched_at),
         pending: cx.industry.systems.is_none() || cx.industry.prices.is_none(),
         ..Costs::default()
     };
-    match compute_inner(ui, page, record, plan, cx, now, &mut costs) {
+    match compute_inner(loaded, sources, plan, cx, &mut costs) {
         Ok(()) => costs,
         Err(error) => Costs {
             error: Some(error),
-            systems_age: costs.systems_age,
-            prices_age: costs.prices_age,
             pending: costs.pending,
             ..Costs::default()
         },
@@ -663,26 +631,25 @@ pub fn compute(
 }
 
 fn compute_inner(
-    ui: &Ui,
-    page: &BuildPage,
-    record: &PlanRecord,
+    loaded: &Loaded,
+    sources: &Sources,
     plan: &Plan,
     cx: &mut Shared,
-    now: i64,
     costs: &mut Costs,
 ) -> Result<(), String> {
-    let saved_facilities = saved_facilities(ui.ctx(), cx)?;
-    let facilities = &saved_facilities.rows;
-    let manufacturing = setup(Activity::Manufacturing, record, &saved_facilities, cx);
-    let reaction = setup(Activity::Reaction, record, &saved_facilities, cx);
+    let record = &loaded.record;
+    let manufacturing = setup(Activity::Manufacturing, record, sources, cx);
+    let reaction = setup(Activity::Reaction, record, sources, cx);
     if costs.pending {
         for step in &plan.steps {
             costs.jobs.insert(step.type_id, Err(PENDING.to_owned()));
         }
+        // What the inventions need bought is known without EVE's cost data; only their fees are not.
+        let waiting = Err(NOT_LOADED.to_owned());
+        costs.inventions = invention_lines(loaded, sources, plan, &waiting, cx)?;
         return Ok(());
     }
-    let recipes = &page.recipes;
-    let adjusted = cx.industry.adjusted_prices();
+    let recipes = &sources.recipes;
     let setup_of = |activity: Activity| match activity {
         Activity::Manufacturing => &manufacturing,
         Activity::Reaction => &reaction,
@@ -692,8 +659,12 @@ fn compute_inner(
             continue;
         };
         let outcome = match setup_of(step.activity) {
-            Ok(setup) => Ok(step_cost(&recipe.materials, &step.jobs, &adjusted, setup)
-                .map_err(|error| error.to_string())?),
+            Ok(setup) => Ok(
+                step_cost(&recipe.materials, &step.jobs, &sources.adjusted, setup)
+                    .map_err(|error| error.to_string())?,
+            ),
+            // A step with nothing left to build costs nothing wherever it is built.
+            Err(_) if step.runs == 0 => continue,
             Err(message) => Err(message.clone()),
         };
         if let Err(message) = &outcome {
@@ -701,23 +672,22 @@ fn compute_inner(
         }
         costs.jobs.insert(step.type_id, outcome);
     }
-    let held = cx.market.held();
-    costs.inventions = invention_lines(ui, page, record, plan, cx, &held)?;
+    costs.inventions = invention_lines(loaded, sources, plan, &manufacturing, cx)?;
     // A buy list that cannot be worked out has no chosen freight: the decision would then leave
     // freight out silently, so it is the costs' error line instead.
     let invention = counted_lines(&costs.inventions);
-    let card = buy_list::chosen_card(ui, record, plan, cx, &held, now, &invention)?;
-    let types = reachable(&page.products, recipes);
+    let card = buy_list::chosen_card(loaded, sources, plan, &invention, cx)?;
+    let types = reachable(&loaded.products, recipes);
+    let sde = cx.sde.as_ref().ok_or("the game data is not loaded yet")?;
     let modifiers = modifiers(
         record,
         &types,
-        &page.products,
+        &loaded.products,
         recipes,
-        cx.sde.as_ref().ok_or("the game data is not loaded yet")?,
-        facilities,
-        &page.copy_mes,
+        sde,
+        &sources.facilities,
+        &loaded.copy_mes,
     );
-    let sde = cx.sde.as_ref().ok_or("the game data is not loaded yet")?;
     let volumes: BTreeMap<TypeId, Volume> = types
         .iter()
         .filter_map(|&type_id| {
@@ -726,11 +696,11 @@ fn compute_inner(
         })
         .collect();
     let unit_price = prices::decision_prices(
-        &held,
+        &sources.held,
         record.price_rule,
         types.iter().copied(),
         |type_id| planned_quantity(plan, type_id),
-        |type_id| cx.market.manual(record.id, type_id),
+        |type_id| loaded.typed.get(&type_id).copied(),
     );
     let input = MakeOrBuyInput {
         plan,
@@ -739,31 +709,20 @@ fn compute_inner(
         unit_price: &unit_price,
         unit_volume: &volumes,
         freight: card.as_ref(),
-        adjusted: &adjusted,
+        adjusted: &sources.adjusted,
         manufacturing: manufacturing.clone().ok(),
         reaction: reaction.clone().ok(),
     };
     let decisions = make_or_buy(&input).map_err(|error| error.to_string())?;
-    for (type_id, decision) in &decisions {
-        if let Some(recipe) = recipes.get(*type_id)
+    for (type_id, decision) in decisions {
+        if let Some(recipe) = recipes.get(type_id)
             && let Err(message) = setup_of(recipe.activity)
         {
-            costs.messages.insert(*type_id, message.clone());
+            costs.messages.insert(type_id, message.clone());
         }
-        costs
-            .reasons
-            .insert(*type_id, reason_with_names(decision, cx.sde.as_ref()));
-        costs.decisions.insert(*type_id, decision.clone());
+        costs.decisions.insert(type_id, decision);
     }
     Ok(())
-}
-
-/// A decision's reason line, with item names where the game data knows them.
-fn reason_with_names(decision: &Decision, sde: Option<&Sde>) -> String {
-    decision.reason_text_named(|id| {
-        sde.and_then(|sde| sde.item(id).ok().flatten())
-            .map_or_else(|| format!("type {id}"), |item| item.name)
-    })
 }
 
 /// How many units of a type the plan needs, or 1 for a type only below a bought part.

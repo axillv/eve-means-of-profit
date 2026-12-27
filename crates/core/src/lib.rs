@@ -31,6 +31,7 @@ pub mod money;
 pub mod net_worth;
 pub mod paste;
 pub mod plan;
+pub mod plan_cost;
 pub mod price_history;
 pub mod price_step;
 pub mod profit;

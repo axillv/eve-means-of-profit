@@ -11,10 +11,11 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
+    use crate::build_ui::{self, Card};
     use egui::accesskit::{Role, Toggled};
-    use egui::{Event, Key, Modifiers, PointerButton, pos2, vec2};
-    use egui_kittest::kittest::{NodeT, Queryable};
-    use egui_kittest::{Harness, SnapshotResults};
+    use egui::{PointerButton, vec2};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable, by};
     use eve_means_of_profit::build::prices::Prices;
     use eve_means_of_profit::session::{EveAccess, PendingLogin};
     use eve_means_of_profit::{App, AppConfig};
@@ -44,8 +45,8 @@ mod tests {
     const HOME_FORT: i64 = 1_035_466_617_946;
     const RAM: u32 = 11_481;
     const JITA_LABEL: &str = "Jita IV - Moon 4 - Caldari Navy Assembly Plant";
-    const NO_CHARACTERS: &str =
-        "No character data yet. Log in or read jEve's file on the Characters page.";
+    const NO_CHARACTERS: &str = "No character data yet.";
+    const PLAN_NAME: &str = "Hobgoblin II × 300";
 
     fn fixture() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE)
@@ -294,49 +295,24 @@ mod tests {
         harness.query_all_by_label(text).next().is_some()
     }
 
-    /// Whether some node shows `text` as its value: a box's text or a dropdown's chosen item.
-    fn has_value(harness: &Harness<'_, App>, text: &str) -> bool {
-        harness
-            .query_all(
-                egui_kittest::kittest::by()
-                    .predicate(|node| node.value().is_some_and(|value| value == text)),
-            )
-            .next()
-            .is_some()
-    }
-
-    /// Clicks the last node labelled `label` (a dialog's button when several are drawn).
-    fn click(harness: &mut Harness<'_, App>, label: &str) {
-        let count = harness.get_all_by_label(label).count();
-        assert!(count > 0, "no node labelled {label:?}");
-        harness
-            .get_all_by_label(label)
-            .nth(count - 1)
-            .expect("the button")
-            .click();
-        harness.run();
-    }
-
-    /// Clicks the tick or radio button of `role` labelled `label`, near its left edge: a long
-    /// label can run under the Steps table, which takes a click at its middle.
+    /// Clicks the tick labelled `label`.
     fn click_box(harness: &mut Harness<'_, App>, role: Role, label: &str) {
-        let rect = harness
-            .get_all_by_role(role)
-            .find(|node| node.accesskit_node().label().as_deref() == Some(label))
-            .unwrap_or_else(|| panic!("no {label:?} box"))
-            .rect();
-        let pos = pos2(rect.min.x + 6.0, rect.center().y);
-        harness.event(Event::PointerMoved(pos));
-        harness.run();
-        for pressed in [true, false] {
-            harness.event(Event::PointerButton {
-                pos,
-                button: PointerButton::Primary,
-                pressed,
-                modifiers: Modifiers::NONE,
-            });
-            harness.run();
+        {
+            let node = harness
+                .get_all_by_role(role)
+                .find(|node| node.accesskit_node().label().as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("no {label:?} box"));
+            node.scroll_to_me();
         }
+        harness.run_steps(2);
+        {
+            let node = harness
+                .get_all_by_role(role)
+                .find(|node| node.accesskit_node().label().as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("no {label:?} box"));
+            node.click();
+        }
+        harness.run_steps(4);
     }
 
     /// Whether the tick labelled `label` is on.
@@ -350,88 +326,72 @@ mod tests {
             == Some(Toggled::True)
     }
 
-    /// Opens the dropdown that shows `current` and picks `option` from it.
-    fn pick(harness: &mut Harness<'_, App>, current: &str, option: &str) {
+    /// Whether the tick labelled `label` is disabled.
+    fn disabled(harness: &Harness<'_, App>, label: &str) -> bool {
         harness
-            .get_by(|node| node.value().is_some_and(|value| value == current))
-            .click();
-        harness.run();
-        click(harness, option);
+            .get_all_by_role(Role::CheckBox)
+            .find(|node| node.accesskit_node().label().as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("no {label:?} tick"))
+            .accesskit_node()
+            .is_disabled()
     }
 
-    /// Opens the pasted stock window from the Stock row, then pastes `text` into its box.
-    fn paste(harness: &mut Harness<'_, App>, text: &str) {
-        click(harness, "Pasted stock…");
+    /// Clicks the button labelled `label`, the one in the open popover when the page has one too.
+    fn click_button(harness: &mut Harness<'_, App>, label: &str) {
+        let node = harness
+            .query_all(by().role(Role::Button).label(label))
+            .last()
+            .or_else(|| harness.query_all_by_label(label).last())
+            .unwrap_or_else(|| panic!("no button {label:?}"));
+        build_ui::press(harness, node.rect().center(), PointerButton::Primary);
+        harness.run_steps(4);
+    }
+
+    /// Whether the Stock popover is open.
+    fn stock_open(harness: &Harness<'_, App>) -> bool {
         harness
-            .get_by(|node| node.role() == Role::MultilineTextInput)
-            .click();
-        harness.event(Event::Paste(text.to_owned()));
-        harness.run();
-        harness.get_by_label("Close window").click();
-        harness.run();
+            .query_all(by().role(Role::Button).label("Pasted"))
+            .next()
+            .is_some()
     }
 
-    /// The left edge of the Buy list panel, which sits right of the Steps panel.
-    fn steps_edge(harness: &Harness<'_, App>) -> f32 {
-        harness.get_by_label("Buy list").rect().min.x
-    }
-
-    /// The height of the Steps row labelled `row`.
-    fn steps_y(harness: &Harness<'_, App>, row: &str) -> f32 {
-        let edge = steps_edge(harness);
-        harness
-            .query_all_by_label(row)
-            .find(|node| node.rect().min.x < edge)
-            .expect("the row in Steps")
-            .rect()
-            .center()
-            .y
-    }
-
-    /// The non-empty cell texts of the Steps row labelled `row`, left to right.
-    fn cells(harness: &Harness<'_, App>, row: &str) -> Vec<String> {
-        let edge = steps_edge(harness);
-        let y = steps_y(harness, row);
-        let nodes: Vec<(f32, f32, Option<String>)> = harness
-            .query_all(egui_kittest::kittest::by().predicate(|node| node.bounding_box().is_some()))
-            .map(|node| (node.rect().min.x, node.rect().center().y, node.value()))
-            .collect();
-        let start = nodes
-            .iter()
-            .position(|(x, _, value)| *x < edge && value.as_deref() == Some(row))
-            .expect("the row in Steps");
-        let mut found: Vec<String> = Vec::new();
-        let mut last = f32::MIN;
-        for (x, node_y, value) in &nodes[start..] {
-            if (node_y - y).abs() >= 4.0 {
-                continue;
-            }
-            if *x < last {
-                break;
-            }
-            last = *x;
-            if let Some(value) = value
-                && !value.is_empty()
-            {
-                found.push(value.clone());
-            }
+    /// Opens the Stock popover when it is closed, then picks `option`: Characters or Pasted.
+    fn pick_stock(harness: &mut Harness<'_, App>, option: &str) {
+        if !stock_open(harness) {
+            build_ui::open_chip(harness, "Stock");
         }
-        found
+        click_button(harness, option);
     }
 
-    /// The Own and Buy cells of the R.A.M.- Robotics row: the need is 300, Own follows it and
-    /// Buy is the third cell after it.
+    fn multiline_count(harness: &Harness<'_, App>) -> usize {
+        harness
+            .query_all(by().predicate(|node| {
+                matches!(node.role(), Role::TextInput | Role::MultilineTextInput)
+                    && node.label().as_deref() == Some("Paste what you own")
+            }))
+            .count()
+    }
+
+    /// Whether any label drawn has a line equal to `words`.
+    fn screen_has(harness: &Harness<'_, App>, words: &str) -> bool {
+        harness
+            .query_all(by().predicate(|node| node.bounding_box().is_some()))
+            .filter_map(|node| {
+                let inner = node.accesskit_node();
+                inner.label().or_else(|| inner.value())
+            })
+            .any(|text| text.lines().any(|line| line == words))
+    }
+
+    /// The Own and Buy cells of the R.A.M.- Robotics row of the Buy list; the need is 300.
     fn own_and_buy(harness: &Harness<'_, App>) -> (String, String) {
-        let row = cells(harness, "R.A.M.- Robotics");
-        let need = row
-            .iter()
-            .position(|value| value == "300")
-            .expect("the need of 300");
-        (row[need + 1].clone(), row[need + 3].clone())
+        let row = build_ui::row(harness, Card::Buy, "R.A.M.- Robotics");
+        assert_eq!(row.first().map(String::as_str), Some("R.A.M.- Robotics"));
+        assert_eq!(row.get(1).map(String::as_str), Some("300"));
+        (row[2].clone(), row[3].clone())
     }
 
-    /// The labels of the place ticks drawn, in the order they are drawn: the places of the
-    /// Steps panel's `Only these:` list.
+    /// The labels of the place ticks drawn, in the order they are drawn.
     fn place_ticks_in_order(harness: &Harness<'_, App>) -> Vec<String> {
         let places = [JITA_LABEL, "Home Fort"];
         harness
@@ -445,37 +405,20 @@ mod tests {
         assert_eq!(own_and_buy(harness), (own.to_owned(), buy.to_owned()));
     }
 
-    /// Makes the plan Hobgoblin II × 300 at the NPC station, pasted with R.A.M.- Robotics × 3, and
-    /// saves it as `Hobgoblin 300`.
+    /// Makes the plan Hobgoblin II × 300 from the first step, pasted with R.A.M.- Robotics × 3.
     fn make_plan(harness: &mut Harness<'_, App>) {
-        click(harness, "New plan");
-        harness
-            .get_by(|node| node.role() == Role::TextInput && node.value().as_deref() == Some(""))
-            .click();
-        harness.event(Event::Text("hobgoblin".to_owned()));
-        harness.run();
-        click(harness, "Hobgoblin II");
-        harness
-            .get_by(|node| node.role() == Role::TextInput && node.value().as_deref() == Some("1"))
-            .click();
-        harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
-        harness.event(Event::Text("300".to_owned()));
-        harness.run();
-        paste(harness, "R.A.M.- Robotics\t3");
-        click(harness, "Rename");
-        harness
-            .get_by(|node| {
-                node.role() == Role::TextInput && node.value().as_deref() == Some("New plan")
-            })
-            .click();
-        harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
-        harness.event(Event::Text("Hobgoblin 300".to_owned()));
-        harness.run();
-        click(harness, "Rename");
-        click(harness, "Save");
+        build_ui::type_in(harness, "Search items", "hobgoblin");
+        build_ui::click(harness, "Hobgoblin II");
+        build_ui::type_in(harness, "Quantity", "300");
+        build_ui::click(harness, "Plan");
+        build_ui::open_chip(harness, "Stock");
+        click_button(harness, "Pasted");
+        build_ui::paste_into(harness, "Paste what you own", "R.A.M.- Robotics\t3");
+        build_ui::close(harness);
+        harness.run_steps(2);
     }
 
-    /// The stock the store holds for the plan `Hobgoblin 300`.
+    /// The stock the store holds for the plan `Hobgoblin II × 300`.
     fn stored_stock(env: &Env) -> PlanStock {
         let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
             .expect("the store opens")
@@ -484,7 +427,7 @@ mod tests {
             .plans()
             .expect("the plans")
             .iter()
-            .find(|plan| plan.name == "Hobgoblin 300")
+            .find(|plan| plan.name == PLAN_NAME)
             .expect("the plan")
             .id;
         store.plan_stock(id).expect("the stock")
@@ -512,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pasted_stock_window_opens_from_the_stock_row_and_closes() {
+    fn the_pasted_stock_box_shows_in_the_stock_popover_and_closes() {
         let env = make_env();
         let mut harness = start(
             &env,
@@ -522,55 +465,21 @@ mod tests {
             },
         );
         make_plan(&mut harness);
-        // The paste helper closes the window, so the fresh page has only the Stock row button.
-        assert!(!shown(&harness, "Pasted stock"), "the window is closed");
+        assert_eq!(multiline_count(&harness), 0, "the popover is closed");
+
+        build_ui::open_chip(&mut harness, "Stock");
+        assert_eq!(build_ui::chip_value(&harness, "Stock"), "Pasted");
+        assert_eq!(multiline_count(&harness), 1, "the popover holds one box");
         assert_eq!(
-            harness
-                .query_all(
-                    egui_kittest::kittest::by()
-                        .predicate(|node| { node.role() == Role::MultilineTextInput })
-                )
-                .count(),
-            0,
-            "no pasted stock box is drawn"
-        );
-        assert!(
-            shown(&harness, "Pasted stock…"),
-            "the Stock row keeps the button"
+            build_ui::field_text(&harness, "Paste what you own"),
+            "R.A.M.- Robotics\t3"
         );
 
-        click(&mut harness, "Pasted stock…");
+        build_ui::close(&mut harness);
         assert_eq!(
-            harness.query_all_by_label("Pasted stock").count(),
-            1,
-            "one window is drawn"
-        );
-        assert_eq!(
-            harness
-                .query_all(
-                    egui_kittest::kittest::by()
-                        .predicate(|node| { node.role() == Role::MultilineTextInput })
-                )
-                .count(),
-            1,
-            "the window holds one box"
-        );
-
-        harness.get_by_label("Close window").click();
-        harness.run();
-        assert!(
-            !shown(&harness, "Pasted stock"),
-            "the title goes with the window"
-        );
-        assert_eq!(
-            harness
-                .query_all(
-                    egui_kittest::kittest::by()
-                        .predicate(|node| { node.role() == Role::MultilineTextInput })
-                )
-                .count(),
+            multiline_count(&harness),
             0,
-            "the box goes with the window"
+            "the box goes with the popover"
         );
     }
 
@@ -586,12 +495,12 @@ mod tests {
         let mut harness = start_sized(&env, eve, 1100.0);
         make_plan(&mut harness);
 
-        pick(&mut harness, "Pasted", "From characters");
+        pick_stock(&mut harness, "Characters");
         assert!(ticked(&harness, "Main"));
         assert!(ticked(&harness, "Alt (jEve)"));
         assert!(ticked(&harness, "Hauler (jEve)"));
         assert_own_buy(&harness, "225", "75");
-        assert!(shown(&harness, "PLAN  Hobgoblin II × 300"));
+        assert!(shown(&harness, PLAN_NAME));
         let stock = stored_stock(&env);
         assert_eq!(
             scope_of(&stock).characters,
@@ -601,8 +510,11 @@ mod tests {
 
         click_box(&mut harness, Role::CheckBox, "Hauler (jEve)");
         assert_own_buy(&harness, "220", "80");
+        assert_eq!(
+            scope_of(&stored_stock(&env)).characters,
+            BTreeSet::from([MAIN, ALT])
+        );
 
-        click(&mut harness, "Only these:");
         assert!(shown(&harness, "Home Fort"));
         assert!(shown(&harness, JITA_LABEL));
         assert_eq!(
@@ -612,29 +524,38 @@ mod tests {
         assert_own_buy(&harness, "220", "80");
 
         click_box(&mut harness, Role::CheckBox, "Home Fort");
-        assert_own_buy(&harness, "100", "200");
-        let stock = stored_stock(&env);
-        assert_eq!(
-            scope_of(&stock).places,
-            Places::Only(BTreeSet::from([JITA_4_4]))
-        );
-
-        click_box(&mut harness, Role::CheckBox, "Home Fort");
-        click_box(&mut harness, Role::CheckBox, JITA_LABEL);
-        assert_own_buy(&harness, "120", "180");
-
-        click_box(&mut harness, Role::CheckBox, "Home Fort");
-        assert!(shown(&harness, "Pick at least one place, or all places."));
-        assert!(ticked(&harness, "Home Fort"));
         assert_own_buy(&harness, "120", "180");
         assert_eq!(
             scope_of(&stored_stock(&env)).places,
             Places::Only(BTreeSet::from([HOME_FORT]))
         );
 
+        click_box(&mut harness, Role::CheckBox, JITA_LABEL);
+        assert_own_buy(&harness, "220", "80");
+        click_box(&mut harness, Role::CheckBox, "Home Fort");
+        assert_own_buy(&harness, "100", "200");
+        assert_eq!(
+            scope_of(&stored_stock(&env)).places,
+            Places::Only(BTreeSet::from([JITA_4_4]))
+        );
+
+        assert!(disabled(&harness, JITA_LABEL));
+        click_box(&mut harness, Role::CheckBox, JITA_LABEL);
+        assert!(ticked(&harness, JITA_LABEL));
+        assert_own_buy(&harness, "100", "200");
+        assert_eq!(
+            scope_of(&stored_stock(&env)).places,
+            Places::Only(BTreeSet::from([JITA_4_4]))
+        );
+
         click_box(&mut harness, Role::CheckBox, "Main");
+        assert!(ticked(&harness, "Alt (jEve)"));
+        assert_eq!(
+            scope_of(&stored_stock(&env)).characters,
+            BTreeSet::from([ALT])
+        );
+        assert!(disabled(&harness, "Alt (jEve)"));
         click_box(&mut harness, Role::CheckBox, "Alt (jEve)");
-        assert!(shown(&harness, "Pick at least one character."));
         assert!(ticked(&harness, "Alt (jEve)"));
         assert_eq!(
             scope_of(&stored_stock(&env)).characters,
@@ -653,14 +574,15 @@ mod tests {
         };
         let mut harness = start_sized(&env, eve.clone(), 1100.0);
         make_plan(&mut harness);
-        pick(&mut harness, "Pasted", "From characters");
+        pick_stock(&mut harness, "Characters");
         click_box(&mut harness, Role::CheckBox, "Hauler (jEve)");
-        click(&mut harness, "Only these:");
-        click_box(&mut harness, Role::CheckBox, JITA_LABEL);
+        click_box(&mut harness, Role::CheckBox, "Home Fort");
+        build_ui::close(&mut harness);
         drop(harness);
 
         let mut restarted = start_sized(&env, eve, 1100.0);
-        click(&mut restarted, "Hobgoblin 300");
+        build_ui::open_plan(&mut restarted, PLAN_NAME);
+        build_ui::open_chip(&mut restarted, "Stock");
         assert!(ticked(&restarted, "Main"));
         assert!(ticked(&restarted, "Alt (jEve)"));
         assert!(!ticked(&restarted, "Hauler (jEve)"));
@@ -688,7 +610,7 @@ mod tests {
             .plans()
             .expect("the plans")
             .iter()
-            .find(|plan| plan.name == "Hobgoblin 300")
+            .find(|plan| plan.name == PLAN_NAME)
             .expect("the plan")
             .id;
         let scope = StockScope {
@@ -701,7 +623,8 @@ mod tests {
         drop(store);
 
         let mut harness = start(&env, eve);
-        click(&mut harness, "Hobgoblin 300");
+        build_ui::open_plan(&mut harness, PLAN_NAME);
+        build_ui::open_chip(&mut harness, "Stock");
         assert!(ticked(&harness, "2112000099 (no data)"));
         assert_own_buy(&harness, "225", "75");
     }
@@ -717,20 +640,20 @@ mod tests {
         };
         let mut harness = start(&env, eve);
         make_plan(&mut harness);
-        pick(&mut harness, "Pasted", "From characters");
+        pick_stock(&mut harness, "Characters");
         click_box(&mut harness, Role::CheckBox, "Hauler (jEve)");
-        pick(&mut harness, "From characters", "Pasted");
+        pick_stock(&mut harness, "Pasted");
         assert_own_buy(&harness, "3", "297");
         assert!(matches!(stored_stock(&env), PlanStock::Pasted));
 
-        pick(&mut harness, "Pasted", "From characters");
+        pick_stock(&mut harness, "Characters");
         assert!(ticked(&harness, "Hauler (jEve)"));
         assert!(ticked(&harness, "Main"));
         assert_own_buy(&harness, "225", "75");
     }
 
     #[test]
-    fn the_pasted_panel_says_the_paste_is_not_used() {
+    fn the_pasted_panel_keeps_the_paste_while_characters_are_used() {
         let env = make_env();
         save_main(&env);
         let eve = FakeEve {
@@ -739,23 +662,20 @@ mod tests {
         };
         let mut harness = start(&env, eve);
         make_plan(&mut harness);
-        pick(&mut harness, "Pasted", "From characters");
-        click(&mut harness, "Pasted stock…");
-        assert!(shown(
-            &harness,
-            "This plan uses stock from characters. The pasted text is kept but not used."
-        ));
-        harness
-            .get_by(|node| node.role() == Role::MultilineTextInput)
-            .click();
-        harness.event(Event::Paste("Tritanium\t9".to_owned()));
-        harness.run();
-        assert!(!has_value(&harness, "Tritanium\t9"));
-        assert!(has_value(&harness, "R.A.M.- Robotics\t3"));
+        pick_stock(&mut harness, "Characters");
+        assert_eq!(multiline_count(&harness), 0, "the pasted box is hidden");
+        assert_own_buy(&harness, "160", "140");
+
+        pick_stock(&mut harness, "Pasted");
+        assert_eq!(
+            build_ui::field_text(&harness, "Paste what you own"),
+            "R.A.M.- Robotics\t3"
+        );
+        assert_own_buy(&harness, "3", "297");
     }
 
     #[test]
-    fn without_character_data_from_characters_is_disabled_with_its_hover() {
+    fn without_character_data_the_characters_choice_is_disabled_with_its_hover() {
         let env = make_env();
         let eve = FakeEve {
             characters: vec![],
@@ -763,38 +683,21 @@ mod tests {
         };
         let mut harness = start(&env, eve);
         make_plan(&mut harness);
-        harness
-            .get_by(|node| node.value().is_some_and(|value| value == "Pasted"))
-            .click();
-        harness.run();
-        let option = harness
-            .get_all_by_label("From characters")
+        build_ui::open_chip(&mut harness, "Stock");
+        let choice = harness
+            .query_all(by().role(Role::Button).label("Characters"))
             .last()
-            .expect("the option");
-        assert!(option.accesskit_node().is_disabled());
-        option.hover();
-        for _ in 0..60 {
-            harness.run();
+            .expect("the Characters choice");
+        harness.hover_at(choice.rect().center());
+        for _ in 0..120 {
+            harness.step();
+            if screen_has(&harness, NO_CHARACTERS) {
+                break;
+            }
         }
-        assert!(shown(&harness, NO_CHARACTERS));
-    }
-
-    #[test]
-    fn the_stock_characters_snapshot_is_taken() {
-        let mut results = SnapshotResults::new();
-        let env = make_env();
-        save_main(&env);
-        let jeve = jeve_profile();
-        let eve = FakeEve {
-            characters: vec![character(MAIN, "Main"), character(ALT, "Alt")],
-            jeve: Some(jeve.path().to_path_buf()),
-        };
-        let mut harness = start(&env, eve);
-        make_plan(&mut harness);
-        pick(&mut harness, "Pasted", "From characters");
-        click(&mut harness, "Only these:");
-        harness.snapshot("build-stock-characters");
-        results.extend_harness(&mut harness);
-        results.unwrap();
+        assert!(screen_has(&harness, NO_CHARACTERS));
+        click_button(&mut harness, "Characters");
+        assert!(matches!(stored_stock(&env), PlanStock::Pasted));
+        assert_eq!(multiline_count(&harness), 1);
     }
 }

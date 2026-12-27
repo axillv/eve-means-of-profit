@@ -544,6 +544,7 @@ mod tests {
             status,
             start: NOW - 100,
             end: NOW + 7_500,
+            completed: None,
             facility_id: HOME_FORT,
             station_id: JITA_4_4,
             output_location_id: HOME_FORT,

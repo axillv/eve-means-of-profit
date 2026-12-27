@@ -163,3 +163,17 @@ fn table_harness(
             }
         })
 }
+
+#[test]
+fn hidden_column_text_is_split_and_joined_on_commas() {
+    use eve_means_of_profit::table::{hidden_from_text, hidden_to_text};
+
+    assert_eq!(hidden_from_text("volume,share"), ["volume", "share"]);
+    assert_eq!(hidden_from_text(""), Vec::<String>::new());
+    assert_eq!(hidden_from_text(",volume,,"), ["volume"]);
+    assert_eq!(
+        hidden_to_text(&["volume".to_owned(), "share".to_owned()]),
+        "volume,share"
+    );
+    assert_eq!(hidden_to_text(&[]), "");
+}

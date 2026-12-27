@@ -1,77 +1,15 @@
 use super::*;
 
-/// The y of the Steps row labelled `row`.
-fn steps_y(harness: &Harness<'_, App>, row: &str) -> f32 {
-    let edge = steps_edge(harness);
-    harness
-        .query_all_by_label(row)
-        .find(|node| node.rect().min.x < edge)
-        .unwrap_or_else(|| panic!("no {row:?} row"))
-        .rect()
-        .center()
-        .y
-}
+use std::collections::BTreeSet;
+use std::thread;
+use std::time::Duration;
 
-/// Scrolls the Steps table sideways by `delta` points (negative moves it left), and runs the
-/// frames the animated scroll takes.
-fn scroll_steps(harness: &mut Harness<'_, App>, delta: f32) {
-    let y = steps_y(harness, "Hobgoblin I");
-    let x = harness.get_by_label("Steps").rect().min.x + 100.0;
-    harness.hover_at(pos2(x, y));
-    harness.event(Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
-        delta: vec2(delta, 0.0),
-        phase: egui::TouchPhase::Move,
-        modifiers: Modifiers::NONE,
-    });
-    for _ in 0..30 {
-        harness.step();
-    }
-}
+use mop_core::stockpile::{
+    Characters, DEFAULT_WARN_UNDER, Filter, Place as StockPlace, Source, Stockpile, Target,
+};
 
-/// Hovers the cell of the Steps row labelled `row` in the column headed `header`, scrolling the
-/// table sideways first when the cell is under the Buy list, and returns the hangar split
-/// hovers it shows.
-fn hover_cell(harness: &mut Harness<'_, App>, row: &str, header: &str) -> Vec<String> {
-    for _ in 0..3 {
-        let edge = steps_edge(harness);
-        let (rect, _) = cell(harness, row, header)
-            .unwrap_or_else(|| panic!("no {row:?} cell under {header:?}"));
-        if rect.center().x < edge - 40.0 {
-            harness.hover_at(rect.center());
-            for _ in 0..60 {
-                harness.run();
-            }
-            return harness
-                .query_all(by().predicate(|node| node.bounding_box().is_some()))
-                .filter_map(|node| {
-                    let node = node.accesskit_node();
-                    node.label().or_else(|| node.value())
-                })
-                .filter(|text| text.contains(" in hangars, "))
-                .collect();
-        }
-        scroll_steps(harness, -(rect.center().x - edge + 120.0));
-    }
-    panic!("the cell {row:?} {header:?} cannot be brought into view");
-}
-
-/// Asserts the Steps headers `left`, `middle` and `right` appear in that order, left to right.
-fn assert_header_order(harness: &Harness<'_, App>, left: &str, middle: &str, right: &str) {
-    let y = harness.get_by_label("Make or buy").rect().center().y;
-    let centre = |name: &str| {
-        harness
-            .query_all_by_label(name)
-            .find(|node| (node.rect().center().y - y).abs() < 4.0)
-            .unwrap_or_else(|| panic!("no {name:?} header"))
-            .rect()
-            .center()
-            .x
-    };
-    assert!(
-        centre(left) < centre(middle) && centre(middle) < centre(right),
-        "{left:?}, {middle:?} and {right:?} are not in that order"
-    );
+fn open_plan(harness: &mut Harness<'_, App>, name: &str) {
+    build_ui::open_plan(harness, name);
 }
 
 #[test]
@@ -81,58 +19,48 @@ fn an_assigned_job_adds_to_pasted_stock() {
     assign(&env, 503, c);
 
     let mut harness = start(&env, login());
-    click(&mut harness, "Hobgoblin C");
-    assert_cells(
-        &harness,
-        "Hobgoblin I",
-        &[("Need", "2"), ("Own", "2"), ("Make", "0")],
-    );
+    open_plan(&mut harness, "Hobgoblin C");
+    assert_part(&mut harness, "Hobgoblin I", "Build", "2", Some("2"), "0");
     drop(harness);
 
     store(&env)
         .unassign_job(503)
         .expect("the job is unassigned");
     let mut harness = start(&env, login());
-    click(&mut harness, "Hobgoblin C");
-    assert_cells(
-        &harness,
-        "Hobgoblin I",
-        &[("Need", "2"), ("Own", "1"), ("Make", "1")],
-    );
+    open_plan(&mut harness, "Hobgoblin C");
+    assert_part(&mut harness, "Hobgoblin I", "Build", "2", Some("1"), "1");
 }
 
 #[test]
-fn the_running_column_sits_after_own_and_shows_the_assigned_jobs() {
+fn the_need_hover_shows_the_assigned_running_jobs() {
     let env = stock_environment();
     reserving_pair(&env);
 
     let mut harness = start(&env, login());
-    click(&mut harness, "Hobgoblin B");
-    assert_header_order(&harness, "Own", "Running", "Make");
-    assert_cells(
-        &harness,
-        "Hobgoblin I",
-        &[("Need", "2"), ("Own", "1"), ("Running", "1"), ("Make", "1")],
-    );
-    let tip = hover_cell(&mut harness, "Hobgoblin I", "Own");
-    assert!(
-        tip.iter()
-            .any(|line| line == "0 in hangars, 1 from running jobs"),
-        "the Own hover: {tip:?}"
+    open_plan(&mut harness, "Hobgoblin B");
+    assert_part(&mut harness, "Hobgoblin I", "Build", "2", Some("1"), "1");
+    let lines = need_hover(&mut harness, "Hobgoblin I");
+    assert_eq!(
+        receipt_value(&lines, "Running jobs").as_deref(),
+        Some("1"),
+        "the Need hover: {lines:?}"
     );
 
-    click(&mut harness, "Hobgoblin A");
-    for row in ["Hobgoblin II", "Hobgoblin I", "Tritanium"] {
+    open_plan(&mut harness, "Hobgoblin A");
+    for row in ["Hobgoblin II", "Hobgoblin I"] {
+        let lines = need_hover(&mut harness, row);
         assert_eq!(
-            cell_under(&harness, row, "Running"),
+            receipt_value(&lines, "Running jobs"),
             None,
-            "{row} shows Running"
+            "{row} shows Running jobs: {lines:?}"
         );
     }
-    let tip = hover_cell(&mut harness, "Hobgoblin I", "Own");
-    assert!(
-        !tip.iter().any(|line| line.contains("from running jobs")),
-        "the Own hover: {tip:?}"
+    build_ui::fold(&mut harness, HOBGOBLIN_I);
+    let lines = need_hover(&mut harness, "Tritanium");
+    assert_eq!(
+        receipt_value(&lines, "Running jobs"),
+        None,
+        "Tritanium shows Running jobs: {lines:?}"
     );
 }
 
@@ -143,17 +71,13 @@ fn running_is_used_before_the_hangar_units() {
     set_order(&env, &[b, a]);
 
     let mut harness = start(&env, login());
-    click(&mut harness, "Hobgoblin B");
-    assert_cells(
-        &harness,
-        "Hobgoblin I",
-        &[("Own", "2"), ("Running", "1"), ("Make", "0")],
-    );
-    let tip = hover_cell(&mut harness, "Hobgoblin I", "Own");
-    assert!(
-        tip.iter()
-            .any(|line| line == "1 in hangars, 1 from running jobs"),
-        "the Own hover: {tip:?}"
+    open_plan(&mut harness, "Hobgoblin B");
+    assert_part(&mut harness, "Hobgoblin I", "Build", "2", Some("2"), "0");
+    let lines = need_hover(&mut harness, "Hobgoblin I");
+    assert_eq!(
+        receipt_value(&lines, "Running jobs").as_deref(),
+        Some("1"),
+        "the Need hover: {lines:?}"
     );
 }
 
@@ -165,34 +89,256 @@ fn running_follows_the_job_assigned_to_a_pasted_plan() {
     assign(&env, 503, c);
 
     let mut harness = start(&env, login());
-    click(&mut harness, "Hobgoblin C");
-    assert_cells(
-        &harness,
-        "Hobgoblin I",
-        &[("Own", "2"), ("Running", "2"), ("Make", "0")],
+    open_plan(&mut harness, "Hobgoblin C");
+    assert_part(&mut harness, "Hobgoblin I", "Build", "2", Some("2"), "0");
+    let lines = need_hover(&mut harness, "Hobgoblin I");
+    assert_eq!(
+        receipt_value(&lines, "Running jobs").as_deref(),
+        Some("2"),
+        "the Need hover: {lines:?}"
     );
-    let tip = hover_cell(&mut harness, "Hobgoblin I", "Own");
-    assert!(
-        tip.iter()
-            .any(|line| line == "0 in hangars, 2 from running jobs"),
-        "the Own hover: {tip:?}"
-    );
-    for row in ["Hobgoblin II", "Tritanium"] {
-        assert_eq!(
-            cell_under(&harness, row, "Running"),
-            None,
-            "{row} shows Running"
-        );
+    let lines = need_hover(&mut harness, "Hobgoblin II");
+    assert_eq!(receipt_value(&lines, "Running jobs"), None);
+    if build_ui::has_row(&harness, Card::Parts, "Tritanium") {
+        let lines = need_hover(&mut harness, "Tritanium");
+        assert_eq!(receipt_value(&lines, "Running jobs"), None);
+    } else {
+        assert_buy(&harness, "Tritanium", "0", MISSING, MISSING);
     }
 }
 
+/// The prices of a Hobgoblin I and the four minerals it is built from.
+struct ForgePrices;
+
+impl BytesHttp for ForgePrices {
+    fn get_bytes(
+        &self,
+        _url: &str,
+        _if_none_match: Option<&str>,
+    ) -> Result<BytesResponse, MarketError> {
+        fn row(type_id: u32, price: &str) -> String {
+            format!(
+                "10000002|{type_id}|false,{price},{price},{price},0.0,{price},1000000,30,{price},175414\n"
+            )
+        }
+        let header = "what,weightedaverage,maxval,minval,stddev,median,volume,numorders,fivepercent,orderSet\n";
+        let mut text = header.to_owned();
+        for (type_id, price) in [
+            (HOBGOBLIN_I, "27500.00"),
+            (TRITANIUM, "4.00"),
+            (35, "10.00"),
+            (37, "50.00"),
+            (38, "800.00"),
+        ] {
+            text.push_str(&row(type_id, price));
+        }
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(text.as_bytes())
+            .map_err(|error| MarketError::Network(error.to_string()))?;
+        let body = encoder
+            .finish()
+            .map_err(|error| MarketError::Network(error.to_string()))?;
+        Ok(BytesResponse {
+            status: 200,
+            etag: Some("\"1\"".to_owned()),
+            last_modified: Some("Mon, 12 Jan 1970 13:46:40 GMT".to_owned()),
+            retry_after: None,
+            body,
+        })
+    }
+}
+
+/// Asks the fake Forge for its file and waits until the page holds it.
+fn fetch_prices(harness: &mut Harness<'_, App>) {
+    let market = {
+        let shared = harness.state_mut().shared_mut();
+        let market = Arc::clone(&shared.market);
+        market.refresh(&shared.worker, NOW, true);
+        market
+    };
+    for _ in 0..500 {
+        harness.run();
+        if market.published_at().is_some() {
+            harness.run_steps(4);
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the prices did not arrive");
+}
+
+/// Saves Main with one active Hobgoblin I manufacturing job of `runs` runs.
+fn save_main_job(env: &Env, runs: u32, status: JobStatus) {
+    let mut job = job(503, runs, JITA_4_4);
+    job.status = status;
+    let data = CharacterData {
+        character_id: u64::try_from(MAIN).expect("an id that fits"),
+        assets: Some(fetched(OwnedAssets {
+            assets: CharacterAssets {
+                character_id: MAIN,
+                updated: Some(990_000),
+                assets: Vec::new(),
+            },
+            names: BTreeMap::new(),
+        })),
+        orders: None,
+        jobs: Some(fetched(vec![job])),
+        wallet: None,
+    };
+    save_character(env, &data);
+}
+
+/// A saved plan of `quantity` of `product`, with no stock of its own.
+fn plan_of(env: &Env, name: &str, product: u32, quantity: u64) -> i64 {
+    let record = PlanRecord {
+        id: 0,
+        name: name.to_owned(),
+        product,
+        quantity,
+        build: BTreeSet::new(),
+        me: BTreeMap::new(),
+        manufacturing: None,
+        reactions: None,
+        price_rule: PriceRule::WalkSell,
+        route: None,
+        service: None,
+        packing: Packing::default(),
+        pasted_stock: String::new(),
+        created_at: NOW,
+        updated_at: NOW,
+    };
+    store(env)
+        .create_plan(&record, NOW)
+        .expect("the plan is saved")
+}
+
+/// The value shown beside `label` on the setup card.
+fn setup_value(harness: &Harness<'_, App>, label: &str) -> String {
+    build_ui::beside(harness, label)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("no value beside {label:?}"))
+}
+
+/// Asserts the plan of 9 shows 4 left to build after a 5-run job, with the buy list of 4 and the
+/// same Cost and Profit.
+fn assert_four_left(env: &Env) {
+    let mut harness = start_with_market(env, login(), Box::new(ForgePrices));
+    fetch_prices(&mut harness);
+    open_plan(&mut harness, "Drones");
+    assert_part(&mut harness, "Hobgoblin I", "Build", "9", Some("5"), "4");
+    let lines = need_hover(&mut harness, "Hobgoblin I");
+    assert_eq!(
+        receipt_value(&lines, "Running jobs").as_deref(),
+        Some("5"),
+        "the Need hover: {lines:?}"
+    );
+    assert_eq!(
+        parts_row(&harness, "Hobgoblin I"),
+        ["Hobgoblin I", "Build", "Product", "9"]
+    );
+    for (name, need, cost) in [
+        ("Tritanium", "2,036", "8,144"),
+        ("Pyerite", "28", "280"),
+        ("Isogen", "16", "800"),
+        ("Nocxium", "8", "6,400"),
+    ] {
+        let expected = vec![
+            name.to_owned(),
+            need.to_owned(),
+            MISSING.to_owned(),
+            need.to_owned(),
+            cost.to_owned(),
+        ];
+        assert_eq!(buy_row(&harness, name), expected, "{name}");
+    }
+    assert_eq!(setup_value(&harness, "Cost"), "35,154");
+    assert_eq!(setup_value(&harness, "Forge sell value"), "247,500");
+    assert_eq!(setup_value(&harness, "Profit (excl. fees)"), "212,346");
+}
+
 #[test]
-fn the_running_snapshot_is_taken() {
-    let env = stock_environment();
-    reserving_pair(&env);
+fn a_running_product_job_leaves_four_to_build_and_keeps_cost_and_profit() {
+    let env = make_env();
+    save_main_job(&env, 5, JobStatus::Active);
+    let plan = plan_of(&env, "Drones", HOBGOBLIN_I, 9);
+    assign(&env, 503, plan);
+
+    assert_four_left(&env);
+
+    // The same job delivered still leaves 4.
+    save_main_job(&env, 5, JobStatus::Delivered);
+    assert_four_left(&env);
+}
+
+#[test]
+fn a_stockpile_counting_a_job_makes_a_plan_of_four_and_linking_it_leaves_four() {
+    let env = make_env();
+    save_main_job(&env, 5, JobStatus::Active);
+    let stockpile = store(&env)
+        .create_stockpile("Kit", None)
+        .expect("the stockpile is made");
+    store(&env)
+        .save_stockpile(&Stockpile {
+            id: stockpile,
+            name: "Kit".to_owned(),
+            group: None,
+            multiplier: 1,
+            targets: vec![Target {
+                type_id: HOBGOBLIN_I,
+                units: 9,
+                ignore_multiplier: false,
+                follows: None,
+                build: false,
+            }],
+            includes: Vec::new(),
+            filters: vec![Filter {
+                characters: Characters::All,
+                place: StockPlace::Everywhere,
+                sources: BTreeSet::from([Source::Jobs]),
+            }],
+            warn_under: DEFAULT_WARN_UNDER,
+            freight: None,
+            materials_at: StockPlace::Everywhere,
+        })
+        .expect("the stockpile is saved");
+
     let mut harness = start(&env, login());
-    click(&mut harness, "Hobgoblin B");
-    // On a busy machine values land after the table's first draw, which marks them as changed.
-    eve_means_of_profit::table::resort_all(&harness.ctx);
-    snapshot(&mut harness, "build_running");
+    until(&mut harness, "the short count", |h| {
+        shown(h, "1 item short") && shown(h, "Build what is short")
+    });
+    build_ui::click(&mut harness, "Build what is short");
+    for _ in 0..100 {
+        harness.run();
+        if store(&env).plans().expect("the plans").len() == 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let plans = store(&env).plans().expect("the plans");
+    assert_eq!(plans.len(), 1);
+    let plan = plans.first().expect("one plan").id;
+    assert_eq!(
+        store(&env).plan_products(plan).expect("the products"),
+        [mop_core::plan::PlanProduct {
+            type_id: HOBGOBLIN_I,
+            quantity: 4,
+        }]
+    );
+    assert_eq!(
+        eve_means_of_profit::claims::counted_jobs(&store(&env), plan).expect("the counted jobs"),
+        BTreeSet::from([503]),
+        "the plan remembers the job the stockpile counted"
+    );
+    drop(harness);
+
+    assign(&env, 503, plan);
+    let mut harness = start(&env, login());
+    open_plan(&mut harness, "Kit (short)");
+    assert_part(&mut harness, "Hobgoblin I", "Build", "4", None, "4");
+    assert_eq!(
+        store(&env).reserving_plans().expect("reserving"),
+        vec![plan]
+    );
 }

@@ -48,6 +48,13 @@ pub fn resort_request(panel: Id) -> Id {
     panel.with("re-sort")
 }
 
+/// The memory key that asks the table of this panel to sort at once and still mark the cells whose
+/// value changed. A page sets it when the player's own change gave the new values; the table clears
+/// it.
+pub fn marked_resort_request(panel: Id) -> Id {
+    panel.with("re-sort and mark")
+}
+
 /// The row keys the table with this id showed in its last frame, in the order shown. `None` before
 /// the table has drawn. Callers use it to follow a header sort without changing the table.
 pub fn shown_order(ctx: &egui::Context, id: Id) -> Option<Vec<u64>> {
@@ -239,7 +246,7 @@ fn apply_header_click(
             // The player picked a sort, so it takes effect now, with no kept order and no mark.
             state.frozen = None;
             state.changed.clear();
-            state.resort_pending = false;
+            state.resort = Resort::Keep;
             true
         }
         Some(HeaderClick::More) => {
@@ -418,6 +425,18 @@ pub struct TableResponse {
     pub toggled: Option<u64>,
 }
 
+/// What a table does with the next values that change.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Resort {
+    /// It keeps the order the player was reading and marks the changed cells.
+    #[default]
+    Keep,
+    /// It sorts at once and marks nothing.
+    Sort,
+    /// It sorts at once and marks the changed cells.
+    SortAndMark,
+}
+
 /// What the table keeps between frames, under its id.
 #[derive(Debug, Default, Clone)]
 struct State {
@@ -442,8 +461,8 @@ struct State {
     column_ids: Vec<&'static str>,
     /// The value of the resort counter the table has already obeyed.
     resort_seen: u64,
-    /// Whether the next changed value must sort at once instead of keeping the order.
-    resort_pending: bool,
+    /// What was asked for the next changed values.
+    resort: Resort,
     /// What the order and the shown rows were built from, so a frame can tell when they are stale.
     built: Option<Built>,
     /// The row indices in the order the last build gave.
@@ -511,7 +530,7 @@ fn notice_changes(ui: &Ui, columns: &[Column], panel: Id, state: &mut State) -> 
         state.resort_seen = all;
         state.frozen = None;
         state.changed.clear();
-        state.resort_pending = true;
+        state.resort = Resort::Sort;
         resort = true;
     }
     if ui
@@ -520,7 +539,14 @@ fn notice_changes(ui: &Ui, columns: &[Column], panel: Id, state: &mut State) -> 
     {
         state.frozen = None;
         state.changed.clear();
-        state.resort_pending = false;
+        state.resort = Resort::Keep;
+        resort = true;
+    }
+    if ui
+        .data_mut(|data| data.remove_temp::<bool>(marked_resort_request(panel)))
+        .unwrap_or(false)
+    {
+        state.resort = Resort::SortAndMark;
         resort = true;
     }
     resort
@@ -534,10 +560,17 @@ fn arrange(
     now_changed: BTreeSet<(u64, usize)>,
     state: &mut State,
 ) -> (Vec<usize>, usize) {
+    if state.resort == Resort::SortAndMark {
+        state.frozen = None;
+        state.resort = Resort::Keep;
+        state.changed = now_changed;
+        state.last = keys_of(rows, &fresh);
+        return (fresh, 0);
+    }
     if !now_changed.is_empty() {
-        if state.resort_pending {
+        if state.resort == Resort::Sort {
             // The player started this refresh, so it sorts at once instead of keeping the order.
-            state.resort_pending = false;
+            state.resort = Resort::Keep;
         } else if state.frozen.is_none() && !state.last.is_empty() {
             // The first change since the last sort keeps the order the player was reading.
             state.frozen = Some(state.last.clone());
@@ -1628,6 +1661,34 @@ mod tests {
             0
         );
         assert!(!marked_cell(&mut harness, "B", &style));
+    }
+
+    #[test]
+    fn a_marked_re_sort_puts_new_rows_in_place_and_marks_what_changed() {
+        let style = Style::eve_dense();
+        let rows = Arc::new(Mutex::new(value_rows()));
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let mut harness = resort_harness(Arc::clone(&rows), &seen);
+        harness.run_steps(2);
+        harness.get_by_label("Value").click();
+        harness.run_steps(2);
+        assert_eq!(seen.lock().unwrap().order, vec![1, 2, 3]);
+
+        // B moves to the top and the new D belongs between A and C.
+        {
+            let mut rows = rows.lock().unwrap();
+            rows[1] = value_row(2, "B", 400);
+            rows.push(value_row(4, "D", 150));
+        }
+        let panel = Id::new("Re-sort panel");
+        harness
+            .ctx
+            .data_mut(|data| data.insert_temp(marked_resort_request(panel), true));
+        harness.run_steps(3);
+        assert_eq!(seen.lock().unwrap().order, vec![2, 1, 4, 3]);
+        assert!(marked_cell(&mut harness, "B", &style));
+        assert!(!marked_cell(&mut harness, "A", &style));
+        assert!(!marked_cell(&mut harness, "D", &style));
     }
 
     #[test]

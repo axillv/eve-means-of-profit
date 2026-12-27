@@ -36,7 +36,7 @@ const SELECTED_BAR: f32 = 3.0;
 const GROUPS: [&[Page]; 3] = [
     &[Page::Markets, Page::Orders, Page::Wallet],
     &[Page::Stockpiles, Page::Assets, Page::NetWorth],
-    &[Page::Jobs],
+    &[Page::Build, Page::Jobs],
 ];
 
 /// The pages anchored to the bottom of the rail, top to bottom.
@@ -445,7 +445,7 @@ mod tests {
     }
 
     /// The pages the rail hides.
-    const HIDDEN: [Page; 3] = [Page::Today, Page::WhatToBuild, Page::Build];
+    const HIDDEN: [Page; 2] = [Page::Today, Page::WhatToBuild];
 
     /// The horizontal divider lines' y positions, top to bottom.
     fn divider_ys(harness: &Harness<'_, Page>) -> Vec<f32> {

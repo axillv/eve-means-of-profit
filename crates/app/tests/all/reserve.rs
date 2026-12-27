@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::accesskit::{Role, Toggled};
-use egui::{Event, Key, Modifiers, PointerButton, pos2, vec2};
+use egui::{Event, Modifiers, PointerButton, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable, by};
 use eve_means_of_profit::build::prices::Prices;
@@ -37,7 +37,8 @@ use mop_store::reservations::PlanStock;
 use mop_store::{PlanRecord, Store};
 use tempfile::TempDir;
 
-use crate::ui::{click, hover, shown, snapshot, top};
+use crate::build_ui::{self, Card};
+use crate::ui::{hover, shown, until};
 
 #[rustfmt::skip]
 mod claimed;
@@ -56,6 +57,8 @@ const HOBGOBLIN_I: u32 = 2_454;
 const HOBGOBLIN_II: u32 = 2_456;
 const HOBGOBLIN_I_BLUEPRINT: u32 = 2_457;
 const TRITANIUM: u32 = 34;
+/// The dash a cell shows for a zero or missing number.
+const MISSING: &str = eve_means_of_profit::kit::fmt::MISSING;
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE)
@@ -248,6 +251,7 @@ fn job(job_id: i64, runs: u32, at: i64) -> Job {
         status: JobStatus::Active,
         start: 0,
         end: NOW + 3_600,
+        completed: None,
         facility_id: 0,
         station_id: 0,
         output_location_id: at,
@@ -384,6 +388,14 @@ fn plan_order(env: &Env) -> Vec<i64> {
 }
 
 fn start(env: &Env, eve: FakeEve) -> Harness<'static, App> {
+    start_with_market(env, eve, Box::new(EmptyForge))
+}
+
+fn start_with_market(
+    env: &Env,
+    eve: FakeEve,
+    market: Box<dyn BytesHttp + Send>,
+) -> Harness<'static, App> {
     let config = AppConfig {
         data_dir: env.data.clone(),
         cache_dir: env.cache.clone(),
@@ -394,7 +406,7 @@ fn start(env: &Env, eve: FakeEve) -> Harness<'static, App> {
     };
     let mut harness = crate::ui::start_app(vec2(1900.0, 800.0), config);
     crate::ui::no_images(&mut harness);
-    harness.state_mut().shared_mut().market = Arc::new(Prices::new(Box::new(EmptyForge)));
+    harness.state_mut().shared_mut().market = Arc::new(Prices::new(market));
     crate::ui::wait_for_app(&mut harness);
     assert!(
         harness.state_mut().shared_mut().session.loaded(),
@@ -407,99 +419,129 @@ fn start(env: &Env, eve: FakeEve) -> Harness<'static, App> {
     harness
 }
 
-/// The left edge of the Buy list panel, which sits right of the Steps panel.
-fn steps_edge(harness: &Harness<'_, App>) -> f32 {
-    harness.get_by_label("Buy list").rect().min.x
+/// The non-empty cell texts of the Parts row named `name`, left to right.
+fn parts_row(harness: &Harness<'_, App>, name: &str) -> Vec<String> {
+    build_ui::row(harness, Card::Parts, name)
 }
 
-/// The nodes of the Steps row labelled `row`, left to right: position and text, empty cells
-/// left out. The table is wider than its panel, so cells reach past the Buy list's edge; the
-/// row ends where the x-position falls back. Empty when Steps shows no such row.
-fn row_nodes(harness: &Harness<'_, App>, row: &str) -> Vec<(egui::Rect, String)> {
-    let edge = steps_edge(harness);
-    let nodes: Vec<(egui::Rect, Option<String>)> = harness
+/// The non-empty cell texts of the Buy list row named `name`, left to right.
+fn buy_row(harness: &Harness<'_, App>, name: &str) -> Vec<String> {
+    build_ui::row(harness, Card::Buy, name)
+}
+
+/// The lines the Need hover of a part shows, as label and value pairs on the same row.
+fn need_hover(harness: &mut Harness<'_, App>, name: &str) -> Vec<(String, String)> {
+    harness.hover_at(pos2(0.0, 0.0));
+    harness.run_steps(3);
+    let before = texts_with_rects(harness);
+    build_ui::hover(harness, Card::Parts, name, "Need");
+    let nodes = texts_with_rects(harness);
+    // Keep only the tooltip's nodes: the rows drawn once the hover opened.
+    let mut pairs: Vec<(egui::Rect, String)> = nodes
+        .into_iter()
+        .filter(|(rect, text)| !before.iter().any(|(old, same)| same == text && old == rect))
+        .collect();
+    pairs.sort_by(|a, b| {
+        a.0.center()
+            .y
+            .total_cmp(&b.0.center().y)
+            .then_with(|| a.0.min.x.total_cmp(&b.0.min.x))
+    });
+    let mut lines: Vec<(String, String)> = Vec::new();
+    let mut index = 0;
+    while index < pairs.len() {
+        let y = pairs[index].0.center().y;
+        let mut group: Vec<(egui::Rect, String)> = Vec::new();
+        while index < pairs.len() && (pairs[index].0.center().y - y).abs() < 2.0 {
+            group.push(pairs[index].clone());
+            index += 1;
+        }
+        if group.len() >= 2 {
+            group.sort_by(|a, b| a.0.min.x.total_cmp(&b.0.min.x));
+            lines.push((group[0].1.clone(), group[group.len() - 1].1.clone()));
+        }
+    }
+    lines
+}
+
+fn texts_with_rects(harness: &Harness<'_, App>) -> Vec<(egui::Rect, String)> {
+    harness
         .query_all(by().predicate(|node| node.bounding_box().is_some()))
-        .map(|node| (node.rect(), node.value()))
-        .collect();
-    let Some(start) = nodes
-        .iter()
-        .position(|(rect, value)| rect.min.x < edge && value.as_deref() == Some(row))
-    else {
-        return Vec::new();
-    };
-    let y = nodes[start].0.center().y;
-    let mut found = Vec::new();
-    let mut last = f32::MIN;
-    for (rect, value) in &nodes[start..] {
-        if (rect.center().y - y).abs() >= 4.0 {
-            continue;
-        }
-        if rect.min.x < last {
-            break;
-        }
-        last = rect.min.x;
-        if let Some(value) = value
-            && !value.is_empty()
-        {
-            found.push((*rect, value.clone()));
-        }
-    }
-    found
-}
-
-/// The cell of the Steps row labelled `row` in the column headed `header`: its rectangle and
-/// text. Empty cells are left out of `row_nodes`, so an empty cell reads as `None`.
-fn cell(harness: &Harness<'_, App>, row: &str, header: &str) -> Option<(egui::Rect, String)> {
-    const HEADERS: [&str; 13] = [
-        "Item",
-        "Build",
-        "ME",
-        "Need",
-        "Own",
-        "Running",
-        "Make",
-        "Buy",
-        "Runs",
-        "Jobs",
-        "Spare",
-        "Job cost",
-        "Make or buy",
-    ];
-    // The Steps header row: the row of the one "Make or buy" header.
-    let y = harness.get_by_label("Make or buy").rect().center().y;
-    let centres: Vec<(&str, f32)> = HEADERS
-        .iter()
-        .filter_map(|name| {
-            harness
-                .query_all_by_label(name)
-                .find(|node| (node.rect().center().y - y).abs() < 4.0)
-                .map(|node| (*name, node.rect().center().x))
+        .filter_map(|node| {
+            let inner = node.accesskit_node();
+            let text = inner.label().or_else(|| inner.value())?;
+            (!text.is_empty()).then(|| (node.rect(), text.clone()))
         })
-        .collect();
-    row_nodes(harness, row).into_iter().find(|(rect, _)| {
-        let x = rect.center().x;
-        centres
-            .iter()
-            .min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs()))
-            .is_some_and(|(name, _)| *name == header)
-    })
+        .collect()
 }
 
-/// The text of the row's cell in the column headed `header`.
-fn cell_under(harness: &Harness<'_, App>, row: &str, header: &str) -> Option<String> {
-    cell(harness, row, header).map(|(_, text)| text)
+/// The value beside the receipt line labelled `label`.
+fn receipt_value(lines: &[(String, String)], label: &str) -> Option<String> {
+    lines
+        .iter()
+        .find(|(name, _)| name == label)
+        .map(|(_, value)| value.clone())
 }
 
-/// Asserts the Steps row `row` shows `text` under each header.
-fn assert_cells(harness: &Harness<'_, App>, row: &str, expected: &[(&str, &str)]) {
-    for (header, text) in expected {
-        assert_eq!(
-            cell_under(harness, row, header).as_deref(),
-            Some(*text),
-            "{row} {header}: {:?}",
-            row_nodes(harness, row)
-        );
-    }
+/// Asserts the part row shows `make` and `need`, and its Need hover shows `own` and the units
+/// left (`To build` or `To buy`).
+fn assert_part(
+    harness: &mut Harness<'_, App>,
+    name: &str,
+    make: &str,
+    need: &str,
+    own: Option<&str>,
+    left: &str,
+) {
+    let cells = parts_row(harness, name);
+    assert_eq!(cells.first().map(String::as_str), Some(name), "{cells:?}");
+    assert_eq!(
+        cells.get(1).map(String::as_str),
+        Some(make),
+        "{name} Make: {cells:?}"
+    );
+    assert_eq!(
+        cells.get(3).map(String::as_str),
+        Some(need),
+        "{name} Need: {cells:?}"
+    );
+    let lines = need_hover(harness, name);
+    assert_eq!(
+        receipt_value(&lines, "Own"),
+        own.map(str::to_owned),
+        "{name} Own hover: {lines:?}"
+    );
+    let total = if make == "Build" {
+        "To build"
+    } else {
+        "To buy"
+    };
+    assert_eq!(
+        receipt_value(&lines, total),
+        Some(left.to_owned()),
+        "{name} {total} hover: {lines:?}"
+    );
+}
+
+/// Asserts the Buy list row `name` shows these Need, Own and Buy cells.
+fn assert_buy(harness: &Harness<'_, App>, name: &str, need: &str, own: &str, buy: &str) {
+    let cells = buy_row(harness, name);
+    assert_eq!(cells.first().map(String::as_str), Some(name), "{cells:?}");
+    assert_eq!(
+        cells.get(1).map(String::as_str),
+        Some(need),
+        "{name}: {cells:?}"
+    );
+    assert_eq!(
+        cells.get(2).map(String::as_str),
+        Some(own),
+        "{name}: {cells:?}"
+    );
+    assert_eq!(
+        cells.get(3).map(String::as_str),
+        Some(buy),
+        "{name}: {cells:?}"
+    );
 }
 
 /// The seed of these tests: `Hobgoblin A` × 10 taking Main and Alt at Jita, `Hobgoblin B` × 2

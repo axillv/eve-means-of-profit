@@ -12,6 +12,10 @@ fn nothing_selected_shows_no_inspector_on_build_or_assets() {
         Answer::Down,
     );
     loaded(&mut harness);
+    harness
+        .state_mut()
+        .show_page(eve_means_of_profit::rail::Page::Build);
+    harness.run();
     assert_no_inspector(&harness, "Build");
 
     harness
@@ -50,8 +54,7 @@ fn a_click_on_a_step_row_opens_the_inspector_and_escape_or_close_hides_it() {
     );
     loaded(&mut harness);
 
-    harness.get_by_label("Hobgoblin 10").click();
-    harness.run();
+    crate::build_ui::open_plan(&mut harness, "Hobgoblin 10");
     click_first_step(&mut harness);
     assert_eq!(harness.state_mut().shared_mut().selection.item, Some(PAU));
     assert!(shown(&harness, "None owned."));
@@ -86,8 +89,7 @@ fn pin_keeps_the_inspector_open_through_escape_and_close() {
     );
     loaded(&mut harness);
 
-    harness.get_by_label("Hobgoblin 10").click();
-    harness.run();
+    crate::build_ui::open_plan(&mut harness, "Hobgoblin 10");
     click_first_step(&mut harness);
 
     harness.get_by_label("Pin").click();

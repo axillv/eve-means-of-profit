@@ -6,7 +6,7 @@ use egui::{
     Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 
-use super::frame::{Pair, PairHover, pairs_with_hover};
+use super::frame::{Pair, PairHover, pairs_with_hover, pairs_with_hovers};
 use super::{ButtonKind, add_button};
 use crate::theme::{Style, height, space, text, width};
 
@@ -254,6 +254,58 @@ fn setup_card_parts(
         });
     ui.spacing_mut().item_spacing.y = spacing.y;
     clicked
+}
+
+/// Draws a setup card whose first line holds controls: `left` content, then `numbers` at the right
+/// end with one hover each, then `chips` under a card gap. Numbers that do not fit beside the left
+/// content take a line of their own.
+pub fn object_card(
+    ui: &mut Ui,
+    style: &Style,
+    left: impl FnOnce(&mut Ui),
+    numbers: &[Pair<'_>],
+    hovers: &[Option<&str>],
+    chips: impl FnOnce(&mut Ui),
+) {
+    let spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    super::sheet_frame(style)
+        .inner_margin(vec2(space::L, space::M))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                let row_size = vec2(ui.available_width(), height::CONTROL);
+                let (rect, _) = ui.allocate_exact_size(row_size, Sense::hover());
+                let mut row = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                row.spacing_mut().item_spacing.x = space::M;
+                left(&mut row);
+                let width = pairs_width(ui, style, numbers);
+                let free = rect.right() - row.min_rect().right() - space::XL;
+                let (line, from) = if width <= free {
+                    (rect, rect.right() - width)
+                } else {
+                    ui.add_space(space::S);
+                    let (line, _) = ui.allocate_exact_size(row_size, Sense::hover());
+                    (line, line.left())
+                };
+                let mut row = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(Rect::from_min_max(pos2(from, line.top()), line.max))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                row.spacing_mut().item_spacing = Vec2::ZERO;
+                pairs_with_hovers(&mut row, style, numbers, hovers, space::XL);
+                ui.add_space(space::M);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(space::S, space::S);
+                    chips(ui);
+                });
+            });
+        });
+    ui.spacing_mut().item_spacing.y = spacing.y;
 }
 
 /// The width of the Hub settings dialog, in points.

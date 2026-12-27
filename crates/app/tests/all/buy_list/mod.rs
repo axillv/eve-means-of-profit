@@ -1,20 +1,20 @@
 #![cfg(test)]
 
-//! Acceptance tests for the Buy list panel: the rows and totals, the freight services, thin and
-//! missing prices, the typed prices, the refresh button, the multibuy copy, and the screenshots. The
-//! game data is the build 3607705 fixture. Prices come from a fake of Fuzzwork's summary file of
-//! The Forge, and the clock is a value the tests move.
+//! Acceptance tests for the Buy list card of the Build page: its rows and numbers, the freight
+//! services, thin and missing prices, the typed prices, the update button and the multibuy copy.
+//! The game data is the build 3607705 fixture. Prices come from a fake of Fuzzwork's summary file
+//! of The Forge, and the clock is a value the tests move.
 
-mod columns;
 mod copy;
 mod freight;
+mod pictures;
 mod plans;
 mod prices;
 mod refresh;
 mod rows;
-mod snapshots;
 mod typed_price;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::ops::ControlFlow;
@@ -25,12 +25,11 @@ use std::thread;
 use std::time::Duration;
 
 use egui::accesskit::Role;
-use egui::{Event, Id, Key, Modifiers, MouseWheelUnit, OutputCommand, TouchPhase, Vec2, vec2};
+use egui::{Event, Key, Modifiers, OutputCommand, PointerButton, Pos2, Rect, vec2};
+use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable, by};
-use egui_kittest::{Harness, Node, SnapshotResults};
 use eve_means_of_profit::rail::Page;
 use eve_means_of_profit::session::NoEve;
-use eve_means_of_profit::table::{copy_request, has_table};
 use eve_means_of_profit::{App, AppConfig};
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -44,8 +43,10 @@ use mop_market::error::MarketError;
 use mop_market::fuzzwork::{BytesHttp, BytesResponse};
 use mop_sde::{Fetch, FetchError, RouteKind, import};
 use mop_store::{InventionChoice, Store};
-use std::collections::BTreeMap;
 use tempfile::TempDir;
+
+use crate::build_ui::{self, Card, click, close, open_chip, paste_into, pick, press};
+use crate::ui::coloured;
 
 const NOW: i64 = 2_000_000;
 const FIXTURE: &str = "../sde/tests/fixtures/sde-3607705";
@@ -448,7 +449,7 @@ fn start_sized(env: &Env, world: &World, width: f32) -> Harness<'static, App> {
 }
 
 /// `start` in a window of `size`: the Buy list needs the room at 14 px text.
-fn start_window(env: &Env, world: &World, size: Vec2) -> Harness<'static, App> {
+fn start_window(env: &Env, world: &World, size: egui::Vec2) -> Harness<'static, App> {
     let clock = Arc::clone(&world.now);
     let config = AppConfig {
         data_dir: env.data.clone(),
@@ -470,87 +471,11 @@ fn shown(harness: &Harness<'_, App>, text: &str) -> bool {
     harness.query_all_by_label(text).next().is_some()
 }
 
-fn has_value(harness: &Harness<'_, App>, text: &str) -> bool {
-    harness
-        .query_all(by().predicate(|node| node.value().is_some_and(|value| value == text)))
-        .next()
-        .is_some()
-}
-
-/// Clicks the button labelled `label`; when several are, the last one drawn.
-fn click(harness: &mut Harness<'_, App>, label: &str) {
-    let count = harness.get_all_by_label(label).count();
-    assert!(count > 0, "no node labelled {label:?}");
-    harness
-        .get_all_by_label(label)
-        .nth(count - 1)
-        .expect("the button")
-        .click();
-    harness.run();
-}
-
-/// Opens the dropdown that shows `current` and picks `option` from it.
-fn pick(harness: &mut Harness<'_, App>, current: &str, option: &str) {
-    harness
-        .get_by(|node| node.value().is_some_and(|value| value == current))
-        .click();
-    harness.run();
-    click(harness, option);
-}
-
-/// Clicks the single-line box that holds `value`, selects its text and types `text` over it.
-fn type_into(harness: &mut Harness<'_, App>, value: &str, text: &str) {
-    harness
-        .get_by(|node| node.role() == Role::TextInput && node.value().as_deref() == Some(value))
-        .click();
-    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    harness.event(Event::Text(text.to_owned()));
-    harness.run();
-}
-
-/// Types `text` into the price box of the Buy list row labelled `row`, and presses Enter, which
-/// commits it. The Price column is in view at 1280 px, so the table is not scrolled.
-fn type_price(harness: &mut Harness<'_, App>, row: &str, text: &str) {
-    let (_, y) = row_anchor(harness, row);
-    // The price box is the rightmost text box on the row's line.
-    let price_box = harness
-        .query_all(by().predicate(|node| node.role() == Role::TextInput))
-        .filter(|node| (node.rect().center().y - y).abs() < 4.0)
-        .max_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x))
-        .expect("the price box of the row");
-    price_box.click();
-    harness.run();
-    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    if text.is_empty() {
-        harness.key_press(Key::Delete);
-    } else {
-        harness.event(Event::Text(text.to_owned()));
-    }
-    harness.key_press(Key::Enter);
-    harness.run();
-}
-
-/// Scrolls the table that holds the point (`left`, `y`) sideways by `delta` points, and runs the
-/// frames the animated scroll takes.
-fn scroll_table(harness: &mut Harness<'_, App>, left: f32, y: f32, delta: f32) {
-    harness.hover_at(egui::pos2(left + 20.0, y));
-    harness.event(Event::MouseWheel {
-        unit: MouseWheelUnit::Point,
-        delta: vec2(delta, 0.0),
-        phase: TouchPhase::Move,
-        modifiers: Modifiers::NONE,
-    });
-    for _ in 0..30 {
-        harness.step();
-    }
-}
-
-/// Runs frames until a label or a dropdown's chosen text shows, since the prices arrive from the
-/// worker thread.
+/// Runs frames until `label` shows, since prices arrive from the worker thread.
 fn settle(harness: &mut Harness<'_, App>, label: &str) {
     for _ in 0..500 {
         harness.run();
-        if shown(harness, label) || has_value(harness, label) {
+        if shown(harness, label) {
             return;
         }
         thread::sleep(Duration::from_millis(5));
@@ -558,122 +483,48 @@ fn settle(harness: &mut Harness<'_, App>, label: &str) {
     panic!("{label:?} never shown");
 }
 
-/// The Buy list panel that holds `anchor`.
-fn buy_list_panel<'a>(harness: &'a Harness<'_, App>, anchor: Node<'a>) -> Node<'a> {
-    let title_id = harness.get_by_label("Buy list").accesskit_node().id();
-    let mut panel = anchor;
-    while !panel
-        .children_recursive()
-        .any(|node| node.accesskit_node().id() == title_id)
-    {
-        panel = panel.parent().expect("the Buy list tab above the line");
-    }
-    panel
-}
-
-/// The rightmost node labelled `label`: the Buy list is to the right of the Steps panel, which
-/// gives some of its columns the same labels.
-fn rightmost<'h>(harness: &'h Harness<'_, App>, label: &'h str) -> Node<'h> {
-    harness
-        .get_all_by_label(label)
-        .max_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x))
-        .unwrap_or_else(|| panic!("no node labelled {label:?}"))
-}
-
-/// The text and box of each cell on the line that `anchor` is on, left to right, empty cells
-/// left out. The Steps panel has a row of the same name and its table can reach under the Buy
-/// list, so only nodes under the Buy list's own tab are counted.
-fn line_cells(harness: &Harness<'_, App>, anchor: Node<'_>) -> Vec<(egui::Rect, String)> {
-    let anchor_rect = anchor.rect();
-    let panel = buy_list_panel(harness, anchor);
-    let mut found: Vec<(egui::Rect, String)> = panel
-        .children_recursive()
-        .filter(|node| node.accesskit_node().bounding_box().is_some())
-        .filter(|node| (node.rect().center().y - anchor_rect.center().y).abs() < 4.0)
-        .filter(|node| node.rect().min.x >= anchor_rect.min.x - 1.0)
-        // A text box's own text is a child node of the same value; the box is the one to count.
-        .filter(|node| node.accesskit_node().role() != Role::TextRun)
-        .filter_map(|node| node.value().map(|value| (node.rect(), value)))
-        .filter(|(_, value)| !value.is_empty())
-        .collect();
-    found.sort_by(|a, b| a.0.min.x.total_cmp(&b.0.min.x));
-    found
-}
-
-/// The cell texts of the Buy list row labelled `row`, left to right, empty cells left out.
-fn cells(harness: &Harness<'_, App>, row: &str) -> Vec<String> {
-    let anchor = harness
-        .get_all_by_label(row)
-        .max_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x))
-        .expect("the row");
-    line_cells(harness, anchor)
-        .into_iter()
-        .map(|(_, value)| value)
-        .collect()
-}
-
-/// Where the Buy list's row labelled `row` starts: the rightmost label of that name, since the
-/// Buy list is the panel to the right of the Steps panel.
-fn row_anchor(harness: &Harness<'_, App>, row: &str) -> (f32, f32) {
-    harness
-        .get_all_by_label(row)
-        .map(|node| (node.rect().min.x, node.rect().center().y))
-        .max_by(|a, b| a.0.total_cmp(&b.0))
-        .expect("the row")
-}
-
-/// Checks that the Buy list row labelled `row` shows each of the `expected` cell texts.
-fn assert_row(harness: &Harness<'_, App>, row: &str, expected: &[&str]) {
-    let got = cells(harness, row);
-    for text in expected {
-        assert!(
-            got.iter().any(|cell| cell == text),
-            "{row}: no cell {text:?} in {got:?}"
-        );
-    }
-}
-
-/// Scrolls a label into view, points at it and runs enough frames for its tooltip to appear.
-/// The datacore lines make the list taller, so the freight amount sits at the window's lower
-/// edge, where a tooltip opened without scrolling never appears.
-fn hover(harness: &mut Harness<'_, App>, label: &str) {
-    crate::ui::hover(harness, label);
-    for _ in 0..60 {
+/// Runs frames until the row named `name` shows in `card`.
+fn wait_for_row(harness: &mut Harness<'_, App>, card: Card, name: &str) {
+    for _ in 0..500 {
         harness.run();
+        if build_ui::has_row(harness, card, name) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
     }
+    panic!("the row {name:?} in {card:?} never shown");
 }
 
-/// Makes a plan for Hobgoblin II, quantity 10, freight on Jita → Kiainti, and opens its Buy list.
+/// Types the product and quantity in the first step of a new plan and presses Plan.
+fn create_plan(harness: &mut Harness<'_, App>, quantity: u32) {
+    build_ui::type_in(harness, "Search items", "hobgoblin");
+    click(harness, "Hobgoblin II");
+    build_ui::type_in(harness, "Quantity", &quantity.to_string());
+    click(harness, "Plan");
+    harness.run_steps(6);
+}
+
+/// Makes a plan for Hobgoblin II, quantity 10, bought on every part and with freight on
+/// Jita → Kiainti.
 fn buy_list_for(harness: &mut Harness<'_, App>) {
     buy_list_for_quantity(harness, 10);
 }
 
-/// Makes a plan for Hobgoblin II, quantity `quantity`, freight on Jita → Kiainti, and opens its
-/// Buy list.
+/// Makes a plan for Hobgoblin II, quantity `quantity`, bought on every part and with freight on
+/// Jita → Kiainti. The first step builds the construction components at an NPC station; buying
+/// Particle Accelerator Unit leaves the six components and the datacores in the buy list.
 fn buy_list_for_quantity(harness: &mut Harness<'_, App>, quantity: u32) {
-    click(harness, "New plan");
-    type_into(harness, "", "hobgoblin");
-    click(harness, "Hobgoblin II");
-    type_into(harness, "1", &quantity.to_string());
-    // The Buy list's own freight line also reads "No freight", so take the dropdown.
-    harness
-        .query_all(by().predicate(|node| node.value().is_some_and(|value| value == "No freight")))
-        .find(|node| node.accesskit_node().role() == Role::ComboBox)
-        .expect("the freight dropdown")
-        .click();
-    harness.run();
-    click(harness, "Jita → Kiainti");
-}
-
-/// Picks the saved plan named `name` in the Plans list. The other panels' empty states also
-/// offer a `New plan` button, so the first node with the label is the plan's row.
-fn open_saved_plan(harness: &mut Harness<'_, App>, name: &str) {
-    harness
-        .get_all_by_label(name)
-        .next()
-        .unwrap_or_else(|| panic!("the plan {name:?} in the Plans list"))
-        .click();
-    harness.run();
+    create_plan(harness, quantity);
+    wait_for_row(harness, Card::Parts, "Particle Accelerator Unit");
+    build_ui::menu(
+        harness,
+        Card::Parts,
+        "Particle Accelerator Unit",
+        &["Buy instead"],
+    );
+    harness.run_steps(6);
+    pick(harness, "Freight", "Jita to Kiainti");
+    harness.run_steps(4);
 }
 
 /// The Buy list of the complete plan, once the prices are in.
@@ -684,8 +535,7 @@ fn complete_list(
     complete_list_sized(world, services, 1280.0)
 }
 
-/// `complete_list` in a window `width` points wide. The Buy list takes half the Build page's
-/// lower row, and the freight amount needs the room to be hovered.
+/// `complete_list` in a window `width` points wide.
 fn complete_list_sized(
     world: &World,
     services: &[(&'static str, RateCard, RouteKind, Option<u32>)],
@@ -696,7 +546,7 @@ fn complete_list_sized(
     harness.run();
     crate::ui::wait_for_app(&mut harness);
     buy_list_for(&mut harness);
-    settle(&mut harness, "Oldest: 4m");
+    settle(&mut harness, "Updated 4 min ago");
     lock_folders(world).push(env);
     harness
 }
@@ -715,8 +565,7 @@ fn invention_list(world: &World, choice: InventionChoice) -> Harness<'static, Ap
     harness.run();
     crate::ui::wait_for_app(&mut harness);
     buy_list_for_quantity(&mut harness, 8);
-    settle(&mut harness, "Oldest: 4m");
-    click(&mut harness, "Save");
+    settle(&mut harness, "Updated 4 min ago");
     {
         let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
             .expect("the store opens")
@@ -734,8 +583,7 @@ fn invention_list(world: &World, choice: InventionChoice) -> Harness<'static, Ap
     drop(harness);
     let mut harness = start_window(&env, world, size);
     harness.run();
-    open_saved_plan(&mut harness, "New plan");
-    settle(&mut harness, "Oldest: 4m");
+    settle(&mut harness, "Updated 4 min ago");
     lock_folders(world).push(env);
     harness
 }
@@ -745,7 +593,7 @@ fn isk(text: &str) -> Money {
 }
 
 /// The Buy list once the prices are in, from a file made `seconds` before the clock's time. The
-/// frame it returns waits for the age cells, which all read `age`.
+/// frame it returns waits for the header age `age`.
 fn aged_list(world: &World, seconds: i64, age: &str) -> Harness<'static, App> {
     lock(&world.forge).published = NOW - seconds;
     let env = make_env(&standard_services());
@@ -758,33 +606,209 @@ fn aged_list(world: &World, seconds: i64, age: &str) -> Harness<'static, App> {
     harness
 }
 
-/// The price boxes of the Buy list rows labelled `rows`, with what each holds. The Price column
-/// is in view at 1280 px, so the table is not scrolled.
-fn price_boxes(harness: &mut Harness<'_, App>, rows: &[&str]) -> Vec<(egui::Rect, Option<String>)> {
-    rows.iter()
-        .map(|row| price_box_at(harness, row_anchor(harness, row).1))
+/// The texts on screen with their places.
+fn texts(harness: &Harness<'_, App>) -> Vec<(Rect, String)> {
+    harness
+        .query_all(by().predicate(|node| node.bounding_box().is_some()))
+        .filter_map(|node| {
+            let inner = node.accesskit_node();
+            let text = inner.label().or_else(|| inner.value())?;
+            (!text.is_empty()).then(|| (node.rect(), text.clone()))
+        })
         .collect()
 }
 
-/// The rightmost text box on the line at `y`, which is a Buy list row's price box.
-fn price_box_at(harness: &Harness<'_, App>, y: f32) -> (egui::Rect, Option<String>) {
-    harness
-        .query_all(by().predicate(|node| node.role() == Role::TextInput))
-        .filter(|node| (node.rect().center().y - y).abs() < 4.0)
-        .max_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x))
-        .map(|node| (node.rect(), node.value()))
-        .expect("the price box of the row")
+/// The nearest text to the right of `at` on the same row, as a footer or the setup card lays a
+/// value out after its label.
+fn right_text(harness: &Harness<'_, App>, at: Rect) -> Option<(Rect, String)> {
+    texts(harness)
+        .into_iter()
+        .filter(|(rect, _)| {
+            (rect.center().y - at.center().y).abs() < 4.0 && rect.min.x >= at.max.x - 0.5
+        })
+        .min_by(|a, b| a.0.min.x.total_cmp(&b.0.min.x))
+        .filter(|(rect, _)| rect.min.x - at.max.x < 16.0)
 }
 
-/// Whether a pixel inside `area` is coloured rather than grey. The amber of an old price and the
-/// colour of a typed price are coloured; the grey text is not.
-fn coloured(harness: &mut Harness<'_, App>, area: egui::Rect) -> bool {
-    let image = harness.render().expect("the frame draws");
-    image.enumerate_pixels().any(|(x, y, pixel)| {
-        // Pixel centres, in points: the frame is drawn at one pixel per point.
-        let x = f32::from(u16::try_from(x).unwrap_or(u16::MAX)) + 0.5;
-        let y = f32::from(u16::try_from(y).unwrap_or(u16::MAX)) + 0.5;
-        let [r, g, b, _] = pixel.0;
-        area.contains(egui::pos2(x, y)) && r.max(g).max(b) - r.min(g).min(b) > 60
-    })
+/// The value rect of the setup card pair labelled `label`.
+fn setup_value_rect(harness: &Harness<'_, App>, label: &str) -> Rect {
+    let title = harness.get_by_label("Buy list").rect();
+    let at = harness
+        .query_all_by_label(label)
+        .map(|node| node.rect())
+        .filter(|rect| rect.max.y < title.min.y)
+        .min_by(|a, b| a.center().y.total_cmp(&b.center().y))
+        .unwrap_or_else(|| panic!("no setup card label {label:?}"));
+    right_text(harness, at)
+        .unwrap_or_else(|| panic!("no setup card value beside {label:?}"))
+        .0
+}
+
+/// The value rect of the footer pair labelled `label`.
+fn footer_value_rect(harness: &Harness<'_, App>, label: &str) -> Rect {
+    let title = harness.get_by_label("Buy list").rect();
+    let at = harness
+        .query_all_by_label(label)
+        .map(|node| node.rect())
+        .filter(|rect| rect.min.y > title.max.y)
+        .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .unwrap_or_else(|| panic!("no footer label {label:?}"));
+    right_text(harness, at)
+        .unwrap_or_else(|| panic!("no footer value beside {label:?}"))
+        .0
+}
+
+/// The distinct values drawn to the right of `label` in the setup card and the footer.
+fn beside(harness: &Harness<'_, App>, label: &str) -> Vec<String> {
+    let mut values: Vec<String> = Vec::new();
+    for value in build_ui::beside(harness, label) {
+        if values.last() != Some(&value) {
+            values.push(value);
+        }
+    }
+    values
+}
+
+/// The footer value beside `label`.
+fn footer_value(harness: &Harness<'_, App>, label: &str) -> String {
+    beside(harness, label)
+        .last()
+        .cloned()
+        .unwrap_or_else(|| panic!("no value beside {label:?}"))
+}
+
+/// The lines a tooltip at `rect` shows, each line of a multiline tooltip apart.
+fn hover_lines(harness: &mut Harness<'_, App>, rect: Rect) -> Vec<String> {
+    crate::ui::hover_at(harness, rect.center())
+        .into_iter()
+        .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
+        .collect()
+}
+
+/// The lines the footer value beside `label` shows on hover.
+fn footer_hover_lines(harness: &mut Harness<'_, App>, label: &str) -> Vec<String> {
+    let rect = footer_value_rect(harness, label);
+    hover_lines(harness, rect)
+}
+
+/// The lines the setup card Value beside `label` shows on hover.
+fn setup_hover_lines(harness: &mut Harness<'_, App>, label: &str) -> Vec<String> {
+    let rect = setup_value_rect(harness, label);
+    hover_lines(harness, rect)
+}
+
+/// The setup card's Cost hover: its parts and what it leaves out.
+fn cost_lines(harness: &mut Harness<'_, App>) -> Vec<String> {
+    setup_hover_lines(harness, "Cost")
+}
+
+/// The exact cost of the buy list, from the setup card's Cost hover: its To buy part.
+fn buy_cost(harness: &mut Harness<'_, App>) -> Money {
+    let lines = cost_lines(harness);
+    let text = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("To buy "))
+        .unwrap_or_else(|| panic!("no To buy in {lines:?}"));
+    Money::parse_isk(text).expect("an ISK amount")
+}
+
+/// The rect of the first node labelled `text`.
+fn text_rect(harness: &Harness<'_, App>, text: &str) -> Rect {
+    harness
+        .query_all_by_label(text)
+        .next()
+        .unwrap_or_else(|| panic!("no node labelled {text:?}"))
+        .rect()
+}
+
+/// The header cell of the Buy list headed `label`.
+fn buy_header(harness: &Harness<'_, App>, label: &str) -> Rect {
+    let title = harness.get_by_label("Buy list").rect();
+    harness
+        .query_all_by_label(label)
+        .map(|node| node.rect())
+        .filter(|rect| {
+            rect.min.x >= title.min.x - 20.0
+                && rect.min.y > title.min.y
+                && rect.max.y < title.min.y + 100.0
+        })
+        .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .unwrap_or_else(|| panic!("no Buy list header {label:?}"))
+}
+
+/// The lines the last node labelled `label` shows on hover, such as a freight service's
+/// contracts in the Freight popover.
+fn hover_option_lines(harness: &mut Harness<'_, App>, label: &str) -> Vec<String> {
+    let at = harness
+        .get_all_by_label(label)
+        .last()
+        .unwrap_or_else(|| panic!("no node labelled {label:?}"))
+        .rect()
+        .center();
+    crate::ui::hover_at(harness, at)
+        .into_iter()
+        .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
+        .collect()
+}
+
+/// Opens the right-click menu of the Buy list row labelled `row` at its Buy cell.
+fn open_row_menu(harness: &mut Harness<'_, App>, row: &str) {
+    let title = harness.get_by_label("Buy list").rect();
+    let header = buy_header(harness, "Buy");
+    let at = harness
+        .get_all_by_label(row)
+        .map(|node| node.rect())
+        .filter(|rect| rect.min.x >= title.min.x - 20.0)
+        .min_by(|a, b| a.min.x.total_cmp(&b.min.x))
+        .unwrap_or_else(|| panic!("no row {row:?} in the Buy list"));
+    press(
+        harness,
+        Pos2::new(header.center().x, at.center().y),
+        PointerButton::Secondary,
+    );
+}
+
+/// Types `text` into the price menu of the Buy list row labelled `row` and presses Enter. An
+/// empty text clears the typed price.
+fn type_price(harness: &mut Harness<'_, App>, row: &str, text: &str) {
+    open_row_menu(harness, row);
+    let at = harness
+        .query_all(by().predicate(|node| {
+            matches!(node.role(), Role::TextInput | Role::MultilineTextInput)
+                && node.label().as_deref() == Some("Price")
+        }))
+        .last()
+        .unwrap_or_else(|| panic!("no price field in the menu of {row:?}"))
+        .rect()
+        .center();
+    press(harness, at, PointerButton::Primary);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    if text.is_empty() {
+        harness.key_press(Key::Delete);
+    } else {
+        harness.event(Event::Text(text.to_owned()));
+    }
+    harness.run_steps(2);
+    harness.key_press(Key::Enter);
+    harness.run_steps(6);
+}
+
+/// Pastes `text` into the Stock popover's pasted stock field and closes the popover, which saves
+/// it.
+fn paste(harness: &mut Harness<'_, App>, text: &str) {
+    open_chip(harness, "Stock");
+    paste_into(harness, "Paste what you own", text);
+    close(harness);
+    harness.run_steps(6);
+}
+
+/// Checks that the Buy list row labelled `row` shows each of the `expected` cell texts.
+fn assert_row(harness: &Harness<'_, App>, row: &str, expected: &[&str]) {
+    let got = build_ui::row(harness, Card::Buy, row);
+    for text in expected {
+        assert!(
+            got.iter().any(|cell| cell == text),
+            "{row}: no cell {text:?} in {got:?}"
+        );
+    }
 }
