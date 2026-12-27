@@ -19,6 +19,8 @@ use crate::theme::{Style, space, text};
 pub(super) const CARD_ID: &str = "status card";
 const SCROLL_ID: &str = "status card scroll";
 const TOP_ID: &str = "status card to top";
+/// How long after the last scroll event a scroll may still go on, in seconds.
+const SCROLL_REST: f32 = 0.2;
 const MAX_WIDTH: f32 = 480.0;
 const INSET: f32 = space::M;
 const BORDER: f32 = 1.0;
@@ -27,23 +29,44 @@ const SHADOW_Y: i8 = 8;
 const SHADOW_BLUR: u8 = 24;
 const SHADOW_ALPHA: u8 = 140;
 
+/// How the card is to be shown this frame.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Showing {
+    /// Whether there is an error the player has not seen: the card starts at its top.
+    pub new_error: bool,
+    /// Whether a dialog is open: the card stands above it, and the messages' own actions wait,
+    /// because a restart would lose what the dialog has not saved.
+    pub above_dialog: bool,
+}
+
 /// Makes the next card start at its first message.
 pub(crate) fn start_at_top(ctx: &Context) {
     ctx.data_mut(|data| data.insert_temp(Id::new(TOP_ID), true));
 }
 
-/// Draws the card for `indices` of `notices`, scrolled to its top when there is a new error. Returns its layer and whether this frame
-/// was the very first, which egui does not paint.
+/// Draws the card for `indices` of `notices`, scrolled to its top when there is a new error.
+/// Returns its layer and whether this frame was the very first, which egui does not paint.
 pub(crate) fn show(
     ctx: &Context,
     style: &Style,
     notices: &[Notice],
     indices: &[usize],
-    new_error: bool,
+    showing: Showing,
     click: &mut Option<Click>,
 ) -> (LayerId, bool) {
     let asked = ctx.data_mut(|data| data.remove_temp::<bool>(Id::new(TOP_ID)));
-    let to_top = new_error || asked.unwrap_or(false);
+    let to_top = showing.new_error || asked.unwrap_or(false);
+    // A scroll that is still going on would move the list away again: hold the top until it ends.
+    if to_top
+        && ctx.input(|input| {
+            input.smooth_scroll_delta().y != 0.0
+                || input.time_since_last_scroll() < SCROLL_REST
+                || input.pointer.primary_down()
+        })
+    {
+        start_at_top(ctx);
+        ctx.request_repaint();
+    }
     let screen = ctx.content_rect();
     let width = (screen.width() - 2.0 * INSET).clamp(0.0, MAX_WIDTH);
     let max_outer = (screen.height() - style.sizes.status_height - 2.0 * INSET).max(0.0);
@@ -57,7 +80,11 @@ pub(crate) fn show(
     );
     // The size is measured above, so the card is placed right even in the frame it changes in.
     let area = Area::new(Id::new(CARD_ID))
-        .order(Order::Foreground)
+        .order(if showing.above_dialog {
+            Order::Tooltip
+        } else {
+            Order::Foreground
+        })
         .fade_in(false)
         .constrain(false)
         .fixed_pos(position);
@@ -93,7 +120,11 @@ pub(crate) fn show(
                                 Stroke::new(BORDER, style.line),
                             );
                         }
-                        draw_message(ui, style, notice, index, inner_width, click);
+                        let at = Place {
+                            index,
+                            actions_wait: showing.above_dialog,
+                        };
+                        draw_message(ui, style, notice, at, inner_width, click);
                     }
                 });
         });
@@ -116,11 +147,18 @@ fn frame(style: &Style) -> Frame {
         })
 }
 
+/// Which message a card row shows, and whether its own action waits for a dialog to close.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    index: usize,
+    actions_wait: bool,
+}
+
 fn draw_message(
     ui: &mut Ui,
     style: &Style,
     notice: &Notice,
-    index: usize,
+    at: Place,
     inner_width: f32,
     click: &mut Option<Click>,
 ) {
@@ -141,7 +179,7 @@ fn draw_message(
         pos2(rect.left() + PAD_X, rect.top() + PAD_Y),
         vec2(content_width, TOP_ROW),
     );
-    draw_top_row(ui, style, notice, index, row, click);
+    draw_top_row(ui, style, notice, at, row, click);
     let text_rect = Rect::from_min_size(
         pos2(rect.left() + PAD_X, row.bottom() + ROW_GAP),
         vec2(content_width, text_height),
@@ -199,7 +237,7 @@ fn draw_top_row(
     ui: &mut Ui,
     style: &Style,
     notice: &Notice,
-    index: usize,
+    at: Place,
     row: Rect,
     click: &mut Option<Click>,
 ) {
@@ -233,7 +271,12 @@ fn draw_top_row(
             pos2(dismiss_rect.left() - BTN_GAP - width, row.top()),
             vec2(width, BUTTON_HEIGHT),
         );
-        if button_at(ui, style, rect, label, ButtonOf::Action(notice.id)).clicked() {
+        let mut place = ui.new_child(UiBuilder::new().max_rect(rect));
+        if at.actions_wait {
+            place.disable();
+        }
+        if button_at(&mut place, style, rect, label, ButtonOf::Action(notice.id)).clicked() {
+            let index = at.index;
             set_click(click, Click::MessageAction { index, action });
         }
     }
@@ -246,6 +289,6 @@ fn draw_top_row(
     )
     .clicked()
     {
-        set_click(click, Click::Dismiss { index });
+        set_click(click, Click::Dismiss { index: at.index });
     }
 }
