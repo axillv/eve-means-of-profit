@@ -50,7 +50,7 @@ mod tests {
     use rusqlite::Connection;
     use tempfile::TempDir;
 
-    use crate::ui::{click, coloured, hover, on_row, shown, until};
+    use crate::ui::{click, coloured, hover, on_row, shown};
 
     const NOW: i64 = 1_000_000;
     const DAY: i64 = 86_400;
@@ -512,6 +512,24 @@ mod tests {
         harness
     }
 
+    /// Runs single frames until `done` holds, with a pause between them for the worker. A read
+    /// that ends asks for a frame at any moment, so the frames are not expected to go quiet.
+    fn until(
+        harness: &mut Harness<'_, Bench>,
+        what: &str,
+        done: impl Fn(&Harness<'_, Bench>) -> bool,
+    ) {
+        for _ in 0..1_000 {
+            harness.step();
+            if done(harness) {
+                harness.run_steps(2);
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{what} did not show");
+    }
+
     /// Runs frames until the reads settle and nothing has been rebuilt for a while.
     fn settle(harness: &mut Harness<'_, Bench>) {
         let mut last = (u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX);
@@ -697,9 +715,7 @@ mod tests {
         );
         let mut harness = page_harness(shared);
         settle(&mut harness);
-        for _ in 0..20 {
-            harness.run();
-        }
+        harness.run_steps(20);
         assert!(http.calls().is_empty());
         assert!(!shown(&harness, "Updating…"));
     }
