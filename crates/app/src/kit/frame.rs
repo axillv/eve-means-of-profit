@@ -157,8 +157,16 @@ pub fn pairs(ui: &mut Ui, style: &Style, pairs: &[Pair<'_>]) {
     pairs_with_hover(ui, style, pairs, None);
 }
 
-/// Draws `pairs`, with the value of the pair at `hover.0` showing `hover.1` on hover.
-fn pairs_with_hover(ui: &mut Ui, style: &Style, pairs: &[Pair<'_>], hover: Option<(usize, &str)>) {
+/// The hover a pair shows: the pair's index and the closure that draws the hover.
+pub type PairHover<'a> = (usize, &'a dyn Fn(&mut Ui));
+
+/// Draws `pairs`, with the value of the pair at `hover.0` showing the hover `hover.1` draws.
+pub fn pairs_with_hover(
+    ui: &mut Ui,
+    style: &Style,
+    pairs: &[Pair<'_>],
+    hover: Option<PairHover<'_>>,
+) {
     for (index, pair) in pairs.iter().enumerate() {
         if index > 0 {
             ui.add_space(space::XL);
@@ -174,10 +182,10 @@ fn pairs_with_hover(ui: &mut Ui, style: &Style, pairs: &[Pair<'_>], hover: Optio
                 .font(text::BODY.font())
                 .color(tone_color(style, pair.tone)),
         );
-        if let Some((at, reason)) = hover
+        if let Some((at, draw)) = hover
             && at == index
         {
-            value.on_hover_text(reason);
+            value.on_hover_ui(|ui| draw(ui));
         }
     }
 }
@@ -223,7 +231,14 @@ pub fn footer_with_hover(
                 .layout(Layout::left_to_right(Align::Center)),
         );
         row.spacing_mut().item_spacing = Vec2::ZERO;
-        pairs_with_hover(&mut row, style, pairs, hover);
+        if let Some((at, reason)) = hover {
+            let draw = |ui: &mut Ui| {
+                ui.label(reason);
+            };
+            pairs_with_hover(&mut row, style, pairs, Some((at, &draw)));
+        } else {
+            pairs_with_hover(&mut row, style, pairs, None);
+        }
         row.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some(action) = action {
                 clicked = add_button(ui, style, action, ButtonKind::Primary).clicked();

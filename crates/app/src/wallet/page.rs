@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui::{
-    Align, Area, Color32, Context, CornerRadius, Id, Key, Label, Layout, Order, Rect, Response,
-    RichText, Sense, Ui, UiBuilder, WidgetInfo, WidgetType, pos2, vec2,
+    Align, Color32, Context, Id, Label, Layout, Rect, Response, RichText, Sense, Ui, UiBuilder,
+    vec2,
 };
 use mop_core::industry::TypeId;
 use mop_core::ledger::{Kind, LedgerError};
@@ -18,18 +18,19 @@ use crate::characters::{self, JeveWallet};
 use crate::empty;
 use crate::kit::cards::{Setup, setup_card, table_card};
 use crate::kit::character_filter::{self, Entry, Pick};
-use crate::kit::controls::{self, ChipState};
+use crate::kit::controls;
 use crate::kit::fmt::{self, Separators};
 use crate::kit::frame::{self, Header, Pair, ValueTone};
+use crate::kit::notes;
 use crate::kit::numbers;
+use crate::kit::one_of::one_of;
 use crate::kit::tabs::view_tabs;
-use crate::kit::{self, notes};
 use crate::orders::rows::{civil_from_days, utc_text};
 use crate::rail::Page;
 use crate::status::Notice;
 use crate::table::Table;
 use crate::table::model::{Cell, Column, ColumnKind, Direction, Row, SortKey, row_height};
-use crate::theme::{Style, height, space, text, width};
+use crate::theme::{Style, height, space, text};
 use crate::wallet::data::{self, History, Listed, Worth};
 use crate::wallet::model::{self, Flow, Input, Model, Period, Side};
 
@@ -43,8 +44,6 @@ const LOAD_ERROR: &str = "Wallet history failed to load.";
 const PURCHASES_HOVER: &str = "Filled buy orders have no journal line";
 /// Seconds in one day.
 const ONE_DAY: i64 = 86_400;
-/// The width of the chosen row's amber bar in a one-of popup.
-const CHOSEN_BAR: f32 = 2.0;
 /// The narrowest Type column of the ledger table.
 const LEDGER_TYPE_MIN: f32 = 160.0;
 /// The width of the Entries column of the ledger table.
@@ -730,7 +729,14 @@ fn age_text(cx: &Shared, page: &WalletPage) -> (String, bool) {
     // A floor at 0 is meant: a wallet fetch stamped after now (clock skew) reads as just now.
     let age = now.saturating_sub(at).max(0);
     let stale = age > ONE_DAY;
-    let ago = if age < 60 {
+    (format!("Updated {}", age_words(age)), stale)
+}
+
+/// How long ago a time was, in the page header's words: `just now`, `4 min ago`, `2 h ago`,
+/// `1 day ago` or `3 days ago`. A negative age reads as `just now`.
+pub(crate) fn age_words(age: i64) -> String {
+    let age = age.max(0);
+    if age < 60 {
         "just now".to_owned()
     } else if age < 3_600 {
         format!("{} min ago", age / 60)
@@ -743,8 +749,7 @@ fn age_text(cx: &Shared, page: &WalletPage) -> (String, bool) {
         } else {
             format!("{days} days ago")
         }
-    };
-    (format!("Updated {ago}"), stale)
+    }
 }
 
 fn draw(ui: &mut Ui, cx: &mut Shared, page: &mut WalletPage, listed: &[Listed], jeve: JeveWallet) {
@@ -969,12 +974,14 @@ fn draw_setup(
             if let Some(picked) = one_of(
                 ui,
                 &style,
+                "wallet one of",
                 "Period",
                 period.label(),
                 &period_options,
                 &mut open_period,
                 &mut period_rect,
                 false,
+                None,
             ) {
                 new_period = Some(picked);
             }
@@ -994,98 +1001,6 @@ fn draw_setup(
         page.period = picked;
         save_setting(cx, page, PERIOD_SETTING, picked.code());
     }
-}
-
-/// One row of a one-of popup, its word in the body face and the chosen row filled with an amber bar.
-fn option_row(ui: &mut Ui, style: &Style, label: &str, chosen: bool) -> bool {
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), height::CONTROL), Sense::click());
-    if chosen {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::ZERO, style.sel);
-        let bar = Rect::from_min_size(rect.min, vec2(CHOSEN_BAR, rect.height()));
-        ui.painter()
-            .rect_filled(bar, CornerRadius::ZERO, style.accent);
-    }
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), text::LABEL.font(), style.text);
-    let pos = pos2(
-        rect.left() + space::S,
-        rect.center().y - galley.size().y / 2.0,
-    );
-    ui.painter().galley(pos, galley, style.text);
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
-    response.clicked()
-}
-
-/// Draws a one-of chip and its list popover. Returns the option clicked this frame.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one popover: its chip words, options, open flag, last rectangle and chip size"
-)]
-fn one_of<T: Copy + PartialEq>(
-    ui: &mut Ui,
-    style: &Style,
-    label: &str,
-    value: &str,
-    options: &[(T, &str)],
-    open: &mut bool,
-    popup_rect: &mut Option<Rect>,
-    compact: bool,
-) -> Option<T> {
-    let state = if *open {
-        ChipState::Open
-    } else {
-        ChipState::Plain
-    };
-    let anchor = if compact {
-        controls::compact_chip(ui, style, label, value, state)
-    } else {
-        controls::chip(ui, style, label, value, state)
-    };
-    if anchor.clicked() {
-        *open = !*open;
-    }
-    if !*open {
-        return None;
-    }
-    let popup = popup_rect.unwrap_or(Rect::NOTHING);
-    let outside = ui.input(|input| {
-        input.key_pressed(Key::Escape)
-            || (input.pointer.primary_clicked()
-                && input
-                    .pointer
-                    .interact_pos()
-                    .is_some_and(|at| !popup.contains(at) && !anchor.rect.contains(at)))
-    });
-    if outside {
-        *open = false;
-        return None;
-    }
-    let id = ui.make_persistent_id(("wallet one of", label));
-    let shown = Area::new(id.with("popup"))
-        .order(Order::Foreground)
-        .fixed_pos(pos2(anchor.rect.left(), anchor.rect.bottom() + space::XS))
-        .show(ui.ctx(), |ui| {
-            let mut picked = None;
-            kit::sheet_body(ui, style, vec2(space::XS, space::XS), |ui| {
-                ui.set_width(width::POPOVER);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for (option, option_label) in options {
-                    if option_row(ui, style, option_label, *option_label == value) {
-                        picked = Some(*option);
-                    }
-                }
-            });
-            picked
-        });
-    popup_rect.replace(shown.response.rect);
-    let picked = shown.inner;
-    if picked.is_some() {
-        *open = false;
-    }
-    picked
 }
 
 fn history_is_empty(history: &History) -> bool {
@@ -1145,12 +1060,14 @@ fn draw_tables(ui: &mut Ui, cx: &mut Shared, page: &mut WalletPage, actions: &mu
                     if let Some(picked) = one_of(
                         ui,
                         &style,
+                        "wallet one of",
                         "Type",
                         value,
                         &options,
                         &mut open_kind,
                         &mut kind_rect,
                         true,
+                        None,
                     ) {
                         kind = picked;
                     }

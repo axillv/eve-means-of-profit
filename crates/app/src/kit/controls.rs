@@ -163,8 +163,81 @@ pub fn text_input(
     width: f32,
     align: Align,
 ) -> Response {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height::CONTROL), Sense::hover());
+    input_field(
+        ui,
+        style,
+        text,
+        label,
+        None,
+        width,
+        height::CONTROL,
+        text::BODY,
+        align,
+    )
+}
+
+/// Draws a search field: a text field with `hint` in grey while it is empty. Its accessible name
+/// is the hint. `compact` draws it 24 points tall in the small text.
+pub fn search_input(
+    ui: &mut Ui,
+    style: &Style,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+    compact: bool,
+) -> Response {
+    let (field_height, font) = if compact {
+        (height::COMPACT, text::LABEL)
+    } else {
+        (height::CONTROL, text::BODY)
+    };
+    input_field(
+        ui,
+        style,
+        text,
+        hint,
+        Some(hint),
+        width,
+        field_height,
+        font,
+        Align::Min,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one field: its text, names, optional hint, width, height, font and alignment"
+)]
+fn input_field(
+    ui: &mut Ui,
+    style: &Style,
+    text: &mut String,
+    label: &str,
+    hint: Option<&str>,
+    width: f32,
+    field_height: f32,
+    font: text::Text,
+    align: Align,
+) -> Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, field_height), Sense::hover());
     paint_field(ui, style, rect, style.line);
+    if let Some(hint) = hint
+        && text.is_empty()
+    {
+        let rich = RichText::new(hint).font(font.font()).color(style.mute);
+        let max_text = (rect.width() - 2.0 * FIELD_PAD).max(0.0);
+        let galley = WidgetText::from(rich).into_galley(
+            ui,
+            Some(TextWrapMode::Truncate),
+            max_text,
+            font.font(),
+        );
+        let pos = pos2(
+            rect.left() + FIELD_PAD,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(pos, galley, style.mute);
+    }
     let mut child = ui.new_child(
         UiBuilder::new()
             .max_rect(rect)
@@ -173,7 +246,7 @@ pub fn text_input(
     let current = text.clone();
     let response = child.add(
         TextEdit::singleline(text)
-            .font(text::BODY.font())
+            .font(font.font())
             .text_color(style.text)
             .frame(Frame::NONE.inner_margin(Margin::symmetric(8, 0)))
             .desired_width(rect.width())

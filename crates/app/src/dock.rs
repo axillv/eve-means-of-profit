@@ -12,7 +12,6 @@ use mop_store::Store;
 use mop_store::StoreError;
 
 use crate::Shared;
-use crate::assets::AssetsPanel;
 use crate::characters::CharactersPanel;
 use crate::jobs::JobsPanel;
 use crate::kit::{self, ButtonKind, SheetHeader, add_small_button};
@@ -20,9 +19,6 @@ use crate::net_worth::NetWorthPanel;
 use crate::orders::OrdersPanel;
 use crate::table::{copy_request, has_table, resort_request, rows_moved};
 use crate::theme::Style;
-
-/// The Assets panels the Panels menu lists. The Item inspector floats outside the dock.
-pub const ASSETS_PANELS: [AssetsPanel; 2] = [AssetsPanel::Places, AssetsPanel::Assets];
 
 /// The Net worth panels the Panels menu lists.
 pub const NET_WORTH_PANELS: [NetWorthPanel; 3] = [
@@ -34,14 +30,6 @@ pub const NET_WORTH_PANELS: [NetWorthPanel; 3] = [
 /// The Characters panels the Panels menu lists.
 pub const CHARACTERS_PANELS: [CharactersPanel; 2] =
     [CharactersPanel::Characters, CharactersPanel::JeveData];
-
-/// The Assets page: Places at 25%, Assets at 75%.
-pub fn assets_layout() -> DockState<AssetsPanel> {
-    let mut dock = DockState::new(vec![AssetsPanel::Places]);
-    let surface = dock.main_surface_mut();
-    surface.split_right(NodeIndex::root(), 0.25, vec![AssetsPanel::Assets]);
-    dock
-}
 
 /// The Net worth page: Net worth on top at 60%, By character and Right now side by side below it.
 pub fn net_worth_layout() -> DockState<NetWorthPanel> {
@@ -703,13 +691,6 @@ mod tests {
         let layout = sample_layout();
         assert_eq!(tabs(&layout).len(), SAMPLE_PANELS.len());
         each_page_lists_each_panel_once(&layout, &SAMPLE_PANELS, SamplePanel::title);
-    }
-
-    #[test]
-    fn the_assets_page_lists_each_panel_once() {
-        let layout = assets_layout();
-        assert_eq!(tabs(&layout).len(), ASSETS_PANELS.len());
-        each_page_lists_each_panel_once(&layout, &ASSETS_PANELS, AssetsPanel::title);
     }
 
     #[test]

@@ -383,6 +383,14 @@ mod tests {
     }
 
     fn start_with(env: &Env, eve: Box<dyn EveAccess>, size: egui::Vec2) -> Harness<'static, App> {
+        let mut harness = start_unread(env, eve, size);
+        crate::ui::wait_for_app(&mut harness);
+        harness
+    }
+
+    /// The app on the Build page before what the page asked for is read, for a test that holds
+    /// that read back.
+    fn start_unread(env: &Env, eve: Box<dyn EveAccess>, size: egui::Vec2) -> Harness<'static, App> {
         let config = AppConfig {
             data_dir: env.data.clone(),
             cache_dir: env.cache.clone(),
@@ -396,7 +404,6 @@ mod tests {
         harness
             .state_mut()
             .show_page(eve_means_of_profit::rail::Page::Build);
-        crate::ui::wait_for_app(&mut harness);
         harness
     }
 
@@ -775,7 +782,7 @@ mod tests {
         });
         let state = fake_state(&env);
         lock(&state).hold = true;
-        let mut harness = start_with(
+        let mut harness = start_unread(
             &env,
             Box::new(FakeEve {
                 state: Arc::clone(&state),
