@@ -9,7 +9,7 @@
     clippy::integer_division
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::industry::TypeId;
@@ -479,6 +479,31 @@ pub fn newest<'a>(
         }
     }
     newest
+}
+
+/// The contracts of `character` as the newest copies show them. A contract its own list is too old
+/// to hold, but another own character's list has, is added when it is a side of it.
+pub fn up_to_date(
+    list: ContractList<'_>,
+    character: i64,
+    newest: &BTreeMap<i64, (i64, &Contract)>,
+) -> Vec<Contract> {
+    let mut own = list.contracts.to_vec();
+    for contract in &mut own {
+        catch_up(contract, list.at, newest);
+    }
+    let held: BTreeSet<i64> = own.iter().map(|contract| contract.contract_id).collect();
+    own.extend(
+        newest
+            .values()
+            .filter(|(at, contract)| {
+                *at > list.at
+                    && !held.contains(&contract.contract_id)
+                    && (contract.issuer_id == character || contract.acceptor_id == character)
+            })
+            .map(|(_, contract)| (*contract).clone()),
+    );
+    own
 }
 
 /// Brings a contract listed at `at` up to a newer copy of it: its state, who accepted it and when.
@@ -1036,6 +1061,27 @@ mod tests {
             (ContractStatus::Finished, OTHER, Some(COMPLETED))
         );
         assert_eq!(counted(sent, FRESH), Counted::default());
+    }
+
+    #[test]
+    fn a_side_whose_list_is_older_than_the_contract_still_gets_its_part() {
+        // Sold to an own character for 240M at COMPLETED; the buyer's lists are all older.
+        let trade = sold();
+        let newest = newest([ContractList {
+            at: 5_000,
+            contracts: std::slice::from_ref(&trade),
+        }]);
+        let old = |at| ContractList { at, contracts: &[] };
+        let buyer = up_to_date(old(ISSUED - 1), OTHER, &newest);
+        let sums = count(&buyer, OTHER, at(ISSUED - 1, ISSUED - 1)).expect("counts");
+        assert_eq!(sums.received, BTreeMap::from([(GILA, 1)]));
+        assert_eq!(sums.wallet, isk("-240,000,000.00"));
+        let seller = up_to_date(old(ISSUED - 1), ME, &newest);
+        let sums = count(&seller, ME, at(ISSUED - 1, ISSUED - 1)).expect("counts");
+        assert_eq!(sums.given, BTreeMap::from([(GILA, 1)]));
+        assert_eq!(sums.wallet, isk("240,000,000.00"));
+        assert_eq!(up_to_date(old(ISSUED - 1), 7, &newest), [], "not a side");
+        assert_eq!(up_to_date(old(5_000), OTHER, &newest), [], "not older");
     }
 
     #[test]

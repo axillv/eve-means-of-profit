@@ -979,7 +979,8 @@ impl Look<'_> {
                 ));
             }
             lines.push(("Issued".to_owned(), utc_text(line.issued)));
-            lines.push(match line.ended {
+            // How an unlisted contract ended, and when, is not known.
+            lines.push(match line.ended.filter(|_| line.state != State::Unlisted) {
                 Some(ended) => ("Ended".to_owned(), utc_text(ended)),
                 None => ("Expires".to_owned(), utc_text(line.expires)),
             });

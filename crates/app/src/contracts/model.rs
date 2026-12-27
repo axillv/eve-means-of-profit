@@ -353,7 +353,7 @@ fn line(
         | State::Unlisted => Some(
             contract
                 .completed
-                .unwrap_or_else(|| kept.gone_at.unwrap_or(contract.expires)),
+                .unwrap_or_else(|| kept.gone_at.unwrap_or(contract.expires.min(input.now))),
         ),
     };
     let (place, place_full) = place(input, contract);

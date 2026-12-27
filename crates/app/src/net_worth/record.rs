@@ -155,18 +155,19 @@ pub(crate) fn contract_lists(session: &Session) -> Vec<ContractList<'_>> {
         .collect()
 }
 
-/// A character's contracts, each brought up to the newest copy any own character holds.
+/// A character's contracts, each brought up to the newest copy any own character holds, with the
+/// ones made after its own list was.
 fn own_contracts(session: &Session, id: u64) -> Option<Vec<Contract>> {
     let list = contract_list(session.character_data(id))?;
     let newest = contracts::newest(contract_lists(session));
-    let mut own = list.contracts.to_vec();
-    for contract in &mut own {
-        contracts::catch_up(contract, list.at, &newest);
-    }
-    Some(own)
+    Some(contracts::up_to_date(
+        list,
+        i64::try_from(id).ok()?,
+        &newest,
+    ))
 }
 
-/// The characters whose own copy of a contract is older than the one a changed character holds.
+/// The characters whose contracts a changed character's newer list brings up to date.
 fn sharing(session: &Session, changed: &[u64]) -> Vec<u64> {
     let newest = contracts::newest(
         changed
@@ -179,11 +180,11 @@ fn sharing(session: &Session, changed: &[u64]) -> Vec<u64> {
         .map(|character| character.id)
         .filter(|id| !changed.contains(id))
         .filter(|id| {
-            contract_list(session.character_data(*id)).is_some_and(|list| {
-                list.contracts
-                    .iter()
-                    .any(|own| contracts::catch_up(&mut own.clone(), list.at, &newest))
-            })
+            contract_list(session.character_data(*id))
+                .zip(i64::try_from(*id).ok())
+                .is_some_and(|(list, character)| {
+                    contracts::up_to_date(list, character, &newest) != list.contracts
+                })
         })
         .collect()
 }
