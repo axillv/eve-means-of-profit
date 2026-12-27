@@ -30,7 +30,7 @@ fn page_panels(page: Page) -> &'static [&'static str] {
         Page::Jobs => &["Industry jobs"],
         Page::Orders => &["Orders"],
         Page::NetWorth => &["Net worth", "By character", "Right now"],
-        Page::Characters => &["Characters", "jEve data"],
+        Page::Characters => &["Accounts", "jEve data"],
         Page::Setup => &["Facilities", "Freight services", "Price rules"],
     }
 }
