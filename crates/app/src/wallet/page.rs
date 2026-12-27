@@ -1024,7 +1024,7 @@ fn option_row(ui: &mut Ui, style: &Style, label: &str, chosen: bool) -> bool {
     clippy::too_many_arguments,
     reason = "one popover: its chip words, options, open flag, last rectangle and chip size"
 )]
-fn one_of<T: Copy + PartialEq>(
+pub(crate) fn one_of<T: Copy + PartialEq>(
     ui: &mut Ui,
     style: &Style,
     label: &str,
@@ -1415,12 +1415,12 @@ fn cell_font(semibold: bool) -> egui::FontId {
     }
 }
 
-fn paint_cell(ui: &mut Ui, text: &str, color: Color32, semibold: bool) -> Response {
+pub(crate) fn paint_cell(ui: &mut Ui, text: &str, color: Color32, semibold: bool) -> Response {
     let rich = RichText::new(text).font(cell_font(semibold)).color(color);
     ui.add(Label::new(rich).selectable(false))
 }
 
-fn cut_cell(ui: &mut Ui, text: &str, color: Color32) -> (Response, bool) {
+pub(crate) fn cut_cell(ui: &mut Ui, text: &str, color: Color32) -> (Response, bool) {
     let room = ui.available_width();
     let font = cell_font(false);
     let width = ui

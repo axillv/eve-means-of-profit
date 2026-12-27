@@ -133,6 +133,18 @@ pub fn setup_card(
     setup: Setup<'_>,
     chips: impl FnOnce(&mut Ui),
 ) -> bool {
+    setup_card_with_hover(ui, style, setup, None, chips)
+}
+
+/// Draws the setup card as [`setup_card`], and the numbers show `hover` while the pointer is over
+/// them.
+pub fn setup_card_with_hover(
+    ui: &mut Ui,
+    style: &Style,
+    setup: Setup<'_>,
+    hover: Option<&dyn Fn(&mut Ui)>,
+    chips: impl FnOnce(&mut Ui),
+) -> bool {
     // The line, the gap and the chips are exact: none of them takes the layout's item spacing.
     let spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -174,11 +186,19 @@ pub fn setup_card(
                                 ui.add_space(space::M);
                             }
                             let width = pairs_width(ui, style, setup.numbers);
-                            ui.allocate_ui_with_layout(
+                            let drawn = ui.allocate_ui_with_layout(
                                 vec2(width, height::CONTROL),
                                 Layout::left_to_right(Align::Center),
                                 |ui| pairs(ui, style, setup.numbers),
                             );
+                            if let Some(hover) = hover {
+                                ui.interact(
+                                    drawn.response.rect,
+                                    ui.id().with("setup numbers"),
+                                    Sense::hover(),
+                                )
+                                .on_hover_ui(|ui| hover(ui));
+                            }
                         }
                     });
                 }
