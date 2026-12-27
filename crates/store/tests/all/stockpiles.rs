@@ -1,8 +1,13 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use mop_core::stockpile::{Characters, Filter, Include, Place, Source, Stockpile, Target};
-use mop_store::{Store, StoreError};
+use mop_core::freight::{Packing, RateCard};
+use mop_core::stockpile::{
+    Characters, DEFAULT_WARN_UNDER, Filter, Include, Place, Source, Stockpile, Target,
+};
+use mop_market::book::PriceRule;
+use mop_sde::RouteKind;
+use mop_store::{PlanRecord, Store, StoreError};
 use rusqlite::Connection;
 
 #[cfg(test)]
@@ -25,6 +30,27 @@ mod tests {
             type_id,
             units,
             ignore_multiplier: false,
+            ..Target::default()
+        }
+    }
+
+    fn plan_named(name: &str) -> PlanRecord {
+        PlanRecord {
+            id: 0,
+            name: name.to_owned(),
+            product: 100,
+            quantity: 1,
+            build: BTreeSet::new(),
+            me: BTreeMap::new(),
+            manufacturing: None,
+            reactions: None,
+            price_rule: PriceRule::WalkSell,
+            route: None,
+            service: None,
+            packing: Packing::TopUp,
+            pasted_stock: String::new(),
+            created_at: 0,
+            updated_at: 0,
         }
     }
 
@@ -61,6 +87,9 @@ mod tests {
                     sources: sources(&[Source::Assets, Source::Jobs]),
                 },
             ],
+            warn_under: DEFAULT_WARN_UNDER,
+            freight: None,
+            materials_at: Place::Everywhere,
         }
     }
 
@@ -85,6 +114,9 @@ mod tests {
                 targets: vec![target(100, 1)],
                 includes: vec![include(kit, 3)],
                 filters: vec![],
+                warn_under: DEFAULT_WARN_UNDER,
+                freight: None,
+                materials_at: Place::Everywhere,
             })
             .expect("save");
         id
@@ -122,6 +154,9 @@ mod tests {
                 targets: vec![],
                 includes: vec![],
                 filters: vec![],
+                warn_under: DEFAULT_WARN_UNDER,
+                freight: None,
+                materials_at: Place::Everywhere,
             }
         );
     }
@@ -192,6 +227,13 @@ mod tests {
                     ..good.clone()
                 },
                 StoreError::InvalidStockpile("multiplier must be 1 or more".to_owned()),
+            ),
+            (
+                Stockpile {
+                    warn_under: 101,
+                    ..good.clone()
+                },
+                StoreError::InvalidStockpile("warn under must be 0 to 100".to_owned()),
             ),
             (
                 Stockpile {
@@ -330,6 +372,9 @@ mod tests {
                 targets: vec![target(100, 1)],
                 includes: vec![],
                 filters: vec![],
+                warn_under: DEFAULT_WARN_UNDER,
+                freight: None,
+                materials_at: Place::Everywhere,
             })
             .expect("save");
         store.delete_stockpile(kit).expect("delete");
@@ -444,6 +489,227 @@ mod tests {
                 && what.contains(&format!("row {filter}"))
                 && what.contains("place_kind")),
             "{err}"
+        );
+    }
+
+    fn empty_stockpile(id: i64, name: &str) -> Stockpile {
+        Stockpile {
+            id,
+            name: name.to_owned(),
+            group: None,
+            multiplier: 1,
+            targets: vec![],
+            includes: vec![],
+            filters: vec![],
+            warn_under: DEFAULT_WARN_UNDER,
+            freight: None,
+            materials_at: Place::Everywhere,
+        }
+    }
+
+    #[test]
+    fn a_stockpile_round_trips_warn_under_freight_materials_and_followed_targets() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Jita to Amarr").expect("hub");
+        let route = store.add_route(30_000_142, 30_002_187).expect("route");
+        let service = store
+            .add_service(
+                route,
+                "Freight",
+                &RateCard::default(),
+                RouteKind::Shortest,
+                None,
+            )
+            .expect("service");
+        let id = store
+            .create_stockpile("Kit", Some("Drones"))
+            .expect("create");
+        let mut saved = Stockpile {
+            id,
+            name: "Kit".to_owned(),
+            group: Some("Drones".to_owned()),
+            multiplier: 10,
+            targets: vec![
+                Target {
+                    type_id: 100,
+                    units: 7,
+                    ignore_multiplier: true,
+                    follows: None,
+                    build: true,
+                },
+                Target {
+                    type_id: 200,
+                    units: 3,
+                    ignore_multiplier: false,
+                    follows: Some(hub),
+                    build: false,
+                },
+            ],
+            includes: vec![],
+            filters: vec![],
+            warn_under: 75,
+            freight: Some(service),
+            materials_at: Place::Location(JITA_4_4),
+        };
+        store.save_stockpile(&saved).expect("save");
+        assert_eq!(store.stockpile(id).expect("read"), Some(saved.clone()));
+
+        for materials_at in [
+            Place::Everywhere,
+            Place::Location(JITA_4_4),
+            Place::System(JITA_SYSTEM),
+            Place::Region(10_000_002),
+        ] {
+            saved.materials_at = materials_at;
+            store.save_stockpile(&saved).expect("save place");
+            assert_eq!(store.stockpile(id).expect("read"), Some(saved.clone()));
+        }
+    }
+
+    #[test]
+    fn a_followed_target_saved_with_zero_units_is_stored_as_one() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Jita to Amarr").expect("hub");
+        let id = store.create_stockpile("Kit", None).expect("create");
+        let mut saved = empty_stockpile(id, "Kit");
+        saved.targets = vec![Target {
+            type_id: 200,
+            units: 0,
+            ignore_multiplier: false,
+            follows: Some(hub),
+            build: false,
+        }];
+        store.save_stockpile(&saved).expect("save");
+
+        let read = store.stockpile(id).expect("read").expect("some");
+        assert_eq!(read.targets.len(), 1);
+        assert_eq!(read.targets[0].follows, Some(hub));
+        assert_eq!(read.targets[0].units, 1);
+    }
+
+    #[test]
+    fn a_stockpile_naming_an_unknown_hub_or_service_is_not_found() {
+        let (_dir, _path, mut store) = open_temp();
+        let kit = saved_kit(&mut store);
+        let before = store.stockpile(kit).expect("read").expect("some");
+
+        let mut unknown_hub = before.clone();
+        unknown_hub.targets[0].follows = Some(99);
+        assert!(matches!(
+            store.save_stockpile(&unknown_hub),
+            Err(StoreError::NotFound)
+        ));
+        assert_eq!(store.stockpile(kit).expect("read"), Some(before.clone()));
+
+        let mut unknown_service = before.clone();
+        unknown_service.freight = Some(99);
+        assert!(matches!(
+            store.save_stockpile(&unknown_service),
+            Err(StoreError::NotFound)
+        ));
+        assert_eq!(store.stockpile(kit).expect("read"), Some(before));
+    }
+
+    #[test]
+    fn deleting_a_hub_turns_a_followed_target_into_a_typed_one_at_its_saved_amount() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Jita to Amarr").expect("hub");
+        let id = store.create_stockpile("Kit", None).expect("create");
+        let mut saved = empty_stockpile(id, "Kit");
+        saved.multiplier = 5;
+        saved.targets = vec![Target {
+            type_id: 200,
+            units: 12,
+            ignore_multiplier: false,
+            follows: Some(hub),
+            build: true,
+        }];
+        store.save_stockpile(&saved).expect("save");
+
+        store.delete_hub(hub).expect("delete hub");
+
+        saved.targets[0].follows = None;
+        saved.targets[0].ignore_multiplier = true;
+        assert_eq!(store.stockpile(id).expect("read"), Some(saved));
+    }
+
+    #[test]
+    fn deleting_a_service_clears_a_stockpiles_freight() {
+        let (_dir, _path, mut store) = open_temp();
+        let route = store.add_route(30_000_142, 30_002_187).expect("route");
+        let service = store
+            .add_service(
+                route,
+                "Freight",
+                &RateCard::default(),
+                RouteKind::Shortest,
+                None,
+            )
+            .expect("service");
+        let id = store.create_stockpile("Kit", None).expect("create");
+        let mut saved = empty_stockpile(id, "Kit");
+        saved.freight = Some(service);
+        store.save_stockpile(&saved).expect("save");
+
+        store.delete_service(service).expect("delete service");
+
+        saved.freight = None;
+        assert_eq!(store.stockpile(id).expect("read"), Some(saved));
+    }
+
+    #[test]
+    fn a_stockpile_plan_link_is_replaced_and_removed_with_either_row() {
+        let (_dir, path, mut store) = open_temp();
+        let kit = saved_kit(&mut store);
+        let hammer = store.create_stockpile("Hammer", None).expect("hammer");
+        let first = store
+            .create_plan(&plan_named("First"), 1_000)
+            .expect("plan");
+        let second = store
+            .create_plan(&plan_named("Second"), 1_000)
+            .expect("plan");
+        assert_eq!(store.stockpile_plans().expect("links"), BTreeMap::new());
+
+        store.set_stockpile_plan(first, kit).expect("set first");
+        assert_eq!(
+            store.stockpile_plans().expect("links"),
+            BTreeMap::from([(first, kit)])
+        );
+        store
+            .set_stockpile_plan(first, hammer)
+            .expect("replace first");
+        assert_eq!(
+            store.stockpile_plans().expect("links"),
+            BTreeMap::from([(first, hammer)])
+        );
+        store.set_stockpile_plan(second, kit).expect("set second");
+        assert_eq!(
+            store.stockpile_plans().expect("links"),
+            BTreeMap::from([(first, hammer), (second, kit)])
+        );
+        assert!(matches!(
+            store.set_stockpile_plan(99, kit),
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            store.set_stockpile_plan(second, 99),
+            Err(StoreError::NotFound)
+        ));
+
+        store.delete_plan(first).expect("delete plan");
+        assert_eq!(
+            store.stockpile_plans().expect("links"),
+            BTreeMap::from([(second, kit)])
+        );
+        store.delete_stockpile(kit).expect("delete stockpile");
+        assert_eq!(store.stockpile_plans().expect("links"), BTreeMap::new());
+        assert_eq!(
+            row_count(
+                &path,
+                "SELECT count(*) FROM stockpile_plans WHERE plan = ?1",
+                second
+            ),
+            0
         );
     }
 }

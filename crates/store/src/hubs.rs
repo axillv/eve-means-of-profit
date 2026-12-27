@@ -537,6 +537,11 @@ impl Store {
     /// Deletes a hub and everything that belongs to it.
     pub fn delete_hub(&mut self, id: i64) -> Result<()> {
         let tx = self.conn.transaction()?;
+        // A followed amount is never multiplied, so it stays as it is once it is a typed one.
+        tx.execute(
+            "UPDATE stockpile_targets SET ignore_multiplier = 1 WHERE follows = ?1",
+            params![id],
+        )?;
         let changed = tx.execute("DELETE FROM hubs WHERE id = ?1", params![id])?;
         if changed == 0 {
             return Err(StoreError::NotFound);
