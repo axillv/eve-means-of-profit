@@ -204,7 +204,7 @@ pub(crate) fn restore(sides: &Sides, cx: &mut Shared) {
 }
 
 /// Whether a plan still builds the parts it started with, none of them switched by the player. Its
-/// sides could not be compared without a facility, so the first one picked settles them.
+/// sides could not be compared without a facility, so picking one settles them.
 fn untouched(id: i64, game: &Game, cx: &mut Shared) -> bool {
     let Some(loaded) = load(id, &game.recipes, cx) else {
         return false;
@@ -213,9 +213,7 @@ fn untouched(id: i64, game: &Game, cx: &mut Shared) -> bool {
         return false;
     };
     let products: Vec<TypeId> = loaded.products.iter().map(|row| row.type_id).collect();
-    loaded.record.manufacturing.is_none()
-        && loaded.by_you.is_empty()
-        && loaded.record.build == starting_parts(&products, &game.recipes, sde)
+    loaded.by_you.is_empty() && loaded.record.build == starting_parts(&products, &game.recipes, sde)
 }
 
 fn settle_fresh(fresh: bool, id: i64, game: &Game, cx: &mut Shared) -> mop_store::Result<()> {

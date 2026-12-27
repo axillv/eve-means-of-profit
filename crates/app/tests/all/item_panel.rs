@@ -332,6 +332,7 @@ fn main_data(fetched: i64, now: i64) -> CharacterData {
         status: JobStatus::Active,
         start: now - 100,
         end: now + 7_500,
+        completed: None,
         facility_id: HOME_FORT,
         station_id: JITA_4_4,
         output_location_id: HOME_FORT,

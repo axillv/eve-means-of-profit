@@ -253,6 +253,7 @@ fn job(job_id: i64, runs: u32, at: i64) -> Job {
         status: JobStatus::Active,
         start: 0,
         end: NOW + 3_600,
+        completed: None,
         facility_id: 0,
         station_id: 0,
         output_location_id: at,

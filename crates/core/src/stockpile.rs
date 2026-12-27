@@ -414,19 +414,8 @@ pub fn percent_full(have: u64, target: u64) -> Option<u8> {
     u8::try_from(percent).ok()
 }
 
-/// Whether a stockpile with these filters counts a running job of `character` that delivers to
-/// `place`.
-pub fn counts_job(
-    filters: &[Filter],
-    character: CharacterId,
-    place: LocationId,
-    locate: &dyn Fn(LocationId) -> Option<(u32, u32)>,
-) -> bool {
-    matches_any(filters, character, place, locate, Source::Jobs)
-}
-
 /// True when some filter takes this entry: its character, its place and the entry's source.
-pub(crate) fn matches_any(
+pub fn matches_any(
     filters: &[Filter],
     character: CharacterId,
     place: LocationId,

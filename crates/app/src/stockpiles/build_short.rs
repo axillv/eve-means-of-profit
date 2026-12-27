@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use mop_core::freight::Packing;
 use mop_core::industry::{RecipeBook, TypeId};
 use mop_core::plan::PlanProduct;
-use mop_core::stock::{CharacterId, Places, StockScope};
-use mop_core::stockpile::counts_job;
+use mop_core::stock::{CharacterId, Places, StockScope, resolve};
+use mop_core::stockpile::{Filter, Source, matches_any};
+use mop_esi::character_data::{CharacterData, Job};
 use mop_sde::Sde;
 use mop_store::PlanRecord;
 use mop_store::Store;
@@ -134,6 +135,23 @@ pub(crate) fn clicked(
         Ok(plans) => plans.into_iter().map(|plan| plan.id).collect(),
         Err(error) => return report(cx, format!("Could not make the plan: {error}")),
     };
+    let products: BTreeSet<TypeId> = split(&contents.rows, recipes)
+        .products
+        .iter()
+        .map(|product| product.type_id)
+        .collect();
+    let counted = cx.store.stockpile(contents.id).and_then(|stockpile| {
+        let filters = stockpile.map_or_else(Vec::new, |stockpile| stockpile.filters);
+        let running = running_counted(&filters, &products, cx)?;
+        Ok((filters, running))
+    });
+    let (filters, running) = match counted {
+        Ok(counted) => counted,
+        Err(error) => return report(cx, format!("Could not make the plan: {error}")),
+    };
+    let Some(sde) = cx.sde.as_ref() else {
+        return;
+    };
     let made = write(Input {
         id: contents.id,
         name: &contents.name,
@@ -148,7 +166,9 @@ pub(crate) fn clicked(
     });
     match made {
         Ok(plan) => {
-            remember_counted(plan, contents, recipes, cx);
+            if let Err(error) = remember_counted(plan, &filters, &products, &running, cx) {
+                report(cx, format!("Could not save the plan: {error}"));
+            }
             cx.claims.mark_stale();
             if !before.contains(&plan) {
                 actions::start_cheaper(plan, cx);
@@ -160,35 +180,19 @@ pub(crate) fn clicked(
     }
 }
 
-/// Remembers which jobs the plan's quantities already take into account, so linking one of them to
-/// the plan does not take it off a second time.
-fn remember_counted(plan: i64, contents: &Contents, recipes: &RecipeBook, cx: &mut Shared) {
-    let products: BTreeSet<TypeId> = split(&contents.rows, recipes)
-        .products
-        .iter()
-        .map(|product| product.type_id)
-        .collect();
-    if let Err(error) = save_counted(plan, contents.id, &products, cx) {
-        report(cx, format!("Could not save the plan: {error}"));
-    }
-}
-
-fn save_counted(
-    plan: i64,
-    stockpile: i64,
+/// The running jobs of `products` the stockpile counted, by the same rules: its filters, and not a job
+/// that makes a part for a plan. It is asked before the plan is written, since that can turn a part
+/// into a product.
+fn running_counted(
+    filters: &[Filter],
     products: &BTreeSet<TypeId>,
     cx: &mut Shared,
-) -> mop_store::Result<()> {
+) -> mop_store::Result<BTreeSet<i64>> {
     let assignments = cx.store.job_assignments()?;
-    let filters = cx
-        .store
-        .stockpile(stockpile)?
-        .map_or_else(Vec::new, |stockpile| stockpile.filters);
     let sde = cx.sde.as_ref();
     let locate = |place| sde.and_then(|sde| super::locate(sde, &cx.session, place));
     let mut running = BTreeSet::new();
     for job in &cx.claims.running {
-        // The stockpile leaves out a job that makes a part for another plan.
         let for_a_part = match assignments.get(&job.job_id) {
             Some(&linked) => !cx
                 .store
@@ -199,18 +203,47 @@ fn save_counted(
         };
         if products.contains(&job.product)
             && !for_a_part
-            && counts_job(&filters, job.character_id, job.place, &locate)
+            && matches_any(filters, job.character_id, job.place, &locate, Source::Jobs)
         {
             running.insert(job.job_id);
         }
     }
-    let characters: Vec<_> = cx
+    Ok(running)
+}
+
+/// Remembers which jobs the plan's quantities already take into account, so linking one of them to
+/// the plan does not take it off a second time.
+fn remember_counted(
+    plan: i64,
+    filters: &[Filter],
+    products: &BTreeSet<TypeId>,
+    running: &BTreeSet<i64>,
+    cx: &mut Shared,
+) -> mop_store::Result<()> {
+    let assignments = cx.store.job_assignments()?;
+    let assets = resolve(&cx.session.stock_characters()).assets;
+    let sde = cx.sde.as_ref();
+    let locate = |place| sde.and_then(|sde| super::locate(sde, &cx.session, place));
+    let counts_hangar = |data: &CharacterData, job: &Job| {
+        CharacterId::try_from(data.character_id).is_ok_and(|character| {
+            let place = claims::job_place(job, &assets);
+            matches_any(filters, character, place, &locate, Source::Assets)
+        })
+    };
+    let characters: Vec<&CharacterData> = cx
         .session
         .characters()
         .iter()
         .filter_map(|character| cx.session.character_data(character.id))
         .collect();
-    let jobs = claims::jobs_already_counted(&characters, &assignments, plan, products, &running);
+    let jobs = claims::jobs_already_counted(
+        &characters,
+        &assignments,
+        plan,
+        products,
+        running,
+        &counts_hangar,
+    );
     claims::save_counted_jobs(&mut cx.store, plan, &jobs)
 }
 
@@ -1027,7 +1060,12 @@ mod tests {
             .assign_job(503, other, NOW)
             .expect("the job is linked");
 
-        save_counted(plan, kit, &BTreeSet::from([RIFTER]), &mut cx).expect("the jobs are saved");
+        let products = BTreeSet::from([RIFTER]);
+        let stockpile = cx.store.stockpile(kit).expect("read").expect("the kit");
+        let running = running_counted(&stockpile.filters, &products, &mut cx).expect("counted");
+        assert_eq!(running, BTreeSet::from([501]));
+        remember_counted(plan, &stockpile.filters, &products, &running, &mut cx)
+            .expect("the jobs are saved");
         assert_eq!(
             claims::counted_jobs(&cx.store, plan).expect("the jobs read"),
             BTreeSet::from([501])

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mop_core::industry::{Recipe, RecipeBook, TypeId};
 use mop_core::plan::PlanProduct;
 use mop_core::reserve::{Claims, ReserveError, RunningJob};
-use mop_core::stock::{CharacterId, ResolvedAsset};
+use mop_core::stock::{CharacterId, LocationId, ResolvedAsset};
 use mop_esi::character_data::{CharacterData, Job, JobStatus};
 use mop_store::{PlanRecord, PlanStock, PlanSummary, Store};
 
@@ -288,19 +288,23 @@ pub fn forget_counted_jobs(store: &mut Store, plan: i64) -> mop_store::Result<()
 }
 
 /// The jobs a stockpile's shortfall already takes into account for a plan's `products`: the `running`
-/// ones the stockpile counted, and the delivered ones linked to the plan, whose output is in the
-/// hangar. A job that ended after the hangar was last read is not in it yet.
+/// ones it counted, and the delivered ones linked to the plan whose units were in a hangar it counts
+/// when that hangar was last read. `counts_hangar` says whether it counts one of a character's places.
 pub fn jobs_already_counted(
     characters: &[&CharacterData],
     assignments: &BTreeMap<i64, i64>,
     plan: i64,
     products: &BTreeSet<TypeId>,
     running: &BTreeSet<i64>,
+    counts_hangar: &dyn Fn(&CharacterData, &Job) -> bool,
 ) -> BTreeSet<i64> {
     let mut counted = running.clone();
     for data in characters {
-        let Some(jobs) = &data.jobs else { continue };
-        let hangar_read = data.assets.as_ref().map(|assets| assets.fetched_at);
+        let (Some(jobs), Some(assets)) = (&data.jobs, &data.assets) else {
+            continue;
+        };
+        // EVE hands out a copy of the hangar that can be older than the moment it was fetched.
+        let read_at = assets.last_modified.unwrap_or(assets.fetched_at);
         counted.extend(
             jobs.data
                 .iter()
@@ -311,12 +315,21 @@ pub fn jobs_already_counted(
                         && job
                             .product_type_id
                             .is_some_and(|product| products.contains(&product))
-                        && hangar_read.is_none_or(|at| at >= job.end)
+                        && read_at >= job.completed.unwrap_or(job.end)
+                        && counts_hangar(data, job)
                 })
                 .map(|job| job.job_id),
         );
     }
     counted
+}
+
+/// The place a job delivers to: the station or structure around the hangar or container it names.
+pub fn job_place(job: &Job, assets: &[ResolvedAsset]) -> LocationId {
+    assets
+        .iter()
+        .find(|asset| asset.asset.item_id == job.output_location_id)
+        .map_or(job.output_location_id, |asset| asset.place)
 }
 
 fn is_running(status: JobStatus) -> bool {
@@ -333,10 +346,7 @@ fn counted_job(
 ) -> Option<RunningJob> {
     let units = u64::from(job.runs).checked_mul(recipe.output_per_run)?;
     let character_id = CharacterId::try_from(character).ok()?;
-    let place = assets
-        .iter()
-        .find(|asset| asset.asset.item_id == job.output_location_id)
-        .map_or(job.output_location_id, |asset| asset.place);
+    let place = job_place(job, assets);
     Some(RunningJob {
         job_id: job.job_id,
         character_id,
@@ -377,6 +387,7 @@ mod tests {
             status,
             start: 0,
             end: 0,
+            completed: None,
             facility_id: 0,
             station_id: 0,
             output_location_id: at,
@@ -643,6 +654,7 @@ mod tests {
             plan,
             &BTreeSet::from([2454]),
             &BTreeSet::from([503]),
+            &|_, _| true,
         );
         assert_eq!(counted, BTreeSet::from([503]));
         save_counted_jobs(&mut store, plan, &counted).expect("the jobs are saved");
@@ -665,11 +677,12 @@ mod tests {
         let links = BTreeMap::from([(503, 7), (505, 7)]);
         let mut jobs = main_jobs();
         for job in &mut jobs {
-            job.end = 1_000;
+            job.end = 500;
+            job.completed = Some(1_000);
         }
         let mut main = character(MAIN, jobs);
         let counted = |main: &CharacterData, plan| {
-            jobs_already_counted(&[main], &links, plan, &drones, &none)
+            jobs_already_counted(&[main], &links, plan, &drones, &none, &|_, _| true)
         };
         let hangar = |at| {
             Some(Fetched {
@@ -690,6 +703,17 @@ mod tests {
         assert_eq!(counted(&main, 7), BTreeSet::new());
         main.assets = hangar(1_000);
         assert_eq!(counted(&main, 7), BTreeSet::from([505]));
+        // The stockpile does not count that hangar, or it was never read.
+        let elsewhere = jobs_already_counted(&[&main], &links, 7, &drones, &none, &|_, _| false);
+        assert_eq!(elsewhere, BTreeSet::new());
+        // The copy EVE gave was made before the delivery, though it was fetched after it.
+        if let Some(assets) = main.assets.as_mut() {
+            assets.last_modified = Some(999);
+        }
+        assert_eq!(counted(&main, 7), BTreeSet::new());
+        main.assets = None;
+        assert_eq!(counted(&main, 7), BTreeSet::new());
+        main.assets = hangar(1_000);
         // It is linked to plan 7 alone.
         assert_eq!(counted(&main, 8), BTreeSet::new());
     }

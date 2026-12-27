@@ -139,6 +139,8 @@ pub fn show(page: &mut BuildPage, stockpiles: &mut StockpilesPage, ui: &mut Ui, 
         }
     });
     if loaded && !by_player {
+        // New prices can make other sides cheaper, so what a reset replaced is out of date.
+        page.controls.undo = None;
         // The tint marks what the player's last change moved. Data that came in moved nothing of
         // theirs, so the next frame starts without it.
         sort_again(page.selected, ui);

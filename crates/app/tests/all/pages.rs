@@ -355,6 +355,7 @@ fn job(
         status,
         start: end - 86_400,
         end,
+        completed: None,
         facility_id: HOME_FORT,
         station_id: HOME_FORT,
         output_location_id: HOME_FORT,

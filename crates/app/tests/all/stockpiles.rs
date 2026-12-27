@@ -507,6 +507,7 @@ mod tests {
             status,
             start: NOW - 60,
             end: NOW + 60,
+            completed: None,
             facility_id: JITA_4_4,
             station_id: JITA_4_4,
             output_location_id: JITA_4_4,

@@ -572,6 +572,7 @@ fn show_plan(
     let worked = match work(loaded, sources, cx) {
         Ok(worked) => worked,
         Err(error) => {
+            shown.economics = Economics::unknown(&error);
             shown.error = Some(error);
             return shown;
         }
@@ -602,7 +603,8 @@ fn show_plan(
 }
 
 /// The whole plan's money. What the linked jobs already took is valued at today's prices like stock,
-/// and only what is still to buy is charged freight, so starting a job does not move the profit.
+/// and only what is still to buy is charged freight, so a job that takes owned materials does not move
+/// the profit. A part it takes that the plan builds is costed as built again: what it was is gone.
 pub(crate) fn economics(loaded: &Loaded, sources: &Sources, cx: &mut Shared) -> Economics {
     let whole = Loaded {
         made: BTreeMap::new(),
@@ -706,8 +708,11 @@ fn add_up(
             missing.push(line);
         }
     }
-    missing.extend(jobs.missing.iter().cloned());
-    missing.extend(fees.missing.iter().cloned());
+    for line in jobs.missing.iter().chain(&fees.missing) {
+        if !missing.contains(line) {
+            missing.push(line.clone());
+        }
+    }
     let sell_missing: Vec<String> = sold
         .unpriced
         .iter()
@@ -792,7 +797,8 @@ fn fees_figure(costs: &Costs, cx: &mut Shared) -> Option<Figure> {
             InventionShown::Not => {}
             InventionShown::Unavailable(reason) => {
                 any = true;
-                missing.push(reason.clone());
+                let name = type_name(*type_id, cx.sde.as_ref(), &mut cx.notices);
+                missing.push(format!("{name}: {reason}"));
             }
             InventionShown::Counted {
                 numbers,
