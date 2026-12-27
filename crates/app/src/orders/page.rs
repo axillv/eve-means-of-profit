@@ -361,7 +361,6 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut OrdersPage) {
     }
     refresh_hubs(cx, page);
     start_star(page, cx, &ctx);
-    advance_update(page, cx, &ctx, now);
     let sep = numbers::style(&ctx).separators;
     let keys = needed_books(cx, page, now);
     refresh_books(page, cx, &ctx, keys, now);
@@ -706,6 +705,14 @@ fn start_update(page: &mut OrdersPage, cx: &mut Shared, ctx: &Context) {
     characters::refresh_all(cx, ctx, true);
 }
 
+/// Carries a running update on, also while another page is on screen. Called once a frame.
+pub fn tick(cx: &mut Shared, ctx: &Context, page: &mut OrdersPage) {
+    if page.update != UpdateState::Idle || page.books_update_rx.is_some() {
+        let now = (cx.clock)();
+        advance_update(page, cx, ctx, now);
+    }
+}
+
 fn advance_update(page: &mut OrdersPage, cx: &mut Shared, ctx: &Context, now: i64) {
     let received = match page.books_update_rx.as_ref() {
         Some(rx) => match rx.try_recv() {
@@ -811,7 +818,8 @@ fn finish_update(page: &mut OrdersPage, cx: &mut Shared, outcome: books::Outcome
                 "Could not save the settings: {error}"
             )));
         }
-        after_own_save(cx, page);
+        // Not marked as the page's own save: this can run off screen, where the player may have
+        // changed a hub or a name since the page last looked.
     }
     if let Some(message) = outcome.stopped {
         cx.notices.push(Notice::error(message));

@@ -24,7 +24,7 @@ mod tests {
     use eve_means_of_profit::empty;
     use eve_means_of_profit::kit::fmt::{self, Separators};
     use eve_means_of_profit::orders::OrdersPage;
-    use eve_means_of_profit::orders::page::show;
+    use eve_means_of_profit::orders::page::{show, tick};
     use eve_means_of_profit::rail::Page;
     use eve_means_of_profit::selection::Selection;
     use eve_means_of_profit::session::{EveAccess, PendingLogin, Saved, Session};
@@ -479,6 +479,8 @@ mod tests {
     struct Bench {
         shared: Shared,
         page: OrdersPage,
+        /// Whether the page is the one shown.
+        on_screen: bool,
     }
 
     fn page_harness(shared: Shared) -> Harness<'static, Bench> {
@@ -494,11 +496,15 @@ mod tests {
                     }
                     let ctx = ui.ctx().clone();
                     characters::tick(&mut state.shared, &ctx);
-                    show(ui, &mut state.shared, &mut state.page);
+                    tick(&mut state.shared, &ctx, &mut state.page);
+                    if state.on_screen {
+                        show(ui, &mut state.shared, &mut state.page);
+                    }
                 },
                 Bench {
                     shared,
                     page: OrdersPage::default(),
+                    on_screen: true,
                 },
             );
         harness.run_steps(2);
@@ -1787,5 +1793,60 @@ mod tests {
             .set_typed_names(BTreeMap::from([(FORT, "Home Fort".to_owned())]));
         settle(&mut harness);
         assert!(shown(&harness, "Home Fort"));
+    }
+
+    #[test]
+    fn an_update_goes_on_while_another_page_is_on_screen() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let http = RecordingHttp {
+            log: Arc::clone(&log),
+            ..RecordingHttp::default()
+        };
+        http.add_book(
+            FORGE,
+            PAU,
+            &[book_order(
+                900,
+                PAU,
+                JITA,
+                JITA_SYSTEM,
+                false,
+                "60,000.00",
+                5,
+            )],
+        );
+        let kessa = character(KESSA, "Kessa Dorn");
+        let eve = FakeEve::new(vec![kessa.clone()], Arc::clone(&log));
+        eve.skills
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(KESSA, 5);
+        let mut shared = page_shared(&env, eve, Arc::new(http.clone()));
+        let placed = order(1, PAU, false, "61,500.00", (100, 200), NOW + 61 * DAY);
+        set_characters(
+            &mut shared,
+            vec![kessa],
+            vec![data_with(KESSA, vec![placed], NOW - 240)],
+        );
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        harness.get_by_label("Update").click();
+        harness.step();
+        let state = harness.state_mut();
+        state.on_screen = false;
+        let id = state.shared.store.add_hub("Market").expect("a hub adds");
+        let mut hub = state.shared.store.hub(id).expect("the hub reads");
+        hub.to_station = JITA;
+        state.shared.store.save_hub(&hub).expect("the hub saves");
+        until(&mut harness, "the update to end off screen", |h| {
+            h.state().page.update_jobs == 1 && !h.state().page.reading()
+        });
+        assert_eq!(http.calls().len(), 1);
+        assert!(!shown(&harness, "Orders"));
+        harness.state_mut().on_screen = true;
+        settle(&mut harness);
+        assert!(shown(&harness, "Market"), "the hub made meanwhile");
+        assert!(shown(&harness, "60,000.00"));
     }
 }
