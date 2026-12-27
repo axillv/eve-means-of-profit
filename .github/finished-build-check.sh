@@ -24,21 +24,29 @@ built=$(gh api "$repo/actions/runs/$run" --jq '"\(.path) \(.event) \(.head_branc
 [ "$built" = ".github/workflows/release.yml push v$version $commit" ] ||
   refuse "run $run did not build tag v$version at $commit, but: $built"
 
-passed=$(gh api "$repo/actions/runs/$run/jobs?per_page=100" \
-  --jq '.jobs[] | select(.conclusion == "success") | .name') ||
+jobs=$(gh api "$repo/actions/runs/$run/jobs?per_page=100" --jq '.jobs[] | "\(.conclusion) \(.name)"') ||
   refuse "the jobs of run $run cannot be read"
+passed=$(sed -n 's/^success //p' <<<"$jobs")
 while IFS= read -r job; do
   grep -Fxq -- "$job" <<<"$passed" || refuse "\"$job\" did not pass in run $run"
 done <<'JOBS'
 check
-system-checks / Checks (ubuntu-24.04)
-system-checks / Checks (windows-latest)
-system-checks / Checks (macos-latest)
 libraries / Licences, sources and security notices
 windows
 linux
 macos
 JOBS
+
+# The release run skips the checks when the commit already passed them on main.
+if grep -Fxq "skipped system-checks" <<<"$jobs"; then
+  "$(dirname "$0")/passed-checks.sh" "$commit" ||
+    refuse "run $run skipped the checks, and they did not pass on main"
+else
+  for system in ubuntu-24.04 windows-latest macos-latest; do
+    grep -Fxq -- "system-checks / Checks ($system)" <<<"$passed" ||
+      refuse "the checks did not pass on $system in run $run"
+  done
+fi
 
 releases=$(gh api --paginate "$repo/releases?per_page=100" --jq '.[].tag_name') ||
   refuse "the releases cannot be read"
