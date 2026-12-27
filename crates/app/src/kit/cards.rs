@@ -6,7 +6,7 @@ use egui::{
     Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 
-use super::frame::{Pair, pairs};
+use super::frame::{Pair, PairHover, pairs_with_hover};
 use super::{ButtonKind, add_button};
 use crate::theme::{Style, height, space, text, width};
 
@@ -137,7 +137,7 @@ pub fn setup_card(
 }
 
 /// Draws the setup card as [`setup_card`], and the numbers show `hover` while the pointer is over
-/// them.
+/// any of them.
 pub fn setup_card_with_hover(
     ui: &mut Ui,
     style: &Style,
@@ -145,7 +145,19 @@ pub fn setup_card_with_hover(
     hover: Option<&dyn Fn(&mut Ui)>,
     chips: impl FnOnce(&mut Ui),
 ) -> bool {
-    setup_card_parts(ui, style, setup, hover, Some(chips))
+    setup_card_parts(ui, style, setup, hover.map(CardHover::Numbers), Some(chips))
+}
+
+/// Draws the setup card like [`setup_card`], with the value of the pair at `hover.0` showing
+/// `hover.1` draws while hovered.
+pub fn setup_card_with(
+    ui: &mut Ui,
+    style: &Style,
+    setup: Setup<'_>,
+    hover: Option<PairHover<'_>>,
+    chips: impl FnOnce(&mut Ui),
+) -> bool {
+    setup_card_parts(ui, style, setup, hover.map(CardHover::Pair), Some(chips))
 }
 
 /// Draws [`setup_card`] as one line, with no chips and no gap for them.
@@ -153,11 +165,20 @@ pub fn setup_card_line(ui: &mut Ui, style: &Style, setup: Setup<'_>) -> bool {
     setup_card_parts(ui, style, setup, None, None::<fn(&mut Ui)>)
 }
 
+/// Where a setup card's hover shows.
+#[derive(Clone, Copy)]
+enum CardHover<'a> {
+    /// Over any of the numbers.
+    Numbers(&'a dyn Fn(&mut Ui)),
+    /// Over the value of one pair.
+    Pair(PairHover<'a>),
+}
+
 fn setup_card_parts(
     ui: &mut Ui,
     style: &Style,
     setup: Setup<'_>,
-    hover: Option<&dyn Fn(&mut Ui)>,
+    hover: Option<CardHover<'_>>,
     chips: Option<impl FnOnce(&mut Ui)>,
 ) -> bool {
     // The line, the gap and the chips are exact: none of them takes the layout's item spacing.
@@ -201,12 +222,16 @@ fn setup_card_parts(
                                 ui.add_space(space::M);
                             }
                             let width = pairs_width(ui, style, setup.numbers);
+                            let pair_hover = match hover {
+                                Some(CardHover::Pair(pair)) => Some(pair),
+                                Some(CardHover::Numbers(_)) | None => None,
+                            };
                             let drawn = ui.allocate_ui_with_layout(
                                 vec2(width, height::CONTROL),
                                 Layout::left_to_right(Align::Center),
-                                |ui| pairs(ui, style, setup.numbers),
+                                |ui| pairs_with_hover(ui, style, setup.numbers, pair_hover),
                             );
-                            if let Some(hover) = hover {
+                            if let Some(CardHover::Numbers(hover)) = hover {
                                 ui.interact(
                                     drawn.response.rect,
                                     ui.id().with("setup numbers"),

@@ -9,7 +9,7 @@ use mop_store::hubs::Reach;
 use mop_store::wallet::JournalRow;
 use rusqlite::params;
 
-use super::wallet::{WalletEve, assert_all_shown, assert_footer};
+use super::wallet::{assert_all_shown, assert_footer};
 
 /// 2026-12-25 19:52 UTC, the time of the Order pictures.
 const NOW: i64 = 1_798_228_320;
@@ -602,7 +602,7 @@ fn orders_start(env: &Env) -> Harness<'static, App> {
         cache_dir: env.cache.clone(),
         fetch: Box::new(NoNetwork),
         clock: Box::new(|| NOW),
-        eve: Box::new(WalletEve::new(None)),
+        eve: Box::new(PagesEve::new(None)),
         market: Box::new(crate::offline::Offline),
     };
     let mut harness = Harness::builder()

@@ -28,6 +28,7 @@ use crate::kit::frame::{self, Header, Pair, ValueTone};
 use crate::kit::marks;
 use crate::kit::notes;
 use crate::kit::numbers;
+use crate::kit::one_of::one_of;
 use crate::markets::books::{buy_broker, sell_broker};
 use crate::markets::{freight, short_station};
 use crate::orders::books::{self, Loaded, Request, Wanted};
@@ -43,7 +44,7 @@ use crate::table::model::{Cell, Column, Direction as SortDirection, Row};
 use crate::theme::{Style, height, space, text};
 use crate::wallet::data::{self, History, Listed};
 use crate::wallet::model::Period;
-use crate::wallet::page::{cut_cell, one_of};
+use crate::wallet::page::cut_cell;
 
 /// The table's name for its saved hidden columns and the Columns menu.
 const TABLE: &str = "orders";
@@ -1387,12 +1388,14 @@ fn draw_setup(
                 if let Some(picked) = one_of(
                     ui,
                     &style,
+                    "orders one of",
                     "Period",
                     period.label(),
                     &period_options,
                     &mut open_period,
                     &mut period_rect,
                     false,
+                    None,
                 ) {
                     new_period = Some(picked);
                 }
