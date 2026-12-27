@@ -128,7 +128,8 @@ jobs:
 
   publish:
     needs: [check, system-checks, libraries, windows, linux, macos]
-    runs-on: ubuntu-22.04
+    # The signing tool is in the package list of Ubuntu 24.04, not of 22.04.
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
@@ -166,4 +167,4 @@ jobs:
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage.minisig" \
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip" \
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip.minisig" \
-            --notes "" --repo "$GITHUB_REPOSITORY"
+            --verify-tag --notes "" --repo "$GITHUB_REPOSITORY"

@@ -152,6 +152,7 @@ mod gates {
     const RELEASE: &str = include_str!("../../../.github/workflows/release.yml");
     const CHECKS: &str = include_str!("../../../.github/workflows/checks.yml");
     const LIBRARIES: &str = include_str!("../../../.github/workflows/libraries.yml");
+    const FINISHED: &str = include_str!("../../../.github/workflows/publish-finished.yml");
 
     /// The lines of one job, without comments.
     fn job(text: &str, name: &str) -> Option<String> {
@@ -601,6 +602,68 @@ mod gates {
             checks_gap(CHECKS, &ignored).as_deref(),
             Some("Check licences and sources does not run exactly its command")
         );
+    }
+
+    /// Why the hand-started file could publish something the release file would not, if it could.
+    fn finished_gap(finished: &str) -> Option<&'static str> {
+        let (Some(check), Some(publish)) = (job(finished, "check"), job(finished, "publish"))
+        else {
+            return Some("a job is missing");
+        };
+        if !finished.contains("\non:\n  workflow_dispatch:\n") {
+            return Some("it is not started by hand");
+        }
+        if setting(&publish, "needs") != Some("check") || setting(&publish, "if").is_some() {
+            return Some("publish does not wait for the check");
+        }
+        if !check.contains(
+            "\n          set -euo pipefail\n          .github/finished-build-check.sh \"$VERSION\" \"$RUN_ID\"\n",
+        ) || finished.contains("continue-on-error")
+        {
+            return Some("the finished build is not checked");
+        }
+        if !publish.contains("run-id: ${{ needs.check.outputs.run }}\n") {
+            return Some("the programs do not come from the checked run");
+        }
+        let release = job(RELEASE, "publish").unwrap_or_default();
+        let steps = |text: &str| {
+            text.split_once("      - name: Install ")
+                .map(|(_, steps)| steps.to_owned())
+        };
+        if steps(&publish).is_none() || steps(&publish) != steps(&release) {
+            return Some("it does not sign and publish like the release file");
+        }
+        None
+    }
+
+    #[test]
+    fn a_finished_build_is_published_only_after_its_check() {
+        assert_eq!(finished_gap(FINISHED), None);
+        for (from, to, gap) in [
+            (
+                "    needs: check\n",
+                "",
+                "publish does not wait for the check",
+            ),
+            (
+                "\"$VERSION\" \"$RUN_ID\"\n",
+                "\"$VERSION\" \"$RUN_ID\" || true\n",
+                "the finished build is not checked",
+            ),
+            (
+                "run-id: ${{ needs.check.outputs.run }}",
+                "run-id: 1",
+                "the programs do not come from the checked run",
+            ),
+            (
+                "--verify-tag ",
+                "",
+                "it does not sign and publish like the release file",
+            ),
+        ] {
+            assert!(FINISHED.contains(from), "the file has no {from}");
+            assert_eq!(finished_gap(&FINISHED.replacen(from, to, 1)), Some(gap));
+        }
     }
 
     #[test]

@@ -1,0 +1,91 @@
+name: Publish a finished build
+
+# Started by hand, when a release run built and checked everything but could not publish it.
+# It takes the programs from that run, so nothing is built again.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version, such as 0.1.0. Its tag must exist.'
+        required: true
+        type: string
+      run_id:
+        description: 'Id of the release run that built it: the number in its address'
+        required: true
+        type: string
+
+permissions: {}
+
+# A second start waits, and then finds the release.
+concurrency:
+  group: publish-finished
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+      run: ${{ steps.build.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the finished build
+        id: build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          .github/finished-build-check.sh "$VERSION" "$RUN_ID"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "run=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download the builds
+        uses: actions/download-artifact@v4
+        with:
+          pattern: eve-means-of-profit-*
+          path: dist
+          merge-multiple: true
+          run-id: ${{ needs.check.outputs.run }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      # From here on the same steps as in release.yml; a test compares them.
+      - name: Install minisign
+        run: sudo apt-get update && sudo apt-get install -y minisign
+      - name: Sign the release files
+        shell: bash
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/minisign.key"
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          chmod 600 "$key"
+          trap 'rm -f "$key"' EXIT
+          minisign -S -s "$key" -m "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe" -t "eve-means-of-profit ${{ needs.check.outputs.version }} eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe"
+          minisign -S -s "$key" -m "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage" -t "eve-means-of-profit ${{ needs.check.outputs.version }} eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage"
+          minisign -S -s "$key" -m "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip" -t "eve-means-of-profit ${{ needs.check.outputs.version }} eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip"
+          rm -f "$key"
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "v${{ needs.check.outputs.version }}" \
+            "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe" \
+            "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe.minisig" \
+            "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage" \
+            "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage.minisig" \
+            "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip" \
+            "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip.minisig" \
+            --verify-tag --notes "" --repo "$GITHUB_REPOSITORY"
