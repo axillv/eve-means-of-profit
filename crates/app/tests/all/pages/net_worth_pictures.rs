@@ -801,3 +801,173 @@ fn networth_empty_picture_offers_a_first_character() {
     assert!(!shown(&harness, "Net worth chart"));
     crate::ui::snapshot(&mut harness, "networth-empty");
 }
+
+/// The right update of 23 November, at 14:05.
+const EARLIER: i64 = NW_FIRST + 58 * NW_DAY - 20_100;
+
+/// 23 November as a bad read leaves it: a right update at 14:05, then one at 19:40 with every
+/// asset counted ten times.
+fn seed_spike(env: &Env) {
+    let mut store = Store::open(&env.data.join("user.sqlite"), NW_NOW)
+        .expect("the store opens")
+        .store;
+    let day = STRETCHED_DAY;
+    for (at, times) in [(EARLIER, 1), (day_at(day), 10)] {
+        for (id, pilot) in [(KESSA, "Kessa"), (TAMO, "Tamo"), (ORIN, "Orin")] {
+            let assets = units(pilot, day)
+                .into_iter()
+                .map(|(type_id, count)| (type_id, count * times))
+                .collect();
+            let (wallet, sells, escrow, jobs) = match pilot {
+                "Kessa" => (
+                    wallet_kessa(day),
+                    sell_kessa(day),
+                    escrow_kessa(day),
+                    BTreeMap::from([(PAU, JOB_UNITS)]),
+                ),
+                "Tamo" => (wallet_tamo(day), sell_tamo(day), Money::ZERO, empty_units()),
+                _ => (wallet_orin(day), Money::ZERO, Money::ZERO, empty_units()),
+            };
+            store
+                .add_record(&Record {
+                    character: CharacterKey::Id(id),
+                    at,
+                    snapshot: seen(wallet, assets, sells, escrow, jobs),
+                })
+                .expect("the update is written");
+        }
+    }
+    store
+        .save_point_prices(&PointPrices {
+            at: EARLIER,
+            ..point_copy(day)
+        })
+        .expect("the earlier prices are saved");
+}
+
+/// Where 23 November stands on the chart.
+fn spike_at(harness: &Harness<'_, App>) -> egui::Pos2 {
+    let plot = harness
+        .query_all_by_label("Net worth chart")
+        .next()
+        .expect("the chart")
+        .rect();
+    let first = day_at(1);
+    let fraction = fraction(day_at(STRETCHED_DAY) - first, day_at(LAST_DAY) - first);
+    pos2(plot.min.x + plot.width() * fraction, plot.min.y + 24.0)
+}
+
+#[test]
+fn networth_a_bad_point_is_removed_by_right_click_and_brought_back() {
+    let (env, jeve) = pictures_env(false);
+    seed_spike(&env);
+    let mut harness = pictures_start(&env, Some(jeve), login_characters(), vec2(1280.0, 720.0));
+    open_page(&mut harness, "Net worth chart");
+    assert!(!shown(&harness, "Removed points"), "nothing is removed yet");
+    let at = spike_at(&harness);
+
+    crate::build_ui::press(&mut harness, at, egui::PointerButton::Secondary);
+    harness.run_steps(4);
+
+    for text in ["23 Nov 19:40", "51.51B", "Remove point"] {
+        assert!(shown(&harness, text), "the menu shows {text:?}");
+    }
+    let drawn = drawn_texts(&harness);
+    assert!(
+        !drawn.iter().any(|text| text.contains(", recorded ")),
+        "the hover box makes way for the menu: {drawn:?}"
+    );
+    picture(&mut harness, "networth-remove");
+
+    crate::ui::click(&mut harness, "Remove point");
+    until(&mut harness, "the point is gone", |h| {
+        shown(h, "Removed points 1")
+    });
+    harness.run_steps(3);
+
+    // Today's numbers stay; the day falls back to its update of 14:05.
+    assert_main_numbers(&harness);
+    crate::ui::snapshot(&mut harness, "networth-removed");
+    let tip = hover_at(&mut harness, at);
+    for text in ["8,247,674,681.92", "Forge sell 5%, recorded 14:05"] {
+        assert!(has_line(&tip, text), "missing {text:?} in {tip:?}");
+    }
+
+    harness.get_by_label("Removed points 1").click();
+    harness.run_steps(3);
+    for text in ["23 Nov 19:40", "51.51B", "Bring back"] {
+        assert!(shown(&harness, text), "the list shows {text:?}");
+    }
+    crate::ui::click(&mut harness, "Bring back");
+    until(&mut harness, "the point is back", |h| {
+        !shown(h, "Removed points 1")
+    });
+    // The pointer may rest on another day's box, whose equal lines would not count as new.
+    harness.remove_cursor();
+    harness.run_steps(3);
+    let tip = hover_at(&mut harness, at);
+    for text in ["51,505,636,841.92", "Forge sell 5%, recorded 19:40"] {
+        assert!(has_line(&tip, text), "missing {text:?} in {tip:?}");
+    }
+}
+
+/// Three removed points: the spike, a day in October, and one from jEve before the app's own.
+fn seed_removed(env: &Env) {
+    seed_spike(env);
+    let mut store = Store::open(&env.data.join("user.sqlite"), NW_NOW)
+        .expect("the store opens")
+        .store;
+    let from_jeve = Record {
+        character: CharacterKey::Id(KESSA),
+        at: NW_FIRST - 24 * NW_DAY,
+        snapshot: Snapshot::Imported(BTreeMap::from([(Part::Assets, isk("15,420,000,000.00"))])),
+    };
+    let report = store
+        .import_records(std::slice::from_ref(&from_jeve))
+        .expect("the jEve point is written");
+    assert_eq!(report.added, 1);
+    for at in [from_jeve.at, day_at(18), day_at(STRETCHED_DAY)] {
+        assert!(store.hide_point(at, NW_NOW).expect("the point is hidden"));
+    }
+}
+
+#[test]
+fn networth_removed_list_picture_names_each_point_newest_first() {
+    let (env, jeve) = pictures_env(false);
+    seed_removed(&env);
+    let mut harness = pictures_start(&env, Some(jeve), login_characters(), vec2(1280.0, 720.0));
+    open_page(&mut harness, "Net worth chart");
+    assert_main_numbers(&harness);
+
+    harness.get_by_label("Removed points 3").click();
+    harness.run_steps(3);
+
+    let tops =
+        ["23 Nov 19:40", "14 Oct 19:40", "2 Sep 19:40"].map(|when| crate::ui::top(&harness, when));
+    assert!(tops[0] < tops[1] && tops[1] < tops[2], "{tops:?}");
+    assert_row(&harness, "23 Nov 19:40", &["51.51B", "Bring back"]);
+    assert_row(&harness, "2 Sep 19:40", &["jEve", "15.42B", "Bring back"]);
+    crate::ui::snapshot(&mut harness, "networth-removed-list");
+}
+
+#[test]
+fn networth_removed_chip_has_its_own_row_in_a_narrow_window() {
+    let (env, jeve) = pictures_env(false);
+    seed_removed(&env);
+    let mut harness = pictures_start(&env, Some(jeve), login_characters(), vec2(840.0, 509.0));
+    open_page(&mut harness, "Net worth chart");
+
+    let import = harness.get_by_label("Import jEve history").rect();
+    let range = harness.get_by_label("Range 90 days").rect();
+    let chip = harness.get_by_label("Removed points 3").rect();
+    assert!(import.right() <= 840.0, "{import:?}");
+    assert!(
+        chip.top() >= import.bottom(),
+        "{chip:?} is under {import:?}"
+    );
+    assert!(
+        (chip.left() - range.left()).abs() < 0.5,
+        "{chip:?} {range:?}"
+    );
+    crate::ui::snapshot(&mut harness, "networth-removed-small");
+}

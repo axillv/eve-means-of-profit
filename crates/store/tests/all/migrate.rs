@@ -245,7 +245,7 @@ mod tests {
         );
         assert_eq!(scalar::<i64>(&path, "SELECT created_at FROM meta"), 1_000);
         assert_eq!(scalar::<u32>(&path, "PRAGMA user_version"), 0);
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_461);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_462);
         assert_eq!(scalar::<i64>(&path, "SELECT count(*) FROM hubs"), 0);
         assert!(!table_exists(&path, "migrations"));
         assert!(!aside_of(&path).exists());
@@ -290,7 +290,7 @@ mod tests {
         drop(opened);
         assert_eq!(scalar::<i64>(&path, "SELECT count(*) FROM plans"), 1);
         assert_eq!(scalar::<i64>(&path, "SELECT created_at FROM meta"), 1_000);
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_461);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_462);
         assert_eq!(scalar::<u32>(&path, "PRAGMA user_version"), 0);
         assert!(dir.path().join("backups/user-step-1-2000.sqlite").exists());
         assert!(!aside_of(&path).exists());
@@ -302,7 +302,7 @@ mod tests {
         let path = dir.path().join("eve.db");
         drop(Store::open(&path, 1_000).expect("open"));
         raw(&path)
-            .pragma_update(None, "application_id", 1_297_043_462)
+            .pragma_update(None, "application_id", 1_297_043_463)
             .expect("mark newer");
         let before = std::fs::read(&path).expect("read");
 
@@ -1380,7 +1380,7 @@ CREATE TABLE order_placements (
             std::fs::read(dir.path().join("backups/user-step-2-3000.sqlite")).expect("backup"),
             before
         );
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_461);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_462);
         assert_eq!(
             hubs(&path),
             vec![HubRow(
@@ -1552,7 +1552,7 @@ CREATE TABLE order_placements (
                 0,
                 "step {step} rows"
             );
-            assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_461);
+            assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_462);
         }
     }
 
@@ -1736,7 +1736,7 @@ CREATE TABLE stockpile_plans (
         );
         drop(opened);
         assert!(dir.path().join("backups/user-step-4-3000.sqlite").exists());
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_461);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_462);
         let mut after = step_three_rows(&path);
         after.push(snapshot(&path, old_columns));
         assert_eq!(after, before);
@@ -1767,7 +1767,7 @@ CREATE TABLE stockpile_plans (
             std::fs::read(dir.path().join("backups/user-step-3-3000.sqlite")).expect("backup"),
             before
         );
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_461);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_462);
         assert_eq!(step_three_rows(&path), rows_before);
         assert_eq!(
             scalar::<i64>(
@@ -1789,5 +1789,142 @@ CREATE TABLE stockpile_plans (
             scalar::<i64>(&path, "SELECT count(*) FROM stockpile_plans"),
             0
         );
+    }
+    const STEP_FIVE_LAYOUT: &str = r#"
+CREATE TABLE contracts (
+    character_id INTEGER NOT NULL CHECK (character_id >= 0),
+    contract_id INTEGER NOT NULL CHECK (contract_id >= 1),
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    availability TEXT NOT NULL,
+    issuer_id INTEGER NOT NULL,
+    issuer_corporation_id INTEGER NOT NULL,
+    assignee_id INTEGER NOT NULL,
+    acceptor_id INTEGER NOT NULL,
+    for_corporation INTEGER NOT NULL CHECK (for_corporation IN (0, 1)),
+    title TEXT,
+    price INTEGER CHECK (price >= 0),
+    reward INTEGER CHECK (reward >= 0),
+    collateral INTEGER CHECK (collateral >= 0),
+    buyout INTEGER CHECK (buyout >= 0),
+    volume INTEGER CHECK (volume >= 0),
+    days_to_complete INTEGER CHECK (days_to_complete >= 0),
+    start_location_id INTEGER,
+    end_location_id INTEGER,
+    issued INTEGER NOT NULL,
+    expires INTEGER NOT NULL,
+    accepted INTEGER,
+    completed INTEGER,
+    last_open INTEGER,
+    items_state INTEGER NOT NULL CHECK (items_state BETWEEN 0 AND 2),
+    bids_final INTEGER NOT NULL CHECK (bids_final IN (0, 1)),
+    first_seen INTEGER NOT NULL CHECK (first_seen >= 0),
+    gone_at INTEGER CHECK (gone_at >= 0),
+    PRIMARY KEY (character_id, contract_id)
+) WITHOUT ROWID;
+CREATE TABLE contract_items (
+    character_id INTEGER NOT NULL,
+    contract_id INTEGER NOT NULL,
+    record_id INTEGER NOT NULL,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    quantity INTEGER NOT NULL CHECK (quantity >= 0),
+    raw_quantity INTEGER,
+    singleton INTEGER NOT NULL CHECK (singleton IN (0, 1)),
+    included INTEGER NOT NULL CHECK (included IN (0, 1)),
+    PRIMARY KEY (character_id, contract_id, record_id),
+    FOREIGN KEY (character_id, contract_id) REFERENCES contracts (character_id, contract_id)
+) WITHOUT ROWID;
+CREATE TABLE contract_bids (
+    character_id INTEGER NOT NULL,
+    contract_id INTEGER NOT NULL,
+    bid_id INTEGER NOT NULL,
+    bidder_id INTEGER NOT NULL,
+    amount INTEGER NOT NULL CHECK (amount >= 0),
+    at INTEGER NOT NULL,
+    PRIMARY KEY (character_id, contract_id, bid_id),
+    FOREIGN KEY (character_id, contract_id) REFERENCES contracts (character_id, contract_id)
+) WITHOUT ROWID;
+CREATE TABLE contract_changes (
+    seq INTEGER PRIMARY KEY,
+    character_id INTEGER NOT NULL,
+    contract_id INTEGER NOT NULL,
+    at INTEGER NOT NULL CHECK (at >= 0),
+    event INTEGER NOT NULL CHECK (event BETWEEN 0 AND 2),
+    status TEXT NOT NULL,
+    acceptor_id INTEGER NOT NULL,
+    asking INTEGER CHECK (asking >= 0),
+    FOREIGN KEY (character_id, contract_id) REFERENCES contracts (character_id, contract_id)
+);
+CREATE INDEX contract_changes_by_character_time ON contract_changes (character_id, at);
+ALTER TABLE net_worth_records ADD COLUMN contracts INTEGER;
+ALTER TABLE net_worth_records ADD COLUMN contract_collateral INTEGER;
+ALTER TABLE net_worth_records ADD COLUMN contract_set INTEGER REFERENCES item_sets (id);
+"#;
+
+    /// Every net worth record, item set and imported amount, as stored.
+    fn net_worth_rows(path: &Path) -> Vec<Vec<String>> {
+        vec![
+            snapshot(path, "SELECT * FROM net_worth_records ORDER BY id"),
+            snapshot(
+                path,
+                "SELECT * FROM net_worth_imported ORDER BY record_id, part",
+            ),
+            snapshot(path, "SELECT * FROM item_sets ORDER BY id"),
+            snapshot(
+                path,
+                "SELECT * FROM item_set_items ORDER BY set_id, type_id",
+            ),
+        ]
+    }
+
+    /// A file from before points could be hidden upgrades in place: no stored row changes, no
+    /// point is hidden, and hiding one and showing it again works on the old records.
+    #[test]
+    fn a_file_without_hidden_points_upgrades_keeping_every_net_worth_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        step_three_fixture(&path);
+        {
+            let conn = raw(&path);
+            conn.execute_batch(STEP_FOUR_LAYOUT).expect("step four");
+            conn.execute_batch(STEP_FIVE_LAYOUT).expect("step five");
+            conn.execute_batch(
+                "INSERT INTO item_sets (id) VALUES (1);
+                 INSERT INTO item_set_items (set_id, type_id, units) VALUES (1, 34, 900);
+                 INSERT INTO net_worth_records (id, character_id, at, kind) \
+                 VALUES (1, 90000001, 1000, 1);
+                 INSERT INTO net_worth_imported (record_id, part, amount) \
+                 VALUES (1, 0, 48000000000000);
+                 INSERT INTO net_worth_records (id, character_id, at, kind, wallet, sell_orders, \
+                    buy_escrow, assets_set, jobs_set, contracts, contract_collateral, \
+                    contract_set) \
+                 VALUES (2, 90000001, 1500, 0, 12345678901, 20000, 30000, 1, NULL, 7, 8, 1);",
+            )
+            .expect("two net worth records");
+            conn.pragma_update(None, "application_id", 1_297_043_461)
+                .expect("mark step 5");
+        }
+        let mut before = step_three_rows(&path);
+        before.extend(net_worth_rows(&path));
+        assert!(!table_exists(&path, "net_worth_hidden_points"));
+
+        let opened = Store::open(&path, 3_000).expect("open");
+
+        assert_eq!(opened.started_fresh, None);
+        let mut store = opened.store;
+        assert_eq!(store.hidden_points().expect("hidden"), Vec::<i64>::new());
+        let records = store.records(0, 3_000).expect("records");
+        assert_eq!(records.len(), 2);
+        assert!(store.hide_point(1_500, 3_000).expect("hide"));
+        let shown = store.records(0, 3_000).expect("records");
+        assert_eq!(shown.as_slice(), records.get(..1).expect("the first"));
+        assert!(store.show_point(1_500).expect("show"));
+        assert_eq!(store.records(0, 3_000).expect("records"), records);
+        drop(store);
+        assert!(dir.path().join("backups/user-step-5-3000.sqlite").exists());
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_462);
+        let mut after = step_three_rows(&path);
+        after.extend(net_worth_rows(&path));
+        assert_eq!(after, before);
     }
 }

@@ -7,6 +7,7 @@ use mop_core::contracts::{self, Contract, ContractItems, ContractKind, ContractS
 use mop_core::industry::TypeId;
 use mop_core::money::Money;
 use mop_core::volume::Volume;
+use mop_esi::places::{FIRST_STRUCTURE_ID, StructureNames};
 use mop_store::contracts::KeptContract;
 
 use super::data::CharacterContracts;
@@ -167,6 +168,36 @@ pub enum Note {
     Volume(Volume),
 }
 
+/// The most valuable type among the items of one side of a contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideItem {
+    pub type_id: TypeId,
+    pub name: String,
+    pub units: u64,
+}
+
+/// The grey note after a side's item: its units when more than one, and its other types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SideNote {
+    pub units: Option<u64>,
+    pub more: Option<usize>,
+}
+
+/// What one side of a contract shows for its character: what that character gives or gets.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Side {
+    /// The most valuable item on this side, when it has one.
+    pub item: Option<SideItem>,
+    /// The grey note after the item.
+    pub note: SideNote,
+    /// Words shown where an item would be when EVE gave no items or they are not read yet.
+    pub text: Option<String>,
+    /// ISK on this side; never zero or negative.
+    pub isk: Option<Money>,
+    /// A courier's haul volume on this side.
+    pub haul: Option<Volume>,
+}
+
 /// One contract as its character sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
@@ -178,6 +209,12 @@ pub struct Line {
     pub title: Option<String>,
     pub role: Role,
     pub state: State,
+    /// Whether the row's character is the contract's issuer.
+    pub issuer: bool,
+    /// What the character gives in this contract.
+    pub give: Side,
+    /// What the character gets in this contract.
+    pub get: Side,
     /// What the character gets (above zero) or pays (below zero); `None` when no ISK moves.
     pub isk: Option<Money>,
     pub collateral: Option<Money>,
@@ -186,6 +223,8 @@ pub struct Line {
     pub with: Option<String>,
     pub place: String,
     pub place_full: String,
+    /// What the station cell's hover says, line by line; empty when it has none.
+    pub place_hover: Vec<String>,
     /// Seconds until it expires, or until a courier is due.
     pub left: Option<i64>,
     pub issued: i64,
@@ -226,6 +265,8 @@ pub struct Input<'a> {
     pub parties: &'a BTreeMap<i64, String>,
     /// The price of one unit; `None` when the app has none.
     pub price: &'a dyn Fn(TypeId) -> Option<Money>,
+    /// The structure names EVE gave and whether each was refused.
+    pub structures: &'a StructureNames,
     /// Whether net worth values the type at its own price; it leaves blueprints out.
     pub valued: &'a dyn Fn(TypeId) -> bool,
 }
@@ -321,6 +362,7 @@ fn line(
     }
     let items = items(input, contract)?;
     let (name, note, icon) = heading(contract, &items);
+    let (give, get) = sides(contract, issuer, &items, &name);
     let isk = if state.has_isk() {
         isk(contract, issuer)?
     } else {
@@ -356,7 +398,7 @@ fn line(
                 .unwrap_or_else(|| kept.gone_at.unwrap_or(contract.expires.min(input.now))),
         ),
     };
-    let (place, place_full) = place(input, contract);
+    let (place, place_full, place_hover) = place(input, contract);
     Ok(Line {
         key: key(contract.contract_id, character.listed.id),
         name,
@@ -365,12 +407,16 @@ fn line(
         title: contract.title.clone(),
         role,
         state,
+        issuer,
+        give,
+        get,
         isk,
         collateral: contract.collateral.filter(|amount| *amount > Money::ZERO),
         buyout: contract.buyout.filter(|amount| *amount > Money::ZERO),
         with: with(input, contract, issuer),
         place,
         place_full,
+        place_hover,
         left,
         issued: contract.issued,
         expires: contract.expires,
@@ -526,6 +572,66 @@ fn heading(contract: &Contract, items: &[Item]) -> (String, Note, Option<TypeId>
     (first.name.clone(), note, Some(first.type_id))
 }
 
+/// What each side of the contract holds for the row's character.
+fn sides(contract: &Contract, issuer: bool, items: &[Item], name: &str) -> (Side, Side) {
+    let reward = contract.reward.filter(|amount| *amount > Money::ZERO);
+    let asking = contract.asking();
+    if contract.kind == ContractKind::Courier {
+        let reward_side = Side {
+            isk: reward,
+            ..Side::default()
+        };
+        let haul_side = Side {
+            haul: contract.volume,
+            ..Side::default()
+        };
+        return if issuer {
+            (reward_side, haul_side)
+        } else {
+            (haul_side, reward_side)
+        };
+    }
+    let mut offered = side_of(items, false);
+    let mut asked = side_of(items, true);
+    // Items unread or not given: the offered side says what the name column showed before.
+    if matches!(
+        contract.items,
+        ContractItems::Unread | ContractItems::NotGiven
+    ) && offered.item.is_none()
+    {
+        offered.text = Some(name.to_owned());
+    }
+    offered.isk = reward;
+    asked.isk = asking;
+    if issuer {
+        (offered, asked)
+    } else {
+        (asked, offered)
+    }
+}
+
+/// One side's items, the most valuable first as the items are listed.
+fn side_of(items: &[Item], asked: bool) -> Side {
+    let mut of_side = items.iter().filter(|item| item.asked == asked);
+    let Some(first) = of_side.next() else {
+        return Side::default();
+    };
+    let kinds = 1 + of_side.count();
+    let note = SideNote {
+        units: (first.units > 1).then_some(first.units),
+        more: if kinds > 1 { Some(kinds - 1) } else { None },
+    };
+    Side {
+        item: Some(SideItem {
+            type_id: first.type_id,
+            name: first.name.clone(),
+            units: first.units,
+        }),
+        note,
+        ..Side::default()
+    }
+}
+
 fn with(input: &Input<'_>, contract: &Contract, issuer: bool) -> Option<String> {
     let id = if !issuer && contract.for_corporation {
         contract.issuer_corporation_id
@@ -542,7 +648,7 @@ fn with(input: &Input<'_>, contract: &Contract, issuer: bool) -> Option<String> 
     input.parties.get(&id).cloned()
 }
 
-fn place(input: &Input<'_>, contract: &Contract) -> (String, String) {
+fn place(input: &Input<'_>, contract: &Contract) -> (String, String, Vec<String>) {
     let full = |id: i64| {
         input
             .places
@@ -561,14 +667,53 @@ fn place(input: &Input<'_>, contract: &Contract) -> (String, String) {
     let to = contract
         .end_location_id
         .filter(|to| contract.kind == ContractKind::Courier && Some(*to) != from);
-    match (from, to) {
+    let (place, place_full) = match (from, to) {
         (Some(from), Some(to)) => (
             format!("{} to {}", short(from), short(to)),
             format!("{} to {}", full(from), full(to)),
         ),
         (Some(at), None) | (None, Some(at)) => (short(at), full(at)),
         (None, None) => (String::new(), String::new()),
+    };
+    let reasons: Vec<(i64, &'static str)> = [from, to]
+        .into_iter()
+        .flatten()
+        .filter_map(|id| structure_reason(input, id).map(|reason| (id, reason)))
+        .collect();
+    let mut hover = Vec::new();
+    if reasons.is_empty() {
+        if place != place_full {
+            hover.push(place_full.clone());
+        }
+    } else {
+        if from.is_some() && to.is_some() {
+            hover.push(place_full.clone());
+        }
+        for (id, reason) in reasons {
+            hover.push(format!("Structure {id}"));
+            hover.push(reason.to_owned());
+            hover.push("Name it in Settings > Structures.".to_owned());
+        }
     }
+    (place, place_full, hover)
+}
+
+/// Why an unnamed structure's label is only its id: `None` for a named or non-structure place.
+fn structure_reason(input: &Input<'_>, id: i64) -> Option<&'static str> {
+    if id < FIRST_STRUCTURE_ID {
+        return None;
+    }
+    let label = input.places.get(&id)?;
+    let bare = format!("Structure {id}");
+    if *label != bare && *label != format!("{bare} (no access)") {
+        return None;
+    }
+    let refused = input.structures.get(&id).is_some_and(|entry| entry.refused);
+    Some(if refused {
+        "No docking access, so EVE gives no name."
+    } else {
+        "EVE has given no name yet."
+    })
 }
 
 fn plus(sum: Money, amount: Money) -> Result<Money, OutOfRange> {
@@ -600,6 +745,7 @@ pub fn left_text(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use mop_core::contracts::{Availability, Bid, ContractItem, ReadTimes};
+    use mop_esi::places::{StructureEntry, StructureNames};
 
     use super::super::data::Listed;
     use super::*;
@@ -615,6 +761,8 @@ mod tests {
     const LAUNCHER: TypeId = 2_410;
     const TRITANIUM: TypeId = 34;
     const BLUEPRINT: TypeId = 681;
+    const REFUSED_FORT: i64 = 1_045_667_241_057;
+    const UNNAMED_FORT: i64 = 1_045_667_241_058;
 
     fn isk_of(text: &str) -> Money {
         Money::parse_isk(text).expect("test amount")
@@ -705,6 +853,15 @@ mod tests {
     }
 
     fn built(characters: &[CharacterContracts], pick: &Pick, period: Period) -> Model {
+        built_with(characters, pick, period, &StructureNames::new())
+    }
+
+    fn built_with(
+        characters: &[CharacterContracts],
+        pick: &Pick,
+        period: Period,
+        structures: &StructureNames,
+    ) -> Model {
         let items = BTreeMap::from([
             (GILA, "Gila".to_owned()),
             (DRAKE, "Drake".to_owned()),
@@ -721,6 +878,11 @@ mod tests {
                 AMAMAKE,
                 "Amamake VI - Moon 2 - Expert Distribution".to_owned(),
             ),
+            (
+                REFUSED_FORT,
+                format!("Structure {REFUSED_FORT} (no access)"),
+            ),
+            (UNNAMED_FORT, format!("Structure {UNNAMED_FORT}")),
         ]);
         let hubs = BTreeMap::from([(AMAMAKE, "Amamake".to_owned())]);
         let parties = BTreeMap::from([
@@ -747,6 +909,7 @@ mod tests {
             hubs: &hubs,
             parties: &parties,
             price: &price,
+            structures,
             valued: &|type_id| type_id != BLUEPRINT,
         })
         .expect("builds")
@@ -771,6 +934,23 @@ mod tests {
         assert_eq!(line.place, "Jita 4-4");
         assert_eq!(line.left.map(left_text).as_deref(), Some("12d 4h"));
         assert_eq!(line.counted, isk_of("240,000,000.00"));
+        let given = line.give.item.expect("the Gila is given");
+        assert_eq!(
+            (given.type_id, given.name.as_str(), given.units),
+            (GILA, "Gila", 1)
+        );
+        assert_eq!(line.give.note, SideNote::default());
+        assert_eq!(
+            (line.give.isk, line.give.haul, line.give.text),
+            (None, None, None)
+        );
+        assert_eq!(
+            line.get,
+            Side {
+                isk: Some(isk_of("240,000,000.00")),
+                ..Side::default()
+            }
+        );
     }
 
     #[test]
@@ -784,6 +964,29 @@ mod tests {
         let mine = one(wanted.clone());
         assert_eq!((mine.role, mine.note), (Role::Buy, Note::Units(1_000_000)));
         assert_eq!(mine.isk, Some(isk_of("-3,800,000.00")));
+        assert_eq!(
+            mine.give,
+            Side {
+                isk: Some(isk_of("3,800,000.00")),
+                ..Side::default()
+            }
+        );
+        assert_eq!(
+            mine.get.item.as_ref().map(|item| item.name.as_str()),
+            Some("Tritanium")
+        );
+        assert_eq!(
+            mine.get.item.as_ref().map(|item| item.units),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            mine.get.note,
+            SideNote {
+                units: Some(1_000_000),
+                more: None
+            }
+        );
+        assert_eq!(mine.get.isk, None);
         let theirs = one(Contract {
             issuer_id: VARR,
             assignee_id: 90_000_001,
@@ -793,6 +996,62 @@ mod tests {
         assert_eq!(theirs.isk, Some(isk_of("3,800,000.00")));
         assert_eq!(theirs.with.as_deref(), Some("Varr Oksaen"));
         assert_eq!(theirs.counted, Money::ZERO);
+        assert_eq!(
+            theirs.give,
+            Side {
+                item: Some(SideItem {
+                    type_id: TRITANIUM,
+                    name: "Tritanium".to_owned(),
+                    units: 1_000_000,
+                }),
+                note: SideNote {
+                    units: Some(1_000_000),
+                    more: None,
+                },
+                ..Side::default()
+            }
+        );
+        assert_eq!(
+            theirs.get,
+            Side {
+                isk: Some(isk_of("3,800,000.00")),
+                ..Side::default()
+            }
+        );
+    }
+
+    #[test]
+    fn items_and_isk_on_one_side_keep_the_most_valuable_item_and_its_note() {
+        let both = Contract {
+            price: None,
+            reward: Some(isk_of("5,000,000.00")),
+            items: ContractItems::Read(vec![
+                item(TRITANIUM, 1_000_000, true),
+                item(BLUEPRINT, 1, true),
+                item(DRAKE, 1, false),
+            ]),
+            ..contract(1, ContractKind::ItemExchange, ContractStatus::Outstanding)
+        };
+        let line = one(both);
+        let given = line.give.item.as_ref().expect("the included items");
+        assert_eq!(
+            (given.type_id, given.name.as_str(), given.units),
+            (TRITANIUM, "Tritanium", 1_000_000)
+        );
+        assert_eq!(
+            line.give.note,
+            SideNote {
+                units: Some(1_000_000),
+                more: Some(1)
+            }
+        );
+        assert_eq!(line.give.isk, Some(isk_of("5,000,000.00")));
+        assert_eq!(line.give.haul, None);
+        assert_eq!(line.give.text, None);
+        let asked = line.get.item.as_ref().expect("the asked item");
+        assert_eq!((asked.name.as_str(), asked.units), ("Drake", 1));
+        assert_eq!(line.get.note, SideNote::default());
+        assert_eq!((line.get.isk, line.get.haul), (None, None));
     }
 
     #[test]
@@ -808,6 +1067,21 @@ mod tests {
         assert_eq!(sent.place, "Jita 4-4 to Amamake");
         assert_eq!(sent.left, Some(2 * DAY));
         assert_eq!(sent.counted, isk_of("210,000,000.00"));
+        let volume = Volume::from_ten_thousandths(101_000_000);
+        assert_eq!(
+            sent.give,
+            Side {
+                isk: Some(isk_of("5,000,000.00")),
+                ..Side::default()
+            }
+        );
+        assert_eq!(
+            sent.get,
+            Side {
+                haul: Some(volume),
+                ..Side::default()
+            }
+        );
         let carried = one(Contract {
             issuer_id: VARR,
             acceptor_id: 90_000_001,
@@ -820,6 +1094,20 @@ mod tests {
         );
         assert_eq!(carried.isk, Some(isk_of("5,000,000.00")));
         assert_eq!(carried.left, None);
+        assert_eq!(
+            carried.give,
+            Side {
+                haul: Some(volume),
+                ..Side::default()
+            }
+        );
+        assert_eq!(
+            carried.get,
+            Side {
+                isk: Some(isk_of("5,000,000.00")),
+                ..Side::default()
+            }
+        );
     }
 
     #[test]
@@ -874,6 +1162,144 @@ mod tests {
         assert_eq!(line.isk, None);
         assert_eq!(line.with.as_deref(), Some("Tamo Rhul"));
         assert_eq!(line.counted, isk_of("47,820,000.00"));
+        assert_eq!(
+            line.give.item.as_ref().map(|item| item.name.as_str()),
+            Some("Drake")
+        );
+        assert_eq!(line.get, Side::default());
+    }
+
+    #[test]
+    fn a_cancelled_contract_still_shows_its_terms_on_both_sides() {
+        let line = one(sale(1, ContractStatus::Cancelled));
+        assert_eq!(line.state, State::Cancelled);
+        assert_eq!(line.isk, None);
+        assert_eq!(
+            line.give.item.as_ref().map(|item| item.name.as_str()),
+            Some("Gila")
+        );
+        assert_eq!(line.give.isk, None);
+        assert_eq!(line.get.item, None);
+        assert_eq!(line.get.isk, Some(isk_of("240,000,000.00")));
+    }
+
+    #[test]
+    fn items_not_read_yet_or_not_given_show_on_the_offered_side() {
+        let unread = Contract {
+            items: ContractItems::Unread,
+            ..contract(1, ContractKind::ItemExchange, ContractStatus::Outstanding)
+        };
+        let line = one(unread.clone());
+        assert_eq!(line.give.text.as_deref(), Some("Items not read yet"));
+        assert_eq!(line.give.item, None);
+        assert_eq!(line.get, Side::default());
+        let not_given = Contract {
+            items: ContractItems::NotGiven,
+            ..contract(2, ContractKind::ItemExchange, ContractStatus::Outstanding)
+        };
+        let line = one(not_given);
+        assert_eq!(line.give.text.as_deref(), Some("No items"));
+        let titled = Contract {
+            title: Some("My goods".to_owned()),
+            items: ContractItems::NotGiven,
+            ..contract(3, ContractKind::ItemExchange, ContractStatus::Outstanding)
+        };
+        let line = one(titled);
+        assert_eq!(line.give.text.as_deref(), Some("My goods"));
+        let mirror = one(Contract {
+            issuer_id: VARR,
+            assignee_id: 90_000_001,
+            ..unread
+        });
+        assert_eq!(mirror.get.text.as_deref(), Some("Items not read yet"));
+        assert_eq!(mirror.give.text, None);
+    }
+
+    #[test]
+    fn an_unnamed_structure_says_why_on_hover() {
+        let structures = StructureNames::from([
+            (
+                REFUSED_FORT,
+                StructureEntry {
+                    name: None,
+                    system_id: None,
+                    refused: true,
+                    checked_at: NOW,
+                },
+            ),
+            (
+                UNNAMED_FORT,
+                StructureEntry {
+                    name: None,
+                    system_id: None,
+                    refused: false,
+                    checked_at: NOW,
+                },
+            ),
+        ]);
+        let refused = Contract {
+            start_location_id: Some(REFUSED_FORT),
+            ..contract(1, ContractKind::ItemExchange, ContractStatus::Outstanding)
+        };
+        let line = built_with(
+            &[of(KESSA, "Kessa Dorn", vec![kept(refused)])],
+            &Pick::All,
+            Period::All,
+            &structures,
+        )
+        .lines
+        .remove(0);
+        assert_eq!(
+            line.place_hover,
+            [
+                format!("Structure {REFUSED_FORT}"),
+                "No docking access, so EVE gives no name.".to_owned(),
+                "Name it in Settings > Structures.".to_owned(),
+            ]
+        );
+        let unnamed = Contract {
+            start_location_id: Some(UNNAMED_FORT),
+            ..contract(2, ContractKind::ItemExchange, ContractStatus::Outstanding)
+        };
+        let line = built_with(
+            &[of(KESSA, "Kessa Dorn", vec![kept(unnamed)])],
+            &Pick::All,
+            Period::All,
+            &structures,
+        )
+        .lines
+        .remove(0);
+        assert_eq!(
+            line.place_hover,
+            [
+                format!("Structure {UNNAMED_FORT}"),
+                "EVE has given no name yet.".to_owned(),
+                "Name it in Settings > Structures.".to_owned(),
+            ]
+        );
+        let courier = Contract {
+            start_location_id: Some(REFUSED_FORT),
+            ..courier(3, ContractStatus::Outstanding)
+        };
+        let line = built_with(
+            &[of(KESSA, "Kessa Dorn", vec![kept(courier)])],
+            &Pick::All,
+            Period::All,
+            &structures,
+        )
+        .lines
+        .remove(0);
+        assert_eq!(
+            line.place_hover,
+            [
+                format!(
+                    "Structure {REFUSED_FORT} (no access) to Amamake VI - Moon 2 - Expert Distribution"
+                ),
+                format!("Structure {REFUSED_FORT}"),
+                "No docking access, so EVE gives no name.".to_owned(),
+                "Name it in Settings > Structures.".to_owned(),
+            ]
+        );
     }
 
     #[test]

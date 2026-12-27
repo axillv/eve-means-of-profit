@@ -384,6 +384,10 @@ fn wide(env: &Env) -> Harness<'static, App> {
     open_contracts(env, vec2(1280.0, 720.0))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the fixed list of contract rows the picture shows"
+)]
 #[test]
 fn contracts_picture_lists_every_contract() {
     let env = contracts_env();
@@ -396,58 +400,169 @@ fn contracts_picture_lists_every_contract() {
         "1.26B",
         "Characters All",
         "Period 30 days",
+        "You give",
+        "You get",
     ] {
         assert!(shown(&harness, text), "{text:?} is shown");
     }
-    for (isk, row) in [
+    for (anchor, row) in [
         (
-            "+240,000,000.00",
-            ["Sell", "Open", "Public", "Jita 4-4", "12d 4h"],
-        ),
-        (
-            "+58,000,000.00",
-            ["Auction", "Open", "Public", "Amamake", "1d 20h"],
-        ),
-        (
-            "−3,800,000.00",
-            ["Buy", "Open", "Public", "Jita 4-4", "6d 11h"],
-        ),
-        (
-            "−4,500,000.00",
-            ["Courier", "Open", "150M", "Jita 4-4 to Amamake", "2d 23h"],
-        ),
-        (
-            "−66,000,000.00",
-            ["Buy", "Offered", "Varr Oksaen", "Amamake", "2d 7h"],
-        ),
-        (
-            "−5,000,000.00",
-            [
-                "Under way",
-                "210M",
-                "Dace Tolmar",
-                "Jita 4-4 to Amamake",
-                "1d 9h",
+            "240M ISK",
+            vec![
+                "Gila",
+                "Sell",
+                "Open",
+                "Public",
+                "Jita 4-4",
+                "12d 4h",
+                "Kessa Dorn",
             ],
         ),
         (
-            "+18,000,000.00",
-            ["Hauling", "900M", "Ilse Marn", "Amarr to Jita 4-4", "22h"],
+            "58M ISK",
+            vec![
+                "Drake",
+                "+6 items",
+                "Auction",
+                "Open",
+                "Public",
+                "Amamake",
+                "1d 20h",
+                "Kessa Dorn",
+            ],
         ),
         (
-            "+89,000,000.00",
-            ["Sell", "Expired", "Public", "Jita 4-4", "Tamo Rhul"],
+            "nothing",
+            vec![
+                "Drake",
+                "Sell",
+                "Open",
+                "Tamo Rhul",
+                "Jita 4-4",
+                "13d 2h",
+                "Kessa Dorn",
+            ],
         ),
         (
-            "+236,000,000.00",
-            ["Sell", "Finished", "Nim Harkon", "Jita 4-4", "Kessa Dorn"],
+            "3.8M ISK",
+            vec![
+                "Tritanium",
+                "1,000,000",
+                "Buy",
+                "Open",
+                "Public",
+                "Jita 4-4",
+                "6d 11h",
+                "Kessa Dorn",
+            ],
         ),
         (
-            "−522,000,000.00",
-            ["Buy", "Finished", "Lyra Voss", "Jita 4-4", "Tamo Rhul"],
+            "4.5M ISK",
+            vec![
+                "Haul 9,800 m³",
+                "Courier",
+                "Open",
+                "Public",
+                "Jita 4-4 to Amamake",
+                "2d 23h",
+                "Kessa Dorn",
+            ],
+        ),
+        (
+            "66M ISK",
+            vec![
+                "Tornado",
+                "Buy",
+                "Offered",
+                "Varr Oksaen",
+                "Amamake",
+                "2d 7h",
+                "Kessa Dorn",
+            ],
+        ),
+        (
+            "5M ISK",
+            vec![
+                "Haul 10,100 m³",
+                "Courier",
+                "Under way",
+                "Dace Tolmar",
+                "Jita 4-4 to Amamake",
+                "1d 9h",
+                "Kessa Dorn",
+            ],
+        ),
+        (
+            "Haul 62,500 m³",
+            vec![
+                "18M ISK",
+                "Hauling",
+                "Under way",
+                "Ilse Marn",
+                "Amarr to Jita 4-4",
+                "22h",
+                "Tamo Rhul",
+            ],
+        ),
+        (
+            "89M ISK",
+            vec![
+                "Morphite",
+                "5,000",
+                "Sell",
+                "Expired",
+                "Public",
+                "Jita 4-4",
+                "Tamo Rhul",
+            ],
+        ),
+        (
+            "236M ISK",
+            vec![
+                "Gila",
+                "Sell",
+                "Finished",
+                "Nim Harkon",
+                "Jita 4-4",
+                "Kessa Dorn",
+            ],
+        ),
+        (
+            "522M ISK",
+            vec![
+                "PLEX",
+                "100",
+                "Buy",
+                "Finished",
+                "Lyra Voss",
+                "Jita 4-4",
+                "Tamo Rhul",
+            ],
+        ),
+        (
+            "Haul 11,200 m³",
+            vec![
+                "4.2M ISK",
+                "Courier",
+                "Finished",
+                "Dace Tolmar",
+                "Jita 4-4 to Amamake",
+                "Kessa Dorn",
+            ],
+        ),
+        (
+            "Haul 8,000 m³",
+            vec![
+                "4M ISK",
+                "Courier",
+                "Failed",
+                "Pell Arcun",
+                "Jita 4-4 to Amamake",
+                "Kessa Dorn",
+            ],
         ),
     ] {
-        assert!(on_row(&harness, isk, &row), "{isk}: {row:?}");
+        assert!(on_row(&harness, anchor, &row), "{anchor}: {row:?}");
     }
     for (label, value) in [("Sold", "236M"), ("Bought", "522M"), ("Couriers", "4.2M")] {
         assert!(
@@ -465,14 +580,26 @@ fn contracts_open_picture_shows_the_items_of_the_auction() {
     assert_eq!(count(&harness, "Damage Control II"), 0);
     harness.get_by_label("Items of Drake").click();
     harness.run_steps(3);
-    for (units, worth) in [
-        ("6", "5,779,200.00"),
-        ("2", "3,421,000.00"),
-        ("3", "2,157,000.00"),
-        ("2,000", "873,400.00"),
+    for (item, units, worth) in [
+        ("Heavy Missile Launcher II", "6", "5.8M"),
+        ("Multispectrum Shield Hardener II", "2", "3.4M"),
+        ("Ballistic Control System II", "3", "2.2M"),
+        ("Large Shield Extender II", "2", "1.8M"),
+        ("Scourge Fury Heavy Missile", "2,000", "873,400"),
+        ("Damage Control II", "1", "335,500"),
+        ("Drake", "1", "47.8M"),
     ] {
-        assert!(on_row(&harness, worth, &[units]), "{units} at {worth}");
+        assert!(
+            on_row(&harness, item, &[units, worth]),
+            "{item} shows {units} units and {worth}"
+        );
     }
+    let tip = crate::ui::hover(&mut harness, "5.8M");
+    assert!(
+        tip.iter().any(|text| text == "5,779,200.00"),
+        "the short worth shows its full ISK on hover: {tip:?}"
+    );
+    assert!(!shown(&harness, "Wanted"), "the Wanted word is gone");
     crate::ui::snapshot(&mut harness, "contracts-open");
     let contract = harness.get_by_label("+6 items").rect();
     let item = harness.get_by_label("Damage Control II").rect();
@@ -488,8 +615,7 @@ fn contracts_open_picture_shows_the_items_of_the_auction() {
         item.left()
     );
     // A click anywhere on the row closes it again.
-    harness.get_by_label("+58,000,000.00").click();
-    harness.run_steps(3);
+    crate::ui::click(&mut harness, "58M ISK");
     assert_eq!(count(&harness, "Damage Control II"), 0);
 }
 
@@ -499,15 +625,15 @@ fn the_filters_narrow_the_contracts() {
     let mut harness = wide(&env);
     harness.get_by_label("Under way 2").click();
     harness.run_steps(3);
-    assert!(shown(&harness, "+18,000,000.00") && shown(&harness, "−5,000,000.00"));
-    assert!(!shown(&harness, "+240,000,000.00"));
+    assert!(shown(&harness, "18M ISK") && shown(&harness, "5M ISK"));
+    assert!(!shown(&harness, "240M ISK"));
     harness.get_by_label("Characters All").click();
     harness.run_steps(2);
     harness
         .get_by_role_and_label(Role::CheckBox, "Kessa Dorn")
         .click();
     harness.run_steps(3);
-    assert!(shown(&harness, "Under way 1") && !shown(&harness, "−5,000,000.00"));
+    assert!(shown(&harness, "Under way 1") && !shown(&harness, "5M ISK"));
     assert!(shown(&harness, "89M"), "only Tamo's expired sale counts");
 }
 
@@ -518,7 +644,7 @@ fn a_contract_says_on_hover_what_it_adds_to_net_worth() {
     harness.get_by_label("+6 items").hover();
     harness.run_steps(30);
     for text in [
-        "Bid",
+        "58,000,000.00 ISK",
         "Items at Forge sell 5%",
         "62,186,800.00",
         "Net worth",
@@ -526,6 +652,121 @@ fn a_contract_says_on_hover_what_it_adds_to_net_worth() {
     ] {
         assert!(shown(&harness, text), "{text:?} is on the hover");
     }
+}
+
+#[test]
+fn a_failed_courier_receipt_shows_its_reward() {
+    let env = contracts_env();
+    let mut harness = wide(&env);
+    let tip = crate::ui::hover(&mut harness, "4M ISK");
+    for text in ["You give", "4,000,000.00 ISK", "You get", "Haul 8,000 m³"] {
+        assert!(
+            tip.iter().any(|line| line == text),
+            "{text:?} is in the failed courier's receipt: {tip:?}"
+        );
+    }
+}
+
+#[test]
+fn a_sale_receipt_shows_both_sides_in_full() {
+    let env = contracts_env();
+    let mut harness = wide(&env);
+    let tip = crate::ui::hover(&mut harness, "240M ISK");
+    for text in ["You give", "Gila", "You get", "240,000,000.00 ISK"] {
+        assert!(
+            tip.iter().any(|line| line == text),
+            "{text:?} is in the sale's receipt: {tip:?}"
+        );
+    }
+}
+
+#[test]
+fn clicking_you_get_orders_by_its_isk_biggest_first_and_no_isk_last() {
+    let env = contracts_env();
+    let mut harness = wide(&env);
+    crate::ui::click(&mut harness, "You get");
+    let top = |label: &str| {
+        harness
+            .query_all_by_label(label)
+            .next()
+            .unwrap_or_else(|| panic!("{label:?} is shown"))
+            .rect()
+            .center()
+            .y
+    };
+    let order = ["240M ISK", "236M ISK", "89M ISK", "58M ISK", "18M ISK"];
+    for pair in order.windows(2) {
+        assert!(
+            top(pair[0]) < top(pair[1]),
+            "{} is above {}: {} and {}",
+            pair[0],
+            pair[1],
+            top(pair[0]),
+            top(pair[1])
+        );
+    }
+    assert!(
+        top("18M ISK") < top("nothing"),
+        "rows with no ISK on You get go last"
+    );
+    assert!(
+        top("18M ISK") < top("Haul 9,800 m³"),
+        "rows with no ISK on You get go last"
+    );
+}
+
+#[test]
+fn an_unnamed_structure_says_why_on_hover() {
+    let refused: i64 = 1_045_667_241_057;
+    let unnamed: i64 = 1_045_667_241_058;
+    let env = contracts_env();
+    let mut contracts = kessa();
+    for contract in &mut contracts {
+        match contract.contract_id {
+            1 => contract.start_location_id = Some(unnamed),
+            4 => contract.start_location_id = Some(refused),
+            _ => {}
+        }
+    }
+    let mut store = Store::open(&env.data.join("user.sqlite"), W_NOW)
+        .expect("the store opens")
+        .store;
+    store
+        .record_contracts(KESSA, W_NOW - 240, &contracts)
+        .expect("the contracts are kept");
+    let mut data = CharacterData::new(KESSA);
+    data.contracts = Some(Fetched {
+        data: contracts,
+        fetched_at: W_NOW - 240,
+        last_modified: None,
+        expires: None,
+    });
+    saved::save_character(&esi_dir(&env), &data).expect("the login data is saved");
+    let places = format!(
+        r#"{{"version":1,"structures":{{"{refused}":{{"name":null,"system_id":null,"refused":true,"checked_at":{W_NOW}}}}}}}"#
+    );
+    fs::write(esi_dir(&env).join("places.json"), places).expect("places written");
+    let mut harness = wide(&env);
+    let tip = crate::ui::hover(&mut harness, &format!("Structure {refused}"));
+    assert_eq!(
+        tip,
+        vec![
+            format!("Structure {refused}"),
+            "No docking access, so EVE gives no name.".to_owned(),
+            "Name it in Settings > Structures.".to_owned(),
+        ]
+    );
+    harness.remove_cursor();
+    harness.run_steps(2);
+    let tip = crate::ui::hover(&mut harness, &format!("Structure {unnamed}"));
+    assert_eq!(
+        tip,
+        vec![
+            format!("Structure {unnamed}"),
+            "EVE has given no name yet.".to_owned(),
+            "Name it in Settings > Structures.".to_owned(),
+        ]
+    );
 }
 
 #[test]

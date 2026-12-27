@@ -3,8 +3,8 @@
 
 use egui::epaint::Mesh;
 use egui::{
-    Align2, Area, Color32, FontId, Frame, Id, Order, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui,
-    WidgetInfo, WidgetType, pos2, vec2,
+    Align, Align2, Area, Color32, FontId, Frame, Id, Layout, Order, Painter, Popup, Pos2, Rect,
+    RichText, Sense, Shape, Stroke, Ui, WidgetInfo, WidgetType, pos2, vec2,
 };
 use mop_core::money::Money;
 use mop_core::price_history::day_of;
@@ -13,7 +13,7 @@ use crate::Shared;
 use crate::kit::fmt::{self, Separators};
 use crate::kit::notes::{self, Receipt};
 use crate::kit::numbers;
-use crate::net_worth::model::{Band, Model};
+use crate::net_worth::model::{Band, Day, Model, moment_text};
 use crate::orders::rows::civil_from_days;
 use crate::theme::{self, space, text};
 
@@ -52,8 +52,12 @@ const TITLE_ROW: f32 = 22.0;
 /// The approximate height of a source text line.
 const SOURCE_ROW: f32 = 16.0;
 
-/// Draws the chart for `model`.
-pub fn show(ui: &mut Ui, cx: &Shared, model: &Model) {
+/// The width of a point's right-click menu.
+const MENU_WIDTH: f32 = 200.0;
+
+/// Draws the chart for `model`. `menu` holds the moment of the point whose right-click menu is
+/// open. Returns the moment of the point the player asked to remove.
+pub fn show(ui: &mut Ui, cx: &Shared, model: &Model, menu: &mut Option<i64>) -> Option<i64> {
     let style = cx.style;
     let sep = numbers::style(ui.ctx()).separators;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
@@ -86,13 +90,84 @@ pub fn show(ui: &mut Ui, cx: &Shared, model: &Model) {
     draw_band_names(&painter, plot, &style, model, axis_top, &tops);
     draw_day_labels(&painter, plot, &style, model);
 
-    let response = ui.interact(plot, ui.id().with("net_worth_chart"), Sense::hover());
+    let response = ui.interact(plot, ui.id().with("net_worth_chart"), Sense::click());
     response
         .widget_info(|| WidgetInfo::labeled(WidgetType::Other, ui.is_enabled(), "Net worth chart"));
+    if response.secondary_clicked() {
+        *menu = response
+            .interact_pointer_pos()
+            .and_then(|pointer| nearest(model, plot, pointer))
+            .map(|day| day.at);
+    }
+    // The menu keeps the point it was opened on, whatever the pointer passes over since.
+    if let Some(day) = menu.and_then(|at| model.days.iter().find(|day| day.at == at)) {
+        let now = (cx.clock)();
+        let shown =
+            Popup::context_menu(&response).show(|ui| point_menu(ui, &style, &sep, day, now));
+        if let Some(shown) = shown {
+            mark_day(&painter, plot, &style, model, axis_top, day);
+            return shown.inner.then_some(day.at);
+        }
+    }
+    *menu = None;
     // The response knows when a list or a window lies over the chart; the bare pointer does not.
     if let Some(pointer) = response.hover_pos() {
         hover(ui, &painter, plot, pointer, &style, &sep, model, axis_top);
     }
+    None
+}
+
+/// The right-click menu of a point: which point it is, then the choice to remove it. Returns
+/// whether that was clicked.
+fn point_menu(ui: &mut Ui, style: &theme::Style, sep: &Separators, day: &Day, now: i64) -> bool {
+    ui.set_width(MENU_WIDTH);
+    let label = |words: String| {
+        RichText::new(words)
+            .font(text::LABEL.font())
+            .color(style.mute)
+    };
+    ui.horizontal(|ui| {
+        ui.label(label(moment_text(day.at, now)));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(label(with_minus(fmt::short(day.total, *sep))));
+        });
+    });
+    ui.separator();
+    let clicked = ui.button("Remove point").clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
+}
+
+/// The day whose point is nearest to the pointer, going left or right.
+fn nearest(model: &Model, plot: Rect, pointer: Pos2) -> Option<&Day> {
+    let first_at = model.days.first().map_or(0, |day| day.at);
+    let last_at = model.days.last().map_or(0, |day| day.at);
+    model.days.iter().min_by(|left, right| {
+        let left = (x_of(left.at, first_at, last_at, plot) - pointer.x).abs();
+        let right = (x_of(right.at, first_at, last_at, plot) - pointer.x).abs();
+        left.total_cmp(&right)
+    })
+}
+
+/// The guide line and gold dot of one day. Returns where the line stands.
+fn mark_day(
+    painter: &Painter,
+    plot: Rect,
+    style: &theme::Style,
+    model: &Model,
+    axis_top: Money,
+    day: &Day,
+) -> f32 {
+    let first_at = model.days.first().map_or(0, |day| day.at);
+    let last_at = model.days.last().map_or(0, |day| day.at);
+    let x = x_of(day.at, first_at, last_at, plot);
+    painter.vline(x, plot.y_range(), Stroke::new(1.0, style.tick));
+    let dot = pos2(x, y_of(day.total, axis_top, plot));
+    painter.circle_filled(dot, HOVER_RADIUS, style.panel);
+    painter.circle_filled(dot, HOVER_MIDDLE, style.accent);
+    x
 }
 
 /// The cumulative tops of each band on each day.
@@ -373,25 +448,10 @@ fn hover(
     model: &Model,
     axis_top: Money,
 ) {
-    let first_at = model.days.first().map_or(0, |day| day.at);
-    let last_at = model.days.last().map_or(0, |day| day.at);
-    let nearest = model
-        .days
-        .iter()
-        .enumerate()
-        .min_by(|(_, left), (_, right)| {
-            let left = (x_of(left.at, first_at, last_at, plot) - pointer.x).abs();
-            let right = (x_of(right.at, first_at, last_at, plot) - pointer.x).abs();
-            left.total_cmp(&right)
-        });
-    let Some((_, day)) = nearest else {
+    let Some(day) = nearest(model, plot, pointer) else {
         return;
     };
-    let x = x_of(day.at, first_at, last_at, plot);
-    painter.vline(x, plot.y_range(), Stroke::new(1.0, style.tick));
-    let dot = pos2(x, y_of(day.total, axis_top, plot));
-    painter.circle_filled(dot, HOVER_RADIUS, style.panel);
-    painter.circle_filled(dot, HOVER_MIDDLE, style.accent);
+    let x = mark_day(painter, plot, style, model, axis_top, day);
 
     let mut rows: Vec<(&str, String)> = Vec::new();
     for (index, band) in model.bands.iter().enumerate() {
@@ -520,7 +580,7 @@ fn month_name(month: i64) -> &'static str {
 }
 
 /// Replaces a leading ASCII minus with the typographic minus.
-fn with_minus(text: String) -> String {
+pub(super) fn with_minus(text: String) -> String {
     match text.strip_prefix('-') {
         Some(rest) => format!("−{rest}"),
         None => text,
