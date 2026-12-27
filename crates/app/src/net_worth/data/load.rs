@@ -18,6 +18,15 @@ use mop_store::settings::{RuleTarget, RuleValue};
 use super::pricer::{History, Pricer, TypeGroups};
 use super::{ValuedPoint, value_point};
 
+/// A point the player took off the chart, valued as the chart would show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenPoint {
+    /// Unix seconds of the point.
+    pub at: i64,
+    /// Its values; `None` when they are too large to add up.
+    pub valued: Option<ValuedPoint>,
+}
+
 /// A character whose data is at least this old at a point is left out of it when asked.
 const LEFT_OUT_AGE: i64 = 604_800;
 
@@ -33,7 +42,8 @@ pub struct Loaded {
 }
 
 /// Reads the records from `from` to `to`, keeps the last point of each day, drops points before
-/// `from`, and values each at its own moment's prices, rules and PLEX count.
+/// `from`, and values each at its own moment's prices, rules and PLEX count. A hidden point is no
+/// point here, so its day shows the last point left on it, if any.
 ///
 /// A character in `left_out` is removed from a point only when its data there is at least
 /// 604,800 seconds old, so a fresher day still counts it. A price read that fails leaves `error`
@@ -50,8 +60,11 @@ pub fn load(
     let records = store
         .records(from, to)
         .map_err(|error| format!("Could not read net worth: {error}"))?;
-    let built = points(&records);
-    let mut days = daily(&built.points);
+    let hidden: BTreeSet<i64> = hidden_moments(store)?.into_iter().collect();
+    let mut built = points(&records).points;
+    // The removal of a character still counts at a hidden moment, but makes no point there.
+    built.retain(|point| !hidden.contains(&point.at));
+    let mut days = daily(&built);
     days.retain(|point| point.at >= from);
     for point in &mut days {
         let carried: BTreeSet<CharacterKey> = long_carried(point, LEFT_OUT_AGE)
@@ -133,6 +146,49 @@ pub fn load(
         previous_at_latest_prices,
         error,
     })
+}
+
+/// The moments of the hidden points, newest first.
+fn hidden_moments(store: &Store) -> Result<Vec<i64>, String> {
+    store
+        .hidden_points()
+        .map_err(|error| format!("Could not read the removed points: {error}"))
+}
+
+/// Reads every hidden point, newest first, each valued as the chart would show it if it alone were
+/// put back: at its own moment's prices, rules and PLEX count, with every part and the vault.
+pub fn load_hidden(store: &mut Store, sde: Option<&Sde>) -> Result<Vec<HiddenPoint>, String> {
+    let shown: BTreeSet<Part> = Part::ALL.into_iter().collect();
+    let mut out = Vec::new();
+    for at in hidden_moments(store)? {
+        let records = store
+            .hidden_point_records(at)
+            .map_err(|error| format!("Could not read a removed point: {error}"))?;
+        let Some(point) = points(&records)
+            .points
+            .into_iter()
+            .find(|point| point.at == at)
+        else {
+            continue;
+        };
+        let inputs = PriceInputs::read(store, sde, std::slice::from_ref(&point), at)
+            .map_err(|error| format!("Could not read a removed point's prices: {error}"))?;
+        let empty_rules = BTreeMap::new();
+        let empty_plex = BTreeMap::new();
+        let pricer = Pricer::new(
+            at,
+            inputs.copies.get(&at),
+            &inputs.history,
+            inputs.rules.get(&at).unwrap_or(&empty_rules),
+            inputs.app_wide,
+            &inputs.groups,
+        );
+        let plex = inputs.plex.get(&at).unwrap_or(&empty_plex);
+        // A sum too large to show must not keep the player from putting the point back.
+        let valued = value_point(&point, &pricer, plex, &shown, true).ok();
+        out.push(HiddenPoint { at, valued });
+    }
+    Ok(out)
 }
 
 /// Everything the pricer needs, read once for the whole range.
@@ -279,7 +335,8 @@ fn forge_history(store: &Store, types: &BTreeSet<TypeId>) -> Result<History, Str
 
 #[cfg(test)]
 mod tests {
-    use mop_core::net_worth::{CharacterKey, ContractHoldings, Holdings, Member};
+    use mop_core::money::Money;
+    use mop_core::net_worth::{CharacterKey, ContractHoldings, Holdings, Member, Record};
 
     use super::*;
 
@@ -307,5 +364,192 @@ mod tests {
             )]),
         };
         assert_eq!(priced_types(&[point]), BTreeSet::from([PLEX, 17_715]));
+    }
+    const DAY: i64 = 86_400;
+    /// 2026-11-23 14:05 UTC and 19:40 UTC.
+    const EARLY: i64 = 1_795_442_700;
+    const LATE: i64 = 1_795_462_800;
+
+    fn isk(text: &str) -> Money {
+        Money::parse_isk(text).expect("a test amount")
+    }
+
+    fn open_store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let store = Store::open(&dir.path().join("user.sqlite"), 1_000)
+            .expect("the store opens")
+            .store;
+        (dir, store)
+    }
+
+    fn add(store: &mut Store, id: u64, at: i64, wallet: &str, tritanium: u64) {
+        store
+            .add_record(&Record {
+                character: CharacterKey::Id(id),
+                at,
+                snapshot: Snapshot::Seen(Holdings {
+                    wallet: Some(isk(wallet)),
+                    assets: Some(BTreeMap::from([(34, tritanium)])),
+                    sell_orders: Some(Money::ZERO),
+                    buy_escrow: Some(Money::ZERO),
+                    jobs_output: Some(BTreeMap::new()),
+                    contracts: Some(ContractHoldings::default()),
+                }),
+            })
+            .expect("the record is written");
+        let price = isk("4.00");
+        let row = SummaryRow {
+            min: price,
+            max: price,
+            weighted_average: price,
+            median: price,
+            five_percent: price,
+            volume: 1,
+            orders: 1,
+        };
+        store
+            .save_point_prices(&PointPrices {
+                at,
+                published_at: Some(at),
+                rows: BTreeMap::from([((34, Side::Sell), row)]),
+            })
+            .expect("the prices are written");
+    }
+
+    fn load_all(store: &mut Store) -> Loaded {
+        let shown = Part::ALL.into_iter().collect();
+        load(store, None, 0, LATE + DAY, &shown, true, &BTreeSet::new()).expect("the points load")
+    }
+
+    fn totals(loaded: &Loaded) -> Vec<(i64, Money)> {
+        loaded
+            .points
+            .iter()
+            .map(|point| (point.value.at, point.total))
+            .collect()
+    }
+
+    /// Two characters the day before; on the 23rd a right update and then one ten times too high,
+    /// which only the first character is in; on the 24th an update of the second alone.
+    fn spike(store: &mut Store) {
+        add(store, 1, EARLY - DAY, "100,000,000.00", 1_000_000_000);
+        add(store, 2, EARLY - DAY, "7,000,000.25", 0);
+        add(store, 1, EARLY, "200,000,000.00", 1_200_000_000);
+        add(store, 1, LATE, "200,000,000.00", 12_000_000_000);
+        add(store, 2, EARLY + DAY, "8,000,000.50", 0);
+    }
+
+    #[test]
+    fn a_hidden_point_gives_its_day_to_the_update_before_it_and_comes_back_unchanged() {
+        let (_dir, mut store) = open_store();
+        spike(&mut store);
+        let before = load_all(&mut store);
+        assert_eq!(
+            totals(&before),
+            vec![
+                (EARLY - DAY, isk("4,107,000,000.25")),
+                (LATE, isk("48,207,000,000.25")),
+                (EARLY + DAY, isk("48,208,000,000.50")),
+            ]
+        );
+
+        assert!(store.hide_point(LATE, LATE + DAY).expect("hide"));
+
+        // The day after carried the wrong amount too, and now carries the right one.
+        assert_eq!(
+            totals(&load_all(&mut store)),
+            vec![
+                (EARLY - DAY, isk("4,107,000,000.25")),
+                (EARLY, isk("5,007,000,000.25")),
+                (EARLY + DAY, isk("5,008,000,000.50")),
+            ]
+        );
+        assert!(store.show_point(LATE).expect("show"));
+        assert_eq!(load_all(&mut store), before);
+    }
+
+    #[test]
+    fn a_day_whose_every_update_is_hidden_has_no_point() {
+        let (_dir, mut store) = open_store();
+        spike(&mut store);
+        store.hide_point(LATE, LATE).expect("hide");
+        store.hide_point(EARLY, LATE).expect("hide");
+
+        assert_eq!(
+            totals(&load_all(&mut store)),
+            vec![
+                (EARLY - DAY, isk("4,107,000,000.25")),
+                (EARLY + DAY, isk("4,108,000,000.50")),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_hidden_points_are_listed_with_the_values_the_chart_showed() {
+        let (_dir, mut store) = open_store();
+        spike(&mut store);
+        let before = load_all(&mut store);
+        assert_eq!(load_hidden(&mut store, None).expect("none"), Vec::new());
+        store.hide_point(EARLY - DAY, LATE).expect("hide");
+        assert_eq!(
+            load_hidden(&mut store, None).expect("one"),
+            vec![HiddenPoint {
+                at: EARLY - DAY,
+                valued: before.points.first().cloned(),
+            }]
+        );
+        store.show_point(EARLY - DAY).expect("show");
+        store.hide_point(LATE, LATE).expect("hide");
+        assert_eq!(
+            load_hidden(&mut store, None).expect("one"),
+            vec![HiddenPoint {
+                at: LATE,
+                valued: before.points.get(1).cloned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_hidden_point_too_large_to_add_up_is_listed_without_values() {
+        let (_dir, mut store) = open_store();
+        add(&mut store, 1, EARLY, "100.00", 0);
+        add(&mut store, 1, LATE, "100.00", 900_000_000_000_000);
+        let shown = Part::ALL.into_iter().collect();
+        assert!(
+            load(&mut store, None, 0, LATE, &shown, true, &BTreeSet::new()).is_err(),
+            "the chart cannot add the point up"
+        );
+
+        store.hide_point(LATE, LATE).expect("hide");
+
+        assert_eq!(totals(&load_all(&mut store)), vec![(EARLY, isk("100.00"))]);
+        assert_eq!(
+            load_hidden(&mut store, None).expect("one"),
+            vec![HiddenPoint {
+                at: LATE,
+                valued: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn hiding_the_moment_a_character_left_the_app_makes_no_point_and_keeps_it_out() {
+        let (_dir, mut store) = open_store();
+        add(&mut store, 1, EARLY - DAY, "100.00", 0);
+        add(&mut store, 2, EARLY - DAY, "7.00", 0);
+        store
+            .add_record(&Record {
+                character: CharacterKey::Id(2),
+                at: EARLY,
+                snapshot: Snapshot::Removed,
+            })
+            .expect("the removal is written");
+        add(&mut store, 1, EARLY + DAY, "101.00", 0);
+        store.hide_point(EARLY, LATE).expect("hide");
+
+        assert_eq!(
+            totals(&load_all(&mut store)),
+            vec![(EARLY - DAY, isk("107.00")), (EARLY + DAY, isk("101.00")),]
+        );
     }
 }

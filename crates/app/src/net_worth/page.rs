@@ -33,10 +33,10 @@ use crate::kit::{self, ButtonKind};
 use crate::net_worth::data::MemberValue;
 use crate::net_worth::data::read::{self, Read};
 use crate::net_worth::model::{
-    self, Band, ChangeResult, CharacterRow, Input, Model, PartRow, Value,
+    self, Band, ChangeResult, CharacterRow, HiddenRow, Input, Model, PartRow, Value,
 };
-use crate::net_worth::plot;
 use crate::net_worth::{CHARACTERS_SETTING, PLEX_SETTING, RANGE_SETTING, Range};
+use crate::net_worth::{hidden, plot};
 use crate::rail::Page;
 use crate::session::{EveAccess, lock_eve};
 use crate::status::{Notice, logfile};
@@ -107,6 +107,10 @@ struct Menus {
     price: bool,
     range_rect: Option<Rect>,
     price_rect: Option<Rect>,
+    hidden: bool,
+    hidden_rect: Option<Rect>,
+    /// The moment of the chart point whose right-click menu is open.
+    point: Option<i64>,
     frame: Option<u64>,
 }
 
@@ -145,6 +149,8 @@ pub struct NetWorthPage {
     read_seq: u64,
     model: Option<Model>,
     model_key: Option<ModelKey>,
+    /// The points taken off the chart, newest first.
+    hidden: Vec<HiddenRow>,
     /// The range and the price rule the held points were read for.
     read_for: Option<(Range, PriceRule)>,
     import_rx: Option<Receiver<ImportAnswer>>,
@@ -171,6 +177,7 @@ impl Default for NetWorthPage {
             read_seq: 0,
             model: None,
             model_key: None,
+            hidden: Vec::new(),
             read_for: None,
             import_rx: None,
             reads: 0,
@@ -300,12 +307,16 @@ fn empty_card(
 
 /// The jEve import button; returns whether it was clicked.
 fn import_button(ui: &mut Ui, style: &Style, importing: bool) -> bool {
-    let label = if importing {
+    let label = import_label(importing);
+    kit::add_enabled_button(ui, style, !importing, label, ButtonKind::Plain).clicked()
+}
+
+fn import_label(importing: bool) -> &'static str {
+    if importing {
         "Importing…"
     } else {
         "Import jEve history"
-    };
-    kit::add_enabled_button(ui, style, !importing, label, ButtonKind::Plain).clicked()
+    }
 }
 
 /// Reads the saved settings on the first frame and after a change this page did not make.
@@ -375,6 +386,9 @@ fn close_menus_when_left(page: &mut NetWorthPage, ctx: &Context) {
         page.menus.price = false;
         page.menus.range_rect = None;
         page.menus.price_rect = None;
+        page.menus.hidden = false;
+        page.menus.hidden_rect = None;
+        page.menus.point = None;
     }
     page.menus.frame = Some(frame);
 }
@@ -599,6 +613,7 @@ fn refresh_model(page: &mut NetWorthPage, cx: &mut Shared, now: i64, sep: Separa
     let Some(read) = page.read.as_ref() else {
         page.model = None;
         page.model_key = None;
+        page.hidden = Vec::new();
         return;
     };
     let key = ModelKey {
@@ -618,7 +633,7 @@ fn refresh_model(page: &mut NetWorthPage, cx: &mut Shared, now: i64, sep: Separa
     let from = range_start(range, now);
     let range_days = range.days();
     let name_fn = |key: &CharacterKey| name_of(key, &names);
-    let built = {
+    let (built, hidden) = {
         let input = Input {
             points: &read.points,
             repriced: read.repriced.as_ref(),
@@ -631,8 +646,12 @@ fn refresh_model(page: &mut NetWorthPage, cx: &mut Shared, now: i64, sep: Separa
             price,
             name: &name_fn,
         };
-        model::build(&input)
+        (
+            model::build(&input),
+            model::hidden_rows(&read.hidden, &input),
+        )
     };
+    page.hidden = hidden;
     page.model_key = Some(key);
     // The count rises by one per model build, far from the top of u64.
     page.builds = page.builds.saturating_add(1);
@@ -709,7 +728,11 @@ fn draw_main_card(
         }
         draw_chips(ui, cx, page, ctx, now, sep);
         match page.model.as_ref() {
-            Some(model) if !model.bands.is_empty() => plot::show(ui, cx, model),
+            Some(model) if !model.bands.is_empty() => {
+                if let Some(at) = plot::show(ui, cx, model, &mut page.menus.point) {
+                    remove_point(cx, at, now);
+                }
+            }
             _ => {
                 ui.label(
                     RichText::new("Nothing in this range.")
@@ -719,6 +742,35 @@ fn draw_main_card(
             }
         }
     });
+}
+
+/// Takes a point off the chart. The save moves the store's revision, so the page reads again.
+fn remove_point(cx: &mut Shared, at: i64, now: i64) {
+    if let Err(error) = cx.store.hide_point(at, now) {
+        cx.notices.push(Notice::error(format!(
+            "Could not remove the point: {error}"
+        )));
+    }
+}
+
+/// Puts a removed point back on the chart, read again in the same way.
+fn bring_back_point(cx: &mut Shared, at: i64) {
+    if let Err(error) = cx.store.show_point(at) {
+        cx.notices.push(Notice::error(format!(
+            "Could not bring back the point: {error}"
+        )));
+    }
+}
+
+/// Whether the removed points chip fits in the space left on the chips row beside the import
+/// button. The sides and gaps inside the chip are counted a little too wide.
+fn hidden_chip_fits(ui: &Ui, style: &Style, count: usize, importing: bool) -> bool {
+    let chip = text_width(ui, hidden::CHIP_LABEL, text::LABEL.font(), style)
+        + text_width(ui, &count.to_string(), text::LABEL.font(), style)
+        + 2.0 * space::M
+        + 2.0 * space::S;
+    let import = text_width(ui, import_label(importing), text::BODY.font(), style) + 2.0 * space::M;
+    chip + space::S + import <= ui.available_width()
 }
 
 /// The width of `text` in `font`.
@@ -1015,6 +1067,12 @@ fn draw_chips(
     let mut new_chars = None;
     let mut import_clicked = false;
     let importing = page.import_rx.is_some();
+    let hidden_rows = page.hidden.as_slice();
+    let mut open_hidden = page.menus.hidden && !hidden_rows.is_empty();
+    let mut hidden_rect = page.menus.hidden_rect;
+    let mut bring_back = None;
+    // In a narrow window the removed points chip goes on a row of its own.
+    let mut hidden_left = !hidden_rows.is_empty();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S;
         if let Some(picked) = one_of(
@@ -1071,14 +1129,40 @@ fn draw_chips(
         ) {
             new_chars = Some(picked);
         }
+        if hidden_left && hidden_chip_fits(ui, &style, hidden_rows.len(), importing) {
+            hidden_left = false;
+            bring_back = hidden::list(
+                ui,
+                &style,
+                sep,
+                hidden_rows,
+                &mut open_hidden,
+                &mut hidden_rect,
+            );
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             import_clicked = import_button(ui, &style, importing);
         });
     });
+    if hidden_left {
+        bring_back = hidden::list(
+            ui,
+            &style,
+            sep,
+            hidden_rows,
+            &mut open_hidden,
+            &mut hidden_rect,
+        );
+    }
     page.menus.range = open_range;
     page.menus.price = open_price;
     page.menus.range_rect = range_rect;
     page.menus.price_rect = price_rect;
+    page.menus.hidden = open_hidden;
+    page.menus.hidden_rect = hidden_rect;
+    if let Some(at) = bring_back {
+        bring_back_point(cx, at);
+    }
     if let Some(range) = new_range {
         save_range(page, cx, range);
     }

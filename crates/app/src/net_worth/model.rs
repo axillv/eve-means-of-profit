@@ -18,6 +18,7 @@ use mop_store::net_worth::Account;
 
 use crate::kit::character_filter::Pick;
 use crate::kit::fmt::MISSING;
+use crate::net_worth::data::load::HiddenPoint;
 use crate::net_worth::data::pricer::PriceSource;
 use crate::net_worth::data::{MemberValue, ValuedPoint};
 use crate::net_worth::summary::{self, SummaryError};
@@ -245,6 +246,59 @@ pub struct Input<'a> {
     pub now: i64,
     pub price: &'a str,
     pub name: &'a dyn Fn(&CharacterKey) -> String,
+}
+
+/// One row of the list of points taken off the chart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenRow {
+    /// Unix seconds of the point.
+    pub at: i64,
+    pub when: String,
+    /// Whether every counted value is jEve's own.
+    pub imported: bool,
+    /// The total the chart showed for it; `None` when it is too large to add up.
+    pub total: Option<Money>,
+}
+
+/// The rows of the hidden points, in their order, with the totals under the input's filters.
+pub fn hidden_rows(hidden: &[HiddenPoint], input: &Input<'_>) -> Vec<HiddenRow> {
+    let bands: Vec<Band> = input.shown.iter().copied().collect();
+    hidden
+        .iter()
+        .map(|point| HiddenRow {
+            at: point.at,
+            when: moment_text(point.at, input.now),
+            imported: point
+                .valued
+                .as_ref()
+                .is_some_and(|valued| all_imported(valued, input)),
+            total: point
+                .valued
+                .as_ref()
+                .and_then(|valued| shown_total(valued, input, &bands)),
+        })
+        .collect()
+}
+
+/// The sum of the shown bands at one point; `None` when it does not fit.
+fn shown_total(point: &ValuedPoint, input: &Input<'_>, bands: &[Band]) -> Option<Money> {
+    shown_values(point, input, bands)
+        .ok()?
+        .into_iter()
+        .try_fold(Money::ZERO, |sum, value| sum.checked_add(value.amount))
+}
+
+/// A moment as `23 Nov 19:40` in EVE time, with the year when it is not the year of `now`.
+pub fn moment_text(at: i64, now: i64) -> String {
+    let (year, _month, _date) = civil_from_days(day_of(at));
+    let (this_year, _month, _date) = civil_from_days(day_of(now));
+    let day = short_day(day_of(at));
+    let time = short_time(at);
+    if year == this_year {
+        format!("{day} {time}")
+    } else {
+        format!("{day} {year} {time}")
+    }
 }
 
 /// Works out the page's model from the points; `None` when there are no points.
@@ -483,19 +537,22 @@ fn older_names(point: &ValuedPoint, input: &Input<'_>) -> Vec<String> {
     names
 }
 
-/// Where a point's prices came from, with its recorded time.
-fn day_source(point: &ValuedPoint, input: &Input<'_>) -> String {
-    let at = point.value.at;
-    let time = short_time(at);
+/// Whether a point has counted characters and all their values are jEve's own.
+fn all_imported(point: &ValuedPoint, input: &Input<'_>) -> bool {
     let mut counted = point
         .members
         .iter()
         .filter(|(key, _member)| input.pick.holds(filter_id(key)))
         .map(|(_key, member)| member);
     let first = counted.next();
-    let all_imported =
-        first.is_some_and(|member| member.imported) && counted.all(|member| member.imported);
-    if all_imported {
+    first.is_some_and(|member| member.imported) && counted.all(|member| member.imported)
+}
+
+/// Where a point's prices came from, with its recorded time.
+fn day_source(point: &ValuedPoint, input: &Input<'_>) -> String {
+    let at = point.value.at;
+    let time = short_time(at);
+    if all_imported(point, input) {
         return format!("jEve, recorded {time}");
     }
     let priced_on = match point.source {
@@ -1126,9 +1183,10 @@ mod tests {
 
     use super::{
         Band, ChangeResult, GAP_SECS, Input, MISSING, Model, ModelError, Value, axis_for, build,
-        day_ticks_between, filter_id,
+        day_ticks_between, filter_id, hidden_rows, moment_text,
     };
     use crate::kit::character_filter::Pick;
+    use crate::net_worth::data::load::HiddenPoint;
     use crate::net_worth::data::pricer::PriceSource;
     use crate::net_worth::data::{MemberValue, ValuedPoint};
 
@@ -2750,6 +2808,97 @@ mod tests {
                 everything_else: Some(isk("-500,000,000.00")),
                 left_out: Vec::new(),
             }
+        );
+    }
+    #[test]
+    fn a_moment_names_its_year_only_when_it_is_another() {
+        // 2026-11-23 19:40 UTC, read on 2026-12-25 and on 2027-01-01.
+        assert_eq!(moment_text(1_795_462_800, 1_798_228_320), "23 Nov 19:40");
+        assert_eq!(
+            moment_text(1_795_462_800, 1_798_761_600),
+            "23 Nov 2026 19:40"
+        );
+    }
+
+    #[test]
+    fn hidden_rows_total_what_the_filters_count() {
+        let hidden = [
+            HiddenPoint {
+                at: BASE,
+                valued: Some(point(
+                    BASE,
+                    three_characters(BASE),
+                    &[(1, 100), (2, 10)],
+                    Some("5,000,000.00"),
+                    copy_source(),
+                )),
+            },
+            HiddenPoint {
+                at: BASE - DAY,
+                valued: Some(point(
+                    BASE - DAY,
+                    vec![(
+                        tamo(),
+                        member(BASE - DAY, &[(Part::Implants, "3.00")], true, &[]),
+                    )],
+                    &[],
+                    None,
+                    copy_source(),
+                )),
+            },
+            HiddenPoint {
+                at: BASE - 2 * DAY,
+                valued: None,
+            },
+        ];
+        let accounts = accounts();
+        let rows = |pick: &Pick, shown: &BTreeSet<Band>| {
+            hidden_rows(
+                &hidden,
+                &Input {
+                    points: &[],
+                    repriced: None,
+                    accounts: &accounts,
+                    pick,
+                    shown,
+                    from: 0,
+                    range_days: None,
+                    now: BASE,
+                    price: PRICE,
+                    name: &name_of,
+                },
+            )
+            .into_iter()
+            .map(|row| (row.at, row.when, row.imported, row.total))
+            .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            rows(&Pick::All, &all_bands()),
+            vec![
+                (
+                    BASE,
+                    "9 Sep 01:46".to_owned(),
+                    false,
+                    Some(isk("8,890,321,614.19"))
+                ),
+                (
+                    BASE - DAY,
+                    "8 Sep 01:46".to_owned(),
+                    true,
+                    Some(isk("3.00"))
+                ),
+                (BASE - 2 * DAY, "7 Sep 01:46".to_owned(), false, None),
+            ]
+        );
+        // Tamo's wallet alone.
+        let tamo_wallet = rows(
+            &Pick::Only(BTreeSet::from([TAMO])),
+            &BTreeSet::from([Band::Part(Part::Wallet)]),
+        );
+        assert_eq!(
+            tamo_wallet.first().and_then(|row| row.3),
+            Some(isk("500,117,776.01"))
         );
     }
 }
