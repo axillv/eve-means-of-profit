@@ -349,7 +349,8 @@ pub fn jobs_already_counted(
     counted
 }
 
-/// The units of an item a character holds at a place.
+/// The units of an item a character holds at a place, by what a stockpile counts: an assembled ship or a
+/// fitted module is in use and no unit a job left there.
 fn units_at(character: u64, place: LocationId, item: TypeId, assets: &[ResolvedAsset]) -> u64 {
     assets
         .iter()
@@ -357,6 +358,7 @@ fn units_at(character: u64, place: LocationId, item: TypeId, assets: &[ResolvedA
             u64::try_from(asset.character_id) == Ok(character)
                 && asset.place == place
                 && asset.asset.type_id == item
+                && asset.counts_as_stock
         })
         // A total past u64 is more than any job made, so the cap changes no answer.
         .fold(0, |total, asset| total.saturating_add(asset.asset.quantity))
@@ -797,6 +799,18 @@ mod tests {
                 "{left_at_p1} units left where they were delivered"
             );
         }
+        // Eight assembled ones there are in use, so the jobs' own units have gone.
+        let mut fitted = assets();
+        for asset in &mut fitted {
+            asset.asset.type_id = 2454;
+            asset.asset.quantity = 8;
+            asset.counts_as_stock = false;
+        }
+        let counted =
+            jobs_already_counted(&[&main], &drones, &none, &fitted, &recipes(1), &|_, _| {
+                false
+            });
+        assert_eq!(counted, BTreeSet::from([601, 602]));
     }
 
     #[test]
