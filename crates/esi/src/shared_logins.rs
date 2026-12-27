@@ -198,7 +198,7 @@ impl SharedStore {
             return Err(EsiError::Keychain(reason.clone()));
         }
         if state.loaded.is_none() {
-            match self.load() {
+            match self.load(state.reopened.is_some()) {
                 Ok(loaded) => {
                     state.loaded = Some(loaded);
                     state.reopened = None;
@@ -252,10 +252,13 @@ impl SharedStore {
         Err(EntryError::Exists)
     }
 
-    fn load(&self) -> Result<Loaded, EntryError> {
+    /// `pressed`: the player refused before and has just pressed something, so the old entries are
+    /// asked about only up to the first one they refuse.
+    fn load(&self, pressed: bool) -> Result<Loaded, EntryError> {
         let (list, mut data, number) = self.read_shared()?;
         let mut unread = BTreeMap::new();
         let mut done = Vec::new();
+        let mut refused = None;
         for (entry, id) in list.iter().filter_map(|e| Some((e, character_of(e)?))) {
             if data
                 .moved
@@ -263,8 +266,10 @@ impl SharedStore {
                 .is_some_and(|m| m.changed == entry.changed)
             {
                 done.push(id);
-            } else {
-                self.take_over(&mut data, &mut unread, id, entry);
+            } else if let Some(reason) = refused.clone().filter(|_| pressed) {
+                unread.insert(id, reason);
+            } else if self.take_over(&mut data, &mut unread, id, entry) {
+                refused = unread.get(&id).cloned();
             }
         }
         let mut loaded = Loaded {
@@ -524,13 +529,22 @@ impl SecretStore for SharedStore {
     /// Adds, reads and removes an entry of this build's own, which never makes macOS ask.
     fn probe(&self) -> Result<(), String> {
         let text = |error: EntryError| keychain_error(error).to_string();
-        // One left behind by a crash may belong to another build, so it is not read. Another copy
-        // of the app may be checking with the same entry, so only the add and the read count.
-        drop(self.entries.delete(PROBE));
-        match self.entries.add(PROBE, PROBE) {
-            Ok(()) => {}
-            Err(EntryError::Exists) => return Ok(()),
-            Err(error) => return Err(text(error)),
+        // One left behind by a crash may belong to another build, so it is not read. Another copy of
+        // the app may be checking with the same entry, so one failed delete says nothing yet.
+        let mut deleted = self.entries.delete(PROBE);
+        let mut added = self.entries.add(PROBE, PROBE);
+        if matches!(added, Err(EntryError::Exists)) {
+            deleted = self.entries.delete(PROBE);
+            added = self.entries.add(PROBE, PROBE);
+        }
+        match (added, deleted) {
+            (Ok(()), _) => {}
+            // It is there and cannot be removed: this keychain takes no changes.
+            (Err(EntryError::Exists), Err(error)) if !matches!(error, EntryError::NotFound) => {
+                return Err(text(error));
+            }
+            (Err(EntryError::Exists), _) => return Ok(()),
+            (Err(error), _) => return Err(text(error)),
         }
         let read = self.entries.read(PROBE);
         drop(self.entries.delete(PROBE));

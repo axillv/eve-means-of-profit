@@ -143,10 +143,10 @@ impl Entries for App {
         if let Some((account, text)) = other {
             self.mac.put(self.build, &account, &text);
         }
-        write(&mut self.mac.inner())?;
         if self.mac.inner().items.contains_key(account) {
             return Err(EntryError::Exists);
         }
+        write(&mut self.mac.inner())?;
         self.mac.put(self.build, account, text);
         Ok(())
     }
@@ -846,7 +846,10 @@ fn both_refused(mac: &Mac) -> SharedStore {
     mac.start("v2").set(FIVE[0], &token("N1")).unwrap();
     let newest = shared(highest(&mac.app("v1").list().unwrap()));
     mac.inner().denied.push(newest);
-    assert!(store.set(FIVE[1], &token("X")).is_err());
+    assert!(matches!(
+        store.set(FIVE[1], &token("X")),
+        Err(EsiError::Keychain(_))
+    ));
     assert!(matches!(store.get(FIVE[1]), Err(EsiError::Keychain(_))));
     mac.windows();
     store
@@ -869,7 +872,10 @@ fn a_deny_of_the_old_entry_ends_the_question_for_that_press() {
     let store = both_refused(&mac);
     store.ask_again();
     assert!(matches!(store.get(FIVE[1]), Err(EsiError::Keychain(_))));
-    assert!(store.set(FIVE[1], &token("X")).is_err());
+    assert!(matches!(
+        store.set(FIVE[1], &token("X")),
+        Err(EsiError::Keychain(_))
+    ));
     assert_eq!(mac.windows(), 1);
     store.stop_asking();
     assert!(matches!(store.get(FIVE[1]), Err(EsiError::Keychain(_))));
@@ -884,13 +890,13 @@ fn a_second_press_during_the_first_does_not_leave_the_question_open() {
     mac.inner().denied = vec![shared(1)];
     // Through the store the app uses, which must pass the end of the press on.
     let store = open(dir.path(), &mac, "v2").store;
-    assert!(store.get(FIVE[0]).is_err());
+    assert!(matches!(store.get(FIVE[0]), Err(EsiError::Keychain(_))));
     mac.windows();
 
     store.ask_again();
     store.ask_again();
     store.stop_asking();
-    assert!(store.get(FIVE[0]).is_err());
+    assert!(matches!(store.get(FIVE[0]), Err(EsiError::Keychain(_))));
     assert_eq!(mac.windows(), 0);
 }
 
@@ -902,4 +908,38 @@ fn a_check_entry_that_cannot_be_deleted_is_no_missing_keychain() {
     assert_eq!(mac.start("v1").probe(), Ok(()));
     mac.inner().writes_left = None;
     assert_eq!(mac.start("v1").probe(), Ok(()));
+}
+
+#[test]
+fn a_keychain_that_takes_no_changes_is_reported_also_with_a_check_entry_left_behind() {
+    let mac = Mac::default();
+    mac.put("v1", PROBE, PROBE);
+    mac.inner().writes_left = Some(0);
+    let reason = "the system keychain failed: crashed".to_owned();
+    assert_eq!(mac.start("v1").probe(), Err(reason));
+    assert_eq!(mac.windows(), 0);
+}
+
+#[test]
+fn a_press_after_a_denied_start_stops_at_the_first_denied_old_entry() {
+    let mac = Mac::with_five_old();
+    mac.inner().denied = FIVE[..3].iter().map(|id| per_character(*id)).collect();
+    assert_eq!(mac.start("v1").get(FIVE[4]).unwrap(), Some(token("R5")));
+    mac.inner().denied.push(shared(1));
+    let store = mac.start("v2");
+    assert!(matches!(store.get(FIVE[4]), Err(EsiError::Keychain(_))));
+    mac.windows();
+
+    mac.inner().denied.pop();
+    store.ask_again();
+    assert_eq!(store.get(FIVE[4]).unwrap(), Some(token("R5")));
+    for id in &FIVE[..3] {
+        assert!(matches!(store.get(*id), Err(EsiError::Keychain(_))));
+    }
+    store.stop_asking();
+    assert_eq!(
+        mac.windows(),
+        2,
+        "the shared entry allowed, one old one denied"
+    );
 }
