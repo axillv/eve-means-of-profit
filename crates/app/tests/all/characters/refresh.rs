@@ -78,19 +78,25 @@ fn only_a_pressed_refresh_lets_the_keychain_ask_again() {
     drop(settle_start(&mut harness));
     assert_eq!(eve.log(|log| log.refreshed.clone()), vec![ALT, MAIN]);
     assert_eq!(
-        eve.log(|log| log.asked_again),
-        0,
+        eve.log(|log| log.could_ask.clone()),
+        vec![false, false],
         "the refresh at the start"
     );
 
-    press(&mut harness, "Refresh all", 1);
-    assert_eq!(
-        eve.log(|log| log.asked_again),
-        1,
-        "the status line's button"
-    );
     press(&mut harness, "Refresh all", 0);
-    assert_eq!(eve.log(|log| log.asked_again), 2, "the page's button");
+    press_update(&mut harness);
+    assert_eq!(
+        eve.log(|log| log.could_ask.clone()),
+        vec![false, false, true, true, true, true],
+        "the status line's button and the page's"
+    );
+    press_row(&mut harness, "Main", "Update");
+    assert_eq!(eve.log(|log| log.could_ask.last().copied()), Some(true));
+    assert_eq!(eve.log(|log| log.asked_again), 3);
+    // The page hears of the end a moment before the job itself is over.
+    until(&mut harness, "quiet again after the job", |_| {
+        !eve.log(|log| log.may_ask)
+    });
 }
 
 #[test]

@@ -682,16 +682,111 @@ fn after_a_deny_each_press_asks_once_and_allow_brings_every_login_back() {
 }
 
 #[test]
-fn a_press_reads_only_the_denied_old_entry_again() {
+fn a_press_that_never_needed_the_logins_opens_no_window_later() {
+    let mac = Mac::with_five_old();
+    five(&mac.start("v1"));
+    mac.windows();
+    mac.inner().denied = vec![shared(1)];
+    let store = mac.start("v2");
+    assert!(
+        store
+            .get(FIVE[0])
+            .is_err_and(|e| matches!(e, EsiError::Keychain(_)))
+    );
+    assert_eq!(mac.windows(), 1);
+
+    store.ask_again();
+    store.stop_asking();
+    assert!(
+        store
+            .get(FIVE[0])
+            .is_err_and(|e| matches!(e, EsiError::Keychain(_)))
+    );
+    assert!(
+        store
+            .set(FIVE[0], &token("N1"))
+            .is_err_and(|e| matches!(e, EsiError::Keychain(_)))
+    );
+    assert_eq!(mac.windows(), 0);
+
+    // Allowed during the press: it stays open afterwards.
+    mac.inner().denied.clear();
+    store.ask_again();
+    assert_eq!(five(&store), texts(R));
+    store.stop_asking();
+    assert_eq!(five(&store), texts(R));
+    store.set(FIVE[0], &token("N1")).unwrap();
+    assert_eq!(mac.windows(), 1);
+}
+
+#[test]
+fn a_press_reads_only_the_denied_old_entry_again_and_deletes_none() {
     let mac = Mac::with_five_old();
     mac.inner().denied = vec![per_character(FIVE[2])];
     let store = mac.start("v1");
-    assert!(store.get(FIVE[2]).is_err());
+    assert!(matches!(store.get(FIVE[2]), Err(EsiError::Keychain(_))));
     store.set(FIVE[0], &token("N1")).unwrap();
     mac.windows();
+
+    store.ask_again();
+    store.stop_asking();
+    assert!(matches!(store.get(FIVE[2]), Err(EsiError::Keychain(_))));
+    assert_eq!(mac.windows(), 0, "the press did not need the logins");
 
     mac.inner().denied.clear();
     store.ask_again();
     assert_eq!(five(&store), texts(["N1", "R2", "R3", "R4", "R5"]));
+    store.stop_asking();
     assert_eq!(mac.windows(), 1);
+    assert_eq!(five(&mac.start_old("old")), texts(R), "the older version's");
+    drop(store);
+
+    let store = mac.start("v1");
+    assert_eq!(five(&store), texts(["N1", "R2", "R3", "R4", "R5"]));
+    assert_eq!(mac.accounts().len(), 1);
+}
+
+#[test]
+fn a_press_does_not_put_a_denied_old_login_over_one_another_app_renewed() {
+    let mac = Mac::with_five_old();
+    mac.inner().denied = vec![per_character(FIVE[2])];
+    let one = mac.start("v1");
+    let two = mac.start("v1");
+    assert!(matches!(one.get(FIVE[2]), Err(EsiError::Keychain(_))));
+    two.set(FIVE[2], &token("N3")).unwrap();
+    // The first app takes the other's save over with its own.
+    one.set(FIVE[0], &token("N1")).unwrap();
+    mac.inner().denied.clear();
+    mac.windows();
+
+    one.ask_again();
+    let expected = texts(["N1", "R2", "N3", "R4", "R5"]);
+    assert_eq!(five(&one), expected);
+    assert_eq!(mac.windows(), 0, "the old entry is not needed any more");
+    drop((one, two));
+    assert_eq!(five(&mac.start("v1")), expected);
+}
+
+#[test]
+fn a_shared_entry_denied_while_an_old_one_is_read_again_is_asked_once() {
+    let mac = Mac::with_five_old();
+    mac.inner().denied = vec![per_character(FIVE[2])];
+    let store = mac.start("v1");
+    assert!(matches!(store.get(FIVE[2]), Err(EsiError::Keychain(_))));
+    // Another build saves meanwhile, so its entry is the newest and not this build's.
+    mac.start("v2").set(FIVE[0], &token("N1")).unwrap();
+    let newest = shared(highest(&mac.app("v1").list().unwrap()));
+    mac.inner().denied = vec![newest];
+    mac.windows();
+
+    store.ask_again();
+    for id in FIVE {
+        assert!(matches!(store.get(id), Err(EsiError::Keychain(_))));
+    }
+    assert!(matches!(
+        store.set(FIVE[0], &token("X")),
+        Err(EsiError::Keychain(_))
+    ));
+    store.stop_asking();
+    assert_eq!(mac.windows(), 2, "the old entry, then the shared one");
 }

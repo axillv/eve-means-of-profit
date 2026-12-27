@@ -31,7 +31,7 @@ use mop_store::net_worth::Account;
 use crate::Shared;
 use crate::build::prices::age_text;
 use crate::session::eve::unsaved_text;
-use crate::session::{EveAccess, lock_eve, try_lock_eve};
+use crate::session::{EveAccess, lock_eve, try_lock_eve, while_player_waits};
 use crate::status::Notice;
 use crate::theme::space;
 
@@ -824,12 +824,16 @@ fn start_refresh(inner: &mut Inner, cx: &mut Shared, ctx: &Context, ids: &[u64],
     let tx = inner.tx.clone();
     let ctx = ctx.clone();
     queue(inner, cx, move || {
+        let run = || {
+            refresh::run(&eve, targets, names, &data_dir, now, &|msg| {
+                send(&tx, &ctx, msg);
+            });
+        };
         if pressed {
-            lock_eve(&eve).ask_keychain_again();
+            while_player_waits(&eve, run);
+        } else {
+            run();
         }
-        refresh::run(&eve, targets, names, &data_dir, now, &|msg| {
-            send(&tx, &ctx, msg);
-        });
     });
 }
 

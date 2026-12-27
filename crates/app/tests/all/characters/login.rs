@@ -98,6 +98,11 @@ fn the_login_button_opens_the_browser_and_adds_the_character_that_logs_in() {
     until(&mut harness, "Gamma's row", |h| shown(h, "Gamma"));
     until(&mut harness, "Gamma's refresh", |h| !disabled(h, "Update"));
     assert_eq!(eve.log(|log| log.refreshed.clone()), vec![GAMMA]);
+    assert_eq!(
+        eve.log(|log| log.could_ask.last().copied()),
+        Some(false),
+        "the refresh after a login is the app's own"
+    );
     assert!(!shown(
         &harness,
         "Waiting for the EVE login in the browser."

@@ -186,6 +186,7 @@ impl Auth {
         self.ask_again();
         // A refused save must not stop the login: the key is kept to retry and to renew with.
         self.save_key(claims.character_id, tokens.refresh, now);
+        self.stop_asking();
         let character = match self.characters.upsert(Character {
             id: claims.character_id,
             name: claims.name,
@@ -234,9 +235,14 @@ impl Auth {
     }
 
     /// The player pressed something that needs the logins, so a keychain they refused before may
-    /// ask them once more.
+    /// ask them once more, until [`Auth::stop_asking`].
     pub fn ask_again(&self) {
         self.secrets.store.ask_again();
+    }
+
+    /// What the player pressed is done: nothing later brings the question up.
+    pub fn stop_asking(&self) {
+        self.secrets.store.stop_asking();
     }
 
     /// Why the character's key is not saved, or `None` when it is saved.
@@ -275,6 +281,8 @@ impl Auth {
     pub fn close(&mut self) -> Vec<UnsavedLogin> {
         self.closing.store(true, Ordering::SeqCst);
         self.closed = true;
+        // The player is leaving: a refresh they pressed no longer needs an answer.
+        self.stop_asking();
         let store = &self.secrets.store;
         self.unsaved
             .retain(|character_id, unsaved| store.set(*character_id, &unsaved.token).is_err());

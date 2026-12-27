@@ -103,6 +103,11 @@ struct State {
     loaded: Option<Loaded>,
     /// Why the shared entry stays closed until the player acts: asking again would show the same question again.
     closed: Option<String>,
+    /// While the player waits for something they pressed: why the entry was closed before, until
+    /// the keychain has been asked again.
+    reopened: Option<String>,
+    /// While the player waits: the old entries they refused are to be read once more.
+    read_old_again: bool,
 }
 
 /// What one save changes.
@@ -185,7 +190,10 @@ impl SharedStore {
         }
         if state.loaded.is_none() {
             match self.load() {
-                Ok(loaded) => state.loaded = Some(loaded),
+                Ok(loaded) => {
+                    state.loaded = Some(loaded);
+                    state.reopened = None;
+                }
                 Err(error) => {
                     if let EntryError::Refused(reason) = &error {
                         state.closed = Some(reason.clone());
@@ -193,6 +201,15 @@ impl SharedStore {
                     return Err(keychain_error(error));
                 }
             }
+        }
+        let again = std::mem::take(&mut state.read_old_again);
+        let loaded = state
+            .loaded
+            .as_mut()
+            .ok_or_else(|| EsiError::Keychain("the logins are not loaded".to_owned()))?;
+        if again && let Err(EntryError::Refused(reason)) = self.read_unread(loaded) {
+            state.closed = Some(reason.clone());
+            return Err(EsiError::Keychain(reason));
         }
         state
             .loaded
@@ -223,29 +240,14 @@ impl SharedStore {
         let mut unread = BTreeMap::new();
         let mut done = Vec::new();
         for (entry, id) in list.iter().filter_map(|e| Some((e, character_of(e)?))) {
-            let before = data.moved.get(&id);
-            if before.is_some_and(|moved| moved.changed == entry.changed) {
+            if data
+                .moved
+                .get(&id)
+                .is_some_and(|m| m.changed == entry.changed)
+            {
                 done.push(id);
-                continue;
-            }
-            match self.entries.read(&entry.account) {
-                Ok(text) => {
-                    let known = before.is_some_and(|moved| moved.text.as_ref() == Some(&text));
-                    data.moved.insert(
-                        id,
-                        Moved {
-                            changed: entry.changed.clone(),
-                            text: Some(text.clone()),
-                        },
-                    );
-                    if !known {
-                        data.logins.insert(id, text);
-                    }
-                }
-                Err(EntryError::NotFound) => {}
-                Err(error) => {
-                    unread.insert(id, keychain_error(error).to_string());
-                }
+            } else {
+                self.take_over(&mut data, &mut unread, id, entry);
             }
         }
         let mut loaded = Loaded {
@@ -264,6 +266,51 @@ impl SharedStore {
             }
         }
         Ok(loaded)
+    }
+
+    /// Reads one entry of an older version into `data`, or notes in `unread` why it could not.
+    fn take_over(
+        &self,
+        data: &mut Logins,
+        unread: &mut BTreeMap<u64, String>,
+        id: u64,
+        entry: &Listed,
+    ) {
+        match self.entries.read(&entry.account) {
+            Ok(text) => {
+                let moved = Moved {
+                    changed: entry.changed.clone(),
+                    text: Some(text.clone()),
+                };
+                let before = data.moved.insert(id, moved);
+                if before.is_none_or(|before| before.text.as_ref() != Some(&text)) {
+                    data.logins.insert(id, text);
+                }
+            }
+            Err(EntryError::NotFound) => {}
+            Err(error) => {
+                unread.insert(id, keychain_error(error).to_string());
+            }
+        }
+    }
+
+    /// Reads only the old entries that could not be read before. Nothing is deleted here: the
+    /// older version must still find them during this run.
+    fn read_unread(&self, loaded: &mut Loaded) -> Result<(), EntryError> {
+        let list = self.entries.list()?;
+        let asked = std::mem::take(&mut loaded.unread);
+        for (entry, id) in list.iter().filter_map(|e| Some((e, character_of(e)?))) {
+            // Dealt with since, by a new login in another running app: that login is the newer one.
+            let done = |m: &Moved| m.changed == entry.changed;
+            if asked.contains_key(&id) && !loaded.data.moved.get(&id).is_some_and(done) {
+                self.take_over(&mut loaded.data, &mut loaded.unread, id, entry);
+            }
+        }
+        if loaded.unread.len() < asked.len() {
+            // When it fails, the old entries are still there for the next start.
+            self.commit(loaded, &Change::Nothing)?;
+        }
+        Ok(())
     }
 
     /// Saves the logins with `change` under the next number. `loaded` changes only when it is saved.
@@ -331,7 +378,9 @@ impl SharedStore {
 
     fn save(&self, state: &mut State, change: &Change<'_>) -> Result<(), EsiError> {
         let saved = self.commit(self.loaded(state)?, change);
-        saved.map_err(|error| Self::close_if_refused(state, error))
+        saved.map_err(|error| Self::close_if_refused(state, error))?;
+        state.reopened = None;
+        Ok(())
     }
 
     /// Takes over what another running app has saved since.
@@ -345,7 +394,9 @@ impl SharedStore {
             }
             Ok(())
         };
-        newer().map_err(|error| Self::close_if_refused(state, error))
+        newer().map_err(|error| Self::close_if_refused(state, error))?;
+        state.reopened = None;
+        Ok(())
     }
 
     fn find(loaded: &Loaded, character_id: u64) -> Result<Option<RefreshToken>, EsiError> {
@@ -363,11 +414,17 @@ impl SharedStore {
 impl SecretStore for SharedStore {
     fn ask_again(&self) {
         let mut state = self.state();
-        state.closed = None;
-        if state.loaded.as_ref().is_some_and(|l| !l.unread.is_empty()) {
-            // Loading again reads the old entries that were refused. Every save is in the keychain.
-            state.loaded = None;
+        state.reopened = state.closed.take();
+        state.read_old_again = state.loaded.as_ref().is_some_and(|l| !l.unread.is_empty());
+    }
+
+    fn stop_asking(&self) {
+        let mut state = self.state();
+        let before = state.reopened.take();
+        if state.closed.is_none() {
+            state.closed = before;
         }
+        state.read_old_again = false;
     }
 
     fn get(&self, character_id: u64) -> Result<Option<RefreshToken>, EsiError> {

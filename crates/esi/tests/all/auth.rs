@@ -135,6 +135,9 @@ mod tests {
         refuse_get: Arc<AtomicBool>,
         refuse_set: Arc<AtomicBool>,
         asked_again: Arc<AtomicUsize>,
+        /// Refuses reads and writes, except between `ask_again` and `stop_asking`.
+        closed: Arc<AtomicBool>,
+        may_ask: Arc<AtomicBool>,
     }
 
     impl Memory {
@@ -150,6 +153,11 @@ mod tests {
     impl SecretStore for Memory {
         fn ask_again(&self) {
             self.asked_again.fetch_add(1, Ordering::SeqCst);
+            self.may_ask.store(true, Ordering::SeqCst);
+        }
+
+        fn stop_asking(&self) {
+            self.may_ask.store(false, Ordering::SeqCst);
         }
 
         fn get(&self, character_id: u64) -> Result<Option<RefreshToken>, EsiError> {
@@ -162,7 +170,8 @@ mod tests {
         }
 
         fn set(&self, character_id: u64, token: &RefreshToken) -> Result<(), EsiError> {
-            if self.refuse_set.load(Ordering::SeqCst) {
+            let closed = self.closed.load(Ordering::SeqCst) && !self.may_ask.load(Ordering::SeqCst);
+            if closed || self.refuse_set.load(Ordering::SeqCst) {
                 return Err(EsiError::Keychain("refused".to_owned()));
             }
             locked(&self.tokens).insert(character_id, token.as_str().to_owned());
@@ -1558,16 +1567,18 @@ mod tests {
             token_reply("fresh-access", "R2"),
         ]);
         let asked = Arc::clone(&setup.store.asked_again);
+        setup.store.closed.store(true, Ordering::SeqCst);
         setup
             .auth
             .finish_login(&start(), "code", NOW)
             .expect("login");
-        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R1"));
         setup
             .auth
             .access_token(CHARACTER, 1_792_405_140)
             .expect("renewal");
-        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R2"));
+        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R1"));
+        assert!(unsaved_reason(&setup.auth, CHARACTER).is_some());
         assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
