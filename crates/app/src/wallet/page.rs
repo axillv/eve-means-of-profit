@@ -1337,7 +1337,7 @@ fn paint_cell(ui: &mut Ui, text: &str, color: Color32, semibold: bool) -> Respon
     ui.add(Label::new(rich).selectable(false))
 }
 
-fn cut_cell(ui: &mut Ui, text: &str, color: Color32) -> (Response, bool) {
+pub(crate) fn cut_cell(ui: &mut Ui, text: &str, color: Color32) -> (Response, bool) {
     let room = ui.available_width();
     let font = cell_font(false);
     let width = ui

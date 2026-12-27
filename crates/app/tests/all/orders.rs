@@ -1,51 +1,72 @@
-//! Acceptance tests for the Orders page: the rows of every login character's market orders, the
-//! Forge best price beside them, the footer and the chips. The clock is fixed at 1,000,000.
+//! Acceptance tests for the Orders page: the rows against saved order books, the fee bill, the
+//! footer, the settings and the background reads. The clock is fixed at 1,000,000.
 #[cfg(test)]
 mod tests {
-
-    use std::collections::BTreeSet;
+    use std::cell::Cell as Flag;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::io::Write;
     use std::ops::ControlFlow;
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
+    use std::thread;
+    use std::time::Duration;
 
-    use crate::ui::{click, coloured, hover, on_row, shown, snapshot, top, until};
-    use egui::vec2;
+    use egui::{Context, Key, vec2};
     use egui_kittest::Harness;
-    use egui_kittest::kittest::{NodeT, Queryable};
+    use egui_kittest::kittest::Queryable;
+    use eve_means_of_profit::Shared;
     use eve_means_of_profit::build::prices::Prices;
-    use eve_means_of_profit::session::{EveAccess, PendingLogin};
-    use eve_means_of_profit::{App, AppConfig};
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
+    use eve_means_of_profit::characters;
+    use eve_means_of_profit::claims::ClaimsState;
+    use eve_means_of_profit::empty;
+    use eve_means_of_profit::kit::fmt::{self, Separators};
+    use eve_means_of_profit::orders::OrdersPage;
+    use eve_means_of_profit::orders::page::{show, tick};
+    use eve_means_of_profit::rail::Page;
+    use eve_means_of_profit::selection::Selection;
+    use eve_means_of_profit::session::{EveAccess, PendingLogin, Saved, Session};
+    use eve_means_of_profit::theme::Style;
+    use eve_means_of_profit::worker::Worker;
+    use mop_core::fees::relist_fee;
     use mop_core::money::Money;
+    use mop_core::price_step::one_step_under;
     use mop_esi::character_data::{CharacterData, Fetched, Kind, Order, Refreshed};
     use mop_esi::characters::{Character, Login};
     use mop_esi::error::EsiError;
+    use mop_esi::http::{Http, HttpRequest, HttpResponse};
     use mop_esi::places::{NamingReport, StructureNames};
-    use mop_esi::saved;
+    use mop_esi::skills::{CharacterSkills, NpcStanding};
+    use mop_market::book::{Order as BookOrder, Range};
     use mop_market::error::MarketError;
     use mop_market::fuzzwork::{BytesHttp, BytesResponse};
-    use mop_sde::{Fetch, FetchError, import};
-    use mop_store::Store;
+    use mop_sde::{Fetch, FetchError, Sde, import};
+    use mop_store::hub_sales::Placement;
+    use mop_store::hubs::Reach;
+    use mop_store::wallet::JournalRow;
+    use mop_store::{Density, FeeSettings, Store};
+    use rusqlite::Connection;
     use tempfile::TempDir;
 
+    use crate::ui::{click, coloured, hover, on_row, shown, until};
+
     const NOW: i64 = 1_000_000;
+    const DAY: i64 = 86_400;
     const FIXTURE: &str = "../sde/tests/fixtures/sde-3607705";
-    const MAIN: u64 = 2_112_000_001;
-    const JITA_4_4: i64 = 60_003_760;
-    const HOME_FORT: i64 = 1_035_466_617_946;
+    const KESSA: u64 = 101;
+    const TAMO: u64 = 102;
+    const JITA: i64 = 60_003_760;
+    const JITA_SYSTEM: u32 = 30_000_142;
+    const FORGE: u32 = 10_000_002;
     const PAU: u32 = 11_688;
     const MORPHITE: u32 = 11_399;
-    const HEADER: &str =
-        "what,weightedaverage,maxval,minval,stddev,median,volume,numorders,fivepercent,orderSet";
+    const TRITANIUM: u32 = 34;
+    const RELIST_SKILL: u32 = 16_597;
+    const AT_NOW: &str = "Mon, 12 Jan 1970 13:46:40 GMT";
 
-    fn fixture() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE)
-    }
-
-    /// The game data is installed by the test, so the app never asks the network for anything.
+    /// The game data is installed by the test, so nothing here asks the network for it.
     struct NoNetwork;
 
     impl Fetch for NoNetwork {
@@ -63,85 +84,122 @@ mod tests {
         }
     }
 
-    /// The Forge's summary file: PAU sells cheapest at 61,200.00, Morphite is bought highest at
-    /// 2,150.00. Counts the requests, so a test can see that the page asks for nothing.
-    struct FakeForge {
-        requests: Arc<Mutex<usize>>,
-    }
+    struct NoBytes;
 
-    impl BytesHttp for FakeForge {
+    impl BytesHttp for NoBytes {
         fn get_bytes(
             &self,
             _url: &str,
             _if_none_match: Option<&str>,
         ) -> Result<BytesResponse, MarketError> {
-            *self.requests.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-            let text = format!(
-                "{HEADER}\n\
-                 10000002|{PAU}|false,61500.00,65000.00,61200.00,0.0,62000.00,500,3,61300.00,175414\n\
-                 10000002|{MORPHITE}|true,2100.00,2150.00,2000.00,0.0,2050.00,40,2,2100.00,175414\n"
-            );
-            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-            encoder
-                .write_all(text.as_bytes())
-                .map_err(|error| MarketError::Network(error.to_string()))?;
-            let body = encoder
-                .finish()
-                .map_err(|error| MarketError::Network(error.to_string()))?;
-            Ok(BytesResponse {
+            Err(MarketError::Network("not in these tests".to_owned()))
+        }
+    }
+
+    /// ESI's HTTP answers for the book update, recording each request.
+    #[derive(Clone, Default)]
+    struct RecordingHttp {
+        calls: Arc<Mutex<Vec<String>>>,
+        replies: Arc<Mutex<BTreeMap<(u32, u32), String>>>,
+        log: Arc<Mutex<Vec<char>>>,
+    }
+
+    impl RecordingHttp {
+        fn calls(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn add_book(&self, region: u32, type_id: u32, orders: &[BookOrder]) {
+            let json: Vec<String> = orders
+                .iter()
+                .map(|order| {
+                    format!(
+                        "{{\"order_id\":{},\"type_id\":{},\"location_id\":{},\"system_id\":{},\"is_buy_order\":{},\"price\":{},\"volume_remain\":{},\"range\":\"station\"}}",
+                        order.order_id,
+                        order.type_id,
+                        order.location_id,
+                        order.system_id,
+                        order.is_buy,
+                        order.price.to_plain(),
+                        order.volume_remain,
+                    )
+                })
+                .collect();
+            self.replies
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert((region, type_id), format!("[{}]", json.join(",")));
+        }
+    }
+
+    impl Http for RecordingHttp {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(request.url.clone());
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push('h');
+            let key = market_key(&request.url)
+                .ok_or_else(|| EsiError::Network(format!("unexpected request {}", request.url)))?;
+            let body = self
+                .replies
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| EsiError::Network(format!("unexpected request {}", request.url)))?;
+            Ok(HttpResponse {
                 status: 200,
-                etag: Some("\"1\"".to_owned()),
-                last_modified: Some("Mon, 12 Jan 1970 13:46:40 GMT".to_owned()),
-                retry_after: None,
-                body,
+                headers: vec![("last-modified".to_owned(), AT_NOW.to_owned())],
+                body: body.into_bytes(),
             })
         }
     }
 
-    /// A data folder with the game data imported and the user's store, with Home Fort named.
-    struct Env {
-        _dir: TempDir,
-        data: PathBuf,
-        cache: PathBuf,
+    fn market_key(url: &str) -> Option<(u32, u32)> {
+        let region = url
+            .split("/markets/")
+            .nth(1)?
+            .split('/')
+            .next()?
+            .parse()
+            .ok()?;
+        let type_id = url
+            .split("type_id=")
+            .nth(1)?
+            .split('&')
+            .next()?
+            .parse()
+            .ok()?;
+        Some((region, type_id))
     }
 
-    fn env() -> Env {
-        let dir = TempDir::new().expect("a temp folder");
-        let data = dir.path().join("data");
-        let cache = dir.path().join("cache");
-        fs::create_dir_all(data.join("esi")).expect("the data folder");
-        import(&fixture(), &data.join("sde.sqlite")).expect("the fixture imports");
-        let mut store = Store::open(&data.join("user.sqlite"), NOW)
-            .expect("the store opens")
-            .store;
-        let mut settings = store.settings().expect("settings");
-        settings.last_sde_check = Some(NOW);
-        store.save_settings(&settings).expect("settings saved");
-        // The background price refresh stays off: the test asks for each download itself.
-        let mut history = store.history_settings().expect("history settings");
-        history.auto_refresh = false;
-        store
-            .save_history_settings(&history)
-            .expect("history settings saved");
-        let places = format!(
-            "{{\"version\":1,\"structures\":{{\"{HOME_FORT}\":{{\"name\":\"Home Fort\",\"system_id\":null,\"refused\":false,\"checked_at\":900000}}}}}}"
-        );
-        fs::write(data.join("esi").join("places.json"), places).expect("places written");
-        Env {
-            _dir: dir,
-            data,
-            cache,
-        }
-    }
-
-    fn esi_dir(env: &Env) -> PathBuf {
-        env.data.join("esi")
-    }
-
-    /// A login with the characters given and a count of refreshes that nothing here makes.
+    /// A login that counts refreshes and answers the skills the tests set.
     #[derive(Clone)]
     struct FakeEve {
         characters: Vec<Character>,
+        refreshes: Arc<AtomicUsize>,
+        log: Arc<Mutex<Vec<char>>>,
+        skills: Arc<Mutex<BTreeMap<u64, u8>>>,
+        unknown_skills: Arc<Mutex<BTreeSet<u64>>>,
+    }
+
+    impl FakeEve {
+        fn new(characters: Vec<Character>, log: Arc<Mutex<Vec<char>>>) -> Self {
+            Self {
+                characters,
+                refreshes: Arc::new(AtomicUsize::new(0)),
+                log,
+                skills: Arc::new(Mutex::new(BTreeMap::new())),
+                unknown_skills: Arc::new(Mutex::new(BTreeSet::new())),
+            }
+        }
     }
 
     impl EveAccess for FakeEve {
@@ -162,6 +220,11 @@ mod tests {
             _data: &mut CharacterData,
             _now: i64,
         ) -> Vec<(Kind, Result<Refreshed, EsiError>)> {
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push('r');
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
             Vec::new()
         }
 
@@ -181,8 +244,8 @@ mod tests {
             Ok(())
         }
 
-        fn remove(&mut self, character_id: u64) -> Result<(), EsiError> {
-            Err(EsiError::UnknownCharacter(character_id))
+        fn remove(&mut self, _character_id: u64) -> Result<(), EsiError> {
+            Err(EsiError::UnknownCharacter(_character_id))
         }
 
         fn keychain_warning(&self) -> Option<String> {
@@ -191,6 +254,81 @@ mod tests {
 
         fn jeve_folder(&self) -> Option<PathBuf> {
             None
+        }
+
+        fn read_skills_and_standings(
+            &mut self,
+            character_id: u64,
+            _now: i64,
+        ) -> Result<(CharacterSkills, Vec<NpcStanding>), EsiError> {
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push('s');
+            if self
+                .unknown_skills
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&character_id)
+            {
+                return Err(EsiError::Network("no skills in these tests".to_owned()));
+            }
+            let level = self
+                .skills
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&character_id)
+                .copied()
+                .unwrap_or(0);
+            Ok((
+                CharacterSkills {
+                    levels: BTreeMap::from([(RELIST_SKILL, level)]),
+                    total_sp: 0,
+                },
+                Vec::new(),
+            ))
+        }
+    }
+
+    /// A data folder with the game data imported and a user store.
+    struct Env {
+        _dir: TempDir,
+        data: PathBuf,
+    }
+
+    fn env() -> Env {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path().join("data");
+        fs::create_dir_all(data.join("esi")).expect("the data folder");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+        import(&fixture, &data.join("sde.sqlite")).expect("the fixture imports");
+        drop(Store::open(&data.join("user.sqlite"), NOW).expect("the store opens"));
+        Env { _dir: dir, data }
+    }
+
+    fn page_shared(env: &Env, eve: FakeEve, http: Arc<dyn Http + Send + Sync>) -> Shared {
+        let store = Store::open(&env.data.join("user.sqlite"), NOW)
+            .expect("the store opens")
+            .store;
+        let sde = Sde::open(&env.data.join("sde.sqlite")).expect("the game data opens");
+        Shared {
+            sde: Some(sde),
+            store,
+            worker: Worker::spawn(Context::default(), Box::new(NoNetwork)),
+            market: Arc::new(Prices::new(Box::new(NoBytes))),
+            plex_http: http,
+            copy_notices: Arc::new(Mutex::new(Vec::new())),
+            style: Style::eve_dense(),
+            density: Density::Normal,
+            rail_icons_only: false,
+            refresh_while_open: false,
+            data_dir: env.data.clone(),
+            notices: Vec::new(),
+            clock: Box::new(|| NOW),
+            session: Session::new(Box::new(eve)),
+            selection: Selection::default(),
+            industry: mop_esi::industry::IndustryData::default(),
+            claims: ClaimsState::default(),
         }
     }
 
@@ -207,17 +345,17 @@ mod tests {
     fn order(
         order_id: i64,
         type_id: u32,
-        location_id: i64,
         is_buy: bool,
-        price: Money,
+        price: &str,
         (remain, total): (u64, u64),
         expires: i64,
     ) -> Order {
+        let price = Money::parse_isk(price).expect("an ISK price");
         Order {
             order_id,
             type_id,
-            location_id,
-            region_id: 10_000_002,
+            location_id: JITA,
+            region_id: FORGE,
             is_buy,
             price,
             volume_remain: remain,
@@ -231,69 +369,12 @@ mod tests {
         }
     }
 
-    /// Main's orders, fetched at `NOW - 120`: 100 of 200 PAU for sale, 10 of 10 Morphite bought
-    /// (expired), and 50 of 50 PAU for sale by the corporation.
-    fn main_data(fetched: i64) -> CharacterData {
-        let mut corp = order(
-            3,
-            PAU,
-            JITA_4_4,
-            false,
-            Money::from_ten_thousandths(700_000_000),
-            (50, 50),
-            NOW + 260_000,
-        );
-        corp.is_corporation = true;
-        let orders = vec![
-            order(
-                1,
-                PAU,
-                JITA_4_4,
-                false,
-                Money::from_ten_thousandths(615_000_000),
-                (100, 200),
-                NOW + 260_000,
-            ),
-            order(
-                2,
-                MORPHITE,
-                JITA_4_4,
-                true,
-                Money::from_ten_thousandths(21_000_000),
-                (10, 10),
-                NOW - 5,
-            ),
-            corp,
-        ];
+    fn data_with(id: u64, orders: Vec<Order>, fetched_at: i64) -> CharacterData {
         CharacterData {
-            character_id: MAIN,
+            character_id: id,
             assets: None,
             orders: Some(Fetched {
                 data: orders,
-                fetched_at: fetched,
-                last_modified: None,
-                expires: None,
-            }),
-            jobs: None,
-            wallet: None,
-        }
-    }
-
-    /// A character's single order for 100 of 200 PAU for sale, fetched at `fetched_at`.
-    fn data_fetched_at(character_id: u64, order_id: i64, fetched_at: i64) -> CharacterData {
-        CharacterData {
-            character_id,
-            assets: None,
-            orders: Some(Fetched {
-                data: vec![order(
-                    order_id,
-                    PAU,
-                    JITA_4_4,
-                    false,
-                    Money::from_ten_thousandths(615_000_000),
-                    (100, 200),
-                    NOW + 260_000,
-                )],
                 fetched_at,
                 last_modified: None,
                 expires: None,
@@ -303,486 +384,1493 @@ mod tests {
         }
     }
 
-    /// Every label and value in the accessibility tree, in tree order.
-    fn texts(harness: &Harness<'_, App>) -> Vec<String> {
-        harness
-            .root()
-            .children_recursive()
-            .filter_map(|node| {
-                let node = node.accesskit_node();
-                node.label().or_else(|| node.value())
-            })
-            .collect()
+    fn book_order(
+        order_id: u64,
+        type_id: u32,
+        location_id: i64,
+        system_id: u32,
+        is_buy: bool,
+        price: &str,
+        units: u64,
+    ) -> BookOrder {
+        BookOrder {
+            order_id,
+            type_id,
+            location_id: u64::try_from(location_id).expect("a positive location"),
+            system_id,
+            is_buy,
+            price: Money::parse_isk(price).expect("an ISK price"),
+            volume_remain: units,
+            range: Range::Station,
+        }
     }
 
-    fn start(
-        env: &Env,
-        characters: Vec<Character>,
-        requests: Arc<Mutex<usize>>,
-    ) -> Harness<'static, App> {
-        let config = AppConfig {
-            data_dir: env.data.clone(),
-            cache_dir: env.cache.clone(),
-            fetch: Box::new(NoNetwork),
-            clock: Box::new(|| NOW),
-            eve: Box::new(FakeEve { characters }),
-            market: Box::new(crate::offline::Offline),
-        };
-        let mut harness = crate::ui::start_app(vec2(1280.0, 800.0), config);
-        crate::ui::no_images(&mut harness);
-        harness.state_mut().shared_mut().market =
-            Arc::new(Prices::new(Box::new(FakeForge { requests })));
-        harness
-            .state_mut()
-            .show_page(eve_means_of_profit::rail::Page::Build);
-        harness
-    }
-
-    /// Runs frames until the start-up read has arrived: the page's loading line is gone.
-    fn loaded(harness: &mut Harness<'_, App>) {
-        until(harness, "the saved data", |h| {
-            !shown(h, "Loading character data…")
+    fn set_characters(shared: &mut Shared, characters: Vec<Character>, data: Vec<CharacterData>) {
+        shared.session.set_saved(Saved {
+            characters,
+            data,
+            structures: StructureNames::new(),
         });
+        shared.session.mark_loaded();
     }
 
-    /// Asks the Forge for its file and runs frames until the file is held.
-    fn hold_forge(harness: &mut Harness<'_, App>) {
-        let market = {
-            let shared = harness.state_mut().shared_mut();
-            let market = Arc::clone(&shared.market);
-            market.refresh(&shared.worker, NOW, true);
-            market
-        };
-        until(harness, "the Forge file", |_| {
-            market.published_at().is_some()
-        });
+    fn journal(id: i64, at: i64, ref_type: &str, amount: &str) -> JournalRow {
+        JournalRow {
+            id,
+            at,
+            ref_type: ref_type.to_owned(),
+            ref_id: None,
+            first_party_id: None,
+            second_party_id: None,
+            amount: Some(Money::parse_isk(amount).expect("an ISK amount")),
+            balance: None,
+            reason: None,
+            tax: None,
+            tax_receiver_id: None,
+            context_id: None,
+            context_id_type: None,
+            description: format!("line {id}"),
+        }
     }
 
-    #[test]
-    fn the_rows_show_each_order_against_the_forge_best() {
-        let env = env();
-        saved::save_character(&esi_dir(&env), &main_data(NOW - 120)).expect("Main's orders saved");
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(&env, vec![character(MAIN, "Main")], Arc::clone(&requests));
-        loaded(&mut harness);
-        hold_forge(&mut harness);
-        click(&mut harness, "Orders");
-
-        assert!(shown(&harness, "Sell"));
-        assert!(shown(&harness, "Sell (corp)"));
-        assert!(shown(&harness, "Buy"));
-        assert!(shown(&harness, "100 / 200"));
-        assert!(shown(&harness, "50 / 50"));
-        assert!(shown(&harness, "61,500.00"));
-        assert!(shown(&harness, "70,000.00"));
-        assert!(shown(&harness, "2,100.00"));
-        assert!(shown(&harness, "in 3d"));
-        assert!(shown(&harness, "expired"));
-        assert!(shown(&harness, "61,200.00 · beaten by 300.00"));
-        assert!(shown(&harness, "2,150.00 · beaten by 50.00"));
-        assert!(shown(&harness, "1970-01-11 10:00"));
-        assert!(shown(&harness, "2m"));
-        assert!(shown(&harness, "Main"));
+    /// The picture's two characters: 1.12B sales and 51,181,560.27 in broker and tax fees.
+    fn simple_journal(shared: &mut Shared) {
+        let rows = [
+            journal(1, NOW - 40 * DAY, "bounty_prizes", "0.00"),
+            journal(2, NOW - 3_600, "market_transaction", "10,000,000.00"),
+            journal(3, NOW - 3_600, "brokers_fee", "-100,000.00"),
+            journal(4, NOW - 3_600, "transaction_tax", "-50,000.00"),
+        ];
+        shared
+            .store
+            .save_journal(KESSA, NOW - 240, &rows)
+            .expect("Kessa's journal saves");
     }
 
-    #[test]
-    fn the_age_is_plain_until_six_hours_then_amber_and_old_past_a_day() {
-        const ALT: u64 = 2_112_000_002;
-        const THIRD: u64 = 2_112_000_003;
-        let env = env();
-        saved::save_character(&esi_dir(&env), &data_fetched_at(MAIN, 1, NOW - 7_200))
-            .expect("Main's order saved");
-        saved::save_character(&esi_dir(&env), &data_fetched_at(ALT, 2, NOW - 25_200))
-            .expect("Alt's order saved");
-        saved::save_character(&esi_dir(&env), &data_fetched_at(THIRD, 3, NOW - 90_000))
-            .expect("Third's order saved");
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(
-            &env,
-            vec![
-                character(MAIN, "Main"),
-                character(ALT, "Alt"),
-                character(THIRD, "Third"),
-            ],
-            requests,
-        );
-        loaded(&mut harness);
-        click(&mut harness, "Orders");
-        // The page padding leaves the Age column past the edge at 1,280 wide; give it room.
-        harness.set_size(vec2(1400.0, 800.0));
+    fn picture_journal(shared: &mut Shared) {
+        let current_at = NOW - 3_600;
+        let prior_at = NOW - 35 * DAY;
+        let old_at = NOW - 65 * DAY;
+        let kessa = [
+            journal(1, old_at, "bounty_prizes", "0.00"),
+            journal(2, current_at, "market_transaction", "640,000,000.00"),
+            journal(3, current_at, "brokers_fee", "-9,841,206.18"),
+            journal(4, current_at, "transaction_tax", "-27,384,758.79"),
+            journal(5, prior_at, "brokers_fee", "-20,000,000.00"),
+            journal(6, prior_at, "transaction_tax", "-8,000,000.00"),
+        ];
+        let tamo = [
+            journal(1, old_at, "bounty_prizes", "0.00"),
+            journal(2, current_at, "market_transaction", "480,000,000.00"),
+            journal(3, current_at, "brokers_fee", "-3,612,440.50"),
+            journal(4, current_at, "transaction_tax", "-10,343,154.80"),
+            journal(5, prior_at, "brokers_fee", "-15,000,000.00"),
+            journal(6, prior_at, "transaction_tax", "-5,178,675.28"),
+        ];
+        shared
+            .store
+            .save_journal(KESSA, NOW - 240, &kessa)
+            .expect("Kessa's journal saves");
+        shared
+            .store
+            .save_journal(TAMO, NOW - 200, &tamo)
+            .expect("Tamo's journal saves");
+    }
+
+    struct Bench {
+        shared: Shared,
+        page: OrdersPage,
+        /// Whether the page is the one shown.
+        on_screen: bool,
+    }
+
+    fn page_harness(shared: Shared) -> Harness<'static, Bench> {
+        let style = shared.style;
+        let ready = Rc::new(Flag::new(false));
+        let mut harness = Harness::builder()
+            .with_size(vec2(1280.0, 900.0))
+            .build_ui_state(
+                move |ui, state: &mut Bench| {
+                    style.apply(ui.ctx());
+                    if !ready.replace(true) {
+                        return;
+                    }
+                    let ctx = ui.ctx().clone();
+                    characters::tick(&mut state.shared, &ctx);
+                    tick(&mut state.shared, &ctx, &mut state.page);
+                    if state.on_screen {
+                        show(ui, &mut state.shared, &mut state.page);
+                    }
+                },
+                Bench {
+                    shared,
+                    page: OrdersPage::default(),
+                    on_screen: true,
+                },
+            );
         harness.run_steps(2);
+        harness
+    }
 
-        let two_hours = harness
-            .get_all_by_label("2h")
-            .next()
-            .expect("the 2h age")
-            .rect();
-        assert!(!coloured(&mut harness, two_hours));
-        let seven_hours = harness
-            .get_all_by_label("7h")
-            .next()
-            .expect("the 7h age")
-            .rect();
-        assert!(coloured(&mut harness, seven_hours));
-        let a_day = harness
-            .get_all_by_label("1d old")
-            .next()
-            .expect("the 1d old age")
-            .rect();
-        assert!(coloured(&mut harness, a_day));
+    /// Runs frames until the reads settle and nothing has been rebuilt for a while.
+    fn settle(harness: &mut Harness<'_, Bench>) {
+        let mut last = (u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+        let mut still = 0;
+        for _ in 0..500 {
+            harness.step();
+            thread::sleep(Duration::from_millis(5));
+            let page = &harness.state().page;
+            let now = (
+                page.builds,
+                page.history_reads,
+                page.books_reads,
+                page.star_reads,
+                page.update_jobs,
+            );
+            if now == last && !page.reading() {
+                still += 1;
+                if still >= 12 {
+                    harness.run_steps(2);
+                    return;
+                }
+            } else {
+                still = 0;
+                last = now;
+            }
+        }
+        panic!("the orders page did not settle");
+    }
+
+    fn data_orders(
+        env: &Env,
+        chars: Vec<Character>,
+        data: Vec<CharacterData>,
+        log: &Arc<Mutex<Vec<char>>>,
+    ) -> (Shared, FakeEve) {
+        let eve = FakeEve::new(chars.clone(), Arc::clone(log));
+        let mut shared = page_shared(env, eve.clone(), Arc::new(NoHttp));
+        set_characters(&mut shared, chars, data);
+        (shared, eve)
+    }
+
+    struct NoHttp;
+
+    impl Http for NoHttp {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            Err(EsiError::Network("not in these tests".to_owned()))
+        }
     }
 
     #[test]
-    fn an_age_over_a_day_says_to_refresh_on_hover() {
+    fn the_rows_show_each_order_against_its_seeded_book() {
         let env = env();
-        saved::save_character(&esi_dir(&env), &data_fetched_at(MAIN, 1, NOW - 90_000))
-            .expect("Main's order saved");
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(&env, vec![character(MAIN, "Main")], requests);
-        loaded(&mut harness);
-        click(&mut harness, "Orders");
-
-        assert_eq!(
-            hover(&mut harness, "1d old"),
-            vec!["Over a day old. Refresh before you rely on it."]
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let main_orders = vec![
+            order(1, PAU, false, "61,500.00", (100, 200), NOW + 61 * DAY),
+            order(
+                2,
+                TRITANIUM,
+                false,
+                "1,089,000.00",
+                (22, 300),
+                NOW + 61 * DAY,
+            ),
+        ];
+        let (mut shared, _eve) = data_orders(
+            &env,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(KESSA, main_orders, NOW - 240)],
+            &log,
         );
-    }
+        shared
+            .store
+            .save_order_book(
+                FORGE,
+                PAU,
+                NOW - 240,
+                &[book_order(
+                    900,
+                    PAU,
+                    JITA,
+                    JITA_SYSTEM,
+                    false,
+                    "60,000.00",
+                    5,
+                )],
+            )
+            .expect("the PAU book saves");
+        shared
+            .store
+            .save_order_book(
+                FORGE,
+                TRITANIUM,
+                NOW - 240,
+                &[book_order(
+                    901,
+                    TRITANIUM,
+                    JITA,
+                    JITA_SYSTEM,
+                    false,
+                    "1,089,000.00",
+                    10,
+                )],
+            )
+            .expect("the Hobgoblin book saves");
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
 
-    #[test]
-    fn an_age_under_a_day_has_no_hover() {
-        let env = env();
-        saved::save_character(&esi_dir(&env), &data_fetched_at(MAIN, 1, NOW - 25_200))
-            .expect("Main's order saved");
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(&env, vec![character(MAIN, "Main")], requests);
-        loaded(&mut harness);
-        click(&mut harness, "Orders");
-
-        assert!(hover(&mut harness, "7h").is_empty());
-    }
-
-    #[test]
-    fn each_row_holds_its_own_values_and_the_sells_come_first() {
-        let env = env();
-        saved::save_character(&esi_dir(&env), &main_data(NOW - 120)).expect("Main's orders saved");
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(&env, vec![character(MAIN, "Main")], requests);
-        loaded(&mut harness);
-        hold_forge(&mut harness);
-        click(&mut harness, "Orders");
-
-        let pau = "Particle Accelerator Unit";
-        assert!(top(&harness, pau) < top(&harness, "Morphite"));
-        assert!(on_row(&harness, pau, &["100 / 200"]));
-        assert!(on_row(&harness, pau, &["61,500.00"]));
-        assert!(on_row(&harness, pau, &["in 3d"]));
-        assert!(on_row(&harness, pau, &["61,200.00 · beaten by 300.00"]));
-        assert!(on_row(&harness, pau, &["2m"]));
-        assert!(on_row(&harness, pau, &["Main"]));
-        assert!(on_row(&harness, "Morphite", &["10 / 10"]));
-        assert!(on_row(&harness, "Morphite", &["2,100.00"]));
-        assert!(on_row(&harness, "Morphite", &["expired"]));
+        assert!(shown(&harness, "Kessa Dorn"));
+        assert!(shown(&harness, "61,500.00"));
+        assert!(shown(&harness, "60,000.00"));
+        assert!(shown(&harness, "1,089,000.00"));
+        assert!(shown(&harness, "Undercut"));
+        assert!(shown(&harness, "First"));
+        assert!(shown(&harness, "100 / 200"));
+        assert!(shown(&harness, "22 / 300"));
+        assert!(shown(&harness, "61d"));
         assert!(on_row(
             &harness,
-            "Morphite",
-            &["2,150.00 · beaten by 50.00"]
+            "Particle Accelerator Unit",
+            &[
+                "61,500.00",
+                "60,000.00",
+                "Undercut",
+                "100 / 200",
+                "61d",
+                "Jita 4-4"
+            ]
         ));
-        assert!(on_row(&harness, "Morphite", &["1970-01-11 10:00"]));
-        assert!(on_row(&harness, "Sell (corp)", &["50 / 50"]));
     }
 
     #[test]
-    fn a_beaten_buy_says_by_how_much_in_the_cell() {
+    fn without_a_book_the_best_price_is_a_dash() {
         let env = env();
-        saved::save_character(&esi_dir(&env), &main_data(NOW - 120)).expect("Main's orders saved");
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(&env, vec![character(MAIN, "Main")], requests);
-        loaded(&mut harness);
-        hold_forge(&mut harness);
-        click(&mut harness, "Orders");
-
-        assert!(shown(&harness, "2,150.00 · beaten by 50.00"));
-        assert_eq!(
-            hover(&mut harness, "2,150.00 · beaten by 50.00"),
-            vec!["2,150.00 · beaten by 50.00"]
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (shared, _eve) = data_orders(
+            &env,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(
+                KESSA,
+                vec![order(
+                    1,
+                    PAU,
+                    false,
+                    "61,500.00",
+                    (100, 200),
+                    NOW + 61 * DAY,
+                )],
+                NOW - 240,
+            )],
+            &log,
         );
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+
+        assert!(shown(&harness, "Particle Accelerator Unit"));
+        assert!(shown(&harness, "–"));
+        assert!(!shown(&harness, "Undercut"));
+        assert!(!shown(&harness, "First"));
     }
 
     #[test]
-    fn a_beaten_forge_best_is_amber() {
+    fn drawing_makes_no_network_requests() {
         let env = env();
-        saved::save_character(&esi_dir(&env), &main_data(NOW - 120)).expect("Main's orders saved");
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(&env, vec![character(MAIN, "Main")], requests);
-        loaded(&mut harness);
-        hold_forge(&mut harness);
-        click(&mut harness, "Orders");
-
-        let area = harness
-            .get_all_by_label("61,200.00 · beaten by 300.00")
-            .next()
-            .expect("the Forge best cell of the sell order")
-            .rect();
-        assert!(coloured(&mut harness, area));
-
-        let buy = harness
-            .get_all_by_label("2,150.00 · beaten by 50.00")
-            .next()
-            .expect("the Forge best cell of the buy order")
-            .rect();
-        assert!(coloured(&mut harness, buy));
-    }
-
-    #[test]
-    fn a_beaten_order_says_by_how_much_in_the_cell() {
-        let env = env();
-        saved::save_character(&esi_dir(&env), &main_data(NOW - 120)).expect("Main's orders saved");
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(&env, vec![character(MAIN, "Main")], requests);
-        loaded(&mut harness);
-        hold_forge(&mut harness);
-        click(&mut harness, "Orders");
-
-        assert!(shown(&harness, "61,200.00 · beaten by 300.00"));
-        assert_eq!(
-            hover(&mut harness, "61,200.00 · beaten by 300.00"),
-            vec!["61,200.00 · beaten by 300.00"]
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let http = RecordingHttp::default();
+        let eve = FakeEve::new(vec![character(KESSA, "Kessa Dorn")], Arc::clone(&log));
+        let mut shared = page_shared(&env, eve, Arc::new(http.clone()));
+        set_characters(
+            &mut shared,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(
+                KESSA,
+                vec![order(
+                    1,
+                    PAU,
+                    false,
+                    "61,500.00",
+                    (100, 200),
+                    NOW + 61 * DAY,
+                )],
+                NOW - 240,
+            )],
         );
-
-        let area = harness
-            .get_all_by_label("61,200.00 · beaten by 300.00")
-            .next()
-            .expect("the Forge best cell of the sell order")
-            .rect();
-        assert!(coloured(&mut harness, area));
-    }
-
-    #[test]
-    fn the_footer_sums_the_shown_sells_and_escrows() {
-        let env = env();
-        saved::save_character(&esi_dir(&env), &main_data(NOW - 120)).expect("Main's orders saved");
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(&env, vec![character(MAIN, "Main")], requests);
-        loaded(&mut harness);
-        hold_forge(&mut harness);
-        click(&mut harness, "Orders");
-
-        assert!(shown(
-            &harness,
-            "3 orders · sell 9,650,000.00 · escrow 21,000.00"
-        ));
-        harness
-            .get_all_by_label("Buy")
-            .next()
-            .expect("the Buy chip")
-            .click();
-        harness.run();
-        assert!(shown(
-            &harness,
-            "2 orders · sell 9,650,000.00 · escrow 0.00"
-        ));
-    }
-
-    #[test]
-    fn a_forge_best_with_no_gap_shows_only_the_best() {
-        let env = env();
-        let mut data = main_data(NOW - 120);
-        if let Some(fetched) = data.orders.as_mut() {
-            fetched.data = vec![order(
-                4,
-                PAU,
-                JITA_4_4,
-                false,
-                Money::from_ten_thousandths(612_000_000),
-                (100, 100),
-                NOW + 260_000,
-            )];
-        }
-        saved::save_character(&esi_dir(&env), &data).expect("the order saved");
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(&env, vec![character(MAIN, "Main")], requests);
-        loaded(&mut harness);
-        hold_forge(&mut harness);
-        click(&mut harness, "Orders");
-
-        assert!(shown(&harness, "61,200.00"));
-        assert!(!texts(&harness).iter().any(|text| text.contains("beaten")));
-        assert!(hover(&mut harness, "61,200.00").is_empty());
-    }
-
-    #[test]
-    fn a_sell_priced_under_the_forge_best_is_not_beaten() {
-        let env = env();
-        let mut data = main_data(NOW - 120);
-        if let Some(fetched) = data.orders.as_mut() {
-            fetched.data = vec![order(
-                4,
-                PAU,
-                JITA_4_4,
-                false,
-                Money::from_ten_thousandths(610_000_000),
-                (100, 100),
-                NOW + 260_000,
-            )];
-        }
-        saved::save_character(&esi_dir(&env), &data).expect("the order saved");
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(&env, vec![character(MAIN, "Main")], requests);
-        loaded(&mut harness);
-        hold_forge(&mut harness);
-        click(&mut harness, "Orders");
-
-        assert!(shown(&harness, "61,000.00"));
-        let area = harness
-            .get_all_by_label("61,200.00")
-            .next()
-            .expect("the Forge best cell")
-            .rect();
-        assert!(!coloured(&mut harness, area));
-        assert!(hover(&mut harness, "61,200.00").is_empty());
-    }
-
-    #[test]
-    fn without_a_forge_file_the_best_is_a_dash_and_nothing_is_asked() {
-        let env = env();
-        saved::save_character(&esi_dir(&env), &main_data(NOW - 120)).expect("Main's orders saved");
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(&env, vec![character(MAIN, "Main")], Arc::clone(&requests));
-        loaded(&mut harness);
-        click(&mut harness, "Orders");
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
         for _ in 0..20 {
             harness.run();
         }
+        assert!(http.calls().is_empty());
+        assert!(!shown(&harness, "Updating…"));
+    }
 
-        assert!(shown(
+    #[test]
+    fn update_asks_the_characters_then_the_books_and_fills_the_dashes() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let http = RecordingHttp {
+            log: Arc::clone(&log),
+            ..RecordingHttp::default()
+        };
+        http.add_book(
+            FORGE,
+            PAU,
+            &[book_order(
+                900,
+                PAU,
+                JITA,
+                JITA_SYSTEM,
+                false,
+                "60,000.00",
+                5,
+            )],
+        );
+        let eve = FakeEve::new(vec![character(KESSA, "Kessa Dorn")], Arc::clone(&log));
+        eve.skills
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(KESSA, 5);
+        let mut shared = page_shared(&env, eve.clone(), Arc::new(http.clone()));
+        set_characters(
+            &mut shared,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(
+                KESSA,
+                vec![order(
+                    1,
+                    PAU,
+                    false,
+                    "61,500.00",
+                    (100, 200),
+                    NOW + 61 * DAY,
+                )],
+                NOW - 240,
+            )],
+        );
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        assert!(!shown(&harness, "60,000.00"));
+        assert!(shown(&harness, "–"));
+
+        click(&mut harness, "Update");
+        until(&mut harness, "the book update to finish", |h| {
+            shown(h, "60,000.00") && shown(h, "Undercut")
+        });
+        assert!(shown(&harness, "Undercut"));
+        assert!(!shown(&harness, "Updating…"));
+        let refreshes = eve.refreshes.load(Ordering::SeqCst);
+        assert_eq!(refreshes, 1, "the characters were asked to refresh");
+        let calls = http.calls();
+        assert_eq!(calls.len(), 1, "one market book was read");
+        assert!(calls[0].contains("type_id=11688"), "{calls:?}");
+        let events = log.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let refresh_at = events.iter().position(|event| *event == 'r');
+        let book_at = events.iter().position(|event| *event == 'h');
+        assert!(refresh_at.is_some(), "{events:?}");
+        assert!(book_at.is_some(), "{events:?}");
+        assert!(refresh_at < book_at, "characters first, then the books");
+        let levels = harness
+            .state()
+            .shared
+            .store
+            .setting("orders.relist_levels")
+            .expect("the setting reads");
+        assert_eq!(levels, Some(format!("{KESSA}:5")));
+    }
+
+    #[test]
+    fn region_reach_from_a_hub_finds_a_near_rival_through_the_star_map() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (mut shared, _eve) = data_orders(
+            &env,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(
+                KESSA,
+                vec![order(1, PAU, false, "400.00", (10, 10), NOW + 61 * DAY)],
+                NOW - 240,
+            )],
+            &log,
+        );
+        let hub_id = shared.store.add_hub("Jita hub").expect("the hub adds");
+        let mut hub = shared.store.hub(hub_id).expect("the hub reads");
+        hub.from_station = JITA;
+        hub.to_station = JITA;
+        hub.undercut = Reach::Region;
+        shared.store.save_hub(&hub).expect("the hub saves");
+        shared
+            .store
+            .save_order_book(
+                FORGE,
+                PAU,
+                NOW - 240,
+                &[book_order(
+                    900, PAU, 60_003_761, 30_000_144, false, "396.20", 5,
+                )],
+            )
+            .expect("the book saves");
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+
+        assert!(shown(&harness, "Undercut 1j"));
+        assert!(shown(&harness, "396.20"));
+        assert!(shown(&harness, "Jita hub"));
+        assert!(
+            hover(&mut harness, "Undercut 1j")
+                .iter()
+                .any(|text| text == "Perimeter, 1 jump")
+        );
+
+        let state = harness.state_mut();
+        let mut hub = state.shared.store.hub(hub_id).expect("the hub reads");
+        hub.undercut = Reach::Market;
+        state.shared.store.save_hub(&hub).expect("the hub saves");
+        until(&mut harness, "the market-only hub", |h| {
+            shown(h, "First") && !shown(h, "Undercut 1j")
+        });
+        assert!(shown(&harness, "First"));
+    }
+
+    #[test]
+    fn character_filter_drives_rows_and_fee_bill() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let kessa_order = order(1, PAU, false, "61,500.00", (100, 200), NOW + 61 * DAY);
+        let tamo_order = order(2, MORPHITE, false, "2,100.00", (10, 10), NOW + 61 * DAY);
+        let eve = FakeEve::new(
+            vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
+            Arc::clone(&log),
+        );
+        let mut shared = page_shared(&env, eve, Arc::new(NoHttp));
+        set_characters(
+            &mut shared,
+            vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
+            vec![
+                data_with(KESSA, vec![kessa_order], NOW - 240),
+                data_with(TAMO, vec![tamo_order], NOW - 120),
+            ],
+        );
+        picture_journal(&mut shared);
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+
+        assert!(shown(&harness, "1.12B"));
+        assert!(shown(&harness, "51.2M"));
+        assert!(shown(&harness, "4.6%"));
+        assert!(on_row_any(
             &harness,
-            "3 orders · sell 9,650,000.00 · escrow 21,000.00"
+            "Kessa Dorn",
+            &["Particle Accelerator Unit"]
         ));
-        assert_eq!(*requests.lock().unwrap_or_else(PoisonError::into_inner), 0);
-        assert!(!shown(&harness, "61,200.00"));
-        assert!(on_row(&harness, "Particle Accelerator Unit", &["—"]));
+        assert!(on_row_any(&harness, "Tamo Rhul", &["Morphite"]));
+
+        click(&mut harness, "Characters All");
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Tamo Rhul")
+            .click();
+        harness.run_steps(2);
+        harness.key_press(Key::Escape);
+        settle(&mut harness);
+
+        assert!(shown(&harness, "Characters 1/2"));
+        assert!(shown(&harness, "640M"));
+        assert!(shown(&harness, "37.2M"));
+        assert!(shown(&harness, "5.8%"));
+        assert!(!shown(&harness, "1.12B"));
+        assert!(shown(&harness, "Particle Accelerator Unit"));
+        assert!(!shown(&harness, "Morphite"));
+        let saved = harness
+            .state()
+            .shared
+            .store
+            .setting("orders.characters")
+            .expect("the setting reads");
+        assert_eq!(saved, Some(KESSA.to_string()));
+    }
+
+    /// Whether some `anchor` node shares a row with every cell in `cells`; only the anchor's rows.
+    fn on_row_any(harness: &Harness<'_, Bench>, anchor: &str, cells: &[&str]) -> bool {
+        harness.query_all_by_label(anchor).any(|node| {
+            let row = node.rect().center().y;
+            cells.iter().all(|cell| {
+                harness
+                    .query_all_by_label(cell)
+                    .any(|target| (target.rect().center().y - row).abs() <= 3.0)
+            })
+        })
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one restart test: sets every page setting, then checks them in a new app"
+    )]
+    fn filter_period_characters_and_hidden_columns_survive_a_restart() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let eve = FakeEve::new(
+            vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
+            Arc::clone(&log),
+        );
+        let mut shared = page_shared(&env, eve, Arc::new(NoHttp));
+        set_characters(
+            &mut shared,
+            vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
+            vec![
+                data_with(
+                    KESSA,
+                    vec![
+                        order(1, PAU, false, "61,500.00", (100, 200), NOW + 61 * DAY),
+                        order(2, MORPHITE, true, "2,100.00", (10, 10), NOW + 61 * DAY),
+                    ],
+                    NOW - 240,
+                ),
+                data_with(
+                    TAMO,
+                    vec![order(
+                        3,
+                        TRITANIUM,
+                        false,
+                        "1,089,000.00",
+                        (22, 300),
+                        NOW + 61 * DAY,
+                    )],
+                    NOW - 120,
+                ),
+            ],
+        );
+        picture_journal(&mut shared);
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        assert!(shown(&harness, "Side"));
+
+        click(&mut harness, "Buy 1");
+        click(&mut harness, "Period 30 days");
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "24 hours")
+            .click();
+        harness.run_steps(2);
+        click(&mut harness, "Characters All");
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Tamo Rhul")
+            .click();
+        harness.run_steps(2);
+        harness.key_press(Key::Escape);
+        click(&mut harness, "Columns");
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Side")
+            .click();
+        harness.run_steps(2);
+        harness.key_press(Key::Escape);
+        settle(&mut harness);
+
+        let store = &harness.state().shared.store;
+        assert_eq!(
+            store.setting("orders.filter").expect("filter reads"),
+            Some("buy".to_owned())
+        );
+        assert_eq!(
+            store.setting("orders.period").expect("period reads"),
+            Some("24h".to_owned())
+        );
+        assert_eq!(
+            store
+                .setting("orders.characters")
+                .expect("characters reads"),
+            Some(KESSA.to_string())
+        );
+        let hidden = store.setting("columns.orders").expect("columns read");
+        assert_eq!(hidden, Some("side".to_owned()));
+        assert!(!shown(&harness, "Side"));
+        assert!(shown(&harness, "Period 24 hours"));
+        assert!(shown(&harness, "Characters 1/2"));
+        assert!(shown(&harness, "Buy 1"));
+        assert!(shown(&harness, "Morphite"));
+        assert!(!shown(&harness, "Particle Accelerator Unit"));
+        drop(harness);
+
+        let eve = FakeEve::new(
+            vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
+            Arc::clone(&log),
+        );
+        let mut restarted = page_shared(&env, eve, Arc::new(NoHttp));
+        set_characters(
+            &mut restarted,
+            vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
+            vec![
+                data_with(
+                    KESSA,
+                    vec![
+                        order(1, PAU, false, "61,500.00", (100, 200), NOW + 61 * DAY),
+                        order(2, MORPHITE, true, "2,100.00", (10, 10), NOW + 61 * DAY),
+                    ],
+                    NOW - 240,
+                ),
+                data_with(
+                    TAMO,
+                    vec![order(
+                        3,
+                        TRITANIUM,
+                        false,
+                        "1,089,000.00",
+                        (22, 300),
+                        NOW + 61 * DAY,
+                    )],
+                    NOW - 120,
+                ),
+            ],
+        );
+        let mut harness = page_harness(restarted);
+        settle(&mut harness);
+        assert!(shown(&harness, "Period 24 hours"));
+        assert!(shown(&harness, "Characters 1/2"));
+        assert!(shown(&harness, "Buy 1"));
+        assert!(!shown(&harness, "Side"));
+        assert!(shown(&harness, "Morphite"));
+        assert!(!shown(&harness, "Particle Accelerator Unit"));
+    }
+
+    #[test]
+    fn the_footer_shows_exact_sums_of_the_rows_shown() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (shared, _eve) = data_orders(
+            &env,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(
+                KESSA,
+                vec![
+                    order(1, PAU, false, "100.00", (10, 10), NOW + 61 * DAY),
+                    order(2, PAU, false, "200.00", (5, 5), NOW + 61 * DAY),
+                    order(3, MORPHITE, true, "1,000.00", (1, 1), NOW + 61 * DAY),
+                ],
+                NOW - 240,
+            )],
+            &log,
+        );
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+
+        // 10 x 100 + 5 x 200 = 2,000; the buy's escrow is 1,000.
+        assert!(on_row(&harness, "Orders", &["3"]));
+        assert!(on_row(&harness, "Sell", &["2,000"]));
+        assert!(on_row(&harness, "Escrow", &["1,000"]));
+
+        click(&mut harness, "Sell 2");
+        settle(&mut harness);
+        assert!(on_row(&harness, "Orders", &["2"]));
+        assert!(on_row(&harness, "Sell", &["2,000"]));
+        assert!(on_row(&harness, "Escrow", &["–"]));
+    }
+
+    #[test]
+    fn missing_escrow_turns_the_value_orange_and_names_the_count_on_hover() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut buy_one = order(1, PAU, true, "100.00", (1, 1), NOW + 61 * DAY);
+        buy_one.escrow = Some(Money::parse_isk("123,456.00").expect("an ISK amount"));
+        let mut buy_two = order(2, PAU, true, "100.00", (1, 1), NOW + 61 * DAY);
+        buy_two.escrow = None;
+        let mut buy_three = order(3, PAU, true, "100.00", (1, 1), NOW + 61 * DAY);
+        buy_three.escrow = None;
+        let (shared, _eve) = data_orders(
+            &env,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(
+                KESSA,
+                vec![buy_one, buy_two, buy_three],
+                NOW - 240,
+            )],
+            &log,
+        );
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+
+        assert!(on_row(&harness, "Escrow", &["123,456"]));
+        let value = harness.get_by_label("123,456").rect();
+        assert!(coloured(&mut harness, value));
+        assert_eq!(
+            hover(&mut harness, "123,456"),
+            vec!["2 buy orders without escrow".to_owned()]
+        );
+    }
+
+    #[test]
+    fn with_no_character_the_page_offers_to_add_one() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let eve = FakeEve::new(Vec::new(), log);
+        let mut shared = page_shared(&env, eve, Arc::new(NoHttp));
+        set_characters(&mut shared, Vec::new(), Vec::new());
+        let mut harness = page_harness(shared);
+        harness.run_steps(3);
+        assert!(shown(&harness, "No characters yet."));
+        assert!(!shown(&harness, "Columns"));
+        assert_eq!(harness.query_all_by_label("Add character").count(), 1);
+        click(&mut harness, "Add character");
+        assert_eq!(empty::take(&harness.ctx), Some(Page::Characters));
+    }
+
+    #[test]
+    fn characters_without_fetched_orders_offer_update() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let eve = FakeEve::new(vec![character(KESSA, "Kessa Dorn")], Arc::clone(&log));
+        let mut shared = page_shared(&env, eve.clone(), Arc::new(NoHttp));
+        set_characters(
+            &mut shared,
+            vec![character(KESSA, "Kessa Dorn")],
+            Vec::new(),
+        );
+        let mut harness = page_harness(shared);
+        harness.run_steps(3);
+        assert!(shown(&harness, "No orders yet."));
+        assert_eq!(
+            harness.query_all_by_label("Update").count(),
+            2,
+            "header and empty card"
+        );
+        assert!(!shown(&harness, "Columns"));
+        assert!(!shown(&harness, "Sell 0"));
+        let before = eve.refreshes.load(Ordering::SeqCst);
+        harness
+            .get_all_by_label("Update")
+            .last()
+            .expect("the empty card's Update")
+            .click();
+        until(&mut harness, "the refresh to start", |_| {
+            eve.refreshes.load(Ordering::SeqCst) > before
+        });
+        assert_eq!(eve.refreshes.load(Ordering::SeqCst), before + 1);
+    }
+
+    #[test]
+    fn fetched_orders_with_none_open_keep_the_fee_bill_and_offer_nothing() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (shared, _eve) = data_orders(
+            &env,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(KESSA, Vec::new(), NOW - 240)],
+            &log,
+        );
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        assert!(shown(&harness, "Fee bill"));
+        assert!(shown(&harness, "No open orders."));
+        assert!(!shown(&harness, "Columns"));
+        assert!(!shown(&harness, "Sell 0"));
     }
 
     #[test]
     fn a_click_on_a_row_picks_its_item() {
         let env = env();
-        saved::save_character(&esi_dir(&env), &main_data(NOW - 120)).expect("Main's orders saved");
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(&env, vec![character(MAIN, "Main")], requests);
-        loaded(&mut harness);
-        click(&mut harness, "Orders");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (shared, _eve) = data_orders(
+            &env,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(
+                KESSA,
+                vec![
+                    order(1, PAU, false, "61,500.00", (100, 200), NOW + 61 * DAY),
+                    order(2, MORPHITE, true, "2,100.00", (10, 10), NOW + 61 * DAY),
+                ],
+                NOW - 240,
+            )],
+            &log,
+        );
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        click(&mut harness, "Morphite");
+        assert_eq!(harness.state().shared.selection.item, Some(MORPHITE));
+    }
+
+    #[test]
+    fn twenty_still_frames_start_no_new_read_or_build() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (mut shared, _eve) = data_orders(
+            &env,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(
+                KESSA,
+                vec![order(
+                    1,
+                    PAU,
+                    false,
+                    "61,500.00",
+                    (100, 200),
+                    NOW + 61 * DAY,
+                )],
+                NOW - 240,
+            )],
+            &log,
+        );
+        shared
+            .store
+            .save_order_book(
+                FORGE,
+                PAU,
+                NOW - 240,
+                &[book_order(
+                    900,
+                    PAU,
+                    JITA,
+                    JITA_SYSTEM,
+                    false,
+                    "60,000.00",
+                    5,
+                )],
+            )
+            .expect("the book saves");
+        picture_journal(&mut shared);
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        let before = {
+            let page = &harness.state().page;
+            (
+                page.builds,
+                page.history_reads,
+                page.books_reads,
+                page.star_reads,
+                page.update_jobs,
+            )
+        };
+        let revision = harness.state().shared.store.revision();
+        for _ in 0..20 {
+            harness.step();
+        }
+        let page = &harness.state().page;
+        assert_eq!(page.builds, before.0, "no rebuild");
+        assert_eq!(page.history_reads, before.1, "no history read");
+        assert_eq!(page.books_reads, before.2, "no book load");
+        assert_eq!(page.star_reads, before.3, "no star map load");
+        assert_eq!(page.update_jobs, before.4, "no book update");
+        assert_eq!(harness.state().shared.store.revision(), revision);
+    }
+
+    #[test]
+    fn the_header_age_is_the_oldest_ticked_order_read_and_turns_orange_over_a_day() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let eve = FakeEve::new(
+            vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
+            Arc::clone(&log),
+        );
+        let mut shared = page_shared(&env, eve, Arc::new(NoHttp));
+        set_characters(
+            &mut shared,
+            vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
+            vec![
+                data_with(
+                    KESSA,
+                    vec![order(1, PAU, false, "100.00", (1, 1), NOW + 61 * DAY)],
+                    NOW - 240,
+                ),
+                data_with(
+                    TAMO,
+                    vec![order(2, MORPHITE, false, "200.00", (1, 1), NOW + 61 * DAY)],
+                    NOW - 90_000,
+                ),
+            ],
+        );
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        let old = harness.get_by_label("Updated 1 day ago").rect();
+        assert!(coloured(&mut harness, old), "over a day is orange");
+
+        click(&mut harness, "Characters All");
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Tamo Rhul")
+            .click();
+        harness.run_steps(2);
+        harness.key_press(Key::Escape);
+        settle(&mut harness);
+        let fresh = harness.get_by_label("Updated 4 min ago").rect();
+        assert!(!coloured(&mut harness, fresh), "under a day is plain");
+    }
+
+    #[test]
+    fn hovers_show_the_order_receipt_full_location_and_issued_time() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (mut shared, _eve) = data_orders(
+            &env,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(
+                KESSA,
+                vec![order(
+                    1,
+                    TRITANIUM,
+                    false,
+                    "1,089,000.00",
+                    (22, 300),
+                    NOW + 61 * DAY,
+                )],
+                NOW - 240,
+            )],
+            &log,
+        );
+        shared
+            .store
+            .save_order_book(
+                FORGE,
+                TRITANIUM,
+                NOW - 240,
+                &[
+                    book_order(
+                        900,
+                        TRITANIUM,
+                        JITA,
+                        JITA_SYSTEM,
+                        false,
+                        "1,079,000.00",
+                        140,
+                    ),
+                    book_order(901, TRITANIUM, JITA, JITA_SYSTEM, false, "1,070,000.00", 20),
+                    book_order(902, TRITANIUM, JITA, JITA_SYSTEM, false, "1,060,000.00", 10),
+                ],
+            )
+            .expect("the book saves");
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+
+        for at in ["Tritanium", "1,060,000.00", "Undercut"] {
+            harness.remove_cursor();
+            harness.run_steps(2);
+            let tip = hover(&mut harness, at);
+            for expected in [
+                "Tritanium",
+                "Undercut",
+                "Price",
+                "1,089,000.00",
+                "Market best",
+                "1,060,000.00",
+                "Position",
+                "4th",
+                "Units ahead",
+                "170",
+                "First place",
+                "1,059,000.00",
+                "Relist fee",
+                "Undercut by",
+                "29,000.00",
+                "Jita 4-4 sell orders, ESI, 4 min ago",
+            ] {
+                assert!(
+                    tip.iter().any(|text| text == expected),
+                    "hovering {at}: missing {expected:?} in {tip:?}"
+                );
+            }
+        }
+
+        let full = harness
+            .state()
+            .shared
+            .session
+            .place_label(JITA, harness.state().shared.sde.as_ref());
+        harness.remove_cursor();
+        harness.run_steps(2);
+        assert_eq!(hover(&mut harness, "Jita 4-4"), vec![full]);
+        harness.remove_cursor();
+        harness.run_steps(2);
+        assert_eq!(
+            hover(&mut harness, "61d"),
+            vec!["Issued 1970-01-11 10:00".to_owned()]
+        );
+    }
+
+    #[test]
+    fn the_setup_card_hover_lists_the_fee_bill_by_character() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let eve = FakeEve::new(
+            vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
+            Arc::clone(&log),
+        );
+        let mut shared = page_shared(&env, eve, Arc::new(NoHttp));
+        set_characters(
+            &mut shared,
+            vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
+            vec![
+                data_with(
+                    KESSA,
+                    vec![order(1, PAU, false, "100.00", (1, 1), NOW + 61 * DAY)],
+                    NOW - 240,
+                ),
+                data_with(
+                    TAMO,
+                    vec![order(2, MORPHITE, false, "200.00", (1, 1), NOW + 61 * DAY)],
+                    NOW - 120,
+                ),
+            ],
+        );
+        picture_journal(&mut shared);
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+
+        let tip = hover(&mut harness, "51.2M");
+        for expected in [
+            "Fee bill",
+            "30 days",
+            "Broker and relist",
+            "13,453,646.68",
+            "Kessa Dorn",
+            "9,841,206.18",
+            "Tamo Rhul",
+            "3,612,440.50",
+            "Sales tax",
+            "37,727,913.59",
+            "27,384,758.79",
+            "10,343,154.80",
+            "Total",
+            "51,181,560.27",
+            "Prior 30 days 48,178,675.28\nWallet journal, ESI, 4 min ago",
+        ] {
+            assert!(
+                tip.iter().any(|text| text == expected),
+                "missing {expected:?} in {tip:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one test: the unknown level and the known level share the same order book"
+    )]
+    fn the_relist_fee_shows_only_when_the_characters_level_is_known() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let book = [book_order(
+            900,
+            TRITANIUM,
+            JITA,
+            JITA_SYSTEM,
+            false,
+            "1,079,000.00",
+            140,
+        )];
+        let mut shared0 = page_shared(
+            &env,
+            FakeEve::new(vec![character(KESSA, "Kessa Dorn")], Arc::clone(&log)),
+            Arc::new(NoHttp),
+        );
+        set_characters(
+            &mut shared0,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(
+                KESSA,
+                vec![
+                    order(
+                        1,
+                        TRITANIUM,
+                        false,
+                        "1,089,000.00",
+                        (22, 300),
+                        NOW + 61 * DAY,
+                    ),
+                    order(2, MORPHITE, true, "2,100.00", (10, 10), NOW + 61 * DAY),
+                ],
+                NOW - 240,
+            )],
+        );
+        simple_journal(&mut shared0);
+        shared0
+            .store
+            .save_order_book(FORGE, TRITANIUM, NOW - 240, &book)
+            .expect("the book saves");
+        shared0
+            .store
+            .save_order_book(
+                FORGE,
+                MORPHITE,
+                NOW - 240,
+                &[book_order(
+                    910,
+                    MORPHITE,
+                    JITA,
+                    JITA_SYSTEM,
+                    true,
+                    "2,200.00",
+                    5,
+                )],
+            )
+            .expect("the Morphite book saves");
+        let mut harness = page_harness(shared0);
+        settle(&mut harness);
+        let tip = hover(&mut harness, "Tritanium");
+        let fee_at = tip
+            .iter()
+            .position(|text| text == "Relist fee")
+            .expect("the Relist fee line");
+        assert_eq!(tip.get(fee_at + 1).map(String::as_str), Some("–"));
+        drop(harness);
+
+        let mut shared1 = page_shared(
+            &env,
+            FakeEve::new(vec![character(KESSA, "Kessa Dorn")], Arc::clone(&log)),
+            Arc::new(NoHttp),
+        );
+        set_characters(
+            &mut shared1,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(
+                KESSA,
+                vec![
+                    order(
+                        1,
+                        TRITANIUM,
+                        false,
+                        "1,089,000.00",
+                        (22, 300),
+                        NOW + 61 * DAY,
+                    ),
+                    order(2, MORPHITE, true, "2,100.00", (10, 10), NOW + 61 * DAY),
+                ],
+                NOW - 240,
+            )],
+        );
+        simple_journal(&mut shared1);
+        shared1
+            .store
+            .save_order_book(FORGE, TRITANIUM, NOW - 240, &book)
+            .expect("the book saves");
+        shared1
+            .store
+            .save_order_book(
+                FORGE,
+                MORPHITE,
+                NOW - 240,
+                &[book_order(
+                    910,
+                    MORPHITE,
+                    JITA,
+                    JITA_SYSTEM,
+                    true,
+                    "2,200.00",
+                    5,
+                )],
+            )
+            .expect("the Morphite book saves");
+        shared1
+            .store
+            .set_setting("orders.relist_levels", &format!("{KESSA}:5"))
+            .expect("the levels save");
+        let mut harness = page_harness(shared1);
+        settle(&mut harness);
+        let old = Money::parse_isk("1,089,000.00").expect("an ISK amount");
+        let new = one_step_under(Money::parse_isk("1,079,000.00").expect("an ISK amount"))
+            .expect("a step under the best price");
+        let old_value = old.checked_mul_qty(22).expect("the old value fits");
+        let new_value = new.checked_mul_qty(22).expect("the new value fits");
+        let broker =
+            eve_means_of_profit::markets::books::sell_broker(None, JITA, &FeeSettings::default());
+        let expected = relist_fee(old_value, new_value, broker, 5).expect("the fee works out");
+        let tip = hover(&mut harness, "Tritanium");
+        let fee_at = tip
+            .iter()
+            .position(|text| text == "Relist fee")
+            .expect("the Relist fee line");
+        let expected_text = fmt::isk(expected, Separators::CommaDot);
+        assert_eq!(
+            tip.get(fee_at + 1).map(String::as_str),
+            Some(expected_text.as_str())
+        );
+    }
+
+    #[test]
+    fn a_corporation_order_carries_a_corp_tag_and_the_short_character_name_shows() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut corp = order(1, PAU, false, "61,500.00", (100, 200), NOW + 61 * DAY);
+        corp.is_corporation = true;
+        let (shared, _eve) = data_orders(
+            &env,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(KESSA, vec![corp], NOW - 240)],
+            &log,
+        );
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        assert!(shown(&harness, "Particle Accelerator Unit"));
+        assert!(shown(&harness, "Corp"));
+        assert!(shown(&harness, "Kessa Dorn"));
+        let ctx = harness.ctx.clone();
+        let cx = &mut harness.state_mut().shared;
+        assert!(characters::short_names::set(&ctx, cx, KESSA, "Kessa K"));
+        harness.run_steps(3);
+        assert!(shown(&harness, "Kessa K"));
+        assert!(!shown(&harness, "Kessa Dorn"));
+        assert_eq!(
+            hover(&mut harness, "Kessa K"),
+            vec!["Kessa Dorn".to_owned()]
+        );
+    }
+
+    #[test]
+    fn changing_the_period_changes_the_bill_and_saves_it() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let eve = FakeEve::new(vec![character(KESSA, "Kessa Dorn")], Arc::clone(&log));
+        let mut shared0 = page_shared(&env, eve, Arc::new(NoHttp));
+        set_characters(
+            &mut shared0,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(
+                KESSA,
+                vec![order(1, PAU, false, "100.00", (1, 1), NOW + 61 * DAY)],
+                NOW - 240,
+            )],
+        );
+        let rows = [
+            journal(1, NOW - 40 * DAY, "bounty_prizes", "0.00"),
+            journal(2, NOW - 2 * DAY, "market_transaction", "100,000,000.00"),
+            journal(3, NOW - 2 * DAY, "brokers_fee", "-1,000,000.00"),
+            journal(4, NOW - 3_600, "market_transaction", "10,000,000.00"),
+            journal(5, NOW - 3_600, "transaction_tax", "-500,000.00"),
+        ];
+        shared0
+            .store
+            .save_journal(KESSA, NOW, &rows)
+            .expect("the journal saves");
+        let mut harness = page_harness(shared0);
+        settle(&mut harness);
+        assert!(shown(&harness, "110M"));
+        assert!(shown(&harness, "1.4%"));
+
+        click(&mut harness, "Period 30 days");
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "24 hours")
+            .click();
+        settle(&mut harness);
+        assert!(shown(&harness, "Period 24 hours"));
+        assert!(shown(&harness, "10M"));
+        assert!(!shown(&harness, "110M"));
+        assert_eq!(
+            harness
+                .state()
+                .shared
+                .store
+                .setting("orders.period")
+                .expect("the setting reads"),
+            Some("24h".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_ticked_character_with_no_read_yet_says_not_updated() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let eve = FakeEve::new(vec![character(KESSA, "Kessa Dorn")], log);
+        let mut shared = page_shared(&env, eve, Arc::new(NoHttp));
+        set_characters(
+            &mut shared,
+            vec![character(KESSA, "Kessa Dorn")],
+            Vec::new(),
+        );
+        let mut harness = page_harness(shared);
+        harness.run_steps(3);
+        assert!(shown(&harness, "Not updated yet"));
+        assert!(shown(&harness, "No orders yet."));
+    }
+
+    #[test]
+    fn a_hub_names_only_the_station_it_sells_at_and_a_segment_works_nothing_out_again() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (mut shared, _eve) = data_orders(
+            &env,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(
+                KESSA,
+                vec![
+                    order(1, PAU, false, "400.00", (10, 10), NOW + 61 * DAY),
+                    order(2, MORPHITE, true, "300.00", (10, 10), NOW + 61 * DAY),
+                ],
+                NOW - 240,
+            )],
+            &log,
+        );
+        let hub_id = shared.store.add_hub("Amamake").expect("the hub adds");
+        let mut hub = shared.store.hub(hub_id).expect("the hub reads");
+        hub.from_station = JITA;
+        hub.to_station = 60_008_494;
+        shared.store.save_hub(&hub).expect("the hub saves");
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        assert!(shown(&harness, "Jita 4-4"));
+        assert!(!shown(&harness, "Amamake"));
+
+        let before = (
+            harness.state().page.builds,
+            harness.state().page.bill_builds,
+        );
+        click(&mut harness, "Buy 1");
+        settle(&mut harness);
+        assert!(shown(&harness, "Morphite"));
+        assert!(!shown(&harness, "Particle Accelerator Unit"));
+        let page = &harness.state().page;
+        assert_eq!((page.builds, page.bill_builds), before);
+    }
+
+    #[test]
+    fn an_order_of_ones_own_that_is_gone_since_the_read_is_no_rival() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let chars = vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")];
+        let kessa = order(1, PAU, false, "100.00", (10, 10), NOW + 61 * DAY);
+        let (mut shared, _eve) = data_orders(
+            &env,
+            chars,
+            vec![
+                data_with(KESSA, vec![kessa], NOW - 240),
+                data_with(TAMO, Vec::new(), NOW - 240),
+            ],
+            &log,
+        );
+        shared
+            .store
+            .record_placements(
+                TAMO,
+                &[Placement {
+                    order_id: 900,
+                    location_id: JITA,
+                    issued: NOW - DAY,
+                }],
+            )
+            .expect("the placement saves");
+        let book = |ids: &[u64]| -> Vec<BookOrder> {
+            ids.iter()
+                .map(|&id| book_order(id, PAU, JITA, JITA_SYSTEM, false, "99.00", 5))
+                .collect()
+        };
+        shared
+            .store
+            .save_order_book(FORGE, PAU, NOW - 3_600, &book(&[900]))
+            .expect("the book saves");
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        assert!(shown(&harness, "First"));
+        assert!(!shown(&harness, "Undercut"));
 
         harness
-            .get_all_by_label("100 / 200")
-            .next()
-            .expect("the Left cell of the PAU sell order")
-            .click();
-        harness.run();
-        assert_eq!(harness.state_mut().shared_mut().selection.item, Some(PAU));
+            .state_mut()
+            .shared
+            .store
+            .save_order_book(FORGE, PAU, NOW - 3_600, &book(&[900, 901]))
+            .expect("the book saves");
+        until(&mut harness, "a real rival at the same price", |h| {
+            shown(h, "Undercut")
+        });
     }
 
     #[test]
-    fn with_no_characters_the_page_says_so_and_offers_add_character() {
+    fn a_structure_name_typed_while_the_page_is_known_shows_at_once() {
+        const FORT: i64 = 1_035_466_617_946;
         let env = env();
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(&env, Vec::new(), requests);
-        loaded(&mut harness);
-        click(&mut harness, "Orders");
-
-        assert!(shown(&harness, "No characters yet."));
-        assert!(shown(
-            &harness,
-            "Orders are fetched from EVE for each character you add."
-        ));
-        assert_eq!(harness.query_all_by_label("Add character").count(), 1);
-        assert!(!shown(&harness, "Columns"));
-        assert!(!shown(&harness, "Sell"));
-
-        click(&mut harness, "Add character");
-        assert!(
-            shown(&harness, "jEve data"),
-            "Add character shows Characters"
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut placed = order(1, PAU, false, "100.00", (10, 10), NOW + 61 * DAY);
+        placed.location_id = FORT;
+        let (shared, _eve) = data_orders(
+            &env,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(KESSA, vec![placed], NOW - 240)],
+            &log,
         );
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        assert!(!shown(&harness, "Home Fort"));
+
+        let state = harness.state_mut();
+        state
+            .shared
+            .store
+            .set_structure_name(FORT, "Home Fort", NOW)
+            .expect("the name saves");
+        state
+            .shared
+            .session
+            .set_typed_names(BTreeMap::from([(FORT, "Home Fort".to_owned())]));
+        settle(&mut harness);
+        assert!(shown(&harness, "Home Fort"));
     }
 
     #[test]
-    fn characters_without_fetched_orders_say_to_refresh_a_character() {
+    fn an_update_goes_on_while_another_page_is_on_screen() {
         let env = env();
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(&env, vec![character(MAIN, "Main")], requests);
-        loaded(&mut harness);
-        click(&mut harness, "Orders");
-
-        assert!(shown(&harness, "No orders yet."));
-        assert!(shown(
-            &harness,
-            "Refresh a character on the Characters page to fetch them."
-        ));
-        assert_eq!(harness.query_all_by_label("Refresh a character").count(), 1);
-        assert!(!shown(&harness, "Columns"));
-        assert!(!shown(&harness, "Sell"));
-
-        click(&mut harness, "Refresh a character");
-        assert!(
-            shown(&harness, "jEve data"),
-            "Refresh a character shows Characters"
-        );
-    }
-
-    #[test]
-    fn fetched_orders_with_none_listed_say_there_is_nothing_to_show() {
-        let env = env();
-        let data = CharacterData {
-            character_id: MAIN,
-            assets: None,
-            orders: Some(Fetched {
-                data: Vec::new(),
-                fetched_at: NOW,
-                last_modified: None,
-                expires: None,
-            }),
-            jobs: None,
-            wallet: None,
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let http = RecordingHttp {
+            log: Arc::clone(&log),
+            ..RecordingHttp::default()
         };
-        saved::save_character(&esi_dir(&env), &data).expect("Main's empty orders saved");
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(&env, vec![character(MAIN, "Main")], requests);
-        loaded(&mut harness);
-        click(&mut harness, "Orders");
-
-        assert!(shown(&harness, "No market orders."));
-        assert!(shown(
-            &harness,
-            "You have none listed right now. Refresh after you place one in EVE."
-        ));
-        assert_eq!(harness.query_all_by_label("Add character").count(), 0);
-        assert_eq!(harness.query_all_by_label("Refresh a character").count(), 0);
-        assert!(!shown(&harness, "Columns"));
-        assert!(!shown(&harness, "Sell"));
-        assert!(!shown(&harness, "Buy"));
+        http.add_book(
+            FORGE,
+            PAU,
+            &[book_order(
+                900,
+                PAU,
+                JITA,
+                JITA_SYSTEM,
+                false,
+                "60,000.00",
+                5,
+            )],
+        );
+        let kessa = character(KESSA, "Kessa Dorn");
+        let eve = FakeEve::new(vec![kessa.clone()], Arc::clone(&log));
+        eve.skills
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(KESSA, 5);
+        let mut shared = page_shared(&env, eve, Arc::new(http.clone()));
+        let placed = order(1, PAU, false, "61,500.00", (100, 200), NOW + 61 * DAY);
+        set_characters(
+            &mut shared,
+            vec![kessa],
+            vec![data_with(KESSA, vec![placed], NOW - 240)],
+        );
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        harness.get_by_label("Update").click();
+        harness.step();
+        let state = harness.state_mut();
+        state.on_screen = false;
+        let id = state.shared.store.add_hub("Market").expect("a hub adds");
+        let mut hub = state.shared.store.hub(id).expect("the hub reads");
+        hub.to_station = JITA;
+        state.shared.store.save_hub(&hub).expect("the hub saves");
+        until(&mut harness, "the update to end off screen", |h| {
+            h.state().page.update_jobs == 1 && !h.state().page.reading()
+        });
+        assert_eq!(http.calls().len(), 1);
+        assert!(!shown(&harness, "Orders"));
+        harness.state_mut().on_screen = true;
+        settle(&mut harness);
+        assert!(shown(&harness, "Market"), "the hub made meanwhile");
+        assert!(shown(&harness, "60,000.00"));
     }
 
     #[test]
-    fn the_orders_page_matches_its_snapshot() {
+    fn two_failed_reads_each_keep_their_own_line() {
         let env = env();
-        saved::save_character(&esi_dir(&env), &main_data(NOW - 120)).expect("Main's orders saved");
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(&env, vec![character(MAIN, "Main")], requests);
-        loaded(&mut harness);
-        hold_forge(&mut harness);
-        click(&mut harness, "Orders");
-        snapshot(&mut harness, "orders-page");
-    }
-
-    #[test]
-    fn the_beaten_orders_page_matches_its_snapshot() {
-        let env = env();
-        saved::save_character(&esi_dir(&env), &main_data(NOW - 120)).expect("Main's orders saved");
-        let requests = Arc::new(Mutex::new(0));
-        let mut harness = start(&env, vec![character(MAIN, "Main")], requests);
-        loaded(&mut harness);
-        hold_forge(&mut harness);
-        click(&mut harness, "Orders");
-        snapshot(&mut harness, "orders-beaten");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let placed = order(1, PAU, false, "100.00", (10, 10), NOW + 61 * DAY);
+        let (shared, _eve) = data_orders(
+            &env,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(KESSA, vec![placed], NOW - 240)],
+            &log,
+        );
+        let db = Connection::open(env.data.join("user.sqlite")).expect("the database opens");
+        db.execute_batch(
+            "DROP TABLE wallet_journal; DROP TABLE order_book_orders; DROP TABLE order_books;",
+        )
+        .expect("the tables go");
+        drop(db);
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+        assert!(shown(&harness, "Wallet history failed to load."));
+        assert!(shown(&harness, "Order books failed to load."));
     }
 }

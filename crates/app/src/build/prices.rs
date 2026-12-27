@@ -27,9 +27,6 @@ pub const STALE_SECS: i64 = 21_600;
 /// Past this age a price, or an order's data, is called old in words, not only by colour.
 pub const OLD_SECS: i64 = 86_400;
 
-/// The hover text for a price older than a day.
-pub(crate) const OLD_HOVER: &str = "Over a day old. Refresh before you rely on it.";
-
 /// The HTTP client the market reads through: the real one, or a fake in tests.
 pub struct Feed(Box<dyn BytesHttp + Send>);
 

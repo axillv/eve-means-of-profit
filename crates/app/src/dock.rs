@@ -15,36 +15,12 @@ use crate::Shared;
 use crate::characters::CharactersPanel;
 use crate::jobs::JobsPanel;
 use crate::kit::{self, ButtonKind, SheetHeader, add_small_button};
-use crate::net_worth::NetWorthPanel;
-use crate::orders::OrdersPanel;
 use crate::table::{copy_request, has_table, resort_request, rows_moved};
 use crate::theme::Style;
-
-/// The Net worth panels the Panels menu lists.
-pub const NET_WORTH_PANELS: [NetWorthPanel; 3] = [
-    NetWorthPanel::NetWorth,
-    NetWorthPanel::ByCharacter,
-    NetWorthPanel::RightNow,
-];
 
 /// The Characters panels the Panels menu lists.
 pub const CHARACTERS_PANELS: [CharactersPanel; 2] =
     [CharactersPanel::Characters, CharactersPanel::JeveData];
-
-/// The Net worth page: Net worth on top at 60%, By character and Right now side by side below it.
-pub fn net_worth_layout() -> DockState<NetWorthPanel> {
-    let mut dock = DockState::new(vec![NetWorthPanel::NetWorth]);
-    let surface = dock.main_surface_mut();
-    let [_net_worth, lower] =
-        surface.split_below(NodeIndex::root(), 0.6, vec![NetWorthPanel::ByCharacter]);
-    surface.split_right(lower, 0.5, vec![NetWorthPanel::RightNow]);
-    dock
-}
-
-/// The Orders page: one panel.
-pub fn orders_layout() -> DockState<OrdersPanel> {
-    DockState::new(vec![OrdersPanel::Orders])
-}
 
 /// The Industry jobs page: one panel.
 pub fn jobs_layout() -> DockState<JobsPanel> {
@@ -459,12 +435,12 @@ mod tests {
         assert_eq!(open.len(), 3, "three tabs are left");
         assert!(!open.contains(&SamplePanel::BuyList), "Buy list is gone");
 
-        let mut orders = DockState::new(vec![OrdersPanel::Orders]);
+        let mut jobs = jobs_layout();
         assert!(
-            !toggle(&mut orders, OrdersPanel::Orders),
+            !toggle(&mut jobs, JobsPanel::IndustryJobs),
             "the last tab stays"
         );
-        assert_eq!(tabs(&orders), [OrdersPanel::Orders]);
+        assert_eq!(tabs(&jobs), [JobsPanel::IndustryJobs]);
     }
 
     #[test]
@@ -691,13 +667,6 @@ mod tests {
         let layout = sample_layout();
         assert_eq!(tabs(&layout).len(), SAMPLE_PANELS.len());
         each_page_lists_each_panel_once(&layout, &SAMPLE_PANELS, SamplePanel::title);
-    }
-
-    #[test]
-    fn the_net_worth_page_lists_each_panel_once() {
-        let layout = net_worth_layout();
-        assert_eq!(tabs(&layout).len(), NET_WORTH_PANELS.len());
-        each_page_lists_each_panel_once(&layout, &NET_WORTH_PANELS, NetWorthPanel::title);
     }
 
     #[test]

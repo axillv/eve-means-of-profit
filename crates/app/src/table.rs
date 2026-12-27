@@ -381,7 +381,7 @@ const SCROLL_MIN: f32 = 64.0;
 const SELECTED_BAR: f32 = 3.0;
 
 /// The header row's height, the same at every density.
-const HEADER_HEIGHT: f32 = 28.0;
+pub(crate) const HEADER_HEIGHT: f32 = 28.0;
 /// The width of the `+N columns` cell that says how many columns are hidden.
 const MORE_WIDTH: f32 = 90.0;
 

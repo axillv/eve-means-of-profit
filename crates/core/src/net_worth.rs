@@ -214,12 +214,13 @@ pub fn points(records: &[Record]) -> Points {
     }
 }
 
-/// One part of a character's value, the units of each type that had no price, and the parts whose
-/// amount is not known.
-struct Valued {
-    parts: BTreeMap<Part, Money>,
-    unpriced: BTreeMap<Part, BTreeMap<TypeId, u64>>,
-    unknown: BTreeSet<Part>,
+/// What one character is worth: every part's amount, the units of each type that had no price, and
+/// the parts whose amount is not known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberParts {
+    pub parts: BTreeMap<Part, Money>,
+    pub unpriced: BTreeMap<Part, BTreeMap<TypeId, u64>>,
+    pub unknown: BTreeSet<Part>,
 }
 
 /// The value of one point: every part for every character, and the sum over the shown parts.
@@ -324,11 +325,13 @@ pub fn value_with(
     })
 }
 
-fn value_member(
+/// Values one character's snapshot at `price` for `day`: all eight parts, the units of each type
+/// with no price, and the parts whose amount is not known. `None` from `price` means no price.
+pub fn value_member(
     snapshot: &Snapshot,
     price: &dyn Fn(TypeId, i64) -> Option<Money>,
     day: i64,
-) -> Result<Valued, NetWorthError> {
+) -> Result<MemberParts, NetWorthError> {
     let mut parts: BTreeMap<Part, Money> =
         Part::ALL.iter().map(|&part| (part, Money::ZERO)).collect();
     let mut unpriced = BTreeMap::new();
@@ -377,7 +380,7 @@ fn value_member(
         // Removed characters are left out of points, so there is nothing to value.
         Snapshot::Removed => {}
     }
-    Ok(Valued {
+    Ok(MemberParts {
         parts,
         unpriced,
         unknown,
@@ -907,6 +910,35 @@ mod tests {
         assert_eq!(value.total, isk("10,792,000.00"));
         assert_eq!(value.by_part[&Part::Assets], isk("9,792,000.00"));
         assert!(value.unpriced.is_empty());
+    }
+
+    #[test]
+    fn value_member_prices_assets_and_jobs_and_lists_unpriced_units() {
+        let snapshot = Snapshot::Seen(Holdings {
+            wallet: Some(isk("100.00")),
+            assets: Some(BTreeMap::from([(34, 1_000), (11399, 2)])),
+            sell_orders: Some(Money::ZERO),
+            buy_escrow: Some(Money::ZERO),
+            jobs_output: Some(BTreeMap::from([(34, 10), (11399, 3)])),
+        });
+        let price = |type_id: TypeId, day: i64| {
+            assert_eq!(day, 7);
+            (type_id == 34).then(|| isk("4.00"))
+        };
+        let valued = value_member(&snapshot, &price, 7).unwrap();
+        assert_eq!(valued.parts[&Part::Wallet], isk("100.00"));
+        assert_eq!(valued.parts[&Part::Assets], isk("4,000.00"));
+        assert_eq!(valued.parts[&Part::IndustryJobs], isk("40.00"));
+        assert_eq!(valued.parts[&Part::SellOrders], Money::ZERO);
+        assert_eq!(valued.parts[&Part::BuyEscrow], Money::ZERO);
+        assert_eq!(
+            valued.unpriced,
+            BTreeMap::from([
+                (Part::Assets, BTreeMap::from([(11399, 2)])),
+                (Part::IndustryJobs, BTreeMap::from([(11399, 3)])),
+            ])
+        );
+        assert!(valued.unknown.is_empty());
     }
 
     #[test]

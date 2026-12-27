@@ -68,8 +68,8 @@ use build::BuildPage;
 use claims::ClaimsState;
 use first_run::{Reply, Startup};
 use jobs::{JobsPage, JobsPanel};
-use net_worth::{NetWorthPage, NetWorthPanel};
-use orders::{OrdersPage, OrdersPanel};
+use net_worth::NetWorthPage;
+use orders::OrdersPage;
 use rail::Page;
 use selection::Selection;
 use session::{EveAccess, Loaded, Session};
@@ -268,43 +268,14 @@ impl Shared {
     }
 }
 
-/// Saves the open panels of `page` under `panels.<page>`; `None` is no change and saves nothing. A
-/// save that fails becomes an error notice.
-fn save_panels(cx: &mut Shared, page: &str, text: Option<String>) {
-    let Some(text) = text else {
-        return;
-    };
-    if let Err(error) = cx.store.set_setting(&format!("panels.{page}"), &text) {
-        cx.notices.push(Notice::error(format!(
-            "Could not save the settings: {error}"
-        )));
-    }
-}
-
 /// The page docks, each shaped by its saved panel list.
 struct Docks {
-    net_worth: DockState<NetWorthPanel>,
-    orders: DockState<OrdersPanel>,
     jobs: DockState<JobsPanel>,
 }
 
 /// Builds every page's dock from its default layout and the panel list saved for it.
 fn saved_docks(store: &Store) -> Result<Docks, mop_store::StoreError> {
     Ok(Docks {
-        net_worth: dock::with_saved(
-            store,
-            "net_worth",
-            dock::net_worth_layout(),
-            &dock::NET_WORTH_PANELS,
-            NetWorthPanel::title,
-        )?,
-        orders: dock::with_saved(
-            store,
-            "orders",
-            dock::orders_layout(),
-            &[OrdersPanel::Orders],
-            OrdersPanel::title,
-        )?,
         jobs: dock::with_saved(
             store,
             "jobs",
@@ -1219,11 +1190,9 @@ pub struct App {
     build_page: BuildPage,
     assets_page: AssetsPage,
     net_worth_page: NetWorthPage,
-    net_worth_dock: DockState<NetWorthPanel>,
     net_worth_seen: BTreeMap<u64, u64>,
     net_worth_started: bool,
     orders_page: OrdersPage,
-    orders_dock: DockState<OrdersPanel>,
     wallet_page: wallet::page::WalletPage,
     jobs_page: JobsPage,
     jobs_dock: DockState<JobsPanel>,
@@ -1391,11 +1360,9 @@ impl App {
             build_page: BuildPage::default(),
             assets_page: AssetsPage::default(),
             net_worth_page: NetWorthPage::default(),
-            net_worth_dock: docks.net_worth,
             net_worth_seen: BTreeMap::new(),
             net_worth_started: false,
-            orders_page: OrdersPage,
-            orders_dock: docks.orders,
+            orders_page: OrdersPage::default(),
             wallet_page: wallet::page::WalletPage::default(),
             jobs_page: JobsPage,
             jobs_dock: docks.jobs,
@@ -1768,26 +1735,11 @@ impl App {
                 assets::page::show(ui, &mut self.shared, &mut self.assets_page);
             }
             Page::NetWorth => {
-                let text = dock::show_page(
-                    ui,
-                    &style,
-                    "net_worth",
-                    &dock::NET_WORTH_PANELS,
-                    &mut self.net_worth_dock,
-                    NetWorthPanel::title,
-                    |ui, panel| {
-                        net_worth::show(&mut self.net_worth_page, panel, ui, &mut self.shared);
-                    },
-                );
-                save_panels(&mut self.shared, "net_worth", text);
+                net_worth::page::show(ui, &mut self.shared, &mut self.net_worth_page);
             }
-            Page::Orders => dock::show_locked(
-                ui,
-                &style,
-                &mut self.orders_dock,
-                OrdersPanel::title,
-                |ui, panel| orders::show(&mut self.orders_page, panel, ui, &mut self.shared),
-            ),
+            Page::Orders => {
+                orders::page::show(ui, &mut self.shared, &mut self.orders_page);
+            }
             Page::Wallet => {
                 wallet::page::show(ui, &mut self.shared, &mut self.wallet_page);
             }
@@ -1898,6 +1850,7 @@ impl App {
         characters::tick(&mut self.shared, &self.ctx);
         markets::history_import::tick(&mut self.shared, &self.ctx);
         markets::hub_update::tick(&mut self.shared, &self.ctx);
+        orders::page::tick(&mut self.shared, &self.ctx, &mut self.orders_page);
         // The keep-refreshing setting's own tick: one quiet refresh each time its gap runs out.
         self.refresh_when_due();
         self.refresh_industry_when_due();
@@ -3315,44 +3268,6 @@ mod tests {
             app.activity().as_deref(),
             Some("Updating game data: 1.0 MB"),
             "a game-data update shows first"
-        );
-    }
-
-    #[test]
-    fn a_tick_saves_the_open_panels_under_the_page_key() {
-        let dir = TempDir::new().expect("a temp folder");
-        let mut cx = shared(&dir);
-        save_panels(&mut cx, "build", Some("Plans,Buy list".to_owned()));
-        assert_eq!(
-            cx.store
-                .setting("panels.build")
-                .expect("the setting reads")
-                .as_deref(),
-            Some("Plans,Buy list")
-        );
-        save_panels(&mut cx, "build", None);
-        assert_eq!(
-            cx.store
-                .setting("panels.build")
-                .expect("the setting reads")
-                .as_deref(),
-            Some("Plans,Buy list"),
-            "no tick saves nothing"
-        );
-    }
-
-    #[test]
-    fn a_failed_panel_save_becomes_an_error_notice() {
-        let dir = TempDir::new().expect("a temp folder");
-        let mut cx = shared(&dir);
-        // A space is not allowed in a setting name, so the store refuses the key.
-        save_panels(&mut cx, "Build page", Some("Plans".to_owned()));
-        assert_eq!(cx.notices.len(), 1);
-        assert!(
-            cx.notices[0]
-                .text
-                .starts_with("Could not save the settings:"),
-            "the notice names the save failure"
         );
     }
 
