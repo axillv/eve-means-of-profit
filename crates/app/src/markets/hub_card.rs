@@ -171,12 +171,16 @@ fn grouped_plain(plain: &str, sep: Separators) -> String {
     let negative = whole.starts_with('-');
     let digits = whole.strip_prefix('-').unwrap_or(whole);
     let len = digits.len();
-    let mut out = String::with_capacity(plain.len() + len / 3 + 1);
+    let mut out = String::new();
     if negative {
         out.push('-');
     }
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (len - index).is_multiple_of(3) {
+        if index > 0
+            && len
+                .checked_sub(index)
+                .is_some_and(|left| left.is_multiple_of(3))
+        {
             out.push(sep.group());
         }
         out.push(digit);

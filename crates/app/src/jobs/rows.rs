@@ -326,12 +326,15 @@ pub(crate) fn status_word(status: JobStatus) -> &'static str {
 
 /// A length of time in its two largest units: `2d 11h`, `9h 05m`, `12m`, or `<1m`.
 pub(crate) fn duration(seconds: i64) -> String {
-    let minutes = seconds.max(0) / 60;
-    let (days, hours) = (minutes / 1_440, minutes % 1_440 / 60);
+    let minutes = seconds.max(0).div_euclid(60);
+    let (days, hours) = (
+        minutes.div_euclid(1_440),
+        minutes.rem_euclid(1_440).div_euclid(60),
+    );
     if days > 0 {
         format!("{days}d {hours}h")
     } else if hours > 0 {
-        format!("{hours}h {:02}m", minutes % 60)
+        format!("{hours}h {:02}m", minutes.rem_euclid(60))
     } else if minutes > 0 {
         format!("{minutes}m")
     } else {

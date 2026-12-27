@@ -123,11 +123,12 @@ impl Presets {
 
     /// Appends a preset, and gives its index so the caller can choose it.
     pub fn add(&mut self, name: &str, value: i64) -> usize {
+        let index = self.list.len();
         self.list.push(Preset {
             name: name.to_owned(),
             value,
         });
-        self.list.len() - 1
+        index
     }
 
     /// Removes the preset at `index`, and reports whether the list changed.
@@ -143,11 +144,13 @@ impl Presets {
         self.default = match self.default.cmp(&index) {
             std::cmp::Ordering::Less => self.default,
             std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => self.default - 1,
+            // Greater than `index`, so at least one and the count cannot go below zero.
+            std::cmp::Ordering::Greater => self.default.saturating_sub(1),
         };
         self.chosen = match self.chosen {
             Choice::Preset(chosen) if chosen == index => Choice::Preset(self.default),
-            Choice::Preset(chosen) if chosen > index => Choice::Preset(chosen - 1),
+            // Greater than `index`, so at least one and the count cannot go below zero.
+            Choice::Preset(chosen) if chosen > index => Choice::Preset(chosen.saturating_sub(1)),
             Choice::Preset(chosen) => Choice::Preset(chosen),
             Choice::Other(value) => Choice::Other(value),
         };
@@ -493,12 +496,17 @@ fn parse_value(typed: &str, group: char) -> Option<i64> {
 fn grouped(value: i64, group: char) -> String {
     let digits = value.unsigned_abs().to_string();
     let len = digits.len();
-    let mut out = String::with_capacity(len + len / 3 + 1);
+    // The longest i64 has 19 digits, six commas and a sign.
+    let mut out = String::with_capacity(26);
     if value < 0 {
         out.push('-');
     }
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (len - index).is_multiple_of(3) {
+        if index > 0
+            && len
+                .checked_sub(index)
+                .is_some_and(|left| left.is_multiple_of(3))
+        {
             out.push(group);
         }
         out.push(digit);

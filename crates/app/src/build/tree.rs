@@ -138,7 +138,8 @@ fn walk<'a>(
         if products.contains(child) {
             continue;
         }
-        walk(*child, depth + 1, tree, products, drawn, out);
+        // Each level is a distinct product, far fewer than u32::MAX.
+        walk(*child, depth.saturating_add(1), tree, products, drawn, out);
     }
 }
 

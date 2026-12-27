@@ -148,7 +148,7 @@ impl Prices {
             Err(_) => {
                 // Held back as a failed download is, so the timer does not ask again on every frame.
                 let mut held = (*self.held()).clone();
-                held.next_refresh_at = Some(now + MIN_GAP_SECS);
+                held.next_refresh_at = now.checked_add(MIN_GAP_SECS);
                 *lock(&self.held) = Arc::new(held);
                 Err(Failure::Crashed)
             }
@@ -367,11 +367,11 @@ pub(crate) fn age_text(seconds: i64) -> String {
     if seconds < 60 {
         format!("{seconds}s")
     } else if seconds < 3_600 {
-        format!("{}m", seconds / 60)
+        format!("{}m", seconds.div_euclid(60))
     } else if seconds < 86_400 {
-        format!("{}h", seconds / 3_600)
+        format!("{}h", seconds.div_euclid(3_600))
     } else {
-        format!("{}d", seconds / 86_400)
+        format!("{}d", seconds.div_euclid(86_400))
     }
 }
 

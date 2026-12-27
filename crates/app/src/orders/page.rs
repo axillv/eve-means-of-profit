@@ -1163,11 +1163,11 @@ fn age_text(cx: &Shared, page: &OrdersPage, now: i64) -> (String, bool) {
     let ago = if age < 60 {
         "just now".to_owned()
     } else if age < 3_600 {
-        format!("{} min ago", age / 60)
+        format!("{} min ago", age.div_euclid(60))
     } else if age < ONE_DAY {
-        format!("{} h ago", age / 3_600)
+        format!("{} h ago", age.div_euclid(3_600))
     } else {
-        let days = age / ONE_DAY;
+        let days = age.div_euclid(ONE_DAY);
         if days == 1 {
             "1 day ago".to_owned()
         } else {
@@ -1272,7 +1272,11 @@ fn share_text(tenths: i64) -> String {
     let value = i128::from(tenths);
     let sign = if value < 0 { "−" } else { "" };
     let magnitude = value.unsigned_abs();
-    format!("{sign}{}.{}%", magnitude / 10, magnitude % 10)
+    format!(
+        "{sign}{}.{}%",
+        magnitude.div_euclid(10),
+        magnitude.rem_euclid(10)
+    )
 }
 
 #[expect(
@@ -1366,7 +1370,7 @@ fn draw_setup(
         let hover = bill
             .map(|bill| move |ui: &mut Ui| view::fee_receipt(ui, &style, bill, period, now, sep));
         let hover_ref: Option<&dyn Fn(&mut Ui)> =
-            hover.as_ref().map(|hover| hover as &dyn Fn(&mut Ui));
+            hover.as_ref().map(|hover| -> &dyn Fn(&mut Ui) { hover });
         setup_card_with_hover(
             ui,
             &style,

@@ -170,8 +170,15 @@ pub fn format_bytes(bytes: u64) -> String {
         .find(|(unit, _)| bytes >= *unit)
         .copied()
         .unwrap_or(UNITS[0]);
-    let tenths = u128::from(bytes) * 10 / u128::from(unit);
-    format!("{}.{} {label}", tenths / 10, tenths % 10)
+    // Ten times any u64 fits u128.
+    let tenths = u128::from(bytes)
+        .saturating_mul(10)
+        .div_euclid(u128::from(unit));
+    format!(
+        "{}.{} {label}",
+        tenths.div_euclid(10),
+        tenths.rem_euclid(10)
+    )
 }
 
 /// Draws the Price history card, the selected market's card and the Limits card.
@@ -759,10 +766,10 @@ fn set_limit_fields(panel: &mut Panel, limit: Option<u64>, sep: Separators) {
         Some(bytes) => {
             let unit = [Unit::Gb, Unit::Mb, Unit::Kb]
                 .into_iter()
-                .find(|unit| bytes % unit.bytes() == 0)
+                .find(|unit| bytes.checked_rem(unit.bytes()) == Some(0))
                 .unwrap_or(Unit::Kb);
             panel.unit = unit;
-            panel.limit = fmt::field(&(bytes / unit.bytes()).to_string(), sep);
+            panel.limit = fmt::field(&bytes.div_euclid(unit.bytes()).to_string(), sep);
         }
         None => {
             panel.unit = Unit::Mb;
@@ -873,12 +880,28 @@ fn date_text(day: i64) -> Option<String> {
     let z = day.checked_add(719_468)?;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
+    let yoe = doe
+        .checked_sub(doe.checked_div(1460)?)?
+        .checked_add(doe.checked_div(36_524)?)?
+        .checked_sub(doe.checked_div(146_096)?)?
+        .checked_div(365)?;
+    let offset = yoe
+        .checked_mul(365)?
+        .checked_add(yoe.checked_div(4)?)?
+        .checked_sub(yoe.checked_div(100)?)?;
+    let doy = doe.checked_sub(offset)?;
+    let mp = doy.checked_mul(5)?.checked_add(2)?.checked_div(153)?;
+    let d = doy
+        .checked_sub(mp.checked_mul(153)?.checked_add(2)?.checked_div(5)?)?
+        .checked_add(1)?;
+    let m = if mp < 10 {
+        mp.checked_add(3)?
+    } else {
+        mp.checked_sub(9)?
+    };
+    let y = yoe
+        .checked_add(era.checked_mul(400)?)?
+        .checked_add(i64::from(m <= 2))?;
     Some(format!("{y:04}-{m:02}-{d:02}"))
 }
 

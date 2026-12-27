@@ -54,7 +54,8 @@ pub fn show(
             reset = true;
         }
         ui.menu_button("Panels", |ui| {
-            let shown_count = cards.len() - hidden.len();
+            // `hidden` holds only titles of cards, so it cannot name more than `cards.len()`.
+            let shown_count = cards.len().saturating_sub(hidden.len());
             for (index, card) in cards.iter().enumerate() {
                 let mut shown = !is_hidden(&hidden, card.title);
                 if ui.checkbox(&mut shown, card.title).changed() {

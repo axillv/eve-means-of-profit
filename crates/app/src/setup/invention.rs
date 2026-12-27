@@ -414,7 +414,7 @@ fn display_name(skill: &InventionSkill) -> &str {
 fn rule_label(rule: AttemptRule) -> String {
     match rule {
         AttemptRule::Expected => "Average".to_owned(),
-        AttemptRule::Confidence(rate) => format!("{}%", rate.ppm() / 10_000),
+        AttemptRule::Confidence(rate) => format!("{}%", rate.ppm().div_euclid(10_000)),
     }
 }
 

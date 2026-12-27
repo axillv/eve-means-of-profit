@@ -391,8 +391,12 @@ pub(crate) fn diff_text(manual: Option<Manual>, live: Option<Money>) -> String {
     if live.ten_thousandths() <= 0 {
         return String::new();
     }
-    let change =
-        (i128::from(manual.per_unit.ten_thousandths()) - i128::from(live.ten_thousandths())) * 100;
+    let Some(change) = i128::from(manual.per_unit.ten_thousandths())
+        .checked_sub(i128::from(live.ten_thousandths()))
+        .and_then(|change| change.checked_mul(100))
+    else {
+        return String::new();
+    };
     let percent = change.div_euclid(i128::from(live.ten_thousandths()));
     let sign = if percent < 0 { '-' } else { '+' };
     let size = match i64::try_from(percent.abs()) {

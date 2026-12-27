@@ -704,9 +704,15 @@ fn parse_plex(text: &str) -> Result<u64, String> {
 /// The count grouped with the player's separators.
 pub fn plex_text(count: u64, sep: Separators) -> String {
     let digits = count.to_string();
-    let mut text = String::with_capacity(digits.len() + digits.len() / 3);
+    // The longest u64 has 20 digits and 6 separators.
+    let mut text = String::with_capacity(26);
     for (at, digit) in digits.chars().enumerate() {
-        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+        if at > 0
+            && digits
+                .len()
+                .checked_sub(at)
+                .is_some_and(|left| left.is_multiple_of(3))
+        {
             text.push(sep.group());
         }
         text.push(digit);
@@ -738,13 +744,15 @@ fn digits(bytes: &[u8]) -> Option<i64> {
         if !byte.is_ascii_digit() {
             return None;
         }
-        value = value.checked_mul(10)?.checked_add(i64::from(byte - b'0'))?;
+        let digit = byte.checked_sub(b'0')?;
+        value = value.checked_mul(10)?.checked_add(i64::from(digit))?;
     }
     Some(value)
 }
 
 fn days_in_month(year: i64, month: i64) -> i64 {
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let leap = year.checked_rem(4) == Some(0)
+        && (year.checked_rem(100) != Some(0) || year.checked_rem(400) == Some(0));
     match month {
         2 if leap => 29,
         2 => 28,
@@ -762,12 +770,17 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
     };
     let era = year.div_euclid(400);
     let year_of_era = year.checked_sub(era.checked_mul(400)?)?;
-    let shifted_month = (month + 9) % 12;
-    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let shifted_month = month.checked_add(9)?.checked_rem(12)?;
+    let day_of_year = shifted_month
+        .checked_mul(153)?
+        .checked_add(2)?
+        .checked_div(5)?
+        .checked_add(day)?
+        .checked_sub(1)?;
     let day_of_era = year_of_era
         .checked_mul(365)?
-        .checked_add(year_of_era / 4)?
-        .checked_sub(year_of_era / 100)?
+        .checked_add(year_of_era.checked_div(4)?)?
+        .checked_sub(year_of_era.checked_div(100)?)?
         .checked_add(day_of_year)?;
     era.checked_mul(146_097)?
         .checked_add(day_of_era)?
@@ -776,17 +789,38 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
 
 /// The day number as `YYYY-MM-DD`, counted from 1970-01-01.
 pub fn date_text(day: i64) -> String {
+    date_text_checked(day).unwrap_or_else(|| MISSING.to_owned())
+}
+
+/// The day number as `YYYY-MM-DD`, or `None` when a sum overflows.
+fn date_text_checked(day: i64) -> Option<String> {
     // Civil date from a day count, after Howard Hinnant's algorithm.
     let z = day.saturating_add(719_468);
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}")
+    let yoe = doe
+        .checked_sub(doe.checked_div(1460)?)?
+        .checked_add(doe.checked_div(36_524)?)?
+        .checked_sub(doe.checked_div(146_096)?)?
+        .checked_div(365)?;
+    let offset = yoe
+        .checked_mul(365)?
+        .checked_add(yoe.checked_div(4)?)?
+        .checked_sub(yoe.checked_div(100)?)?;
+    let doy = doe.checked_sub(offset)?;
+    let mp = doy.checked_mul(5)?.checked_add(2)?.checked_div(153)?;
+    let d = doy
+        .checked_sub(mp.checked_mul(153)?.checked_add(2)?.checked_div(5)?)?
+        .checked_add(1)?;
+    let m = if mp < 10 {
+        mp.checked_add(3)?
+    } else {
+        mp.checked_sub(9)?
+    };
+    let y = yoe
+        .checked_add(era.checked_mul(400)?)?
+        .checked_add(i64::from(m <= 2))?;
+    Some(format!("{y:04}-{m:02}-{d:02}"))
 }
 
 /// The account holding the character, when the accounts are read and one of them holds it.

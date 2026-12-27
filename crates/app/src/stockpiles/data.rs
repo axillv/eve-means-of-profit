@@ -880,7 +880,10 @@ fn material_stock(
         if taken == 0 {
             continue;
         }
-        let remaining = left - taken;
+        let Some(remaining) = left.checked_sub(taken) else {
+            errors.push("Could not read the material stock.".to_owned());
+            return None;
+        };
         if remaining == 0 {
             stock.remove(&row.type_id);
         } else {

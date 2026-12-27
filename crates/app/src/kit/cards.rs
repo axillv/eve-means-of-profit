@@ -478,7 +478,8 @@ impl FormRows<'_> {
                 Stroke::new(1.0, self.style.row),
             );
         }
-        self.drawn += 1;
+        // Counts rows of one form in memory, far from the top of usize.
+        self.drawn = self.drawn.saturating_add(1);
         form_row_in(
             self.ui,
             self.style,

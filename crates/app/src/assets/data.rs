@@ -269,7 +269,9 @@ pub(super) fn read(cx: &mut Shared, ctx: &egui::Context) -> Result<Facts, String
 fn disambiguate_shorts(labels: &mut [(String, String)]) {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for (short, _) in labels.iter() {
-        *counts.entry(short.clone()).or_insert(0) += 1;
+        let count = counts.entry(short.clone()).or_insert(0);
+        // Counts the labels of one list in memory, far from the top of usize.
+        *count = count.saturating_add(1);
     }
     for (short, full) in labels.iter_mut() {
         if counts.get(short.as_str()).copied().unwrap_or(0) > 1 {

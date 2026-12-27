@@ -113,13 +113,14 @@ pub fn counts(lines: &[Line]) -> Counts {
         ..Counts::default()
     };
     for line in lines {
+        // Counts lines in memory, far from the top of its type.
         if line.sell {
-            counts.sell += 1;
+            counts.sell = counts.sell.saturating_add(1);
         } else {
-            counts.buy += 1;
+            counts.buy = counts.buy.saturating_add(1);
         }
         if line.compared.standing.is_behind() {
-            counts.behind += 1;
+            counts.behind = counts.behind.saturating_add(1);
         }
     }
     counts
@@ -144,7 +145,7 @@ pub fn sums(lines: &[&Line]) -> Sums {
     let mut sell: Option<i128> = Some(0);
     let mut escrow: Option<i128> = Some(0);
     let mut known_escrow = false;
-    let mut escrow_missing = 0;
+    let mut escrow_missing = 0_usize;
     for line in lines {
         if line.sell {
             if let Some(total) = sell {
@@ -160,7 +161,10 @@ pub fn sums(lines: &[&Line]) -> Sums {
                         escrow = total.checked_add(i128::from(amount.ten_thousandths()));
                     }
                 }
-                None => escrow_missing += 1,
+                None => {
+                    // Counts lines in memory, far from the top of its type.
+                    escrow_missing = escrow_missing.saturating_add(1);
+                }
             }
         }
     }
@@ -329,15 +333,16 @@ fn cell_for(id: &str, line: &Line, now: i64, sep: Separators) -> Cell {
 }
 
 fn expires_cell(line: &Line, now: i64) -> Cell {
-    let remaining = i128::from(line.expires) - i128::from(now);
+    // The difference of two i64 times always fits i128.
+    let remaining = i128::from(line.expires).saturating_sub(i128::from(now));
     let text = if remaining <= 0 {
         "Expired".to_owned()
     } else if remaining >= i128::from(DAY) {
-        format!("{}d", remaining / i128::from(DAY))
+        format!("{}d", remaining.div_euclid(i128::from(DAY)))
     } else if remaining >= i128::from(HOUR) {
-        format!("{}h", remaining / i128::from(HOUR))
+        format!("{}h", remaining.div_euclid(i128::from(HOUR)))
     } else {
-        format!("{}m", remaining / i128::from(MINUTE))
+        format!("{}m", remaining.div_euclid(i128::from(MINUTE)))
     };
     cell(text, SortKey::Int(remaining))
 }
@@ -345,9 +350,14 @@ fn expires_cell(line: &Line, now: i64) -> Cell {
 fn grouped_units(value: u64, sep: Separators) -> String {
     let digits = value.to_string();
     let len = digits.len();
-    let mut out = String::with_capacity(len + len / 3);
+    // The longest u64 has 20 digits and 6 group separators.
+    let mut out = String::with_capacity(26);
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (len - index).is_multiple_of(3) {
+        if index > 0
+            && len
+                .checked_sub(index)
+                .is_some_and(|left| left.is_multiple_of(3))
+        {
             out.push(sep.group());
         }
         out.push(digit);
@@ -576,7 +586,7 @@ fn position_text(position: Option<u64>) -> String {
 }
 
 fn ordinal(number: u64) -> String {
-    let suffix = match (number % 100, number % 10) {
+    let suffix = match (number.rem_euclid(100), number.rem_euclid(10)) {
         (11..=13, _) => "th",
         (_, 1) => "st",
         (_, 2) => "nd",

@@ -663,9 +663,13 @@ pub fn per_day_text(sold: Sold, sep: Separators) -> String {
     };
     let digits = whole.to_string();
     let len = digits.len();
-    let mut out = String::with_capacity(len + len / 3);
+    let mut out = String::new();
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (len - index).is_multiple_of(3) {
+        if index > 0
+            && len
+                .checked_sub(index)
+                .is_some_and(|left| left.is_multiple_of(3))
+        {
             out.push(sep.group());
         }
         out.push(digit);

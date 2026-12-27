@@ -322,7 +322,8 @@ fn free_name(taken: &[String], stockpile: &str) -> String {
         if !taken.iter().any(|name| name == &candidate) {
             return candidate;
         }
-        number += 1;
+        // Names are strings in memory, so the list cannot hold 4 billion candidates.
+        number = number.saturating_add(1);
     }
 }
 

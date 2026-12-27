@@ -604,8 +604,8 @@ fn rig_rows(
                 .flat_map(|rigs| rigs.iter().map(|rig| (Some(rig.type_id), rig.name.clone()))),
         )
         .collect();
-    for slot in 0..RIG_SLOTS {
-        let label = format!("Rig {}", slot + 1);
+    for (slot, number) in (0..RIG_SLOTS).zip(1..=RIG_SLOTS) {
+        let label = format!("Rig {number}");
         let current = form.rigs.get(slot).copied().flatten();
         let mut picked = None;
         rows.narrow(&label, |ui| {
@@ -852,7 +852,13 @@ impl Validation {
                     let prefix = Facility {
                         structure: facility.structure,
                         security: facility.security,
-                        rigs: facility.rigs.iter().take(slot + 1).copied().collect(),
+                        // The slot is below RIG_SLOTS, far from the top of usize.
+                        rigs: facility
+                            .rigs
+                            .iter()
+                            .take(slot.saturating_add(1))
+                            .copied()
+                            .collect(),
                     };
                     if let Err(prefix_error) = sde.check_facility(&prefix, activity)
                         && let Some(prefix_rig) = rig_of(&prefix_error)

@@ -326,7 +326,8 @@ fn free_name(wanted: &str, taken: &BTreeSet<String>) -> String {
     let mut number = 2_u32;
     while taken.contains(&name) {
         name = format!("{wanted} {number}");
-        number += 1;
+        // A saved plan takes far more than one byte, so the set cannot hold 4 billion names.
+        number = number.saturating_add(1);
     }
     name
 }
