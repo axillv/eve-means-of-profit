@@ -262,6 +262,16 @@ fn a_hidden_window_still_puts_the_new_game_data_in_place() {
         thread::sleep(Duration::from_millis(5));
     }
     assert!(!folders.data.join("sde.sqlite.new").exists());
+
+    harness.run_steps(2);
+    assert!(shown(&harness, "Game data updated to build 3607800."));
+    assert!(
+        harness
+            .query_all_by_label_contains("Updating game data:")
+            .next()
+            .is_none(),
+        "the progress is gone when the window shows again"
+    );
 }
 
 #[test]
