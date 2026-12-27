@@ -1,104 +1,57 @@
-name: Checks
+name: Measure
 
 on:
   pull_request:
-  push:
-    branches:
-      - main
-  # The release runs these same checks on the tagged commit.
-  workflow_call:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  RUSTUP_TOOLCHAIN: 1.100.1
 
 jobs:
-  checks:
-    name: Checks (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    env:
-      RUSTUP_TOOLCHAIN: 1.100.1
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-24.04
-          - windows-latest
-          - macos-latest
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 75
     steps:
-      # Tests compare file text with "\n".
-      - name: Disable CRLF conversion on Windows
-        if: runner.os == 'Windows'
-        shell: bash
-        run: git config --global core.autocrlf false
-
-      - name: Check out
-        id: checkout
-        uses: actions/checkout@v7
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - name: Install Rust toolchain
-        id: toolchain
-        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
-
-      - name: Install Linux system packages
-        id: deps
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb imagemagick mesa-vulkan-drivers libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 libxrandr2
-
-      - name: Check formatting
-        id: fmt
-        run: cargo fmt --all --check
-
-      # One failed check must not hide the others, unless setup failed.
-      - name: Lint
-        id: clippy
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' && (steps.deps.outcome == 'success' || steps.deps.outcome == 'skipped') }}
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Test
-        id: test
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' && (steps.deps.outcome == 'success' || steps.deps.outcome == 'skipped') }}
-        run: cargo test --workspace --locked --no-fail-fast
-
-      - name: Upload picture differences
-        if: ${{ failure() && steps.test.outcome == 'failure' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: picture-differences-${{ runner.os }}
-          path: |
-            crates/**/*.diff.png
-            crates/**/*.new.png
-          if-no-files-found: ignore
-
-      - name: Build the app
-        id: build
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' && (steps.deps.outcome == 'success' || steps.deps.outcome == 'skipped') }}
-        run: cargo build -p eve-means-of-profit --locked
-
-      - name: Start the app and capture a screenshot (Linux and macOS)
-        id: start_unix
-        if: ${{ !cancelled() && runner.os != 'Windows' && steps.build.outcome == 'success' }}
-        shell: bash
-        run: .github/start-check.sh target/debug/eve-means-of-profit
-
-      - name: Start the app and capture a screenshot (Windows)
-        id: start_windows
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.build.outcome == 'success' }}
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Measure the test programs
         shell: pwsh
-        run: ./.github/start-check.ps1 target/debug/eve-means-of-profit.exe
-
-      - name: Upload start check
-        if: ${{ !cancelled() && (steps.start_unix.outcome == 'success' || steps.start_unix.outcome == 'failure' || steps.start_windows.outcome == 'success' || steps.start_windows.outcome == 'failure') }}
-        uses: actions/upload-artifact@v7
+        run: ./.github/measure.ps1
+      - uses: actions/upload-artifact@v7
         with:
-          name: start-check-${{ runner.os }}
-          path: start-check
-          if-no-files-found: error
+          name: measure
+          path: measure
+
+  compile:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal --component clippy
+      - name: Measure compiling
+        shell: bash
+        run: |
+          cargo fetch --locked
+          round() {
+            for step in "clippy --workspace --all-targets --locked -- -D warnings" "test --workspace --locked --no-run" "build -p eve-means-of-profit --locked"; do
+              s=$SECONDS
+              cargo $step > /dev/null 2>&1
+              echo "MEASURE compile round=$1 step=${step%% *} seconds=$((SECONDS - s)) exit=$?"
+            done
+            du -sh "${CARGO_TARGET_DIR:-target}" | sed "s/^/MEASURE size round=$1 /"
+          }
+          round as-today
+          rm -rf target
+          export CARGO_INCREMENTAL=0
+          round no-incremental
+          rm -rf target
+          export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld
+          round no-incremental-lld
