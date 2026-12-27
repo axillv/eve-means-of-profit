@@ -23,8 +23,8 @@ use super::{ValuedPoint, value_point};
 pub struct HiddenPoint {
     /// Unix seconds of the point.
     pub at: i64,
-    /// Its values; `None` when they are too large to add up.
-    pub valued: Option<ValuedPoint>,
+    /// Its values, or why they could not be worked out.
+    pub valued: Result<ValuedPoint, NetWorthError>,
 }
 
 /// A character whose data is at least this old at a point is left out of it when asked.
@@ -185,10 +185,7 @@ pub fn load_hidden(store: &mut Store, sde: Option<&Sde>) -> Result<Vec<HiddenPoi
         );
         let plex = inputs.plex.get(&at).unwrap_or(&empty_plex);
         // A sum too large to show must not keep the player from putting the point back.
-        let valued = match value_point(&point, &pricer, plex, &shown, true) {
-            Ok(valued) => Some(valued),
-            Err(NetWorthError::Overflow) => None,
-        };
+        let valued = value_point(&point, &pricer, plex, &shown, true);
         out.push(HiddenPoint { at, valued });
     }
     Ok(out)
@@ -498,7 +495,7 @@ mod tests {
             load_hidden(&mut store, None).expect("one"),
             vec![HiddenPoint {
                 at: EARLY - DAY,
-                valued: before.points.first().cloned(),
+                valued: Ok(before.points.first().expect("the first day").clone()),
             }]
         );
         store.show_point(EARLY - DAY).expect("show");
@@ -507,7 +504,7 @@ mod tests {
             load_hidden(&mut store, None).expect("one"),
             vec![HiddenPoint {
                 at: LATE,
-                valued: before.points.get(1).cloned(),
+                valued: Ok(before.points.get(1).expect("the second day").clone()),
             }]
         );
     }
@@ -530,7 +527,7 @@ mod tests {
             load_hidden(&mut store, None).expect("one"),
             vec![HiddenPoint {
                 at: LATE,
-                valued: None,
+                valued: Err(NetWorthError::Overflow),
             }]
         );
     }

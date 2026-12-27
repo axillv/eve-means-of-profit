@@ -271,10 +271,11 @@ pub fn hidden_rows(hidden: &[HiddenPoint], input: &Input<'_>) -> Vec<HiddenRow> 
             imported: point
                 .valued
                 .as_ref()
-                .is_some_and(|valued| all_imported(valued, input)),
+                .is_ok_and(|valued| all_imported(valued, input)),
             total: point
                 .valued
                 .as_ref()
+                .ok()
                 .and_then(|valued| shown_total(valued, input, &bands)),
         })
         .collect()
@@ -1178,7 +1179,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use mop_core::money::Money;
-    use mop_core::net_worth::{CharacterKey, Part, PointValue};
+    use mop_core::net_worth::{CharacterKey, NetWorthError, Part, PointValue};
     use mop_store::net_worth::Account;
 
     use super::{
@@ -2825,7 +2826,7 @@ mod tests {
         let hidden = [
             HiddenPoint {
                 at: BASE,
-                valued: Some(point(
+                valued: Ok(point(
                     BASE,
                     three_characters(BASE),
                     &[(1, 100), (2, 10)],
@@ -2835,7 +2836,7 @@ mod tests {
             },
             HiddenPoint {
                 at: BASE - DAY,
-                valued: Some(point(
+                valued: Ok(point(
                     BASE - DAY,
                     vec![(
                         tamo(),
@@ -2848,7 +2849,7 @@ mod tests {
             },
             HiddenPoint {
                 at: BASE - 2 * DAY,
-                valued: None,
+                valued: Err(NetWorthError::Overflow),
             },
         ];
         let accounts = accounts();
