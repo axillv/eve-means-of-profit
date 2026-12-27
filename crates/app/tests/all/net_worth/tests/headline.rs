@@ -167,6 +167,7 @@ fn an_unpriced_type_is_named_with_its_units_on_hover() {
                 sell_orders: None,
                 buy_escrow: None,
                 jobs_output: Some(BTreeMap::new()),
+                contracts: Some(ContractHoldings::default()),
             }),
         ))
         .expect("the record is written");

@@ -3,10 +3,11 @@ use super::*;
 use eve_means_of_profit::rail;
 
 /// The pages on the rail, top to bottom, with Characters and Settings at the bottom.
-fn rail_pages() -> [Page; 9] {
+fn rail_pages() -> [Page; 10] {
     [
         Page::Markets,
         Page::Orders,
+        Page::Contracts,
         Page::Wallet,
         Page::Stockpiles,
         Page::Assets,
@@ -24,7 +25,7 @@ const HIDDEN: [Page; 3] = [Page::Today, Page::WhatToBuild, Page::Build];
 fn page_panels(page: Page) -> &'static [&'static str] {
     match page {
         Page::Today => &["Today"],
-        Page::Markets | Page::Stockpiles | Page::Wallet => &[],
+        Page::Markets | Page::Stockpiles | Page::Contracts | Page::Wallet => &[],
         Page::WhatToBuild => &["What could I build?"],
         Page::Build => &["Plans", "Plan", "Steps", "Buy list"],
         Page::Jobs => &["Industry jobs"],

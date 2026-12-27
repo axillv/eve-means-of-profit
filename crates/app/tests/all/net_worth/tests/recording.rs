@@ -101,6 +101,116 @@ fn a_job_of_another_activity_than_its_recipe_adds_nothing_and_is_an_error() {
     )));
 }
 
+/// Main's assets were listed at 990,000: 160 PAU and a blueprint.
+#[test]
+fn contracts_are_recorded_and_nothing_is_counted_twice() {
+    use mop_core::contracts::{
+        Availability, Contract, ContractItem, ContractItems, ContractKind, ContractStatus,
+    };
+    const OTHER: i64 = 2_112_999_999;
+    let main = i64::try_from(MAIN).expect("an id that fits");
+    let contract = |id: i64, issued: i64, goods: &[(u32, u64)]| Contract {
+        contract_id: id,
+        kind: ContractKind::ItemExchange,
+        status: ContractStatus::Outstanding,
+        availability: Availability::Public,
+        issuer_id: main,
+        issuer_corporation_id: 98_000_001,
+        assignee_id: 0,
+        acceptor_id: 0,
+        for_corporation: false,
+        title: None,
+        price: None,
+        reward: None,
+        collateral: None,
+        buyout: None,
+        volume: None,
+        days_to_complete: None,
+        start_location_id: None,
+        end_location_id: None,
+        issued,
+        expires: NOW + 90_000,
+        accepted: None,
+        completed: None,
+        items: ContractItems::Read(
+            (1..)
+                .zip(goods)
+                .map(|(record_id, (type_id, quantity))| ContractItem {
+                    record_id,
+                    type_id: *type_id,
+                    quantity: *quantity,
+                    raw_quantity: None,
+                    singleton: false,
+                    included: true,
+                })
+                .collect(),
+        ),
+        bids: Vec::new(),
+        bids_final: false,
+    };
+    let price = Some(Money::from_ten_thousandths(6_000_000_000));
+    let ended = |contract: Contract| Contract {
+        status: ContractStatus::Finished,
+        completed: Some(995_000),
+        price,
+        ..contract
+    };
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    let mut data = main_data();
+    data.contracts = Some(fetched(vec![
+        // For sale since before the asset list: the asking price counts.
+        Contract {
+            price,
+            ..contract(1, 980_000, &[(PAU, 10)])
+        },
+        // For sale since after it: the list still holds the goods.
+        Contract {
+            price,
+            ..contract(2, 991_000, &[(PAU, 20)])
+        },
+        // Put up and sold since: the ISK is in the wallet, so the goods leave the assets.
+        Contract {
+            acceptor_id: OTHER,
+            ..ended(contract(3, 992_000, &[(PAU, 30)]))
+        },
+        // Bought since: the goods join the assets, a blueprint at no value.
+        Contract {
+            issuer_id: OTHER,
+            acceptor_id: main,
+            ..ended(contract(4, 980_000, &[(TRITANIUM, 7), (BLUEPRINT, 1)]))
+        },
+        // A gift: its goods count at their own price, the blueprint not at all.
+        contract(5, 980_000, &[(TRITANIUM, 5), (BLUEPRINT, 1)]),
+        Contract {
+            kind: ContractKind::Courier,
+            collateral: Some(Money::from_ten_thousandths(2_100_000_000)),
+            items: ContractItems::NotGiven,
+            ..contract(6, 980_000, &[])
+        },
+    ]));
+    harness.state_mut().shared_mut().session.replace(data);
+    harness.run();
+    let records = store_of(&dir.path().join("data"))
+        .records(0, NOW)
+        .expect("records read");
+    let Snapshot::Seen(holdings) = &records[0].snapshot else {
+        panic!("expected a seen record");
+    };
+    assert_eq!(
+        holdings.assets,
+        Some(BTreeMap::from([(PAU, 130), (TRITANIUM, 7)]))
+    );
+    assert_eq!(
+        holdings.contracts,
+        Some(ContractHoldings {
+            isk: Money::from_ten_thousandths(6_000_000_000),
+            items: BTreeMap::from([(TRITANIUM, 5)]),
+            collateral: Money::from_ten_thousandths(2_100_000_000),
+        })
+    );
+}
+
 #[test]
 fn a_job_without_a_recipe_adds_nothing_and_the_rest_of_the_record_is_kept() {
     let dir = TempDir::new().expect("a temp folder");
@@ -360,6 +470,7 @@ fn a_carried_alt_keeps_its_tritanium_price_in_the_copy() {
             sell_orders: None,
             buy_escrow: None,
             jobs_output: Some(BTreeMap::new()),
+            contracts: Some(ContractHoldings::default()),
         }),
     };
     store_of(&dir.path().join("data"))
@@ -643,6 +754,7 @@ fn fetched_empty_assets_and_jobs_are_known_zero_with_no_incomplete_note() {
     }));
     data.orders = Some(fetched(Vec::new()));
     data.jobs = Some(fetched(Vec::new()));
+    data.contracts = Some(fetched(Vec::new()));
     harness.state_mut().shared_mut().session.replace(data);
     harness.run();
     let records = store_of(&dir.path().join("data"))

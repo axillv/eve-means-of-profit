@@ -5,6 +5,7 @@ pub mod blueprints;
 pub mod callback;
 pub mod character_data;
 pub mod characters;
+pub mod contracts;
 pub mod error;
 pub mod http;
 pub mod industry;

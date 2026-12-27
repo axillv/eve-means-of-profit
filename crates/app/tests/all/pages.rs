@@ -7,6 +7,7 @@
 
 mod assets;
 mod build;
+mod contracts;
 mod login;
 mod markets;
 mod net_worth;
@@ -44,7 +45,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use mop_core::freight::Packing;
 use mop_core::money::Money;
-use mop_core::net_worth::{CharacterKey, Holdings, Record, Snapshot};
+use mop_core::net_worth::{CharacterKey, ContractHoldings, Holdings, Record, Snapshot};
 use mop_core::stock::{Asset, CharacterAssets};
 use mop_esi::character_data::{
     CharacterData, Fetched, Job, JobStatus, Kind, Order, OwnedAssets, Refreshed,
@@ -324,6 +325,7 @@ fn assets_data(character_id: u64, fetched: i64, assets: Vec<Asset>) -> Character
         orders: None,
         jobs: None,
         wallet: None,
+        contracts: None,
     }
 }
 
@@ -493,6 +495,7 @@ fn data_with(jobs: Option<Vec<Job>>, orders: Option<Vec<Order>>) -> CharacterDat
             expires: None,
         }),
         wallet: None,
+        contracts: None,
     }
 }
 

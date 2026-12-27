@@ -197,7 +197,7 @@ pub fn worth(cx: &mut Shared) -> Result<Worth, String> {
 }
 
 /// The saved price rule in the short words the setup card uses.
-fn rule_label(rule: PriceRule) -> &'static str {
+pub(crate) fn rule_label(rule: PriceRule) -> &'static str {
     match rule {
         PriceRule::WalkSell | PriceRule::SellFivePercent => "Forge sell 5%",
         PriceRule::LowestSell => "Forge sell cheapest",
@@ -623,6 +623,7 @@ mod tests {
                         sell_orders: None,
                         buy_escrow: None,
                         jobs_output: None,
+                        contracts: None,
                     }),
                 })
                 .expect("point record");

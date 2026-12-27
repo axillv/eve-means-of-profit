@@ -7,11 +7,13 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use mop_core::contracts::Contract;
 use mop_core::money::Money;
 use mop_core::stock::{Asset, CharacterAssets, ItemId};
 use serde::{Deserialize, Serialize};
 
 use crate::character_data::{CharacterData, Fetched, Job, Order, OwnedAssets};
+use crate::contracts::SavedContract;
 use crate::error::EsiError;
 use crate::secrets::write_atomic;
 
@@ -68,7 +70,7 @@ struct Header {
     version: u32,
 }
 
-/// The whole file, version 1.
+/// The whole file, version 1. Contracts are absent in files written before the app read them.
 #[derive(Serialize, Deserialize)]
 struct File {
     version: u32,
@@ -77,6 +79,7 @@ struct File {
     orders: Option<Fetched<Vec<Order>>>,
     jobs: Option<Fetched<Vec<Job>>>,
     wallet: Option<Fetched<i64>>,
+    contracts: Option<Fetched<Vec<SavedContract>>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -124,6 +127,10 @@ pub fn save_character(dir: &Path, data: &CharacterData) -> Result<(), EsiError> 
             .wallet
             .as_ref()
             .map(|held| with_data(held, held.data.ten_thousandths())),
+        contracts: data
+            .contracts
+            .as_ref()
+            .map(|held| with_data(held, held.data.iter().map(SavedContract::from).collect())),
     };
     let bytes =
         serde_json::to_vec(&file).map_err(|error| EsiError::bad_file(&path, error.to_string()))?;
@@ -206,12 +213,35 @@ fn into_data(file: File, path: &Path) -> Result<CharacterData, EsiError> {
     let wallet = file
         .wallet
         .map(|held| with_data(&held, Money::from_ten_thousandths(held.data)));
+    let contracts = file
+        .contracts
+        .map(|held| {
+            let Fetched {
+                data: saved,
+                fetched_at,
+                last_modified,
+                expires,
+            } = held;
+            let data = saved
+                .into_iter()
+                .map(SavedContract::into_contract)
+                .collect::<Option<Vec<Contract>>>()
+                .ok_or_else(|| EsiError::bad_file(path, "holds an unknown contract type"))?;
+            Ok(Fetched {
+                data,
+                fetched_at,
+                last_modified,
+                expires,
+            })
+        })
+        .transpose()?;
     Ok(CharacterData {
         character_id,
         assets,
         orders: file.orders,
         jobs: file.jobs,
         wallet,
+        contracts,
     })
 }
 

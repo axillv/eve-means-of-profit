@@ -100,6 +100,7 @@ fn main_data() -> CharacterData {
         orders: Some(held(Vec::new(), NOW - 300, Some(NOW + 900))),
         jobs: None,
         wallet: Some(held(Money::ZERO, NOW - 30, Some(NOW + 90))),
+        contracts: None,
     }
 }
 

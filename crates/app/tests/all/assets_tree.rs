@@ -277,6 +277,7 @@ mod tests {
             orders: None,
             jobs: None,
             wallet: None,
+            contracts: None,
         }
     }
 

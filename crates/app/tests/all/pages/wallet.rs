@@ -13,7 +13,7 @@ use mop_store::wallet::{JournalRow, TransactionRow};
 use rusqlite::params;
 
 /// 2026-12-25 20:00 UTC.
-const W_NOW: i64 = 1_798_228_800;
+pub(super) const W_NOW: i64 = 1_798_228_800;
 /// The wallet fetch time: four minutes before the clock.
 const W_FETCHED: i64 = W_NOW - 240;
 /// 2026-12-25 00:00 UTC, the day of the 24-hour pictures.
@@ -25,12 +25,12 @@ const PRIOR_AT: i64 = 1_795_608_000;
 /// 2024-11-28 12:00 UTC: the oldest kept line, before both windows.
 const OLD_AT: i64 = 1_732_795_200;
 
-const KESSA: u64 = 2_112_000_011;
-const TAMO: u64 = 2_112_000_012;
+pub(super) const KESSA: u64 = 2_112_000_011;
+pub(super) const TAMO: u64 = 2_112_000_012;
 const ORIN: u64 = 2_112_000_013;
 
-const JITA: i64 = 60_003_760;
-const AMAMAKE: i64 = 60_010_001;
+pub(super) const JITA: i64 = 60_003_760;
+pub(super) const AMAMAKE: i64 = 60_010_001;
 const RENS: i64 = 60_010_002;
 
 const TRITANIUM: u32 = 34;
@@ -59,13 +59,13 @@ const STATIONS: &[(i64, &str)] = &[
     (RENS, "Rens VI - Moon 8 - Brutor Tribe Treasury"),
 ];
 
-const VARR: i64 = 5_001;
-const ILSE: i64 = 5_002;
-const DACE: i64 = 5_003;
-const NIM: i64 = 5_004;
+pub(super) const VARR: i64 = 5_001;
+pub(super) const ILSE: i64 = 5_002;
+pub(super) const DACE: i64 = 5_003;
+pub(super) const NIM: i64 = 5_004;
 const ORU: i64 = 5_005;
-const LYRA: i64 = 5_006;
-const PELL: i64 = 5_007;
+pub(super) const LYRA: i64 = 5_006;
+pub(super) const PELL: i64 = 5_007;
 const JORY: i64 = 5_008;
 const SCC: i64 = 1_000_012;
 
@@ -85,24 +85,24 @@ fn at(hour: i64, minute: i64) -> i64 {
     DAY_START + hour * 3_600 + minute * 60
 }
 
-fn isk(text: &str) -> Money {
+pub(super) fn isk(text: &str) -> Money {
     Money::parse_isk(text).expect("a test amount")
 }
 
-fn character_id(id: u64) -> i64 {
+pub(super) fn character_id(id: u64) -> i64 {
     i64::try_from(id).expect("a character id that fits")
 }
 
 /// The fake login: two characters, the names of the trade parties, and optional jEve folder.
 #[derive(Clone)]
-struct WalletEve {
+pub(super) struct WalletEve {
     characters: Vec<Character>,
     jeve: Option<PathBuf>,
     parties: BTreeMap<i64, String>,
 }
 
 impl WalletEve {
-    fn new(jeve: Option<PathBuf>) -> Self {
+    pub(super) fn new(jeve: Option<PathBuf>) -> Self {
         Self {
             characters: vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
             jeve,
@@ -245,6 +245,7 @@ fn wallet_data(id: u64, balance: &str) -> CharacterData {
             last_modified: None,
             expires: None,
         }),
+        contracts: None,
     }
 }
 
@@ -855,7 +856,7 @@ fn price_row(price: &str) -> SummaryRow {
     }
 }
 
-fn add_hub(store: &mut Store, name: &str, station: i64) {
+pub(super) fn add_hub(store: &mut Store, name: &str, station: i64) {
     let id = store.add_hub(name).expect("the hub is saved");
     let mut hub = store.hub(id).expect("the hub reads");
     hub.from_station = JITA;
@@ -901,6 +902,7 @@ fn seed_store(env: &Env, old_anchor: bool, imported: bool, jeve: &Path) {
                     sell_orders: None,
                     buy_escrow: None,
                     jobs_output: None,
+                    contracts: None,
                 }),
             })
             .expect("the net worth point is written");
@@ -990,7 +992,7 @@ fn choose_period(harness: &mut Harness<'_, App>, label: &str) {
     assert!(shown(harness, &format!("Period {label}")));
 }
 
-fn count(harness: &Harness<'_, App>, label: &str) -> usize {
+pub(super) fn count(harness: &Harness<'_, App>, label: &str) -> usize {
     harness.query_all_by_label(label).count()
 }
 

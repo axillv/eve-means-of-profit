@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use mop_core::net_worth::Snapshot;
     use mop_store::{Store, StoreError, copy_database};
     use rusqlite::types::{FromSql, Value};
     use rusqlite::{Connection, params};
@@ -244,7 +245,7 @@ mod tests {
         );
         assert_eq!(scalar::<i64>(&path, "SELECT created_at FROM meta"), 1_000);
         assert_eq!(scalar::<u32>(&path, "PRAGMA user_version"), 0);
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_460);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_461);
         assert_eq!(scalar::<i64>(&path, "SELECT count(*) FROM hubs"), 0);
         assert!(!table_exists(&path, "migrations"));
         assert!(!aside_of(&path).exists());
@@ -289,7 +290,7 @@ mod tests {
         drop(opened);
         assert_eq!(scalar::<i64>(&path, "SELECT count(*) FROM plans"), 1);
         assert_eq!(scalar::<i64>(&path, "SELECT created_at FROM meta"), 1_000);
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_460);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_461);
         assert_eq!(scalar::<u32>(&path, "PRAGMA user_version"), 0);
         assert!(dir.path().join("backups/user-step-1-2000.sqlite").exists());
         assert!(!aside_of(&path).exists());
@@ -301,7 +302,7 @@ mod tests {
         let path = dir.path().join("eve.db");
         drop(Store::open(&path, 1_000).expect("open"));
         raw(&path)
-            .pragma_update(None, "application_id", 1_297_043_461)
+            .pragma_update(None, "application_id", 1_297_043_462)
             .expect("mark newer");
         let before = std::fs::read(&path).expect("read");
 
@@ -1364,7 +1365,7 @@ CREATE TABLE order_placements (
     }
 
     #[test]
-    fn a_step_two_file_upgrades_to_step_four_keeping_hubs_stock_and_characters() {
+    fn a_step_two_file_upgrades_keeping_hubs_stock_and_characters() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("eve.db");
         step_two_fixture(&path);
@@ -1379,7 +1380,7 @@ CREATE TABLE order_placements (
             std::fs::read(dir.path().join("backups/user-step-2-3000.sqlite")).expect("backup"),
             before
         );
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_460);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_461);
         assert_eq!(
             hubs(&path),
             vec![HubRow(
@@ -1551,7 +1552,7 @@ CREATE TABLE order_placements (
                 0,
                 "step {step} rows"
             );
-            assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_460);
+            assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_461);
         }
     }
 
@@ -1679,8 +1680,78 @@ CREATE TABLE hub_item_sells (
         ]
     }
 
+    const STEP_FOUR_LAYOUT: &str = r#"
+ALTER TABLE stockpiles ADD COLUMN warn_under INTEGER NOT NULL DEFAULT 50 CHECK (warn_under BETWEEN 0 AND 100);
+ALTER TABLE stockpiles ADD COLUMN freight INTEGER REFERENCES services (id) ON DELETE SET NULL;
+ALTER TABLE stockpiles ADD COLUMN materials_kind INTEGER NOT NULL DEFAULT 0 CHECK (materials_kind BETWEEN 0 AND 3);
+ALTER TABLE stockpiles ADD COLUMN materials_place INTEGER CHECK (materials_place >= 0);
+ALTER TABLE stockpile_targets ADD COLUMN follows INTEGER REFERENCES hubs (id) ON DELETE SET NULL;
+ALTER TABLE stockpile_targets ADD COLUMN build INTEGER NOT NULL DEFAULT 0 CHECK (build IN (0, 1));
+CREATE TABLE stockpile_plans (
+    plan INTEGER PRIMARY KEY REFERENCES plans (id) ON DELETE CASCADE,
+    stockpile INTEGER NOT NULL REFERENCES stockpiles (id) ON DELETE CASCADE
+);
+"#;
+
+    /// A file from before contracts were kept upgrades in place: its net worth records stay as
+    /// they were and say that their contracts are not known, and contracts can be recorded.
     #[test]
-    fn a_step_three_file_upgrades_to_step_four_keeping_its_stockpiles_plans_and_jobs() {
+    fn a_file_without_contracts_upgrades_keeping_its_net_worth_records() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        step_three_fixture(&path);
+        {
+            let conn = raw(&path);
+            conn.execute_batch(STEP_FOUR_LAYOUT).expect("step four");
+            conn.execute_batch(
+                "INSERT INTO item_sets (id) VALUES (1);
+                 INSERT INTO item_set_items (set_id, type_id, units) VALUES (1, 34, 900);
+                 INSERT INTO net_worth_records (id, character_id, at, kind, wallet, sell_orders, \
+                    buy_escrow, assets_set, jobs_set) \
+                 VALUES (1, 90000001, 1500, 0, 12345678901, 20000, 30000, 1, NULL);",
+            )
+            .expect("a net worth record");
+            conn.pragma_update(None, "application_id", 1_297_043_460)
+                .expect("mark step 4");
+        }
+        let old_columns = "SELECT id, character_id, character_name, at, kind, wallet, \
+             sell_orders, buy_escrow, assets_set, jobs_set FROM net_worth_records";
+        let mut before = step_three_rows(&path);
+        before.push(snapshot(&path, old_columns));
+
+        let mut opened = Store::open(&path, 3_000).expect("open");
+
+        assert_eq!(opened.started_fresh, None);
+        let records = opened.store.records(0, 3_000).expect("records");
+        let Some(Snapshot::Seen(holdings)) = records.first().map(|record| &record.snapshot) else {
+            panic!("the record is there");
+        };
+        assert_eq!(holdings.contracts, None);
+        assert_eq!(
+            opened
+                .store
+                .record_contracts(90_000_001, 3_000, &[])
+                .expect("none"),
+            0
+        );
+        drop(opened);
+        assert!(dir.path().join("backups/user-step-4-3000.sqlite").exists());
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_461);
+        let mut after = step_three_rows(&path);
+        after.push(snapshot(&path, old_columns));
+        assert_eq!(after, before);
+        for table in [
+            "contracts",
+            "contract_items",
+            "contract_bids",
+            "contract_changes",
+        ] {
+            assert!(table_exists(&path, table), "{table}");
+        }
+    }
+
+    #[test]
+    fn a_step_three_file_upgrades_keeping_its_stockpiles_plans_and_jobs() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("eve.db");
         step_three_fixture(&path);
@@ -1696,7 +1767,7 @@ CREATE TABLE hub_item_sells (
             std::fs::read(dir.path().join("backups/user-step-3-3000.sqlite")).expect("backup"),
             before
         );
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_460);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_461);
         assert_eq!(step_three_rows(&path), rows_before);
         assert_eq!(
             scalar::<i64>(

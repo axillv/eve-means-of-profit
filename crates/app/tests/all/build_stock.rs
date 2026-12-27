@@ -234,6 +234,7 @@ mod tests {
             orders: None,
             jobs: None,
             wallet: None,
+            contracts: None,
         };
         saved::save_character(&esi_dir(env), &data).expect("Main's data saved");
     }

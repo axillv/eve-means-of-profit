@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mop_core::industry::TypeId;
 use mop_core::money::Money;
-use mop_core::net_worth::{CharacterKey, Holdings, ItemPrices, Part, PriceBasis, Record, Snapshot};
+use mop_core::net_worth::{
+    CharacterKey, ContractHoldings, Holdings, ItemPrices, Part, PriceBasis, Record, Snapshot,
+};
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::error::{Result, StoreError};
@@ -70,37 +72,43 @@ impl Store {
         let tx = self.conn.transaction()?;
         let id = match &record.snapshot {
             Snapshot::Seen(holdings) => {
-                let (previous_assets, previous_jobs) =
-                    previous_seen_sets(&tx, &record.character)?.unwrap_or((None, None));
+                let previous = previous_seen_sets(&tx, &record.character)?;
                 let assets = match &holdings.assets {
-                    Some(items) => Some(set_for(&tx, previous_assets, items)?),
+                    Some(items) => Some(set_for(&tx, previous.assets, items)?),
                     None => None,
                 };
                 let jobs = match &holdings.jobs_output {
-                    Some(items) => Some(set_for(&tx, previous_jobs, items)?),
+                    Some(items) => Some(set_for(&tx, previous.jobs, items)?),
                     None => None,
                 };
-                let money = (
-                    stored_money(holdings.wallet),
-                    stored_money(holdings.sell_orders),
-                    stored_money(holdings.buy_escrow),
-                );
-                insert_record(
-                    &tx,
-                    &record.character,
-                    record.at,
-                    KIND_SEEN,
-                    money,
-                    (assets, jobs),
-                )?
+                let contracts = holdings.contracts.as_ref();
+                // No goods on contract stores no set, which reads back as none.
+                let goods = match contracts.map(|held| &held.items) {
+                    Some(items) if !items.is_empty() => {
+                        Some(set_for(&tx, previous.contracts, items)?)
+                    }
+                    Some(_) | None => None,
+                };
+                let held = StoredHoldings {
+                    wallet: stored_money(holdings.wallet),
+                    sell_orders: stored_money(holdings.sell_orders),
+                    buy_escrow: stored_money(holdings.buy_escrow),
+                    contracts: stored_money(contracts.map(|held| held.isk)),
+                    contract_collateral: stored_money(contracts.map(|held| held.collateral)),
+                    sets: Sets {
+                        assets,
+                        jobs,
+                        contracts: goods,
+                    },
+                };
+                insert_record(&tx, &record.character, record.at, KIND_SEEN, &held)?
             }
             Snapshot::Removed => insert_record(
                 &tx,
                 &record.character,
                 record.at,
                 KIND_REMOVED,
-                (None, None, None),
-                (None, None),
+                &StoredHoldings::default(),
             )?,
             Snapshot::Imported(_) => {
                 return Err(StoreError::BadData(
@@ -154,8 +162,7 @@ impl Store {
                 &record.character,
                 record.at,
                 KIND_IMPORTED,
-                (None, None, None),
-                (None, None),
+                &StoredHoldings::default(),
             )?;
             for (part, amount) in parts {
                 tx.execute(
@@ -316,7 +323,26 @@ impl Store {
 }
 
 const RECORD_COLUMNS: &str = "id, character_id, character_name, at, kind, wallet, sell_orders, \
-     buy_escrow, assets_set, jobs_set";
+     buy_escrow, assets_set, jobs_set, contracts, contract_collateral, contract_set";
+
+/// The item sets of one seen record.
+#[derive(Default)]
+struct Sets {
+    assets: Option<i64>,
+    jobs: Option<i64>,
+    contracts: Option<i64>,
+}
+
+/// The amounts and item sets of one record as they are stored; empty for an imported or removed one.
+#[derive(Default)]
+struct StoredHoldings {
+    wallet: Option<i64>,
+    sell_orders: Option<i64>,
+    buy_escrow: Option<i64>,
+    contracts: Option<i64>,
+    contract_collateral: Option<i64>,
+    sets: Sets,
+}
 
 /// The stored columns of one record, before they are turned back into Rust types.
 struct RawRecord {
@@ -330,6 +356,9 @@ struct RawRecord {
     buy_escrow: Option<i64>,
     assets_set: Option<i64>,
     jobs_set: Option<i64>,
+    contracts: Option<i64>,
+    contract_collateral: Option<i64>,
+    contract_set: Option<i64>,
 }
 
 fn raw_rows(
@@ -350,6 +379,9 @@ fn raw_rows(
             buy_escrow: row.get(7)?,
             assets_set: row.get(8)?,
             jobs_set: row.get(9)?,
+            contracts: row.get(10)?,
+            contract_collateral: row.get(11)?,
+            contract_set: row.get(12)?,
         })
     })?;
     rows.collect::<rusqlite::Result<_>>()
@@ -383,6 +415,23 @@ impl RawRecord {
                     Some(set) => Some(items_of(tx, set)?),
                     None => None,
                 },
+                contracts: match (self.contracts, self.contract_collateral) {
+                    (Some(isk), Some(collateral)) => Some(ContractHoldings {
+                        isk: Money::from_ten_thousandths(isk),
+                        items: match self.contract_set {
+                            Some(set) => items_of(tx, set)?,
+                            None => BTreeMap::new(),
+                        },
+                        collateral: Money::from_ten_thousandths(collateral),
+                    }),
+                    (None, None) => None,
+                    _ => {
+                        return Err(StoreError::BadData(format!(
+                            "{RECORDS} row {}, column contracts: only one of its two amounts is set",
+                            self.id
+                        )));
+                    }
+                },
             }),
             KIND_IMPORTED => Snapshot::Imported(imported_parts(tx, self.id)?),
             KIND_REMOVED => Snapshot::Removed,
@@ -409,46 +458,50 @@ fn insert_record(
     key: &CharacterKey,
     at: i64,
     kind: i64,
-    money: (Option<i64>, Option<i64>, Option<i64>),
-    sets: (Option<i64>, Option<i64>),
+    held: &StoredHoldings,
 ) -> Result<i64> {
     let (character_id, character_name) = key_columns(key)?;
-    let (wallet, sell_orders, buy_escrow) = money;
-    let (assets_set, jobs_set) = sets;
     tx.execute(
         "INSERT INTO net_worth_records (character_id, character_name, at, kind, wallet, \
-         sell_orders, buy_escrow, assets_set, jobs_set) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         sell_orders, buy_escrow, assets_set, jobs_set, contracts, contract_collateral, \
+         contract_set) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             character_id,
             character_name,
             at,
             kind,
-            wallet,
-            sell_orders,
-            buy_escrow,
-            assets_set,
-            jobs_set
+            held.wallet,
+            held.sell_orders,
+            held.buy_escrow,
+            held.sets.assets,
+            held.sets.jobs,
+            held.contracts,
+            held.contract_collateral,
+            held.sets.contracts,
         ],
     )?;
     Ok(tx.last_insert_rowid())
 }
 
-/// The assets and jobs sets of the character's latest seen record, if it has one.
-fn previous_seen_sets(
-    tx: &Transaction<'_>,
-    key: &CharacterKey,
-) -> Result<Option<(Option<i64>, Option<i64>)>> {
+/// The item sets of the character's latest seen record; none when it has no such record.
+fn previous_seen_sets(tx: &Transaction<'_>, key: &CharacterKey) -> Result<Sets> {
     let (character_id, character_name) = key_columns(key)?;
     Ok(tx
         .query_row(
-            "SELECT assets_set, jobs_set FROM net_worth_records \
+            "SELECT assets_set, jobs_set, contract_set FROM net_worth_records \
              WHERE character_id IS ?1 AND character_name IS ?2 AND kind = ?3 \
              ORDER BY id DESC LIMIT 1",
             params![character_id, character_name, KIND_SEEN],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                Ok(Sets {
+                    assets: row.get(0)?,
+                    jobs: row.get(1)?,
+                    contracts: row.get(2)?,
+                })
+            },
         )
-        .optional()?)
+        .optional()?
+        .unwrap_or_default())
 }
 
 /// The set a new record points at: the previous set when it holds the same items, else a new one.
@@ -771,6 +824,7 @@ mod tests {
             sell_orders: None,
             buy_escrow: None,
             jobs_output: None,
+            contracts: None,
         };
         let fetched_empty = Holdings {
             wallet: Some(Money::from_ten_thousandths(100)),
@@ -778,6 +832,7 @@ mod tests {
             sell_orders: None,
             buy_escrow: None,
             jobs_output: Some(BTreeMap::new()),
+            contracts: Some(ContractHoldings::default()),
         };
         for (at, holdings) in [
             (1_000, never_fetched.clone()),

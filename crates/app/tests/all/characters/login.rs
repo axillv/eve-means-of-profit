@@ -3,7 +3,7 @@ use egui::accesskit::Toggled;
 use super::*;
 
 /// The 10 scopes a first login asks for, in order.
-const DEFAULT_SCOPES: [&str; 10] = [
+const DEFAULT_SCOPES: [&str; 11] = [
     "esi-assets.read_assets.v1",
     "esi-universe.read_structures.v1",
     "esi-markets.read_character_orders.v1",
@@ -11,19 +11,21 @@ const DEFAULT_SCOPES: [&str; 10] = [
     "esi-search.search_structures.v1",
     "esi-industry.read_character_jobs.v1",
     "esi-wallet.read_character_wallet.v1",
+    "esi-contracts.read_character_contracts.v1",
     "esi-skills.read_skills.v1",
     "esi-characters.read_standings.v1",
     "esi-ui.open_window.v1",
 ];
 
-/// The 9 default scopes left once Market orders is unticked, in order.
-const WITHOUT_MARKET_ORDERS: [&str; 9] = [
+/// The 10 default scopes left once Market orders is unticked, in order.
+const WITHOUT_MARKET_ORDERS: [&str; 10] = [
     "esi-assets.read_assets.v1",
     "esi-universe.read_structures.v1",
     "esi-markets.structure_markets.v1",
     "esi-search.search_structures.v1",
     "esi-industry.read_character_jobs.v1",
     "esi-wallet.read_character_wallet.v1",
+    "esi-contracts.read_character_contracts.v1",
     "esi-skills.read_skills.v1",
     "esi-characters.read_standings.v1",
     "esi-ui.open_window.v1",
@@ -105,7 +107,7 @@ fn the_login_button_opens_the_browser_and_adds_the_character_that_logs_in() {
 }
 
 #[test]
-fn a_first_login_asks_for_exactly_the_ten_default_scopes_in_order() {
+fn a_first_login_asks_for_exactly_the_default_scopes_in_order() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
@@ -294,6 +296,7 @@ fn nothing_ticked_turns_save_off() {
         "Structure search",
         "Jobs",
         "Wallet",
+        "Contracts",
         "Skills",
         "Standings",
         "Item windows",

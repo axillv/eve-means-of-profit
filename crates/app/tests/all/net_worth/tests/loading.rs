@@ -53,6 +53,7 @@ pub(super) fn load_seen(
         sell_orders: sell_orders.map(isk),
         buy_escrow: buy_escrow.map(isk),
         jobs_output: Some(jobs.iter().copied().collect()),
+        contracts: Some(ContractHoldings::default()),
     })
 }
 

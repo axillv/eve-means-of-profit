@@ -101,8 +101,10 @@ fn needed(page: Page) -> &'static [&'static str] {
             scopes::MARKET_ORDERS,
             scopes::JOBS,
             scopes::WALLET,
+            scopes::CONTRACTS,
         ],
         Page::Wallet => &[scopes::STRUCTURE_NAMES, scopes::WALLET],
+        Page::Contracts => &[scopes::STRUCTURE_NAMES, scopes::CONTRACTS],
         Page::Jobs => &[scopes::STRUCTURE_NAMES, scopes::JOBS],
         Page::Setup => &[scopes::STRUCTURE_NAMES, scopes::SKILLS, scopes::STANDINGS],
         Page::Characters => &[],
@@ -158,7 +160,7 @@ mod tests {
 
     use super::*;
 
-    const TEN: [&str; 10] = [
+    const ELEVEN: [&str; 11] = [
         scopes::ASSETS,
         scopes::STRUCTURE_NAMES,
         scopes::MARKET_ORDERS,
@@ -166,6 +168,7 @@ mod tests {
         scopes::STRUCTURE_SEARCH,
         scopes::JOBS,
         scopes::WALLET,
+        scopes::CONTRACTS,
         scopes::SKILLS,
         scopes::STANDINGS,
         scopes::ITEM_WINDOWS,
@@ -192,10 +195,10 @@ mod tests {
     #[test]
     fn defaults_are_the_used_now_group_and_item_windows() {
         let defaults = defaults();
-        assert_eq!(defaults.len(), 10);
-        let expected: BTreeSet<&str> = TEN.into_iter().collect();
+        assert_eq!(defaults.len(), 11);
+        let expected: BTreeSet<&str> = ELEVEN.into_iter().collect();
         assert_eq!(defaults, expected);
-        assert_eq!(in_order(&defaults), TEN);
+        assert_eq!(in_order(&defaults), ELEVEN);
     }
 
     #[test]
@@ -238,7 +241,7 @@ mod tests {
     #[test]
     fn missing_for_every_page_with_only_item_windows() {
         let login = [character("Kessa Dorn", &[scopes::ITEM_WINDOWS])];
-        let expected: [(Page, &[&str]); 12] = [
+        let expected: [(Page, &[&str]); 13] = [
             (
                 Page::Markets,
                 &[
@@ -271,9 +274,10 @@ mod tests {
             (Page::Assets, &["Assets", "Structure names"]),
             (
                 Page::NetWorth,
-                &["Assets", "Market orders", "Jobs", "Wallet"],
+                &["Assets", "Market orders", "Jobs", "Wallet", "Contracts"],
             ),
             (Page::Wallet, &["Structure names", "Wallet"]),
+            (Page::Contracts, &["Structure names", "Contracts"]),
             (Page::Jobs, &["Structure names", "Jobs"]),
             (Page::Setup, &["Structure names", "Skills", "Standings"]),
             (

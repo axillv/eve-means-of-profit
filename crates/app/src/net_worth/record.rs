@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use mop_core::contracts::{self, Contract, ReadTimes};
 use mop_core::industry::{Activity, RecipeBook, TypeId};
 use mop_core::money::Money;
-use mop_core::net_worth::{CharacterKey, Holdings, Record, Snapshot, points};
+use mop_core::net_worth::{CharacterKey, ContractHoldings, Holdings, Record, Snapshot, points};
 use mop_core::stock::Asset;
 use mop_esi::character_data::{CharacterData, Job, JobStatus, Order};
 use mop_esi::http::Http;
@@ -121,7 +122,7 @@ fn holdings(
         return Ok(None);
     };
     let orders = data.orders.as_ref().map(|fetched| fetched.data.as_slice());
-    let assets = match data.assets.as_ref() {
+    let mut assets = match data.assets.as_ref() {
         Some(fetched) => Some(asset_units(&fetched.data.assets.assets, sde)?),
         None => None,
     };
@@ -132,14 +133,87 @@ fn holdings(
         }
         None => (None, false),
     };
+    let contracts = match data.contracts.as_ref() {
+        Some(fetched) => Some(contract_holdings(
+            data,
+            &fetched.data,
+            sde,
+            assets.as_mut(),
+        )?),
+        None => None,
+    };
     let holdings = Holdings {
         wallet: data.wallet.as_ref().map(|fetched| fetched.data),
         assets,
         sell_orders: orders.map(sell_total).transpose()?,
         buy_escrow: orders.map(escrow_total).transpose()?,
         jobs_output,
+        contracts,
     };
     Ok(Some((holdings, missing_recipe)))
+}
+
+/// When EVE made the asset list and the wallet balance held for a character.
+pub(crate) fn read_times(data: Option<&CharacterData>) -> ReadTimes {
+    ReadTimes {
+        assets: data
+            .and_then(|data| data.assets.as_ref())
+            .map(|held| held.last_modified.unwrap_or(held.fetched_at)),
+        wallet: data
+            .and_then(|data| data.wallet.as_ref())
+            .map(|held| held.last_modified.unwrap_or(held.fetched_at)),
+    }
+}
+
+/// What the character's contracts add. `assets` is corrected where the asset list is older than a
+/// contract that has ended: goods sold are taken out, goods bought are put in.
+fn contract_holdings(
+    data: &CharacterData,
+    list: &[Contract],
+    sde: &Sde,
+    assets: Option<&mut BTreeMap<TypeId, u64>>,
+) -> Result<ContractHoldings, String> {
+    let character = i64::try_from(data.character_id).map_err(|error| error.to_string())?;
+    let counted = contracts::count(list, character, read_times(Some(data)))
+        .map_err(|error| error.to_string())?;
+    if let Some(assets) = assets {
+        for (type_id, units) in without_blueprints(counted.received, sde)? {
+            let held = assets.entry(type_id).or_insert(0);
+            *held = held
+                .checked_add(units)
+                .ok_or_else(|| TOO_LARGE.to_owned())?;
+        }
+        for (type_id, units) in counted.given {
+            // The list may hold fewer than were given, when some came in after it was made: those
+            // were never counted, so there is nothing more to take out.
+            let left = assets
+                .get(&type_id)
+                .and_then(|held| held.checked_sub(units))
+                .filter(|left| *left > 0);
+            match left {
+                Some(left) => assets.insert(type_id, left),
+                None => assets.remove(&type_id),
+            };
+        }
+    }
+    Ok(ContractHoldings {
+        isk: counted.isk,
+        items: without_blueprints(counted.items, sde)?,
+        collateral: counted.collateral,
+    })
+}
+
+fn without_blueprints(
+    units: BTreeMap<TypeId, u64>,
+    sde: &Sde,
+) -> Result<BTreeMap<TypeId, u64>, String> {
+    let mut kept = BTreeMap::new();
+    for (type_id, count) in units {
+        if !is_blueprint(type_id, sde)? {
+            kept.insert(type_id, count);
+        }
+    }
+    Ok(kept)
 }
 
 /// The units held by type, blueprints left out. A failed SDE lookup is an error, since the
@@ -158,7 +232,7 @@ fn asset_units(assets: &[Asset], sde: &Sde) -> Result<BTreeMap<TypeId, u64>, Str
     Ok(units)
 }
 
-fn is_blueprint(type_id: TypeId, sde: &Sde) -> Result<bool, String> {
+pub(crate) fn is_blueprint(type_id: TypeId, sde: &Sde) -> Result<bool, String> {
     let item = sde.item(type_id).map_err(|error| error.to_string())?;
     Ok(item.is_some_and(|item| item.category_id == CATEGORY_BLUEPRINT))
 }
@@ -241,7 +315,7 @@ fn is_running(job: &Job) -> bool {
     ) && activity_of(job.activity_id).is_some()
 }
 
-/// The types of the held assets and of the job outputs of every member of the latest point.
+/// The types of the held assets, the job outputs and the goods on contract of every member of the latest point.
 fn latest_types(store: &mut Store, now: i64) -> Result<BTreeSet<TypeId>, String> {
     let records = store.records(0, now).map_err(|error| error.to_string())?;
     let mut types = BTreeSet::new();
@@ -255,6 +329,9 @@ fn latest_types(store: &mut Store, now: i64) -> Result<BTreeSet<TypeId>, String>
             }
             if let Some(jobs) = &holdings.jobs_output {
                 types.extend(jobs.keys().copied());
+            }
+            if let Some(contracts) = &holdings.contracts {
+                types.extend(contracts.items.keys().copied());
             }
         }
     }
@@ -393,7 +470,9 @@ mod tests {
 
     use egui::Context;
     use mop_core::money::Money;
-    use mop_core::net_worth::{CharacterKey, Holdings, Part, Record, Snapshot, points, value_with};
+    use mop_core::net_worth::{
+        CharacterKey, ContractHoldings, Holdings, Part, Record, Snapshot, points, value_with,
+    };
     use mop_esi::character_data::{CharacterData, Fetched};
     use mop_esi::characters::{Character, Login};
     use mop_esi::error::EsiError;
@@ -526,6 +605,7 @@ mod tests {
             sell_orders: Some(Money::ZERO),
             buy_escrow: Some(Money::ZERO),
             jobs_output: Some(BTreeMap::new()),
+            contracts: Some(ContractHoldings::default()),
         };
         store
             .add_record(&Record {

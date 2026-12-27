@@ -358,6 +358,7 @@ fn main_data(fetched: i64, now: i64) -> CharacterData {
             expires: None,
         }),
         wallet: None,
+        contracts: None,
     }
 }
 

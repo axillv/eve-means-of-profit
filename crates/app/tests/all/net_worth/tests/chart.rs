@@ -26,6 +26,7 @@ fn add_thirty_days(store: &mut Store) {
                     sell_orders: None,
                     buy_escrow: None,
                     jobs_output: Some(BTreeMap::new()),
+                    contracts: Some(ContractHoldings::default()),
                 }),
             ))
             .expect("a day's record is written");
@@ -289,6 +290,7 @@ fn a_lone_point_draws_a_chart_and_an_empty_range_draws_none() {
                     sell_orders: None,
                     buy_escrow: None,
                     jobs_output: Some(BTreeMap::new()),
+                    contracts: Some(ContractHoldings::default()),
                 }),
             ))
             .expect("the only record is written");

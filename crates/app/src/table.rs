@@ -665,6 +665,7 @@ struct Look<'a> {
     changed: &'a BTreeSet<(u64, usize)>,
     icons: Option<Icon<'a>>,
     no_arrows: bool,
+    own_arrows: bool,
     card: bool,
 }
 
@@ -681,6 +682,7 @@ pub struct Table<'a> {
     fit_rows: Option<usize>,
     icons: Option<Icon<'a>>,
     no_arrows: bool,
+    own_arrows: bool,
     fill: bool,
     start_folded: BTreeSet<u64>,
     start_sort: Option<(usize, Direction)>,
@@ -700,6 +702,7 @@ impl<'a> Table<'a> {
             icons: None,
             card: false,
             no_arrows: false,
+            own_arrows: false,
             fill: false,
             start_folded: BTreeSet::new(),
             start_sort: None,
@@ -752,6 +755,14 @@ impl<'a> Table<'a> {
     /// the cell's left edge. The Markets routes table uses it; other tables keep their arrows.
     pub fn no_arrows(mut self) -> Self {
         self.no_arrows = true;
+        self
+    }
+
+    /// For a page that adds and removes a row's children itself and draws the arrows with its cells:
+    /// the table draws none, and still sorts the children under their row.
+    pub fn own_arrows(mut self) -> Self {
+        self.no_arrows = true;
+        self.own_arrows = true;
         self
     }
 
@@ -944,6 +955,7 @@ impl<'a> Table<'a> {
             changed: &state.changed,
             icons: self.icons,
             no_arrows: self.no_arrows,
+            own_arrows: self.own_arrows,
             card: self.card,
         };
         // The footer is drawn below the scroll area, so the rows leave room for it.
@@ -1361,7 +1373,7 @@ fn draw_row(
             ui.painter()
                 .rect_filled(cell, CornerRadius::ZERO, look.style.sel);
         }
-        let content = if position == 0 && has_children(rows, index) {
+        let content = if position == 0 && !look.own_arrows && has_children(rows, index) {
             let arrow_rect = Rect::from_min_size(
                 pos2(cell.min.x + CELL_PAD + depth * INDENT, cell.min.y),
                 vec2(ARROW_WIDTH, look.height),

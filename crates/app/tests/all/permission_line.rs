@@ -37,7 +37,7 @@ use tempfile::TempDir;
 const NOW: i64 = 1_000_000;
 const FIXTURE: &str = "../sde/tests/fixtures/sde-3607705";
 
-const TEN: [&str; 10] = [
+const ELEVEN: [&str; 11] = [
     scopes::ASSETS,
     scopes::STRUCTURE_NAMES,
     scopes::MARKET_ORDERS,
@@ -45,6 +45,7 @@ const TEN: [&str; 10] = [
     scopes::STRUCTURE_SEARCH,
     scopes::JOBS,
     scopes::WALLET,
+    scopes::CONTRACTS,
     scopes::SKILLS,
     scopes::STANDINGS,
     scopes::ITEM_WINDOWS,
@@ -212,7 +213,10 @@ fn character(id: u64, name: &str, scopes: &[&str]) -> Character {
 }
 
 fn all_but(missing: &str) -> Vec<&'static str> {
-    TEN.into_iter().filter(|scope| *scope != missing).collect()
+    ELEVEN
+        .into_iter()
+        .filter(|scope| *scope != missing)
+        .collect()
 }
 
 fn start(env: &Env, eve: FakeEve) -> Harness<'static, App> {
@@ -312,7 +316,7 @@ struct Case {
     marker: &'static str,
 }
 
-const CASES: [Case; 13] = [
+const CASES: [Case; 14] = [
     Case {
         page: Page::Orders,
         missing: scopes::MARKET_ORDERS,
@@ -386,6 +390,12 @@ const CASES: [Case; 13] = [
         marker: "No orders yet.",
     },
     Case {
+        page: Page::Contracts,
+        missing: scopes::CONTRACTS,
+        line: "Not permitted: Contracts (Kessa Dorn)",
+        marker: "No contracts yet.",
+    },
+    Case {
         page: Page::Wallet,
         missing: scopes::WALLET,
         line: "Not permitted: Wallet (Kessa Dorn)",
@@ -436,7 +446,7 @@ fn each_page_names_the_permission_its_character_lacks() {
 
 #[test]
 fn no_line_is_drawn_when_every_permission_is_held_or_none_are_known() {
-    let with_all: Vec<&str> = TEN.to_vec();
+    let with_all: Vec<&str> = ELEVEN.to_vec();
     for scopes in [with_all, Vec::new()] {
         let env = env();
         let eve = FakeEve::new(vec![character(2_112_000_001, "Kessa Dorn", &scopes)]);
@@ -460,7 +470,7 @@ fn with_two_characters_only_the_one_lacking_is_named() {
     let env = env();
     let eve = FakeEve::new(vec![
         character(2_112_000_001, "Kessa Dorn", &all_but(scopes::MARKET_ORDERS)),
-        character(2_112_000_002, "Tamo Rhul", &TEN),
+        character(2_112_000_002, "Tamo Rhul", &ELEVEN),
     ]);
     let refreshes = eve.refreshes();
     let mut harness = start(&env, eve);
@@ -524,7 +534,7 @@ fn the_line_sits_above_the_page_and_is_cut_before_the_button() {
         harness.run_steps(3);
         (env, harness)
     }
-    let (_all_env, all) = orders(&TEN);
+    let (_all_env, all) = orders(&ELEVEN);
     let (_env, mut harness) = orders(&all_but(scopes::MARKET_ORDERS));
     let line = at(&harness, "Not permitted: Market orders (Kessa Dorn)");
     let empty = at(&harness, "No orders yet.");

@@ -1,0 +1,539 @@
+use super::wallet::{
+    AMAMAKE, DACE, ILSE, JITA, KESSA, LYRA, NIM, PELL, TAMO, VARR, W_NOW, WalletEve, add_hub,
+    character_id, count, isk,
+};
+use super::*;
+
+use crate::ui::on_row;
+use mop_core::contracts::{
+    Availability, Bid, Contract, ContractItem, ContractItems, ContractKind, ContractStatus,
+};
+use mop_core::volume::Volume;
+use rusqlite::params;
+
+const HOUR: i64 = 3_600;
+const DAY: i64 = 86_400;
+const AMARR: i64 = 60_010_003;
+
+const TRITANIUM: u32 = 34;
+const GILA: u32 = 17_715;
+const DRAKE: u32 = 24_698;
+const TORNADO: u32 = 4_310;
+const PLEX: u32 = 44_992;
+/// The Drake's fit on the auction: type, name, units, and the price of one.
+const FIT: &[(u32, &str, u64, &str)] = &[
+    (2_410, "Heavy Missile Launcher II", 6, "963,200.00"),
+    (2_281, "Multispectrum Shield Hardener II", 2, "1,710,500.00"),
+    (22_291, "Ballistic Control System II", 3, "719,000.00"),
+    (3_841, "Large Shield Extender II", 2, "900,350.00"),
+    (2_629, "Scourge Fury Heavy Missile", 2_000, "436.70"),
+    (2_048, "Damage Control II", 1, "335,500.00"),
+];
+/// The ships and goods beside the fit, with the price of one.
+const GOODS: &[(u32, &str, &str)] = &[
+    (GILA, "Gila", "203,300,000.00"),
+    (DRAKE, "Drake", "47,820,000.00"),
+    (TORNADO, "Tornado", "65,250,000.00"),
+    (PLEX, "PLEX", "5,251,500.00"),
+];
+
+/// The Forge file with the 5% sell price of every item the pictures show.
+struct Prices5;
+
+impl BytesHttp for Prices5 {
+    fn get_bytes(
+        &self,
+        _url: &str,
+        _if_none_match: Option<&str>,
+    ) -> Result<BytesResponse, MarketError> {
+        let mut text = String::from(
+            "what,weightedaverage,maxval,minval,stddev,median,volume,numorders,fivepercent,orderSet\n",
+        );
+        let fit = FIT.iter().map(|(id, _, _, price)| (*id, *price));
+        let goods = GOODS.iter().map(|(id, _, price)| (*id, *price));
+        for (id, price) in fit.chain(goods).chain([(TRITANIUM, "3.62")]) {
+            let price = price.replace(',', "");
+            text.push_str(&format!(
+                "10000002|{id}|false,{price},{price},{price},0.0,{price},5000000,3,{price},175414\n"
+            ));
+        }
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(text.as_bytes())
+            .map_err(|error| MarketError::Network(error.to_string()))?;
+        let body = encoder
+            .finish()
+            .map_err(|error| MarketError::Network(error.to_string()))?;
+        Ok(BytesResponse {
+            status: 200,
+            etag: Some("\"5\"".to_owned()),
+            last_modified: Some("Fri, 25 Dec 2026 19:48:00 GMT".to_owned()),
+            retry_after: None,
+            body,
+        })
+    }
+}
+
+fn blank(id: i64, kind: ContractKind, status: ContractStatus, left: i64) -> Contract {
+    Contract {
+        contract_id: id,
+        kind,
+        status,
+        availability: Availability::Public,
+        issuer_id: character_id(KESSA),
+        issuer_corporation_id: 98_000_001,
+        assignee_id: 0,
+        acceptor_id: 0,
+        for_corporation: false,
+        title: None,
+        price: None,
+        reward: None,
+        collateral: None,
+        buyout: None,
+        volume: None,
+        days_to_complete: None,
+        start_location_id: Some(JITA),
+        end_location_id: Some(JITA),
+        issued: W_NOW - 2 * DAY,
+        expires: W_NOW + left,
+        accepted: None,
+        completed: None,
+        items: ContractItems::NotGiven,
+        bids: Vec::new(),
+        bids_final: false,
+    }
+}
+
+fn items(list: &[(u32, u64, bool)]) -> ContractItems {
+    ContractItems::Read(
+        (1..)
+            .zip(list)
+            .map(|(record_id, (type_id, quantity, included))| ContractItem {
+                record_id,
+                type_id: *type_id,
+                quantity: *quantity,
+                raw_quantity: None,
+                singleton: false,
+                included: *included,
+            })
+            .collect(),
+    )
+}
+
+fn trade(id: i64, status: ContractStatus, left: i64, goods: (u32, u64), price: &str) -> Contract {
+    Contract {
+        price: Some(isk(price)),
+        items: items(&[(goods.0, goods.1, true)]),
+        ..blank(id, ContractKind::ItemExchange, status, left)
+    }
+}
+
+fn courier(id: i64, status: ContractStatus, volume: i64, reward: &str, lock: &str) -> Contract {
+    Contract {
+        reward: Some(isk(reward)),
+        collateral: Some(isk(lock)),
+        volume: Some(Volume::from_ten_thousandths(volume * 10_000)),
+        days_to_complete: Some(3),
+        end_location_id: Some(AMAMAKE),
+        ..blank(id, ContractKind::Courier, status, 3 * DAY - HOUR)
+    }
+}
+
+/// Kessa's contracts of the pictures.
+#[expect(clippy::too_many_lines, reason = "one fixed list of contracts")]
+fn kessa() -> Vec<Contract> {
+    let fit: Vec<(u32, u64, bool)> = std::iter::once((DRAKE, 1, true))
+        .chain(FIT.iter().map(|(id, _, units, _)| (*id, *units, true)))
+        .collect();
+    let under_way = W_NOW - 3 * DAY + DAY + 9 * HOUR;
+    vec![
+        trade(
+            1,
+            ContractStatus::Outstanding,
+            12 * DAY + 4 * HOUR,
+            (GILA, 1),
+            "240,000,000.00",
+        ),
+        Contract {
+            items: items(&fit),
+            price: Some(isk("50,000,000.00")),
+            start_location_id: Some(AMAMAKE),
+            bids: vec![Bid {
+                bid_id: 1,
+                bidder_id: VARR,
+                amount: isk("58,000,000.00"),
+                at: W_NOW - HOUR,
+            }],
+            ..blank(
+                2,
+                ContractKind::Auction,
+                ContractStatus::Outstanding,
+                DAY + 20 * HOUR,
+            )
+        },
+        Contract {
+            assignee_id: character_id(TAMO),
+            availability: Availability::Personal,
+            ..trade(
+                3,
+                ContractStatus::Outstanding,
+                13 * DAY + 2 * HOUR,
+                (DRAKE, 1),
+                "0.00",
+            )
+        },
+        Contract {
+            reward: Some(isk("3,800,000.00")),
+            items: items(&[(TRITANIUM, 1_000_000, false)]),
+            ..blank(
+                4,
+                ContractKind::ItemExchange,
+                ContractStatus::Outstanding,
+                6 * DAY + 11 * HOUR,
+            )
+        },
+        courier(
+            5,
+            ContractStatus::Outstanding,
+            9_800,
+            "4,500,000.00",
+            "150,000,000.00",
+        ),
+        Contract {
+            issuer_id: VARR,
+            assignee_id: character_id(KESSA),
+            start_location_id: Some(AMAMAKE),
+            ..trade(
+                6,
+                ContractStatus::Outstanding,
+                2 * DAY + 7 * HOUR,
+                (TORNADO, 1),
+                "66,000,000.00",
+            )
+        },
+        Contract {
+            acceptor_id: DACE,
+            accepted: Some(under_way),
+            ..courier(
+                7,
+                ContractStatus::InProgress,
+                10_100,
+                "5,000,000.00",
+                "210,000,000.00",
+            )
+        },
+        Contract {
+            acceptor_id: NIM,
+            completed: Some(W_NOW - DAY),
+            ..trade(
+                10,
+                ContractStatus::Finished,
+                DAY,
+                (GILA, 1),
+                "236,000,000.00",
+            )
+        },
+        Contract {
+            acceptor_id: DACE,
+            completed: Some(W_NOW - 3 * DAY),
+            ..courier(
+                12,
+                ContractStatus::Finished,
+                11_200,
+                "4,200,000.00",
+                "180,000,000.00",
+            )
+        },
+        Contract {
+            acceptor_id: PELL,
+            completed: Some(W_NOW - 4 * DAY),
+            ..courier(
+                13,
+                ContractStatus::Failed,
+                8_000,
+                "4,000,000.00",
+                "95,000,000.00",
+            )
+        },
+    ]
+}
+
+/// Tamo's contracts of the pictures.
+fn tamo() -> Vec<Contract> {
+    vec![
+        Contract {
+            issuer_id: ILSE,
+            acceptor_id: character_id(TAMO),
+            accepted: Some(W_NOW - 3 * DAY + 22 * HOUR),
+            start_location_id: Some(AMARR),
+            end_location_id: Some(JITA),
+            ..courier(
+                8,
+                ContractStatus::InProgress,
+                62_500,
+                "18,000,000.00",
+                "900,000,000.00",
+            )
+        },
+        Contract {
+            issuer_id: character_id(TAMO),
+            ..trade(
+                9,
+                ContractStatus::Outstanding,
+                -HOUR,
+                (MORPHITE, 5_000),
+                "89,000,000.00",
+            )
+        },
+        Contract {
+            issuer_id: LYRA,
+            acceptor_id: character_id(TAMO),
+            completed: Some(W_NOW - 2 * DAY),
+            ..trade(
+                11,
+                ContractStatus::Finished,
+                DAY,
+                (PLEX, 100),
+                "522,000,000.00",
+            )
+        },
+    ]
+}
+
+/// Game data, two login characters and their kept contracts.
+fn contracts_env() -> Env {
+    let env = env();
+    let db = Connection::open(env.data.join("sde.sqlite")).expect("the game data opens");
+    let group: i64 = db
+        .query_row(
+            "SELECT group_id FROM groups ORDER BY group_id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("a group");
+    let fit = FIT.iter().map(|(id, name, _, _)| (*id, *name));
+    let goods = GOODS.iter().map(|(id, name, _)| (*id, *name));
+    for (id, name) in fit.chain(goods) {
+        db.execute(
+            "INSERT OR REPLACE INTO types (type_id, name, name_lower, group_id, published, volume, \
+             packaged_volume, portion_size) VALUES (?1, ?2, ?3, ?4, 1, 0, NULL, 1)",
+            params![i64::from(id), name, name.to_lowercase(), group],
+        )
+        .expect("the item is added");
+    }
+    for (id, name) in [
+        (AMAMAKE, "Amamake VIII - Moon 2 - Amarr Factory Outpost"),
+        (AMARR, "Amarr VIII (Oris) - Emperor Family Academy"),
+    ] {
+        db.execute(
+            "INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, 30000142)",
+            params![id, name],
+        )
+        .expect("the station is added");
+    }
+    let mut store = Store::open(&env.data.join("user.sqlite"), W_NOW)
+        .expect("the store opens")
+        .store;
+    add_hub(&mut store, "Amamake", AMAMAKE);
+    add_hub(&mut store, "Amarr", AMARR);
+    let mut settings = store.settings().expect("settings");
+    settings.last_sde_check = Some(W_NOW);
+    store.save_settings(&settings).expect("settings are saved");
+    for (id, contracts) in [(KESSA, kessa()), (TAMO, tamo())] {
+        store
+            .record_contracts(id, W_NOW - 240, &contracts)
+            .expect("the contracts are kept");
+        let mut data = CharacterData::new(id);
+        data.contracts = Some(Fetched {
+            data: contracts,
+            fetched_at: W_NOW - 240,
+            last_modified: None,
+            expires: None,
+        });
+        saved::save_character(&esi_dir(&env), &data).expect("the login data is saved");
+    }
+    env
+}
+
+fn open_contracts(env: &Env, size: egui::Vec2) -> Harness<'static, App> {
+    let config = AppConfig {
+        data_dir: env.data.clone(),
+        cache_dir: env.cache.clone(),
+        fetch: Box::new(NoNetwork),
+        clock: Box::new(|| W_NOW),
+        eve: Box::new(WalletEve::new(None)),
+        market: Box::new(Prices5),
+    };
+    let mut harness = Harness::builder()
+        .with_size(size)
+        .with_max_steps(crate::SETTLE_STEPS)
+        .build_eframe(move |cc| {
+            let mut app = App::new(&cc.egui_ctx, config).expect("the app starts");
+            crate::ui::wait_for_worker(app.shared_mut());
+            app
+        });
+    crate::ui::no_images(&mut harness);
+    loaded(&mut harness);
+    harness.state_mut().show_page(Page::Contracts);
+    until(&mut harness, "the names and prices", |h| {
+        shown(h, "443.1M") && (size.x < 1_000.0 || shown(h, "Dace Tolmar"))
+    });
+    harness.run_steps(2);
+    harness
+}
+
+fn wide(env: &Env) -> Harness<'static, App> {
+    open_contracts(env, vec2(1280.0, 720.0))
+}
+
+#[test]
+fn contracts_picture_lists_every_contract() {
+    let env = contracts_env();
+    let mut harness = wide(&env);
+    for text in [
+        "All characters",
+        "Updated 4 min ago",
+        "On contract",
+        "443.1M",
+        "1.26B",
+        "Characters All",
+        "Period 30 days",
+    ] {
+        assert!(shown(&harness, text), "{text:?} is shown");
+    }
+    for (isk, row) in [
+        (
+            "+240,000,000.00",
+            ["Sell", "Open", "Public", "Jita 4-4", "12d 4h"],
+        ),
+        (
+            "+58,000,000.00",
+            ["Auction", "Open", "Public", "Amamake", "1d 20h"],
+        ),
+        (
+            "−3,800,000.00",
+            ["Buy", "Open", "Public", "Jita 4-4", "6d 11h"],
+        ),
+        (
+            "−4,500,000.00",
+            ["Courier", "Open", "150M", "Jita 4-4 to Amamake", "2d 23h"],
+        ),
+        (
+            "−66,000,000.00",
+            ["Buy", "Offered", "Varr Oksaen", "Amamake", "2d 7h"],
+        ),
+        (
+            "−5,000,000.00",
+            [
+                "Under way",
+                "210M",
+                "Dace Tolmar",
+                "Jita 4-4 to Amamake",
+                "1d 9h",
+            ],
+        ),
+        (
+            "+18,000,000.00",
+            ["Hauling", "900M", "Ilse Marn", "Amarr to Jita 4-4", "22h"],
+        ),
+        (
+            "+89,000,000.00",
+            ["Sell", "Expired", "Public", "Jita 4-4", "Tamo Rhul"],
+        ),
+        (
+            "+236,000,000.00",
+            ["Sell", "Finished", "Nim Harkon", "Jita 4-4", "Kessa Dorn"],
+        ),
+        (
+            "−522,000,000.00",
+            ["Buy", "Finished", "Lyra Voss", "Jita 4-4", "Tamo Rhul"],
+        ),
+    ] {
+        assert!(on_row(&harness, isk, &row), "{isk}: {row:?}");
+    }
+    for (label, value) in [("Sold", "236M"), ("Bought", "522M"), ("Couriers", "4.2M")] {
+        assert!(
+            shown(&harness, label) && shown(&harness, value),
+            "{label} {value}"
+        );
+    }
+    crate::ui::snapshot(&mut harness, "contracts");
+}
+
+#[test]
+fn contracts_open_picture_shows_the_items_of_the_auction() {
+    let env = contracts_env();
+    let mut harness = wide(&env);
+    assert_eq!(count(&harness, "Damage Control II"), 0);
+    harness.get_by_label("Items of Drake").click();
+    harness.run_steps(3);
+    for (units, worth) in [
+        ("6", "5,779,200.00"),
+        ("2", "3,421,000.00"),
+        ("3", "2,157,000.00"),
+        ("2,000", "873,400.00"),
+    ] {
+        assert!(on_row(&harness, worth, &[units]), "{units} at {worth}");
+    }
+    crate::ui::snapshot(&mut harness, "contracts-open");
+    let contract = harness.get_by_label("+6 items").rect();
+    let item = harness.get_by_label("Damage Control II").rect();
+    let name = harness
+        .query_all_by_label("Drake")
+        .map(|node| node.rect())
+        .find(|rect| (rect.center().y - contract.center().y).abs() < 2.0)
+        .expect("the auction's name");
+    assert!(
+        (item.left() - name.left() - 14.0).abs() < 1.0,
+        "the items sit 14 points in: {} and {}",
+        name.left(),
+        item.left()
+    );
+    // A click anywhere on the row closes it again.
+    harness.get_by_label("+58,000,000.00").click();
+    harness.run_steps(3);
+    assert_eq!(count(&harness, "Damage Control II"), 0);
+}
+
+#[test]
+fn the_filters_narrow_the_contracts() {
+    let env = contracts_env();
+    let mut harness = wide(&env);
+    harness.get_by_label("Under way 2").click();
+    harness.run_steps(3);
+    assert!(shown(&harness, "+18,000,000.00") && shown(&harness, "−5,000,000.00"));
+    assert!(!shown(&harness, "+240,000,000.00"));
+    harness.get_by_label("Characters All").click();
+    harness.run_steps(2);
+    harness
+        .get_by_role_and_label(Role::CheckBox, "Kessa Dorn")
+        .click();
+    harness.run_steps(3);
+    assert!(shown(&harness, "Under way 1") && !shown(&harness, "−5,000,000.00"));
+    assert!(shown(&harness, "89M"), "only Tamo's expired sale counts");
+}
+
+#[test]
+fn a_contract_says_on_hover_what_it_adds_to_net_worth() {
+    let env = contracts_env();
+    let mut harness = wide(&env);
+    harness.get_by_label("+6 items").hover();
+    harness.run_steps(30);
+    for text in [
+        "Bid",
+        "Items at Forge sell 5%",
+        "62,186,800.00",
+        "Net worth",
+        "Prices from 2026-12-25 19:48",
+    ] {
+        assert!(shown(&harness, text), "{text:?} is on the hover");
+    }
+}
+
+#[test]
+fn contracts_fit_a_zoomed_screen() {
+    let env = contracts_env();
+    let mut harness = open_contracts(&env, vec2(840.0, 509.0));
+    assert!(shown(&harness, "All 13") && shown(&harness, "Ended 5"));
+    crate::ui::snapshot(&mut harness, "contracts-zoomed");
+}

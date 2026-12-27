@@ -94,6 +94,7 @@ fn the_jeve_panel_lists_its_characters_and_whether_the_app_uses_them() {
         orders: None,
         jobs: None,
         wallet: None,
+        contracts: None,
     };
     harness.state_mut().shared_mut().session.replace(alt_assets);
     frames(&mut harness);

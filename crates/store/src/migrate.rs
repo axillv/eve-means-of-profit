@@ -570,6 +570,79 @@ CREATE TABLE stockpile_plans (
 );
 ";
 
+/// The contracts step of the user database layout: each character's contracts with their items,
+/// bids and changes, and what they add to a net worth record. A record made before this step has no
+/// contract amounts, so they read as unknown.
+const CONTRACTS_LAYOUT: &str = "
+CREATE TABLE contracts (
+    character_id INTEGER NOT NULL CHECK (character_id >= 0),
+    contract_id INTEGER NOT NULL CHECK (contract_id >= 1),
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    availability TEXT NOT NULL,
+    issuer_id INTEGER NOT NULL,
+    issuer_corporation_id INTEGER NOT NULL,
+    assignee_id INTEGER NOT NULL,
+    acceptor_id INTEGER NOT NULL,
+    for_corporation INTEGER NOT NULL CHECK (for_corporation IN (0, 1)),
+    title TEXT,
+    price INTEGER CHECK (price >= 0),
+    reward INTEGER CHECK (reward >= 0),
+    collateral INTEGER CHECK (collateral >= 0),
+    buyout INTEGER CHECK (buyout >= 0),
+    volume INTEGER CHECK (volume >= 0),
+    days_to_complete INTEGER CHECK (days_to_complete >= 0),
+    start_location_id INTEGER,
+    end_location_id INTEGER,
+    issued INTEGER NOT NULL,
+    expires INTEGER NOT NULL,
+    accepted INTEGER,
+    completed INTEGER,
+    items_state INTEGER NOT NULL CHECK (items_state BETWEEN 0 AND 2),
+    bids_final INTEGER NOT NULL CHECK (bids_final IN (0, 1)),
+    first_seen INTEGER NOT NULL CHECK (first_seen >= 0),
+    gone_at INTEGER CHECK (gone_at >= 0),
+    PRIMARY KEY (character_id, contract_id)
+) WITHOUT ROWID;
+CREATE TABLE contract_items (
+    character_id INTEGER NOT NULL,
+    contract_id INTEGER NOT NULL,
+    record_id INTEGER NOT NULL,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    quantity INTEGER NOT NULL CHECK (quantity >= 0),
+    raw_quantity INTEGER,
+    singleton INTEGER NOT NULL CHECK (singleton IN (0, 1)),
+    included INTEGER NOT NULL CHECK (included IN (0, 1)),
+    PRIMARY KEY (character_id, contract_id, record_id),
+    FOREIGN KEY (character_id, contract_id) REFERENCES contracts (character_id, contract_id)
+) WITHOUT ROWID;
+CREATE TABLE contract_bids (
+    character_id INTEGER NOT NULL,
+    contract_id INTEGER NOT NULL,
+    bid_id INTEGER NOT NULL,
+    bidder_id INTEGER NOT NULL,
+    amount INTEGER NOT NULL CHECK (amount >= 0),
+    at INTEGER NOT NULL,
+    PRIMARY KEY (character_id, contract_id, bid_id),
+    FOREIGN KEY (character_id, contract_id) REFERENCES contracts (character_id, contract_id)
+) WITHOUT ROWID;
+CREATE TABLE contract_changes (
+    seq INTEGER PRIMARY KEY,
+    character_id INTEGER NOT NULL,
+    contract_id INTEGER NOT NULL,
+    at INTEGER NOT NULL CHECK (at >= 0),
+    event INTEGER NOT NULL CHECK (event BETWEEN 0 AND 2),
+    status TEXT NOT NULL,
+    acceptor_id INTEGER NOT NULL,
+    asking INTEGER CHECK (asking >= 0),
+    FOREIGN KEY (character_id, contract_id) REFERENCES contracts (character_id, contract_id)
+);
+CREATE INDEX contract_changes_by_character_time ON contract_changes (character_id, at);
+ALTER TABLE net_worth_records ADD COLUMN contracts INTEGER;
+ALTER TABLE net_worth_records ADD COLUMN contract_collateral INTEGER;
+ALTER TABLE net_worth_records ADD COLUMN contract_set INTEGER REFERENCES item_sets (id);
+";
+
 /// One layout step: the SQL that builds it and, optionally, the data it copies after that SQL.
 struct Step {
     sql: &'static str,
@@ -593,6 +666,10 @@ const STEPS: &[Step] = &[
     },
     Step {
         sql: STOCKPILE_SETTINGS_LAYOUT,
+        after: None,
+    },
+    Step {
+        sql: CONTRACTS_LAYOUT,
         after: None,
     },
 ];

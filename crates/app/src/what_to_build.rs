@@ -1196,6 +1196,7 @@ mod tests {
                 last_modified: None,
                 expires: None,
             }),
+            contracts: None,
         }
     }
 

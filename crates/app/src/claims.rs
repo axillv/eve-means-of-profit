@@ -241,6 +241,7 @@ mod tests {
                 expires: None,
             }),
             wallet: None,
+            contracts: None,
         }
     }
 
