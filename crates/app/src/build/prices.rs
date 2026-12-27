@@ -189,6 +189,12 @@ impl Prices {
         self.stopped.load(Ordering::SeqCst)
     }
 
+    /// Holds `held` as if it had been downloaded.
+    #[cfg(test)]
+    pub(crate) fn hold(&self, held: Held) {
+        *lock(&self.held) = Arc::new(held);
+    }
+
     /// The copy of the market the page reads.
     pub fn held(&self) -> Arc<Held> {
         Arc::clone(&lock(&self.held))

@@ -11,9 +11,24 @@ fn a_user_file_in_another_layout_is_set_aside_with_a_notice() {
     );
     let mut harness = start(Fake::new(Latest::Status(503)), &folders);
     settle(&mut harness);
-    if !shown(&harness, "NOTICE") && shown(&harness, "1 more") {
-        harness.get_by_label("1 more").click();
-        settle(&mut harness);
+    drop_price_failure(&mut harness);
+    if !shown(&harness, "NOTICE") {
+        let more = harness
+            .query_all_by_label_contains(" more")
+            .next()
+            .map(|node| node.rect());
+        if let Some(at) = more {
+            harness.hover_at(at.center());
+            for pressed in [true, false] {
+                harness.event(Event::PointerButton {
+                    pos: at.center(),
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            settle(&mut harness);
+        }
     }
     assert!(shown(&harness, "NOTICE"));
     assert!(
@@ -77,8 +92,8 @@ fn clicking_setup_shows_its_panels_and_the_locked_pages_keep_their_layout() {
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
 
-    let plans = harness.get_by_label("Plans").rect();
-    assert_eq!(harness.query_all_by_label("Plans").count(), 1);
+    let plans = harness.get_by_label("New plan").rect();
+    assert_eq!(harness.query_all_by_label("New plan").count(), 1);
     harness.event(Event::PointerMoved(plans.center()));
     harness.event(Event::PointerButton {
         pos: plans.center(),
@@ -95,7 +110,7 @@ fn clicking_setup_shows_its_panels_and_the_locked_pages_keep_their_layout() {
         modifiers: Modifiers::NONE,
     });
     settle(&mut harness);
-    assert_eq!(harness.get_by_label("Plans").rect(), plans);
+    assert_eq!(harness.get_by_label("New plan").rect(), plans);
 
     harness.get_by_label(Page::Setup.label()).click();
     until(&mut harness, "the setup panels", |h| {
@@ -112,6 +127,7 @@ fn the_status_line_shows_the_newest_notice_and_dismiss_shows_the_next() {
     folders.set_last_check(990_000);
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     settle(&mut harness);
+    drop_price_failure(&mut harness);
     assert!(shown(&harness, "No market data yet"));
 
     let shared = harness.state_mut().shared_mut();
@@ -218,6 +234,7 @@ fn a_new_error_opens_the_card_and_hide_puts_the_front_on_the_line() {
         .build_eframe(move |cc| App::new(&cc.egui_ctx, config).expect("the app starts"));
     harness.state_mut().show_page(Page::Build);
     settle(&mut harness);
+    drop_price_failure(&mut harness);
     assert!(shown(&harness, "No market data yet"));
     {
         let shared = harness.state_mut().shared_mut();

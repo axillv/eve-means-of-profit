@@ -382,7 +382,7 @@ pub fn footer_actions(
 }
 
 /// Draws `pairs` with one optional hover text per pair, sharing the pair drawing.
-fn pairs_with_hovers(
+pub(super) fn pairs_with_hovers(
     ui: &mut Ui,
     style: &Style,
     pairs: &[Pair<'_>],

@@ -13,7 +13,6 @@ use mop_store::StoreError;
 
 use crate::Shared;
 use crate::assets::AssetsPanel;
-use crate::build::BuildPanel;
 use crate::characters::CharactersPanel;
 use crate::jobs::JobsPanel;
 use crate::kit::{self, ButtonKind, SheetHeader, add_small_button};
@@ -21,14 +20,6 @@ use crate::net_worth::NetWorthPanel;
 use crate::orders::OrdersPanel;
 use crate::table::{copy_request, has_table, resort_request, rows_moved};
 use crate::theme::Style;
-
-/// The Build panels the Panels menu lists. The Item inspector floats outside the dock.
-pub const BUILD_PANELS: [BuildPanel; 4] = [
-    BuildPanel::Plans,
-    BuildPanel::Plan,
-    BuildPanel::Steps,
-    BuildPanel::BuyList,
-];
 
 /// The Assets panels the Panels menu lists. The Item inspector floats outside the dock.
 pub const ASSETS_PANELS: [AssetsPanel; 2] = [AssetsPanel::Places, AssetsPanel::Assets];
@@ -43,17 +34,6 @@ pub const NET_WORTH_PANELS: [NetWorthPanel; 3] = [
 /// The Characters panels the Panels menu lists.
 pub const CHARACTERS_PANELS: [CharactersPanel; 2] =
     [CharactersPanel::Characters, CharactersPanel::JeveData];
-
-/// The Build page: a narrow Plans list on the left; Plan on top, then Steps and Buy list side by
-/// side below it.
-pub fn build_layout() -> DockState<BuildPanel> {
-    let mut dock = DockState::new(vec![BuildPanel::Plans]);
-    let surface = dock.main_surface_mut();
-    let [_plans, plan] = surface.split_right(NodeIndex::root(), 0.2, vec![BuildPanel::Plan]);
-    let [_plan, lower] = surface.split_below(plan, 0.35, vec![BuildPanel::Steps]);
-    surface.split_right(lower, 0.5, vec![BuildPanel::BuyList]);
-    dock
-}
 
 /// The Assets page: Places at 25%, Assets at 75%.
 pub fn assets_layout() -> DockState<AssetsPanel> {
@@ -409,6 +389,43 @@ mod tests {
     use std::rc::Rc;
     use tempfile::TempDir;
 
+    /// A page of four panels, to try the locked layout on.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SamplePanel {
+        Plans,
+        Plan,
+        Steps,
+        BuyList,
+    }
+
+    impl SamplePanel {
+        fn title(self) -> &'static str {
+            match self {
+                Self::Plans => "Plans",
+                Self::Plan => "Plan",
+                Self::Steps => "Steps",
+                Self::BuyList => "Buy list",
+            }
+        }
+    }
+
+    const SAMPLE_PANELS: [SamplePanel; 4] = [
+        SamplePanel::Plans,
+        SamplePanel::Plan,
+        SamplePanel::Steps,
+        SamplePanel::BuyList,
+    ];
+
+    /// A narrow list on the left; one panel on top, two side by side below it.
+    fn sample_layout() -> DockState<SamplePanel> {
+        let mut dock = DockState::new(vec![SamplePanel::Plans]);
+        let surface = dock.main_surface_mut();
+        let [_plans, plan] = surface.split_right(NodeIndex::root(), 0.2, vec![SamplePanel::Plan]);
+        let [_plan, lower] = surface.split_below(plan, 0.35, vec![SamplePanel::Steps]);
+        surface.split_right(lower, 0.5, vec![SamplePanel::BuyList]);
+        dock
+    }
+
     fn store(dir: &TempDir) -> Store {
         Store::open(&dir.path().join("user.sqlite"), 0)
             .expect("the store opens")
@@ -421,38 +438,38 @@ mod tests {
 
     #[test]
     fn a_saved_build_list_closes_the_panels_it_does_not_name() {
-        let mut dock = build_layout();
+        let mut dock = sample_layout();
         apply_open(
             &mut dock,
             "Plans,Buy list",
-            &BUILD_PANELS,
-            BuildPanel::title,
+            &SAMPLE_PANELS,
+            SamplePanel::title,
         );
         assert_eq!(
             tabs(&dock),
-            [BuildPanel::Plans, BuildPanel::BuyList],
+            [SamplePanel::Plans, SamplePanel::BuyList],
             "only the named panels stay open"
         );
         apply_open(
             &mut dock,
             "Plans,Buy list,Item,Foo",
-            &BUILD_PANELS,
-            BuildPanel::title,
+            &SAMPLE_PANELS,
+            SamplePanel::title,
         );
         assert_eq!(
             tabs(&dock),
-            [BuildPanel::Plans, BuildPanel::BuyList],
+            [SamplePanel::Plans, SamplePanel::BuyList],
             "Item is not a dock panel and Foo is unknown, so neither changes the page"
         );
     }
 
     #[test]
     fn toggling_a_panel_off_removes_it_and_a_page_never_empties() {
-        let mut dock = build_layout();
-        assert!(toggle(&mut dock, BuildPanel::BuyList), "Buy list closes");
+        let mut dock = sample_layout();
+        assert!(toggle(&mut dock, SamplePanel::BuyList), "Buy list closes");
         let open = tabs(&dock);
         assert_eq!(open.len(), 3, "three tabs are left");
-        assert!(!open.contains(&BuildPanel::BuyList), "Buy list is gone");
+        assert!(!open.contains(&SamplePanel::BuyList), "Buy list is gone");
 
         let mut orders = DockState::new(vec![OrdersPanel::Orders]);
         assert!(
@@ -515,18 +532,18 @@ mod tests {
         let default = with_saved(
             &store,
             "build",
-            build_layout(),
-            &BUILD_PANELS,
-            BuildPanel::title,
+            sample_layout(),
+            &SAMPLE_PANELS,
+            SamplePanel::title,
         )
         .expect("no setting is not an error");
         assert_eq!(
             tabs(&default),
             [
-                BuildPanel::Plans,
-                BuildPanel::Plan,
-                BuildPanel::Steps,
-                BuildPanel::BuyList,
+                SamplePanel::Plans,
+                SamplePanel::Plan,
+                SamplePanel::Steps,
+                SamplePanel::BuyList,
             ],
             "without a setting the page keeps its default layout"
         );
@@ -537,33 +554,33 @@ mod tests {
         let old = with_saved(
             &store,
             "build",
-            build_layout(),
-            &BUILD_PANELS,
-            BuildPanel::title,
+            sample_layout(),
+            &SAMPLE_PANELS,
+            SamplePanel::title,
         )
         .expect("the old panel list reads");
         assert_eq!(
             tabs(&old),
             [
-                BuildPanel::Plans,
-                BuildPanel::Plan,
-                BuildPanel::Steps,
-                BuildPanel::BuyList,
+                SamplePanel::Plans,
+                SamplePanel::Plan,
+                SamplePanel::Steps,
+                SamplePanel::BuyList,
             ],
             "a saved Pasted stock closes nothing"
         );
     }
 
     #[test]
-    fn the_build_layout_holds_four_tabs_in_order_with_its_fractions() {
-        let dock = build_layout();
+    fn the_sample_layout_holds_four_tabs_in_order_with_its_fractions() {
+        let dock = sample_layout();
         assert_eq!(
             tabs(&dock),
             [
-                BuildPanel::Plans,
-                BuildPanel::Plan,
-                BuildPanel::Steps,
-                BuildPanel::BuyList,
+                SamplePanel::Plans,
+                SamplePanel::Plan,
+                SamplePanel::Steps,
+                SamplePanel::BuyList,
             ]
         );
         let tree = dock.main_surface();
@@ -584,21 +601,21 @@ mod tests {
 
     #[test]
     fn closing_the_last_panel_is_refused_and_an_empty_list_keeps_one() {
-        let mut dock = build_layout();
-        for panel in [BuildPanel::Plans, BuildPanel::Plan, BuildPanel::BuyList] {
+        let mut dock = sample_layout();
+        for panel in [SamplePanel::Plans, SamplePanel::Plan, SamplePanel::BuyList] {
             assert!(toggle(&mut dock, panel), "{} closes", panel.title());
         }
         assert_eq!(
             tabs(&dock),
-            [BuildPanel::Steps],
+            [SamplePanel::Steps],
             "the last panel stays open"
         );
         assert!(
-            !toggle(&mut dock, BuildPanel::Steps),
+            !toggle(&mut dock, SamplePanel::Steps),
             "the last tab cannot close"
         );
         assert_eq!(
-            open_text(&dock, &BUILD_PANELS, BuildPanel::title),
+            open_text(&dock, &SAMPLE_PANELS, SamplePanel::title),
             "Steps",
             "the remaining panel is the saved list"
         );
@@ -611,14 +628,14 @@ mod tests {
         let saved = with_saved(
             &store,
             "build",
-            build_layout(),
-            &BUILD_PANELS,
-            BuildPanel::title,
+            sample_layout(),
+            &SAMPLE_PANELS,
+            SamplePanel::title,
         )
         .expect("the empty panel list reads");
         assert_eq!(
             tabs(&saved),
-            [BuildPanel::BuyList],
+            [SamplePanel::BuyList],
             "an empty list closes panels until one is left"
         );
     }
@@ -683,9 +700,9 @@ mod tests {
 
     #[test]
     fn the_build_page_lists_each_panel_once() {
-        let layout = build_layout();
-        assert_eq!(tabs(&layout).len(), BUILD_PANELS.len());
-        each_page_lists_each_panel_once(&layout, &BUILD_PANELS, BuildPanel::title);
+        let layout = sample_layout();
+        assert_eq!(tabs(&layout).len(), SAMPLE_PANELS.len());
+        each_page_lists_each_panel_once(&layout, &SAMPLE_PANELS, SamplePanel::title);
     }
 
     #[test]
@@ -711,20 +728,20 @@ mod tests {
 
     /// A locked page whose only panel has a table, so its header shows the table buttons. The body
     /// says the panel has a table and draws the table's first row.
-    fn table_harness() -> Harness<'static, DockState<BuildPanel>> {
+    fn table_harness() -> Harness<'static, DockState<SamplePanel>> {
         let style = Style::eve_dense();
         Harness::builder()
             .with_size(vec2(800.0, 600.0))
             .build_ui_state(
-                move |ui, dock: &mut DockState<BuildPanel>| {
+                move |ui, dock: &mut DockState<SamplePanel>| {
                     style.apply(ui.ctx());
-                    show_locked(ui, &style, dock, BuildPanel::title, |ui, panel| {
-                        let id = Id::new(BuildPanel::title(panel));
+                    show_locked(ui, &style, dock, SamplePanel::title, |ui, panel| {
+                        let id = Id::new(SamplePanel::title(panel));
                         ui.data_mut(|data| data.insert_temp(has_table(id), true));
                         ui.label("first row");
                     });
                 },
-                DockState::new(vec![BuildPanel::BuyList]),
+                DockState::new(vec![SamplePanel::BuyList]),
             )
     }
 

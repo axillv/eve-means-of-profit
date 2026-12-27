@@ -12,6 +12,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use crate::build_ui::{self, Card};
     use crate::ui::{click, hover, on_row, picture, shown, snapshot, top, until};
     use egui::vec2;
     use egui_kittest::kittest::Queryable;
@@ -1027,6 +1028,48 @@ mod tests {
         assert_eq!(
             store.stockpile_plans().expect("the links read"),
             BTreeMap::from([(plan_id, stockpile_id)])
+        );
+    }
+
+    #[test]
+    fn what_a_hub_is_short_of_becomes_a_plan_on_build() {
+        // The hub sells 14 Rifters a week, wants 7 days of them and lists 5: it is 9 short.
+        let env = env();
+        save_main(&env);
+        let hub_id = hub_with_read(&env, RIFTER, NOW - 240);
+        add_stockpile(
+            &env,
+            "Amamake builds",
+            None,
+            1,
+            vec![target(RIFTER, 0, Some(hub_id), true)],
+            vec![place_filter(JITA_4_4)],
+            Place::Location(JITA_4_4),
+        );
+        let mut harness = start(&env);
+        loaded(&mut harness);
+        click(&mut harness, "Build what is short");
+
+        assert!(shown(&harness, "Amamake builds (short)"));
+        assert_eq!(build_ui::chip_value(&harness, "Products"), "× 9");
+        assert_eq!(
+            build_ui::row(&harness, Card::Parts, "Rifter"),
+            ["Rifter", "Build", "Product", "9"]
+        );
+        // Nine Rifters take 32,000 Tritanium each, less the units Main holds at Jita.
+        let tritanium = build_ui::row(&harness, Card::Buy, "Tritanium");
+        assert_eq!(tritanium.get(1).map(String::as_str), Some("288,000"));
+        let id = harness.state().build_plan().expect("a plan on screen");
+        assert_eq!(
+            store(&env).stockpile_plans().expect("the links read").len(),
+            1
+        );
+        assert_eq!(
+            store(&env).plan_products(id).expect("the products read"),
+            [mop_core::plan::PlanProduct {
+                type_id: RIFTER,
+                quantity: 9
+            }]
         );
     }
 

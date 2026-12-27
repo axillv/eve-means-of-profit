@@ -13,7 +13,9 @@ use mop_store::Store;
 use mop_store::reservations::PlanStock;
 
 use crate::Shared;
+use crate::build::actions;
 use crate::build::state::report;
+use crate::claims;
 
 use super::data::{Contents, Row, starting_parts, stock_places};
 
@@ -127,6 +129,10 @@ pub(crate) fn clicked(
         .collect();
     let places = stock_places(sde, &cx.session, contents.materials_at);
     let now = (cx.clock)();
+    let before: BTreeSet<i64> = match cx.store.plans() {
+        Ok(plans) => plans.into_iter().map(|plan| plan.id).collect(),
+        Err(error) => return report(cx, format!("Could not make the plan: {error}")),
+    };
     let made = write(Input {
         id: contents.id,
         name: &contents.name,
@@ -141,11 +147,44 @@ pub(crate) fn clicked(
     });
     match made {
         Ok(plan) => {
+            remember_counted(plan, contents, recipes, cx);
             cx.claims.mark_stale();
+            if !before.contains(&plan) {
+                actions::start_cheaper(plan, cx);
+            }
             remembered.insert(contents.id, plan);
             *open_plan = Some(plan);
         }
         Err(text) => report(cx, text),
+    }
+}
+
+/// Remembers which jobs the plan's quantities already take into account, so linking one of them to
+/// the plan does not take it off a second time.
+fn remember_counted(plan: i64, contents: &Contents, recipes: &RecipeBook, cx: &mut Shared) {
+    let counts_jobs: BTreeMap<TypeId, bool> = split(&contents.rows, recipes)
+        .products
+        .iter()
+        .filter_map(|product| {
+            let row = contents
+                .rows
+                .iter()
+                .find(|row| row.type_id == product.type_id)?;
+            Some((row.type_id, row.by_source.jobs > 0))
+        })
+        .collect();
+    let characters: Vec<_> = cx
+        .session
+        .characters()
+        .iter()
+        .filter_map(|character| cx.session.character_data(character.id))
+        .collect();
+    let saved = cx.store.job_assignments().and_then(|assignments| {
+        let jobs = claims::jobs_already_counted(&characters, &assignments, plan, &counts_jobs);
+        claims::save_counted_jobs(&mut cx.store, plan, &jobs)
+    });
+    if let Err(error) = saved {
+        report(cx, format!("Could not save the plan: {error}"));
     }
 }
 
@@ -192,6 +231,10 @@ fn new_plan(
         .store
         .create_plan(&record, input.now)
         .map_err(|error| format!("Could not make the plan: {error}"))?;
+    // Without a character there is no stock to take or to reserve: the plan starts with none.
+    if input.characters.is_empty() {
+        return Ok(id);
+    }
     let scope = StockScope {
         characters: input.characters.clone(),
         places: input.places.clone(),
@@ -867,6 +910,42 @@ mod tests {
                 .reserving_plans()
                 .expect("the plans read")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_player_without_characters_gets_a_plan_with_no_stock() {
+        let dir = TempDir::new().expect("a temp folder");
+        let sde = fixture_sde(&dir);
+        let recipes = recipes(&sde);
+        let mut store = store(&dir);
+        let kit = kit(&mut store);
+        let rows = [row(RIFTER, "Rifter", true, 2)];
+        let characters = BTreeSet::new();
+        let places = Places::All;
+        let id = write(input(
+            &mut store,
+            kit,
+            &rows,
+            &recipes,
+            &sde,
+            &characters,
+            &places,
+            None,
+        ))
+        .expect("the plan is made");
+        assert_eq!(
+            products(&mut store, id),
+            [PlanProduct {
+                type_id: RIFTER,
+                quantity: 2
+            }]
+        );
+        assert_eq!(store.plan_stock(id).expect("the stock"), PlanStock::Pasted);
+        assert!(store.reserving_plans().expect("the plans").is_empty());
+        assert_eq!(
+            store.stockpile_plans().expect("the links"),
+            BTreeMap::from([(id, kit)])
         );
     }
 }

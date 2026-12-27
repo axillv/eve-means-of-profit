@@ -423,7 +423,7 @@ fn start_with(
     harness.state_mut().shared_mut().market = Arc::new(Prices::new(Box::new(forge)));
     harness
         .state_mut()
-        .show_page(eve_means_of_profit::rail::Page::Build);
+        .show_page(eve_means_of_profit::rail::Page::Stockpiles);
     (harness, calls)
 }
 

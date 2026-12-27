@@ -275,7 +275,7 @@ mod tests {
         crate::ui::no_images(&mut harness);
         harness
             .state_mut()
-            .show_page(eve_means_of_profit::rail::Page::Build);
+            .show_page(eve_means_of_profit::rail::Page::Jobs);
         harness
     }
 

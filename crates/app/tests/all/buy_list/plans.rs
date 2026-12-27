@@ -1,69 +1,62 @@
 use super::*;
 
-use super::copy::{copy_multibuy, paste};
-
-/// The value in the Buy list's footer row.
-fn footer_value(harness: &Harness<'_, App>) -> Money {
-    let total = harness.get_by_label("Total");
-    let cells = line_cells(harness, total);
-    let (_, value) = cells.last().expect("the value in the footer row");
-    isk(value)
-}
+use super::copy::copy_multibuy;
+use egui::Id;
+use eve_means_of_profit::table::has_table;
 
 /// The two datacores the invention buys for the whole attempts of Hobgoblin II.
-pub(super) fn assert_datacore_rows(harness: &Harness<'_, App>) {
-    assert_row(
-        harness,
-        "Datacore - Electronic Engineering",
-        &[
+pub(super) fn assert_datacore_rows(harness: &mut Harness<'_, App>) {
+    for (name, total, price, cost) in [
+        (
             "Datacore - Electronic Engineering",
-            "3",
-            "0",
-            "3",
+            "150,000",
             "50,000.00",
-            "0.30",
             "150,000.00",
-            "50,000.00",
-            "4m",
-        ],
-    );
-    assert_row(
-        harness,
-        "Datacore - Graviton Physics",
-        &[
+        ),
+        (
             "Datacore - Graviton Physics",
-            "3",
-            "0",
-            "3",
+            "131,250",
             "43,750.00",
-            "0.30",
             "131,250.00",
-            "43,750.00",
-            "4m",
-        ],
-    );
+        ),
+    ] {
+        assert_eq!(
+            build_ui::row(harness, Card::Buy, name),
+            [
+                name.to_owned(),
+                "3".to_owned(),
+                "–".to_owned(),
+                "3".to_owned(),
+                total.to_owned(),
+            ]
+        );
+        build_ui::hover(harness, Card::Buy, name, "Buy");
+        for expected in [price, "0.3 m³", cost, "Forge sell 5%, 4 min ago"] {
+            assert!(shown(harness, expected), "{name}: no {expected:?} in hover");
+        }
+    }
 }
 
 /// The six lines of the Hobgoblin II × 8 plan, as the multibuy copy writes them.
 const PLAN_COPY: &str = "Hobgoblin I\t8\nGuidance Systems\t8\nRobotics\t8\nMorphite\t8\nR.A.M.- Robotics\t8\nParticle Accelerator Unit\t8";
 
 #[test]
-fn the_rows_follow_the_plan_order() {
+fn the_rows_are_sorted_by_item() {
     let world = World::new();
     let harness = complete_list(&world, &standard_services());
     let names = [
-        "Hobgoblin I",
-        "Guidance Systems",
-        "Robotics",
-        "Morphite",
-        "R.A.M.- Robotics",
-        "Particle Accelerator Unit",
         "Datacore - Electronic Engineering",
         "Datacore - Graviton Physics",
+        "Guidance Systems",
+        "Hobgoblin I",
+        "Morphite",
+        "Particle Accelerator Unit",
+        "R.A.M.- Robotics",
+        "Robotics",
     ];
     let tops: Vec<f32> = names
         .iter()
-        .map(|name| row_anchor(&harness, name).1)
+        .map(|name| build_ui::row_top(&harness, Card::Buy, name))
         .collect();
     assert!(
         tops.windows(2).all(|pair| pair[0] < pair[1]),
@@ -75,10 +68,11 @@ fn the_rows_follow_the_plan_order() {
 fn the_buy_list_says_it_has_a_table() {
     let world = World::new();
     let harness = complete_list(&world, &standard_services());
+    let plan = harness.state().build_plan().expect("a plan on screen");
     assert_eq!(
         harness
             .ctx
-            .data(|data| data.get_temp::<bool>(has_table(Id::new("Buy list")))),
+            .data(|data| data.get_temp::<bool>(has_table(Id::new(("build buys", plan))))),
         Some(true)
     );
 }
@@ -86,36 +80,24 @@ fn the_buy_list_says_it_has_a_table() {
 #[test]
 fn the_datacores_of_the_whole_attempts_join_the_buy_list() {
     let world = World::new();
-    let unticked = invention_list(
+    let mut unticked = invention_list(
         &world,
         InventionChoice {
             invent: false,
             decryptor: None,
         },
     );
-    let harness = invention_list(
+    let without = buy_cost(&mut unticked);
+    let mut harness = invention_list(
         &world,
         InventionChoice {
             invent: true,
             decryptor: None,
         },
     );
-    assert_datacore_rows(&harness);
-    // The datacores come after the plan's lines.
-    let tops: Vec<f32> = [
-        "Particle Accelerator Unit",
-        "Datacore - Electronic Engineering",
-        "Datacore - Graviton Physics",
-    ]
-    .iter()
-    .map(|name| row_anchor(&harness, name).1)
-    .collect();
-    assert!(
-        tops.windows(2).all(|pair| pair[0] < pair[1]),
-        "the datacores are out of order: {tops:?}"
-    );
+    assert_datacore_rows(&mut harness);
     assert_eq!(
-        footer_value(&harness).checked_sub(footer_value(&unticked)),
+        buy_cost(&mut harness).checked_sub(without),
         Some(isk("281250.00"))
     );
 }
@@ -123,14 +105,15 @@ fn the_datacores_of_the_whole_attempts_join_the_buy_list() {
 #[test]
 fn the_attainment_decryptor_is_bought_for_the_attempts_it_shortens() {
     let world = World::new();
-    let unticked = invention_list(
+    let mut unticked = invention_list(
         &world,
         InventionChoice {
             invent: false,
             decryptor: None,
         },
     );
-    let harness = invention_list(
+    let without = buy_cost(&mut unticked);
+    let mut harness = invention_list(
         &world,
         InventionChoice {
             invent: true,
@@ -140,34 +123,38 @@ fn the_attainment_decryptor_is_bought_for_the_attempts_it_shortens() {
     assert_row(
         &harness,
         "Datacore - Electronic Engineering",
-        &["2", "0.20", "50,000.00", "100,000.00"],
+        &["2", "–", "2", "100,000"],
     );
-    assert_row(
-        &harness,
-        "Datacore - Graviton Physics",
-        &["2", "0.20", "43,750.00", "87,500.00"],
-    );
-    assert_row(
-        &harness,
-        "Attainment Decryptor",
-        &["2", "0.20", "1,200,000.00", "2,400,000.00"],
-    );
-    // The decryptor comes after the datacores, which come after the plan's lines.
-    let tops: Vec<f32> = [
-        "Particle Accelerator Unit",
+    build_ui::hover(
+        &mut harness,
+        Card::Buy,
         "Datacore - Electronic Engineering",
-        "Datacore - Graviton Physics",
-        "Attainment Decryptor",
-    ]
-    .iter()
-    .map(|name| row_anchor(&harness, name).1)
-    .collect();
-    assert!(
-        tops.windows(2).all(|pair| pair[0] < pair[1]),
-        "the invention lines are out of order: {tops:?}"
+        "Buy",
     );
+    for expected in ["50,000.00", "0.2 m³", "100,000.00"] {
+        assert!(shown(&harness, expected), "no {expected:?} in hover");
+    }
+    assert_row(
+        &harness,
+        "Datacore - Graviton Physics",
+        &["2", "–", "2", "87,500"],
+    );
+    build_ui::hover(
+        &mut harness,
+        Card::Buy,
+        "Datacore - Graviton Physics",
+        "Buy",
+    );
+    for expected in ["43,750.00", "0.2 m³", "87,500.00"] {
+        assert!(shown(&harness, expected), "no {expected:?} in hover");
+    }
+    assert_row(&harness, "Attainment Decryptor", &["2", "–", "2", "2.4M"]);
+    build_ui::hover(&mut harness, Card::Buy, "Attainment Decryptor", "Buy");
+    for expected in ["1,200,000.00", "0.2 m³", "2,400,000.00"] {
+        assert!(shown(&harness, expected), "no {expected:?} in hover");
+    }
     assert_eq!(
-        footer_value(&harness).checked_sub(footer_value(&unticked)),
+        buy_cost(&mut harness).checked_sub(without),
         Some(isk("2587500.00"))
     );
 }
@@ -182,28 +169,35 @@ fn a_datacore_in_stock_lowers_what_the_buy_list_and_the_copy_ask_for() {
             decryptor: None,
         },
     );
+    let before = copy_multibuy(&mut harness);
     assert!(
-        copy_multibuy(&mut harness)
-            .ends_with("Datacore - Electronic Engineering\t3\nDatacore - Graviton Physics\t3")
+        before.ends_with("Datacore - Electronic Engineering\t3\nDatacore - Graviton Physics\t3"),
+        "{before}"
     );
     paste(&mut harness, "Datacore - Electronic Engineering\t1");
     assert_eq!(
-        cells(&harness, "Datacore - Electronic Engineering"),
+        build_ui::row(&harness, Card::Buy, "Datacore - Electronic Engineering"),
         [
-            "Datacore - Electronic Engineering",
-            "3",
-            "1",
-            "2",
-            "50,000.00",
-            "0.20",
-            "100,000.00",
-            "50,000.00",
-            "4m",
+            "Datacore - Electronic Engineering".to_owned(),
+            "3".to_owned(),
+            "1".to_owned(),
+            "2".to_owned(),
+            "100,000".to_owned(),
         ]
     );
+    build_ui::hover(
+        &mut harness,
+        Card::Buy,
+        "Datacore - Electronic Engineering",
+        "Buy",
+    );
+    for expected in ["50,000.00", "0.2 m³", "100,000.00"] {
+        assert!(shown(&harness, expected), "no {expected:?} in hover");
+    }
+    let after = copy_multibuy(&mut harness);
     assert!(
-        copy_multibuy(&mut harness)
-            .ends_with("Datacore - Electronic Engineering\t2\nDatacore - Graviton Physics\t3")
+        after.ends_with("Datacore - Electronic Engineering\t2\nDatacore - Graviton Physics\t3"),
+        "{after}"
     );
 }
 

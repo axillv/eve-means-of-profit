@@ -32,10 +32,8 @@ fn a_click_on_a_steps_row_or_a_buy_list_row_picks_that_item() {
     }
     let mut harness = start(&env, FakeEve::new(Vec::new(), None), NOW);
     loaded(&mut harness);
-    rail(&mut harness, "Build");
-    harness.get_by_label("Drone 10").click();
-    harness.run();
-    // Steps comes before Buy list in the Build page, so the first PAU row is the Steps one.
+    crate::build_ui::open_plan(&mut harness, "Drone 10");
+    // The Parts card comes before the Buy list, so the first PAU row is the Parts one.
     harness
         .get_all_by_label("Particle Accelerator Unit")
         .next()
@@ -43,7 +41,7 @@ fn a_click_on_a_steps_row_or_a_buy_list_row_picks_that_item() {
         .click();
     harness.run();
     assert_eq!(harness.state_mut().shared_mut().selection.item, Some(PAU));
-    // The Buy list is drawn after Steps, so its Morphite row is the last one.
+    // The Buy list is drawn after Parts, so its Morphite row is the last one.
     harness
         .get_all_by_label("Morphite")
         .last()
@@ -54,15 +52,4 @@ fn a_click_on_a_steps_row_or_a_buy_list_row_picks_that_item() {
         harness.state_mut().shared_mut().selection.item,
         Some(MORPHITE)
     );
-}
-
-#[test]
-fn the_build_page_matches_its_snapshot() {
-    let env = env();
-    let mut harness = start(&env, FakeEve::new(Vec::new(), None), NOW);
-    loaded(&mut harness);
-    rail(&mut harness, "Build");
-    harness.remove_cursor();
-    harness.run();
-    harness.snapshot("pages-build");
 }

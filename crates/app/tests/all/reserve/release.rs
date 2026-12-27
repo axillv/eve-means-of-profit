@@ -1,16 +1,33 @@
 use super::*;
 
-/// Clicks the last node labelled `label`, which is a dialog's button when the panel has one of
-/// the same name.
-fn click_last(harness: &mut Harness<'_, App>, label: &str) {
-    let count = harness.get_all_by_label(label).count();
-    assert!(count > 0, "no node labelled {label:?}");
+/// The labels the screen draws, split at their line breaks.
+fn screen_lines(harness: &Harness<'_, App>) -> Vec<String> {
     harness
-        .get_all_by_label(label)
-        .nth(count - 1)
-        .expect("the button")
-        .click();
-    harness.run_steps(3);
+        .query_all(by().predicate(|node| node.bounding_box().is_some()))
+        .filter_map(|node| {
+            let inner = node.accesskit_node();
+            inner.label().or_else(|| inner.value())
+        })
+        .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
+        .collect()
+}
+
+/// Hovers a plan row of the open Plans list and returns whether its hover names `words`.
+fn plan_hover_names(harness: &mut Harness<'_, App>, name: &str, words: &str) -> bool {
+    let rect = harness
+        .query_all(by().role(Role::Button).label(name))
+        .last()
+        .or_else(|| harness.query_all_by_label(name).last())
+        .unwrap_or_else(|| panic!("no plan row {name:?}"))
+        .rect();
+    harness.hover_at(rect.center());
+    for _ in 0..120 {
+        harness.step();
+        if screen_lines(harness).iter().any(|line| line == words) {
+            return true;
+        }
+    }
+    false
 }
 
 #[test]
@@ -19,27 +36,17 @@ fn only_reserving_plans_show_the_reserves_label() {
     reserving_pair(&env);
     make_plan(&env, "Hobgoblin C", 2, &[HOBGOBLIN_I], "Hobgoblin I\t1");
 
-    let harness = start(&env, login());
-    let reserves: Vec<f32> = harness
-        .query_all(by().role(Role::Label).predicate(|node| {
-            node.label()
-                .or_else(|| node.value())
-                .is_some_and(|text| text.contains("reserves"))
-        }))
-        .map(|node| node.rect().center().y)
-        .collect();
-    assert_eq!(reserves.len(), 2, "{reserves:?}");
+    let mut harness = start(&env, login());
+    build_ui::open_chip(&mut harness, "Plans");
     for name in ["Hobgoblin A", "Hobgoblin B"] {
-        let row = harness.get_by_label(name).rect().center().y;
         assert!(
-            reserves.iter().any(|reserve| (reserve - row).abs() <= 3.0),
-            "{name} has no reserves label"
+            plan_hover_names(&mut harness, name, "Reserves stock"),
+            "{name} has no Reserves stock hover"
         );
     }
-    let c = harness.get_by_label("Hobgoblin C").rect().center().y;
     assert!(
-        !reserves.iter().any(|reserve| (reserve - c).abs() <= 3.0),
-        "Hobgoblin C has a reserves label"
+        !plan_hover_names(&mut harness, "Hobgoblin C", "Reserves stock"),
+        "Hobgoblin C shows Reserves stock"
     );
 }
 
@@ -49,16 +56,13 @@ fn deleting_a_reserving_plan_releases_its_claims() {
     let (_, b) = reserving_pair(&env);
 
     let mut harness = start(&env, login());
-    click(&mut harness, "Hobgoblin A");
-    click(&mut harness, "Delete");
-    assert!(shown(&harness, "Delete plan Hobgoblin A?"));
-    click_last(&mut harness, "Delete");
+    build_ui::open_plan(&mut harness, "Hobgoblin A");
+    build_ui::open_chip(&mut harness, "Plans");
+    build_ui::click(&mut harness, "Delete");
+    assert!(shown(&harness, "Delete Hobgoblin A?"));
+    build_ui::click(&mut harness, "Delete");
     assert_eq!(plan_order(&env), vec![b]);
 
-    click(&mut harness, "Hobgoblin B");
-    assert_cells(
-        &harness,
-        "Hobgoblin I",
-        &[("Need", "2"), ("Own", "2"), ("Make", "0")],
-    );
+    build_ui::open_plan(&mut harness, "Hobgoblin B");
+    assert_part(&mut harness, "Hobgoblin I", "Build", "2", Some("2"), "0");
 }

@@ -2,6 +2,7 @@ mod assets_table;
 mod assets_tree;
 mod build;
 mod build_stock;
+mod build_ui;
 mod buy_list;
 mod characters;
 mod costs;

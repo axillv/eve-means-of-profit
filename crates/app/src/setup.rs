@@ -50,7 +50,7 @@ pub(super) type ReadChannel = Arc<Mutex<Receiver<ReadResult>>>;
 
 /// The read a panel waits for: the character's name and the channel the worker answers on.
 #[derive(Debug, Clone)]
-pub(super) struct Reading {
+pub(crate) struct Reading {
     name: String,
     result: ReadChannel,
 }
@@ -449,6 +449,25 @@ fn start_read(
         cx.notices.push(Notice::error(
             "The background worker has stopped. Restart the app.",
         ));
+    }
+}
+
+/// Asks for the invention skills of a character, for a page outside Settings.
+pub(crate) fn read_invention_skills(
+    character: u64,
+    reading: &mut Option<Reading>,
+    cx: &mut Shared,
+    ctx: &Context,
+) {
+    if reading.is_none() {
+        start_read(Some(character), reading, cx, ctx);
+    }
+}
+
+/// Saves the invention skills [`read_invention_skills`] asked for, once they are in.
+pub(crate) fn take_invention_skills(reading: &mut Option<Reading>, cx: &mut Shared) {
+    if let Some(answer) = take_read(reading, cx) {
+        invention::save_answer(cx, &answer);
     }
 }
 

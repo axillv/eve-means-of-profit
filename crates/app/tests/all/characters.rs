@@ -285,7 +285,6 @@ fn rail(harness: &mut Harness<'_, App>, label: &str) {
     let hidden = match label {
         "Today" => Some(Page::Today),
         "What to build" => Some(Page::WhatToBuild),
-        "Build" => Some(Page::Build),
         _ => None,
     };
     if let Some(page) = hidden {

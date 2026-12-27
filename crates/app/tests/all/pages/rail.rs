@@ -3,7 +3,7 @@ use super::*;
 use eve_means_of_profit::rail;
 
 /// The pages on the rail, top to bottom, with Characters and Settings at the bottom.
-fn rail_pages() -> [Page; 9] {
+fn rail_pages() -> [Page; 10] {
     [
         Page::Markets,
         Page::Orders,
@@ -11,6 +11,7 @@ fn rail_pages() -> [Page; 9] {
         Page::Stockpiles,
         Page::Assets,
         Page::NetWorth,
+        Page::Build,
         Page::Jobs,
         Page::Characters,
         Page::Setup,
@@ -18,7 +19,7 @@ fn rail_pages() -> [Page; 9] {
 }
 
 /// The pages that have no rail entry.
-const HIDDEN: [Page; 3] = [Page::Today, Page::WhatToBuild, Page::Build];
+const HIDDEN: [Page; 2] = [Page::Today, Page::WhatToBuild];
 
 /// Today's panel titles on `page`, keyed by page. Markets has its own tests in `markets.rs`.
 fn page_panels(page: Page) -> &'static [&'static str] {
@@ -26,7 +27,7 @@ fn page_panels(page: Page) -> &'static [&'static str] {
         Page::Today => &["Today"],
         Page::Markets | Page::Stockpiles | Page::Wallet => &[],
         Page::WhatToBuild => &["What could I build?"],
-        Page::Build => &["Plans", "Plan", "Steps", "Buy list"],
+        Page::Build => &["New plan"],
         Page::Jobs => &["Industry jobs"],
         Page::Orders => &["Orders"],
         Page::Assets => &["Places", "Assets"],

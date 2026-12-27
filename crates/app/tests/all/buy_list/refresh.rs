@@ -12,9 +12,9 @@ fn a_request_that_blocks_does_not_stop_the_frames() {
         harness.run();
     }
     assert!(shown(&harness, "Morphite"));
-    assert!(shown(&harness, "…"));
+    assert!(shown(&harness, "Updating"));
     lock(&world.forge).hold = false;
-    settle(&mut harness, "27,500.00");
+    settle(&mut harness, "Updated 4 min ago");
 }
 
 #[test]
@@ -25,7 +25,6 @@ fn the_start_download_is_the_only_automatic_one() {
     world.at(NOW + 899);
     harness.run();
     assert_eq!(world.requests(), 1);
-    assert!(!shown(&harness, "Refresh automatically"));
     lock(&world.forge).publish(
         {
             let mut lines = standard_lines();
@@ -44,12 +43,12 @@ fn the_start_download_is_the_only_automatic_one() {
             harness.run();
         }
         assert_eq!(world.requests(), 1, "no timer asks for the file");
-        assert!(shown(&harness, "27,500.00"));
+        assert_row(&harness, "Hobgoblin I", &["275,000"]);
     }
 
-    // The player's refresh gets the new file.
-    click(&mut harness, "Refresh now");
-    settle(&mut harness, "27,600.00");
+    // The player's update gets the new file.
+    click(&mut harness, "Update");
+    settle(&mut harness, "276,000");
     assert_eq!(world.requests(), 2);
     assert_eq!(
         lock(&world.forge).calls.last(),
@@ -65,11 +64,11 @@ fn nothing_is_asked_after_the_start_download_until_the_player_asks() {
     harness.run();
     assert_eq!(world.requests(), 1);
     world.at(NOW + 300);
-    click(&mut harness, "Refresh now");
+    click(&mut harness, "Update");
     settle(&mut harness, "Prices are 9m old; next refresh in 10m");
     assert_eq!(world.requests(), 1);
     world.at(NOW + 900);
-    click(&mut harness, "Refresh now");
+    click(&mut harness, "Update");
     harness.run();
     assert_eq!(world.requests(), 2);
 }
@@ -81,7 +80,7 @@ fn opening_the_list_with_no_prices_asks_once() {
     let mut harness = start(&env, &world);
     harness.run();
     buy_list_for(&mut harness);
-    settle(&mut harness, "Oldest: 4m");
+    settle(&mut harness, "Updated 4 min ago");
     for _ in 0..20 {
         harness.run();
     }
@@ -103,26 +102,23 @@ fn a_saved_auto_refresh_setting_does_not_add_a_price_request() {
             .expect("history settings saved");
 
         let mut harness = start(&env, &world);
-        let mut marks = Vec::new();
         for _ in 0..500 {
-            harness.step();
-            marks.extend(
-                harness
-                    .state_mut()
-                    .shared_mut()
-                    .market
-                    .take_outcomes()
-                    .into_iter()
-                    .map(|outcome| outcome.explicit),
-            );
-            if !marks.is_empty() && !harness.state_mut().shared_mut().market.running() {
+            harness.run();
+            if harness
+                .state_mut()
+                .shared_mut()
+                .market
+                .published_at()
+                .is_some()
+                && !harness.state_mut().shared_mut().market.running()
+            {
                 break;
             }
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(marks, vec![false], "auto_refresh {auto}");
+        assert_eq!(world.requests(), 1, "auto_refresh {auto}");
         buy_list_for(&mut harness);
-        settle(&mut harness, "Oldest: 4m");
+        settle(&mut harness, "Updated 4 min ago");
         for _ in 0..20 {
             harness.run();
         }
@@ -139,7 +135,7 @@ fn refresh_all_at_the_rate_limit_shows_one_notice_and_keeps_the_rows() {
     let mut harness = start(&env, &world);
     harness.run();
     buy_list_for(&mut harness);
-    settle(&mut harness, "Oldest: 1s");
+    settle(&mut harness, "Updated just now");
     assert_eq!(world.requests(), 1);
 
     world.at(NOW + 899);
@@ -151,41 +147,33 @@ fn refresh_all_at_the_rate_limit_shows_one_notice_and_keeps_the_rows() {
     let older = "No character is logged in. Prices can be asked for again in 1s.";
     settle(&mut harness, older);
     assert_eq!(harness.query_all_by_label(older).count(), 1);
-    assert_row(&harness, "Robotics", &["39,990.00"]);
+    assert_row(&harness, "Robotics", &["399,900"]);
     // Too soon makes no request.
     assert_eq!(world.requests(), 1);
 }
 
 #[test]
-fn refresh_now_is_disabled_while_a_request_runs() {
+fn update_shows_updating_while_a_request_runs() {
     let world = World::new();
     let mut harness = complete_list(&world, &standard_services());
     world.at(NOW + 900);
     lock(&world.forge).hold = true;
     // The player asks for the file; the request waits on the fake.
-    click(&mut harness, "Refresh now");
-    assert!(shown(&harness, "Refreshing…"));
-    assert!(
-        harness
-            .get_by_label("Refresh now")
-            .accesskit_node()
-            .is_disabled()
-    );
+    click(&mut harness, "Update");
+    assert!(shown(&harness, "Updating"));
+    assert_eq!(world.requests(), 1);
+    // A second click while the request runs asks for nothing more.
+    click(&mut harness, "Update");
     assert_eq!(world.requests(), 1);
     lock(&world.forge).hold = false;
     for _ in 0..500 {
         harness.run();
-        if !shown(&harness, "Refreshing…") {
+        if !shown(&harness, "Updating") {
             break;
         }
     }
     assert_eq!(world.requests(), 2);
-    assert!(
-        !harness
-            .get_by_label("Refresh now")
-            .accesskit_node()
-            .is_disabled()
-    );
+    assert!(shown(&harness, "Updated 19 min ago"));
 }
 
 #[test]
@@ -204,8 +192,8 @@ fn a_first_download_that_fails_is_not_asked_again_on_its_own() {
     assert_eq!(world.requests(), 1);
     // The next request is the player's, not a timer's.
     lock(&world.forge).fault = Fault::None;
-    click(&mut harness, "Refresh now");
-    settle(&mut harness, "27,500.00");
+    click(&mut harness, "Update");
+    settle(&mut harness, "275,000");
     assert_eq!(world.requests(), 2);
 }
 
@@ -215,35 +203,30 @@ fn a_crashed_download_is_reported_and_only_the_player_asks_again() {
     let mut harness = complete_list(&world, &standard_services());
     lock(&world.forge).fault = Fault::Crash;
     world.at(NOW + 900);
-    click(&mut harness, "Refresh now");
+    click(&mut harness, "Update");
     settle(
         &mut harness,
         "Could not get market prices: the download stopped unexpectedly.",
     );
-    assert_row(&harness, "Robotics", &["39,990.00"]);
-    assert!(
-        !harness
-            .get_by_label("Refresh now")
-            .accesskit_node()
-            .is_disabled()
-    );
+    assert_row(&harness, "Robotics", &["399,900"]);
+    assert!(!shown(&harness, "Updating"));
     // The failed download is not asked again on every frame.
     let asked = world.requests();
     for _ in 0..10 {
         harness.run();
     }
     assert_eq!(world.requests(), asked);
-    // Once the download works again, only the player's refresh asks.
+    // Once the download works again, only the player's update asks.
     lock(&world.forge).fault = Fault::None;
     world.at(NOW + 1_800);
     for _ in 0..10 {
         harness.run();
     }
     assert_eq!(world.requests(), asked);
-    click(&mut harness, "Refresh now");
+    click(&mut harness, "Update");
     for _ in 0..500 {
         harness.run();
-        if !shown(&harness, "Refreshing…") {
+        if !shown(&harness, "Updating") {
             break;
         }
     }
@@ -260,19 +243,28 @@ fn a_stopped_worker_says_the_prices_cannot_refresh_until_restart() {
         .shared_mut()
         .worker
         .run(Box::new(|| panic!("a job crashed")));
+    for _ in 0..1_000 {
+        if !harness.state_mut().shared_mut().worker.run(Box::new(|| {})) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
     world.at(NOW + 900);
-    click(&mut harness, "Refresh now");
-    settle(
-        &mut harness,
-        "Prices cannot refresh until the app restarts.",
-    );
+    let before = world.requests();
+    click(&mut harness, "Update");
+    harness.run_steps(4);
+    assert!(harness.state_mut().shared_mut().market.stopped());
+    let age = harness.get_by_label("Updated 19 min ago").rect();
+    let tip = crate::ui::hover_at(&mut harness, age.center()).join("\n");
     assert!(
-        harness
-            .get_by_label("Refresh now")
-            .accesskit_node()
-            .is_disabled()
+        tip.contains("Prices cannot refresh until the app restarts."),
+        "{tip:?}"
     );
-    assert_row(&harness, "Robotics", &["39,990.00"]);
+    // Another click while stopped requests nothing.
+    click(&mut harness, "Update");
+    harness.run_steps(4);
+    assert_eq!(world.requests(), before);
+    assert_row(&harness, "Robotics", &["399,900"]);
 }
 
 #[test]
@@ -289,5 +281,6 @@ fn with_another_page_open_no_timer_request_runs() {
     harness.state_mut().show_page(Page::Build);
     harness.run();
     assert_eq!(world.requests(), 1);
+    assert!(shown(&harness, "Updated 19 min ago"));
     assert!(!shown(&harness, "Next refresh in 15m"));
 }

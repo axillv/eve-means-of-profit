@@ -109,8 +109,10 @@ fn draw_chip(
     let value_galley = super::text_galley(ui, value, colors.value, font, false);
     let pad = 10.0;
     let gap = space::XS;
+    // A chip without a label starts at its value.
+    let label_gap = if label.is_empty() { 0.0 } else { gap };
     let mark = 4.0;
-    let width = pad + label_galley.size().x + gap + value_galley.size().x + gap + mark + pad;
+    let width = pad + label_galley.size().x + label_gap + value_galley.size().x + gap + mark + pad;
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     ui.painter().rect(
         rect,
@@ -121,16 +123,16 @@ fn draw_chip(
     );
     let y = rect.center().y;
     let mut x = rect.min.x + pad;
-    for (galley, part, color) in [
-        (label_galley, label, style.mute),
-        (value_galley, value, colors.value),
+    for (galley, part, color, after) in [
+        (label_galley, label, style.mute, label_gap),
+        (value_galley, value, colors.value, gap),
     ] {
         let pos = pos2(x, y - galley.size().y / 2.0);
         let part_rect = Rect::from_min_size(pos, galley.size());
         // The parts stay readable on their own; only the chip itself takes the click.
         ui.interact(part_rect, response.id.with(part), Sense::hover())
             .widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), part));
-        x += galley.size().x + gap;
+        x += galley.size().x + after;
         ui.painter().galley(pos, galley, color);
     }
     let tip = vec![
@@ -145,7 +147,7 @@ fn draw_chip(
         WidgetInfo::labeled(
             WidgetType::Button,
             ui.is_enabled(),
-            format!("{label} {value}"),
+            format!("{label} {value}").trim_start(),
         )
     });
     response

@@ -54,7 +54,9 @@ fn with_the_keep_refreshing_choice_off_no_price_is_asked_again() {
         &folders,
         Arc::clone(&clock),
     );
-    until(&mut harness, "the build pages", build_page_shown);
+    // The Build page now turns every price answer into a notice; stay off it to read the answers.
+    harness.state_mut().show_page(Page::Assets);
+    harness.run_steps(2);
 
     assert_eq!(
         wait_for_prices(&mut harness, 1),
@@ -87,7 +89,9 @@ fn with_the_keep_refreshing_choice_on_the_prices_are_asked_again_every_fifteen_m
         &folders,
         Arc::clone(&clock),
     );
-    until(&mut harness, "the build pages", build_page_shown);
+    // The Build page now turns every price answer into a notice; stay off it to read the answers.
+    harness.state_mut().show_page(Page::Assets);
+    harness.run_steps(2);
 
     assert_eq!(
         wait_for_prices(&mut harness, 1),
@@ -145,7 +149,9 @@ fn turning_the_keep_refreshing_choice_on_asks_once_then_waits_its_gap() {
         &folders,
         Arc::clone(&clock),
     );
-    until(&mut harness, "the build pages", build_page_shown);
+    // The Build page now turns every price answer into a notice; stay off it to read the answers.
+    harness.state_mut().show_page(Page::Assets);
+    harness.run_steps(2);
 
     assert_eq!(
         wait_for_prices(&mut harness, 1),
@@ -206,7 +212,9 @@ fn turning_the_keep_refreshing_choice_off_and_on_again_asks_at_once() {
         &folders,
         Arc::clone(&clock),
     );
-    until(&mut harness, "the build pages", build_page_shown);
+    // The Build page now turns every price answer into a notice; stay off it to read the answers.
+    harness.state_mut().show_page(Page::Assets);
+    harness.run_steps(2);
 
     assert_eq!(
         wait_for_prices(&mut harness, 1),

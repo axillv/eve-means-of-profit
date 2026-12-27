@@ -1,20 +1,21 @@
 use super::*;
 
-use eve_means_of_profit::theme::Style;
+use mop_core::stockpile::{Place, Stockpile, Target};
+use mop_store::PlanRecord;
 use rusqlite::Connection;
 
-/// Saves an empty plan named `name` in the env's store.
+/// Saves a plan named `name` for ten Hobgoblin II in the env's store.
 fn seed_plan(env: &Env, name: &str) {
     let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
         .expect("the store opens")
         .store;
     store
         .create_plan(
-            &mop_store::PlanRecord {
+            &PlanRecord {
                 id: 0,
                 name: name.to_owned(),
-                product: 0,
-                quantity: 1,
+                product: 2456,
+                quantity: 10,
                 build: std::collections::BTreeSet::new(),
                 me: std::collections::BTreeMap::new(),
                 manufacturing: None,
@@ -43,61 +44,94 @@ fn plan_count(harness: &mut Harness<'_, App>) -> usize {
         .len()
 }
 
-/// Clicks the `New plan` empty-state button of the panel titled `panel`, out of the up to four
-/// such buttons a Build with no plan on screen draws.
-fn click_new_plan_in(harness: &mut Harness<'_, App>, panel: &str) {
-    let plan_left = harness.get_by_label("Plan").rect().min.x;
-    // A card's header title sits one stroke and one sheet pad inside the panel, so the panel's
-    // left edge is that much left of the title.
-    let inset = Style::eve_dense().sizes.sheet_pad + 1.0;
-    let buy_left = harness.get_by_label("Buy list").rect().min.x - inset;
-    let steps_top = harness.get_by_label("Steps").rect().min.y;
-    let node = harness
-        .get_all_by_label("New plan")
-        .find(|node| match panel {
-            "Plans" => node.rect().min.x < plan_left,
-            "Buy list" => node.rect().min.x >= buy_left,
-            "Steps" => node.rect().min.x < buy_left && node.rect().min.y >= steps_top,
-            _ => node.rect().min.x < buy_left && node.rect().min.y < steps_top,
-        })
-        .unwrap_or_else(|| panic!("the New plan button of {panel}"));
-    node.click();
-    harness.run_steps(6);
+/// The names of the plans in the running app's store, in list order.
+fn stored_names(harness: &mut Harness<'_, App>) -> Vec<String> {
+    harness
+        .state_mut()
+        .shared_mut()
+        .store
+        .plans()
+        .expect("the plans")
+        .into_iter()
+        .map(|plan| plan.name)
+        .collect()
+}
+
+/// The top edge of the plan row named `name` in the open Plans popover.
+fn plan_row_top(harness: &Harness<'_, App>, name: &str) -> f32 {
+    harness
+        .query_all(by().role(Role::Button).label(name))
+        .next()
+        .unwrap_or_else(|| panic!("no plan row {name:?}"))
+        .rect()
+        .min
+        .y
 }
 
 #[test]
 fn plans_are_made_copied_renamed_and_deleted() {
-    let env = make_env(&[]);
+    let env = make_env(&standard_facilities());
     let mut harness = start(&env);
     harness.run();
-    click(&mut harness, "New plan");
-    click(&mut harness, "New");
-    assert!(shown(&harness, "New plan"));
-    assert!(shown(&harness, "New plan 2"));
 
-    click(&mut harness, "New plan");
+    create_plan(&mut harness, "hobgoblin", "Hobgoblin II", "10");
+    assert!(shown(&harness, "Hobgoblin II × 10"));
+    create_plan(&mut harness, "hobgoblin", "Hobgoblin II", "10");
+    assert!(shown(&harness, "Hobgoblin II × 10 2"));
+    assert_eq!(plan_count(&mut harness), 2);
+
+    open_plan(&mut harness, "Hobgoblin II × 10");
+    open_chip(&mut harness, "Plans");
     click(&mut harness, "Duplicate");
-    assert!(shown(&harness, "New plan (copy)"));
-
-    click(&mut harness, "New plan 2");
-    click(&mut harness, "Delete");
-    assert!(shown(&harness, "Delete plan New plan 2?"));
-    click(&mut harness, "Cancel");
-    assert!(shown(&harness, "New plan 2"));
-
-    // The list is in the user's order, not by name: the renamed plan keeps its place between
-    // its neighbours.
-    let (first, copy) = (
-        top_of(&harness, "New plan"),
-        top_of(&harness, "New plan (copy)"),
+    assert!(
+        shown(&harness, "Hobgoblin II × 10 (copy)"),
+        "names: {:?} selected: {:?}",
+        stored_names(&mut harness),
+        harness.state().build_plan()
     );
-    assert!(first < top_of(&harness, "New plan 2") && top_of(&harness, "New plan 2") < copy);
+    assert_eq!(plan_count(&mut harness), 3);
+
+    // The list is in the user's order, not by name: the copy is last and a renamed plan keeps
+    // its place between its neighbours.
+    open_plan(&mut harness, "Hobgoblin II × 10 2");
+    open_chip(&mut harness, "Plans");
+    click(&mut harness, "Delete");
+    assert!(shown(&harness, "Delete Hobgoblin II × 10 2?"));
+    click(&mut harness, "Cancel");
+    assert_eq!(plan_count(&mut harness), 3);
+    assert_eq!(
+        stored_names(&mut harness),
+        [
+            "Hobgoblin II × 10",
+            "Hobgoblin II × 10 2",
+            "Hobgoblin II × 10 (copy)"
+        ]
+    );
+    let (first, second, copy) = (
+        plan_row_top(&harness, "Hobgoblin II × 10"),
+        plan_row_top(&harness, "Hobgoblin II × 10 2"),
+        plan_row_top(&harness, "Hobgoblin II × 10 (copy)"),
+    );
+    assert!(first < second && second < copy);
+
     click(&mut harness, "Rename");
-    type_into(&mut harness, "New plan 2", "Hobgoblin 10");
-    click(&mut harness, "Rename");
+    set_field(&mut harness, "Plan name", "Hobgoblin 10");
+    click(&mut harness, "Save");
     assert!(shown(&harness, "Hobgoblin 10"));
-    let renamed = top_of(&harness, "Hobgoblin 10");
-    assert!(first < renamed && renamed < copy);
+    assert_eq!(
+        stored_names(&mut harness),
+        [
+            "Hobgoblin II × 10",
+            "Hobgoblin 10",
+            "Hobgoblin II × 10 (copy)"
+        ]
+    );
+    let renamed = plan_row_top(&harness, "Hobgoblin 10");
+    assert!(
+        first < renamed && renamed < copy,
+        "{first} {renamed} {copy}"
+    );
+    close(&mut harness);
 }
 
 #[test]
@@ -105,97 +139,235 @@ fn product_search_lists_only_types_with_a_recipe() {
     let env = make_env(&standard_facilities());
     let mut harness = start(&env);
     harness.run();
-    click(&mut harness, "New plan");
-    type_into(&mut harness, "", "hobgoblin");
+    type_in(&mut harness, "Search items", "hobgoblin");
     assert!(shown(&harness, "Hobgoblin I"));
     assert!(shown(&harness, "Hobgoblin II"));
     assert!(!shown(&harness, "Hobgoblin II Blueprint"));
 }
 
 #[test]
-fn leaving_an_edited_plan_asks_before_it_goes() {
+fn leaving_an_edited_plan_saves_it_without_asking() {
     let env = make_env(&standard_facilities());
     let mut harness = start(&env);
     harness.run();
     hobgoblin_ii_plan(&mut harness);
-    click(&mut harness, "New");
-    assert!(shown(&harness, "Save changes to New plan?"));
+
+    open_chip(&mut harness, "Products");
+    enter(&mut harness, "Quantity Hobgoblin II", "11");
+    assert_eq!(chip_value(&harness, "Products"), "× 11");
+    assert!(!shown(&harness, "(unsaved)"));
+    assert!(!shown(&harness, "Save"));
+    let id = harness.state().build_plan().expect("a plan on screen");
+    assert_eq!(
+        harness
+            .state_mut()
+            .shared_mut()
+            .store
+            .plan_products(id)
+            .expect("the products"),
+        [mop_core::plan::PlanProduct {
+            type_id: 2456,
+            quantity: 11,
+        }]
+    );
+
+    // Opening the first step leaves no question behind; Cancel comes back to the saved plan.
+    close(&mut harness);
+    open_chip(&mut harness, "Plans");
+    click(&mut harness, "+ Plan");
+    assert!(has_field(&harness, "Search items"));
+    assert!(!shown(&harness, "Save changes to Hobgoblin II × 10?"));
     click(&mut harness, "Cancel");
-    assert!(shown(&harness, "PLAN  Hobgoblin II × 10 (unsaved)"));
+    assert!(!has_field(&harness, "Search items"));
+    assert_eq!(chip_value(&harness, "Products"), "× 11");
 }
 
 #[test]
-fn a_fresh_build_says_why_each_panel_is_empty_and_new_plan_makes_one() {
+fn a_fresh_build_shows_the_new_plan_card() {
     let env = make_env(&standard_facilities());
     let mut harness = start(&env);
     harness.run();
 
-    assert!(shown(&harness, "No plans yet."));
-    assert!(shown(
-        &harness,
-        "A plan starts with a product and a quantity, then gives you a buy list to paste into EVE."
-    ));
-    assert_eq!(harness.get_all_by_label("No plan on screen.").count(), 3);
-    for what in [
-        "Pick one in the Plans list, or start a new plan with a product and a quantity.",
-        "The steps, and what to build or buy, show when you pick a plan.",
-        "What to buy, and the list to paste into EVE, shows when you pick a plan.",
-    ] {
-        assert!(shown(&harness, what), "{what:?} shows");
-    }
-    assert!(!shown(&harness, "No plan selected."));
-    assert_eq!(harness.get_all_by_label("New plan").count(), 4);
-    // None of the panels' own chrome, tables or footers shows.
+    assert!(shown(&harness, "New plan"));
+    assert!(shown(&harness, "Product"));
+    assert!(shown(&harness, "Quantity"));
+    assert!(shown(&harness, "Plan"));
+    assert_eq!(field_text(&harness, "Quantity"), "10");
+    assert!(!shown(&harness, "No plans yet."));
+    assert!(!shown(&harness, "No plan on screen."));
+    assert!(!shown(&harness, "Plans"));
+    assert!(!shown(&harness, "Parts"));
+    assert!(!shown(&harness, "Buy list"));
     for text in ["Columns", "Only these:", "Save", "Pasted stock…"] {
         assert!(!shown(&harness, text), "{text:?} is not drawn");
     }
+}
 
-    click_new_plan_in(&mut harness, "Plans");
-    assert!(!shown(&harness, "No plans yet."));
-    assert!(!shown(&harness, "No plan on screen."));
+#[test]
+fn creating_a_plan_from_the_first_step_saves_and_shows_it() {
+    let env = make_env(&standard_facilities());
+    let mut harness = start(&env);
+    harness.run();
+
+    type_in(&mut harness, "Search items", "hobgoblin");
+    click(&mut harness, "Hobgoblin II");
+    type_in(&mut harness, "Quantity", "10");
+    click(&mut harness, "Plan");
+
+    assert!(!has_field(&harness, "Search items"));
     assert_eq!(plan_count(&mut harness), 1);
-    assert!(shown(&harness, "PLAN  no product yet × 1"));
+    assert_eq!(stored_names(&mut harness), ["Hobgoblin II × 10"]);
+    let id = harness.state().build_plan().expect("the plan is open");
+    let record = harness
+        .state_mut()
+        .shared_mut()
+        .store
+        .plan(id)
+        .expect("the plan reads")
+        .expect("the plan exists");
+    assert_eq!((record.product, record.quantity), (2456, 10));
+    assert_eq!(
+        harness
+            .state_mut()
+            .shared_mut()
+            .store
+            .plan_products(id)
+            .expect("the products"),
+        [mop_core::plan::PlanProduct {
+            type_id: 2456,
+            quantity: 10,
+        }]
+    );
+    assert!(shown(&harness, "Hobgoblin II × 10"));
+    assert_eq!(chip_value(&harness, "Plans"), "1");
+    assert_eq!(chip_value(&harness, "Products"), "× 10");
+    assert!(has_row(&harness, Card::Parts, "Hobgoblin II"));
 }
 
 #[test]
-fn a_saved_plan_with_none_selected_says_why_in_three_panels_and_any_new_plan_opens_one() {
-    for panel in ["Plan", "Steps", "Buy list"] {
-        let env = make_env(&standard_facilities());
-        seed_plan(&env, "Old plan");
-        let mut harness = start(&env);
-        harness.run();
+fn the_first_step_cancel_shows_the_plans_again() {
+    let env = make_env(&standard_facilities());
+    seed_plan(&env, "Old plan");
+    let mut harness = start(&env);
+    harness.run();
+    assert!(shown(&harness, "Old plan"));
+    assert!(!has_field(&harness, "Search items"));
 
-        assert!(!shown(&harness, "No plans yet."));
-        assert_eq!(harness.get_all_by_label("No plan on screen.").count(), 3);
-        assert!(shown(
-            &harness,
-            "Pick one in the Plans list, or start a new plan with a product and a quantity."
-        ));
-        assert!(shown(
-            &harness,
-            "The steps, and what to build or buy, show when you pick a plan."
-        ));
-        assert!(shown(
-            &harness,
-            "What to buy, and the list to paste into EVE, shows when you pick a plan."
-        ));
-        assert!(!shown(&harness, "No plan selected."));
-        // The Plans panel keeps its list and toolbar.
-        assert!(shown(&harness, "Old plan"));
-        assert!(shown(&harness, "New"));
+    open_chip(&mut harness, "Plans");
+    click(&mut harness, "+ Plan");
+    assert!(has_field(&harness, "Search items"));
+    assert!(shown(&harness, "Cancel"));
+    click(&mut harness, "Cancel");
+    assert!(!has_field(&harness, "Search items"));
+    assert!(shown(&harness, "Old plan"));
+    assert_eq!(chip_value(&harness, "Plans"), "1");
+    assert_eq!(plan_count(&mut harness), 1);
+}
 
-        click_new_plan_in(&mut harness, panel);
-        assert!(
-            !shown(&harness, "No plan on screen."),
-            "a click in {panel} opens a plan"
-        );
-        assert_eq!(plan_count(&mut harness), 2);
-        assert!(shown(&harness, "PLAN  no product yet × 1"));
+#[test]
+fn build_what_is_short_makes_the_stockpiles_plan_and_opens_it() {
+    let env = make_env(&standard_facilities());
+    {
+        let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+            .expect("the store opens")
+            .store;
+        let id = store
+            .create_stockpile("Kit", None)
+            .expect("the stockpile is made");
+        store
+            .save_stockpile(&Stockpile {
+                id,
+                name: "Kit".to_owned(),
+                group: None,
+                multiplier: 1,
+                targets: vec![Target {
+                    type_id: 587,
+                    units: 10,
+                    ignore_multiplier: false,
+                    follows: None,
+                    build: false,
+                }],
+                includes: Vec::new(),
+                filters: Vec::new(),
+                warn_under: 50,
+                freight: None,
+                materials_at: Place::Everywhere,
+            })
+            .expect("the stockpile is saved");
     }
+    let mut harness = start(&env);
+    harness.run();
+
+    assert!(shown(&harness, "Kit"));
+    assert!(shown(&harness, "1 item short"));
+    click(&mut harness, "Build what is short");
+    harness.run_steps(8);
+    assert!(!has_field(&harness, "Search items"));
+    assert_eq!(plan_count(&mut harness), 1);
+    assert_eq!(stored_names(&mut harness), ["Kit (short)"]);
+    assert!(shown(&harness, "Kit (short)"));
+    let id = harness.state().build_plan().expect("the plan is open");
+    assert_eq!(
+        harness
+            .state_mut()
+            .shared_mut()
+            .store
+            .plan_products(id)
+            .expect("the products"),
+        [mop_core::plan::PlanProduct {
+            type_id: 587,
+            quantity: 10,
+        }]
+    );
+    assert!(has_row(&harness, Card::Parts, "Rifter"));
 }
 
 #[test]
-fn a_store_error_in_the_plans_panel_is_not_empty() {
+fn a_still_page_is_not_worked_out_again_and_an_edit_works_it_out() {
+    let env = make_env(&standard_facilities());
+    let mut harness = start(&env);
+    harness.run();
+    hobgoblin_ii_plan(&mut harness);
+
+    let loads = harness.state().build_loads();
+    harness.run_steps(2);
+    assert_eq!(harness.state().build_loads(), loads);
+
+    open_chip(&mut harness, "Products");
+    enter(&mut harness, "Quantity Hobgoblin II", "11");
+    close(&mut harness);
+    assert!(harness.state().build_loads() > loads);
+    let id = harness.state().build_plan().expect("the plan is open");
+    assert_eq!(
+        harness
+            .state_mut()
+            .shared_mut()
+            .store
+            .plan_products(id)
+            .expect("the products"),
+        [mop_core::plan::PlanProduct {
+            type_id: 2456,
+            quantity: 11,
+        }]
+    );
+}
+
+#[test]
+fn a_saved_plan_opens_on_start() {
+    let env = make_env(&standard_facilities());
+    seed_plan(&env, "Old plan");
+    let mut harness = start(&env);
+    harness.run();
+
+    assert!(shown(&harness, "Old plan"));
+    assert_eq!(chip_value(&harness, "Plans"), "1");
+    assert!(!has_field(&harness, "Search items"));
+    assert!(has_row(&harness, Card::Parts, "Hobgoblin II"));
+    assert!(shown(&harness, "Buy list"));
+}
+
+#[test]
+fn a_store_error_says_the_plans_failed_to_load() {
     let env = make_env(&[]);
     let mut harness = start(&env);
     harness.run();
@@ -205,12 +377,15 @@ fn a_store_error_in_the_plans_panel_is_not_empty() {
         .expect("the plans table drops");
     harness.run();
 
-    assert!(!shown(&harness, "No plans yet."));
+    assert!(shown(&harness, "Plans failed to load."));
+    assert!(!shown(&harness, "New plan"));
     assert!(
         harness
-            .query_all_by_label_contains("Could not read the plans")
-            .next()
-            .is_some(),
-        "the panel keeps its own error"
+            .state_mut()
+            .shared_mut()
+            .notices
+            .iter()
+            .any(|notice| notice.text.contains("Could not read the plans")),
+        "the notice says what failed"
     );
 }

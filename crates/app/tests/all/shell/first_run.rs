@@ -89,13 +89,14 @@ fn a_later_start_shows_the_build_pages_without_the_welcome() {
 }
 
 #[test]
-fn the_rail_offers_setup_and_hides_build_once_the_pages_are_shown() {
+fn the_rail_offers_build_and_setup_once_the_pages_are_shown() {
     let folders = Folders::new();
     folders.install_game_data();
     folders.set_last_check(990_000);
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
-    assert_eq!(harness.query_all_by_label("Build").count(), 0);
+    // The rail entry and the title of the page.
+    assert_eq!(harness.query_all_by_label("Build").count(), 2);
     assert_eq!(harness.query_all_by_label(Page::Setup.label()).count(), 1);
     harness.get_by_label(Page::Setup.label()).click();
     until(&mut harness, "the setup panels", |h| {
@@ -139,8 +140,8 @@ fn the_locked_pages_show_each_panel_title_once_and_no_tab_bar() {
     folders.set_last_check(990_000);
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
-    for panel in ["Plans", "Plan", "Steps", "Buy list"] {
-        assert_eq!(harness.query_all_by_label(panel).count(), 1, "{panel}");
+    for (panel, count) in [("New plan", 1), ("Product", 1), ("Quantity", 2)] {
+        assert_eq!(harness.query_all_by_label(panel).count(), count, "{panel}");
     }
     harness.get_by_label(Page::Setup.label()).click();
     until(&mut harness, "the setup panels", |h| {
@@ -174,7 +175,9 @@ fn the_status_line_shows_the_update_progress_while_the_download_runs() {
     until(&mut harness, "the notice", |h| {
         shown(h, "Game data build 3607800 is available.")
     });
-    harness.get_by_label("Update").click();
+    drop_price_failure(&mut harness);
+    harness.run_steps(2);
+    click_notice_update(&mut harness);
     until(&mut harness, "the update progress", |h| {
         h.query_all_by_label_contains("Updating game data:")
             .next()

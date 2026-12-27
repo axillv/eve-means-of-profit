@@ -12,6 +12,7 @@ use mop_sde::invention::InventionSkill;
 
 use super::parts::{after_field, from_right, level_choices, mute};
 use crate::Shared;
+use crate::build::SKILLS_FROM;
 use crate::kit::cards::{THIN_LABEL, dialog_form_card};
 use crate::kit::controls;
 use crate::status::Notice;
@@ -101,8 +102,37 @@ fn apply_read(panel: &mut Panel, cx: &mut Shared, answer: super::ReadAnswer) {
         standings: _,
     } = answer;
     if save_read(panel, cx, &skills) {
+        remember_reader(cx, Some(&name));
         cx.notices
             .push(Notice::info(format!("Read invention skills from {name}.")));
+    }
+}
+
+/// Saves every invention skill of a character read for another page, and says so.
+pub(super) fn save_answer(cx: &mut Shared, answer: &super::ReadAnswer) {
+    let mut panel = Panel {
+        game: Some(skill_list(cx)),
+        ..Panel::default()
+    };
+    if save_read(&mut panel, cx, &answer.skills) {
+        remember_reader(cx, Some(&answer.name));
+        cx.notices.push(Notice::info(format!(
+            "Read invention skills from {}.",
+            answer.name
+        )));
+    }
+}
+
+/// Keeps whose skills the saved levels are, or forgets it once a level was set by hand.
+fn remember_reader(cx: &mut Shared, name: Option<&str>) {
+    let saved = match name {
+        Some(name) => cx.store.set_setting(SKILLS_FROM, name),
+        None => cx.store.clear_setting(SKILLS_FROM),
+    };
+    if let Err(error) = saved {
+        cx.notices.push(Notice::error(format!(
+            "Could not save the invention skills: {error}"
+        )));
     }
 }
 
@@ -148,13 +178,18 @@ fn load(panel: &mut Panel, cx: &mut Shared) {
             "Could not load the invention skills: {error}"
         ))),
     }
-    panel.game = Some(match cx.sde.as_ref() {
+    panel.game = Some(skill_list(cx));
+}
+
+/// The invention skills of the game data.
+fn skill_list(cx: &Shared) -> SkillList {
+    match cx.sde.as_ref() {
         None => SkillList::NoData,
         Some(sde) => match sde.invention_skills() {
             Ok(skills) => SkillList::Ready(skills),
             Err(error) => SkillList::Failed(error.to_string()),
         },
-    });
+    }
 }
 
 fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
@@ -251,6 +286,7 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
         match cx.store.set_invention_skill(type_id, level) {
             Ok(()) => {
                 skills.insert(type_id, level);
+                remember_reader(cx, None);
             }
             Err(error) => cx.notices.push(Notice::error(format!(
                 "Could not save the invention skills: {error}"
