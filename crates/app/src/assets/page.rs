@@ -1337,16 +1337,15 @@ fn draw_items_body(
     let mut draw = |ui: &mut Ui, key: u64, column_id: &'static str| -> bool {
         draw_items_cell(ui, style, sep, density, items, key, column_id)
     };
-    let response = Table::new(Id::new("Assets"), &columns_list)
-        .fill()
+    let table = Table::new(Id::new("Assets"), &columns_list)
+        .in_card()
         .start(BTreeSet::new(), Some((VALUE_COLUMN, Direction::Descending)));
-    let response = if group == Group::None {
-        response
-            .no_arrows()
-            .show_with(ui, style, density, &items.rows, None, &mut draw)
+    let table = if group == Group::None {
+        table
     } else {
-        response.show_with(ui, style, density, &items.rows, None, &mut draw)
+        table.with_arrows()
     };
+    let response = table.show_with(ui, style, density, &items.rows, None, &mut draw);
     if let Some(key) = response.clicked
         && let Some(&position) = items.index.get(&key)
         && let Some(entry) = items.entries.get(position)

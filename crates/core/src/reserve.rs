@@ -18,7 +18,7 @@ use crate::industry::{RecipeBook, TypeId};
 use crate::plan::{Plan, PlanError, PlanInput, PlanProduct, PlanProducts};
 use crate::stock::{CharacterId, ItemId, LocationId, Places, ResolvedAsset, StockScope};
 use crate::stockpile::{
-    Held, Line, Source, Status, Stock, Stockpile, StockpileError, have, matches_any,
+    Held, HubNeeds, Line, Source, Status, Stock, Stockpile, StockpileError, have, matches_any,
 };
 
 /// How a stockpile's Short counts stock: after the plans' claims, or with everything in stock.
@@ -268,8 +268,9 @@ pub fn claimed_lines(
     locate: &dyn Fn(LocationId) -> Option<(u32, u32)>,
     claims: &Claims,
     mode: ShortMode,
+    needs: &HubNeeds,
 ) -> Result<Vec<ClaimedLine>, StockpileError> {
-    let lines = have(id, all, stock, locate)?;
+    let lines = have(id, all, stock, locate, needs)?;
     let filters = &all.get(&id).ok_or(StockpileError::Missing(id))?.filters;
 
     let mut claimed: BTreeMap<TypeId, u64> = BTreeMap::new();
@@ -327,10 +328,21 @@ pub fn claimed_lines(
         .collect()
 }
 
-/// The running jobs that no plan has been assigned to yet, as stock held at their place.
-pub fn unassigned(jobs: &[RunningJob], assignments: &BTreeMap<i64, i64>) -> Vec<Held> {
+/// The running jobs that count as stock: those linked to no plan, and those linked to a plan
+/// that has the job's product among its products. A plan never takes its own product from stock,
+/// so nothing else uses that output. `products` holds each plan's products by plan id.
+pub fn counted_jobs(
+    jobs: &[RunningJob],
+    assignments: &BTreeMap<i64, i64>,
+    products: &BTreeMap<i64, BTreeSet<TypeId>>,
+) -> Vec<Held> {
     jobs.iter()
-        .filter(|job| !assignments.contains_key(&job.job_id))
+        .filter(|job| match assignments.get(&job.job_id) {
+            None => true,
+            Some(plan_id) => products
+                .get(plan_id)
+                .is_some_and(|built| built.contains(&job.product)),
+        })
         .map(|job| Held {
             character_id: job.character_id,
             type_id: job.product,
@@ -558,15 +570,20 @@ mod tests {
                         type_id: 200,
                         units: 10,
                         ignore_multiplier: false,
+                        ..Target::default()
                     },
                     Target {
                         type_id: 300,
                         units: 60,
                         ignore_multiplier: false,
+                        ..Target::default()
                     },
                 ],
                 includes: Vec::new(),
                 filters,
+                warn_under: 50,
+                freight: None,
+                materials_at: Place::Everywhere,
             },
         )])
     }
@@ -577,6 +594,34 @@ mod tests {
             place,
             sources: BTreeSet::from([source]),
         }
+    }
+
+    /// One stockpile that counts every character's running jobs for one target.
+    fn jobs_stockpile(target: TypeId, units: u64) -> BTreeMap<i64, Stockpile> {
+        BTreeMap::from([(
+            1,
+            Stockpile {
+                id: 1,
+                name: "Kit".to_owned(),
+                group: None,
+                multiplier: 1,
+                targets: vec![Target {
+                    type_id: target,
+                    units,
+                    ignore_multiplier: false,
+                    ..Target::default()
+                }],
+                includes: Vec::new(),
+                filters: vec![location_filter(
+                    Characters::All,
+                    Place::Everywhere,
+                    Source::Jobs,
+                )],
+                warn_under: 50,
+                freight: None,
+                materials_at: Place::Everywhere,
+            },
+        )])
     }
 
     fn line_for(lines: &[ClaimedLine], type_id: TypeId) -> &ClaimedLine {
@@ -879,8 +924,16 @@ mod tests {
         let rows = assets();
         let stock = stock_of(&rows);
 
-        let after =
-            claimed_lines(1, &all, &stock, &locate, &got, ShortMode::AfterPlans).expect("lines");
+        let after = claimed_lines(
+            1,
+            &all,
+            &stock,
+            &locate,
+            &got,
+            ShortMode::AfterPlans,
+            &HubNeeds::new(),
+        )
+        .expect("lines");
         let part = line_for(&after, 200);
         assert_eq!(part.line.total, 7);
         assert_eq!(part.claimed, 7);
@@ -895,8 +948,16 @@ mod tests {
             (0, 60, Status::Short)
         );
 
-        let now =
-            claimed_lines(1, &all, &stock, &locate, &got, ShortMode::RightNow).expect("lines");
+        let now = claimed_lines(
+            1,
+            &all,
+            &stock,
+            &locate,
+            &got,
+            ShortMode::RightNow,
+            &HubNeeds::new(),
+        )
+        .expect("lines");
         let part = line_for(&now, 200);
         assert_eq!((part.short, part.status), (3, Status::Part));
         assert_eq!((part.claimed, part.by.clone()), (7, vec![(11, 7)]));
@@ -916,8 +977,16 @@ mod tests {
             Place::Everywhere,
             Source::Assets,
         )]);
-        let lines = claimed_lines(1, &main_only, &stock, &locate, &got, ShortMode::AfterPlans)
-            .expect("lines");
+        let lines = claimed_lines(
+            1,
+            &main_only,
+            &stock,
+            &locate,
+            &got,
+            ShortMode::AfterPlans,
+            &HubNeeds::new(),
+        )
+        .expect("lines");
         let mineral = line_for(&lines, 300);
         assert_eq!(mineral.line.total, 65);
         assert_eq!(mineral.claimed, 55);
@@ -926,8 +995,16 @@ mod tests {
             (mineral.free, mineral.short, mineral.status),
             (10, 50, Status::Part)
         );
-        let lines = claimed_lines(1, &main_only, &stock, &locate, &got, ShortMode::RightNow)
-            .expect("lines");
+        let lines = claimed_lines(
+            1,
+            &main_only,
+            &stock,
+            &locate,
+            &got,
+            ShortMode::RightNow,
+            &HubNeeds::new(),
+        )
+        .expect("lines");
         let mineral = line_for(&lines, 300);
         assert_eq!((mineral.short, mineral.status), (0, Status::Ok));
 
@@ -946,6 +1023,7 @@ mod tests {
             &locate,
             &got,
             ShortMode::AfterPlans,
+            &HubNeeds::new(),
         )
         .expect("lines");
         assert_eq!(line_for(&lines, 200).claimed, 7);
@@ -955,8 +1033,16 @@ mod tests {
             Place::Everywhere,
             Source::SellOrders,
         )]);
-        let lines = claimed_lines(1, &sell_only, &stock, &locate, &got, ShortMode::AfterPlans)
-            .expect("lines");
+        let lines = claimed_lines(
+            1,
+            &sell_only,
+            &stock,
+            &locate,
+            &got,
+            ShortMode::AfterPlans,
+            &HubNeeds::new(),
+        )
+        .expect("lines");
         assert!(
             lines
                 .iter()
@@ -965,7 +1051,7 @@ mod tests {
     }
 
     #[test]
-    fn jobs_split_into_unassigned_and_assigned() {
+    fn counted_jobs_counts_unlinked_jobs_and_jobs_a_plan_builds() {
         let jobs = [
             RunningJob {
                 job_id: 501,
@@ -990,8 +1076,10 @@ mod tests {
             },
         ];
         let assignments = BTreeMap::from([(501, 12), (999, 11)]);
-        assert_eq!(
-            unassigned(&jobs, &assignments),
+        let counts = |products: &BTreeMap<i64, BTreeSet<TypeId>>| {
+            counted_jobs(&jobs, &assignments, products)
+        };
+        let unlinked = || {
             vec![
                 Held {
                     character_id: ALT,
@@ -1006,12 +1094,119 @@ mod tests {
                     units: 5,
                 },
             ]
+        };
+        let mut all = vec![Held {
+            character_id: MAIN,
+            type_id: 200,
+            place: P2,
+            units: 1,
+        }];
+        all.extend(unlinked());
+        assert_eq!(counts(&BTreeMap::from([(12, BTreeSet::from([200]))])), all);
+        assert_eq!(
+            counts(&BTreeMap::from([(12, BTreeSet::from([100]))])),
+            unlinked()
         );
+        assert_eq!(counts(&BTreeMap::new()), unlinked());
         assert_eq!(
             assigned_to(12, &jobs, &assignments),
             Ok(BTreeMap::from([(200, 1)]))
         );
         assert_eq!(assigned_to(11, &jobs, &assignments), Ok(BTreeMap::new()));
+    }
+
+    #[test]
+    fn a_product_job_counts_against_the_stockpile_whether_it_is_linked_or_not() {
+        let jobs = [RunningJob {
+            job_id: 501,
+            character_id: MAIN,
+            product: 100,
+            units: 4,
+            place: P1,
+        }];
+        let products_by_plan = BTreeMap::from([(11, BTreeSet::from([100]))]);
+        let products_list = vec![vec![PlanProduct {
+            type_id: 100,
+            quantity: 5,
+        }]];
+        let plan = ReservingPlan {
+            plan_id: 11,
+            input: PlanInput {
+                product: 100,
+                quantity: 5,
+                build: BTreeSet::new(),
+                modifiers: BTreeMap::from([(100, Modifier::one())]),
+                stock: BTreeMap::new(),
+            },
+            scope: scope(&[MAIN], Places::All),
+            assigned: BTreeMap::from([(100, 4)]),
+        };
+        let stockpiles = jobs_stockpile(100, 9);
+        let rows: Vec<ResolvedAsset> = Vec::new();
+        let recipes = book();
+
+        for assignments in [BTreeMap::new(), BTreeMap::from([(501, 11)])] {
+            let held = counted_jobs(&jobs, &assignments, &products_by_plan);
+            let stock = Stock {
+                assets: &rows,
+                sell_orders: &[],
+                buy_orders: &[],
+                jobs: &held,
+            };
+            let lines = have(1, &stockpiles, &stock, &locate, &HubNeeds::new()).expect("have");
+            assert_eq!(
+                (
+                    lines[0].target,
+                    lines[0].have.jobs,
+                    lines[0].total,
+                    lines[0].short
+                ),
+                (9, 4, 4, 5)
+            );
+            let got = claims_many(std::slice::from_ref(&plan), &products_list, &rows, &recipes)
+                .expect("claims");
+            let step = got.by_plan[&11]
+                .plan
+                .steps
+                .iter()
+                .find(|step| step.type_id == 100)
+                .expect("product step");
+            assert_eq!((step.needed, step.from_stock, step.to_build), (5, 0, 5));
+            assert_eq!(lines[0].have.jobs + step.to_build, 9);
+        }
+
+        let part_jobs = [RunningJob {
+            job_id: 502,
+            character_id: MAIN,
+            product: 200,
+            units: 4,
+            place: P1,
+        }];
+        let held = counted_jobs(&part_jobs, &BTreeMap::from([(502, 11)]), &products_by_plan);
+        assert!(held.is_empty());
+        let stock = Stock {
+            assets: &rows,
+            sell_orders: &[],
+            buy_orders: &[],
+            jobs: &held,
+        };
+        let lines = have(
+            1,
+            &jobs_stockpile(200, 9),
+            &stock,
+            &locate,
+            &HubNeeds::new(),
+        )
+        .expect("have");
+        assert_eq!(
+            (
+                lines[0].target,
+                lines[0].have.jobs,
+                lines[0].total,
+                lines[0].short
+            ),
+            (9, 0, 0, 9)
+        );
     }
 
     #[test]

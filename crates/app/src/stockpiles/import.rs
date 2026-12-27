@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui::{Button, Ui};
-use mop_core::stockpile::{Include, Stockpile};
+use mop_core::stockpile::{DEFAULT_WARN_UNDER, Include, Place, Stockpile};
 use mop_jeve::{ImportedStockpile, LeftOut, StockpileImport, profiles_dir, read_stockpiles_file};
 use mop_sde::Sde;
 use mop_store::Store;
@@ -394,6 +394,9 @@ fn saved_stockpile(
         targets: imported.targets.clone(),
         includes,
         filters: imported.filters.clone(),
+        warn_under: DEFAULT_WARN_UNDER,
+        freight: None,
+        materials_at: Place::Everywhere,
     }
 }
 

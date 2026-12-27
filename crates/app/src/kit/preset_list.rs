@@ -4,12 +4,14 @@
 //! mark of the default, with a button to add a preset and one to remove each of them.
 
 use egui::{
-    Align, Id, Layout, RichText, Sense, TextEdit, Ui, UiBuilder, WidgetInfo, WidgetType, vec2,
+    Align, CursorIcon, Id, Layout, Rect, Response, RichText, Sense, Stroke, Ui, UiBuilder,
+    WidgetInfo, WidgetType, pos2, vec2,
 };
 use egui_phosphor::regular::X;
 
 use super::cards::table_card;
-use super::fmt::Separators;
+use super::controls::{text_input, unit};
+use super::fmt::{self, Separators};
 use super::marks::icon_button;
 use super::numbers;
 use super::presets::{Preset, Presets, Unit};
@@ -20,6 +22,12 @@ use crate::theme::{Style, height, space, text};
 const NAME_FIELD: f32 = 200.0;
 /// The width of a preset's value field, in points.
 const VALUE_FIELD: f32 = 140.0;
+/// The side of the default radio's circle, in points.
+const RADIO_SIDE: f32 = 14.0;
+/// The radius of the dot inside the default radio, in points.
+const RADIO_DOT: f32 = 4.0;
+/// The place the word `Default` keeps on every row, in points, so the radios line up.
+const DEFAULT_SLOT: f32 = 52.0;
 /// The name a preset added from the button starts with.
 const NEW_NAME: &str = "New";
 /// The word of the button that adds a preset.
@@ -64,7 +72,12 @@ pub fn preset_list(ui: &mut Ui, style: &Style, title: &str, presets: &mut Preset
             for (index, preset) in presets.list.iter_mut().enumerate() {
                 let id = ui.make_persistent_id(("preset_list", title)).with(index);
                 let default = index == default_index;
-                match preset_row(ui, info, id, preset, default, only) {
+                let row = ui
+                    .push_id(id, |ui| {
+                        preset_row(ui, info, id, preset, default, only, index > 0)
+                    })
+                    .inner;
+                match row {
                     RowChange::None => {}
                     RowChange::Name | RowChange::Value => changed = true,
                     RowChange::Default => {
@@ -111,9 +124,9 @@ enum RowChange {
     /// Nothing happened.
     #[default]
     None,
-    /// The name text changed.
+    /// The name was left with a new, non-empty text.
     Name,
-    /// The value text was read as a new value.
+    /// The value text was left with a new value.
     Value,
     /// The radio was clicked on a row that is not the default.
     Default,
@@ -121,8 +134,8 @@ enum RowChange {
     Remove,
 }
 
-/// Draws one preset row: its name and value fields, the unit, the default radio and the remove
-/// button, all `height::FORM_ROW` tall. Returns what the player did.
+/// Draws one preset row, 36 points tall with its bottom line inside: its name and value fields,
+/// the unit, the default radio and the remove button. Returns what the player did.
 fn preset_row(
     ui: &mut Ui,
     info: RowInfo<'_>,
@@ -130,87 +143,154 @@ fn preset_row(
     preset: &mut Preset,
     default: bool,
     only: bool,
+    line: bool,
 ) -> RowChange {
     let style = info.style;
-    let font = text::BODY.font();
     let mut change = RowChange::None;
     let (rect, _) =
         ui.allocate_exact_size(vec2(ui.available_width(), height::FORM_ROW), Sense::hover());
-    let inner = rect.shrink2(vec2(space::L, 0.0));
+    if line {
+        ui.painter().hline(
+            rect.left()..=rect.right(),
+            rect.top() - 0.5,
+            Stroke::new(1.0, style.row),
+        );
+    }
+    let inner = Rect::from_min_max(
+        pos2(rect.left() + space::L, rect.top()),
+        pos2(rect.right() - space::L, rect.bottom() - 1.0),
+    );
+    let unit_text = unit_mark(info.unit);
+    let unit_width = super::text_galley(ui, unit_text, style.mute, text::BODY.font(), false)
+        .size()
+        .x;
+    let right_width = height::COMPACT + space::M + DEFAULT_SLOT + space::XS + RADIO_SIDE;
+    let fixed = unit_width + 4.0 * space::M + right_width;
+    let fields = (inner.width() - fixed).max(0.0);
+    let (name_width, value_width) = if fields >= NAME_FIELD + VALUE_FIELD {
+        (NAME_FIELD, VALUE_FIELD)
+    } else {
+        let name = (fields * NAME_FIELD / (NAME_FIELD + VALUE_FIELD)).floor();
+        (name, (fields - name).max(0.0))
+    };
     let mut row = ui.new_child(
         UiBuilder::new()
             .max_rect(inner)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    row.spacing_mut().item_spacing.x = space::S;
+    row.spacing_mut().item_spacing.x = 0.0;
 
-    let name = row.add(
-        TextEdit::singleline(&mut preset.name)
-            .id(id.with("name"))
-            .font(font.clone())
-            .desired_width(NAME_FIELD)
-            .min_size(vec2(NAME_FIELD, height::CONTROL)),
+    // The name keeps the text being typed while it has focus and reads it on Enter or when the
+    // field is left. An empty name is refused and the saved one comes back.
+    let mut typed_name = row
+        .data(|data| data.get_temp::<String>(id.with("name")))
+        .unwrap_or_else(|| preset.name.clone());
+    let name = text_input(
+        &mut row,
+        style,
+        &mut typed_name,
+        "Name",
+        name_width,
+        Align::Min,
     );
-    if name.changed() {
+    if name.lost_focus() && !typed_name.trim().is_empty() && typed_name != preset.name {
+        preset.name = typed_name.clone();
         change = RowChange::Name;
     }
+    if name.has_focus() {
+        row.data_mut(|data| data.insert_temp(id.with("name"), typed_name));
+    } else {
+        row.data_mut(|data| data.remove::<String>(id.with("name")));
+    }
+    row.add_space(space::M);
 
     // The value field keeps the text being typed in temp memory while it has focus, the way the
     // buy list's price cell does, and reads it back on Enter or when it loses focus.
-    let mut typed = row
-        .data(|data| data.get_temp::<String>(id))
-        .unwrap_or_else(|| grouped(preset.value, info.sep.group()));
-    let value = row.add(
-        TextEdit::singleline(&mut typed)
-            .id(id.with("value"))
-            .font(font.clone())
-            .desired_width(VALUE_FIELD)
-            .min_size(vec2(VALUE_FIELD, height::CONTROL))
-            .horizontal_align(Align::Max),
+    let mut typed_value = row
+        .data(|data| data.get_temp::<String>(id.with("value")))
+        .unwrap_or_else(|| fmt::field(&preset.value.to_string(), info.sep));
+    let value = text_input(
+        &mut row,
+        style,
+        &mut typed_value,
+        "Value",
+        value_width,
+        Align::Max,
     );
     if value.lost_focus()
-        && let Some(new) = parse_value(&typed, info.sep.group())
+        && let Some(new) = parse_value(&typed_value, info.sep)
         && new != preset.value
     {
         preset.value = new;
         change = RowChange::Value;
     }
     if value.has_focus() {
-        row.data_mut(|data| data.insert_temp(id, typed));
+        row.data_mut(|data| data.insert_temp(id.with("value"), typed_value));
     } else {
-        row.data_mut(|data| data.remove::<String>(id));
+        row.data_mut(|data| data.remove::<String>(id.with("value")));
     }
+    row.add_space(space::M);
 
-    row.label(
-        RichText::new(unit_mark(info.unit))
-            .font(font.clone())
-            .color(style.mute),
+    unit(&mut row, style, unit_text);
+    row.add_space(space::M);
+
+    let right = row
+        .with_layout(Layout::right_to_left(Align::Center), |ui| {
+            right_controls(ui, style, &preset.name, default, only)
+        })
+        .inner;
+    if right != RowChange::None {
+        change = right;
+    }
+    change
+}
+
+/// Draws the right end of a preset row: the remove button, then the default word and radio.
+fn right_controls(ui: &mut Ui, style: &Style, name: &str, default: bool, only: bool) -> RowChange {
+    let font = text::BODY.font();
+    let mut change = RowChange::None;
+    ui.spacing_mut().item_spacing.x = 0.0;
+    let remove_name = format!("Remove {name}");
+    let remove = ui
+        .add_enabled_ui(!only, |ui| icon_button(ui, style, X, &remove_name))
+        .inner;
+    if remove.clicked() {
+        change = RowChange::Remove;
+    }
+    ui.add_space(space::M);
+    ui.allocate_ui_with_layout(
+        vec2(DEFAULT_SLOT, height::COMPACT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            if default {
+                ui.label(RichText::new(DEFAULT_WORD).font(font).color(style.mute));
+            }
+        },
     );
-    let radio = row.radio(default, "");
-    radio.widget_info(|| {
-        WidgetInfo::selected(
-            WidgetType::RadioButton,
-            true,
-            default,
-            format!("{DEFAULT_WORD} {}", preset.name),
-        )
-    });
+    ui.add_space(space::XS);
+    let radio = radio(ui, style, default, &format!("{DEFAULT_WORD} {name}"));
     if radio.clicked() && !default {
         change = RowChange::Default;
     }
-    if default {
-        row.label(RichText::new(DEFAULT_WORD).font(font).color(style.mute));
-    }
-    row.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let name = format!("Remove {}", preset.name);
-        let remove = ui
-            .add_enabled_ui(!only, |ui| icon_button(ui, style, X, &name))
-            .inner;
-        if remove.clicked() {
-            change = RowChange::Remove;
-        }
-    });
     change
+}
+
+/// Draws the default radio: a 14 point circle outlined in `tick`, and in `accent` with an accent
+/// dot when `on`. Returns whether it was clicked.
+fn radio(ui: &mut Ui, style: &Style, on: bool, name: &str) -> Response {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(RADIO_SIDE, height::COMPACT), Sense::click());
+    let center = pos2(rect.left() + RADIO_SIDE / 2.0, rect.center().y);
+    let outline = if on { style.accent } else { style.tick };
+    ui.painter()
+        .circle_stroke(center, RADIO_SIDE / 2.0 - 0.5, Stroke::new(1.0, outline));
+    if on {
+        ui.painter().circle_filled(center, RADIO_DOT, style.accent);
+    }
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    response
+        .widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), on, name));
+    response
 }
 
 /// The unit's own text, as the row writes it after the value.
@@ -221,29 +301,10 @@ fn unit_mark(unit: Unit) -> &'static str {
     }
 }
 
-/// The typed text as a preset value, when it reads as a whole number in range; the separators'
-/// group mark and every space are allowed and skipped.
-fn parse_value(typed: &str, group: char) -> Option<i64> {
-    let digits: String = typed
-        .chars()
-        .filter(|&c| c != group && !c.is_whitespace())
-        .collect();
-    let value = digits.parse::<i64>().ok()?;
+/// The typed text as a preset value, when it reads as a whole number in range.
+fn parse_value(typed: &str, sep: Separators) -> Option<i64> {
+    let value = i64::try_from(fmt::whole(typed, sep)?).ok()?;
     (MIN_VALUE..=MAX_VALUE).contains(&value).then_some(value)
-}
-
-/// Puts `group` between every three digits of `value`, counted from the right.
-fn grouped(value: i64, group: char) -> String {
-    let digits = value.to_string();
-    let len = digits.len();
-    let mut out = String::with_capacity(len + len / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (len - index).is_multiple_of(3) {
-            out.push(group);
-        }
-        out.push(digit);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -455,6 +516,23 @@ mod tests {
         assert_eq!(presets.list[0].name, "Hold");
         assert_eq!(presets.list[0].value, 12_500);
         assert!(returned_true(&list));
+    }
+
+    #[test]
+    fn an_empty_name_puts_the_old_name_back_and_changes_nothing() {
+        let mut list = list_harness(volume());
+        list.harness.run_steps(2);
+        list.frames.borrow_mut().clear();
+        field(&list.harness, "BR").click();
+        list.harness.run_steps(2);
+        list.harness
+            .key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+        list.harness.key_press(Key::Backspace);
+        list.harness.key_press(Key::Enter);
+        list.harness.run_steps(2);
+        assert_eq!(list.presets.borrow().list[0].name, "BR");
+        assert_eq!(fields_with(&list.harness, "BR"), 1);
+        assert!(!returned_true(&list), "an empty name must not be saved");
     }
 
     #[test]

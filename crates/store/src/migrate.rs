@@ -555,6 +555,21 @@ CREATE TABLE hub_item_sells (
 ) WITHOUT ROWID;
 ";
 
+/// Step 4 of the user database layout: a stockpile's warning line, freight, materials place,
+/// followed targets and the plans saved against stockpiles.
+const STOCKPILE_SETTINGS_LAYOUT: &str = "
+ALTER TABLE stockpiles ADD COLUMN warn_under INTEGER NOT NULL DEFAULT 50 CHECK (warn_under BETWEEN 0 AND 100);
+ALTER TABLE stockpiles ADD COLUMN freight INTEGER REFERENCES services (id) ON DELETE SET NULL;
+ALTER TABLE stockpiles ADD COLUMN materials_kind INTEGER NOT NULL DEFAULT 0 CHECK (materials_kind BETWEEN 0 AND 3);
+ALTER TABLE stockpiles ADD COLUMN materials_place INTEGER CHECK (materials_place >= 0);
+ALTER TABLE stockpile_targets ADD COLUMN follows INTEGER REFERENCES hubs (id) ON DELETE SET NULL;
+ALTER TABLE stockpile_targets ADD COLUMN build INTEGER NOT NULL DEFAULT 0 CHECK (build IN (0, 1));
+CREATE TABLE stockpile_plans (
+    plan INTEGER PRIMARY KEY REFERENCES plans (id) ON DELETE CASCADE,
+    stockpile INTEGER NOT NULL REFERENCES stockpiles (id) ON DELETE CASCADE
+);
+";
+
 /// One layout step: the SQL that builds it and, optionally, the data it copies after that SQL.
 struct Step {
     sql: &'static str,
@@ -575,6 +590,10 @@ const STEPS: &[Step] = &[
     Step {
         sql: HUB_SETTINGS_LAYOUT,
         after: Some(copy_legacy_hauling),
+    },
+    Step {
+        sql: STOCKPILE_SETTINGS_LAYOUT,
+        after: None,
     },
 ];
 
@@ -610,6 +629,13 @@ impl Store {
     /// Rises with every insert, update or delete this connection makes, and not with reads.
     pub fn revision(&self) -> u64 {
         self.conn.total_changes()
+    }
+
+    /// SQLite's data version: changes when another connection commits a write.
+    pub fn data_version(&self) -> u64 {
+        self.conn
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .map_or(0, |value| u64::try_from(value).unwrap_or(0))
     }
 
     /// A transaction for reading: it sees one consistent state and never takes the write lock.
