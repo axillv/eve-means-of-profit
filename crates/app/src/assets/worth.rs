@@ -12,9 +12,9 @@ use mop_store::Store;
 use mop_store::price_history::PointPrices;
 use mop_store::settings::{PricedBy, RuleTarget, RuleValue, resolve};
 
+use crate::build::inputs::rule_name;
 use crate::build::prices::Held;
 use crate::net_worth::data::pricer::{History, Pricer, TypeGroups};
-use crate::wallet::data::rule_label;
 
 /// The group and category ids of a type the game data does not hold: no rule names them.
 const UNKNOWN_IDS: u32 = u32::MAX;
@@ -62,9 +62,9 @@ impl Worth {
             let note = match value {
                 RuleValue::Fixed(_) => "Exception: fixed price".to_owned(),
                 RuleValue::Market(rule) => match priced_by {
-                    PricedBy::AppWide => rule_label(rule).to_owned(),
+                    PricedBy::AppWide => rule_name(rule).to_owned(),
                     PricedBy::Item | PricedBy::Group(_) | PricedBy::Category(_) => {
-                        format!("Exception: {}", rule_label(rule))
+                        format!("Exception: {}", rule_name(rule))
                     }
                 },
             };

@@ -14,30 +14,42 @@ pub(crate) const PRICE_RULES: [PriceRule; 8] = [
     PriceRule::BuyMedian,
 ];
 
-/// A price rule in full, as Settings and the value pages name it.
-pub(crate) fn price_text(rule: PriceRule) -> &'static str {
+/// A price rule's name, the same on every page. `WalkSell` is the old code for the default.
+pub(crate) const fn rule_name(rule: PriceRule) -> &'static str {
     match rule {
-        PriceRule::WalkSell | PriceRule::SellFivePercent => "Forge sell, 5% price",
-        PriceRule::LowestSell => "Forge sell, cheapest",
-        PriceRule::SellWeightedAverage => "Forge sell, weighted average",
-        PriceRule::SellMedian => "Forge sell, middle",
-        PriceRule::HighestBuy => "Forge buy, highest",
-        PriceRule::BuyFivePercent => "Forge buy, 5% price",
-        PriceRule::BuyWeightedAverage => "Forge buy, weighted average",
-        PriceRule::BuyMedian => "Forge buy, middle",
+        PriceRule::WalkSell | PriceRule::SellFivePercent => "Forge sell 5%",
+        PriceRule::LowestSell => "Forge sell min",
+        PriceRule::SellWeightedAverage => "Forge sell average",
+        PriceRule::SellMedian => "Forge sell median",
+        PriceRule::HighestBuy => "Forge buy max",
+        PriceRule::BuyFivePercent => "Forge buy 5%",
+        PriceRule::BuyWeightedAverage => "Forge buy average",
+        PriceRule::BuyMedian => "Forge buy median",
     }
 }
 
-/// A price rule as a chip shows it.
-pub(crate) fn price_word(rule: PriceRule) -> &'static str {
-    match rule {
-        PriceRule::WalkSell | PriceRule::SellFivePercent => "Forge sell 5%",
-        PriceRule::LowestSell => "Forge sell cheapest",
-        PriceRule::SellWeightedAverage => "Forge sell average",
-        PriceRule::SellMedian => "Forge sell middle",
-        PriceRule::HighestBuy => "Forge buy highest",
-        PriceRule::BuyFivePercent => "Forge buy 5%",
-        PriceRule::BuyWeightedAverage => "Forge buy average",
-        PriceRule::BuyMedian => "Forge buy middle",
+#[cfg(test)]
+mod tests {
+    use mop_market::book::PriceRule;
+
+    use super::{PRICE_RULES, rule_name};
+
+    #[test]
+    fn every_price_rule_has_one_name() {
+        let expected = [
+            (PriceRule::SellFivePercent, "Forge sell 5%"),
+            (PriceRule::LowestSell, "Forge sell min"),
+            (PriceRule::SellWeightedAverage, "Forge sell average"),
+            (PriceRule::SellMedian, "Forge sell median"),
+            (PriceRule::HighestBuy, "Forge buy max"),
+            (PriceRule::BuyFivePercent, "Forge buy 5%"),
+            (PriceRule::BuyWeightedAverage, "Forge buy average"),
+            (PriceRule::BuyMedian, "Forge buy median"),
+        ];
+        assert_eq!(PRICE_RULES, expected.map(|(rule, _)| rule));
+        for (rule, name) in expected {
+            assert_eq!(rule_name(rule), name, "{rule:?}");
+        }
+        assert_eq!(rule_name(PriceRule::WalkSell), "Forge sell 5%");
     }
 }
