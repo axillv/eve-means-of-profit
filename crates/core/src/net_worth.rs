@@ -70,13 +70,13 @@ impl ItemPrices {
             PriceBasis::Midpoint => {
                 // Summed in i128 so two large prices cannot overflow; the half of two i64 values fits i64.
                 let sum = i128::from(self.lowest_sell?.ten_thousandths())
-                    + i128::from(self.highest_buy?.ten_thousandths());
-                let half = sum / 2;
+                    .checked_add(i128::from(self.highest_buy?.ten_thousandths()))?;
+                let half = sum.checked_div(2)?;
                 // Round half away from zero: any remainder moves the half one step further from zero.
                 let rounded = if sum % 2 == 0 {
                     half
                 } else {
-                    half + sum.signum()
+                    half.checked_add(sum.signum())?
                 };
                 i64::try_from(rounded).ok().map(Money::from_ten_thousandths)
             }
@@ -168,7 +168,7 @@ pub fn points(records: &[Record]) -> Points {
         }
     }
 
-    let mut ignored_imported = 0;
+    let mut ignored_imported = 0_usize;
     let mut kept: Vec<&Record> = Vec::new();
     for record in records {
         let superseded = matches!(record.snapshot, Snapshot::Imported(_))
@@ -176,7 +176,8 @@ pub fn points(records: &[Record]) -> Points {
                 .get(&record.character)
                 .is_some_and(|&first| record.at >= first);
         if superseded {
-            ignored_imported += 1;
+            // Counts records in memory, far from the top of its type.
+            ignored_imported = ignored_imported.saturating_add(1);
         } else {
             kept.push(record);
         }
@@ -187,12 +188,13 @@ pub fn points(records: &[Record]) -> Points {
     let times: BTreeSet<i64> = kept.iter().map(|record| record.at).collect();
 
     let mut latest: BTreeMap<&CharacterKey, &Record> = BTreeMap::new();
-    let mut next = 0;
+    let mut next = 0_usize;
     let mut out = Vec::with_capacity(times.len());
     for at in times {
         while let Some(&record) = kept.get(next).filter(|record| record.at <= at) {
             latest.insert(&record.character, record);
-            next += 1;
+            // At most the number of records in memory.
+            next = next.saturating_add(1);
         }
         let members = latest
             .iter()

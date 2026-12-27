@@ -78,7 +78,8 @@ pub fn read_blueprints(
             return Err(EsiError::Inconsistent { route: path });
         }
         layer.forget(&path);
-        run += 1;
+        // The second run is the last: the check above ends it.
+        run = 2;
     };
     Ok(fetched(blueprints, &page_one, now))
 }

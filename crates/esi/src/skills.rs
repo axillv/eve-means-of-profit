@@ -1,5 +1,7 @@
 //! A character's trained skill levels and NPC standings from ESI. Read on a click; the layer caches
 //! the answers in `esi-http.json`.
+// In tests too, so that the exception below is always needed.
+#![deny(clippy::float_arithmetic)]
 
 use std::collections::BTreeMap;
 
@@ -101,6 +103,10 @@ fn parse_standings(answer: &Answer, route: &str) -> Result<Vec<NpcStanding>, Esi
     rows.iter().map(|row| standing(row, route)).collect()
 }
 
+#[expect(
+    clippy::float_arithmetic,
+    reason = "EVE sends a standing as a decimal; it becomes whole hundredths here"
+)]
 fn standing(row: &Value, route: &str) -> Result<NpcStanding, EsiError> {
     let from_id = unsigned(row, "from_id", route)?;
     let from_id = narrow(from_id, "from_id", route)?;

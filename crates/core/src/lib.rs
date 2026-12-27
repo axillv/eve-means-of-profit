@@ -1,4 +1,15 @@
 //! Core logic: game data, prices and calculations. No UI.
+// Plain sums, decimal arithmetic, `as` and `/` are refused in this crate, so that a number that does
+// not fit cannot become a wrong amount. Tests are left out, but a file may name these lints for its own.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::float_arithmetic,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 pub mod blueprint_offers;
 pub mod buylist;

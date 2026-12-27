@@ -237,7 +237,7 @@ fn each_line<R: DeserializeOwned>(
     path: &Path,
     visit: &mut impl FnMut(usize, R) -> Result<(), SdeError>,
 ) -> Result<(), SdeError> {
-    for (index, text) in reader.lines().enumerate() {
+    for (line, text) in (1..).zip(reader.lines()) {
         let text = text.map_err(|source| SdeError::Io {
             path: path.to_path_buf(),
             source,
@@ -245,7 +245,6 @@ fn each_line<R: DeserializeOwned>(
         if text.trim().is_empty() {
             continue;
         }
-        let line = index + 1;
         let record = serde_json::from_str(&text).map_err(|error| SdeError::Json {
             file: file.to_owned(),
             line,
@@ -583,7 +582,8 @@ impl Recipes {
                     continue;
                 };
                 if !is_published || published.get(&product.type_id) != Some(&true) {
-                    recipes.skipped_unpublished += 1;
+                    // Counts recipes of one download, far from the top of usize.
+                    recipes.skipped_unpublished = recipes.skipped_unpublished.saturating_add(1);
                     continue;
                 }
                 let recipe = recipe_from_activity(
@@ -610,7 +610,8 @@ impl Recipes {
                 slot.insert(row);
             }
             Entry::Occupied(mut slot) => {
-                self.duplicates += 1;
+                // Counts recipes of one download, far from the top of usize.
+                self.duplicates = self.duplicates.saturating_add(1);
                 if row.blueprint_id < slot.get().blueprint_id {
                     slot.insert(row);
                 }
@@ -798,11 +799,10 @@ pub(crate) fn parse_file<R: DeserializeOwned>(
 /// Every non-blank line of a `.jsonl` file, with its line number. Lines count from 1.
 fn parse_lines<R: DeserializeOwned>(file: &str, text: &str) -> Result<Vec<(usize, R)>, SdeError> {
     let mut records = Vec::new();
-    for (index, raw) in text.lines().enumerate() {
+    for (line, raw) in (1..).zip(text.lines()) {
         if raw.trim().is_empty() {
             continue;
         }
-        let line = index + 1;
         let record = serde_json::from_str(raw).map_err(|error| SdeError::Json {
             file: file.to_owned(),
             line,

@@ -1,6 +1,17 @@
 //! The game's static data: item names, volumes and blueprint recipes, kept in a local database.
 //!
 //! [`import`] reads a download and writes a fresh database. [`Sde`] answers queries from it.
+// Plain sums, decimal arithmetic, `as` and `/` are refused in this crate, so that a number that does
+// not fit cannot become a wrong amount. Tests are left out, but a file may name these lints for its own.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::float_arithmetic,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 pub mod decryptor;
 pub mod error;
