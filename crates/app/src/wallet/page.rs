@@ -1024,7 +1024,7 @@ fn option_row(ui: &mut Ui, style: &Style, label: &str, chosen: bool) -> bool {
     clippy::too_many_arguments,
     reason = "one popover: its chip words, options, open flag, last rectangle and chip size"
 )]
-fn one_of<T: Copy + PartialEq>(
+pub(crate) fn one_of<T: Copy + PartialEq>(
     ui: &mut Ui,
     style: &Style,
     label: &str,

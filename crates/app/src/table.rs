@@ -357,7 +357,7 @@ const MARK_GAP: f32 = 4.0;
 const CELL_PAD: f32 = 8.0;
 
 /// The header row's height, the same at every density.
-const HEADER_HEIGHT: f32 = 28.0;
+pub(crate) const HEADER_HEIGHT: f32 = 28.0;
 /// The width of the `+N columns` cell that says how many columns are hidden.
 const MORE_WIDTH: f32 = 90.0;
 

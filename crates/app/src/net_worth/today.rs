@@ -17,8 +17,8 @@ use crate::Shared;
 use crate::build::inputs::price_text;
 use crate::net_worth::Range;
 use crate::net_worth::data::load::{Loaded, load};
+use crate::net_worth::data::pricer::PriceSource;
 use crate::net_worth::summary::{Since, Summary, SummaryError, summarise};
-use crate::net_worth::view::basis_text;
 use crate::orders::rows::utc_text;
 use crate::rail::Page;
 use crate::status::Notice;
@@ -443,15 +443,51 @@ fn month_name(month: &str) -> Option<&'static str> {
     })
 }
 
+/// The price source after the rule's name: `Forge sell, 5% price · 9 Sep 01:30` for a copy,
+/// `Forge sell, 5% price · 9 Sep` for a history day, else the name alone.
+pub(super) fn basis_text(label: &str, source: PriceSource) -> String {
+    match source {
+        PriceSource::Copy {
+            published_at: Some(at),
+        } => match short_moment(at) {
+            Some((day, time)) => format!("{label} · {day} {time}"),
+            None => label.to_owned(),
+        },
+        PriceSource::History {
+            newest_day: Some(day),
+        } => format!("{label} · {}", short_day(day)),
+        PriceSource::Copy { published_at: None } | PriceSource::History { newest_day: None } => {
+            label.to_owned()
+        }
+    }
+}
+
+/// A day number as `9 Sep`.
+fn short_day(day: i64) -> String {
+    short_moment(day.saturating_mul(86_400)).map_or_else(|| day.to_string(), |(date, _time)| date)
+}
+
+/// UTC seconds as `9 Sep 01:30` and its date alone; the year is left out.
+fn short_moment(seconds: i64) -> Option<(String, String)> {
+    let text = utc_text(seconds);
+    let (date, time) = text.split_once(' ')?;
+    let mut parts = date.split('-');
+    parts.next()?;
+    let month = month_name(parts.next()?)?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    Some((format!("{day} {month}"), time.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use mop_core::money::Money;
     use mop_market::book::PriceRule;
 
     use super::{
-        Body, Lines, SPLIT_HOVER, Sign, add_character, change_hover_text, date_text, hover_texts,
-        sign, since_phrase,
+        Body, Lines, SPLIT_HOVER, Sign, add_character, basis_text, change_hover_text, date_text,
+        hover_texts, short_moment, sign, since_phrase,
     };
+    use crate::net_worth::data::pricer::PriceSource;
     use crate::net_worth::summary::{Change, Since};
 
     fn isk(text: &str) -> Money {
@@ -556,5 +592,43 @@ mod tests {
         assert_eq!(sign(isk("804,000.00")), Sign::Up);
         assert_eq!(sign(isk("-804,000.00")), Sign::Down);
         assert_eq!(sign(Money::ZERO), Sign::None);
+    }
+    #[test]
+    fn basis_text_names_the_copy_time_or_the_history_day() {
+        let label = "Forge sell, 5% price";
+        assert_eq!(
+            basis_text(
+                label,
+                PriceSource::Copy {
+                    published_at: Some(999_999_000)
+                }
+            ),
+            "Forge sell, 5% price · 9 Sep 01:30"
+        );
+        assert_eq!(
+            basis_text(
+                label,
+                PriceSource::History {
+                    newest_day: Some(11_567)
+                }
+            ),
+            "Forge sell, 5% price · 2 Sep"
+        );
+        assert_eq!(
+            basis_text(label, PriceSource::Copy { published_at: None }),
+            label
+        );
+        assert_eq!(
+            basis_text(label, PriceSource::History { newest_day: None }),
+            label
+        );
+    }
+
+    #[test]
+    fn a_moment_before_1970_still_has_a_date() {
+        assert_eq!(
+            short_moment(0),
+            Some(("1 Jan".to_owned(), "00:00".to_owned()))
+        );
     }
 }

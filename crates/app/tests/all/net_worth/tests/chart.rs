@@ -1,6 +1,7 @@
 use super::*;
 
 use super::loading::*;
+use egui::Key;
 
 /// The chart's 30-day scenario: Main records one a day at `NOW - k x 86,400` for k 0 to 29,
 /// its wallet rising by 50,000.00 a day from 1,000,000.00 with 160 PAU; PAU's Forge history is
@@ -41,8 +42,17 @@ fn add_thirty_days(store: &mut Store) {
     }
 }
 
+/// Waits for the chart to be drawn.
+fn wait_chart(harness: &mut Harness<'static, App>) {
+    settle(harness, "the chart", |h| {
+        h.query_all_by_label("Net worth chart").next().is_some()
+    });
+}
+
 /// The tooltip of the chart's right edge less one point, mid height.
 fn hover_chart(harness: &mut Harness<'static, App>) -> Vec<String> {
+    wait_chart(harness);
+    harness.remove_cursor();
     harness.run();
     for _ in 0..4 {
         let plot = harness
@@ -69,6 +79,8 @@ fn hover_chart(harness: &mut Harness<'static, App>) -> Vec<String> {
 /// The tooltip of the chart's dot of day `k` of the thirty-day scenario, counting from the
 /// latest day as 0. The plot's width holds the 29 steps between the first and last points.
 fn hover_day(harness: &mut Harness<'static, App>, k: i64) -> Vec<String> {
+    wait_chart(harness);
+    harness.remove_cursor();
     harness.run();
     let plot = harness
         .query_all_by_label("Net worth chart")
@@ -80,18 +92,17 @@ fn hover_day(harness: &mut Harness<'static, App>, k: i64) -> Vec<String> {
     hover_at(harness, pos2(x, plot.center().y))
 }
 
-/// Whether the tooltip `lines` shows the exact line `text`.
-fn has_line(lines: &[String], text: &str) -> bool {
-    lines
+/// Whether the tooltip `labels` contains the exact text or one of its lines.
+fn has_line(labels: &[String], text: &str) -> bool {
+    labels
         .iter()
-        .any(|entry| entry.lines().any(|line| line == text))
+        .any(|entry| entry == text || entry.lines().any(|line| line == text))
 }
 
-/// Whether the tooltip `lines` shows any line of the carried characters.
-fn partial(lines: &[String]) -> bool {
-    lines
+fn has_older(labels: &[String]) -> bool {
+    labels
         .iter()
-        .any(|entry| entry.lines().any(|line| line.starts_with("Partial:")))
+        .any(|entry| entry.lines().any(|line| line.starts_with("Older data:")))
 }
 
 #[test]
@@ -101,26 +112,32 @@ fn the_thirty_day_chart_draws_its_stack_and_names_the_day_on_hover() {
     add_thirty_days(&mut harness.state_mut().shared_mut().store);
 
     open_net_worth(&mut harness);
-    let lines = [
-        "2001-09-09 01:46",
-        "Total 12,050,000.00 ISK",
-        "Wallet 2,450,000.00",
-        "Assets 9,600,000.00",
-        "Sell orders 0.00",
-        "Buy escrow 0.00",
-        "Industry jobs 0.00",
-        "Contract collateral 0.00",
-        "Contracts 0.00",
-        "Implants 0.00",
-        "PLEX vault 0.00",
-        "Forge sell, 5% price · 9 Sep",
-    ];
-    assert_eq!(hover_chart(&mut harness), vec![lines.join("\n")]);
+    let tip = hover_chart(&mut harness);
+    for text in [
+        "9 Sep",
+        "Net worth",
+        "Wallet",
+        "2,450,000.00",
+        "Assets",
+        "9,600,000.00",
+        "Total",
+        "12,050,000.00",
+        "Sell orders",
+        "–",
+        "Buy escrow",
+        "Forge sell 5%, recorded 01:46",
+    ] {
+        assert!(has_line(&tip, text), "missing {text:?} in {tip:?}");
+    }
+    assert!(!has_line(&tip, "PLEX vault"), "{tip:?}");
+    assert!(!has_line(&tip, "Jobs"), "{tip:?}");
+    assert!(has_line(&tip, "2,450,000.00"), "{tip:?}");
+    assert!(!has_older(&tip), "{tip:?}");
     snapshot(&mut harness, "networth-30d");
 }
 
 #[test]
-fn a_carried_character_marks_the_day_partial_and_is_named_under_the_chart() {
+fn a_carried_character_marks_the_day_with_older_data() {
     let dir = TempDir::new().expect("a temp folder");
     let mut harness = start_with_characters(
         &dir,
@@ -140,28 +157,17 @@ fn a_carried_character_marks_the_day_partial_and_is_named_under_the_chart() {
     }
 
     open_net_worth(&mut harness);
-    let lines = [
-        "2001-09-09 01:46",
-        "Total 12,550,000.00 ISK",
-        "Wallet 2,950,000.00",
-        "Assets 9,600,000.00",
-        "Sell orders 0.00",
-        "Buy escrow 0.00",
-        "Industry jobs 0.00",
-        "Contract collateral 0.00",
-        "Contracts 0.00",
-        "Implants 0.00",
-        "PLEX vault 0.00",
-        "Forge sell, 5% price · 9 Sep",
-        "Partial: Alt carried from 8d before",
-    ];
-    assert_eq!(hover_chart(&mut harness), vec![lines.join("\n")]);
-    assert!(shown(&harness, "Alt: last data 8d ago"));
+    let tip = hover_day(&mut harness, 0);
+    assert!(has_line(&tip, "2,950,000.00"), "{tip:?}");
+    assert!(has_line(&tip, "12,550,000.00"), "{tip:?}");
+    assert!(has_older(&tip), "{tip:?}");
+    assert!(has_line(&tip, "Older data: Alt"), "{tip:?}");
+    assert!(!shown(&harness, "Alt: last data"));
+    assert!(!labelled_with_prefix(&harness, "Leave out"));
     snapshot(&mut harness, "networth-partial");
 }
 
-/// The thirty-day chart with Alt's one record eight days before `NOW`: its data is a week or
-/// more old at the first two days of the range.
+/// The thirty-day chart with Alt's one record eight days before `NOW`: its data is stale.
 fn start_with_carried_alt(dir: &TempDir) -> Harness<'static, App> {
     let mut harness = start_with_characters(
         dir,
@@ -187,36 +193,26 @@ fn a_carried_character_can_be_left_out_with_a_tick() {
     let dir = TempDir::new().expect("a temp folder");
     let mut harness = start_with_carried_alt(&dir);
     open_net_worth(&mut harness);
+    wait_chart(&mut harness);
 
-    assert!(shown(&harness, "Leave out Alt"));
-    assert!(!ticked(&harness, "Leave out Alt"));
-    assert!(shown(&harness, "Alt: last data 8d ago"));
+    click(&mut harness, "Characters All");
+    click_checkbox(&mut harness, "Alt");
+    harness.key_press(Key::Escape);
+    harness.run_steps(4);
+    assert!(shown(&harness, "Characters 1/2"));
     let tip = hover_day(&mut harness, 0);
-    assert!(has_line(&tip, "Total 12,550,000.00 ISK"), "{tip:?}");
-    let tip = hover_day(&mut harness, 1);
-    assert!(has_line(&tip, "Total 12,500,000.00 ISK"), "{tip:?}");
+    assert!(has_line(&tip, "12,050,000.00"), "{tip:?}");
+    assert!(has_line(&tip, "2,450,000.00"), "{tip:?}");
+    assert!(!has_older(&tip), "{tip:?}");
+    assert!(!has_line(&tip, "12,550,000.00"), "{tip:?}");
 
-    click_checkbox(&mut harness, "Leave out Alt");
-    assert!(ticked(&harness, "Leave out Alt"));
-    assert!(!shown(&harness, "Alt: last data"));
+    click(&mut harness, "Characters 1/2");
+    click_checkbox(&mut harness, "Alt");
+    harness.key_press(Key::Escape);
+    harness.run_steps(4);
+    assert!(shown(&harness, "Characters All"));
     let tip = hover_day(&mut harness, 0);
-    assert!(has_line(&tip, "Total 12,050,000.00 ISK"), "{tip:?}");
-    assert!(has_line(&tip, "Wallet 2,450,000.00"), "{tip:?}");
-    assert!(!partial(&tip), "{tip:?}");
-    let tip = hover_day(&mut harness, 1);
-    assert!(has_line(&tip, "Total 12,000,000.00 ISK"), "{tip:?}");
-    assert!(!partial(&tip), "{tip:?}");
-    let tip = hover_day(&mut harness, 2);
-    assert!(has_line(&tip, "Total 12,450,000.00 ISK"), "{tip:?}");
-    assert!(
-        has_line(&tip, "Partial: Alt carried from 6d before"),
-        "{tip:?}"
-    );
-
-    click_checkbox(&mut harness, "Leave out Alt");
-    assert!(!ticked(&harness, "Leave out Alt"));
-    let tip = hover_day(&mut harness, 0);
-    assert!(has_line(&tip, "Total 12,550,000.00 ISK"), "{tip:?}");
+    assert!(has_line(&tip, "12,550,000.00"), "{tip:?}");
 }
 
 #[test]
@@ -224,28 +220,34 @@ fn a_left_out_character_stays_ticked_when_the_page_is_left_and_come_back_to() {
     let dir = TempDir::new().expect("a temp folder");
     let mut harness = start_with_carried_alt(&dir);
     open_net_worth(&mut harness);
-    click_checkbox(&mut harness, "Leave out Alt");
+    wait_chart(&mut harness);
+    click(&mut harness, "Characters All");
+    click_checkbox(&mut harness, "Alt");
+    harness.key_press(Key::Escape);
+    harness.run_steps(4);
 
     harness.get_by_label("Orders").click();
     harness.run();
     open_net_worth(&mut harness);
-
-    assert!(ticked(&harness, "Leave out Alt"));
+    settle(&mut harness, "the character filter", |h| {
+        shown(h, "Characters 1/2")
+    });
     let tip = hover_day(&mut harness, 0);
-    assert!(has_line(&tip, "Total 12,050,000.00 ISK"), "{tip:?}");
+    assert!(has_line(&tip, "12,050,000.00"), "{tip:?}");
 }
 
 #[test]
-fn only_main_records_show_no_leave_out_tick_and_the_chart_as_before() {
+fn only_main_records_show_no_older_data_and_the_chart_as_before() {
     let dir = TempDir::new().expect("a temp folder");
     let mut harness = start(&dir);
     add_thirty_days(&mut harness.state_mut().shared_mut().store);
     open_net_worth(&mut harness);
 
+    wait_chart(&mut harness);
     assert!(!labelled_with_prefix(&harness, "Leave out"));
     let tip = hover_day(&mut harness, 0);
-    assert!(has_line(&tip, "Total 12,050,000.00 ISK"), "{tip:?}");
-    assert!(!partial(&tip), "{tip:?}");
+    assert!(has_line(&tip, "12,050,000.00"), "{tip:?}");
+    assert!(!has_older(&tip), "{tip:?}");
 }
 
 #[test]
@@ -254,27 +256,22 @@ fn without_the_wallet_tick_the_hover_names_the_rest_alone() {
     let mut harness = start(&dir);
     add_thirty_days(&mut harness.state_mut().shared_mut().store);
     open_net_worth(&mut harness);
+    wait_chart(&mut harness);
 
+    click(&mut harness, "Show All parts");
     click_checkbox(&mut harness, "Wallet");
-    assert!(!ticked(&harness, "Wallet"));
-    let lines = [
-        "2001-09-09 01:46",
-        "Total 9,600,000.00 ISK",
-        "Assets 9,600,000.00",
-        "Sell orders 0.00",
-        "Buy escrow 0.00",
-        "Industry jobs 0.00",
-        "Contract collateral 0.00",
-        "Contracts 0.00",
-        "Implants 0.00",
-        "PLEX vault 0.00",
-        "Forge sell, 5% price · 9 Sep",
-    ];
-    assert_eq!(hover_chart(&mut harness), vec![lines.join("\n")]);
+    harness.key_press(Key::Escape);
+    harness.run_steps(4);
+    let tip = hover_day(&mut harness, 0);
+    assert!(has_line(&tip, "9,600,000.00"), "{tip:?}");
+    assert!(!has_line(&tip, "Wallet"), "{tip:?}");
+    assert!(!has_line(&tip, "2,450,000.00"), "{tip:?}");
+    assert!(has_line(&tip, "Assets"), "{tip:?}");
+    assert!(has_line(&tip, "Total"), "{tip:?}");
 }
 
 #[test]
-fn a_lone_point_draws_a_chart_and_an_empty_range_draws_none() {
+fn a_lone_point_draws_a_chart_and_an_empty_store_draws_none() {
     let dir = TempDir::new().expect("a temp folder");
     let mut harness = start(&dir);
     {
@@ -304,14 +301,14 @@ fn a_lone_point_draws_a_chart_and_an_empty_range_draws_none() {
 
     open_net_worth(&mut harness);
     let tip = hover_chart(&mut harness);
-    assert!(
-        tip.iter()
-            .any(|text| text.lines().any(|line| line == "Total 12,050,000.00 ISK")),
-        "{tip:?}"
-    );
+    assert!(has_line(&tip, "Total"), "{tip:?}");
+    assert!(has_line(&tip, "12,050,000.00"), "{tip:?}");
 
     let empty = TempDir::new().expect("a temp folder");
     let mut empty_harness = start(&empty);
     open_net_worth(&mut empty_harness);
+    settle(&mut empty_harness, "the empty history card", |h| {
+        shown(h, "No net worth history yet.")
+    });
     assert!(!shown(&empty_harness, "Net worth chart"));
 }

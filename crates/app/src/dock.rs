@@ -17,7 +17,6 @@ use crate::build::BuildPanel;
 use crate::characters::CharactersPanel;
 use crate::jobs::JobsPanel;
 use crate::kit::{self, ButtonKind, SheetHeader, add_small_button};
-use crate::net_worth::NetWorthPanel;
 use crate::orders::OrdersPanel;
 use crate::stockpiles::StockpilesPanel;
 use crate::table::{copy_request, has_table, resort_request, rows_moved};
@@ -33,13 +32,6 @@ pub const BUILD_PANELS: [BuildPanel; 4] = [
 
 /// The Assets panels the Panels menu lists. The Item inspector floats outside the dock.
 pub const ASSETS_PANELS: [AssetsPanel; 2] = [AssetsPanel::Places, AssetsPanel::Assets];
-
-/// The Net worth panels the Panels menu lists.
-pub const NET_WORTH_PANELS: [NetWorthPanel; 3] = [
-    NetWorthPanel::NetWorth,
-    NetWorthPanel::ByCharacter,
-    NetWorthPanel::RightNow,
-];
 
 /// The Characters panels the Panels menu lists.
 pub const CHARACTERS_PANELS: [CharactersPanel; 2] =
@@ -65,16 +57,6 @@ pub fn assets_layout() -> DockState<AssetsPanel> {
     let mut dock = DockState::new(vec![AssetsPanel::Places]);
     let surface = dock.main_surface_mut();
     surface.split_right(NodeIndex::root(), 0.25, vec![AssetsPanel::Assets]);
-    dock
-}
-
-/// The Net worth page: Net worth on top at 60%, By character and Right now side by side below it.
-pub fn net_worth_layout() -> DockState<NetWorthPanel> {
-    let mut dock = DockState::new(vec![NetWorthPanel::NetWorth]);
-    let surface = dock.main_surface_mut();
-    let [_net_worth, lower] =
-        surface.split_below(NodeIndex::root(), 0.6, vec![NetWorthPanel::ByCharacter]);
-    surface.split_right(lower, 0.5, vec![NetWorthPanel::RightNow]);
     dock
 }
 
@@ -709,10 +691,11 @@ mod tests {
     }
 
     #[test]
-    fn the_net_worth_page_lists_each_panel_once() {
-        let layout = net_worth_layout();
-        assert_eq!(tabs(&layout).len(), NET_WORTH_PANELS.len());
-        each_page_lists_each_panel_once(&layout, &NET_WORTH_PANELS, NetWorthPanel::title);
+    fn the_remaining_docked_pages_keep_their_panels() {
+        assert_eq!(tabs(&build_layout()).len(), BUILD_PANELS.len());
+        assert_eq!(tabs(&assets_layout()).len(), ASSETS_PANELS.len());
+        assert_eq!(tabs(&characters_layout()).len(), CHARACTERS_PANELS.len());
+        assert_eq!(tabs(&stockpiles_layout()).len(), STOCKPILES_PANELS.len());
     }
 
     #[test]

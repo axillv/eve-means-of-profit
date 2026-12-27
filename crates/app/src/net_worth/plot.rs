@@ -1,260 +1,532 @@
-//! Drawing the Net worth chart: the stacked areas of the shown parts, the total line, the axis,
-//! the hover guide and tooltip, and the line naming the carried characters.
+//! Drawing the Net worth chart: the stacked bands, axis grid, band names, total line and hover
+//! receipt.
 
-use egui::epaint::PathStroke;
+use egui::epaint::Mesh;
 use egui::{
-    Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, WidgetInfo, WidgetType,
-    pos2, vec2,
+    Align2, Area, Color32, FontId, Id, Order, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui,
+    WidgetInfo, WidgetType, pos2, vec2,
 };
 use mop_core::money::Money;
+use mop_core::price_history::day_of;
 
 use crate::Shared;
-use crate::build::inputs::price_text;
-use crate::build::prices::age_text;
-use crate::net_worth::Choices;
-use crate::net_worth::chart::{self, ChartError, Dot, Layer, Model};
-use crate::net_worth::data::ValuedPoint;
-use crate::net_worth::view::{self, View};
-use crate::orders::rows::utc_text;
+use crate::kit::fmt::{self, Separators};
+use crate::kit::notes::{self, Receipt};
+use crate::kit::numbers;
+use crate::net_worth::model::{Band, Model};
+use crate::orders::rows::civil_from_days;
+use crate::theme::{self, space, text};
 
-/// The height of the chart and its label margins, in points.
-const HEIGHT: f32 = 220.0;
-/// The room left of the plot for the y labels, in points.
-const Y_LABEL_WIDTH: f32 = 56.0;
-/// The room below the plot for the x labels, in points.
-const X_LABEL_HEIGHT: f32 = 20.0;
-/// The gap between an axis label and the plot, in points.
-const LABEL_GAP: f32 = 4.0;
-/// The size of the axis labels, in points.
-const AXIS_SIZE: f32 = 11.0;
-/// The width of the total line, in points.
-const LINE_WIDTH: f32 = 2.0;
-/// The radius of the dot of a one-point segment, in points.
+/// The height of the chart row.
+const HEIGHT: f32 = 192.0;
+/// The room left of the plot for the axis labels.
+const LEFT: f32 = 44.0;
+/// The room right of the plot for the band names.
+const RIGHT: f32 = 84.0;
+/// The room above the plot.
+const ABOVE: f32 = 10.0;
+/// The room below the plot for the day labels.
+const BELOW: f32 = 22.0;
+/// The gap between an axis label and the plot.
+const AXIS_GAP: f32 = space::S;
+/// The width of the total line.
+const TOTAL_WIDTH: f32 = 2.0;
+/// The radius of a lone day's dot.
 const DOT_RADIUS: f32 = 3.0;
-/// The radius of the hollow mark of a partial day, in points.
-const PARTIAL_RADIUS: f32 = 4.0;
-/// The width of a partial day's hollow mark, in points.
-const PARTIAL_WIDTH: f32 = 1.5;
-/// How many steps the pixel fractions are worked out in: a finer grid than the pixels need.
+/// The radius of the hover dot, its panel-coloured edge included.
+const HOVER_RADIUS: f32 = 6.0;
+/// The radius of the hover dot's gold middle.
+const HOVER_MIDDLE: f32 = 4.0;
+/// A band taller than this at the last day gets a separator line and a name.
+const TALL_BAND: f32 = 8.0;
+/// The least distance between two band names.
+const NAME_GAP: f32 = 12.0;
+/// How many steps the pixel fractions are worked out in.
 const FRACTION_STEPS: i128 = 10_000;
+/// The smallest width of a receipt's content.
+const RECEIPT_MIN: f32 = 260.0;
+/// The window edge margin for the receipt.
+const WINDOW_MARGIN: f32 = 4.0;
+/// The approximate height of the receipt's title row.
+const TITLE_ROW: f32 = 22.0;
+/// The approximate height of a source text line.
+const SOURCE_ROW: f32 = 16.0;
 
-/// Draws the chart and the carried-character lines under it. Nothing is drawn without a point.
-pub fn show(ui: &mut Ui, cx: &Shared, view: &View, choices: &Choices) {
-    let Some(shown) = view.shown() else {
-        return;
-    };
-    if shown.loaded.points.is_empty() {
-        return;
-    }
-    let model = match chart::build(&shown.loaded.points, &choices.shown, choices.show_plex) {
-        Ok(model) => model,
-        Err(ChartError::Overflow) => {
-            ui.colored_label(
-                cx.style.mute,
-                "Could not draw the chart: the sum is too large",
-            );
-            return;
-        }
-    };
-
-    let (rect, _) = ui.allocate_exact_size(vec2(chart_width(ui), HEIGHT), Sense::hover());
+/// Draws the chart for `model`.
+pub fn show(ui: &mut Ui, cx: &Shared, model: &Model) {
+    let style = cx.style;
+    let sep = numbers::style(ui.ctx()).separators;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
     let plot = Rect::from_min_max(
-        pos2(rect.min.x + Y_LABEL_WIDTH, rect.min.y),
-        pos2(rect.max.x, rect.max.y - X_LABEL_HEIGHT),
+        pos2(rect.min.x + LEFT, rect.min.y + ABOVE),
+        pos2(
+            (rect.max.x - RIGHT).max(rect.min.x + LEFT),
+            (rect.max.y - BELOW).max(rect.min.y + ABOVE),
+        ),
     );
-    let painter = ui.painter();
-    draw_axis(painter, plot, rect, cx, &model);
-    draw_areas(painter, plot, cx, &model);
-    draw_total(painter, plot, cx, &model);
+    let painter = ui.painter().clone();
+    let axis_top = model
+        .axis
+        .last()
+        .copied()
+        .filter(|top| *top > Money::ZERO)
+        .unwrap_or_else(|| {
+            model
+                .days
+                .iter()
+                .map(|day| day.total)
+                .max()
+                .unwrap_or(Money::ZERO)
+        });
+    let tops = tops_of(model);
+    draw_axis(&painter, plot, &style, &sep, model, axis_top);
+    draw_areas(&painter, plot, model, axis_top, &tops);
+    draw_band_lines(&painter, plot, &style, model, axis_top, &tops);
+    draw_total(&painter, plot, &style, model, axis_top);
+    draw_band_names(&painter, plot, &style, model, axis_top, &tops);
+    draw_day_labels(&painter, plot, &style, model);
 
     let response = ui.interact(plot, ui.id().with("net_worth_chart"), Sense::hover());
     response
         .widget_info(|| WidgetInfo::labeled(WidgetType::Other, ui.is_enabled(), "Net worth chart"));
-    if let Some(tip) = hover(ui, painter, plot, cx, &model, &shown.loaded.points, choices) {
-        response.on_hover_text(tip);
-    }
-
-    if let Some(latest) = shown.loaded.points.last() {
-        for (key, age) in chart::carried_names(latest) {
-            let name = chart::character_name(&key, cx.session.characters());
-            ui.colored_label(
-                cx.style.mute,
-                format!("{name}: last data {} ago", age_text(age)),
-            );
-        }
-    }
+    hover(ui, &painter, plot, &style, &sep, model, axis_top);
 }
 
-/// The plot's width: the panel's, less the room a floating scroll bar needs at the right edge.
-/// The dock's scroll bars float over the panel's content, so a chart drawn to the edge would put
-/// its last days under the bar, where they take no hover.
-fn chart_width(ui: &Ui) -> f32 {
-    let scroll = &ui.spacing().scroll;
-    let room = scroll.bar_width + 2.0 * scroll.bar_inner_margin;
-    (ui.available_width() - room).max(0.0)
+/// The cumulative tops of each band on each day.
+fn tops_of(model: &Model) -> Vec<Vec<Money>> {
+    model
+        .days
+        .iter()
+        .map(|day| {
+            let mut sum = Money::ZERO;
+            let mut tops = Vec::with_capacity(day.values.len());
+            for value in &day.values {
+                // The model built the same checked sum for this day; it cannot overflow here.
+                sum = sum.checked_add(value.amount).unwrap_or(Money::ZERO);
+                tops.push(sum);
+            }
+            tops
+        })
+        .collect()
 }
 
-/// The grid lines and the labels of both axes.
-fn draw_axis(painter: &Painter, plot: Rect, rect: Rect, cx: &Shared, model: &Model) {
-    let font = FontId::proportional(AXIS_SIZE);
-    for (tick, label) in chart::axis_ticks(model.top) {
-        let y = y_of(tick, model.top, plot);
-        painter.hline(plot.min.x..=plot.max.x, y, Stroke::new(1.0, cx.style.line));
+/// The band's colour from the theme.
+fn band_color(band: Band) -> Color32 {
+    let index = Band::ALL.iter().position(|held| *held == band).unwrap_or(0);
+    theme::BAND_COLORS
+        .get(index)
+        .copied()
+        .unwrap_or(Color32::TRANSPARENT)
+}
+
+/// The grid lines and short labels of the y axis.
+fn draw_axis(
+    painter: &Painter,
+    plot: Rect,
+    style: &theme::Style,
+    sep: &Separators,
+    model: &Model,
+    axis_top: Money,
+) {
+    let font = text::SMALL.font();
+    for tick in &model.axis {
+        let y = y_of(*tick, axis_top, plot);
+        painter.hline(plot.min.x..=plot.max.x, y, Stroke::new(1.0, style.line));
+        let label = fmt::short(*tick, *sep);
         painter.text(
-            pos2(plot.min.x - LABEL_GAP, y),
+            pos2(plot.min.x - AXIS_GAP, y),
             Align2::RIGHT_CENTER,
             label,
             font.clone(),
-            cx.style.mute,
+            style.mute,
         );
     }
-    painter.text(
-        pos2(rect.min.x, plot.max.y + LABEL_GAP),
-        Align2::LEFT_TOP,
-        day_text(model.first_at),
-        font.clone(),
-        cx.style.mute,
-    );
-    painter.text(
-        pos2(plot.max.x, plot.max.y + LABEL_GAP),
-        Align2::RIGHT_TOP,
-        day_text(model.last_at),
-        font,
-        cx.style.mute,
-    );
 }
 
-/// One filled band per layer for every joined pair of dots, the bottom layer strongest.
-fn draw_areas(painter: &Painter, plot: Rect, cx: &Shared, model: &Model) {
-    let color = cx.style.text;
-    for (index, layer) in model.layers.iter().enumerate() {
-        let alpha = layer_alpha(index);
-        let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
-        let below = index
-            .checked_sub(1)
-            .and_then(|below| model.layers.get(below))
-            .copied();
+/// Each band's area as one mesh per segment.
+fn draw_areas(painter: &Painter, plot: Rect, model: &Model, axis_top: Money, tops: &[Vec<Money>]) {
+    let first_at = model.days.first().map_or(0, |day| day.at);
+    let last_at = model.days.last().map_or(0, |day| day.at);
+    for (band_index, band) in model.bands.iter().enumerate() {
+        let color = band_color(*band);
         for segment in &model.segments {
-            let Some(dots) = model.dots.get(segment.clone()) else {
+            if segment.len() < 2 {
                 continue;
-            };
-            for pair in dots.windows(2) {
-                let [before, after] = pair else {
+            }
+            let mut mesh = Mesh::default();
+            let mut index = 0_u32;
+            for day_index in segment.clone() {
+                let Some(day) = model.days.get(day_index) else {
                     continue;
                 };
-                let lower = below.map_or(Money::ZERO, |below| top_of(before, below));
-                let lower_after = below.map_or(Money::ZERO, |below| top_of(after, below));
-                let x_before = x_of(before.at, model, plot);
-                let x_after = x_of(after.at, model, plot);
-                let quad = vec![
-                    pos2(x_before, y_of(lower, model.top, plot)),
-                    pos2(x_after, y_of(lower_after, model.top, plot)),
-                    pos2(x_after, y_of(top_of(after, *layer), model.top, plot)),
-                    pos2(x_before, y_of(top_of(before, *layer), model.top, plot)),
-                ];
-                painter.add(Shape::convex_polygon(quad, fill, PathStroke::NONE));
+                let x = x_of(day.at, first_at, last_at, plot);
+                let top = tops
+                    .get(day_index)
+                    .and_then(|held| held.get(band_index))
+                    .copied()
+                    .unwrap_or(Money::ZERO);
+                let bottom = if band_index == 0 {
+                    Money::ZERO
+                } else {
+                    tops.get(day_index)
+                        .and_then(|held| held.get(band_index - 1))
+                        .copied()
+                        .unwrap_or(Money::ZERO)
+                };
+                let bottom_y = y_of(bottom, axis_top, plot);
+                let top_y = y_of(top, axis_top, plot);
+                mesh.colored_vertex(pos2(x, bottom_y), color);
+                mesh.colored_vertex(pos2(x, top_y), color);
+                if day_index > segment.start {
+                    let previous = index - 2;
+                    mesh.add_triangle(previous, previous + 1, index + 1);
+                    mesh.add_triangle(previous, index + 1, index);
+                }
+                index += 2;
             }
+            painter.add(Shape::mesh(mesh));
         }
     }
 }
 
-/// The total's line through each segment, its lone dots, and the hollow marks of partial days.
-fn draw_total(painter: &Painter, plot: Rect, cx: &Shared, model: &Model) {
-    for segment in &model.segments {
-        let Some(dots) = model.dots.get(segment.clone()) else {
-            continue;
+/// A one point panel-coloured line along the top of each tall band.
+fn draw_band_lines(
+    painter: &Painter,
+    plot: Rect,
+    style: &theme::Style,
+    model: &Model,
+    axis_top: Money,
+    tops: &[Vec<Money>],
+) {
+    let first_at = model.days.first().map_or(0, |day| day.at);
+    let last_at = model.days.last().map_or(0, |day| day.at);
+    let Some(last) = model.days.len().checked_sub(1) else {
+        return;
+    };
+    for band_index in 0..model.bands.len() {
+        let last_top = tops
+            .get(last)
+            .and_then(|held| held.get(band_index))
+            .copied()
+            .unwrap_or(Money::ZERO);
+        let last_bottom = if band_index == 0 {
+            Money::ZERO
+        } else {
+            tops.get(last)
+                .and_then(|held| held.get(band_index - 1))
+                .copied()
+                .unwrap_or(Money::ZERO)
         };
-        if let [dot] = dots {
-            let at = pos2(x_of(dot.at, model, plot), y_of(dot.total, model.top, plot));
-            painter.circle_filled(at, DOT_RADIUS, cx.style.accent);
+        let top_y = y_of(last_top, axis_top, plot);
+        let bottom_y = y_of(last_bottom, axis_top, plot);
+        if bottom_y - top_y <= TALL_BAND {
             continue;
         }
-        let points: Vec<Pos2> = dots
-            .iter()
-            .map(|dot| pos2(x_of(dot.at, model, plot), y_of(dot.total, model.top, plot)))
-            .collect();
-        painter.add(Shape::line(
-            points,
-            Stroke::new(LINE_WIDTH, cx.style.accent),
-        ));
-    }
-    for dot in &model.dots {
-        if dot.partial {
-            let at = pos2(x_of(dot.at, model, plot), y_of(dot.total, model.top, plot));
-            painter.circle_stroke(
-                at,
-                PARTIAL_RADIUS,
-                Stroke::new(PARTIAL_WIDTH, cx.style.stale),
-            );
+        for segment in &model.segments {
+            if segment.len() < 2 {
+                continue;
+            }
+            let points: Vec<Pos2> = segment
+                .clone()
+                .filter_map(|day_index| {
+                    let day = model.days.get(day_index)?;
+                    let top = tops
+                        .get(day_index)
+                        .and_then(|held| held.get(band_index))
+                        .copied()
+                        .unwrap_or(Money::ZERO);
+                    Some(pos2(
+                        x_of(day.at, first_at, last_at, plot),
+                        y_of(top, axis_top, plot),
+                    ))
+                })
+                .collect();
+            painter.add(Shape::line(points, Stroke::new(1.0, style.panel)));
         }
     }
 }
 
-/// The guide over the nearest dot, and the hover text of that dot's point.
+/// The gold total line, its lone dots.
+fn draw_total(painter: &Painter, plot: Rect, style: &theme::Style, model: &Model, axis_top: Money) {
+    let first_at = model.days.first().map_or(0, |day| day.at);
+    let last_at = model.days.last().map_or(0, |day| day.at);
+    for segment in &model.segments {
+        if segment.len() == 1 {
+            let Some(day) = model.days.get(segment.start) else {
+                continue;
+            };
+            let at = pos2(
+                x_of(day.at, first_at, last_at, plot),
+                y_of(day.total, axis_top, plot),
+            );
+            painter.circle_filled(at, DOT_RADIUS, style.accent);
+            continue;
+        }
+        let points: Vec<Pos2> = segment
+            .clone()
+            .filter_map(|day_index| {
+                let day = model.days.get(day_index)?;
+                Some(pos2(
+                    x_of(day.at, first_at, last_at, plot),
+                    y_of(day.total, axis_top, plot),
+                ))
+            })
+            .collect();
+        painter.add(Shape::line(points, Stroke::new(TOTAL_WIDTH, style.accent)));
+    }
+}
+
+/// The band names to the right of the plot.
+fn draw_band_names(
+    painter: &Painter,
+    plot: Rect,
+    style: &theme::Style,
+    model: &Model,
+    axis_top: Money,
+    tops: &[Vec<Money>],
+) {
+    let Some(last) = model.days.len().checked_sub(1) else {
+        return;
+    };
+    let mut below_y: Option<f32> = None;
+    for (band_index, band) in model.bands.iter().enumerate() {
+        let last_top = tops
+            .get(last)
+            .and_then(|held| held.get(band_index))
+            .copied()
+            .unwrap_or(Money::ZERO);
+        let last_bottom = if band_index == 0 {
+            Money::ZERO
+        } else {
+            tops.get(last)
+                .and_then(|held| held.get(band_index - 1))
+                .copied()
+                .unwrap_or(Money::ZERO)
+        };
+        let top_y = y_of(last_top, axis_top, plot);
+        let bottom_y = y_of(last_bottom, axis_top, plot);
+        if bottom_y - top_y <= TALL_BAND {
+            continue;
+        }
+        let y = (top_y + bottom_y) / 2.0;
+        if let Some(below) = below_y
+            && below - y < NAME_GAP
+        {
+            continue;
+        }
+        painter.text(
+            pos2(plot.max.x + space::S, y),
+            Align2::LEFT_CENTER,
+            band.label(),
+            text::SMALL.font(),
+            style.text,
+        );
+        below_y = Some(y);
+    }
+}
+
+/// The day labels under the plot.
+fn draw_day_labels(painter: &Painter, plot: Rect, style: &theme::Style, model: &Model) {
+    let first_at = model.days.first().map_or(0, |day| day.at);
+    let last_at = model.days.last().map_or(0, |day| day.at);
+    let font = text::SMALL.font();
+    let count = model.day_ticks.len();
+    for (index, (at, label)) in model.day_ticks.iter().enumerate() {
+        let x = x_of(*at, first_at, last_at, plot).clamp(plot.min.x, plot.max.x);
+        let align = if count == 1 || index == 0 {
+            Align2::LEFT_TOP
+        } else if index + 1 == count {
+            Align2::RIGHT_TOP
+        } else {
+            Align2::CENTER_TOP
+        };
+        painter.text(
+            pos2(x, plot.max.y + space::XS),
+            align,
+            label.clone(),
+            font.clone(),
+            style.mute,
+        );
+    }
+}
+
+/// The guide, gold dot and receipt of the nearest day under the pointer.
 fn hover(
     ui: &Ui,
     painter: &Painter,
     plot: Rect,
-    cx: &Shared,
+    style: &theme::Style,
+    sep: &Separators,
     model: &Model,
-    points: &[ValuedPoint],
-    choices: &Choices,
-) -> Option<String> {
-    let pointer = ui.ctx().pointer_hover_pos()?;
+    axis_top: Money,
+) {
+    let Some(pointer) = ui.ctx().pointer_hover_pos() else {
+        return;
+    };
     if !plot.contains(pointer) {
-        return None;
+        return;
     }
-    let (index, dot) = model
-        .dots
+    let first_at = model.days.first().map_or(0, |day| day.at);
+    let last_at = model.days.last().map_or(0, |day| day.at);
+    let nearest = model
+        .days
         .iter()
         .enumerate()
         .min_by(|(_, left), (_, right)| {
-            let left = (x_of(left.at, model, plot) - pointer.x).abs();
-            let right = (x_of(right.at, model, plot) - pointer.x).abs();
+            let left = (x_of(left.at, first_at, last_at, plot) - pointer.x).abs();
+            let right = (x_of(right.at, first_at, last_at, plot) - pointer.x).abs();
             left.total_cmp(&right)
-        })?;
-    painter.vline(
-        x_of(dot.at, model, plot),
-        plot.y_range(),
-        Stroke::new(1.0, cx.style.accent),
-    );
-    let point = points.get(index)?;
-    let basis = view::basis_text(price_text(choices.price), point.source);
-    Some(chart::hover_text(
-        point,
-        &choices.shown,
-        choices.show_plex,
-        &basis,
-        &|key| chart::character_name(key, cx.session.characters()),
-    ))
-}
+        });
+    let Some((_, day)) = nearest else {
+        return;
+    };
+    let x = x_of(day.at, first_at, last_at, plot);
+    painter.vline(x, plot.y_range(), Stroke::new(1.0, style.tick));
+    let dot = pos2(x, y_of(day.total, axis_top, plot));
+    painter.circle_filled(dot, HOVER_RADIUS, style.panel);
+    painter.circle_filled(dot, HOVER_MIDDLE, style.accent);
 
-/// One layer's top at a dot, or zero when the layer is not in its stack.
-fn top_of(dot: &Dot, layer: Layer) -> Money {
-    dot.tops
+    let mut rows: Vec<(&str, String)> = Vec::new();
+    for (index, band) in model.bands.iter().enumerate() {
+        let Some(value) = day.values.get(index) else {
+            continue;
+        };
+        if value.amount == Money::ZERO && !value.incomplete {
+            continue;
+        }
+        let shown = if value.amount == Money::ZERO {
+            fmt::MISSING.to_owned()
+        } else {
+            with_minus(fmt::isk(value.amount, *sep))
+        };
+        rows.push((band.label(), shown));
+    }
+    let refs: Vec<(&str, &str)> = rows
         .iter()
-        .find(|(held, _)| *held == layer)
-        .map_or(Money::ZERO, |(_, top)| *top)
+        .map(|(label, value)| (*label, value.as_str()))
+        .collect();
+    let total_text = with_minus(fmt::isk(day.total, *sep));
+    let mut source = day.source.clone();
+    if !day.older.is_empty() {
+        source.push_str("\nOlder data: ");
+        source.push_str(&day.older.join(", "));
+    }
+    let title = day_title(day.at);
+    let receipt = Receipt {
+        title: &title,
+        subtitle: Some("Net worth"),
+        lines: &refs,
+        total: ("Total", total_text.as_str()),
+        source: source.as_str(),
+    };
+    let (width, height) = receipt_size(ui, style, &receipt, refs.len());
+    let screen = ui.ctx().content_rect();
+    let mut left = x + space::M;
+    if left + width > screen.right() - WINDOW_MARGIN {
+        left = x - space::M - width;
+    }
+    left = left.max(screen.left() + WINDOW_MARGIN);
+    let top_limit = screen.top() + WINDOW_MARGIN;
+    let bottom_limit = (screen.bottom() - height - WINDOW_MARGIN).max(top_limit);
+    let top = (pointer.y - space::M).clamp(top_limit, bottom_limit);
+    Area::new(Id::new("net_worth_receipt"))
+        .order(Order::Foreground)
+        .fixed_pos(pos2(left, top))
+        .interactable(false)
+        .show(ui.ctx(), |ui| notes::receipt(ui, style, &receipt));
 }
 
-/// The opacity of the layer at `index`, counting from the bottom.
-fn layer_alpha(index: usize) -> u8 {
-    let fade = 20usize.saturating_mul(index);
-    u8::try_from(200usize.saturating_sub(fade).max(40)).unwrap_or(40)
+/// The width and approximate height of a receipt.
+fn receipt_size(ui: &Ui, style: &theme::Style, receipt: &Receipt<'_>, lines: usize) -> (f32, f32) {
+    let small = text::SMALL.font();
+    let body = text::BODY.font();
+    let strong = text::Text {
+        semibold: true,
+        ..text::BODY
+    }
+    .font();
+    let width_of = |content: &str, font: FontId| -> f32 {
+        ui.painter()
+            .layout_no_wrap(content.to_owned(), font, style.text)
+            .size()
+            .x
+    };
+    let mut width = RECEIPT_MIN;
+    let title = width_of(receipt.title, strong.clone());
+    let subtitle = receipt
+        .subtitle
+        .map_or(0.0, |sub| space::S + width_of(sub, body));
+    width = width.max(title + subtitle);
+    for (label, value) in receipt.lines {
+        width =
+            width.max(width_of(label, small.clone()) + width_of(value, small.clone()) + space::L);
+    }
+    width = width.max(
+        width_of(receipt.total.0, strong.clone()) + width_of(receipt.total.1, strong) + space::L,
+    );
+    for line in receipt.source.split('\n') {
+        width = width.max(width_of(line, small.clone()));
+    }
+    let source_lines = receipt.source.split('\n').count().max(1);
+    let height = 2.0 * space::S
+        + TITLE_ROW
+        + space::S
+        + f32::from(u16::try_from(lines).unwrap_or(u16::MAX)) * theme::height::RECEIPT_ROW
+        + space::XS
+        + 1.0
+        + space::XS
+        + theme::height::RECEIPT_ROW
+        + space::XS
+        + f32::from(u16::try_from(source_lines).unwrap_or(u16::MAX)) * SOURCE_ROW;
+    (width + 2.0 * space::M + 2.0, height + 2.0 * space::S)
 }
 
-/// Where a point's moment sits across the plot. One moment, or a range of none, sits in the middle.
-fn x_of(at: i64, model: &Model, plot: Rect) -> f32 {
-    let span = model.last_at.saturating_sub(model.first_at);
+/// A moment's short day, such as `23 Nov`.
+fn day_title(at: i64) -> String {
+    let (year, month, day) = civil_from_days(day_of(at));
+    match month_name(month) {
+        "" => format!("{year:04}-{month:02}-{day:02}"),
+        name => format!("{day} {name}"),
+    }
+}
+
+fn month_name(month: i64) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "",
+    }
+}
+
+/// Replaces a leading ASCII minus with the typographic minus.
+fn with_minus(text: String) -> String {
+    match text.strip_prefix('-') {
+        Some(rest) => format!("−{rest}"),
+        None => text,
+    }
+}
+
+/// Where a moment sits across the plot. One moment, or a range of none, sits in the middle.
+fn x_of(at: i64, first_at: i64, last_at: i64, plot: Rect) -> f32 {
+    let span = last_at.saturating_sub(first_at);
     if span <= 0 {
         return plot.center().x;
     }
-    let offset = at.saturating_sub(model.first_at);
+    let offset = at.saturating_sub(first_at);
     plot.min.x + fraction(offset, span) * plot.width()
 }
 
-/// Where an amount sits up the plot, from zero at the foot to `top` at the head. A zero top keeps
-/// every amount at the foot.
+/// Where an amount sits up the plot, from zero at the foot to `top` at the head.
 fn y_of(amount: Money, top: Money, plot: Rect) -> f32 {
     let top = top.ten_thousandths();
     if top <= 0 {
@@ -274,17 +546,9 @@ fn fraction(value: i64, top: i64) -> f32 {
     f32::from(steps) / 10_000.0
 }
 
-/// A moment's UTC day, such as `2001-09-09`.
-fn day_text(at: i64) -> String {
-    utc_text(at)
-        .split_once(' ')
-        .map_or_else(|| utc_text(at), |(day, _)| day.to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mop_core::net_worth::Part;
 
     fn plot() -> Rect {
         Rect::from_min_size(pos2(10.0, 20.0), vec2(120.0, 200.0))
@@ -294,26 +558,13 @@ mod tests {
         Money::parse_isk(text).expect("a test amount")
     }
 
-    fn model(first_at: i64, last_at: i64) -> Model {
-        Model {
-            dots: Vec::new(),
-            segments: Vec::new(),
-            layers: vec![Layer::Part(Part::Wallet)],
-            top: Money::ZERO,
-            first_at,
-            last_at,
-        }
-    }
-
     #[test]
     fn a_lone_moment_sits_in_the_middle_and_a_range_spreads_across_the_plot() {
         let plot = plot();
-        let lone = model(7, 7);
-        assert!((x_of(7, &lone, plot) - plot.center().x).abs() < 0.01);
-        let range = model(100, 200);
-        assert!((x_of(100, &range, plot) - plot.min.x).abs() < 0.01);
-        assert!((x_of(200, &range, plot) - plot.max.x).abs() < 0.01);
-        assert!((x_of(150, &range, plot) - plot.center().x).abs() < 0.01);
+        assert!((x_of(7, 7, 7, plot) - plot.center().x).abs() < 0.01);
+        assert!((x_of(100, 100, 200, plot) - plot.min.x).abs() < 0.01);
+        assert!((x_of(200, 100, 200, plot) - plot.max.x).abs() < 0.01);
+        assert!((x_of(150, 100, 200, plot) - plot.center().x).abs() < 0.01);
     }
 
     #[test]
@@ -328,16 +579,22 @@ mod tests {
     }
 
     #[test]
-    fn the_bottom_layer_is_the_strongest_and_the_weakest_stops_at_forty() {
-        assert_eq!(layer_alpha(0), 200);
-        assert_eq!(layer_alpha(1), 180);
-        assert_eq!(layer_alpha(8), 40);
-        assert_eq!(layer_alpha(100), 40);
+    fn a_day_is_written_as_its_short_date() {
+        assert_eq!(day_title(1_000_000_000), "9 Sep");
+        assert_eq!(day_title(0), "1 Jan");
     }
 
     #[test]
-    fn a_day_is_written_as_its_date_alone() {
-        assert_eq!(day_text(1_000_000_000), "2001-09-09");
-        assert_eq!(day_text(0), "1970-01-01");
+    fn band_colors_stay_in_all_order() {
+        assert_eq!(theme::BAND_COLORS.len(), Band::ALL.len());
+        assert_eq!(
+            band_color(Band::Part(mop_core::net_worth::Part::Assets)),
+            theme::BAND_COLORS[0]
+        );
+        assert_eq!(band_color(Band::Plex), theme::BAND_COLORS[3]);
+        assert_eq!(
+            band_color(Band::Part(mop_core::net_worth::Part::Implants)),
+            theme::BAND_COLORS[8]
+        );
     }
 }

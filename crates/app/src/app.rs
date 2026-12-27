@@ -67,7 +67,7 @@ use characters::{CharactersPage, CharactersPanel};
 use claims::ClaimsState;
 use first_run::{Reply, Startup};
 use jobs::{JobsPage, JobsPanel};
-use net_worth::{NetWorthPage, NetWorthPanel};
+use net_worth::NetWorthPage;
 use orders::{OrdersPage, OrdersPanel};
 use rail::Page;
 use selection::Selection;
@@ -273,7 +273,6 @@ fn save_panels(cx: &mut Shared, page: &str, text: Option<String>) {
 struct Docks {
     build: DockState<BuildPanel>,
     assets: DockState<AssetsPanel>,
-    net_worth: DockState<NetWorthPanel>,
     orders: DockState<OrdersPanel>,
     jobs: DockState<JobsPanel>,
     characters: DockState<CharactersPanel>,
@@ -296,13 +295,6 @@ fn saved_docks(store: &Store) -> Result<Docks, mop_store::StoreError> {
             dock::assets_layout(),
             &dock::ASSETS_PANELS,
             AssetsPanel::title,
-        )?,
-        net_worth: dock::with_saved(
-            store,
-            "net_worth",
-            dock::net_worth_layout(),
-            &dock::NET_WORTH_PANELS,
-            NetWorthPanel::title,
         )?,
         orders: dock::with_saved(
             store,
@@ -1218,7 +1210,6 @@ pub struct App {
     assets_page: AssetsPage,
     assets_dock: DockState<AssetsPanel>,
     net_worth_page: NetWorthPage,
-    net_worth_dock: DockState<NetWorthPanel>,
     net_worth_seen: BTreeMap<u64, u64>,
     net_worth_started: bool,
     orders_page: OrdersPage,
@@ -1386,7 +1377,6 @@ impl App {
             assets_page: AssetsPage,
             assets_dock: docks.assets,
             net_worth_page: NetWorthPage::default(),
-            net_worth_dock: docks.net_worth,
             net_worth_seen: BTreeMap::new(),
             net_worth_started: false,
             orders_page: OrdersPage,
@@ -1734,18 +1724,7 @@ impl App {
                 save_panels(&mut self.shared, "assets", text);
             }
             Page::NetWorth => {
-                let text = dock::show_page(
-                    ui,
-                    &style,
-                    "net_worth",
-                    &dock::NET_WORTH_PANELS,
-                    &mut self.net_worth_dock,
-                    NetWorthPanel::title,
-                    |ui, panel| {
-                        net_worth::show(&mut self.net_worth_page, panel, ui, &mut self.shared);
-                    },
-                );
-                save_panels(&mut self.shared, "net_worth", text);
+                net_worth::page::show(ui, &mut self.shared, &mut self.net_worth_page);
             }
             Page::Orders => dock::show_locked(
                 ui,

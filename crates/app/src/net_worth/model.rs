@@ -2295,4 +2295,29 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn a_known_zero_part_has_no_band_and_a_never_fetched_one_has() {
+        let bands = |unknown: &[Part]| {
+            let points = [point(
+                BASE,
+                vec![(
+                    kessa(),
+                    member(BASE, &[(Part::Wallet, "100.00")], false, unknown),
+                )],
+                &[],
+                None,
+                copy_source(),
+            )];
+            build_default(&points, None, &Pick::All, &all_bands(), BASE, Some(90))
+                .expect("model")
+                .expect("points")
+                .bands
+        };
+        assert_eq!(bands(&[]), vec![Band::Part(Part::Wallet)]);
+        assert_eq!(
+            bands(&[Part::Assets]),
+            vec![Band::Part(Part::Assets), Band::Part(Part::Wallet)]
+        );
+    }
 }
