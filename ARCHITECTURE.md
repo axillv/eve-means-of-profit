@@ -23,7 +23,7 @@ Every crate except `app` is plain Rust with no UI. `core` depends on nothing; th
 | Crate | Package | What it does |
 |---|---|---|
 | `core` | `mop-core` | The calculations: money and rates as exact integers, build and invention costs, job time, fees, freight, make-or-buy, profit, buy lists, stock and stockpiles, reservations, net worth. No files, no network. |
-| `esi` | `mop-esi` | EVE's single sign-on (login page, PKCE, tokens) and the character calls: assets, blueprints, industry jobs, skills, wallet, places. Long-lived login keys go to the system keychain, or a plain file when there is none. |
+| `esi` | `mop-esi` | EVE's single sign-on (login page, PKCE, tokens) and the character calls: assets, blueprints, industry jobs, skills, wallet, places. Long-lived login keys go to the system keychain (one entry for all characters on macOS, one per character on Windows and Linux), or a plain file when there is none. |
 | `market` | `mop-market` | Prices. Order books and quotes from ESI, cached by ESI's own cache and rate-limit headers. A region's summary prices from Fuzzwork. Daily sales history per item from ESI, and per day for whole regions from EVE Ref. No clock inside: callers pass the time in. |
 | `sde` | `mop-sde` | The game's static data (item names, volumes, recipes, invention, structures and rigs, the map), downloaded from EVE's developer site and imported into a local database. |
 | `jeve` | `mop-jeve` | Reads a jEveAssets profile file: its characters, assets, blueprints and stockpiles. Read-only. The file also holds login tokens; the reader never selects them. |

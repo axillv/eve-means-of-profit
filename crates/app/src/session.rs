@@ -321,6 +321,20 @@ pub fn lock_eve(eve: &Mutex<Box<dyn EveAccess>>) -> MutexGuard<'_, Box<dyn EveAc
     eve.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Runs a job the player pressed for and waits for. Only during it may a keychain they refused
+/// before ask them once more; after it, also when it panics, nothing brings the question up.
+pub fn while_player_waits<T>(eve: &Mutex<Box<dyn EveAccess>>, job: impl FnOnce() -> T) -> T {
+    struct Waiting<'a>(&'a Mutex<Box<dyn EveAccess>>);
+    impl Drop for Waiting<'_> {
+        fn drop(&mut self) {
+            lock_eve(self.0).let_keychain_ask(false);
+        }
+    }
+    lock_eve(eve).let_keychain_ask(true);
+    let _waiting = Waiting(eve);
+    job()
+}
+
 /// Locks the login only when no job is using it. A lock poisoned by a panicked job is still used.
 pub fn try_lock_eve(eve: &Mutex<Box<dyn EveAccess>>) -> Option<MutexGuard<'_, Box<dyn EveAccess>>> {
     match eve.try_lock() {

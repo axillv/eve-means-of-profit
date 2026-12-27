@@ -27,7 +27,7 @@ use mop_store::hubs::{BuyStyle, Hub, PriceMode};
 use crate::build::buy_list::too_soon_notice;
 use crate::markets::books::{self, Book, BookDetail};
 use crate::markets::week_sales::{self, WeekSales};
-use crate::session::{EveAccess, lock_eve};
+use crate::session::{EveAccess, lock_eve, while_player_waits};
 
 /// One end of the trade as the player picked it: a station or a player structure, by id.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,7 +162,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Runs one hub update and returns its answer, or the sentence the player reads.
+/// Only the player's `Update` starts one, and a structure's prices need a login.
 pub fn run(request: &Request, clients: &Clients) -> Result<Done, String> {
+    while_player_waits(&clients.eve, || run_update(request, clients))
+}
+
+fn run_update(request: &Request, clients: &Clients) -> Result<Done, String> {
     let sde = Sde::open(&request.data_dir.join("sde.sqlite"))
         .map_err(|error| format!("Could not open the game data: {error}"))?;
     let star = sde
@@ -1132,6 +1137,9 @@ mod tests {
         orders: OrderAnswers,
         info_calls: Vec<(u64, i64)>,
         order_calls: Vec<(u64, u64, u32)>,
+        may_ask: bool,
+        /// Whether the keychain could ask at each structure call.
+        could_ask: Vec<bool>,
     }
 
     #[derive(Clone, Default)]
@@ -1192,6 +1200,10 @@ mod tests {
             Vec::new()
         }
 
+        fn let_keychain_ask(&mut self, may: bool) {
+            locked(&self.state).may_ask = may;
+        }
+
         fn structure_info(
             &mut self,
             character_id: u64,
@@ -1200,6 +1212,8 @@ mod tests {
         ) -> Result<Option<StructureInfo>, EsiError> {
             let mut state = locked(&self.state);
             state.info_calls.push((character_id, structure_id));
+            let may_ask = state.may_ask;
+            state.could_ask.push(may_ask);
             state
                 .infos
                 .get(&(character_id, structure_id))
@@ -1217,6 +1231,8 @@ mod tests {
         ) -> Result<Option<Vec<book::Order>>, EsiError> {
             let mut state = locked(&self.state);
             state.order_calls.push((character_id, structure_id, system));
+            let may_ask = state.may_ask;
+            state.could_ask.push(may_ask);
             state
                 .orders
                 .get(&(character_id, structure_id))
@@ -1588,6 +1604,8 @@ mod tests {
             eve.order_calls(),
             vec![(222, id_u64(STRUCTURE), JITA_SYSTEM)]
         );
+        assert_eq!(locked(&eve.state).could_ask, vec![true, true, true]);
+        assert!(!locked(&eve.state).may_ask);
         let book = done.books.first().expect("one book");
         assert_eq!(
             book.best_ask,

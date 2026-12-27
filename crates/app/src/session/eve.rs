@@ -101,6 +101,10 @@ pub trait EveAccess: Send {
     /// Completes the login begun last with the code the wait gave: trades it for tokens and adds
     /// the character. Quick; the wait for the browser is [`PendingLogin::wait`].
     fn finish_login(&mut self, code: &str) -> Result<Character, EsiError>;
+    /// Whether a keychain the player refused before may ask them once more: `true` while they wait
+    /// for something they pressed. Use [`while_player_waits`](crate::session::while_player_waits).
+    /// The default keeps no keychain, so fakes need not implement it.
+    fn let_keychain_ask(&mut self, _may: bool) {}
     /// Fetches each kind of one character's data that is due, and gives one result per kind. When
     /// the shared ESI state cannot be opened, that is one result for assets, so the player reads one
     /// notice and the app counts one ask.
@@ -313,6 +317,14 @@ pub fn start_notice_text(problem: &ListProblem) -> String {
 }
 
 impl EveAccess for LiveEve {
+    fn let_keychain_ask(&mut self, may: bool) {
+        if may {
+            self.auth.ask_again();
+        } else {
+            self.auth.stop_asking();
+        }
+    }
+
     fn characters(&self) -> Vec<Character> {
         self.auth.characters().to_vec()
     }
@@ -870,7 +882,7 @@ mod tests {
     use mop_esi::token::RefreshToken;
 
     use super::*;
-    use crate::session::{close_logins, lock_eve};
+    use crate::session::{close_logins, lock_eve, while_player_waits};
 
     const NOW: i64 = 1_800_000_000;
     const ONE: u64 = 90_000_001;
@@ -1039,10 +1051,19 @@ mod tests {
     #[derive(Clone, Default)]
     struct LockedStore {
         works: Arc<AtomicBool>,
+        may_ask: Arc<AtomicBool>,
         saved: Arc<Mutex<Vec<(u64, String)>>>,
     }
 
     impl SecretStore for LockedStore {
+        fn ask_again(&self) {
+            self.may_ask.store(true, Ordering::SeqCst);
+        }
+
+        fn stop_asking(&self) {
+            self.may_ask.store(false, Ordering::SeqCst);
+        }
+
         fn get(&self, character_id: u64) -> Result<Option<RefreshToken>, EsiError> {
             Ok(Some(RefreshToken::new(format!("refresh-{character_id}"))))
         }
@@ -1104,6 +1125,22 @@ mod tests {
             pending: None,
         };
         (live, store)
+    }
+
+    #[test]
+    fn a_job_the_player_waits_for_reaches_the_real_login_and_ends_also_on_a_panic() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (live, store) = live_with_an_unsaved_login(dir.path());
+        let may_ask = || store.may_ask.load(Ordering::SeqCst);
+        let eve: Mutex<Box<dyn EveAccess>> = Mutex::new(Box::new(live));
+        assert!(!may_ask());
+        assert!(while_player_waits(&eve, may_ask));
+        assert!(!may_ask());
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            while_player_waits(&eve, || panic!("the job broke"));
+        }));
+        assert!(ended.is_err());
+        assert!(!may_ask());
     }
 
     #[test]
