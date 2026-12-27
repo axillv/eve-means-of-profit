@@ -341,7 +341,7 @@ const CASES: [Case; 13] = [
         page: Page::Stockpiles,
         missing: scopes::ASSETS,
         line: "Not permitted: Assets (Kessa Dorn)",
-        marker: "Contents",
+        marker: "No stockpiles yet.",
     },
     Case {
         page: Page::Build,

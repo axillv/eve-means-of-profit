@@ -10,7 +10,7 @@ use std::path::Path;
 use mop_core::industry::TypeId;
 use mop_core::stock::CharacterId;
 use mop_core::stockpile::{
-    Characters, Filter, Include, Place, Source, Stockpile, Target, include_loop,
+    Characters, DEFAULT_WARN_UNDER, Filter, Include, Place, Source, Stockpile, Target, include_loop,
 };
 use roxmltree::Node;
 
@@ -281,6 +281,9 @@ fn read_stockpile(
         targets,
         includes: Vec::new(),
         filters,
+        warn_under: DEFAULT_WARN_UNDER,
+        freight: None,
+        materials_at: Place::default(),
     };
     let entry = Entry {
         written: written.to_owned(),
@@ -415,6 +418,7 @@ fn read_row(
             type_id: id,
             units,
             ignore_multiplier,
+            ..Target::default()
         }),
     }
     Ok(())
