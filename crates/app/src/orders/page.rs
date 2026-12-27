@@ -818,6 +818,12 @@ fn finish_update(page: &mut OrdersPage, cx: &mut Shared, outcome: books::Outcome
         // Not marked as the page's own save: this can run off screen, where the player may have
         // changed a hub or a name since the page last looked.
     }
+    for id in outcome.refused {
+        let name = cx.session.place_label(id, cx.sde.as_ref());
+        cx.notices.push(Notice::info(format!(
+            "None of your characters can read the market at {name}."
+        )));
+    }
     if let Some(message) = outcome.stopped {
         cx.notices.push(Notice::error(message));
     } else if let Some(text) = skipped_notice(cx, &outcome.skipped) {

@@ -48,6 +48,8 @@ pub struct Request {
 pub struct Outcome {
     pub read: usize,
     pub skipped: BTreeSet<TypeId>,
+    /// Structures with an open order where none of the characters may dock.
+    pub refused: BTreeSet<i64>,
     pub stopped: Option<String>,
     pub relist_levels: BTreeMap<u64, u8>,
 }
@@ -107,6 +109,11 @@ pub fn update(
     let mut outcome = Outcome {
         read: 0,
         skipped: BTreeSet::new(),
+        refused: structure_states
+            .iter()
+            .filter(|(_, state)| matches!(state, StructureState::Refused))
+            .map(|(&id, _)| id)
+            .collect(),
         stopped: None,
         relist_levels: BTreeMap::new(),
     };
@@ -1136,6 +1143,7 @@ mod tests {
         let mut request = request(&env, vec![wanted(TRITANIUM, FORGE, STRUCTURE, 111)]);
         request.characters = vec![111, 222];
         let outcome = update(&request, &esi, &eve).expect("the update answers");
+        assert_eq!(outcome.refused, BTreeSet::from([STRUCTURE]));
         assert_eq!(outcome.read, 1);
         assert!(outcome.skipped.is_empty());
         assert!(outcome.stopped.is_none());
