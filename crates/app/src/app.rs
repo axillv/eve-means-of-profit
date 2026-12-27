@@ -68,7 +68,7 @@ use claims::ClaimsState;
 use first_run::{Reply, Startup};
 use jobs::{JobsPage, JobsPanel};
 use net_worth::{NetWorthPage, NetWorthPanel};
-use orders::{OrdersPage, OrdersPanel};
+use orders::OrdersPage;
 use rail::Page;
 use selection::Selection;
 use session::{EveAccess, Loaded, Session};
@@ -274,7 +274,6 @@ struct Docks {
     build: DockState<BuildPanel>,
     assets: DockState<AssetsPanel>,
     net_worth: DockState<NetWorthPanel>,
-    orders: DockState<OrdersPanel>,
     jobs: DockState<JobsPanel>,
     characters: DockState<CharactersPanel>,
     stockpiles: DockState<StockpilesPanel>,
@@ -303,13 +302,6 @@ fn saved_docks(store: &Store) -> Result<Docks, mop_store::StoreError> {
             dock::net_worth_layout(),
             &dock::NET_WORTH_PANELS,
             NetWorthPanel::title,
-        )?,
-        orders: dock::with_saved(
-            store,
-            "orders",
-            dock::orders_layout(),
-            &[OrdersPanel::Orders],
-            OrdersPanel::title,
         )?,
         jobs: dock::with_saved(
             store,
@@ -1222,7 +1214,6 @@ pub struct App {
     net_worth_seen: BTreeMap<u64, u64>,
     net_worth_started: bool,
     orders_page: OrdersPage,
-    orders_dock: DockState<OrdersPanel>,
     wallet_page: wallet::page::WalletPage,
     jobs_page: JobsPage,
     jobs_dock: DockState<JobsPanel>,
@@ -1389,8 +1380,7 @@ impl App {
             net_worth_dock: docks.net_worth,
             net_worth_seen: BTreeMap::new(),
             net_worth_started: false,
-            orders_page: OrdersPage,
-            orders_dock: docks.orders,
+            orders_page: OrdersPage::default(),
             wallet_page: wallet::page::WalletPage::default(),
             jobs_page: JobsPage,
             jobs_dock: docks.jobs,
@@ -1747,13 +1737,9 @@ impl App {
                 );
                 save_panels(&mut self.shared, "net_worth", text);
             }
-            Page::Orders => dock::show_locked(
-                ui,
-                &style,
-                &mut self.orders_dock,
-                OrdersPanel::title,
-                |ui, panel| orders::show(&mut self.orders_page, panel, ui, &mut self.shared),
-            ),
+            Page::Orders => {
+                orders::page::show(ui, &mut self.shared, &mut self.orders_page);
+            }
             Page::Wallet => {
                 wallet::page::show(ui, &mut self.shared, &mut self.wallet_page);
             }

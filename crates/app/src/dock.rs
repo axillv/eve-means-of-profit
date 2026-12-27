@@ -18,7 +18,6 @@ use crate::characters::CharactersPanel;
 use crate::jobs::JobsPanel;
 use crate::kit::{self, ButtonKind, SheetHeader, add_small_button};
 use crate::net_worth::NetWorthPanel;
-use crate::orders::OrdersPanel;
 use crate::stockpiles::StockpilesPanel;
 use crate::table::{copy_request, has_table, resort_request, rows_moved};
 use crate::theme::Style;
@@ -76,11 +75,6 @@ pub fn net_worth_layout() -> DockState<NetWorthPanel> {
         surface.split_below(NodeIndex::root(), 0.6, vec![NetWorthPanel::ByCharacter]);
     surface.split_right(lower, 0.5, vec![NetWorthPanel::RightNow]);
     dock
-}
-
-/// The Orders page: one panel.
-pub fn orders_layout() -> DockState<OrdersPanel> {
-    DockState::new(vec![OrdersPanel::Orders])
 }
 
 /// The Industry jobs page: one panel.
@@ -467,12 +461,12 @@ mod tests {
         assert_eq!(open.len(), 3, "three tabs are left");
         assert!(!open.contains(&BuildPanel::BuyList), "Buy list is gone");
 
-        let mut orders = DockState::new(vec![OrdersPanel::Orders]);
+        let mut jobs = jobs_layout();
         assert!(
-            !toggle(&mut orders, OrdersPanel::Orders),
+            !toggle(&mut jobs, JobsPanel::IndustryJobs),
             "the last tab stays"
         );
-        assert_eq!(tabs(&orders), [OrdersPanel::Orders]);
+        assert_eq!(tabs(&jobs), [JobsPanel::IndustryJobs]);
     }
 
     #[test]
