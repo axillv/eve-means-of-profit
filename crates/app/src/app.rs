@@ -63,7 +63,7 @@ use mop_update::install::{Target, install, remove_replaced};
 use mop_update::release::{Platform, Release};
 use mop_update::{UpdateError, Version, flow, pending, verify};
 
-use assets::{AssetsPage, AssetsPanel};
+use assets::AssetsPage;
 use build::{BuildPage, BuildPanel};
 use claims::ClaimsState;
 use first_run::{Reply, Startup};
@@ -284,7 +284,6 @@ fn save_panels(cx: &mut Shared, page: &str, text: Option<String>) {
 /// The page docks, each shaped by its saved panel list.
 struct Docks {
     build: DockState<BuildPanel>,
-    assets: DockState<AssetsPanel>,
     net_worth: DockState<NetWorthPanel>,
     orders: DockState<OrdersPanel>,
     jobs: DockState<JobsPanel>,
@@ -299,13 +298,6 @@ fn saved_docks(store: &Store) -> Result<Docks, mop_store::StoreError> {
             dock::build_layout(),
             &dock::BUILD_PANELS,
             BuildPanel::title,
-        )?,
-        assets: dock::with_saved(
-            store,
-            "assets",
-            dock::assets_layout(),
-            &dock::ASSETS_PANELS,
-            AssetsPanel::title,
         )?,
         net_worth: dock::with_saved(
             store,
@@ -1243,7 +1235,6 @@ pub struct App {
     build_page: BuildPage,
     build_dock: DockState<BuildPanel>,
     assets_page: AssetsPage,
-    assets_dock: DockState<AssetsPanel>,
     net_worth_page: NetWorthPage,
     net_worth_dock: DockState<NetWorthPanel>,
     net_worth_seen: BTreeMap<u64, u64>,
@@ -1416,8 +1407,7 @@ impl App {
             what_to_build_page: WhatToBuildPage::default(),
             build_page: BuildPage::default(),
             build_dock: docks.build,
-            assets_page: AssetsPage,
-            assets_dock: docks.assets,
+            assets_page: AssetsPage::default(),
             net_worth_page: NetWorthPage::default(),
             net_worth_dock: docks.net_worth,
             net_worth_seen: BTreeMap::new(),
@@ -1786,16 +1776,7 @@ impl App {
                 save_panels(&mut self.shared, "build", text);
             }
             Page::Assets => {
-                let text = dock::show_page(
-                    ui,
-                    &style,
-                    "assets",
-                    &dock::ASSETS_PANELS,
-                    &mut self.assets_dock,
-                    AssetsPanel::title,
-                    |ui, panel| assets::show(&mut self.assets_page, panel, ui, &mut self.shared),
-                );
-                save_panels(&mut self.shared, "assets", text);
+                assets::page::show(ui, &mut self.shared, &mut self.assets_page);
             }
             Page::NetWorth => {
                 let text = dock::show_page(
@@ -2092,6 +2073,7 @@ impl App {
                 Ok(sde) => {
                     self.shared.sde = Some(sde);
                     self.installed = Some(build);
+                    self.assets_page.game_data_changed();
                     if update {
                         self.shared
                             .notices

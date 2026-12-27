@@ -6,7 +6,7 @@ use egui::{
     Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 
-use super::frame::{Pair, pairs};
+use super::frame::{Pair, PairHover, pairs_with_hover};
 use super::{ButtonKind, add_button};
 use crate::theme::{Style, height, space, text, width};
 
@@ -133,18 +133,31 @@ pub fn setup_card(
     setup: Setup<'_>,
     chips: impl FnOnce(&mut Ui),
 ) -> bool {
-    setup_card_parts(ui, style, setup, Some(chips))
+    setup_card_parts(ui, style, setup, None, Some(chips))
+}
+
+/// Draws the setup card like [`setup_card`], with the value of the pair at `hover.0` showing
+/// `hover.1` draws while hovered.
+pub fn setup_card_with(
+    ui: &mut Ui,
+    style: &Style,
+    setup: Setup<'_>,
+    hover: Option<PairHover<'_>>,
+    chips: impl FnOnce(&mut Ui),
+) -> bool {
+    setup_card_parts(ui, style, setup, hover, Some(chips))
 }
 
 /// Draws [`setup_card`] as one line, with no chips and no gap for them.
 pub fn setup_card_line(ui: &mut Ui, style: &Style, setup: Setup<'_>) -> bool {
-    setup_card_parts(ui, style, setup, None::<fn(&mut Ui)>)
+    setup_card_parts(ui, style, setup, None, None::<fn(&mut Ui)>)
 }
 
 fn setup_card_parts(
     ui: &mut Ui,
     style: &Style,
     setup: Setup<'_>,
+    hover: Option<PairHover<'_>>,
     chips: Option<impl FnOnce(&mut Ui)>,
 ) -> bool {
     // The line, the gap and the chips are exact: none of them takes the layout's item spacing.
@@ -191,7 +204,7 @@ fn setup_card_parts(
                             ui.allocate_ui_with_layout(
                                 vec2(width, height::CONTROL),
                                 Layout::left_to_right(Align::Center),
-                                |ui| pairs(ui, style, setup.numbers),
+                                |ui| pairs_with_hover(ui, style, setup.numbers, hover),
                             );
                         }
                     });
