@@ -22,7 +22,7 @@ Need help or have feedback? [Join the Discord](https://discord.gg/YTbCbuYGR5).
 | Page | What it shows |
 | --- | --- |
 | Markets | What to buy in one place and sell in another, and what to restock. More below. |
-| Orders | Your characters' market orders, each beside the best price in The Forge, Jita's region. |
+| Orders | Your characters' market orders, each beside the best price in its own market, and what broker fees and sales tax cost you. |
 | Wallet | What you earned and spent by type, your trades and your wallet journal, for the characters you tick. |
 | Stockpiles | Items you want to keep in stock, what you hold, and what is short. A target is an amount you type or follows what one of your hubs is short of. An item you build opens to its materials. Copy multibuy copies the shopping list for EVE's multibuy window. |
 | Assets | Everything your characters own, where it sits and what it is worth. |
