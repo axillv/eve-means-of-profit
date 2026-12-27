@@ -41,10 +41,12 @@ allow-git = []
 [advisories]
 yanked = "warn"
 unmaintained = "all"
-# All three come with the library that checks EVE's login answer. The app only checks RS256 and
-# ES256 signatures with EVE's public keys and holds no private key of its own.
+# The first three come with the library that checks EVE's login answer. The app only checks RS256
+# and ES256 signatures with EVE's public keys and holds no private key of its own.
 ignore = [
     { id = "RUSTSEC-2023-0071", reason = "rsa: leaks a private key through timing. Only public keys are used here. No version with the fix fits jsonwebtoken 11." },
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint: leaks secret numbers through timing. Only public keys are used here. No version with the fix fits elliptic-curve 0.13." },
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek: wrong results with AVX-512, which version 4.1 turns on only with a nightly compiler. The app is built with a fixed stable one." },
+    # Added 2026-12-27. Take it out once accesskit_unix, which egui uses, allows zbus 6.9.
+    { id = "RUSTSEC-2026-0724", reason = "zbus: on Linux, another program of the same user can cut the app off from the keyring and the screen reader until it restarts. It reads and changes nothing. No version 5 has the fix, and accesskit_unix needs version 5." },
 ]
