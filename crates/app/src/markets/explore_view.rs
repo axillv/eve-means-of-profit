@@ -14,7 +14,7 @@ use mop_core::market_flags::{self, Limits, Quote};
 use mop_core::money::{Money, Rate};
 use mop_core::price_step::{one_step_over, one_step_under};
 use mop_core::profit::SellMode as RouteSellMode;
-use mop_core::restock::{self, DEFAULT_STOCK_DAYS};
+use mop_core::restock::{self, DEFAULT_STOCK_DAYS, Sold};
 use mop_core::trade_route::{Order, RouteInput, RouteRow, receipt as route_receipt};
 use mop_core::volume::Volume;
 use mop_store::FeeSettings;
@@ -45,7 +45,6 @@ use super::hover::{self, FreightPart, HoverData, ProfitInput, ProfitReceipt};
 use super::sell_ways::{self, Comparison};
 
 /// Days in a week: the sales history is kept by the week and shown by the day.
-const DAYS_PER_WEEK: u64 = 7;
 /// The sold-a-day minimum of an unsaved pair.
 pub(super) const UNSAVED_MIN_SOLD: u32 = 5;
 /// The default number of rows of an unsaved pair.
@@ -340,7 +339,10 @@ pub fn show(
                 ui.allocate_exact_size(vec2(ui.available_width(), table_height), Sense::hover());
             {
                 let mut draw = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
-                    if !matches!(column, "item" | "sell_now" | "list" | "m3" | "profit") {
+                    if !matches!(
+                        column,
+                        "item" | "source" | "sell_now" | "list" | "m3" | "profit"
+                    ) {
                         return false;
                     }
                     let Some(meta) = built
@@ -353,6 +355,15 @@ pub fn show(
                     match column {
                         "item" => {
                             draw_item_cell(ui, &style, data, inputs, meta, &mut pending_actions);
+                        }
+                        "source" => {
+                            let price = meta
+                                .buy_now
+                                .map_or(fmt::MISSING.to_owned(), |price| fmt::cell(price, sep));
+                            let response = ui.add(Label::new(price).selectable(false));
+                            if let Some(medians) = price_lines(data, meta) {
+                                response.on_hover_text(medians);
+                            }
                         }
                         "sell_now" | "list" => {
                             let mode = if column == "sell_now" {
@@ -535,7 +546,7 @@ struct Wanted {
 /// for at most its ISK per item. An unsaved pair takes the usual stock days and has no ISK limit.
 /// A hub that goes by the player's own sales has none for a new item, so its region's sales count.
 /// `None` when a number is out of range.
-fn wanted_units(data: &PageData, type_id: TypeId, region_week: Option<u64>) -> Option<Wanted> {
+fn wanted_units(data: &PageData, type_id: TypeId, region: Option<Sold>) -> Option<Wanted> {
     let (stock_days, max_cost, rate) = match data.hub.as_ref() {
         Some(hub) => (
             u64::from(hub.stock_days),
@@ -544,19 +555,19 @@ fn wanted_units(data: &PageData, type_id: TypeId, region_week: Option<u64>) -> O
         ),
         None => (DEFAULT_STOCK_DAYS, None, RateMode::Region),
     };
-    let week = match rate {
-        RateMode::Region => region_week,
+    let sold = match rate {
+        RateMode::Region => region,
         RateMode::Yours => {
             let yours = super::inputs::your_week(data, type_id);
             if data.stock.contains(&type_id) {
-                yours
+                yours.map(Sold::week)
             } else {
-                yours.filter(|units| *units > 0).or(region_week)
+                yours.filter(|units| *units > 0).map(Sold::week).or(region)
             }
         }
     };
     let listed = sell_ways::listed_units(data.dest_orders.sells.get(&type_id).map(Vec::as_slice))?;
-    let units = restock::wanted_units(week.unwrap_or(0), stock_days, listed).ok()?;
+    let units = restock::wanted_units(sold.unwrap_or(Sold::week(0)), stock_days, listed).ok()?;
     Some(Wanted { units, max_cost })
 }
 
@@ -627,7 +638,8 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             SellMode::BuyOrders => PriceMode::SellNow,
             SellMode::SellOrder => PriceMode::List,
         };
-        let Some(wanted) = wanted_units(data, book.type_id, detail.sold_a_week) else {
+        let region_sold = detail.sold(data.period());
+        let Some(wanted) = wanted_units(data, book.type_id, region_sold) else {
             failed = failed.saturating_add(1);
             continue;
         };
@@ -690,7 +702,7 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             freight: inputs.freight,
             units_to_buy: current.units,
             listed,
-            sold_week: detail.sold_a_week,
+            sold: region_sold,
             source_label: source_label.clone(),
             ways,
         });
@@ -704,10 +716,10 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
         let Some(units_taken) = chosen_side.units else {
             continue;
         };
-        let Some(sold_week) = detail.sold_a_week else {
+        let Some(region_sold) = region_sold else {
             continue;
         };
-        let Some(sold) = sold_week.checked_div(DAYS_PER_WEEK) else {
+        let Some(sold) = region_sold.units.checked_div(region_sold.days) else {
             continue;
         };
         if sold < u64::from(config.min_sold_per_day) {
@@ -772,7 +784,7 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             lowest_sell.map_or_else(missing_cell, |price| money_cell(price, sep)),
             sell_cell(comparison.sell_now.profit_unit, sep),
             sell_cell(comparison.list.profit_unit, sep),
-            sold_cell(Some(sold_week), sep),
+            sold_cell(region_sold, detail.change, sep),
             money_cell(profit_per_m3, sep),
             Cell::int(i128::from(current.units), grouped(current.units)),
             money_cell(profit, sep),
@@ -913,7 +925,7 @@ fn columns(region_name: &str, source_name: &str) -> Vec<Column> {
             id: "sold",
             label: sold_label,
             kind: ColumnKind::Number,
-            width: 128.0,
+            width: 156.0,
         },
         Column {
             id: "m3",
@@ -950,17 +962,15 @@ fn sell_cell(profit: Option<Money>, sep: Separators) -> Cell {
     }
 }
 
-/// The units sold a day of a week's history, keeping the week's units for the exact order.
-fn sold_cell(week_units: Option<u64>, sep: Separators) -> Cell {
-    let Some(week) = week_units else {
-        return missing_cell();
-    };
+/// The units sold a day, keeping the period's units for the exact order, led by how far the last 7
+/// days are from the 30-day average when it is much.
+fn sold_cell(sold: Sold, change: Option<i64>, sep: Separators) -> Cell {
     Cell {
-        text: sell_ways::per_day_text(week, sep),
-        lead: None,
+        text: sell_ways::per_day_text(sold, sep),
+        lead: change.map(books::change_text),
         note: None,
-        plain: sell_ways::per_day_text(week, Separators::CommaDot),
-        key: SortKey::Int(i128::from(week)),
+        plain: sell_ways::per_day_text(sold, Separators::CommaDot),
+        key: SortKey::Int(i128::from(sold.units)),
     }
 }
 
@@ -1278,6 +1288,14 @@ fn draw_profit_cell(
     true
 }
 
+/// Both ends' prices against their 30-day and 7-day medians.
+fn price_lines(data: &PageData, meta: &ItemMeta) -> Option<String> {
+    books::price_lines(
+        data.books.get(meta.book_index)?,
+        data.details.get(&meta.type_id)?,
+    )
+}
+
 /// Draws the Item cell: the picture, name with its hover receipt, tags, stock word, hover button
 /// and menu. A clicked action is collected in `pending` to run after the card is drawn.
 #[expect(
@@ -1346,7 +1364,12 @@ fn draw_item_cell(
         }
     }
     for tag in &meta.tags {
-        marks::tag(ui, style, tag.word, tag.tone).on_hover_text(tag.hover.as_str());
+        let hover = match tag.word {
+            "Spike" | "Dip" => price_lines(data, meta),
+            _ => None,
+        };
+        marks::tag(ui, style, tag.word, tag.tone)
+            .on_hover_text(hover.unwrap_or_else(|| tag.hover.clone()));
     }
     if meta.in_stock {
         ui.add(Label::new(RichText::new("In stock").color(style.mute)).selectable(false));
@@ -1569,6 +1592,7 @@ mod tests {
             source_sold_a_week: None,
             sold_a_week: sold_week,
             sell: Vec::new(),
+            ..BookDetail::default()
         }
     }
 
@@ -1693,7 +1717,7 @@ mod tests {
             type_id: book.type_id,
             listed,
             sell_orders: Some(book.sell.clone()),
-            region_sold_a_week: Some(431),
+            region_sold: Some(Sold::week(431)),
             your_sold_a_week: yours,
             unit_cost: isk("4.00"),
             unit_profit: Money::ZERO,
@@ -2244,7 +2268,7 @@ mod tests {
             wanted_units(
                 &data,
                 data.books[1].type_id,
-                data.details[&data.books[1].type_id].sold_a_week,
+                data.details[&data.books[1].type_id].sold(books::Period::Week),
             )
             .expect("the amount"),
         ) else {

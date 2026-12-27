@@ -245,16 +245,16 @@ fn stock_items(
             chosen_profit.unwrap_or(Money::ZERO)
         };
         ways_by_type.insert(type_id, RowWays { ways, chosen });
-        let region_sold_a_week = data
+        let region_sold = data
             .details
             .get(&type_id)
-            .and_then(|detail| detail.sold_a_week);
+            .and_then(|detail| detail.sold(data.period()));
         let your_sold_a_week = your_week(data, type_id);
         items.push(RestockItem {
             type_id,
             listed,
             sell_orders,
-            region_sold_a_week,
+            region_sold,
             your_sold_a_week,
             unit_cost,
             unit_profit,
@@ -410,6 +410,7 @@ mod tests {
             source_sold_a_week: None,
             sold_a_week,
             sell: Vec::new(),
+            ..BookDetail::default()
         }
     }
 
@@ -450,7 +451,10 @@ mod tests {
         assert_eq!(inputs.left_out, 1);
         assert_eq!(inputs.items[0].type_id, 34);
         assert_eq!(inputs.items[0].listed, 7);
-        assert_eq!(inputs.items[0].region_sold_a_week, Some(70));
+        assert_eq!(
+            inputs.items[0].region_sold,
+            Some(mop_core::restock::Sold::week(70))
+        );
 
         data.details.insert(34, detail(Some(71)));
         let inputs = build(
@@ -461,7 +465,10 @@ mod tests {
             &[],
             &Freight::NotCounted,
         );
-        assert_eq!(inputs.items[0].region_sold_a_week, Some(71));
+        assert_eq!(
+            inputs.items[0].region_sold,
+            Some(mop_core::restock::Sold::week(71))
+        );
     }
 
     #[test]

@@ -562,9 +562,9 @@ pub fn show_comparison(
             comparison_cost_rows(ui, &layout, comparison, sep);
             comparison_final_rows(ui, &layout, comparison, sep);
             ui.add_space(space::S);
-            let sold = comparison.sold_week.map_or_else(
+            let sold = comparison.sold.map_or_else(
                 || fmt::MISSING.to_owned(),
-                |week| sell_ways::per_day_text(week, sep),
+                |sold| sell_ways::per_day_text(sold, sep),
             );
             let note = format!(
                 "{} listed, {} sold/day. Click a profit to switch.",
@@ -1083,6 +1083,7 @@ mod tests {
                     (7002, isk("65.00"), 100),
                     (7000, isk("60.01"), 250),
                 ],
+                ..BookDetail::default()
             },
             own: vec![OwnOrder {
                 order_id: 7002,
@@ -1500,7 +1501,7 @@ mod tests {
             freight: &freight,
             units_to_buy: 262,
             listed: 22,
-            sold_week: Some(315),
+            sold: Some(mop_core::restock::Sold::week(315)),
             source_label: "Jita sell".to_owned(),
             ways,
         });
