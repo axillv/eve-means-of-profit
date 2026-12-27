@@ -642,8 +642,8 @@ fn holding(picked: &[&ResolvedAsset], by_item: &HashMap<ItemId, usize>) -> Holdi
     Holding { children, top }
 }
 
-/// The indices of the rows a search keeps: a trimmed, lower-case substring of a lower-cased label,
-/// plus the ancestors of each match. Every row is kept when the query is empty.
+/// The indices of the rows a search keeps: a trimmed, lower-case substring of a lower-cased label
+/// or full name, plus the ancestors of each match. Every row is kept when the query is empty.
 pub(super) fn search_places(entries: &[PlaceRow], query: &str) -> Vec<usize> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
@@ -651,7 +651,8 @@ pub(super) fn search_places(entries: &[PlaceRow], query: &str) -> Vec<usize> {
     }
     let mut keep = vec![false; entries.len()];
     for (index, entry) in entries.iter().enumerate() {
-        if !entry.label.to_lowercase().contains(&query) {
+        let named = |name: &str| name.to_lowercase().contains(&query);
+        if !named(&entry.label) && !entry.full.as_deref().is_some_and(named) {
             continue;
         }
         if let Some(kept) = keep.get_mut(index) {
@@ -940,6 +941,7 @@ impl Totals {
 /// What a group row adds up beyond its cells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct GroupDetail {
+    pub(super) label: String,
     pub(super) value: Option<Money>,
     /// The names of the types in the group with no price, by type.
     pub(super) unpriced: BTreeMap<TypeId, String>,
@@ -1302,6 +1304,7 @@ fn grouped_rows(
         groups.insert(
             group_key,
             GroupDetail {
+                label,
                 value: sum.value,
                 unpriced: sum.unpriced,
             },

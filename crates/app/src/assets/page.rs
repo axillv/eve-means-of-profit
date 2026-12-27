@@ -43,7 +43,7 @@ use super::name_dialog::{self, Dialog};
 
 /// The setting holding the ticked characters of the Assets page.
 const PICK_SETTING: &str = "assets.characters.pick";
-/// The old setting of the characters left out, carried over once to the new one.
+/// The old setting of the characters left out, followed until the player picks anew.
 const OLD_FILTER_SETTING: &str = "assets.characters";
 /// The setting holding the table's grouping.
 const GROUP_SETTING: &str = "assets.group";
@@ -167,6 +167,8 @@ pub struct AssetsPage {
     places: Option<Places>,
     places_key: Option<PlacesKey>,
     places_error: Option<String>,
+    /// The Places search's text and the rows it keeps, until the text or the places change.
+    places_found: Option<(String, Vec<usize>)>,
     items: Option<Items>,
     items_key: Option<ItemsKey>,
     by_character: Option<BTreeMap<u64, Option<Money>>>,
@@ -200,6 +202,7 @@ impl Default for AssetsPage {
             places: None,
             places_key: None,
             places_error: None,
+            places_found: None,
             items: None,
             items_key: None,
             by_character: None,
@@ -216,7 +219,7 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage) {
         read_settings(cx, page);
     }
     if cx.session.loaded() {
-        carry_over_old_filter(cx, page);
+        follow_old_filter(cx, page);
     }
     if !cx.session.loaded() {
         let mut actions = Actions::default();
@@ -234,6 +237,9 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage) {
     let no_assets = !no_characters && !has_assets;
     let no_game_data = !no_characters && !no_assets && cx.sde.is_none();
     if no_characters || no_assets || no_game_data {
+        // Facts of a stock that is gone must not date the header.
+        page.facts = None;
+        page.facts_key = None;
         let mut actions = Actions::default();
         draw_header(ui, cx, page, &mut actions);
         if no_characters {
@@ -315,37 +321,24 @@ fn read_old_filter(cx: &mut Shared) -> Result<Option<BTreeSet<u64>>, String> {
     Ok((!ids.is_empty()).then_some(ids))
 }
 
-fn carry_over_old_filter(cx: &mut Shared, page: &mut AssetsPage) {
-    let Some(unticked) = page.old_filter.clone() else {
+/// Ticks everyone but the characters the old setting left out. Nothing is saved until the player
+/// picks: a character that is not listed yet, such as one of a jEve profile that could not be
+/// read, stays left out once it is.
+fn follow_old_filter(cx: &Shared, page: &mut AssetsPage) {
+    let Some(unticked) = page.old_filter.as_ref() else {
         return;
     };
     let stock = cx.session.stock();
-    // A login whose assets are not fetched yet counts too, so it stays left out once they arrive.
     let listed: BTreeSet<u64> = stock
         .iter()
         .filter_map(|owned| u64::try_from(owned.character_id).ok())
         .chain(cx.session.characters().iter().map(|saved| saved.id))
         .collect();
-    if listed.is_empty() {
-        return;
-    }
-    let chosen: BTreeSet<u64> = listed
-        .iter()
-        .copied()
-        .filter(|id| !unticked.contains(id))
-        .collect();
-    page.pick = if chosen == listed {
+    page.pick = if listed.is_disjoint(unticked) {
         Pick::All
     } else {
-        Pick::Only(chosen)
+        Pick::Only(listed.difference(unticked).copied().collect())
     };
-    let text = page.pick.to_text();
-    if let Err(error) = cx.store.set_setting(PICK_SETTING, &text) {
-        cx.notices.push(Notice::error(format!(
-            "Could not save the settings: {error}"
-        )));
-    }
-    page.old_filter = None;
 }
 
 fn refresh_facts(ctx: &Context, cx: &mut Shared, page: &mut AssetsPage) {
@@ -425,6 +418,7 @@ fn refresh_models(page: &mut AssetsPage, cx: &mut Shared, sep: Separators) {
     let mut places_built = false;
     if page.places_key.as_ref() != Some(&places_key) {
         page.places_key = Some(places_key);
+        page.places_found = None;
         places_built = true;
         let built = {
             let Some(facts) = page.facts.as_ref() else {
@@ -495,8 +489,9 @@ fn refresh_models(page: &mut AssetsPage, cx: &mut Shared, sep: Separators) {
 fn draw_header(ui: &mut Ui, cx: &mut Shared, page: &AssetsPage, actions: &mut Actions) {
     let style = cx.style;
     let now = (cx.clock)();
-    let (age, stale) = header_age(page, now);
-    let hover = header_hover(page, now);
+    let owners = header_owners(cx, page);
+    let (age, stale) = header_age(&owners, now);
+    let hover = header_hover(&owners, now);
     let refreshing = characters::refreshing(ui.ctx());
     let label = if refreshing { "Updating…" } else { "Update" };
     let clicked = frame::page_header(
@@ -516,19 +511,49 @@ fn draw_header(ui: &mut Ui, cx: &mut Shared, page: &AssetsPage, actions: &mut Ac
     }
 }
 
-fn header_age(page: &AssetsPage, now: i64) -> (String, bool) {
-    let Some(facts) = page.facts.as_ref() else {
-        return ("Not updated yet".to_owned(), false);
-    };
-    let mut oldest: Option<i64> = None;
-    for owner in &facts.characters {
-        if !page.pick.holds(owner.id) || page.jeve_ids.contains(&owner.id) {
-            continue;
-        }
-        if let Some(at) = owner.updated {
-            oldest = Some(oldest.map_or(at, |held| held.min(at)));
-        }
+/// One ticked character in the header's age.
+struct HeaderOwner {
+    name: String,
+    jeve: bool,
+    updated: Option<i64>,
+}
+
+/// The ticked characters from the facts, or the logins alone while an empty page has no facts.
+fn header_owners(cx: &Shared, page: &AssetsPage) -> Vec<HeaderOwner> {
+    if let Some(facts) = page.facts.as_ref() {
+        return facts
+            .characters
+            .iter()
+            .filter(|owner| page.pick.holds(owner.id))
+            .map(|owner| HeaderOwner {
+                name: owner.name.clone(),
+                jeve: page.jeve_ids.contains(&owner.id),
+                updated: owner.updated,
+            })
+            .collect();
     }
+    let stock = cx.session.stock();
+    cx.session
+        .characters()
+        .iter()
+        .filter(|saved| page.pick.holds(saved.id))
+        .map(|saved| HeaderOwner {
+            name: saved.name.clone(),
+            jeve: false,
+            updated: stock
+                .iter()
+                .find(|owned| u64::try_from(owned.character_id) == Ok(saved.id))
+                .and_then(|owned| owned.updated),
+        })
+        .collect()
+}
+
+fn header_age(owners: &[HeaderOwner], now: i64) -> (String, bool) {
+    let oldest = owners
+        .iter()
+        .filter(|owner| !owner.jeve)
+        .filter_map(|owner| owner.updated)
+        .min();
     let Some(at) = oldest else {
         return ("Not updated yet".to_owned(), false);
     };
@@ -536,24 +561,22 @@ fn header_age(page: &AssetsPage, now: i64) -> (String, bool) {
     (format!("Updated {}", age_words(age)), age > ONE_DAY)
 }
 
-fn header_hover(page: &AssetsPage, now: i64) -> Option<String> {
-    let facts = page.facts.as_ref()?;
-    let mut lines = Vec::new();
-    for owner in &facts.characters {
-        if !page.pick.holds(owner.id) {
-            continue;
-        }
-        let name = if page.jeve_ids.contains(&owner.id) {
-            format!("{} (jEve)", owner.name)
-        } else {
-            owner.name.clone()
-        };
-        let age = match owner.updated {
-            Some(at) => age_words(now.saturating_sub(at).max(0)),
-            None => "Not updated yet".to_owned(),
-        };
-        lines.push(format!("{name}: {age}"));
-    }
+fn header_hover(owners: &[HeaderOwner], now: i64) -> Option<String> {
+    let lines: Vec<String> = owners
+        .iter()
+        .map(|owner| {
+            let name = if owner.jeve {
+                format!("{} (jEve)", owner.name)
+            } else {
+                owner.name.clone()
+            };
+            let age = match owner.updated {
+                Some(at) => age_words(now.saturating_sub(at).max(0)),
+                None => "Not updated yet".to_owned(),
+            };
+            format!("{name}: {age}")
+        })
+        .collect();
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
@@ -627,13 +650,14 @@ fn draw_setup(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage, actions: &mut
         });
     }
     let hover_index = pairs.iter().position(|pair| pair.label == "Unpriced");
-    let owned_lines = unpriced_lines(totals, sep);
-    let source = unpriced_source(page, facts, totals);
-    let lines: Vec<(&str, &str)> = owned_lines
-        .iter()
-        .map(|(label, value)| (label.as_str(), value.as_str()))
-        .collect();
+    // The list is worked out only while the hover shows.
     let draw_hover = |ui: &mut Ui| {
+        let owned_lines = unpriced_lines(totals, sep);
+        let source = unpriced_source(page, facts, totals);
+        let lines: Vec<(&str, &str)> = owned_lines
+            .iter()
+            .map(|(label, value)| (label.as_str(), value.as_str()))
+            .collect();
         notes::list(ui, &style, "Unpriced", &lines, &source);
     };
     let hover = hover_index.map(|index| (index, &draw_hover as &dyn Fn(&mut Ui)));
@@ -899,15 +923,25 @@ fn draw_places(
                 return;
             }
             let searching = !page.place_search.trim().is_empty();
-            let query = page.place_search.clone();
             let Some(places) = page.places.as_ref() else {
                 ui.spacing_mut().item_spacing.y = spacing.y;
                 return;
             };
-            let indices: Vec<usize> = if searching {
-                model::search_places(&places.entries, &query)
+            let folded_rows;
+            let indices: &[usize] = if searching {
+                let query = page.place_search.as_str();
+                if page
+                    .places_found
+                    .as_ref()
+                    .is_none_or(|(text, _)| text != query)
+                {
+                    let found = model::search_places(&places.entries, query);
+                    page.places_found = Some((query.to_owned(), found));
+                }
+                page.places_found.as_ref().map_or(&[], |(_, found)| found)
             } else {
-                model::visible(&places.entries, &page.folds)
+                folded_rows = model::visible(&places.entries, &page.folds);
+                &folded_rows
             };
             if searching && indices.is_empty() {
                 ui.add_space(space::M);
@@ -944,17 +978,20 @@ fn draw_places(
                         };
                         let rect = Rect::from_min_size(pos2(origin.x, top), vec2(row_width, row_h));
                         let selected = entry.spot == page.spot;
-                        let folded = page.folds.get(&entry.spot).copied().unwrap_or(!matches!(
-                            entry.spot,
-                            Spot::All | Spot::Region(_) | Spot::System(_)
-                        ));
+                        // A search shows its rows whatever the folds, so its arrows are open.
+                        let folded = !searching
+                            && page.folds.get(&entry.spot).copied().unwrap_or(!matches!(
+                                entry.spot,
+                                Spot::All | Spot::Region(_) | Spot::System(_)
+                            ));
                         draw_place_row(ui, style, sep, entry, selected, folded, rect, &mut outcome);
                     }
                 });
             ui.spacing_mut().item_spacing.y = spacing.y;
         },
     );
-    if let Some(spot) = outcome.fold {
+    let searching = !page.place_search.trim().is_empty();
+    if let Some(spot) = outcome.fold.filter(|_| !searching) {
         let current = page.folds.get(&spot).copied().unwrap_or(!matches!(
             spot,
             Spot::All | Spot::Region(_) | Spot::System(_)
@@ -1457,12 +1494,7 @@ fn draw_items_cell(
     };
     match column_id {
         "item" => {
-            let text = items
-                .rows
-                .iter()
-                .find(|row| row.key == key)
-                .and_then(|row| row.cells.first())
-                .map_or("", |cell| cell.text.as_str());
+            let text = group.label.as_str();
             let (response, cut) = cut_cell(ui, text, style.text);
             if cut {
                 response.on_hover_text(text);
@@ -1571,6 +1603,7 @@ fn apply_actions(ctx: &Context, cx: &mut Shared, page: &mut AssetsPage, actions:
         page.store_loaded = false;
     }
     if let Some(pick) = actions.new_pick {
+        page.old_filter = None;
         page.pick = pick;
         save_setting(cx, PICK_SETTING, &page.pick.to_text());
     }
@@ -1988,39 +2021,118 @@ mod tests {
     }
 
     #[test]
-    fn the_old_character_filter_is_carried_over_to_the_new_key_once() {
+    fn the_old_character_filter_holds_until_the_player_picks() {
         let dir = TempDir::new().expect("a temp folder");
         let mut cx = shared(&dir);
-        set_two(&mut cx);
+        cx.session.set_saved(Saved {
+            characters: vec![character(MAIN, "Main")],
+            data: vec![data(MAIN, vec![asset(1, RAM, JITA, 40, false)])],
+            structures: StructureNames::new(),
+        });
+        cx.session.mark_loaded();
         cx.store
             .set_setting(OLD_FILTER_SETTING, &ALT.to_string())
             .expect("the old filter saves");
         let mut harness = harness(cx);
-
-        assert_eq!(
-            harness.state().page.pick,
-            Pick::Only(BTreeSet::from([MAIN]))
-        );
-        assert_eq!(
+        assert_eq!(harness.state().page.pick, Pick::All, "Alt is not listed");
+        let saved = |harness: &mut Harness<'_, Bench>| {
             harness
                 .state_mut()
                 .shared
                 .store
                 .setting(PICK_SETTING)
-                .expect("the new key reads"),
-            Some(MAIN.to_string())
-        );
+                .expect("the new key reads")
+        };
+        assert_eq!(saved(&mut harness), None, "nothing is saved for the player");
+
+        set_two(&mut harness.state_mut().shared);
+        harness.run_steps(3);
         assert_eq!(
-            harness
-                .state_mut()
-                .shared
-                .store
-                .setting(OLD_FILTER_SETTING)
-                .expect("the old key reads"),
-            Some(ALT.to_string()),
-            "the old setting is left alone"
+            harness.state().page.pick,
+            Pick::Only(BTreeSet::from([MAIN])),
+            "Alt stays left out once listed"
         );
-        assert_eq!(harness.state().page.old_filter, None);
+
+        let ctx = harness.ctx.clone();
+        let Bench { shared, page } = harness.state_mut();
+        apply_actions(
+            &ctx,
+            shared,
+            page,
+            Actions {
+                new_pick: Some(Pick::All),
+                ..Actions::default()
+            },
+        );
+        harness.run_steps(3);
+        assert_eq!(harness.state().page.pick, Pick::All);
+        assert_eq!(saved(&mut harness), Some(Pick::All.to_text()));
+    }
+
+    #[test]
+    fn a_character_that_owns_nothing_shows_its_fetch_time() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        cx.session.set_saved(Saved {
+            characters: vec![character(MAIN, "Main")],
+            data: vec![data(MAIN, Vec::new())],
+            structures: StructureNames::new(),
+        });
+        cx.session.mark_loaded();
+        let mut harness = harness(cx);
+        assert!(harness.query_by_label("No assets yet.").is_some());
+        assert!(harness.query_by_label("Updated 10 min ago").is_some());
+
+        harness.state_mut().shared.session.set_saved(Saved {
+            characters: Vec::new(),
+            data: Vec::new(),
+            structures: StructureNames::new(),
+        });
+        harness.run_steps(3);
+        assert!(harness.query_by_label("No characters yet.").is_some());
+        assert!(harness.query_by_label("Not updated yet").is_some());
+    }
+
+    #[test]
+    fn a_places_search_finds_full_names_and_leaves_the_folds_alone() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        set_two(&mut cx);
+        let mut harness = harness(cx);
+        "caldari navy".clone_into(&mut harness.state_mut().page.place_search);
+        harness.run_steps(3);
+        let items_left = harness.get_by_label("Items").rect().min.x;
+        let row = harness
+            .query_all_by_label("Jita 4-4")
+            .map(|node| node.rect())
+            .find(|rect| rect.center().x < items_left)
+            .expect("Jita 4-4 is found by its full name");
+        // The system's row above it has children, so it has an arrow.
+        let row = harness
+            .query_all_by_label("Jita")
+            .map(|node| node.rect())
+            .find(|rect| rect.center().x < items_left && rect.center().y < row.center().y)
+            .expect("the Jita system row");
+        let pos = pos2(
+            row.left() - PLACE_ARROW_GAP - PLACE_ARROW_SLOT / 2.0,
+            row.center().y,
+        );
+        harness.hover_at(pos);
+        for pressed in [true, false] {
+            harness.event(Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        harness.run_steps(3);
+        assert!(harness.state().page.folds.is_empty());
+        assert_eq!(
+            harness.state().page.spot,
+            Spot::All,
+            "the arrow took the click"
+        );
     }
 
     #[test]
