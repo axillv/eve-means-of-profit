@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui::{
     Align, Color32, Context, CornerRadius, Id, Label, Layout, Rect, Response, RichText, ScrollArea,
-    Sense, Ui, UiBuilder, pos2, vec2,
+    Sense, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 use mop_core::industry::TypeId;
 use mop_core::money::Money;
@@ -41,7 +41,7 @@ use crate::session::{EveAccess, lock_eve};
 use crate::status::{Notice, logfile};
 use crate::table::model::{Cell, Column, ColumnKind, Row, SortKey, row_height};
 use crate::table::{HEADER_HEIGHT, Table};
-use crate::theme::{Style, space, text};
+use crate::theme::{Style, height, space, text};
 use crate::wallet::data::rule_label;
 use crate::wallet::page::one_of;
 
@@ -51,8 +51,6 @@ const ONE_DAY: i64 = 86_400;
 const PARTS_WIDTH: f32 = 480.0;
 /// The page width under which the two table cards stack.
 const STACK_BELOW: f32 = 900.0;
-/// The least height of a table card when the window is low.
-const MIN_TABLE_CARD: f32 = 160.0;
 /// The character table column widths.
 const CHAR_ASSETS: f32 = 76.0;
 const CHAR_WALLET: f32 = 76.0;
@@ -226,17 +224,11 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut NetWorthPage) {
     let no_points = read.points.is_empty();
     if !has_login && !has_records && no_points {
         let mut add_character = false;
-        table_card(
-            ui,
-            &cx.style,
-            |_| {},
-            |_| {},
-            |ui| {
-                if notes::empty(ui, &cx.style, "No characters yet.", Some("Add character")) {
-                    add_character = true;
-                }
-            },
-        );
+        kit::sheet_body(ui, &cx.style, Vec2::ZERO, |ui| {
+            if notes::empty(ui, &cx.style, "No characters yet.", Some("Add character")) {
+                add_character = true;
+            }
+        });
         if add_character {
             empty::request(&ctx, Page::Characters);
         }
@@ -244,17 +236,11 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut NetWorthPage) {
     }
     if no_points && !has_records {
         let mut update = false;
-        table_card(
-            ui,
-            &cx.style,
-            |_| {},
-            |_| {},
-            |ui| {
-                if notes::empty(ui, &cx.style, "No net worth history yet.", Some("Update")) {
-                    update = true;
-                }
-            },
-        );
+        kit::sheet_body(ui, &cx.style, Vec2::ZERO, |ui| {
+            if notes::empty(ui, &cx.style, "No net worth history yet.", Some("Update")) {
+                update = true;
+            }
+        });
         if update {
             characters::refresh_all(cx, &ctx, true);
         }
@@ -272,7 +258,7 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut NetWorthPage) {
                 && !model.bands.is_empty()
             {
                 let used = ui.cursor().top() - top;
-                let height = (viewport - used - space::M).max(MIN_TABLE_CARD);
+                let height = (viewport - used - space::M).max(0.0);
                 ui.add_space(space::M);
                 draw_tables(ui, cx, page, model, sep, height);
             }
@@ -351,6 +337,11 @@ fn close_menus_when_left(page: &mut NetWorthPage, ctx: &Context) {
     page.menus.frame = Some(frame);
 }
 
+/// The start of the day the range reaches back to, so its first day counts whole.
+fn range_start(range: Range, now: i64) -> i64 {
+    day_of(range.from(now)).saturating_mul(ONE_DAY)
+}
+
 /// The key the current settings and clock ask to read for.
 fn read_key(cx: &Shared, page: &NetWorthPage, now: i64) -> ReadKey {
     ReadKey {
@@ -370,7 +361,7 @@ fn read_key(cx: &Shared, page: &NetWorthPage, now: i64) -> ReadKey {
 fn start_read(page: &mut NetWorthPage, cx: &mut Shared, ctx: &Context, key: ReadKey, now: i64) {
     let user_db = cx.data_dir.join(crate::USER_DB);
     let sde_path = cx.data_dir.join(crate::SDE_DB);
-    let from = page.range.from(now);
+    let from = range_start(page.range, now);
     let (tx, rx) = mpsc::channel();
     let repaint = ctx.clone();
     let job = Box::new(move || {
@@ -502,7 +493,7 @@ fn start_import(page: &mut NetWorthPage, cx: &mut Shared, ctx: &Context, now: i6
         return;
     }
     let key = read_key(cx, page, now);
-    let from = page.range.from(now);
+    let from = range_start(page.range, now);
     let user_db = cx.data_dir.join(crate::USER_DB);
     let sde_path = cx.data_dir.join(crate::SDE_DB);
     let eve = cx.session.eve();
@@ -569,7 +560,7 @@ fn refresh_model(page: &mut NetWorthPage, cx: &mut Shared, now: i64, sep: Separa
     }
     let names = display_names(cx);
     let price = rule_label(page.price);
-    let from = page.range.from(now);
+    let from = range_start(page.range, now);
     let range_days = page.range.days();
     let name_fn = |key: &CharacterKey| name_of(key, &names);
     let built = {
@@ -1342,18 +1333,30 @@ fn share_text(tenths: i64) -> String {
     format!("{sign}{}.{}%", magnitude / 10, magnitude % 10)
 }
 
-/// Draws the two table cards with the height left.
+/// The height a table card needs to show all its rows, a card gap of room under them included.
+fn full_height(rows: usize, density: mop_store::Density) -> f32 {
+    let rows = f32::from(u16::try_from(rows.max(1)).unwrap_or(u16::MAX)) * row_height(density);
+    // One point each for the lines under the two headers.
+    height::CARD_HEADER + 1.0 + HEADER_HEIGHT + 1.0 + rows + space::M
+}
+
+/// Draws the two table cards. They fill the height left, and grow past it in a low window, where
+/// the page scrolls, so no table hides a row.
 fn draw_tables(
     ui: &mut Ui,
     cx: &mut Shared,
     page: &NetWorthPage,
     model: &Model,
     sep: Separators,
-    height: f32,
+    left: f32,
 ) {
     let style = cx.style;
     let width = ui.available_width();
+    // The Characters table has a Total row more than its characters.
+    let chars_full = full_height(model.characters.len().saturating_add(1), cx.density);
+    let parts_full = full_height(model.parts.len(), cx.density);
     if width >= STACK_BELOW {
+        let height = left.max(chars_full).max(parts_full);
         let parts_width = PARTS_WIDTH;
         let chars_width = (width - space::M - parts_width).max(0.0);
         let (row_rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
@@ -1369,12 +1372,12 @@ fn draw_tables(
             show_parts_table(ui, cx, model, sep, body_h);
         });
     } else {
-        let each = ((height - space::M) / 2.0).max(MIN_TABLE_CARD);
-        let (rects, _) = ui.allocate_exact_size(vec2(width, each * 2.0 + space::M), Sense::hover());
-        let chars_rect = Rect::from_min_size(rects.min, vec2(width, each));
+        let total = chars_full + space::M + parts_full;
+        let (rects, _) = ui.allocate_exact_size(vec2(width, total), Sense::hover());
+        let chars_rect = Rect::from_min_size(rects.min, vec2(width, chars_full));
         let parts_rect = Rect::from_min_size(
-            pos2(rects.min.x, rects.min.y + each + space::M),
-            vec2(width, each),
+            pos2(rects.min.x, chars_rect.bottom() + space::M),
+            vec2(width, parts_full),
         );
         draw_table_card(ui, &style, chars_rect, "Characters", |ui, body_h| {
             show_character_table(ui, cx, page, model, sep, body_h);

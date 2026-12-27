@@ -12,7 +12,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use crate::ui::{coloured, hover, hover_at, on_row, shown, snapshot, wait_for_worker};
+    use crate::ui::{coloured, hover, hover_at, on_row, shown, wait_for_worker};
     use egui::accesskit::{Role, Toggled};
     use egui::{pos2, vec2};
     use egui_kittest::Harness;

@@ -133,7 +133,6 @@ fn the_thirty_day_chart_draws_its_stack_and_names_the_day_on_hover() {
     assert!(!has_line(&tip, "Jobs"), "{tip:?}");
     assert!(has_line(&tip, "2,450,000.00"), "{tip:?}");
     assert!(!has_older(&tip), "{tip:?}");
-    snapshot(&mut harness, "networth-30d");
 }
 
 #[test]
@@ -164,7 +163,6 @@ fn a_carried_character_marks_the_day_with_older_data() {
     assert!(has_line(&tip, "Older data: Alt"), "{tip:?}");
     assert!(!shown(&harness, "Alt: last data"));
     assert!(!labelled_with_prefix(&harness, "Leave out"));
-    snapshot(&mut harness, "networth-partial");
 }
 
 /// The thirty-day chart with Alt's one record eight days before `NOW`: its data is stale.

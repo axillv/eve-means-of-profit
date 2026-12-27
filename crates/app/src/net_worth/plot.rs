@@ -3,7 +3,7 @@
 
 use egui::epaint::Mesh;
 use egui::{
-    Align2, Area, Color32, FontId, Id, Order, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui,
+    Align2, Area, Color32, FontId, Frame, Id, Order, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui,
     WidgetInfo, WidgetType, pos2, vec2,
 };
 use mop_core::money::Money;
@@ -332,7 +332,12 @@ fn draw_day_labels(painter: &Painter, plot: Rect, style: &theme::Style, model: &
     let font = text::SMALL.font();
     let count = model.day_ticks.len();
     for (index, (at, label)) in model.day_ticks.iter().enumerate() {
-        let x = x_of(*at, first_at, last_at, plot).clamp(plot.min.x, plot.max.x);
+        // The label of the last day belongs to the last point, at the plot's edge.
+        let x = if count > 1 && index + 1 == count {
+            plot.max.x
+        } else {
+            x_of(*at, first_at, last_at, plot).clamp(plot.min.x, plot.max.x)
+        };
         let align = if count == 1 || index == 0 {
             Align2::LEFT_TOP
         } else if index + 1 == count {
@@ -433,7 +438,11 @@ fn hover(
         .order(Order::Foreground)
         .fixed_pos(pos2(left, top))
         .interactable(false)
-        .show(ui.ctx(), |ui| notes::receipt(ui, style, &receipt));
+        .show(ui.ctx(), |ui| {
+            Frame::popup(ui.style())
+                .inner_margin(0.0)
+                .show(ui, |ui| notes::receipt(ui, style, &receipt));
+        });
 }
 
 /// The width and approximate height of a receipt.
