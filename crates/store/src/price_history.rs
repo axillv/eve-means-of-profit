@@ -277,6 +277,22 @@ fn write_history_day(
     Ok(())
 }
 
+fn write_day_rows_in(conn: &Connection, region: u32, rows: &[(TypeId, HistoryDay)]) -> Result<u64> {
+    let mut written: u64 = 0;
+    for (type_id, day) in rows {
+        write_history_day(conn, *type_id, region, day)?;
+        written = written.checked_add(1).ok_or(StoreError::TooLarge)?;
+    }
+    Ok(written)
+}
+
+/// Rolls back a transaction that is still open. A failed rollback cannot hide the first error.
+fn rollback_if_open(conn: &Connection) {
+    if !conn.is_autocommit() {
+        drop(conn.execute_batch("ROLLBACK"));
+    }
+}
+
 /// The newest day the market has a reading for, if it has any.
 fn newest_day(conn: &Connection, market: i64) -> Result<Option<i64>> {
     Ok(conn.query_row(
@@ -427,6 +443,37 @@ fn prepare_prune(
 }
 
 impl Store {
+    /// Runs `work` inside one write transaction that starts at once, and commits it when `work`
+    /// returns `Ok`. A failure in `work` or in the commit rolls the transaction back. Methods that
+    /// open a transaction of their own cannot be used inside; the settings and forgetting a
+    /// region's history do not open one.
+    pub fn in_one_save<T, E>(
+        &mut self,
+        work: impl FnOnce(&mut Store) -> std::result::Result<T, E>,
+    ) -> Result<std::result::Result<T, E>> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match work(self) {
+            Ok(value) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(Ok(value)),
+                Err(commit) => {
+                    rollback_if_open(&self.conn);
+                    Err(commit.into())
+                }
+            },
+            Err(error) => {
+                rollback_if_open(&self.conn);
+                Ok(Err(error))
+            }
+        }
+    }
+
+    /// Raises [`Store::revision`] by one without writing to the database, for days another
+    /// connection saved.
+    pub fn note_outside_saves(&mut self) {
+        // A run notes its saves a handful of times, so this cannot saturate.
+        self.outside_saves = self.outside_saves.saturating_add(1);
+    }
+
     /// Every market in the price history, by id.
     pub fn history_markets(&self) -> Result<Vec<HistoryMarket>> {
         let mut stmt = self.conn.prepare(&format!(
@@ -758,15 +805,17 @@ impl Store {
         Ok(rows_written)
     }
 
+    /// Writes one day's sales history rows, replacing any row with the same type, region and day,
+    /// without a transaction of its own. Other days and regions stay. Returns the rows written.
+    pub fn write_day_rows(&mut self, region: u32, rows: &[(TypeId, HistoryDay)]) -> Result<u64> {
+        write_day_rows_in(&self.conn, region, rows)
+    }
+
     /// Saves one day's sales history rows, replacing any row with the same type, region and day.
     /// Other days and regions stay. Returns the rows written.
     pub fn add_day_history(&mut self, region: u32, rows: &[(TypeId, HistoryDay)]) -> Result<u64> {
         let tx = self.conn.transaction()?;
-        let mut written: u64 = 0;
-        for (type_id, day) in rows {
-            write_history_day(&tx, *type_id, region, day)?;
-            written = written.checked_add(1).ok_or(StoreError::TooLarge)?;
-        }
+        let written = write_day_rows_in(&tx, region, rows)?;
         tx.commit()?;
         Ok(written)
     }
@@ -950,10 +999,24 @@ impl Store {
     /// The units each type sold in one region from day `first` to day `last`, both included. A type
     /// with no saved day in the range is left out.
     pub fn units_sold(&self, region: u32, first: i64, last: i64) -> Result<BTreeMap<TypeId, u64>> {
-        let mut stmt = self.conn.prepare(
+        let short = last
+            .checked_sub(first)
+            .and_then(|days| days.checked_add(1))
+            .is_some_and(|days| days <= 31);
+        let query = if short {
+            "WITH RECURSIVE item(id) AS ( \
+                 SELECT MIN(type_id) FROM market_history \
+                 UNION ALL \
+                 SELECT (SELECT MIN(type_id) FROM market_history WHERE type_id > item.id) \
+                 FROM item WHERE item.id IS NOT NULL) \
+             SELECT m.type_id, SUM(m.volume) FROM item CROSS JOIN market_history m \
+             ON m.type_id = item.id AND m.region = ?1 AND m.day BETWEEN ?2 AND ?3 \
+             GROUP BY m.type_id"
+        } else {
             "SELECT type_id, SUM(volume) FROM market_history \
-             WHERE region = ?1 AND day BETWEEN ?2 AND ?3 GROUP BY type_id",
-        )?;
+             WHERE region = ?1 AND day BETWEEN ?2 AND ?3 GROUP BY type_id"
+        };
+        let mut stmt = self.conn.prepare(query)?;
         let rows = stmt
             .query_map(params![i64::from(region), first, last], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
@@ -1653,6 +1716,86 @@ mod tests {
         );
     }
 
+    fn long_units_sold(store: &Store, region: u32, first: i64, last: i64) -> BTreeMap<TypeId, u64> {
+        let mut stmt = store
+            .conn
+            .prepare(
+                "SELECT type_id, SUM(volume) FROM market_history \
+                 WHERE region = ?1 AND day BETWEEN ?2 AND ?3 GROUP BY type_id",
+            )
+            .expect("long query");
+        let rows = stmt
+            .query_map(params![i64::from(region), first, last], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
+            .expect("long rows");
+        rows.map(|row| {
+            let (type_id, units) = row.expect("row");
+            (
+                TypeId::try_from(type_id).expect("type id"),
+                u64::try_from(units).expect("units"),
+            )
+        })
+        .collect()
+    }
+
+    #[test]
+    fn units_sold_agrees_with_the_long_query_for_short_and_long_ranges() {
+        let (_dir, _path, mut store) = open_temp();
+        let ranges = [
+            (100, 104),
+            (100, 130),
+            (100, 131),
+            (104, 104),
+            (104, 100),
+            (0, 1_000),
+        ];
+        let regions = [FORGE_REGION, DOMAIN_REGION, 10_000_032, 10_000_050];
+        for region in regions {
+            for (first, last) in ranges {
+                assert_eq!(
+                    store.units_sold(region, first, last).expect("empty"),
+                    long_units_sold(&store, region, first, last),
+                    "empty table, region {region}, {first}..{last}"
+                );
+            }
+        }
+
+        three_regions(&mut store);
+        store
+            .add_day_history(FORGE_REGION, &[(36, history_day(102, 100_000, 77))])
+            .expect("one region's item");
+        store
+            .add_day_history(FORGE_REGION, &[(34, history_day(131, 100_000, 5))])
+            .expect("beyond the short range");
+        for region in regions {
+            for (first, last) in ranges {
+                assert_eq!(
+                    store.units_sold(region, first, last).expect("sum"),
+                    long_units_sold(&store, region, first, last),
+                    "region {region}, {first}..{last}"
+                );
+            }
+        }
+        assert_eq!(
+            store.units_sold(DOMAIN_REGION, 100, 104).expect("sum"),
+            BTreeMap::from([(34, 150), (35, 150)])
+        );
+        assert!(
+            !store
+                .units_sold(DOMAIN_REGION, 100, 104)
+                .expect("sum")
+                .contains_key(&36),
+            "an item only in another region is left out"
+        );
+        assert!(
+            store
+                .units_sold(FORGE_REGION, 104, 100)
+                .expect("sum")
+                .is_empty()
+        );
+    }
+
     #[test]
     fn saving_day_history_keeps_older_days_too() {
         let (_dir, _path, mut store) = open_temp();
@@ -2240,5 +2383,104 @@ mod tests {
         assert_eq!(removed, 4);
         assert_eq!(days_of(&store, 34, FORGE_REGION), [104]);
         assert_eq!(days_of(&store, 35, FORGE_REGION).len(), 5);
+    }
+
+    #[test]
+    fn in_one_save_keeps_the_work_error_when_work_rolls_back_itself() {
+        let (_dir, _path, mut store) = open_temp();
+        let outcome = store
+            .in_one_save(|store| -> std::result::Result<(), &'static str> {
+                store
+                    .conn
+                    .execute_batch("ROLLBACK")
+                    .expect("the work ends the transaction itself");
+                Err("first")
+            })
+            .expect("the transaction started");
+        assert_eq!(outcome, Err("first"));
+        store
+            .set_setting("test.after_rollback", "saved")
+            .expect("the store saves again");
+        assert_eq!(
+            store
+                .setting("test.after_rollback")
+                .expect("read")
+                .as_deref(),
+            Some("saved")
+        );
+    }
+
+    #[test]
+    fn in_one_save_commits_and_rolls_back() {
+        let (_dir, _path, mut store) = open_temp();
+        let outcome = store
+            .in_one_save(|store| -> std::result::Result<(), &'static str> {
+                store
+                    .set_setting("test.in_one_save", "rolled back")
+                    .expect("a write inside the transaction");
+                Err("stopped")
+            })
+            .expect("rolls back");
+        assert_eq!(outcome, Err("stopped"));
+        assert_eq!(store.setting("test.in_one_save").expect("read"), None);
+
+        let outcome = store
+            .in_one_save(|store| -> std::result::Result<(), StoreError> {
+                store.set_setting("test.in_one_save", "kept")?;
+                Ok(())
+            })
+            .expect("commits");
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(
+            store.setting("test.in_one_save").expect("read").as_deref(),
+            Some("kept")
+        );
+    }
+
+    #[test]
+    fn noting_outside_saves_raises_revision_and_writes_nothing() {
+        let (_dir, path, mut store) = open_temp();
+        let other = Store::open(&path, 1_000).expect("second connection").store;
+        let before = store.revision();
+        let other_version = other.data_version();
+
+        store.note_outside_saves();
+
+        assert_eq!(store.revision(), before + 1);
+        assert_eq!(
+            other.data_version(),
+            other_version,
+            "nothing was written to the database"
+        );
+        store.note_outside_saves();
+        assert_eq!(store.revision(), before + 2);
+    }
+
+    #[test]
+    fn holding_the_data_version_hides_another_connections_commit() {
+        let (_dir, path, mut store) = open_temp();
+        let mut other = Store::open(&path, 1_000).expect("second connection").store;
+        let before = store.data_version();
+        store.hold_data_version(true);
+
+        other
+            .set_setting("test.held_version", "one")
+            .expect("the other connection writes");
+        assert_eq!(store.data_version(), before, "held at its starting value");
+        store.hold_data_version(false);
+        let released = store.data_version();
+        assert_ne!(released, before, "released, it follows SQLite's value");
+
+        store.hold_data_version(true);
+        other
+            .set_setting("test.held_version", "two")
+            .expect("the other connection writes again");
+        assert_eq!(
+            store.data_version(),
+            released,
+            "held again at the new value"
+        );
+        store.hold_data_version(false);
+        assert_ne!(store.data_version(), released);
     }
 }
