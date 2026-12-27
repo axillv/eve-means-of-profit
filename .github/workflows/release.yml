@@ -5,6 +5,10 @@ on:
     tags:
       - 'v*'
 
+# The same Rust version as in checks.yml.
+env:
+  RUSTUP_TOOLCHAIN: 1.100.1
+
 jobs:
   check:
     runs-on: ubuntu-22.04
@@ -24,11 +28,20 @@ jobs:
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
+  system-checks:
+    needs: check
+    uses: ./.github/workflows/checks.yml
+
+  libraries:
+    needs: check
+    uses: ./.github/workflows/libraries.yml
+
   windows:
     needs: check
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.1 --profile minimal
       - run: cargo build --release -p eve-means-of-profit --locked
       - shell: bash
         run: |
@@ -44,6 +57,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.1 --profile minimal
       - run: cargo build --release -p eve-means-of-profit --locked
       - name: Build the AppImage
         shell: bash
@@ -56,9 +70,17 @@ jobs:
           ln -s usr/bin/eve-means-of-profit AppDir/AppRun
           curl -fL -o appimagetool-x86_64.AppImage \
             https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          # The start-up part of the AppImage. Without --runtime-file the tool downloads the newest one itself.
+          curl -fL -o runtime-x86_64 \
+            https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          sha256sum -c - <<'SUMS'
+          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool-x86_64.AppImage
+          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime-x86_64
+          SUMS
           chmod +x appimagetool-x86_64.AppImage
           ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 \
-            ./appimagetool-x86_64.AppImage AppDir eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage
+            ./appimagetool-x86_64.AppImage --runtime-file runtime-x86_64 \
+            AppDir eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage
       - uses: actions/upload-artifact@v4
         with:
           name: eve-means-of-profit-linux-x86_64
@@ -71,6 +93,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
       - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.1 --profile minimal
       - run: cargo build --release -p eve-means-of-profit --locked
       - run: packaging/macos/bundle.sh target/release/eve-means-of-profit "${{ needs.check.outputs.version }}" dist
       - uses: actions/upload-artifact@v4
@@ -79,7 +102,7 @@ jobs:
           path: dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip
 
   publish:
-    needs: [check, windows, linux, macos]
+    needs: [check, system-checks, libraries, windows, linux, macos]
     runs-on: ubuntu-22.04
     permissions:
       contents: write

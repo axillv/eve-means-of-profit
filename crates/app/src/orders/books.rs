@@ -13,6 +13,7 @@ use mop_market::book::{self, Order};
 use mop_sde::Sde;
 use mop_store::{OrderBook, Store};
 
+use crate::orders::kept::Kept;
 use crate::session::{EveAccess, lock_eve};
 
 /// Advanced Broker Relations, the skill that lowers the fee for changing an order's price.
@@ -35,8 +36,10 @@ pub struct Request {
     pub wanted: Vec<Wanted>,
     pub characters: Vec<u64>,
     pub now: i64,
-    /// The file of this page's own reads, see [`FILE`].
-    pub books_db: PathBuf,
+    /// The player's own orders now, also those of a corporation.
+    pub own: BTreeSet<u64>,
+    /// The file of this page's own reads, see [`crate::orders::kept::FILE`].
+    pub books_file: PathBuf,
     pub data_dir: PathBuf,
 }
 
@@ -49,13 +52,16 @@ pub struct Outcome {
     pub relist_levels: BTreeMap<u64, u8>,
 }
 
-/// The file in the data folder that keeps the books read for this page. They can be read again, so
-/// they stay out of the player's own data; and they stay apart from the books of the Markets page,
-/// which hold other structures' orders and are only good together with that page's own update.
-pub const FILE: &str = "order-books.sqlite";
-
 /// The saved books of a set of markets, keyed by region and item: up to two of each, newest first.
 pub type Books = BTreeMap<(u32, TypeId), Vec<OrderBook>>;
+
+/// What the page compares its orders with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Loaded {
+    pub books: Books,
+    /// Orders in the books that were the player's own when the books were read.
+    pub own: BTreeSet<u64>,
+}
 
 /// What came of trying to read one structure.
 enum StructureState {
@@ -70,9 +76,9 @@ pub fn update(
     http: &dyn Http,
     eve: &Mutex<Box<dyn EveAccess>>,
 ) -> Result<Outcome, String> {
-    let mut store = Store::open(&request.books_db, request.now)
-        .map_err(|error| format!("Could not open the store: {error}"))?
-        .store;
+    // This page's reads stay apart from the books of the Markets page, which hold other
+    // structures' orders and are only good together with that page's own update.
+    let mut kept = Kept::read(&request.books_file);
     let pairs = distinct_pairs(&request.wanted);
     let structures = structures_to_read(request);
     let mut structure_states = BTreeMap::new();
@@ -115,10 +121,14 @@ pub fn update(
             http,
             &pairs,
             &structure_states,
-            &mut store,
+            &mut kept,
             &mut outcome,
         )?;
     }
+    kept.own.extend(&request.own);
+    kept.keep_only(&pairs);
+    kept.write(&request.books_file)
+        .map_err(|error| format!("Could not save the order books: {error}"))?;
     outcome.relist_levels = relist_levels(request, eve);
     Ok(outcome)
 }
@@ -270,7 +280,7 @@ fn update_pairs(
     http: &dyn Http,
     pairs: &[(u32, TypeId)],
     structures: &BTreeMap<i64, StructureState>,
-    store: &mut Store,
+    kept: &mut Kept,
     outcome: &mut Outcome,
 ) -> Result<Option<String>, String> {
     let mut layer = Layer::open(&request.data_dir.join("esi"), http)
@@ -291,9 +301,13 @@ fn update_pairs(
             Ok(fetched) => {
                 let mut orders = fetched.orders;
                 add_read_structures(&mut orders, region, type_id, structures);
-                store
-                    .save_order_book(region, type_id, request.now, &orders)
-                    .map_err(|error| format!("Could not save the order book: {error}"))?;
+                let book = OrderBook {
+                    region,
+                    type_id,
+                    fetched_at: request.now,
+                    orders,
+                };
+                kept.books.insert((region, type_id), book);
                 outcome.read = outcome
                     .read
                     .checked_add(1)
@@ -422,28 +436,30 @@ fn relist_levels(request: &Request, eve: &Mutex<Box<dyn EveAccess>>) -> BTreeMap
 /// and from this page's file; a missing one is left out.
 pub fn load(
     user_db: &Path,
-    books_db: &Path,
+    books_file: &Path,
     now: i64,
     keys: &BTreeSet<(u32, TypeId)>,
-) -> Result<Books, String> {
+) -> Result<Loaded, String> {
+    let kept = Kept::read(books_file);
+    let store = Store::open(user_db, now)
+        .map_err(|error| format!("Could not open the store: {error}"))?
+        .store;
     let mut books = Books::new();
-    for path in [books_db, user_db] {
-        let store = Store::open(path, now)
-            .map_err(|error| format!("Could not open the store: {error}"))?
-            .store;
-        for &(region, type_id) in keys {
-            let book = store
-                .order_book(region, type_id)
-                .map_err(|error| format!("Could not read the saved order book: {error}"))?;
-            if let Some(book) = book {
-                books.entry((region, type_id)).or_default().push(book);
-            }
+    for &key in keys {
+        let markets = store
+            .order_book(key.0, key.1)
+            .map_err(|error| format!("Could not read the saved order book: {error}"))?;
+        let mut held: Vec<OrderBook> = kept.books.get(&key).cloned().into_iter().collect();
+        held.extend(markets);
+        held.sort_by_key(|book| std::cmp::Reverse(book.fetched_at));
+        if !held.is_empty() {
+            books.insert(key, held);
         }
     }
-    for held in books.values_mut() {
-        held.sort_by_key(|book| std::cmp::Reverse(book.fetched_at));
-    }
-    Ok(books)
+    Ok(Loaded {
+        books,
+        own: kept.own,
+    })
 }
 
 #[cfg(test)]
@@ -499,7 +515,7 @@ mod tests {
         _dir: TempDir,
         data: PathBuf,
         user_db: PathBuf,
-        books_db: PathBuf,
+        books_file: PathBuf,
     }
 
     fn env() -> Env {
@@ -538,12 +554,12 @@ mod tests {
         .expect("the station is named");
         drop(db);
         let user_db = dir.path().join("user.sqlite");
-        let books_db = dir.path().join(FILE);
+        let books_file = dir.path().join(crate::orders::kept::FILE);
         Env {
             _dir: dir,
             data,
             user_db,
-            books_db,
+            books_file,
         }
     }
 
@@ -844,7 +860,8 @@ mod tests {
             wanted,
             characters: Vec::new(),
             now: NOW,
-            books_db: env.books_db.clone(),
+            own: BTreeSet::new(),
+            books_file: env.books_file.clone(),
             data_dir: env.data.clone(),
         }
     }
@@ -903,7 +920,9 @@ mod tests {
         assert!(outcome.stopped.is_none());
         assert_eq!(esi.calls().len(), 1);
         let keys = BTreeSet::from([(FORGE, TRITANIUM)]);
-        let books = load(&env.user_db, &env.books_db, NOW, &keys).expect("the books load");
+        let books = load(&env.user_db, &env.books_file, NOW, &keys)
+            .expect("the books load")
+            .books;
         let book = books[&(FORGE, TRITANIUM)].first().expect("the book");
         assert_eq!(book.fetched_at, NOW);
         let ids: Vec<u64> = book.orders.iter().map(|order| order.order_id).collect();
@@ -952,7 +971,9 @@ mod tests {
         assert!(outcome.skipped.is_empty());
         assert_eq!(esi.calls().len(), 2);
         let keys = BTreeSet::from([(FORGE, TRITANIUM), (DOMAIN, TRITANIUM)]);
-        let books = load(&env.user_db, &env.books_db, NOW, &keys).expect("the books load");
+        let books = load(&env.user_db, &env.books_file, NOW, &keys)
+            .expect("the books load")
+            .books;
         assert_eq!(books[&(FORGE, TRITANIUM)][0].orders[0].order_id, 1);
         assert_eq!(books[&(DOMAIN, TRITANIUM)][0].orders[0].order_id, 2);
     }
@@ -997,11 +1018,12 @@ mod tests {
         );
         let books = load(
             &env.user_db,
-            &env.books_db,
+            &env.books_file,
             NOW,
             &BTreeSet::from([(FORGE, TRITANIUM)]),
         )
-        .expect("the books load");
+        .expect("the books load")
+        .books;
         let book = books[&(FORGE, TRITANIUM)].first().expect("the book");
         let ids: Vec<u64> = book.orders.iter().map(|order| order.order_id).collect();
         assert_eq!(ids, vec![1, 2, 3]);
@@ -1025,7 +1047,17 @@ mod tests {
             "6.00",
             40,
         )];
-        save(&env.books_db, FORGE, TRITANIUM, EARLIER, &old);
+        let mut kept = Kept::default();
+        kept.books.insert(
+            (FORGE, TRITANIUM),
+            OrderBook {
+                region: FORGE,
+                type_id: TRITANIUM,
+                fetched_at: EARLIER,
+                orders: old.clone(),
+            },
+        );
+        kept.write(&env.books_file).expect("the old book saves");
         let esi = EsiFake::new(BTreeMap::new());
         let eve = EveFake::default();
         eve.set_info(111, STRUCTURE, Ok(Some(structure_info(JITA_SYSTEM))));
@@ -1036,7 +1068,9 @@ mod tests {
         assert_eq!(outcome.skipped, BTreeSet::from([TRITANIUM]));
         assert!(esi.calls().is_empty());
         let keys = BTreeSet::from([(FORGE, TRITANIUM)]);
-        let books = load(&env.user_db, &env.books_db, NOW, &keys).expect("the books load");
+        let books = load(&env.user_db, &env.books_file, NOW, &keys)
+            .expect("the books load")
+            .books;
         let held = &books[&(FORGE, TRITANIUM)];
         assert_eq!(held.len(), 1);
         assert_eq!((held[0].fetched_at, &held[0].orders), (EARLIER, &old));
@@ -1069,7 +1103,9 @@ mod tests {
             .expect("the Markets book");
         assert_eq!((kept.fetched_at, kept.orders), (EARLIER, markets));
         let keys = BTreeSet::from([(FORGE, TRITANIUM)]);
-        let books = load(&env.user_db, &env.books_db, NOW, &keys).expect("the books load");
+        let books = load(&env.user_db, &env.books_file, NOW, &keys)
+            .expect("the books load")
+            .books;
         let times: Vec<i64> = books[&(FORGE, TRITANIUM)]
             .iter()
             .map(|book| book.fetched_at)
@@ -1113,11 +1149,12 @@ mod tests {
         );
         let books = load(
             &env.user_db,
-            &env.books_db,
+            &env.books_file,
             NOW,
             &BTreeSet::from([(FORGE, TRITANIUM)]),
         )
-        .expect("the books load");
+        .expect("the books load")
+        .books;
         let book = books[&(FORGE, TRITANIUM)].first().expect("the book");
         let ids: Vec<u64> = book.orders.iter().map(|order| order.order_id).collect();
         assert_eq!(ids, vec![1]);
@@ -1159,7 +1196,9 @@ mod tests {
         assert!(outcome.stopped.is_none());
         assert_eq!(esi.calls().len(), 3);
         let keys = BTreeSet::from([(FORGE, TRITANIUM), (FORGE, PYERITE), (FORGE, MEXALLON)]);
-        let books = load(&env.user_db, &env.books_db, NOW, &keys).expect("the books load");
+        let books = load(&env.user_db, &env.books_file, NOW, &keys)
+            .expect("the books load")
+            .books;
         assert_eq!(books.len(), 2);
         assert!(!books.contains_key(&(FORGE, PYERITE)));
     }
@@ -1234,7 +1273,9 @@ mod tests {
         assert!(stopped.contains("41 s"), "{stopped}");
         assert_eq!(esi.calls().len(), 2);
         let keys = BTreeSet::from([(FORGE, TRITANIUM), (FORGE, PYERITE), (FORGE, MEXALLON)]);
-        let books = load(&env.user_db, &env.books_db, NOW, &keys).expect("the books load");
+        let books = load(&env.user_db, &env.books_file, NOW, &keys)
+            .expect("the books load")
+            .books;
         assert_eq!(books.len(), 1);
         assert_eq!(books[&(FORGE, TRITANIUM)][0].fetched_at, NOW);
     }
@@ -1295,7 +1336,9 @@ mod tests {
                 .expect("second saves");
         }
         let keys = BTreeSet::from([(FORGE, TRITANIUM), (FORGE, PYERITE), (DOMAIN, PYERITE)]);
-        let books = load(&env.user_db, &env.books_db, NOW, &keys).expect("the books load");
+        let books = load(&env.user_db, &env.books_file, NOW, &keys)
+            .expect("the books load")
+            .books;
         assert_eq!(books.len(), 2);
         assert_eq!(books[&(FORGE, TRITANIUM)][0].orders, vec![trit]);
         assert_eq!(books[&(FORGE, TRITANIUM)][0].fetched_at, EARLIER);
@@ -1346,11 +1389,12 @@ mod tests {
         assert_eq!((outcome.read, outcome.stopped), (1, None));
         let books = load(
             &env.user_db,
-            &env.books_db,
+            &env.books_file,
             NOW,
             &BTreeSet::from([(FORGE, TRITANIUM)]),
         )
-        .expect("books");
+        .expect("books")
+        .books;
         assert_eq!(books[&(FORGE, TRITANIUM)][0].orders, vec![own]);
     }
 
@@ -1374,5 +1418,24 @@ mod tests {
         assert_eq!(outcome.skipped, BTreeSet::from([TRITANIUM, PYERITE]));
         assert_eq!(eve.info_calls(), vec![(7, STRUCTURE)]);
         assert!(esi.calls().is_empty());
+    }
+
+    #[test]
+    fn own_orders_are_remembered_while_their_book_is_kept() {
+        let env = env();
+        let esi = EsiFake::new(BTreeMap::from([(
+            (FORGE, TRITANIUM),
+            Reply::orders(&[
+                esi_order(1, TRITANIUM, JITA, JITA_SYSTEM, false, "5.00", 9),
+                esi_order(2, TRITANIUM, JITA, JITA_SYSTEM, false, "5.10", 9),
+            ]),
+        )]));
+        let mut asked = request(&env, vec![wanted(TRITANIUM, FORGE, JITA, 111)]);
+        asked.own = BTreeSet::from([1, 2, 77]);
+        let eve = login(&EveFake::default());
+        update(&asked, &esi, &eve).expect("the update answers");
+        let keys = BTreeSet::from([(FORGE, TRITANIUM)]);
+        let loaded = load(&env.user_db, &env.books_file, NOW, &keys).expect("it loads");
+        assert_eq!(loaded.own, BTreeSet::from([1, 2]));
     }
 }

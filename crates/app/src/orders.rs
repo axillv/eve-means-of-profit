@@ -4,6 +4,7 @@
 pub mod books;
 pub mod compare;
 pub mod fee_bill;
+pub mod kept;
 pub mod page;
 pub(crate) mod rows;
 pub mod view;

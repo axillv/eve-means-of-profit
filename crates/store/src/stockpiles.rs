@@ -40,18 +40,25 @@ fn place_code(place: Place) -> (i64, Option<i64>) {
     }
 }
 
-fn place_from(kind: i64, place_id: Option<i64>, filter: i64) -> Result<Place> {
+fn place_from(
+    table: &str,
+    row: i64,
+    kind: i64,
+    place_id: Option<i64>,
+    kind_column: &str,
+    id_column: &str,
+) -> Result<Place> {
     let needed = || {
         place_id.ok_or_else(|| {
-            StoreError::BadData(format!("{FILTERS} row {filter}, column place_id: missing"))
+            StoreError::BadData(format!("{table} row {row}, column {id_column}: missing"))
         })
     };
     Ok(match kind {
         0 => Place::Everywhere,
         1 => Place::Location(needed()?),
-        2 => Place::System(from_stored(needed()?, FILTERS, filter, "place_id")?),
-        3 => Place::Region(from_stored(needed()?, FILTERS, filter, "place_id")?),
-        other => return Err(bad_code(FILTERS, filter, "place_kind", other)),
+        2 => Place::System(from_stored(needed()?, table, row, id_column)?),
+        3 => Place::Region(from_stored(needed()?, table, row, id_column)?),
+        other => return Err(bad_code(table, row, kind_column, other)),
     })
 }
 
@@ -60,9 +67,12 @@ fn check(stockpile: &Stockpile) -> Result<()> {
     if stockpile.multiplier == 0 {
         return Err(invalid("multiplier must be 1 or more"));
     }
+    if stockpile.warn_under > 100 {
+        return Err(invalid("warn under must be 0 to 100"));
+    }
     let mut listed = BTreeSet::new();
     for target in &stockpile.targets {
-        if target.units == 0 {
+        if target.units == 0 && target.follows.is_none() {
             return Err(invalid("units must be 1 or more"));
         }
         if !listed.insert(target.type_id) {
@@ -92,7 +102,7 @@ fn stockpile_names(tx: &Transaction<'_>) -> Result<Vec<(i64, String)>> {
 
 fn read_targets(tx: &Transaction<'_>, id: i64) -> Result<Vec<Target>> {
     let mut stmt = tx.prepare(
-        "SELECT type, units, ignore_multiplier FROM stockpile_targets \
+        "SELECT type, units, ignore_multiplier, follows, build FROM stockpile_targets \
          WHERE stockpile = ?1 ORDER BY type",
     )?;
     let raw = stmt
@@ -101,15 +111,19 @@ fn read_targets(tx: &Transaction<'_>, id: i64) -> Result<Vec<Target>> {
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, bool>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, bool>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     raw.into_iter()
-        .map(|(type_id, units, ignore_multiplier)| {
+        .map(|(type_id, units, ignore_multiplier, follows, build)| {
             Ok(Target {
                 type_id: from_stored(type_id, "stockpile_targets", id, "type")?,
                 units: from_stored(units, "stockpile_targets", id, "units")?,
                 ignore_multiplier,
+                follows,
+                build,
             })
         })
         .collect()
@@ -201,7 +215,14 @@ fn read_filters(tx: &Transaction<'_>, id: i64) -> Result<Vec<Filter>> {
         .map(|filter| {
             Ok(Filter {
                 characters: read_characters(tx, filter.id)?,
-                place: place_from(filter.place_kind, filter.place_id, filter.id)?,
+                place: place_from(
+                    FILTERS,
+                    filter.id,
+                    filter.place_kind,
+                    filter.place_id,
+                    "place_kind",
+                    "place_id",
+                )?,
                 sources: filter.sources,
             })
         })
@@ -211,18 +232,25 @@ fn read_filters(tx: &Transaction<'_>, id: i64) -> Result<Vec<Filter>> {
 fn read_stockpile(tx: &Transaction<'_>, id: i64) -> Result<Option<Stockpile>> {
     let row = tx
         .query_row(
-            "SELECT name, group_name, multiplier FROM stockpiles WHERE id = ?1",
+            "SELECT name, group_name, multiplier, warn_under, freight, materials_kind, \
+                    materials_place \
+             FROM stockpiles WHERE id = ?1",
             params![id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((name, group, multiplier)) = row else {
+    let Some((name, group, multiplier, warn_under, freight, materials_kind, materials_place)) = row
+    else {
         return Ok(None);
     };
     Ok(Some(Stockpile {
@@ -233,6 +261,16 @@ fn read_stockpile(tx: &Transaction<'_>, id: i64) -> Result<Option<Stockpile>> {
         targets: read_targets(tx, id)?,
         includes: read_includes(tx, id)?,
         filters: read_filters(tx, id)?,
+        warn_under: from_stored(warn_under, TABLE, id, "warn_under")?,
+        freight,
+        materials_at: place_from(
+            TABLE,
+            id,
+            materials_kind,
+            materials_place,
+            "materials_kind",
+            "materials_place",
+        )?,
     }))
 }
 
@@ -262,16 +300,26 @@ fn write_parts(tx: &Transaction<'_>, id: i64, stockpile: &Stockpile) -> Result<(
         params![id],
     )?;
     for target in &stockpile.targets {
+        // A followed target's saved amount may be 0; the column counts 1 or more.
+        let units = if target.follows.is_some() && target.units == 0 {
+            1
+        } else {
+            target.units
+        };
         tx.execute(
-            "INSERT INTO stockpile_targets (stockpile, type, units, ignore_multiplier) \
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO stockpile_targets \
+                (stockpile, type, units, ignore_multiplier, follows, build) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 id,
                 i64::from(target.type_id),
-                to_stored_u64(target.units)?,
-                target.ignore_multiplier
+                to_stored_u64(units)?,
+                target.ignore_multiplier,
+                target.follows,
+                target.build
             ],
-        )?;
+        )
+        .map_err(missing_reference)?;
     }
     for include in &stockpile.includes {
         tx.execute(
@@ -380,10 +428,23 @@ impl Store {
             return Err(StoreError::StockpileLoop(names));
         }
 
+        let (materials_kind, materials_place) = place_code(saved.materials_at);
         tx.execute(
-            "UPDATE stockpiles SET name = ?2, group_name = ?3, multiplier = ?4 WHERE id = ?1",
-            params![saved.id, name, saved.group, i64::from(saved.multiplier)],
-        )?;
+            "UPDATE stockpiles SET name = ?2, group_name = ?3, multiplier = ?4, \
+                warn_under = ?5, freight = ?6, materials_kind = ?7, materials_place = ?8 \
+             WHERE id = ?1",
+            params![
+                saved.id,
+                name,
+                saved.group,
+                i64::from(saved.multiplier),
+                i64::from(saved.warn_under),
+                saved.freight,
+                materials_kind,
+                materials_place
+            ],
+        )
+        .map_err(missing_reference)?;
         write_parts(&tx, saved.id, &saved)?;
         tx.commit()?;
         Ok(())
@@ -431,6 +492,33 @@ impl Store {
                 params![id, position],
             )?;
         }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The stockpiles the plans are saved against, by plan id.
+    pub fn stockpile_plans(&mut self) -> Result<BTreeMap<i64, i64>> {
+        let tx = self.read_tx()?;
+        let rows = {
+            let mut stmt = tx.prepare("SELECT plan, stockpile FROM stockpile_plans")?;
+            let rows =
+                stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.commit()?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Saves a plan against a stockpile, replacing the stockpile it was against. An unknown plan
+    /// or stockpile is refused.
+    pub fn set_stockpile_plan(&mut self, plan: i64, stockpile: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO stockpile_plans (plan, stockpile) VALUES (?1, ?2) \
+             ON CONFLICT (plan) DO UPDATE SET stockpile = excluded.stockpile",
+            params![plan, stockpile],
+        )
+        .map_err(missing_reference)?;
         tx.commit()?;
         Ok(())
     }

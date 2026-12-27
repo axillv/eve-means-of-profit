@@ -109,7 +109,7 @@ mod tests {
             .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
         harness.run_steps(2);
         click(&mut harness, Page::Setup.label());
-        assert!(shown(&harness, "PRICES"), "the section list shows");
+        assert!(shown(&harness, "Prices"), "the section list shows");
         harness
     }
 
@@ -233,77 +233,6 @@ mod tests {
         harness.run_steps(2);
     }
 
-    /// Clicks the `index`th combo box that shows `value`, counting from the top of the page. A combo
-    /// box has no label of its own, only the value it shows.
-    fn click_combo(harness: &mut Harness<'_, App>, value: &str, index: usize) {
-        let mut seen = 0;
-        let found = reveal_combo_in(&harness.root(), value, index, &mut seen);
-        assert!(found, "no combo box shows {value} number {index}");
-        harness.run_steps(2);
-        // A drop-down that was just closed by a pick is still open for a frame: move onto this one
-        // and let that frame pass before the press, or the press only closes the old list.
-        let mut seen = 0;
-        hover_combo_in(&harness.root(), value, index, &mut seen);
-        harness.run_steps(2);
-        let mut seen = 0;
-        click_combo_in(&harness.root(), value, index, &mut seen);
-        harness.run_steps(3);
-    }
-
-    fn hover_combo_in(
-        node: &egui_kittest::Node<'_>,
-        value: &str,
-        index: usize,
-        seen: &mut usize,
-    ) -> bool {
-        let accesskit = node.accesskit_node();
-        if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-            if *seen == index {
-                node.hover();
-                return true;
-            }
-            *seen += 1;
-        }
-        node.children()
-            .any(|child| hover_combo_in(&child, value, index, seen))
-    }
-
-    fn reveal_combo_in(
-        node: &egui_kittest::Node<'_>,
-        value: &str,
-        index: usize,
-        seen: &mut usize,
-    ) -> bool {
-        let accesskit = node.accesskit_node();
-        if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-            if *seen == index {
-                node.scroll_to_me();
-                return true;
-            }
-            *seen += 1;
-        }
-        node.children()
-            .any(|child| reveal_combo_in(&child, value, index, seen))
-    }
-
-    fn click_combo_in(
-        node: &egui_kittest::Node<'_>,
-        value: &str,
-        index: usize,
-        seen: &mut usize,
-    ) -> bool {
-        let accesskit = node.accesskit_node();
-        if accesskit.role() == Role::ComboBox && accesskit.value().as_deref() == Some(value) {
-            if *seen == index {
-                node.click();
-                return true;
-            }
-            *seen += 1;
-        }
-        node.children()
-            .any(|child| click_combo_in(&child, value, index, seen))
-    }
-
     /// The text in the text field with this caption; empty when it has none.
     fn field_text(harness: &Harness<'_, App>, caption: &str) -> String {
         harness
@@ -360,8 +289,12 @@ mod tests {
         let folders = Folders::new();
         let mut harness = start(&folders);
         open_section(&mut harness, "Fees and skills");
-        assert!(shown(&harness, "Sales tax: 7.50%"));
-        assert!(shown(&harness, "Broker fee: 3.00%"));
+        assert!(crate::ui::on_row(&harness, "Sales tax", &["7.50%"]));
+        assert!(crate::ui::on_row(
+            &harness,
+            "Broker fee",
+            &["3.00%", "from skills"]
+        ));
     }
 
     #[test]
@@ -369,14 +302,16 @@ mod tests {
         let folders = Folders::new();
         let mut harness = start(&folders);
         open_section(&mut harness, "Fees and skills");
-        click_combo(&mut harness, "0", 0);
-        click_nth(&mut harness, "4", 0);
-        click_combo(&mut harness, "0", 0);
-        click_nth(&mut harness, "5", 0);
-        replace_text(&mut harness, "Caldari State standing", "5.23");
-        replace_text(&mut harness, "Caldari Navy standing", "-1.25");
-        assert!(shown(&harness, "Sales tax: 4.20%"));
-        assert!(shown(&harness, "Broker fee: 1.3681%"));
+        crate::ui::click_on_row(&mut harness, "Accounting", "4");
+        crate::ui::click_on_row(&mut harness, "Broker Relations", "5");
+        replace_text(&mut harness, "Caldari State", "5.23");
+        replace_text(&mut harness, "Caldari Navy", "-1.25");
+        assert!(crate::ui::on_row(&harness, "Sales tax", &["4.20%"]));
+        assert!(crate::ui::on_row(
+            &harness,
+            "Broker fee",
+            &["1.3681%", "from skills"]
+        ));
         let stored = folders.store().fee_settings().unwrap();
         assert_eq!(
             stored,
@@ -391,8 +326,12 @@ mod tests {
 
         let mut restarted = start(&folders);
         open_section(&mut restarted, "Fees and skills");
-        assert!(shown(&restarted, "Sales tax: 4.20%"));
-        assert!(shown(&restarted, "Broker fee: 1.3681%"));
+        assert!(crate::ui::on_row(&restarted, "Sales tax", &["4.20%"]));
+        assert!(crate::ui::on_row(
+            &restarted,
+            "Broker fee",
+            &["1.3681%", "from skills"]
+        ));
     }
 
     #[test]
@@ -400,14 +339,22 @@ mod tests {
         let folders = Folders::new();
         let mut harness = start(&folders);
         open_section(&mut harness, "Fees and skills");
-        replace_text(&mut harness, "Broker fee override %", "1.5");
-        assert!(shown(&harness, "Broker fee: 1.50% (typed)"));
+        replace_text(&mut harness, "Own broker fee", "1.5");
+        assert!(crate::ui::on_row(
+            &harness,
+            "Broker fee",
+            &["1.50%", "typed"]
+        ));
         assert_eq!(
             folders.store().fee_settings().unwrap().broker_override,
             Some(Rate::from_ppm(15_000))
         );
-        replace_text(&mut harness, "Broker fee override %", "");
-        assert!(shown(&harness, "Broker fee: 3.00%"));
+        replace_text(&mut harness, "Own broker fee", "");
+        assert!(crate::ui::on_row(
+            &harness,
+            "Broker fee",
+            &["3.00%", "from skills"]
+        ));
         assert_eq!(
             folders.store().fee_settings().unwrap().broker_override,
             None
@@ -419,39 +366,85 @@ mod tests {
         let folders = Folders::new();
         let mut harness = start(&folders);
         open_section(&mut harness, "Fees and skills");
-        replace_text(&mut harness, "Caldari State standing", "10.5");
+        replace_text(&mut harness, "Caldari State", "10.5");
         assert!(shown(
             &harness,
-            "Caldari State standing: standing must be between -10.00 and 10.00"
+            "Caldari State: standing must be between -10.00 and 10.00"
         ));
         assert_eq!(
             folders.store().fee_settings().unwrap().faction_standing,
             standing(0)
         );
-        replace_text(&mut harness, "Caldari State standing", "11");
+        replace_text(&mut harness, "Caldari State", "11");
         assert!(shown(
             &harness,
-            "Caldari State standing: standing must be between -10.00 and 10.00"
+            "Caldari State: standing must be between -10.00 and 10.00"
         ));
         assert_eq!(
             folders.store().fee_settings().unwrap().faction_standing,
             standing(0)
         );
-        replace_text(&mut harness, "Caldari State standing", "10");
+        replace_text(&mut harness, "Caldari State", "10");
         assert_eq!(
             folders.store().fee_settings().unwrap().faction_standing,
             standing(1000)
         );
     }
 
+    /// The rect of the button whose accessible name is `name`, or starts with `name` and a space.
+    fn button_rect(harness: &Harness<'_, App>, name: &str) -> egui::Rect {
+        harness
+            .query_all_by(|node| {
+                node.role() == Role::Button
+                    && node.label().is_some_and(|label| {
+                        label == name || label.starts_with(&format!("{name} "))
+                    })
+            })
+            .next()
+            .unwrap_or_else(|| panic!("no button named {name}"))
+            .rect()
+    }
+
+    fn press_at(harness: &mut Harness<'_, App>, at: egui::Pos2) {
+        harness.hover_at(at);
+        harness.run_steps(1);
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            harness.run_steps(1);
+        }
+        harness.run_steps(3);
+    }
+
+    /// Opens the System search dropdown, searches for `query` and picks the result named `name`.
+    fn choose_system(harness: &mut Harness<'_, App>, query: &str, name: &str) {
+        let at = button_rect(harness, "System").center();
+        press_at(harness, at);
+        type_into(harness, "Search System", query);
+        let at = harness
+            .query_all_by_label(name)
+            .last()
+            .unwrap_or_else(|| panic!("no search result named {name}"))
+            .rect()
+            .center();
+        press_at(harness, at);
+    }
+
+    fn choose_structure(harness: &mut Harness<'_, App>, structure: &str) {
+        crate::ui::pick(harness, "Structure", structure);
+    }
+
     /// Saves `Raitaru Jita`: a Raitaru, High, in Jita, with a tax of 1.
     fn save_raitaru_jita(harness: &mut Harness<'_, App>) {
-        click_nth(harness, "New", 0);
+        click_nth(harness, "+ Facility", 0);
         type_into(harness, "Name", "Raitaru Jita");
-        click_combo(harness, "NPC station", 0);
-        click_nth(harness, "Raitaru", 0);
-        type_into(harness, "System", "jita");
-        replace_text(harness, "Tax %", "1");
+        choose_structure(harness, "Raitaru");
+        choose_system(harness, "jita", "Jita");
+        replace_text(harness, "Tax", "1");
         click_nth(harness, "Save", 0);
     }
 
@@ -485,10 +478,19 @@ mod tests {
         let folders = Folders::new();
         let mut harness = start(&folders);
         open_section(&mut harness, "Facilities");
-        click_nth(&mut harness, "New", 0);
+        click_nth(&mut harness, "+ Facility", 0);
         type_into(&mut harness, "Name", "NPC hisec");
-        assert_eq!(field_text(&harness, "Tax %"), "0.25");
-        assert_eq!(field_text(&harness, "System"), "");
+        assert_eq!(field_text(&harness, "Tax"), "0.25");
+        assert!(
+            harness
+                .query_all_by(|node| {
+                    node.role() == Role::Button && node.label().as_deref() == Some("System")
+                })
+                .next()
+                .is_some(),
+            "the System field is blank until a system is picked"
+        );
+        assert!(!shown(&harness, "System Jita"));
         click_nth(&mut harness, "Save", 0);
 
         let stored = folders.store().facilities().unwrap();
@@ -498,10 +500,14 @@ mod tests {
         assert_eq!(costs.system, None);
         assert_eq!(costs.tax, Some(Rate::from_ppm(2_500)));
         assert!(
-            row_has(&harness, "NPC hisec", &["0.25%", "—"]),
+            row_has(&harness, "NPC hisec", &["0.25%", "–"]),
             "the row shows the tax and a dash for the system"
         );
-        assert_eq!(count_on_row(&harness, "NPC hisec", "—"), 1);
+        assert_eq!(
+            count_on_row(&harness, "NPC hisec", "–"),
+            2,
+            "System and Rigs are missing values"
+        );
     }
 
     #[test]
@@ -511,11 +517,10 @@ mod tests {
         open_section(&mut harness, "Facilities");
         save_raitaru_jita(&mut harness);
         click(&mut harness, "Raitaru Jita");
-        click(&mut harness, "Edit");
-        assert_eq!(field_text(&harness, "System"), "Jita");
-        assert_eq!(field_text(&harness, "Tax %"), "1");
+        assert!(button_rect(&harness, "System Jita").width() > 0.0);
+        assert_eq!(field_text(&harness, "Tax"), "1.00");
 
-        replace_text(&mut harness, "Tax %", "");
+        replace_text(&mut harness, "Tax", "");
         click_nth(&mut harness, "Save", 0);
         let stored = folders.store().facilities().unwrap();
         assert_eq!(stored.len(), 1);
@@ -523,10 +528,14 @@ mod tests {
         assert_eq!(costs.system, Some(30_000_142));
         assert_eq!(costs.tax, None);
         assert!(
-            row_has(&harness, "Raitaru Jita", &["Jita", "—"]),
+            row_has(&harness, "Raitaru Jita", &["Jita", "–"]),
             "the row shows the system and a dash for the tax"
         );
-        assert_eq!(count_on_row(&harness, "Raitaru Jita", "—"), 1);
+        assert_eq!(
+            count_on_row(&harness, "Raitaru Jita", "–"),
+            2,
+            "Tax and Rigs are missing values"
+        );
     }
 
     #[test]
@@ -534,20 +543,17 @@ mod tests {
         let folders = Folders::new();
         let mut harness = start(&folders);
         open_section(&mut harness, "Facilities");
-        click_nth(&mut harness, "New", 0);
+        click_nth(&mut harness, "+ Facility", 0);
         type_into(&mut harness, "Name", "Azbel test");
-        click_combo(&mut harness, "NPC station", 0);
-        click_nth(&mut harness, "Azbel", 0);
-        assert_eq!(field_text(&harness, "Tax %"), "");
+        choose_structure(&mut harness, "Azbel");
+        assert_eq!(field_text(&harness, "Tax"), "");
 
-        click_combo(&mut harness, "Azbel", 0);
-        click_nth(&mut harness, "NPC station", 0);
-        assert_eq!(field_text(&harness, "Tax %"), "0.25");
+        choose_structure(&mut harness, "NPC station");
+        assert_eq!(field_text(&harness, "Tax"), "0.25");
 
-        replace_text(&mut harness, "Tax %", "0.5");
-        click_combo(&mut harness, "NPC station", 0);
-        click_nth(&mut harness, "Azbel", 0);
-        assert_eq!(field_text(&harness, "Tax %"), "0.5");
+        replace_text(&mut harness, "Tax", "0.5");
+        choose_structure(&mut harness, "Azbel");
+        assert_eq!(field_text(&harness, "Tax"), "0.5");
     }
 
     #[test]
@@ -555,12 +561,12 @@ mod tests {
         let folders = Folders::new();
         let mut harness = start(&folders);
         open_section(&mut harness, "Facilities");
-        click_nth(&mut harness, "New", 0);
+        click_nth(&mut harness, "+ Facility", 0);
         type_into(&mut harness, "Name", "Too taxed");
-        replace_text(&mut harness, "Tax %", "101");
+        replace_text(&mut harness, "Tax", "101");
         assert!(shown(
             &harness,
-            "Tax %: The number is outside the supported range."
+            "Tax: The number is outside the supported range."
         ));
         assert!(disabled(&harness, "Save"));
     }
@@ -571,14 +577,15 @@ mod tests {
         let mut harness = start(&folders);
         for entry in [
             "Price history",
-            "Price rule",
-            "Value prices",
+            "Price rules",
             "Fees and skills",
             "Freight services",
             "Facilities",
             "Structures",
             "Invention skills",
-            "Display and updates",
+            "Display",
+            "Markets",
+            "About",
         ] {
             assert!(shown(&harness, entry), "the {entry} entry shows");
         }
@@ -587,22 +594,21 @@ mod tests {
             shown(&harness, "Fees and skills"),
             "the Fees and skills section shows"
         );
-        assert!(shown(&harness, "Sales tax: 7.50%"));
+        assert!(crate::ui::on_row(&harness, "Sales tax", &["7.50%"]));
     }
 
     #[test]
     fn the_fees_picture_is_taken_for_the_owner() {
         let folders = Folders::new();
-        let mut harness = start_at(&folders, vec2(1280.0, 800.0));
+        let mut harness = start_at(&folders, vec2(1280.0, 720.0));
         crate::ui::hide_database_size(&harness);
         open_section(&mut harness, "Fees and skills");
-        click_combo(&mut harness, "0", 0);
-        click_nth(&mut harness, "4", 0);
-        click_combo(&mut harness, "0", 0);
-        click_nth(&mut harness, "5", 0);
-        replace_text(&mut harness, "Caldari State standing", "5.23");
-        replace_text(&mut harness, "Caldari Navy standing", "-1.25");
+        crate::ui::click_on_row(&mut harness, "Accounting", "4");
+        crate::ui::click_on_row(&mut harness, "Broker Relations", "5");
+        replace_text(&mut harness, "Caldari State", "5.23");
+        replace_text(&mut harness, "Caldari Navy", "-1.25");
         harness.run_steps(2);
-        crate::ui::picture(&mut harness, "setup-costs-fees");
+        harness.key_press(Key::Escape);
+        crate::ui::snapshot(&mut harness, "settings-fees");
     }
 }

@@ -1,12 +1,9 @@
-//! The text fields of the Setup forms. Each one is parsed on every change, and its error shows under
-//! it; a form's Save stays disabled while any of its fields has one.
+//! The number fields of the Settings forms: what a typed text means, or what is wrong with it. A
+//! form's Save stays off while any of its fields has an error.
 
-use egui::{Response, TextEdit, Ui};
 use mop_core::decimal::ParseNumberError;
 use mop_core::money::{Money, Rate};
 use mop_core::volume::Volume;
-
-use crate::theme::Style;
 
 /// The most jumps a service may be given by hand.
 const MAX_JUMPS: u32 = 1_000;
@@ -31,32 +28,6 @@ fn thousands(number: u32) -> String {
         grouped.push(digit);
     }
     grouped
-}
-
-/// Draws a labelled text field, and its error in the negative colour under it when there is one.
-pub(super) fn text_field(
-    ui: &mut Ui,
-    style: &Style,
-    label: &str,
-    text: &mut String,
-    hint: &str,
-    error: Option<&str>,
-) -> Response {
-    let response = ui
-        .horizontal(|ui| {
-            let caption = ui.label(label);
-            ui.add(
-                TextEdit::singleline(text)
-                    .hint_text(hint)
-                    .desired_width(220.0),
-            )
-            .labelled_by(caption.id)
-        })
-        .inner;
-    if let Some(error) = error {
-        ui.colored_label(style.neg, error);
-    }
-    response
 }
 
 /// An optional amount of ISK: empty is `None`.

@@ -30,9 +30,10 @@ use crate::kit::notes;
 use crate::kit::numbers;
 use crate::markets::books::{buy_broker, sell_broker};
 use crate::markets::{freight, short_station};
-use crate::orders::books::{self, Books, Request, Wanted};
+use crate::orders::books::{self, Loaded, Request, Wanted};
 use crate::orders::compare::{self, Compared, Order as CmpOrder, Standing};
 use crate::orders::fee_bill::{self, FeeBill};
+use crate::orders::kept;
 use crate::orders::rows::utc_text;
 use crate::orders::view::{self, Filter, Line};
 use crate::rail::Page;
@@ -233,8 +234,8 @@ pub struct OrdersPage {
     fees: FeeSettings,
     hub_revision: Option<u64>,
     hubs_seq: u64,
-    books: Option<Books>,
-    books_rx: Option<Receiver<Result<Books, String>>>,
+    books: Option<Loaded>,
+    books_rx: Option<Receiver<Result<Loaded, String>>>,
     books_key: Option<BooksKey>,
     books_job_key: Option<BooksKey>,
     books_generation: u64,
@@ -635,18 +636,18 @@ fn refresh_books(
         return;
     }
     if desired.keys.is_empty() {
-        page.books = Some(BTreeMap::new());
+        page.books = Some(Loaded::default());
         page.books_key = Some(desired);
         bump(&mut page.books_seq);
         return;
     }
     let keys = desired.keys.clone();
-    let books_db = cx.data_dir.join(books::FILE);
+    let books_file = cx.data_dir.join(kept::FILE);
     let user_db = cx.data_dir.join(crate::USER_DB);
     let (tx, rx) = mpsc::channel();
     let repaint = ctx.clone();
     let job = Box::new(move || {
-        let result = books::load(&user_db, &books_db, now, &keys);
+        let result = books::load(&user_db, &books_file, now, &keys);
         drop(tx.send(result));
         repaint.request_repaint();
     });
@@ -760,7 +761,11 @@ fn start_books_update(page: &mut OrdersPage, cx: &mut Shared, ctx: &Context, now
         wanted,
         characters,
         now,
-        books_db: cx.data_dir.join(books::FILE),
+        own: placed_orders(cx)
+            .iter()
+            .filter_map(|(_, _, order)| u64::try_from(order.order_id).ok())
+            .collect(),
+        books_file: cx.data_dir.join(kept::FILE),
         data_dir: cx.data_dir.clone(),
     };
     let (tx, rx) = mpsc::channel();
@@ -1005,6 +1010,11 @@ fn build_lines(page: &mut OrdersPage, cx: &mut Shared, now: i64) -> Vec<Line> {
         .map(|(_, _, order)| order.order_id)
         .chain(placed_before(page.history.as_ref()))
         .filter_map(|id| u64::try_from(id).ok())
+        .chain(
+            books
+                .into_iter()
+                .flat_map(|loaded| loaded.own.iter().copied()),
+        )
         .collect();
     let mut lines = Vec::new();
     for (character_id, character, order) in placed {
@@ -1031,7 +1041,7 @@ fn build_lines(page: &mut OrdersPage, cx: &mut Shared, now: i64) -> Vec<Line> {
             expires: order.expires,
         };
         let book = books
-            .and_then(|books| books.get(&(order.region_id, order.type_id)))
+            .and_then(|loaded| loaded.books.get(&(order.region_id, order.type_id)))
             .and_then(|held| compare::book_for(held, order.location_id));
         let reach = compare::reach_of(sell, order.location_id, hubs);
         let jumps = |from: u32, to: u32| facts.jumps(star, from, to);

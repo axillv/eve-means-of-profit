@@ -131,6 +131,76 @@ pub(crate) fn click<S>(harness: &mut Harness<'_, S>, label: &str) {
     harness.run_steps(3);
 }
 
+/// Opens the dropdown field labelled `label`, whose accessible name is the label and the shown
+/// option together, and picks `option` from its list.
+pub(crate) fn pick<S>(harness: &mut Harness<'_, S>, label: &str, option: &str) {
+    let start = format!("{label} ");
+    let field = |harness: &Harness<'_, S>| {
+        harness
+            .query_all_by(|node| {
+                node.role() == egui::accesskit::Role::Button
+                    && node
+                        .label()
+                        .is_some_and(|name| name == label || name.starts_with(&start))
+            })
+            .next()
+            .map(|node| node.rect())
+    };
+    // Inside the window is not enough: a scrolled section can hide the field behind its own edge.
+    harness
+        .query_all_by(|node| {
+            node.role() == egui::accesskit::Role::Button
+                && node
+                    .label()
+                    .is_some_and(|name| name == label || name.starts_with(&start))
+        })
+        .next()
+        .unwrap_or_else(|| panic!("no dropdown labelled {label:?}"))
+        .scroll_to_me();
+    harness.run_steps(3);
+    let at = field(harness)
+        .unwrap_or_else(|| panic!("no dropdown labelled {label:?}"))
+        .center();
+    press(harness, at);
+    // The list is drawn above the page, so its options come last in the tree.
+    let at = harness
+        .query_all_by_label(option)
+        .last()
+        .unwrap_or_else(|| panic!("{label:?} does not offer {option:?}"))
+        .rect()
+        .center();
+    press(harness, at);
+}
+
+/// Clicks the first node labelled `label` on the row of `anchor`, such as level `4` of a skill.
+pub(crate) fn click_on_row<S>(harness: &mut Harness<'_, S>, anchor: &str, label: &str) {
+    first(harness, anchor).scroll_to_me();
+    harness.run_steps(3);
+    let row = first(harness, anchor).rect().center().y;
+    let at = harness
+        .query_all_by_label(label)
+        .map(|node| node.rect().center())
+        .find(|at| (at.y - row).abs() <= 3.0)
+        .unwrap_or_else(|| panic!("no {label:?} on the row of {anchor:?}"));
+    press(harness, at);
+}
+
+/// A click with the pointer at `at`, with the frames a popup needs to open or close.
+fn press<S>(harness: &mut Harness<'_, S>, at: egui::Pos2) {
+    harness.hover_at(at);
+    harness.run_steps(1);
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(1);
+    }
+    harness.run_steps(3);
+}
+
 /// Every label in the tree, in tree order, repeats included.
 fn labels<S>(harness: &Harness<'_, S>) -> Vec<String> {
     let root = harness.root();

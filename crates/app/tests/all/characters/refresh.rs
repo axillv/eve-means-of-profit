@@ -75,15 +75,19 @@ fn the_status_line_and_the_page_each_refresh_all() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
-    assert_eq!(refresh_buttons(&harness).len(), 2);
+    assert!(
+        shown(&harness, "Refresh all"),
+        "the status line has its button"
+    );
+    assert_eq!(count(&harness, "Update"), 1, "the page header has its own");
 
     // The status line's button refreshes the characters and the prices, explicitly.
-    press(&mut harness, "Refresh all", 1);
+    press(&mut harness, "Refresh all", 0);
     assert_eq!(eve.log(|log| log.refreshed.clone()), vec![ALT, MAIN]);
     assert_eq!(settled_price_requests(&mut harness, 1), vec![true]);
 
     // The page's own button stays character-only.
-    press(&mut harness, "Refresh all", 0);
+    press_update(&mut harness);
     assert_eq!(
         eve.log(|log| log.refreshed.clone()),
         vec![ALT, MAIN, ALT, MAIN]
@@ -110,7 +114,7 @@ fn refresh_all_without_characters_still_asks_for_prices() {
     assert!(eve.log(|log| log.refreshed.is_empty()));
     drop(price_requests(&mut harness));
 
-    press(&mut harness, "Refresh all", 1);
+    press(&mut harness, "Refresh all", 0);
     assert!(eve.log(|log| log.refreshed.is_empty()));
     assert_eq!(settled_price_requests(&mut harness, 1), vec![true]);
 }
@@ -122,27 +126,19 @@ fn a_press_while_a_character_refresh_runs_starts_no_second_job() {
     let mut harness = open(&env, &eve);
     eve.hold.store(true, Ordering::Relaxed);
 
-    refresh_buttons(&harness)
-        .into_iter()
-        .nth(1)
-        .expect("the status line's button")
-        .click();
+    harness.get_by_label("Refresh all").click();
     until(&mut harness, "the first character", |_| {
         eve.log(|log| log.refreshed.len()) == 1
     });
 
-    refresh_buttons(&harness)
-        .into_iter()
-        .nth(1)
-        .expect("the status line's button")
-        .click();
+    harness.get_by_label("Refresh all").click();
     for _ in 0..10 {
         harness.step();
     }
     assert_eq!(eve.log(|log| log.refreshed.len()), 1);
 
     eve.hold.store(false, Ordering::Relaxed);
-    until(&mut harness, "the refresh", |h| !disabled(h, "Refresh all"));
+    until(&mut harness, "the refresh", |h| !disabled(h, "Update"));
     assert_eq!(eve.log(|log| log.refreshed.clone()), vec![ALT, MAIN]);
 }
 
@@ -155,7 +151,7 @@ fn refresh_fetches_one_character_names_its_structures_and_saves() {
         let session = &harness.state_mut().shared_mut().session;
         (session.revision(MAIN), session.revision(ALT))
     };
-    press(&mut harness, "Refresh", 1);
+    press_row(&mut harness, "Main", "Update");
     assert_eq!(eve.log(|log| log.refreshed.clone()), vec![MAIN]);
     assert_eq!(
         eve.log(|log| log.named.clone()),
@@ -182,8 +178,7 @@ fn refresh_all_with_nothing_due_replaces_nothing_and_says_when() {
     let eve = FakeEve::new(&env, all_not_yet);
     let mut harness = open(&env, &eve);
     clear_notices(&mut harness);
-    // The page's own button is the first one: the status line draws one below the page.
-    press(&mut harness, "Refresh all", 0);
+    press_update(&mut harness);
     assert_eq!(eve.log(|log| log.refreshed.clone()), vec![ALT, MAIN]);
     assert!(price_requests(&mut harness).is_empty());
     let session = &harness.state_mut().shared_mut().session;
@@ -202,7 +197,7 @@ fn a_failed_kind_is_named_and_the_others_are_kept() {
     let mut harness = open(&env, &eve);
     clear_notices(&mut harness);
     let before = harness.state_mut().shared_mut().session.revision(MAIN);
-    press(&mut harness, "Refresh", 1);
+    press_row(&mut harness, "Main", "Update");
     assert_eq!(
         notices(&mut harness),
         vec![format!(
@@ -225,7 +220,7 @@ fn an_error_limit_gives_one_notice_for_the_character() {
     let eve = FakeEve::new(&env, limited);
     let mut harness = open(&env, &eve);
     clear_notices(&mut harness);
-    press(&mut harness, "Refresh", 1);
+    press_row(&mut harness, "Main", "Update");
     assert_eq!(
         notices(&mut harness),
         vec!["Could not refresh Main: EVE asks to wait 42 s.".to_owned()]
@@ -238,14 +233,12 @@ fn an_expired_login_found_on_refresh_is_marked() {
     let eve = FakeEve::new(&env, expired);
     let mut harness = open(&env, &eve);
     clear_notices(&mut harness);
-    press(&mut harness, "Refresh", 1);
+    press_row(&mut harness, "Main", "Update");
     assert_eq!(
         notices(&mut harness),
         vec!["Could not refresh Main: login expired, log in again.".to_owned()]
     );
-    until(&mut harness, "Main's login", |h| {
-        count(h, "Log in again") == 2
-    });
+    until(&mut harness, "Main's login", |h| count(h, "Expired") == 2);
 }
 
 #[test]
@@ -257,7 +250,7 @@ fn an_expired_login_stays_expired_when_nothing_was_due() {
     let eve = FakeEve::new(&env, not_yet);
     let mut harness = open(&env, &eve);
     assert_eq!(login_of(&mut harness, ALT), Some(Login::Expired));
-    press(&mut harness, "Refresh all", 0);
+    press_update(&mut harness);
     assert_eq!(login_of(&mut harness, ALT), Some(Login::Expired));
 }
 
@@ -269,7 +262,7 @@ fn an_expired_login_clears_after_a_good_refresh_without_a_restart() {
     assert_eq!(login_of(&mut harness, ALT), Some(Login::Expired));
     clear_notices(&mut harness);
     eve.renew_login_on_refresh.store(true, Ordering::Relaxed);
-    press(&mut harness, "Refresh all", 0);
+    press_update(&mut harness);
     assert_eq!(login_of(&mut harness, ALT), Some(Login::Ok));
 }
 
@@ -280,7 +273,7 @@ fn a_still_expired_login_stays_expired_after_a_refresh() {
     let mut harness = open(&env, &eve);
     assert_eq!(login_of(&mut harness, ALT), Some(Login::Expired));
     clear_notices(&mut harness);
-    press(&mut harness, "Refresh all", 0);
+    press_update(&mut harness);
     assert_eq!(login_of(&mut harness, ALT), Some(Login::Expired));
 }
 
@@ -292,11 +285,69 @@ fn failing_to_name_structures_keeps_the_refresh() {
     let mut harness = open(&env, &eve);
     clear_notices(&mut harness);
     let before = harness.state_mut().shared_mut().session.revision(MAIN);
-    press(&mut harness, "Refresh", 1);
+    press_row(&mut harness, "Main", "Update");
     assert_eq!(
         notices(&mut harness),
         vec!["Could not get 1 structure names from EVE. The last names are kept.".to_owned()]
     );
     let session = &harness.state_mut().shared_mut().session;
     assert_eq!(session.revision(MAIN), before + 1);
+}
+
+/// Main logged in again without Wallet: the kind is refused inside the app, nothing else is due.
+fn wallet_not_permitted(_data: &mut CharacterData) -> Results {
+    let later = NOW + 900;
+    vec![
+        (Kind::Assets, Ok(Refreshed::NotYet { until: later })),
+        (Kind::Orders, Ok(Refreshed::NotYet { until: later })),
+        (Kind::Jobs, Ok(Refreshed::NotYet { until: later })),
+        (
+            Kind::Wallet,
+            Err(EsiError::NoPermission {
+                permission: "Wallet",
+            }),
+        ),
+    ]
+}
+
+#[test]
+fn a_wallet_no_longer_permitted_is_forgotten_and_net_worth_records_it_as_unknown() {
+    let env = env();
+    let mut eve = FakeEve::new(&env, wallet_not_permitted);
+    eve.characters = vec![character(MAIN, "Main", Login::Ok)];
+    let mut data = main_data();
+    // 1.2B ISK, read 40 days ago: the only old kind Main holds.
+    let old = NOW - 40 * 86_400;
+    data.wallet = Some(held(
+        Money::from_ten_thousandths(12_000_000_000_000),
+        old,
+        None,
+    ));
+    saved::save_character(&esi_dir(&env), &data).expect("the saved data");
+    let mut harness = open_app(&env, &eve, true);
+    drop(settle_start(&mut harness));
+    frames(&mut harness);
+
+    let shared = harness.state_mut().shared_mut();
+    let kept = shared.session.character_data(MAIN).expect("Main's data");
+    assert!(kept.wallet.is_none(), "the old amount is gone");
+    assert!(kept.assets.is_some() && kept.orders.is_some());
+    assert_eq!(
+        shared.session.oldest_fetch(),
+        Some(NOW - 4_000),
+        "the age no longer counts the wallet"
+    );
+    let records = shared.store.records(0, NOW + 1).expect("the records");
+    let last = records.last().expect("a net worth point");
+    let mop_core::net_worth::Snapshot::Seen(holdings) = &last.snapshot else {
+        panic!("a point with holdings");
+    };
+    assert_eq!(last.at, NOW);
+    assert_eq!(holdings.wallet, None, "unknown, not 1.2B and not 0");
+    assert_eq!(holdings.sell_orders, Some(Money::ZERO));
+
+    let file = saved::load_character(&esi_dir(&env), MAIN)
+        .expect("the file reads")
+        .expect("Main has a file");
+    assert!(file.wallet.is_none(), "a restart does not bring it back");
 }

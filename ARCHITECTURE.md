@@ -53,7 +53,7 @@ In the system's data folder for `eve-means-of-profit` (on Linux `~/.local/share/
 |---|---|
 | `user.sqlite` | The `store` database: your data. |
 | `sde.sqlite` | The imported static data. It can always be downloaded again. |
-| `order-books.sqlite` | The markets of your open orders, as the Orders page last read them. It can always be read again. |
+| `order-books.json` | The markets of your open orders, as the Orders page last read them. It can always be read again. |
 | `esi/` | Login data for your characters. |
 | `images/` | Item icons and character portraits from `images.evetech.net`. |
 | `layouts.txt` | Your saved page layouts. |
