@@ -489,7 +489,12 @@ fn the_download_waits_while_the_question_is_open() {
         "no request behind the question"
     );
     click(&mut harness, "Cancel");
-    settle_steps(&mut harness, &clock, 5);
+    for _ in 0..40 {
+        settle_steps(&mut harness, &clock, 5);
+        if requests.calls().len() > asked {
+            break;
+        }
+    }
     assert!(requests.calls().len() > asked, "the run goes on");
     assert_eq!(stored_days(&folders, 10_000_043), 90);
 }

@@ -376,6 +376,8 @@ fn open_contracts(env: &Env, size: egui::Vec2) -> Harness<'static, App> {
     until(&mut harness, "the names and prices", |h| {
         shown(h, "443.1M") && (size.x < 1_000.0 || shown(h, "Dace Tolmar"))
     });
+    // The names arrive on their own, and a small window has no column to wait for.
+    crate::ui::wait_for_app(&mut harness);
     harness.run_steps(2);
     harness
 }
