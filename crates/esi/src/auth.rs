@@ -183,8 +183,10 @@ impl Auth {
             now,
         )?;
         let claims = self.verify(tokens.access.as_str(), now)?;
+        self.ask_again();
         // A refused save must not stop the login: the key is kept to retry and to renew with.
         self.save_key(claims.character_id, tokens.refresh, now);
+        self.stop_asking();
         let character = match self.characters.upsert(Character {
             id: claims.character_id,
             name: claims.name,
@@ -232,6 +234,17 @@ impl Auth {
         self.renew(character_id, now)
     }
 
+    /// The player pressed something that needs the logins, so a keychain they refused before may
+    /// ask them once more, until [`Auth::stop_asking`].
+    pub fn ask_again(&self) {
+        self.secrets.store.ask_again();
+    }
+
+    /// What the player pressed is done: nothing later brings the question up.
+    pub fn stop_asking(&self) {
+        self.secrets.store.stop_asking();
+    }
+
     /// Why the character's key is not saved, or `None` when it is saved.
     pub fn unsaved_reason(&self, character_id: u64) -> Option<&str> {
         self.unsaved
@@ -268,6 +281,8 @@ impl Auth {
     pub fn close(&mut self) -> Vec<UnsavedLogin> {
         self.closing.store(true, Ordering::SeqCst);
         self.closed = true;
+        // The player is leaving: a refresh they pressed no longer needs an answer.
+        self.stop_asking();
         let store = &self.secrets.store;
         self.unsaved
             .retain(|character_id, unsaved| store.set(*character_id, &unsaved.token).is_err());
@@ -279,6 +294,10 @@ impl Auth {
 
     /// Saves the key, or keeps it as unsaved with the reason.
     fn save_key(&mut self, character_id: u64, token: RefreshToken, now: i64) {
+        if self.closing.load(Ordering::SeqCst) {
+            // The player is leaving: what they pressed no longer needs an answer.
+            self.stop_asking();
+        }
         match self.secrets.store.set(character_id, &token) {
             Ok(()) => {
                 self.unsaved.remove(&character_id);
