@@ -2,8 +2,8 @@
 
 <p align="center">
   <a href="https://github.com/axillv/eve-means-of-profit/actions/workflows/checks.yml"><img src="https://github.com/axillv/eve-means-of-profit/actions/workflows/checks.yml/badge.svg?branch=main" alt="Checks"></a>
-  <a href="https://github.com/axillv/eve-means-of-profit/releases/latest"><img src="https://img.shields.io/github/v/release/axillv/eve-means-of-profit?label=release" alt="Latest release"></a>
-  <a href="https://github.com/axillv/eve-means-of-profit/releases"><img src="https://img.shields.io/github/downloads/axillv/eve-means-of-profit/total?label=downloads" alt="Downloads"></a>
+  <a href="https://github.com/axillv/eve-means-of-profit/releases/latest"><img src="https://badgen.net/github/release/axillv/eve-means-of-profit" alt="Latest release"></a>
+  <a href="https://github.com/axillv/eve-means-of-profit/releases"><img src="https://badgen.net/github/assets-dl/axillv/eve-means-of-profit" alt="Downloads"></a>
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey" alt="Platforms: Windows, Linux, macOS">
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-GPL--3.0--or--later-blue" alt="Licence: GPL-3.0-or-later"></a>
   <a href="https://discord.gg/YTbCbuYGR5"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Join the Discord"></a>
