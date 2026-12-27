@@ -20,10 +20,47 @@ const DAYS_PER_WEEK: u64 = 7;
 /// Tenths of a day in one whole day.
 const TENTHS_PER_DAY: u64 = 10;
 
-/// Which weekly sales decide how many days of stock an item has.
+/// Units sold over a number of days, kept apart so a rate is never rounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sold {
+    pub units: u64,
+    /// The days the units were sold in; never zero.
+    pub days: u64,
+}
+
+impl Sold {
+    /// Units sold over one week.
+    pub const fn week(units: u64) -> Self {
+        Sold {
+            units,
+            days: DAYS_PER_WEEK,
+        }
+    }
+
+    /// Units sold a day in tenths, rounded half up.
+    pub fn tenths_a_day(self) -> Option<i128> {
+        div_round(
+            i128::from(self.units).checked_mul(i128::from(TENTHS_PER_DAY))?,
+            i128::from(self.days),
+        )
+    }
+
+    /// Whether `listed` units last shorter, equally long or longer than `other_listed` at
+    /// `other`'s rate, without rounding. `None` when the numbers are out of range.
+    pub fn compare_lasting(self, listed: u64, other: Sold, other_listed: u64) -> Option<Ordering> {
+        let lasting = |listed: u64, sold: Sold, by: u64| {
+            u128::from(listed)
+                .checked_mul(u128::from(sold.days))?
+                .checked_mul(u128::from(by))
+        };
+        Some(lasting(listed, self, other.units)?.cmp(&lasting(other_listed, other, self.units)?))
+    }
+}
+
+/// Which sales decide how many days of stock an item has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SalesRate {
-    /// Units sold in the region over the week.
+    /// Units sold in the region over the period shown.
     #[default]
     Region,
     /// Units the player sold over the week.
@@ -57,8 +94,8 @@ pub struct RestockItem {
     /// The source station's sell orders when bought from sell orders, cheapest first; `None`
     /// when bought with a buy order and worked out at `unit_cost` as before.
     pub sell_orders: Option<Vec<Order>>,
-    /// Units sold in the region over the week.
-    pub region_sold_a_week: Option<u64>,
+    /// Units sold in the region over the period shown.
+    pub region_sold: Option<Sold>,
     /// Units the player sold over the week.
     pub your_sold_a_week: Option<u64>,
     pub unit_cost: Money,
@@ -132,11 +169,20 @@ impl std::error::Error for RestockError {}
 
 /// Precomputed values for one item before allocation.
 struct Prepared {
-    week_units: Option<u64>,
+    sold: Option<Sold>,
     days_left: DaysLeft,
     base: u64,
     cap: Option<CapReason>,
     sell: Option<SellPrepared>,
+}
+
+impl Prepared {
+    fn days_left_tenths(&self) -> Option<u64> {
+        match self.days_left {
+            DaysLeft::Days(tenths) => Some(tenths),
+            DaysLeft::SoldOut | DaysLeft::NoSalesYet => None,
+        }
+    }
 }
 
 /// A sell-order source's sorted orders and the limits they give.
@@ -234,28 +280,28 @@ fn max_units_within(orders: &[Order], budget: Money) -> Result<u64, RestockError
     Ok(units)
 }
 
-/// The chosen source's weekly units sold, only when it has a positive number.
-fn chosen_week_units(item: &RestockItem, rate: SalesRate) -> Option<u64> {
+/// The chosen source's units sold, only when it has a positive number.
+pub fn chosen_sold(item: &RestockItem, rate: SalesRate) -> Option<Sold> {
     let raw = match rate {
-        SalesRate::Region => item.region_sold_a_week,
-        SalesRate::Yours => item.your_sold_a_week,
+        SalesRate::Region => item.region_sold,
+        SalesRate::Yours => item.your_sold_a_week.map(Sold::week),
     };
-    raw.filter(|units| *units > 0)
+    raw.filter(|sold| sold.units > 0)
 }
 
 /// Days the listed units last, in tenths of a day rounded half up.
-fn days_left(listed: u64, week_units: Option<u64>) -> Result<DaysLeft, RestockError> {
+fn days_left(listed: u64, sold: Option<Sold>) -> Result<DaysLeft, RestockError> {
     if listed == 0 {
         return Ok(DaysLeft::SoldOut);
     }
-    let Some(week_units) = week_units else {
+    let Some(sold) = sold else {
         return Ok(DaysLeft::NoSalesYet);
     };
     let numerator = listed
-        .checked_mul(DAYS_PER_WEEK)
+        .checked_mul(sold.days)
         .and_then(|value| value.checked_mul(TENTHS_PER_DAY))
         .ok_or(RestockError::OutOfRange)?;
-    let tenths = div_round(i128::from(numerator), i128::from(week_units))
+    let tenths = div_round(i128::from(numerator), i128::from(sold.units))
         .and_then(|tenths| u64::try_from(tenths).ok())
         .ok_or(RestockError::OutOfRange)?;
     Ok(DaysLeft::Days(tenths))
@@ -296,13 +342,10 @@ fn compare_order(left: &Entry, right: &Entry) -> Ordering {
         if a_category != 1 {
             return Ordering::Equal;
         }
-        match (a.week_units, b.week_units) {
-            (Some(a_week), Some(b_week)) => {
-                // A u64 times a u64 always fits in u128, so this cannot saturate.
-                let a_scaled = u128::from(left.1).saturating_mul(u128::from(b_week));
-                let b_scaled = u128::from(right.1).saturating_mul(u128::from(a_week));
-                a_scaled.cmp(&b_scaled)
-            }
+        match (a.sold, b.sold) {
+            (Some(a_sold), Some(b_sold)) => a_sold
+                .compare_lasting(left.1, b_sold, right.1)
+                .unwrap_or_else(|| a.days_left_tenths().cmp(&b.days_left_tenths())),
             _ => Ordering::Equal,
         }
     })
@@ -310,11 +353,12 @@ fn compare_order(left: &Entry, right: &Entry) -> Ordering {
 
 /// Units to bring so the market holds `stock_days` of sales: the sales of those days, rounded up,
 /// less what is already listed.
-pub fn wanted_units(week_units: u64, stock_days: u64, listed: u64) -> Result<u64, RestockError> {
-    let sales = week_units
+pub fn wanted_units(sold: Sold, stock_days: u64, listed: u64) -> Result<u64, RestockError> {
+    let sales = sold
+        .units
         .checked_mul(stock_days)
         .ok_or(RestockError::OutOfRange)?;
-    let target = ceil_div(sales, DAYS_PER_WEEK)?;
+    let target = ceil_div(sales, sold.days)?;
     if target > listed {
         target.checked_sub(listed).ok_or(RestockError::OutOfRange)
     } else {
@@ -325,10 +369,10 @@ pub fn wanted_units(week_units: u64, stock_days: u64, listed: u64) -> Result<u64
 fn prepare(items: &[RestockItem], settings: &RestockSettings) -> Result<Vec<Entry>, RestockError> {
     let mut entries = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
-        let week_units = chosen_week_units(item, settings.rate);
-        let days = days_left(item.listed, week_units)?;
-        let wanted = match week_units {
-            Some(week_units) => wanted_units(week_units, settings.stock_days, item.listed)?,
+        let sold = chosen_sold(item, settings.rate);
+        let days = days_left(item.listed, sold)?;
+        let wanted = match sold {
+            Some(sold) => wanted_units(sold, settings.stock_days, item.listed)?,
             None => 0,
         };
         let (base, cap, sell) = match &item.sell_orders {
@@ -353,7 +397,7 @@ fn prepare(items: &[RestockItem], settings: &RestockSettings) -> Result<Vec<Entr
                     item.unit_cost.ten_thousandths(),
                 )?;
                 let base = wanted.min(per_item_units);
-                let cap = if week_units.is_some() && wanted == 0 {
+                let cap = if sold.is_some() && wanted == 0 {
                     Some(CapReason::StockDays)
                 } else if per_item_units < wanted {
                     Some(CapReason::PerItem)
@@ -367,7 +411,7 @@ fn prepare(items: &[RestockItem], settings: &RestockSettings) -> Result<Vec<Entr
             index,
             item.listed,
             Prepared {
-                week_units,
+                sold,
                 days_left: days,
                 base,
                 cap,
@@ -413,7 +457,7 @@ fn sell_take(
         .min(cargo_units);
     let cap = if sell.listed_units == 0 {
         Some(CapReason::Listed)
-    } else if prepared.week_units.is_some() && sell.wanted == 0 {
+    } else if prepared.sold.is_some() && sell.wanted == 0 {
         Some(CapReason::StockDays)
     } else if to_buy < sell.wanted {
         // The smallest limit is the one that gave the units bought; ties go in the listed order.
@@ -594,7 +638,7 @@ pub fn restock(items: &[RestockItem], settings: &RestockSettings) -> Result<Rest
 mod tests {
     use super::{
         CapReason, DEFAULT_MAX_PER_ITEM, DEFAULT_STOCK_DAYS, DaysLeft, Restock, RestockError,
-        RestockItem, RestockRow, RestockSettings, SalesRate, restock,
+        RestockItem, RestockRow, RestockSettings, SalesRate, Sold, restock,
     };
     use crate::money::Money;
     use crate::volume::Volume;
@@ -628,7 +672,7 @@ mod tests {
             type_id,
             listed,
             sell_orders: None,
-            region_sold_a_week: region_week,
+            region_sold: region_week.map(Sold::week),
             your_sold_a_week: your_week,
             unit_cost,
             unit_profit,
@@ -1028,7 +1072,7 @@ mod tests {
             type_id,
             listed,
             sell_orders: Some(orders),
-            region_sold_a_week: week,
+            region_sold: week.map(Sold::week),
             your_sold_a_week: None,
             unit_cost,
             unit_profit,
@@ -1250,5 +1294,47 @@ mod tests {
             restock(&profit_overflow, &RestockSettings::default()),
             Err(RestockError::OutOfRange)
         );
+    }
+
+    #[test]
+    fn a_month_of_sales_is_not_rounded_to_a_week() {
+        use super::wanted_units;
+        // 1,564 in 30 days is 52.1 a day: seven days are 364.9, so 365.
+        let month = Sold {
+            units: 1_564,
+            days: 30,
+        };
+        assert_eq!(month.tenths_a_day(), Some(521));
+        assert_eq!(wanted_units(month, 7, 160), Ok(205));
+        // One unit in 30 days still counts as a sale.
+        let slow = Sold { units: 1, days: 30 };
+        assert_eq!(wanted_units(slow, 7, 0), Ok(1));
+        assert_eq!(slow.tenths_a_day(), Some(0));
+        let mut one = item(1, 160, None, None, isk(1), isk(1), m3(1));
+        one.region_sold = Some(month);
+        let settings = RestockSettings {
+            max_per_item: isk(1_000_000),
+            ..RestockSettings::default()
+        };
+        let made = restock(&[one], &settings).expect("a restock");
+        assert_eq!(made.rows[0].days_left, DaysLeft::Days(31));
+        assert_eq!(made.rows[0].to_buy, 205);
+    }
+
+    #[test]
+    fn lasting_is_compared_across_different_periods() {
+        use std::cmp::Ordering;
+        let week = Sold::week(70);
+        let month = Sold {
+            units: 300,
+            days: 30,
+        };
+        assert_eq!(week.compare_lasting(50, month, 50), Some(Ordering::Equal));
+        assert_eq!(week.compare_lasting(50, month, 51), Some(Ordering::Less));
+        let huge = Sold {
+            units: u64::MAX,
+            days: 30,
+        };
+        assert_eq!(huge.compare_lasting(u64::MAX, huge, 1), None);
     }
 }

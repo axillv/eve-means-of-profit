@@ -321,6 +321,12 @@ impl Store {
         read_setting(&self.conn, key)
     }
 
+    /// Every saved key that starts with `prefix`, with its value, in key order.
+    pub fn settings_starting(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        check_key(prefix)?;
+        settings_with_prefix(&self.conn, prefix)
+    }
+
     /// Saves `value` under `key`, replacing an earlier value. An empty value is kept as empty.
     pub fn set_setting(&mut self, key: &str, value: &str) -> Result<()> {
         check_key(key)?;
