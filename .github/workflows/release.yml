@@ -167,3 +167,33 @@ jobs:
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip" \
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip.minisig" \
             --notes "" --repo "$GITHUB_REPOSITORY"
+
+  # Tells the players on Discord. The release is already out, so a failure here changes nothing.
+  announce:
+    needs: [check, publish]
+    if: ${{ !startsWith(needs.check.outputs.version, '0.0.') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions: {}
+    steps:
+      - name: Post the release to Discord
+        shell: bash
+        env:
+          NEWS_WEBHOOK: ${{ secrets.DISCORD_NEWS_WEBHOOK }}
+          VERSION: ${{ needs.check.outputs.version }}
+          PICTURE: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/crates/app/assets/icon-256.png
+        run: |
+          set -euo pipefail
+          if [ -z "$NEWS_WEBHOOK" ]; then
+            echo "::warning::The release is not posted: the secret DISCORD_NEWS_WEBHOOK is not set."
+            exit 0
+          fi
+          link="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/v$VERSION"
+          text="**EVE Means of Profit $VERSION is out.**
+          If you have the app, it offers the update by itself.
+          New here? Get it for Windows, Linux or Mac: $link"
+          jq -n --arg text "$text" --arg picture "$PICTURE" \
+            '{username: "EVE Means of Profit", avatar_url: $picture, content: $text, allowed_mentions: {parse: []}}' |
+            curl --silent --show-error --fail --max-time 30 --retry 3 -o /dev/null \
+              -H "Content-Type: application/json" --data-binary @- "$NEWS_WEBHOOK"
