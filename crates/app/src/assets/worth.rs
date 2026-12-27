@@ -10,15 +10,21 @@ use mop_market::book::PriceRule;
 use mop_sde::query::Sde;
 use mop_store::Store;
 use mop_store::price_history::PointPrices;
-use mop_store::settings::{RuleTarget, RuleValue};
+use mop_store::settings::{PricedBy, RuleTarget, RuleValue, resolve};
 
 use crate::build::prices::Held;
 use crate::net_worth::data::pricer::{History, Pricer, TypeGroups};
+use crate::wallet::data::rule_label;
+
+/// The group and category ids of a type the game data does not hold: no rule names them.
+const UNKNOWN_IDS: u32 = u32::MAX;
 
 /// What one unit of each asked type is worth under the held market file and the price rules.
 pub struct Worth {
     /// The price of each type that could be priced; a type with no price is absent.
     prices: BTreeMap<TypeId, Money>,
+    /// The words for the rule that priced each asked type.
+    notes: BTreeMap<TypeId, String>,
     /// The app-wide `Value items at` price.
     rule: PriceRule,
     /// When the market published the held file, if it has rows.
@@ -43,13 +49,41 @@ impl Worth {
             rows: held.rows.clone(),
         });
         let history = History::new();
-        let pricer = Pricer::new(now, copy.as_ref(), &history, rules, app_wide, groups);
-        let prices = types
-            .iter()
-            .filter_map(|type_id| pricer.price(*type_id).map(|price| (*type_id, price)))
-            .collect();
+        let no_rules = BTreeMap::new();
+        let no_groups = TypeGroups::new();
+        let mut prices = BTreeMap::new();
+        let mut notes = BTreeMap::new();
+        for &type_id in types {
+            let (group_id, category_id) = groups
+                .get(&type_id)
+                .copied()
+                .unwrap_or((UNKNOWN_IDS, UNKNOWN_IDS));
+            let (value, priced_by) = resolve(rules, app_wide, type_id, group_id, category_id);
+            let note = match value {
+                RuleValue::Fixed(_) => "Exception: fixed price".to_owned(),
+                RuleValue::Market(rule) => match priced_by {
+                    PricedBy::AppWide => rule_label(rule).to_owned(),
+                    PricedBy::Item | PricedBy::Group(_) | PricedBy::Category(_) => {
+                        format!("Exception: {}", rule_label(rule))
+                    }
+                },
+            };
+            notes.insert(type_id, note);
+            let price = match value {
+                RuleValue::Fixed(price) => Some(price),
+                RuleValue::Market(rule) => {
+                    let pricer =
+                        Pricer::new(now, copy.as_ref(), &history, &no_rules, rule, &no_groups);
+                    pricer.price(type_id)
+                }
+            };
+            if let Some(price) = price {
+                prices.insert(type_id, price);
+            }
+        }
         Self {
             prices,
+            notes,
             rule: app_wide,
             published_at: copy.as_ref().and_then(|copy| copy.published_at),
         }
@@ -85,6 +119,11 @@ impl Worth {
     /// What one unit of `type_id` is worth; `None` for a type not asked for or one with no price.
     pub fn price(&self, type_id: TypeId) -> Option<Money> {
         self.prices.get(&type_id).copied()
+    }
+
+    /// What priced `type_id`, in the words the value's hover shows; `None` for a type not asked.
+    pub fn price_note(&self, type_id: TypeId) -> Option<&str> {
+        self.notes.get(&type_id).map(String::as_str)
     }
 
     /// The app-wide `Value items at` price.
@@ -188,6 +227,9 @@ mod tests {
         assert_eq!(worth.price(ROBOTICS), Some(isk("480.00")));
         assert_eq!(worth.price(RIFTER), Some(isk("505,000.00")));
         assert_eq!(worth.price(UNPRICED), None);
+        assert_eq!(worth.price_note(ROBOTICS), Some("Forge sell 5%"));
+        assert_eq!(worth.price_note(UNPRICED), Some("Forge sell 5%"));
+        assert_eq!(worth.price_note(999), None);
         assert_eq!(worth.rule(), PriceRule::SellFivePercent);
         assert_eq!(worth.published_at(), Some(PUBLISHED_AT));
     }
@@ -222,6 +264,8 @@ mod tests {
         );
         assert_eq!(worth.price(RIFTER), Some(isk("400,000.00")));
         assert_eq!(worth.price(ROBOTICS), Some(isk("480.00")));
+        assert_eq!(worth.price_note(RIFTER), Some("Exception: fixed price"));
+        assert_eq!(worth.price_note(ROBOTICS), Some("Forge sell 5%"));
     }
 
     #[test]
@@ -241,6 +285,8 @@ mod tests {
         );
         assert_eq!(worth.price(RIFTER), Some(isk("500,000.00")));
         assert_eq!(worth.price(ROBOTICS), Some(isk("480.00")));
+        assert_eq!(worth.price_note(RIFTER), Some("Exception: Forge sell min"));
+        assert_eq!(worth.price_note(ROBOTICS), Some("Forge sell 5%"));
     }
 
     #[test]

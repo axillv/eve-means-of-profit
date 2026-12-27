@@ -1,7 +1,4 @@
-use super::wallet::{
-    AMAMAKE, DACE, ILSE, JITA, KESSA, LYRA, NIM, PELL, TAMO, VARR, W_NOW, WalletEve, add_hub,
-    character_id, count, isk,
-};
+use super::wallet::{AMAMAKE, JITA, character_id, count, isk};
 use super::*;
 
 use crate::ui::on_row;
@@ -362,7 +359,7 @@ fn open_contracts(env: &Env, size: egui::Vec2) -> Harness<'static, App> {
         cache_dir: env.cache.clone(),
         fetch: Box::new(NoNetwork),
         clock: Box::new(|| W_NOW),
-        eve: Box::new(WalletEve::new(None)),
+        eve: Box::new(PagesEve::new(None)),
         market: Box::new(Prices5),
     };
     let mut harness = Harness::builder()

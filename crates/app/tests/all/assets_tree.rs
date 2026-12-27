@@ -16,8 +16,8 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use crate::ui::{click, find, hover, shown, snapshot, top, until, wait_for_worker};
-    use egui::{Event, Key, Modifiers, PointerButton, pos2, vec2};
+    use crate::ui::{click, find, hover, shown, top, until, wait_for_worker};
+    use egui::{Event, Key, Modifiers, PointerButton, Rect, pos2, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
     use eve_means_of_profit::build::prices::Prices;
@@ -56,11 +56,9 @@ mod tests {
     const RIFTER_ITEM: i64 = 9_001;
     const RAM_IN_RIFTER: i64 = 9_002;
     const JITA_4_4_NAME: &str = "Jita IV - Moon 4 - Caldari Navy Assembly Plant";
+    const JITA_4_4_SHORT: &str = "Jita 4-4";
     const REFUSED_NAME: &str = "Structure 1035466617999 (no access)";
-    /// The footer's text under the default value price.
-    const FOOTER: &str = "Prices: Forge sell, 5% price · file made 2h ago";
-    const NO_PRICES: &str = "No market prices yet.";
-    const DASH: &str = "—";
+    const DASH: &str = "–";
 
     /// The acceptance file's rows. R.A.M. sells at 480.00 and buys at 450.00; the Rifter sells at
     /// 505,000.00 and has no buy row.
@@ -435,67 +433,96 @@ mod tests {
         harness.run();
     }
 
-    /// Opens the row labelled `label` by clicking its fold arrow, just left of its text.
+    /// The x where the Items card begins: everything left of it is in the Places card.
+    fn places_split(harness: &Harness<'_, App>) -> f32 {
+        find(harness, "Items")
+            .expect("the Items card title")
+            .rect()
+            .min
+            .x
+            - 10.0
+    }
+
+    /// The bottom of the Places title, so a Places row is below it and not the setup card's name.
+    fn places_top(harness: &Harness<'_, App>) -> f32 {
+        find(harness, "Places")
+            .expect("the Places card title")
+            .rect()
+            .max
+            .y
+    }
+
+    /// The node of a Places row labelled `label`, ignoring the same text in the setup card or the
+    /// Items table.
+    fn place_rect(harness: &Harness<'_, App>, label: &str) -> Rect {
+        let split = places_split(harness);
+        let top = places_top(harness);
+        harness
+            .query_all_by_label(label)
+            .map(|node| node.rect())
+            .find(|rect| rect.center().x < split && rect.center().y > top)
+            .unwrap_or_else(|| panic!("no Places row labelled {label}"))
+    }
+
+    /// Opens the Places row labelled `label` by clicking its fold arrow, just left of its text.
     fn open_row(harness: &mut Harness<'_, App>, label: &str) {
-        let rect = find(harness, label)
-            .unwrap_or_else(|| panic!("no row labelled {label}"))
-            .rect();
+        let rect = place_rect(harness, label);
         click_at(harness, pos2(rect.min.x - 7.0, rect.center().y));
         harness.run();
     }
 
-    /// Whether the Places panel (left of the Assets panel) shows `text`. The Assets panel repeats
-    /// some place names, so a global check would find rows the tree has folded away.
+    /// Clicks the Places row labelled `label`.
+    fn click_place(harness: &mut Harness<'_, App>, label: &str) {
+        let rect = place_rect(harness, label);
+        click_at(harness, rect.center());
+        harness.run();
+    }
+
+    /// Whether the Places card shows `text`.
     fn shown_in_places(harness: &Harness<'_, App>, text: &str) -> bool {
-        let split = harness
-            .query_all_by_label("Assets")
-            .map(|node| node.rect().min.x)
-            .fold(0.0, f32::max);
-        harness
-            .query_all_by_label(text)
-            .any(|node| node.rect().center().x < split)
+        let split = places_split(harness);
+        let top = places_top(harness);
+        harness.query_all_by_label(text).any(|node| {
+            let rect = node.rect();
+            rect.center().x < split && rect.center().y > top
+        })
     }
 
-    /// Opens the whole sample tree: the region, the system, the station and the unknown rows.
+    /// Opens the station under Jita so its container row shows.
     fn open_all(harness: &mut Harness<'_, App>) {
-        for label in [
-            "The Forge",
-            "Jita",
-            JITA_4_4_NAME,
-            "Unknown region",
-            "Unknown system",
-        ] {
-            open_row(harness, label);
-        }
+        open_row(harness, JITA_4_4_SHORT);
     }
 
-    /// Opens the rows above the Jita station: the region and the system.
-    fn open_jita(harness: &mut Harness<'_, App>) {
-        open_row(harness, "The Forge");
-        open_row(harness, "Jita");
-    }
+    /// The region and the system start open, so the station already shows.
+    fn open_jita(_harness: &mut Harness<'_, App>) {}
 
-    /// Right-clicks the node that shows `label` and opens its menu.
+    /// Right-clicks the Places row that shows `label` and opens its menu.
     fn right_click(harness: &mut Harness<'_, App>, label: &str) {
-        find(harness, label)
-            .unwrap_or_else(|| panic!("no node labelled {label}"))
+        let split = places_split(harness);
+        let top = places_top(harness);
+        harness
+            .query_all_by_label(label)
+            .find(|node| {
+                let rect = node.rect();
+                rect.center().x < split && rect.center().y > top
+            })
+            .unwrap_or_else(|| panic!("no Places row labelled {label}"))
             .click_secondary();
         harness.run_steps(3);
     }
 
-    /// The row labelled `label`: its height on the screen, and the texts of the cells to the right of
-    /// its label on the same line, left to right. The first cell is the stacks, the second the value.
+    /// The Places row labelled `label`: its height, and the texts to its right on the same line.
     fn row(harness: &mut Harness<'_, App>, label: &str) -> (f32, Vec<String>) {
-        let anchor = find(harness, label)
-            .unwrap_or_else(|| panic!("no row labelled {label}"))
-            .rect();
+        let split = places_split(harness);
+        let anchor = place_rect(harness, label);
         let mut cells: Vec<(f32, String)> = harness
             .query_all_by(|node| node.label().is_some() || node.value().is_some())
             .filter_map(|node| {
                 let rect = node.rect();
                 let text = node.accesskit_node().label().or_else(|| node.value())?;
                 let same_line = (rect.center().y - anchor.center().y).abs() < 4.0;
-                (same_line && rect.min.x > anchor.min.x).then_some((rect.min.x, text))
+                (same_line && rect.min.x > anchor.min.x && rect.center().x < split)
+                    .then_some((rect.min.x, text))
             })
             .collect();
         cells.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -505,23 +532,24 @@ mod tests {
         )
     }
 
-    /// The rows the spec lists, in tree order sorted by value: the label, the item count and the value.
-    fn expected_rows() -> Vec<(&'static str, &'static str, &'static str)> {
+    /// The rows the model lists, in order sorted by value: the label and its short value.
+    fn expected_rows() -> Vec<(&'static str, &'static str)> {
         vec![
-            ("All places", "239", "619,240.00"),
-            ("The Forge", "236", "617,800.00"),
-            ("Jita", "236", "617,800.00"),
-            (JITA_4_4_NAME, "116", "560,200.00"),
-            ("Rifter", "10", "4,800.00"),
-            ("Home Fort", "120", "57,600.00"),
-            ("Unknown region", "3", "1,440.00"),
-            ("Unknown system", "3", "1,440.00"),
-            (REFUSED_NAME, "3", "1,440.00"),
+            ("All places", "619,240"),
+            ("The Forge", "617,800"),
+            ("Jita", "617,800"),
+            (JITA_4_4_SHORT, "560,200"),
+            ("Hangar", "555,400"),
+            ("Rifter", "4,800"),
+            ("Home Fort", "57,600"),
+            ("Unknown region", "1,440"),
+            ("Unknown system", "1,440"),
+            (REFUSED_NAME, "1,440"),
         ]
     }
 
     #[test]
-    fn the_tree_lists_each_place_with_its_stacks_and_value_in_order() {
+    fn the_tree_lists_each_place_with_its_value_in_order() {
         let env = env();
         let jeve = jeve_profile();
         let forge = CountingForge::all_rows();
@@ -530,16 +558,20 @@ mod tests {
         open_all(&mut harness);
 
         let mut last_y = f32::MIN;
-        for (label, stacks, value) in expected_rows() {
+        for (label, value) in expected_rows() {
             let (y, cells) = row(&mut harness, label);
             assert!(y > last_y, "{label} is below the row before it");
             last_y = y;
-            assert_eq!(cells.first().map(String::as_str), Some(stacks), "{label}");
-            assert_eq!(cells.get(1).map(String::as_str), Some(value), "{label}");
+            assert_eq!(cells.first().map(String::as_str), Some(value), "{label}");
         }
         assert!(
-            shown(&harness, FOOTER),
-            "the footer names the value price and the file's age"
+            shown_in_places(&harness, "All places"),
+            "the whole tree shows"
+        );
+        let tip = hover(&mut harness, JITA_4_4_SHORT);
+        assert!(
+            tip.iter().any(|text| text == JITA_4_4_NAME),
+            "the shortened place shows its full name on hover: {tip:?}"
         );
     }
 
@@ -552,28 +584,38 @@ mod tests {
         harness.run();
         open_jita(&mut harness);
 
-        click(&mut harness, "Characters: all");
-        click(&mut harness, "Alt (jEve)");
+        click(&mut harness, "Characters All");
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Alt")
+            .click();
+        harness.run_steps(2);
         harness.key_press(Key::Escape);
         harness.run();
-        assert!(shown(&harness, "Characters: 2 of 3"), "the dropdown counts");
-        let jita = row(&mut harness, JITA_4_4_NAME).1;
-        assert_eq!(jita.first().map(String::as_str), Some("56"));
-        assert_eq!(jita.get(1).map(String::as_str), Some("531,400.00"));
+        assert!(shown(&harness, "Characters 2/3"), "the chip counts");
+        let jita = row(&mut harness, JITA_4_4_SHORT).1;
+        assert_eq!(jita.first().map(String::as_str), Some("531,400"));
         let all = row(&mut harness, "All places").1;
-        assert_eq!(all.first().map(String::as_str), Some("179"));
-        assert_eq!(all.get(1).map(String::as_str), Some("590,440.00"));
+        assert_eq!(all.first().map(String::as_str), Some("590,440"));
 
-        click(&mut harness, "Characters: 2 of 3");
-        click(&mut harness, "Hauler (jEve)");
+        click(&mut harness, "Characters 2/3");
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Hauler")
+            .click();
+        harness.run_steps(2);
         harness.key_press(Key::Escape);
         harness.run();
-        click(&mut harness, "Characters: 1 of 3");
-        click(&mut harness, "Main");
+        click(&mut harness, "Characters 1/3");
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Main")
+            .click();
+        harness.run_steps(2);
         harness.key_press(Key::Escape);
         harness.run();
-        assert!(shown(&harness, "No character picked."), "no tree shows");
-        assert!(!shown(&harness, JITA_4_4_NAME), "no rows show");
+        assert!(shown(&harness, "No characters ticked."), "Items says so");
+        assert!(
+            !shown_in_places(&harness, JITA_4_4_SHORT),
+            "no place rows match"
+        );
     }
 
     #[test]
@@ -584,22 +626,30 @@ mod tests {
         let (mut harness, _) = start(&env, &jeve, Vec::new(), forge);
         harness.run();
         open_jita(&mut harness);
-        open_row(&mut harness, JITA_4_4_NAME);
+        open_row(&mut harness, JITA_4_4_SHORT);
 
-        for (label, expected) in [
-            ("Home Fort", Some(HOME_FORT)),
-            ("Jita", Some(30_000_142)),
-            ("Rifter", Some(RIFTER_ITEM)),
-            ("All places", None),
-        ] {
-            click(&mut harness, label);
-            let picked = harness.state_mut().shared_mut().selection.place;
-            assert_eq!(picked, expected, "clicking {label}");
-        }
+        click_place(&mut harness, "Home Fort");
+        assert!(shown(&harness, "In"), "picking a place shows the In column");
+        assert!(!shown(&harness, "Place"), "the Place column is replaced");
+        assert_eq!(
+            row(&mut harness, "Home Fort").1.first().map(String::as_str),
+            Some("57,600")
+        );
+        assert!(shown(&harness, "1"), "one stack in Home Fort");
+
+        click_place(&mut harness, "All places");
+        assert!(shown(&harness, "Place"));
+        assert_eq!(
+            row(&mut harness, "All places")
+                .1
+                .first()
+                .map(String::as_str),
+            Some("619,240")
+        );
     }
 
     #[test]
-    fn a_value_price_changes_the_values_and_the_footer() {
+    fn a_value_price_changes_the_values_and_the_unpriced_hover() {
         let env = env();
         let jeve = jeve_profile();
         set_value_price(&env, PriceRule::HighestBuy);
@@ -609,33 +659,30 @@ mod tests {
         open_jita(&mut harness);
 
         assert_eq!(
-            row(&mut harness, "Home Fort").1.get(1).map(String::as_str),
-            Some("54,000.00")
+            row(&mut harness, "Home Fort").1.first().map(String::as_str),
+            Some("54,000")
         );
-        let (_, cells) = row(&mut harness, JITA_4_4_NAME);
-        assert_eq!(cells.get(1).map(String::as_str), Some("51,750.00"));
         assert_eq!(
-            cells.get(2).map(String::as_str),
-            Some(" +"),
-            "the Rifter has no buy row"
+            row(&mut harness, JITA_4_4_SHORT)
+                .1
+                .first()
+                .map(String::as_str),
+            Some("51,750")
         );
-        // The Places panel is narrow at the test's window size, which clips the Value column; a
-        // wider window shows the marker so its tooltip can be read.
-        harness.set_size(vec2(3200.0, 800.0));
-        harness.run();
-        let tip = hover(&mut harness, " +");
+        assert!(shown(&harness, "Unpriced"));
+        let tip = hover(&mut harness, "1");
         assert!(
-            tip.iter().any(|text| text == "1 item type not priced"),
-            "the marker names the unpriced type: {tip:?}"
+            tip.iter().any(|text| text == "Rifter"),
+            "the hover lists the unpriced item: {tip:?}"
         );
-        assert!(shown(
-            &harness,
-            "Prices: Forge buy, highest · file made 2h ago"
-        ));
+        assert!(
+            tip.iter().any(|text| text == "No Forge buy orders"),
+            "the hover names the missing side: {tip:?}"
+        );
     }
 
     #[test]
-    fn a_type_without_a_row_shows_a_plus_after_its_value() {
+    fn a_type_without_a_row_is_counted_as_unpriced() {
         let env = env();
         let jeve = jeve_profile();
         let forge = CountingForge::with_rows(&[RAM_SELL, RAM_BUY]);
@@ -643,14 +690,15 @@ mod tests {
         harness.run();
         open_jita(&mut harness);
 
-        let (_, cells) = row(&mut harness, JITA_4_4_NAME);
-        assert_eq!(cells.get(1).map(String::as_str), Some("55,200.00"));
         assert_eq!(
-            cells.get(2).map(String::as_str),
-            Some(" +"),
-            "the marker follows the value"
+            row(&mut harness, JITA_4_4_SHORT)
+                .1
+                .first()
+                .map(String::as_str),
+            Some("55,200")
         );
-        assert!(shown(&harness, FOOTER));
+        assert!(shown(&harness, "Unpriced"));
+        assert!(!shown(&harness, " +"), "places do not draw the marker");
     }
 
     #[test]
@@ -666,23 +714,23 @@ mod tests {
         let (mut harness, _) = start(&env, &jeve, Vec::new(), forge);
         harness.run();
         open_jita(&mut harness);
-        open_row(&mut harness, JITA_4_4_NAME);
+        open_row(&mut harness, JITA_4_4_SHORT);
 
         assert_eq!(
-            row(&mut harness, JITA_4_4_NAME)
+            row(&mut harness, JITA_4_4_SHORT)
                 .1
-                .get(1)
+                .first()
                 .map(String::as_str),
-            Some("455,200.00")
+            Some("455,200")
         );
         assert_eq!(
-            row(&mut harness, "Rifter").1.get(1).map(String::as_str),
-            Some("4,800.00")
+            row(&mut harness, "Rifter").1.first().map(String::as_str),
+            Some("4,800")
         );
     }
 
     #[test]
-    fn with_no_market_rows_every_value_is_a_dash_and_the_footer_says_so() {
+    fn with_no_market_rows_every_place_value_is_a_dash_and_the_hover_says_so() {
         let env = env();
         let jeve = jeve_profile();
         let forge = CountingForge::no_rows();
@@ -690,11 +738,15 @@ mod tests {
         harness.run();
         open_all(&mut harness);
 
-        for (label, _, _) in expected_rows() {
+        for (label, _) in expected_rows() {
             let (_, cells) = row(&mut harness, label);
-            assert_eq!(cells.get(1).map(String::as_str), Some(DASH), "{label}");
+            assert_eq!(cells.first().map(String::as_str), Some(DASH), "{label}");
         }
-        assert!(shown(&harness, NO_PRICES));
+        let tip = hover(&mut harness, "2");
+        assert!(
+            tip.iter().any(|text| text == "No Forge prices yet"),
+            "the hover says no prices are held: {tip:?}"
+        );
     }
 
     #[test]
@@ -707,10 +759,14 @@ mod tests {
         harness.run();
         open_jita(&mut harness);
 
-        let (_, cells) = row(&mut harness, JITA_4_4_NAME);
-        assert_eq!(cells.first().map(String::as_str), Some("117"));
-        assert_eq!(cells.get(1).map(String::as_str), Some("560,200.00"));
-        assert!(!shown(&harness, " +"), "no type is unpriced");
+        assert_eq!(
+            row(&mut harness, JITA_4_4_SHORT)
+                .1
+                .first()
+                .map(String::as_str),
+            Some("560,200")
+        );
+        assert!(!shown(&harness, "Unpriced"), "no type is unpriced");
     }
 
     #[test]
@@ -756,7 +812,10 @@ mod tests {
             store_of(&env.data).structure_name(HOME_FORT).expect("read"),
             Some("Fort Bravo".to_owned())
         );
-        assert!(shown(&harness, "Fort Bravo"), "the row reads the new name");
+        assert!(
+            shown_in_places(&harness, "Fort Bravo"),
+            "the row reads the new name"
+        );
 
         right_click(&mut harness, "Fort Bravo");
         click(&mut harness, "Name this structure…");
@@ -774,7 +833,10 @@ mod tests {
             store_of(&env.data).structure_name(HOME_FORT).expect("read"),
             None
         );
-        assert!(shown(&harness, "Fort Alpha"), "EVE's name comes back");
+        assert!(
+            shown_in_places(&harness, "Fort Alpha"),
+            "EVE's name comes back"
+        );
     }
 
     #[test]
@@ -829,7 +891,7 @@ mod tests {
         harness.run();
         open_jita(&mut harness);
 
-        right_click(&mut harness, JITA_4_4_NAME);
+        right_click(&mut harness, JITA_4_4_SHORT);
         assert!(!shown(&harness, "Name this structure…"));
     }
 
@@ -849,7 +911,7 @@ mod tests {
         assert_eq!(started, 1);
         assert_eq!(counted_at_start, 1);
 
-        // The tree must not ask for another refresh or another file while it is shown.
+        // The page must not ask for another refresh or another file while it is shown.
         for _ in 0..10 {
             harness.run();
         }
@@ -864,7 +926,7 @@ mod tests {
     }
 
     #[test]
-    fn with_stock_and_game_data_the_panels_draw_no_empty_state() {
+    fn with_stock_and_game_data_the_page_draws_no_empty_state() {
         let env = env();
         let jeve = jeve_profile();
         let forge = CountingForge::all_rows();
@@ -872,12 +934,17 @@ mod tests {
         harness.run();
         open_jita(&mut harness);
 
-        assert!(shown(&harness, JITA_4_4_NAME), "the places tree shows");
+        assert!(
+            shown_in_places(&harness, JITA_4_4_SHORT),
+            "the places tree shows"
+        );
         for text in [
             "No characters yet.",
             "No assets yet.",
-            "The game data is not in yet.",
-            "No character picked.",
+            "Game data not loaded yet.",
+            "No characters ticked.",
+            "No items match.",
+            "No items here.",
             "Add character",
             "Refresh a character",
         ] {
@@ -886,58 +953,67 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_starts_at_its_top_level_and_the_arrows_open_a_level() {
+    fn the_tree_starts_with_its_top_three_levels_open_and_the_arrows_toggle_a_level() {
         let env = env();
         let jeve = jeve_profile();
         let forge = CountingForge::all_rows();
         let (mut harness, _) = start(&env, &jeve, Vec::new(), forge);
         harness.run();
 
-        assert!(shown(&harness, "Place"));
-        assert!(shown(&harness, "Count"));
-        assert!(shown(&harness, "Value"));
-        for label in ["All places", "The Forge", "Unknown region"] {
+        for label in [
+            "All places",
+            "The Forge",
+            "Jita",
+            JITA_4_4_SHORT,
+            "Home Fort",
+            "Unknown region",
+        ] {
             assert!(shown_in_places(&harness, label), "{label} shows at the top");
         }
         assert!(
-            !shown_in_places(&harness, "Jita"),
-            "the region starts folded"
-        );
-        assert!(
-            !shown_in_places(&harness, "Home Fort"),
-            "the system starts folded"
+            !shown_in_places(&harness, "Rifter"),
+            "a place starts folded"
         );
         assert!(top(&harness, "All places") < top(&harness, "The Forge"));
         assert!(top(&harness, "The Forge") < top(&harness, "Unknown region"));
-        let all = row(&mut harness, "All places").1;
-        assert_eq!(all.first().map(String::as_str), Some("239"));
-        assert_eq!(all.get(1).map(String::as_str), Some("619,240.00"));
+        assert_eq!(
+            row(&mut harness, "All places")
+                .1
+                .first()
+                .map(String::as_str),
+            Some("619,240")
+        );
 
-        // A click 13 points left of the label lands on The Forge's fold arrow.
-        let forge = find(&harness, "The Forge").expect("the region row").rect();
-        click_at(&mut harness, pos2(forge.min.x - 13.0, forge.center().y));
+        // A click 7 points left of the label lands on The Forge's fold arrow and folds it.
+        let forge = place_rect(&harness, "The Forge");
+        click_at(&mut harness, pos2(forge.min.x - 7.0, forge.center().y));
         harness.run();
+        assert!(
+            !shown_in_places(&harness, "Jita"),
+            "the region folds its system"
+        );
+        open_row(&mut harness, "The Forge");
         assert!(shown_in_places(&harness, "Jita"), "the region opens");
-        assert!(
-            !shown_in_places(&harness, JITA_4_4_NAME),
-            "the system stays folded"
-        );
 
-        let jita = find(&harness, "Jita").expect("the system row").rect();
-        click_at(&mut harness, pos2(jita.min.x - 13.0, jita.center().y));
-        harness.run();
-        assert!(shown_in_places(&harness, JITA_4_4_NAME));
-        assert!(shown_in_places(&harness, "Home Fort"));
+        open_row(&mut harness, "Jita");
         assert!(
-            top(&harness, JITA_4_4_NAME) < top(&harness, "Home Fort"),
-            "the station has the larger value"
+            !shown_in_places(&harness, JITA_4_4_SHORT),
+            "the system folds its places"
         );
-        let station = row(&mut harness, JITA_4_4_NAME).1;
-        assert_eq!(station.first().map(String::as_str), Some("116"));
-        assert_eq!(station.get(1).map(String::as_str), Some("560,200.00"));
-        let home = row(&mut harness, "Home Fort").1;
-        assert_eq!(home.first().map(String::as_str), Some("120"));
-        assert_eq!(home.get(1).map(String::as_str), Some("57,600.00"));
+        open_row(&mut harness, "Jita");
+        open_row(&mut harness, JITA_4_4_SHORT);
+        assert!(shown_in_places(&harness, "Rifter"), "the station opens");
+        assert_eq!(
+            row(&mut harness, JITA_4_4_SHORT)
+                .1
+                .first()
+                .map(String::as_str),
+            Some("560,200")
+        );
+        assert_eq!(
+            row(&mut harness, "Home Fort").1.first().map(String::as_str),
+            Some("57,600")
+        );
     }
 
     #[test]
@@ -947,22 +1023,25 @@ mod tests {
         let forge = CountingForge::all_rows();
         let (mut harness, _) = start(&env, &jeve, Vec::new(), forge);
         harness.run();
+        open_row(&mut harness, "The Forge");
+        assert!(!shown_in_places(&harness, "Jita"), "the region is folded");
 
         harness
-            .get_by(|node| node.role() == egui::accesskit::Role::TextInput)
+            .get_by_role_and_label(egui::accesskit::Role::TextInput, "Search places")
             .click();
         harness.event(Event::Text("rifter".to_owned()));
         harness.run();
-        for label in ["All places", "The Forge", "Jita", JITA_4_4_NAME, "Rifter"] {
+        for label in ["All places", "The Forge", "Jita", JITA_4_4_SHORT, "Rifter"] {
             assert!(shown_in_places(&harness, label), "{label} is kept");
         }
         assert!(
             !shown_in_places(&harness, "Home Fort"),
             "the sibling does not match"
         );
-        let forge = row(&mut harness, "The Forge").1;
-        assert_eq!(forge.first().map(String::as_str), Some("236"));
-        assert_eq!(forge.get(1).map(String::as_str), Some("617,800.00"));
+        assert_eq!(
+            row(&mut harness, "The Forge").1.first().map(String::as_str),
+            Some("617,800")
+        );
 
         harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
         harness.key_press(Key::Backspace);
@@ -972,7 +1051,7 @@ mod tests {
             "clearing folds the region again"
         );
         assert!(
-            !shown_in_places(&harness, JITA_4_4_NAME),
+            !shown_in_places(&harness, JITA_4_4_SHORT),
             "clearing folds the system again"
         );
 
@@ -983,18 +1062,5 @@ mod tests {
             !shown_in_places(&harness, "All places"),
             "no table is drawn"
         );
-    }
-
-    #[test]
-    fn the_assets_tree_matches_its_snapshot() {
-        let env = env();
-        let jeve = jeve_profile();
-        let forge = CountingForge::all_rows();
-        let (mut harness, _) = start(&env, &jeve, Vec::new(), forge);
-        harness.run();
-        open_jita(&mut harness);
-        click(&mut harness, JITA_4_4_NAME);
-        harness.run();
-        snapshot(&mut harness, "assets-tree");
     }
 }

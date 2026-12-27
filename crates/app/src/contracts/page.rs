@@ -23,6 +23,7 @@ use crate::kit::character_filter::{self, Entry, Pick};
 use crate::kit::controls;
 use crate::kit::fmt::{self, Separators};
 use crate::kit::frame::{self, Header, Pair, ValueTone};
+use crate::kit::one_of::one_of;
 use crate::kit::{notes, numbers};
 use crate::net_worth::record;
 use crate::orders::rows::utc_text;
@@ -33,7 +34,7 @@ use crate::table::model::{Cell, Column, ColumnKind, Row, SortKey, row_height};
 use crate::theme::{Style, height, space, text};
 use crate::wallet::data::rule_label;
 use crate::wallet::model::Period;
-use crate::wallet::page::{age_words, cell, column, cut_cell, grouped_units, one_of, paint_cell};
+use crate::wallet::page::{cell, column, cut_cell, grouped_units, paint_cell, updated_words};
 
 /// The setting holding the ticked characters of the Contracts page.
 const CHARACTERS_SETTING: &str = "contracts.characters";
@@ -421,7 +422,7 @@ fn draw(ui: &mut Ui, cx: &mut Shared, page: &mut ContractsPage, now: i64) {
         page.period_rect = None;
     }
     page.frame = Some(frame);
-    let (age, stale) = age_words(read_at(cx, &page.pick), now);
+    let (age, stale) = updated_words(read_at(cx, &page.pick), now);
     let refreshing = characters::refreshing(&ctx);
     let mut update = frame::page_header(
         ui,
@@ -529,12 +530,14 @@ fn draw_setup(ui: &mut Ui, cx: &mut Shared, page: &mut ContractsPage) {
             new_period = one_of(
                 ui,
                 &style,
+                "contracts-period",
                 "Period",
                 page.period.label(),
                 &periods,
                 &mut page.period_open,
                 &mut page.period_rect,
                 false,
+                None,
             );
         },
     );
