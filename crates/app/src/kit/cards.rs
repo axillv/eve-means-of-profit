@@ -6,7 +6,7 @@ use egui::{
     Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 
-use super::frame::{Pair, pairs};
+use super::frame::{Pair, PairHover, pairs_with_hover};
 use super::{ButtonKind, add_button};
 use crate::theme::{Style, height, space, text, width};
 
@@ -133,6 +133,18 @@ pub fn setup_card(
     setup: Setup<'_>,
     chips: impl FnOnce(&mut Ui),
 ) -> bool {
+    setup_card_with(ui, style, setup, None, chips)
+}
+
+/// Draws the setup card like [`setup_card`], with the value of the pair at `hover.0` showing
+/// `hover.1` draws while hovered.
+pub fn setup_card_with(
+    ui: &mut Ui,
+    style: &Style,
+    setup: Setup<'_>,
+    hover: Option<PairHover<'_>>,
+    chips: impl FnOnce(&mut Ui),
+) -> bool {
     // The line, the gap and the chips are exact: none of them takes the layout's item spacing.
     let spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -177,7 +189,7 @@ pub fn setup_card(
                             ui.allocate_ui_with_layout(
                                 vec2(width, height::CONTROL),
                                 Layout::left_to_right(Align::Center),
-                                |ui| pairs(ui, style, setup.numbers),
+                                |ui| pairs_with_hover(ui, style, setup.numbers, hover),
                             );
                         }
                     });

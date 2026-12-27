@@ -23,7 +23,7 @@ Need help or have feedback? [Join the Discord](https://discord.gg/YTbCbuYGR5).
 | Orders | Your characters' market orders, each beside the best price in The Forge, Jita's region. |
 | Wallet | What you earned and spent by type, your trades and your wallet journal, for the characters you tick. |
 | Stockpiles | Items you want to keep in stock, what you hold, and what is short. Copy multibuy copies the shopping list for EVE's multibuy window. |
-| Assets | Everything your characters own and where it sits. |
+| Assets | Everything your characters own, where it sits and what it is worth. |
 | Net worth | What your items, orders and wallets are worth, and how that changes over time. |
 | Industry jobs | Your characters' industry jobs and when they end. |
 | Characters | Your EVE logins, and what the app reads from jEveAssets (jEve), if you use that tool. |

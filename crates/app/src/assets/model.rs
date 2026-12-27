@@ -1,5 +1,3 @@
-#![expect(dead_code, reason = "drawn by the page in the next step")]
-
 //! The Assets page's pure model: the Places tree, the stack table, its grouping, totals and the
 //! value per character. No drawing, store or clock.
 
@@ -3167,7 +3165,7 @@ mod tests {
                 "",
                 Group::Character,
                 PriceColumns::default(),
-                Separators::CommaDot,
+                CommaDot,
             );
             data.rows
                 .iter()

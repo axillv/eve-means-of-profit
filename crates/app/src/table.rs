@@ -1207,7 +1207,7 @@ fn sort_mark(ui: &Ui, cell: Rect, direction: Direction, color: Color32) {
 }
 
 /// A fold arrow: pointing right when folded, down when unfolded.
-fn fold_mark(ui: &Ui, rect: Rect, collapsed: bool, color: Color32) {
+pub(crate) fn fold_mark(ui: &Ui, rect: Rect, collapsed: bool, color: Color32) {
     let centre = rect.center();
     let points = if collapsed {
         vec![

@@ -24,13 +24,12 @@ const HIDDEN: [Page; 3] = [Page::Today, Page::WhatToBuild, Page::Build];
 fn page_panels(page: Page) -> &'static [&'static str] {
     match page {
         Page::Today => &["Today"],
-        Page::Markets | Page::Wallet => &[],
+        Page::Markets | Page::Wallet | Page::Assets => &[],
         Page::WhatToBuild => &["What could I build?"],
         Page::Build => &["Plans", "Plan", "Steps", "Buy list"],
         Page::Stockpiles => &["Stockpiles", "Contents"],
         Page::Jobs => &["Industry jobs"],
         Page::Orders => &["Orders"],
-        Page::Assets => &["Places", "Assets"],
         Page::NetWorth => &["Net worth", "By character", "Right now"],
         Page::Characters => &["Characters", "jEve data"],
         Page::Setup => &["Facilities", "Freight services", "Price rule"],

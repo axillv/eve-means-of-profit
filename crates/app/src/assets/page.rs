@@ -1,0 +1,2029 @@
+//! The Assets page: the setup card, the Places tree and the Items table over the model.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::iter;
+
+use egui::{
+    Align, Area, Color32, Context, CornerRadius, Id, Key, Label, Layout, Order, Rect, Response,
+    RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder, pos2, vec2,
+};
+use mop_core::industry::TypeId;
+use mop_core::money::Money;
+use mop_core::stock::LocationId;
+use mop_market::book::PriceRule;
+use mop_market::fuzzwork::Side;
+use mop_store::Density;
+
+use crate::Shared;
+use crate::build::inputs::PRICE_RULES;
+use crate::characters;
+use crate::empty;
+use crate::kit::cards::{Setup, setup_card_with, table_card};
+use crate::kit::character_filter::{self, Entry, Pick};
+use crate::kit::controls::{self, ChipState};
+use crate::kit::fmt::{self, Separators};
+use crate::kit::frame::{self, Header, Pair, ValueTone};
+use crate::kit::notes::{self, Receipt};
+use crate::kit::numbers;
+use crate::kit::one_of::one_of;
+use crate::rail::Page;
+use crate::session::Source;
+use crate::status::Notice;
+use crate::table::Table;
+use crate::table::model::{Column, ColumnKind, Direction, row_height};
+use crate::theme::{Style, space, text, width};
+use crate::wallet::data::rule_label;
+use crate::wallet::page::age_words;
+
+use super::data::{self, StoreInputs};
+use super::model::{
+    self, Facts, Group, GroupDetail, Items, PlaceRow, Places, PriceColumns, Spot, Stack, Totals,
+};
+use super::name_dialog::{self, Dialog};
+
+/// The setting holding the ticked characters of the Assets page.
+const PICK_SETTING: &str = "assets.characters.pick";
+/// The old setting of the characters left out, carried over once to the new one.
+const OLD_FILTER_SETTING: &str = "assets.characters";
+/// The setting holding the table's grouping.
+const GROUP_SETTING: &str = "assets.group";
+/// The setting holding the optional price columns.
+const COLUMNS_SETTING: &str = "assets.columns";
+/// The line shown when the facts could not be read.
+const LOAD_ERROR: &str = "Assets failed to load.";
+/// The notice shown once when a value does not fit in money.
+const VALUE_TOO_LARGE: &str = "Could not value the assets: a value is too large.";
+/// The hover on a blueprint's dash.
+const BLUEPRINT_HOVER: &str = "Blueprints are not valued.";
+/// Seconds in one day: an older fetch shows its age in the stale colour.
+const ONE_DAY: i64 = 86_400;
+/// The width of the Places card at its widest, and its narrowest.
+const PLACES_WIDE: f32 = 270.0;
+const PLACES_NARROW: f32 = 190.0;
+/// The side padding of a Places row and the indent of each depth.
+const PLACE_SIDE: f32 = 16.0;
+const PLACE_DEPTH: f32 = 12.0;
+/// The room a Places row's fold arrow takes, and the gap before its label.
+const PLACE_ARROW_SLOT: f32 = 12.0;
+const PLACE_ARROW_GAP: f32 = 4.0;
+/// The width of the picked Places row's amber bar.
+const CHOSEN_BAR: f32 = 3.0;
+/// The widths of the Items table columns.
+const ITEM_WIDTH: f32 = 170.0;
+const CHARACTER_WIDTH: f32 = 104.0;
+const PLACE_WIDTH: f32 = 158.0;
+const UNITS_WIDTH: f32 = 98.0;
+const VOLUME_WIDTH: f32 = 88.0;
+const VALUE_WIDTH: f32 = 90.0;
+const PRICE_WIDTH: f32 = 110.0;
+/// The width of the compact Items search field.
+const ITEMS_SEARCH: f32 = 180.0;
+/// The column of the Items table that holds the value.
+const VALUE_COLUMN: usize = 5;
+
+/// What the page asks for after drawing.
+#[derive(Debug, Default)]
+struct Actions {
+    update: bool,
+    add_character: bool,
+    retry: bool,
+    new_pick: Option<Pick>,
+    new_rule: Option<PriceRule>,
+    new_group: Option<Group>,
+    new_columns: Option<PriceColumns>,
+    name_structure: Option<LocationId>,
+    set_item: Option<TypeId>,
+}
+
+/// The open one-of menus and the last drawn rectangle of each popup.
+#[derive(Debug, Default)]
+struct Menus {
+    prices_open: bool,
+    prices_rect: Option<Rect>,
+    group_open: bool,
+    group_rect: Option<Rect>,
+    columns_open: bool,
+    columns_rect: Option<Rect>,
+    columns_seen: Option<u64>,
+}
+
+/// What a model build was keyed on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FactsKey {
+    stock: u64,
+    published_at: Option<i64>,
+    has_sde: bool,
+    store: StoreInputs,
+}
+
+/// What the Places model was built from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlacesKey {
+    facts: u64,
+    pick: Pick,
+}
+
+/// What the Items model was built from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ItemsKey {
+    facts: u64,
+    pick: Pick,
+    spot: Spot,
+    query: String,
+    group: Group,
+    columns: PriceColumns,
+    sep: Separators,
+}
+
+/// Everything the Assets page holds between frames.
+pub struct AssetsPage {
+    started: bool,
+    pick: Pick,
+    old_filter: Option<BTreeSet<u64>>,
+    spot: Spot,
+    place_search: String,
+    item_search: String,
+    folds: BTreeMap<Spot, bool>,
+    group: Group,
+    columns: PriceColumns,
+    menus: Menus,
+    dialog: Option<Dialog>,
+    facts: Option<Facts>,
+    facts_key: Option<FactsKey>,
+    facts_seq: u64,
+    last_store_rev: Option<u64>,
+    store_loaded: bool,
+    store_inputs: StoreInputs,
+    fact_reads: u64,
+    facts_error: Option<String>,
+    jeve_ids: BTreeSet<u64>,
+    market_rows: bool,
+    places: Option<Places>,
+    places_key: Option<PlacesKey>,
+    places_error: Option<String>,
+    items: Option<Items>,
+    items_key: Option<ItemsKey>,
+    by_character: Option<BTreeMap<u64, Option<Money>>>,
+    by_character_seq: Option<u64>,
+}
+
+impl Default for AssetsPage {
+    fn default() -> Self {
+        Self {
+            started: false,
+            pick: Pick::All,
+            old_filter: None,
+            spot: Spot::All,
+            place_search: String::new(),
+            item_search: String::new(),
+            folds: BTreeMap::new(),
+            group: Group::None,
+            columns: PriceColumns::default(),
+            menus: Menus::default(),
+            dialog: None,
+            facts: None,
+            facts_key: None,
+            facts_seq: 0,
+            last_store_rev: None,
+            store_loaded: false,
+            store_inputs: StoreInputs::default(),
+            fact_reads: 0,
+            facts_error: None,
+            jeve_ids: BTreeSet::new(),
+            market_rows: false,
+            places: None,
+            places_key: None,
+            places_error: None,
+            items: None,
+            items_key: None,
+            by_character: None,
+            by_character_seq: None,
+        }
+    }
+}
+
+/// Draws the Assets page: header, setup card, Places and Items.
+pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage) {
+    let ctx = ui.ctx().clone();
+    if !page.started {
+        page.started = true;
+        read_settings(cx, page);
+    }
+    if cx.session.loaded() {
+        carry_over_old_filter(cx, page);
+    }
+    if !cx.session.loaded() {
+        let mut actions = Actions::default();
+        draw_header(ui, cx, page, &mut actions);
+        draw_blank_card(ui, &cx.style);
+        apply_actions(ui.ctx(), cx, page, actions);
+        return;
+    }
+    let no_characters = cx.session.characters().is_empty() && cx.session.jeve().is_none();
+    let has_assets = cx
+        .session
+        .stock()
+        .iter()
+        .any(|owned| !owned.assets.is_empty());
+    let no_assets = !no_characters && !has_assets;
+    let no_game_data = !no_characters && !no_assets && cx.sde.is_none();
+    if no_characters || no_assets || no_game_data {
+        let mut actions = Actions::default();
+        draw_header(ui, cx, page, &mut actions);
+        if no_characters {
+            if draw_empty(ui, &cx.style, "No characters yet.", Some("Add character")) {
+                actions.add_character = true;
+            }
+        } else if no_assets {
+            if draw_empty(ui, &cx.style, "No assets yet.", Some("Update")) {
+                actions.update = true;
+            }
+        } else {
+            draw_empty(ui, &cx.style, "Game data not loaded yet.", None);
+        }
+        apply_actions(ui.ctx(), cx, page, actions);
+        return;
+    }
+    refresh_facts(&ctx, cx, page);
+    let sep = numbers::style(&ctx).separators;
+    refresh_models(page, cx, sep);
+    let mut actions = Actions::default();
+    draw_header(ui, cx, page, &mut actions);
+    if page.facts_error.is_some() && notes::error_line(ui, &cx.style, LOAD_ERROR) {
+        actions.retry = true;
+    }
+    if page.facts.is_some() {
+        draw_setup(ui, cx, page, &mut actions);
+        ui.add_space(space::M);
+        draw_cards(ui, cx, page, &mut actions);
+    }
+    apply_actions(&ctx, cx, page, actions);
+    name_dialog::show(&mut page.dialog, &ctx, cx);
+}
+
+fn read_settings(cx: &mut Shared, page: &mut AssetsPage) {
+    match cx.store.setting(PICK_SETTING) {
+        Ok(Some(text)) => page.pick = Pick::from_text(&text),
+        Ok(None) => match read_old_filter(cx) {
+            Ok(Some(unticked)) if !unticked.is_empty() => page.old_filter = Some(unticked),
+            Ok(_) => {}
+            Err(message) => cx.notices.push(Notice::error(message)),
+        },
+        Err(error) => cx.notices.push(Notice::error(format!(
+            "Could not read the settings: {error}"
+        ))),
+    }
+    match cx.store.setting(GROUP_SETTING) {
+        Ok(Some(text)) => page.group = Group::from_setting(&text),
+        Ok(None) => {}
+        Err(error) => cx.notices.push(Notice::error(format!(
+            "Could not read the settings: {error}"
+        ))),
+    }
+    match cx.store.setting(COLUMNS_SETTING) {
+        Ok(Some(text)) => page.columns = PriceColumns::from_text(&text),
+        Ok(None) => {}
+        Err(error) => cx.notices.push(Notice::error(format!(
+            "Could not read the settings: {error}"
+        ))),
+    }
+}
+
+fn read_old_filter(cx: &mut Shared) -> Result<Option<BTreeSet<u64>>, String> {
+    let saved = cx
+        .store
+        .setting(OLD_FILTER_SETTING)
+        .map_err(|error| format!("Could not read the character filter: {error}"))?;
+    let Some(saved) = saved else {
+        return Ok(None);
+    };
+    let mut ids = BTreeSet::new();
+    for part in saved.split(',').filter(|part| !part.is_empty()) {
+        let id = part
+            .parse::<i64>()
+            .map_err(|error| format!("Could not read the character filter: {error}"))?;
+        if let Ok(id) = u64::try_from(id) {
+            ids.insert(id);
+        }
+    }
+    Ok((!ids.is_empty()).then_some(ids))
+}
+
+fn carry_over_old_filter(cx: &mut Shared, page: &mut AssetsPage) {
+    let Some(unticked) = page.old_filter.clone() else {
+        return;
+    };
+    let stock = cx.session.stock();
+    let listed: BTreeSet<u64> = stock
+        .iter()
+        .filter_map(|owned| u64::try_from(owned.character_id).ok())
+        .collect();
+    let chosen: BTreeSet<u64> = listed
+        .iter()
+        .copied()
+        .filter(|id| !unticked.contains(id))
+        .collect();
+    page.pick = if chosen == listed {
+        Pick::All
+    } else {
+        Pick::Only(chosen)
+    };
+    let text = page.pick.to_text();
+    if let Err(error) = cx.store.set_setting(PICK_SETTING, &text) {
+        cx.notices.push(Notice::error(format!(
+            "Could not save the settings: {error}"
+        )));
+    }
+    page.old_filter = None;
+}
+
+fn refresh_facts(ctx: &Context, cx: &mut Shared, page: &mut AssetsPage) {
+    let revision = cx.store.revision();
+    if page.last_store_rev != Some(revision) || !page.store_loaded {
+        match data::store_inputs(cx) {
+            Ok(inputs) => {
+                page.store_loaded = true;
+                page.last_store_rev = Some(revision);
+                if page.store_inputs != inputs {
+                    page.store_inputs = inputs;
+                }
+            }
+            Err(detail) => {
+                page.store_loaded = true;
+                page.last_store_rev = Some(revision);
+                if page.facts_error.as_deref() != Some(detail.as_str()) {
+                    page.facts_error = Some(detail.clone());
+                    cx.notices.push(Notice::error(detail));
+                }
+                return;
+            }
+        }
+    }
+    let key = FactsKey {
+        stock: cx.session.stock_revision(),
+        published_at: cx.market.held().published_at,
+        has_sde: cx.sde.is_some(),
+        store: page.store_inputs.clone(),
+    };
+    if page.facts_key.as_ref() == Some(&key) {
+        return;
+    }
+    page.facts_key = Some(key);
+    // The count rises by one per started facts read, far from the top of u64.
+    page.fact_reads = page.fact_reads.saturating_add(1);
+    match data::read(cx, ctx) {
+        Ok(facts) => {
+            page.facts = Some(facts);
+            // The count rises by one per read facts, far from the top of u64.
+            page.facts_seq = page.facts_seq.saturating_add(1);
+            page.facts_error = None;
+            page.jeve_ids = jeve_ids(cx);
+            page.market_rows = !cx.market.held().rows.is_empty();
+        }
+        Err(detail) => {
+            page.facts_error = Some(detail.clone());
+            cx.notices.push(Notice::error(detail));
+        }
+    }
+}
+
+fn jeve_ids(cx: &Shared) -> BTreeSet<u64> {
+    cx.session
+        .stock()
+        .iter()
+        .filter_map(|owned| {
+            let id = u64::try_from(owned.character_id).ok()?;
+            (cx.session.source(id) == Some(Source::Jeve)).then_some(id)
+        })
+        .collect()
+}
+
+fn refresh_models(page: &mut AssetsPage, cx: &mut Shared, sep: Separators) {
+    let Some(_facts) = page.facts.as_ref() else {
+        page.places = None;
+        page.places_key = None;
+        page.items = None;
+        page.items_key = None;
+        return;
+    };
+    let facts_seq = page.facts_seq;
+    let places_key = PlacesKey {
+        facts: facts_seq,
+        pick: page.pick.clone(),
+    };
+    let mut places_built = false;
+    if page.places_key.as_ref() != Some(&places_key) {
+        page.places_key = Some(places_key);
+        places_built = true;
+        let built = {
+            let Some(facts) = page.facts.as_ref() else {
+                return;
+            };
+            model::places(facts, &page.pick)
+        };
+        match built {
+            Ok(places) => {
+                page.places = Some(places);
+                page.places_error = None;
+            }
+            Err(error) => {
+                page.places = None;
+                page.places_error = Some(error.to_string());
+            }
+        }
+    }
+    if let Some(places) = page.places.as_ref()
+        && !places.entries.iter().any(|row| row.spot == page.spot)
+    {
+        page.spot = Spot::All;
+    }
+    if page.by_character_seq != Some(facts_seq) {
+        page.by_character = page.facts.as_ref().map(model::by_character);
+        page.by_character_seq = Some(facts_seq);
+    }
+    let items_key = ItemsKey {
+        facts: facts_seq,
+        pick: page.pick.clone(),
+        spot: page.spot.clone(),
+        query: page.item_search.clone(),
+        group: page.group,
+        columns: page.columns,
+        sep,
+    };
+    let mut items_built = false;
+    if page.items_key.as_ref() != Some(&items_key) {
+        page.items_key = Some(items_key);
+        items_built = true;
+        let built = {
+            let Some(facts) = page.facts.as_ref() else {
+                return;
+            };
+            model::items(
+                facts,
+                &page.pick,
+                &page.spot,
+                &page.item_search,
+                page.group,
+                page.columns,
+                sep,
+            )
+        };
+        page.items = Some(built);
+    }
+    let places_large = places_built && page.places.as_ref().is_some_and(|places| places.too_large);
+    let items_large = items_built
+        && page
+            .items
+            .as_ref()
+            .is_some_and(|items| items.totals.too_large);
+    if places_large || items_large {
+        cx.notices.push(Notice::error(VALUE_TOO_LARGE));
+    }
+}
+
+fn draw_header(ui: &mut Ui, cx: &mut Shared, page: &AssetsPage, actions: &mut Actions) {
+    let style = cx.style;
+    let now = (cx.clock)();
+    let (age, stale) = header_age(page, now);
+    let hover = header_hover(page, now);
+    let refreshing = characters::refreshing(ui.ctx());
+    let label = if refreshing { "Updating…" } else { "Update" };
+    let clicked = frame::page_header(
+        ui,
+        &style,
+        Header {
+            title: "Assets",
+            age: Some(&age),
+            age_stale: stale,
+            age_hover: hover.as_deref(),
+            action: Some(label),
+        },
+        |_| {},
+    );
+    if clicked && !refreshing {
+        actions.update = true;
+    }
+}
+
+fn header_age(page: &AssetsPage, now: i64) -> (String, bool) {
+    let Some(facts) = page.facts.as_ref() else {
+        return ("Not updated yet".to_owned(), false);
+    };
+    let mut oldest: Option<i64> = None;
+    for owner in &facts.characters {
+        if !page.pick.holds(owner.id) || page.jeve_ids.contains(&owner.id) {
+            continue;
+        }
+        if let Some(at) = owner.updated {
+            oldest = Some(oldest.map_or(at, |held| held.min(at)));
+        }
+    }
+    let Some(at) = oldest else {
+        return ("Not updated yet".to_owned(), false);
+    };
+    let age = now.saturating_sub(at).max(0);
+    (format!("Updated {}", age_words(age)), age > ONE_DAY)
+}
+
+fn header_hover(page: &AssetsPage, now: i64) -> Option<String> {
+    let facts = page.facts.as_ref()?;
+    let mut lines = Vec::new();
+    for owner in &facts.characters {
+        if !page.pick.holds(owner.id) {
+            continue;
+        }
+        let name = if page.jeve_ids.contains(&owner.id) {
+            format!("{} (jEve)", owner.name)
+        } else {
+            owner.name.clone()
+        };
+        let age = match owner.updated {
+            Some(at) => age_words(now.saturating_sub(at).max(0)),
+            None => "Not updated yet".to_owned(),
+        };
+        lines.push(format!("{name}: {age}"));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn draw_blank_card(ui: &mut Ui, style: &Style) {
+    table_card(ui, style, |_| {}, |_| {}, |_| {});
+}
+
+fn draw_empty(ui: &mut Ui, style: &Style, sentence: &str, action: Option<&str>) -> bool {
+    let mut clicked = false;
+    table_card(
+        ui,
+        style,
+        |_| {},
+        |_| {},
+        |ui| {
+            if notes::empty(ui, style, sentence, action) {
+                clicked = true;
+            }
+        },
+    );
+    clicked
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one setup card: its words, sums, chip changes and hover"
+)]
+fn draw_setup(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage, actions: &mut Actions) {
+    let style = cx.style;
+    let sep = numbers::style(ui.ctx()).separators;
+    let Some(facts) = page.facts.as_ref() else {
+        return;
+    };
+    let Some(items) = page.items.as_ref() else {
+        return;
+    };
+    let (name, trail) = setup_place(page);
+    let totals = &items.totals;
+    let stacks_text = grouped_units(totals.stacks, sep);
+    let volume_text = totals.volume.map_or_else(
+        || fmt::MISSING.to_owned(),
+        |volume| format!("{} m³", fmt::volume(volume, sep)),
+    );
+    let value_text = totals
+        .value
+        .map_or_else(|| fmt::MISSING.to_owned(), |value| fmt::short(value, sep));
+    let unpriced_count = totals.unpriced.len();
+    let unpriced_text = grouped_units(u64::try_from(unpriced_count).unwrap_or(u64::MAX), sep);
+    let mut pairs: Vec<Pair<'_>> = vec![
+        Pair {
+            label: "Stacks",
+            value: &stacks_text,
+            tone: ValueTone::Plain,
+        },
+        Pair {
+            label: "Volume",
+            value: &volume_text,
+            tone: ValueTone::Plain,
+        },
+        Pair {
+            label: "Value",
+            value: &value_text,
+            tone: ValueTone::Plain,
+        },
+    ];
+    if unpriced_count > 0 {
+        pairs.push(Pair {
+            label: "Unpriced",
+            value: &unpriced_text,
+            tone: ValueTone::Stale,
+        });
+    }
+    let hover_index = pairs.iter().position(|pair| pair.label == "Unpriced");
+    let owned_lines = unpriced_lines(totals, sep);
+    let source = unpriced_source(page, facts, totals);
+    let lines: Vec<(&str, &str)> = owned_lines
+        .iter()
+        .map(|(label, value)| (label.as_str(), value.as_str()))
+        .collect();
+    let draw_hover = |ui: &mut Ui| {
+        notes::list(ui, &style, "Unpriced", &lines, &source);
+    };
+    let hover = hover_index.map(|index| (index, &draw_hover as &dyn Fn(&mut Ui)));
+
+    let entries_owned: Vec<(u64, Option<String>)> = facts
+        .characters
+        .iter()
+        .map(|owner| {
+            let value = page
+                .by_character
+                .as_ref()
+                .and_then(|totals| totals.get(&owner.id))
+                .copied()
+                .flatten()
+                .map(|amount| fmt::short(amount, sep));
+            (owner.id, value)
+        })
+        .collect();
+    let entries: Vec<Entry<'_>> = facts
+        .characters
+        .iter()
+        .zip(&entries_owned)
+        .map(|(owner, (_, value))| Entry {
+            id: owner.id,
+            name: owner.name.as_str(),
+            value: value.as_deref(),
+        })
+        .collect();
+    let all_value = total_of(page.by_character.as_ref(), sep);
+    let pick = page.pick.clone();
+    let rule_shown = if page.store_inputs.value_price == PriceRule::WalkSell {
+        PriceRule::SellFivePercent
+    } else {
+        page.store_inputs.value_price
+    };
+    let price_options: Vec<(PriceRule, &str)> = PRICE_RULES
+        .into_iter()
+        .map(|rule| (rule, rule_label(rule)))
+        .collect();
+    let mut open_prices = page.menus.prices_open;
+    let mut prices_rect = page.menus.prices_rect;
+    let mut new_pick = None;
+    let mut new_rule = None;
+    setup_card_with(
+        ui,
+        &style,
+        Setup {
+            name: &name,
+            from: if trail.is_empty() { None } else { Some(&trail) },
+            numbers: &pairs,
+            button: None,
+        },
+        hover,
+        |ui| {
+            if let Some(picked) = character_filter::character_filter(
+                ui,
+                &style,
+                "assets-characters",
+                &pick,
+                &entries,
+                all_value.as_deref(),
+            ) {
+                new_pick = Some(picked);
+            }
+            if let Some(picked) = one_of(
+                ui,
+                &style,
+                "assets prices",
+                "Prices",
+                rule_label(rule_shown),
+                &price_options,
+                &mut open_prices,
+                &mut prices_rect,
+                false,
+                Some("Also prices Net worth"),
+            ) {
+                new_rule = Some(picked);
+            }
+        },
+    );
+    page.menus.prices_open = open_prices;
+    page.menus.prices_rect = prices_rect;
+    if let Some(picked) = new_pick {
+        actions.new_pick = Some(picked);
+    }
+    if let Some(rule) = new_rule {
+        actions.new_rule = Some(rule);
+    }
+}
+
+fn setup_place(page: &AssetsPage) -> (String, String) {
+    page.places
+        .as_ref()
+        .and_then(|places| places.entries.iter().find(|row| row.spot == page.spot))
+        .map_or_else(
+            || ("All places".to_owned(), String::new()),
+            |row| (row.label.clone(), row.trail.clone()),
+        )
+}
+
+fn grouped_units(value: u64, sep: Separators) -> String {
+    let digits = value.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (len - index).is_multiple_of(3) {
+            out.push(sep.group());
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// Up to twelve unpriced types by name with their units, then the count of the rest.
+fn unpriced_lines(totals: &Totals, sep: Separators) -> Vec<(String, String)> {
+    const SHOWN: usize = 12;
+    let names = totals.unpriced_names();
+    let mut lines = Vec::new();
+    for name in names.iter().take(SHOWN) {
+        let units = totals
+            .unpriced
+            .values()
+            .find(|unpriced| &unpriced.name == name)
+            .and_then(|unpriced| unpriced.units)
+            .map_or_else(
+                || fmt::MISSING.to_owned(),
+                |units| grouped_units(units, sep),
+            );
+        lines.push((name.clone(), units));
+    }
+    if let Some(more) = names.len().checked_sub(SHOWN).filter(|more| *more > 0) {
+        lines.push((format!("{more} more"), String::new()));
+    }
+    lines
+}
+
+fn unpriced_source(page: &AssetsPage, facts: &Facts, totals: &Totals) -> String {
+    if !page.market_rows {
+        return "No Forge prices yet".to_owned();
+    }
+    let exception = totals.unpriced.keys().any(|type_id| {
+        facts
+            .types
+            .get(type_id)
+            .is_some_and(|facts| facts.price_note.starts_with("Exception:"))
+    });
+    if exception {
+        return "No Forge price".to_owned();
+    }
+    let side = page
+        .store_inputs
+        .value_price
+        .summary()
+        .map_or(Side::Sell, |(side, _)| side);
+    match side {
+        Side::Sell => "No Forge sell orders".to_owned(),
+        Side::Buy => "No Forge buy orders".to_owned(),
+    }
+}
+
+fn total_of(
+    by_character: Option<&BTreeMap<u64, Option<Money>>>,
+    sep: Separators,
+) -> Option<String> {
+    let totals = by_character?;
+    let mut sum = Money::ZERO;
+    for value in totals.values() {
+        let value = (*value)?;
+        sum = sum.checked_add(value)?;
+    }
+    Some(fmt::short(sum, sep))
+}
+
+fn draw_cards(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage, actions: &mut Actions) {
+    let style = cx.style;
+    let density = cx.density;
+    let sep = numbers::style(ui.ctx()).separators;
+    let rect = ui.available_rect_before_wrap();
+    let room = rect.width();
+    let places_width = PLACES_WIDE.min(room / 3.0).max(PLACES_NARROW).min(room);
+    let items_left = (rect.min.x + places_width + space::M).min(rect.max.x);
+    let places_rect = Rect::from_min_max(rect.min, pos2(rect.min.x + places_width, rect.max.y));
+    let items_rect = Rect::from_min_max(pos2(items_left, rect.min.y), rect.max);
+    {
+        let mut places_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(places_rect)
+                .layout(Layout::top_down(Align::Min))
+                .id_salt("assets places card"),
+        );
+        draw_places(&mut places_ui, &style, density, sep, page, actions);
+    }
+    {
+        let mut items_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(items_rect)
+                .layout(Layout::top_down(Align::Min))
+                .id_salt("assets items card"),
+        );
+        draw_items(&mut items_ui, &style, density, sep, page, actions);
+    }
+}
+
+#[derive(Debug, Default)]
+struct PlaceOutcome {
+    fold: Option<Spot>,
+    pick: Option<Spot>,
+    name: Option<LocationId>,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one Places card: its title, search, visible rows and the clicks they report"
+)]
+fn draw_places(
+    ui: &mut Ui,
+    style: &Style,
+    density: Density,
+    sep: Separators,
+    page: &mut AssetsPage,
+    actions: &mut Actions,
+) {
+    let mut outcome = PlaceOutcome::default();
+    table_card(
+        ui,
+        style,
+        |ui| {
+            card_title(ui, style, "Places");
+        },
+        |_| {},
+        |ui| {
+            let spacing = ui.spacing().item_spacing;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let full_width = ui.available_width();
+            let field_width = (full_width - 2.0 * space::L).max(0.0);
+            ui.add_space(space::S);
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.horizontal(|ui| {
+                    ui.add_space(space::L);
+                    controls::search_input(
+                        ui,
+                        style,
+                        &mut page.place_search,
+                        "Search places",
+                        field_width,
+                        false,
+                    );
+                });
+            });
+            ui.add_space(space::S);
+            line(ui, style);
+            if let Some(error) = page.places_error.as_deref() {
+                ui.add_space(space::M);
+                ui.horizontal(|ui| {
+                    ui.add_space(space::L);
+                    ui.colored_label(style.neg, error);
+                });
+                ui.spacing_mut().item_spacing.y = spacing.y;
+                return;
+            }
+            let searching = !page.place_search.trim().is_empty();
+            let query = page.place_search.clone();
+            let Some(places) = page.places.as_ref() else {
+                ui.spacing_mut().item_spacing.y = spacing.y;
+                return;
+            };
+            let indices: Vec<usize> = if searching {
+                model::search_places(&places.entries, &query)
+            } else {
+                model::visible(&places.entries, &page.folds)
+            };
+            if searching && indices.is_empty() {
+                ui.add_space(space::M);
+                ui.horizontal(|ui| {
+                    ui.add_space(space::L);
+                    ui.label(RichText::new("No places match.").color(style.mute));
+                });
+                ui.spacing_mut().item_spacing.y = spacing.y;
+                return;
+            }
+            let row_h = row_height(density);
+            let body_height = ui.available_height().max(0.0);
+            ScrollArea::vertical()
+                .id_salt("assets places rows")
+                .auto_shrink([false, false])
+                .max_height(body_height)
+                .show_viewport(ui, |ui, viewport| {
+                    let view = crate::table::model::span(
+                        viewport.min.y,
+                        viewport.height(),
+                        row_h,
+                        indices.len(),
+                    );
+                    ui.set_height(view.total);
+                    let origin = ui.max_rect().min;
+                    let row_width = ui.max_rect().width();
+                    let tops = iter::successors(Some(origin.y + view.top), |top| Some(top + row_h));
+                    for (position, top) in view.rows.zip(tops) {
+                        let Some(&entry_index) = indices.get(position) else {
+                            continue;
+                        };
+                        let Some(entry) = places.entries.get(entry_index) else {
+                            continue;
+                        };
+                        let rect = Rect::from_min_size(pos2(origin.x, top), vec2(row_width, row_h));
+                        let selected = entry.spot == page.spot;
+                        let folded = page.folds.get(&entry.spot).copied().unwrap_or(!matches!(
+                            entry.spot,
+                            Spot::All | Spot::Region(_) | Spot::System(_)
+                        ));
+                        draw_place_row(ui, style, sep, entry, selected, folded, rect, &mut outcome);
+                    }
+                });
+            ui.spacing_mut().item_spacing.y = spacing.y;
+        },
+    );
+    if let Some(spot) = outcome.fold {
+        let current = page.folds.get(&spot).copied().unwrap_or(!matches!(
+            spot,
+            Spot::All | Spot::Region(_) | Spot::System(_)
+        ));
+        page.folds.insert(spot, !current);
+    }
+    if let Some(spot) = outcome.pick {
+        page.folds.insert(spot.clone(), false);
+        page.spot = spot;
+    }
+    if let Some(structure) = outcome.name {
+        actions.name_structure = Some(structure);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one row: its style, separators, data, state and the rectangle it fills"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one row: its fill, arrow, cut label, value and context menu"
+)]
+fn draw_place_row(
+    ui: &mut Ui,
+    style: &Style,
+    sep: Separators,
+    entry: &PlaceRow,
+    selected: bool,
+    folded: bool,
+    rect: Rect,
+    outcome: &mut PlaceOutcome,
+) {
+    let row_id = Id::new("Assets places").with((&entry.spot, "row"));
+    let response = ui.interact(rect, row_id, Sense::click());
+    if selected {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, style.sel);
+        let bar = Rect::from_min_size(rect.min, vec2(CHOSEN_BAR, rect.height()));
+        ui.painter()
+            .rect_filled(bar, CornerRadius::ZERO, style.accent);
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, style.row);
+    }
+    ui.painter().hline(
+        rect.x_range(),
+        rect.max.y - 0.5,
+        Stroke::new(1.0, style.row),
+    );
+    let depth = f32::from(u16::try_from(entry.depth).unwrap_or(u16::MAX));
+    let content_left = rect.left() + PLACE_SIDE + depth * PLACE_DEPTH;
+    let arrow_rect = Rect::from_min_size(
+        pos2(content_left, rect.min.y),
+        vec2(PLACE_ARROW_SLOT, rect.height()),
+    );
+    let label_left = content_left + PLACE_ARROW_SLOT + PLACE_ARROW_GAP;
+    let value_text = entry
+        .value
+        .map_or_else(|| fmt::MISSING.to_owned(), |value| fmt::short(value, sep));
+    let value_color = if selected { style.text } else { style.mute };
+    let value_width = ui
+        .painter()
+        .layout_no_wrap(value_text.clone(), text::BODY.font(), value_color)
+        .size()
+        .x;
+    let label_right = (rect.right() - PLACE_SIDE - value_width - space::S).max(label_left);
+    let label_rect =
+        Rect::from_min_max(pos2(label_left, rect.min.y), pos2(label_right, rect.max.y));
+    let label_width = ui
+        .painter()
+        .layout_no_wrap(entry.label.clone(), text::BODY.font(), style.text)
+        .size()
+        .x;
+    let cut = label_width > label_rect.width();
+    let label_response = ui
+        .scope_builder(
+            UiBuilder::new()
+                .max_rect(label_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new(entry.label.as_str())
+                            .font(text::BODY.font())
+                            .color(style.text),
+                    )
+                    .truncate()
+                    .selectable(false),
+                )
+            },
+        )
+        .inner;
+    if let Some(full) = entry.full.as_deref() {
+        if full != entry.label {
+            label_response.on_hover_text(full);
+        }
+    } else if cut {
+        label_response.on_hover_text(&entry.label);
+    }
+    let value_rect = Rect::from_min_size(
+        pos2(rect.right() - PLACE_SIDE - value_width, rect.min.y),
+        vec2(value_width, rect.height()),
+    );
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(value_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.add(
+                Label::new(
+                    RichText::new(value_text.as_str())
+                        .font(text::BODY.font())
+                        .color(value_color),
+                )
+                .selectable(false),
+            );
+        },
+    );
+    let mut arrow_clicked = false;
+    if entry.has_children {
+        crate::table::fold_mark(ui, arrow_rect, folded, style.text);
+        let arrow_response = ui.interact(
+            arrow_rect,
+            Id::new("Assets places").with((&entry.spot, "fold")),
+            Sense::click(),
+        );
+        if arrow_response.clicked() {
+            outcome.fold = Some(entry.spot.clone());
+            arrow_clicked = true;
+        }
+    }
+    if let Some(structure) = entry.structure {
+        response.context_menu(|ui| {
+            if ui.button("Name this structure…").clicked() {
+                outcome.name = Some(structure);
+                ui.close();
+            }
+        });
+    }
+    if response.clicked() && !arrow_clicked {
+        outcome.pick = Some(entry.spot.clone());
+    }
+}
+
+fn card_title(ui: &mut Ui, style: &Style, title: &str) {
+    ui.label(
+        RichText::new(title)
+            .font(text::TITLE.font())
+            .color(style.text),
+    );
+}
+
+fn line(ui: &mut Ui, style: &Style) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(
+        rect.left()..=rect.right(),
+        rect.center().y,
+        Stroke::new(1.0, style.line),
+    );
+}
+
+fn draw_items(
+    ui: &mut Ui,
+    style: &Style,
+    density: Density,
+    sep: Separators,
+    page: &mut AssetsPage,
+    actions: &mut Actions,
+) {
+    let search_for_body = page.item_search.clone();
+    let group = page.group;
+    let columns = page.columns;
+    let mut new_group = None;
+    let mut new_columns = None;
+    let mut clicked_item = None;
+    let items = page.items.as_ref();
+    let facts = page.facts.as_ref();
+    let pick = &page.pick;
+    let spot = &page.spot;
+    table_card(
+        ui,
+        style,
+        |ui| {
+            card_title(ui, style, "Items");
+            controls::search_input(
+                ui,
+                style,
+                &mut page.item_search,
+                "Search items",
+                ITEMS_SEARCH,
+                true,
+            );
+            let options: Vec<(Group, &str)> = Group::ALL
+                .into_iter()
+                .map(|group| (group, group.label()))
+                .collect();
+            if let Some(picked) = one_of(
+                ui,
+                style,
+                "assets items",
+                "Group",
+                group.label(),
+                &options,
+                &mut page.menus.group_open,
+                &mut page.menus.group_rect,
+                true,
+                None,
+            ) {
+                new_group = Some(picked);
+            }
+        },
+        |ui| {
+            draw_columns_chip(
+                ui,
+                style,
+                columns,
+                &mut page.menus.columns_open,
+                &mut page.menus.columns_rect,
+                &mut page.menus.columns_seen,
+                &mut new_columns,
+            );
+        },
+        |ui| {
+            draw_items_body(
+                ui,
+                style,
+                density,
+                sep,
+                items,
+                facts,
+                pick,
+                spot,
+                group,
+                columns,
+                &search_for_body,
+                &mut clicked_item,
+            );
+        },
+    );
+    if let Some(group) = new_group {
+        actions.new_group = Some(group);
+    }
+    if let Some(columns) = new_columns {
+        actions.new_columns = Some(columns);
+    }
+    if let Some(type_id) = clicked_item {
+        actions.set_item = Some(type_id);
+    }
+}
+
+fn draw_columns_chip(
+    ui: &mut Ui,
+    style: &Style,
+    columns: PriceColumns,
+    open: &mut bool,
+    popup_rect: &mut Option<Rect>,
+    seen: &mut Option<u64>,
+    new_columns: &mut Option<PriceColumns>,
+) {
+    let ticked = model::PRICE_COLUMNS
+        .iter()
+        .filter(|column| columns.shown(column.id))
+        .count();
+    let value = if ticked == 0 {
+        "Standard".to_owned()
+    } else {
+        format!("Standard +{ticked}")
+    };
+    let state = if *open {
+        ChipState::Open
+    } else {
+        ChipState::Plain
+    };
+    let anchor = controls::compact_chip(ui, style, "Columns", &value, state);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let mut opened = false;
+    if anchor.clicked() {
+        *open = !*open;
+        opened = *open;
+        if *open {
+            *seen = Some(frame);
+        }
+    }
+    if !*open {
+        return;
+    }
+    if !opened && seen.is_some_and(|seen| frame > seen.saturating_add(1)) {
+        *open = false;
+        *popup_rect = None;
+        return;
+    }
+    *seen = Some(frame);
+    let popup = popup_rect.unwrap_or(Rect::NOTHING);
+    let outside = ui.input(|input| {
+        input.key_pressed(Key::Escape)
+            || (input.pointer.primary_clicked()
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|at| !popup.contains(at) && !anchor.rect.contains(at)))
+    });
+    if outside {
+        *open = false;
+        *popup_rect = None;
+        return;
+    }
+    let id = ui.make_persistent_id("assets columns popup");
+    let left = (anchor.rect.right() - width::POPOVER - 2.0 * space::XS).max(space::XS);
+    let shown = Area::new(id)
+        .order(Order::Foreground)
+        .fixed_pos(pos2(left, anchor.rect.bottom() + space::XS))
+        .show(ui.ctx(), |ui| {
+            crate::kit::sheet_body(ui, style, vec2(space::XS, space::XS), |ui| {
+                ui.set_width(width::POPOVER);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for price in model::PRICE_COLUMNS {
+                    let shown = columns.shown(price.id);
+                    if character_filter::row(ui, style, price.label, None, shown) {
+                        let mut next = columns;
+                        next.set(price.id, !shown);
+                        *new_columns = Some(next);
+                    }
+                }
+            });
+        });
+    *popup_rect = Some(shown.response.rect);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one table: its style, data, filters and the click it reports"
+)]
+fn draw_items_body(
+    ui: &mut Ui,
+    style: &Style,
+    density: Density,
+    sep: Separators,
+    items: Option<&Items>,
+    facts: Option<&Facts>,
+    pick: &Pick,
+    spot: &Spot,
+    group: Group,
+    columns: PriceColumns,
+    search: &str,
+    clicked_item: &mut Option<TypeId>,
+) {
+    let Some(facts) = facts else {
+        return;
+    };
+    let ticked = facts.characters.iter().any(|owner| pick.holds(owner.id));
+    if !ticked {
+        notes::empty(ui, style, "No characters ticked.", None);
+        return;
+    }
+    let Some(items) = items else {
+        return;
+    };
+    if items.entries.is_empty() {
+        let sentence = if search.trim().is_empty() {
+            "No items here."
+        } else {
+            "No items match."
+        };
+        notes::empty(ui, style, sentence, None);
+        return;
+    }
+    let in_column = matches!(
+        spot,
+        Spot::Place(_) | Spot::Loose(_, _) | Spot::Container(_)
+    );
+    let mut columns_list = vec![
+        column("item", "Item", ColumnKind::Text, ITEM_WIDTH),
+        column("character", "Character", ColumnKind::Text, CHARACTER_WIDTH),
+        if in_column {
+            column("in", "In", ColumnKind::Text, PLACE_WIDTH)
+        } else {
+            column("place", "Place", ColumnKind::Text, PLACE_WIDTH)
+        },
+        column("units", "Units", ColumnKind::Number, UNITS_WIDTH),
+        column("volume", "m³", ColumnKind::Number, VOLUME_WIDTH),
+        column("value", "Value", ColumnKind::Money, VALUE_WIDTH),
+    ];
+    for price in model::PRICE_COLUMNS {
+        if columns.shown(price.id) {
+            columns_list.push(column(
+                price.id,
+                price.label,
+                ColumnKind::Money,
+                PRICE_WIDTH,
+            ));
+        }
+    }
+    let mut draw = |ui: &mut Ui, key: u64, column_id: &'static str| -> bool {
+        draw_items_cell(ui, style, sep, density, items, key, column_id)
+    };
+    let response = Table::new(Id::new("Assets"), &columns_list)
+        .fill()
+        .start(BTreeSet::new(), Some((VALUE_COLUMN, Direction::Descending)));
+    let response = if group == Group::None {
+        response
+            .no_arrows()
+            .show_with(ui, style, density, &items.rows, None, &mut draw)
+    } else {
+        response.show_with(ui, style, density, &items.rows, None, &mut draw)
+    };
+    if let Some(key) = response.clicked
+        && let Some(&position) = items.index.get(&key)
+        && let Some(entry) = items.entries.get(position)
+    {
+        *clicked_item = Some(entry.type_id);
+    }
+}
+
+fn column(id: &'static str, label: &str, kind: ColumnKind, width: f32) -> Column {
+    Column {
+        id,
+        label: label.to_owned(),
+        kind,
+        width,
+    }
+}
+
+fn draw_items_cell(
+    ui: &mut Ui,
+    style: &Style,
+    sep: Separators,
+    density: Density,
+    items: &Items,
+    key: u64,
+    column_id: &'static str,
+) -> bool {
+    if let Some(&position) = items.index.get(&key) {
+        let Some(entry) = items.entries.get(position) else {
+            return false;
+        };
+        return match column_id {
+            "item" => {
+                crate::table::cell_icon(ui, row_height(density), entry.type_id);
+                let (response, cut) = cut_cell(ui, &entry.name, style.text);
+                if cut {
+                    response.on_hover_text(&entry.name);
+                }
+                true
+            }
+            "character" => {
+                let (response, cut) = cut_cell(ui, &entry.character, style.text);
+                if entry.character_full != entry.character {
+                    response.on_hover_text(&entry.character_full);
+                } else if cut {
+                    response.on_hover_text(&entry.character);
+                }
+                true
+            }
+            "place" => {
+                let (response, cut) = cut_cell(ui, &entry.place_short, style.text);
+                if entry.place_full != entry.place_short {
+                    response.on_hover_text(&entry.place_full);
+                } else if cut {
+                    response.on_hover_text(&entry.place_short);
+                }
+                true
+            }
+            "in" => {
+                let (response, cut) = cut_cell(ui, &entry.inside, style.text);
+                if let Some(note) = &entry.inside_note {
+                    response.on_hover_text(note);
+                } else if cut {
+                    response.on_hover_text(&entry.inside);
+                }
+                true
+            }
+            "value" => {
+                draw_stack_value(ui, style, sep, entry);
+                true
+            }
+            _ => false,
+        };
+    }
+    let Some(group) = items.groups.get(&key) else {
+        return false;
+    };
+    match column_id {
+        "item" => {
+            let text = items
+                .rows
+                .iter()
+                .find(|row| row.key == key)
+                .and_then(|row| row.cells.first())
+                .map_or("", |cell| cell.text.as_str());
+            let (response, cut) = cut_cell(ui, text, style.text);
+            if cut {
+                response.on_hover_text(text);
+            }
+            true
+        }
+        "value" => {
+            draw_group_value(ui, style, sep, group);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn draw_stack_value(ui: &mut Ui, style: &Style, sep: Separators, entry: &Stack) {
+    if !entry.valued {
+        let (response, _cut) = cut_cell(ui, fmt::MISSING, style.mute);
+        response.on_hover_text(BLUEPRINT_HOVER);
+        return;
+    }
+    if entry.unpriced {
+        let (response, cut) = cut_cell(ui, "Unpriced", style.stale);
+        if cut {
+            response.on_hover_text("Unpriced");
+        }
+        return;
+    }
+    let text = entry
+        .value
+        .map_or_else(|| fmt::MISSING.to_owned(), |value| fmt::short(value, sep));
+    let color = if entry.value.is_some() {
+        style.text
+    } else {
+        style.mute
+    };
+    let (response, cut) = cut_cell(ui, &text, color);
+    if let Some(price) = entry.price {
+        let units = grouped_units(entry.quantity, sep);
+        let price_text = fmt::isk(price, sep);
+        let total = entry
+            .value
+            .map_or_else(|| fmt::MISSING.to_owned(), |value| fmt::isk(value, sep));
+        let lines = [("Units", units.as_str()), ("Price", price_text.as_str())];
+        let receipt = Receipt {
+            title: &entry.name,
+            subtitle: None,
+            lines: &lines,
+            total: ("Value", total.as_str()),
+            source: &entry.price_note,
+        };
+        response.on_hover_ui(|ui| notes::receipt(ui, style, &receipt));
+    } else if cut {
+        response.on_hover_text(&text);
+    }
+}
+
+fn draw_group_value(ui: &mut Ui, style: &Style, sep: Separators, group: &GroupDetail) {
+    let value_text = group.value_text(sep);
+    let count = group.unpriced.len();
+    if count == 0 {
+        let (response, cut) = cut_cell(ui, &value_text, style.text);
+        if cut {
+            response.on_hover_text(&value_text);
+        }
+        return;
+    }
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let marker = ui.add(Label::new(RichText::new(" +").color(style.stale)).selectable(false));
+        if let Some(hover) = group.marker_hover().map(|_| format!("{count} unpriced")) {
+            marker.on_hover_text(hover);
+        }
+        ui.add(
+            Label::new(
+                RichText::new(value_text.as_str())
+                    .font(text::BODY.font())
+                    .color(style.text),
+            )
+            .selectable(false),
+        );
+    });
+}
+
+fn cut_cell(ui: &mut Ui, shown: &str, color: Color32) -> (Response, bool) {
+    let room = ui.available_width();
+    let font = text::BODY.font();
+    let width = ui
+        .painter()
+        .layout_no_wrap(shown.to_owned(), font.clone(), color)
+        .size()
+        .x;
+    let rich = RichText::new(shown).font(font).color(color);
+    let response = ui.add(Label::new(rich).truncate().selectable(false));
+    (response, width > room)
+}
+
+fn apply_actions(ctx: &Context, cx: &mut Shared, page: &mut AssetsPage, actions: Actions) {
+    if actions.update {
+        characters::refresh_all(cx, ctx, true);
+    }
+    if actions.add_character {
+        empty::request(ctx, Page::Characters);
+    }
+    if actions.retry {
+        page.facts_error = None;
+        page.facts_key = None;
+        page.store_loaded = false;
+    }
+    if let Some(pick) = actions.new_pick {
+        page.pick = pick;
+        save_setting(cx, PICK_SETTING, &page.pick.to_text());
+    }
+    if let Some(rule) = actions.new_rule
+        && let Err(error) = cx.store.set_value_price(rule)
+    {
+        cx.notices.push(Notice::error(format!(
+            "Could not save the settings: {error}"
+        )));
+    }
+    if let Some(group) = actions.new_group {
+        page.group = group;
+        save_setting(cx, GROUP_SETTING, group.setting());
+    }
+    if let Some(columns) = actions.new_columns {
+        page.columns = columns;
+        let text = columns.text();
+        let result = if text.is_empty() {
+            cx.store.clear_setting(COLUMNS_SETTING)
+        } else {
+            cx.store.set_setting(COLUMNS_SETTING, &text)
+        };
+        if let Err(error) = result {
+            cx.notices.push(Notice::error(format!(
+                "Could not save the settings: {error}"
+            )));
+        }
+    }
+    if let Some(structure) = actions.name_structure {
+        match cx.store.structure_name(structure) {
+            Ok(text) => {
+                page.dialog = Some(Dialog::new(structure, text.unwrap_or_default()));
+            }
+            Err(error) => cx.notices.push(Notice::error(format!(
+                "Could not read the structure name: {error}"
+            ))),
+        }
+    }
+    if let Some(type_id) = actions.set_item {
+        cx.selection.item = Some(type_id);
+    }
+}
+
+fn save_setting(cx: &mut Shared, key: &str, value: &str) {
+    if let Err(error) = cx.store.set_setting(key, value) {
+        cx.notices.push(Notice::error(format!(
+            "Could not save the settings: {error}"
+        )));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::Write;
+    use std::ops::ControlFlow;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use egui::accesskit::Role;
+    use egui::{Context, Event, vec2};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use mop_core::money::Money;
+    use mop_core::stock::{Asset, CharacterAssets};
+    use mop_esi::character_data::{CharacterData, Fetched, OwnedAssets};
+    use mop_esi::characters::{Character, Login};
+    use mop_esi::error::EsiError;
+    use mop_esi::http::{Http, HttpRequest, HttpResponse};
+    use mop_esi::places::StructureNames;
+    use mop_market::book::PriceRule;
+    use mop_market::error::MarketError;
+    use mop_market::fuzzwork::{BytesHttp, BytesResponse};
+    use mop_sde::{Fetch, FetchError, Sde, import};
+    use mop_store::Density;
+    use mop_store::settings::{RuleTarget, RuleValue};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::Shared;
+    use crate::build::prices::Prices;
+    use crate::characters::short_names;
+    use crate::claims::ClaimsState;
+    use crate::selection::Selection;
+    use crate::session::{NoEve, Saved, Session};
+    use crate::theme::Style;
+    use crate::worker::Worker;
+
+    const NOW: i64 = 1_000_000;
+    const MAIN: u64 = 2_112_000_001;
+    const ALT: u64 = 2_112_000_002;
+    const JITA: i64 = 60_003_760;
+    const HOME_FORT: i64 = 1_035_466_617_946;
+    const RAM: u32 = 11_481;
+    const RIFTER: u32 = 587;
+
+    struct NoNetwork;
+
+    impl Fetch for NoNetwork {
+        fn get_text(&self, _url: &str) -> Result<String, FetchError> {
+            Err(FetchError::Http { status: 503 })
+        }
+
+        fn download(
+            &self,
+            _url: &str,
+            _dest: &mut dyn Write,
+            _progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
+        ) -> Result<u64, FetchError> {
+            Err(FetchError::Http { status: 503 })
+        }
+    }
+
+    struct NoHttp;
+
+    impl BytesHttp for NoHttp {
+        fn get_bytes(
+            &self,
+            _url: &str,
+            _if_none_match: Option<&str>,
+        ) -> Result<BytesResponse, MarketError> {
+            Err(MarketError::Network("not in these tests".to_owned()))
+        }
+    }
+
+    struct NoPlex;
+
+    impl Http for NoPlex {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            Err(EsiError::Network("not in these tests".to_owned()))
+        }
+    }
+
+    fn shared(dir: &TempDir) -> Shared {
+        let db = dir.path().join("sde.sqlite");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../sde/tests/fixtures/sde-3607705");
+        import(&source, &db).expect("the fixture imports");
+        let sde = Sde::open(&db).expect("the fixture opens");
+        let store = mop_store::Store::open(&dir.path().join("user.sqlite"), NOW)
+            .expect("the store opens")
+            .store;
+        Shared {
+            sde: Some(sde),
+            store,
+            worker: Worker::spawn(Context::default(), Box::new(NoNetwork)),
+            market: Arc::new(Prices::new(Box::new(NoHttp))),
+            plex_http: Arc::new(NoPlex),
+            copy_notices: Arc::new(std::sync::Mutex::new(Vec::new())),
+            style: Style::eve_dense(),
+            density: Density::Normal,
+            rail_icons_only: false,
+            refresh_while_open: false,
+            data_dir: dir.path().to_path_buf(),
+            notices: Vec::new(),
+            clock: Box::new(|| NOW),
+            session: Session::new(Box::new(NoEve)),
+            selection: Selection::default(),
+            industry: mop_esi::industry::IndustryData::default(),
+            claims: ClaimsState::default(),
+        }
+    }
+
+    fn asset(
+        item_id: i64,
+        type_id: u32,
+        location_id: i64,
+        quantity: u64,
+        singleton: bool,
+    ) -> Asset {
+        Asset {
+            item_id,
+            type_id,
+            location_id,
+            flag: Some("Hangar".to_owned()),
+            quantity,
+            singleton,
+        }
+    }
+
+    fn character(id: u64, name: &str) -> Character {
+        Character {
+            id,
+            name: name.to_owned(),
+            scopes: BTreeSet::new(),
+            added_at: NOW,
+            login: Login::Ok,
+        }
+    }
+
+    fn data(id: u64, assets: Vec<Asset>) -> CharacterData {
+        CharacterData {
+            character_id: id,
+            assets: Some(Fetched {
+                data: OwnedAssets {
+                    assets: CharacterAssets {
+                        character_id: i64::try_from(id).expect("an id"),
+                        updated: Some(NOW - 600),
+                        assets,
+                    },
+                    names: BTreeMap::new(),
+                },
+                fetched_at: NOW - 600,
+                last_modified: None,
+                expires: None,
+            }),
+            orders: None,
+            jobs: None,
+            wallet: None,
+        }
+    }
+
+    fn set_main(cx: &mut Shared) {
+        cx.session.set_saved(Saved {
+            characters: vec![character(MAIN, "Main")],
+            data: vec![data(
+                MAIN,
+                vec![
+                    asset(1, RAM, JITA, 40, false),
+                    asset(2, RAM, HOME_FORT, 120, false),
+                    asset(9_001, RIFTER, JITA, 1, true),
+                ],
+            )],
+            structures: StructureNames::new(),
+        });
+        cx.session.mark_loaded();
+    }
+
+    fn set_two(cx: &mut Shared) {
+        cx.session.set_saved(Saved {
+            characters: vec![character(MAIN, "Main"), character(ALT, "Alt")],
+            data: vec![
+                data(
+                    MAIN,
+                    vec![
+                        asset(1, RAM, JITA, 40, false),
+                        asset(2, RAM, HOME_FORT, 120, false),
+                        asset(9_001, RIFTER, JITA, 1, true),
+                    ],
+                ),
+                data(ALT, vec![asset(5_001, RAM, JITA, 60, false)]),
+            ],
+            structures: StructureNames::new(),
+        });
+        cx.session.mark_loaded();
+    }
+
+    struct Bench {
+        shared: Shared,
+        page: AssetsPage,
+    }
+
+    fn harness(shared: Shared) -> Harness<'static, Bench> {
+        let style = shared.style;
+        let ready = std::cell::Cell::new(false);
+        let mut harness = Harness::builder()
+            .with_size(vec2(1280.0, 900.0))
+            .build_ui_state(
+                move |ui, state: &mut Bench| {
+                    style.apply(ui.ctx());
+                    if !ready.replace(true) {
+                        return;
+                    }
+                    show(ui, &mut state.shared, &mut state.page);
+                },
+                Bench {
+                    shared,
+                    page: AssetsPage::default(),
+                },
+            );
+        harness.run_steps(3);
+        harness
+    }
+
+    fn click_role<S>(harness: &mut Harness<'_, S>, role: Role, label: &str) {
+        harness.get_by_role_and_label(role, label).click();
+        harness.run_steps(3);
+    }
+
+    fn type_into<S>(harness: &mut Harness<'_, S>, label: &str, text: &str) {
+        harness
+            .get_by_role_and_label(Role::TextInput, label)
+            .click();
+        harness.run_steps(1);
+        harness.event(Event::Text(text.to_owned()));
+        harness.run_steps(3);
+    }
+
+    #[test]
+    fn fact_reads_stays_the_same_over_idle_frames_typing_a_pick_a_group_change_and_settings() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        set_two(&mut cx);
+        let mut harness = harness(cx);
+        let reads = harness.state().page.fact_reads;
+        assert_eq!(reads, 1, "one read at start");
+
+        harness.run_steps(5);
+        assert_eq!(harness.state().page.fact_reads, reads, "idle frames");
+
+        type_into(&mut harness, "Search places", "jit");
+        type_into(&mut harness, "Search items", "ram");
+        assert_eq!(harness.state().page.fact_reads, reads, "typing");
+
+        click_role(&mut harness, Role::Button, "Characters All");
+        harness.get_by_role_and_label(Role::CheckBox, "Alt").click();
+        harness.run_steps(3);
+        harness.key_press(Key::Escape);
+        harness.run_steps(2);
+        assert_eq!(
+            harness.state().page.pick,
+            Pick::Only(BTreeSet::from([MAIN]))
+        );
+        assert_eq!(harness.state().page.fact_reads, reads, "a pick");
+
+        click_role(&mut harness, Role::Button, "Group None");
+        click_role(&mut harness, Role::Button, "Character");
+        assert_eq!(harness.state().page.group, Group::Character);
+        assert_eq!(harness.state().page.fact_reads, reads, "a group change");
+
+        click_role(&mut harness, Role::Button, "Columns Standard");
+        harness
+            .get_by_role_and_label(Role::CheckBox, "Forge sell")
+            .click();
+        harness.run_steps(3);
+        harness.key_press(Key::Escape);
+        harness.run_steps(2);
+        assert_eq!(harness.state().page.fact_reads, reads, "a saved setting");
+        assert_eq!(
+            harness
+                .state_mut()
+                .shared
+                .store
+                .setting(COLUMNS_SETTING)
+                .expect("the setting reads"),
+            Some("forge_sell".to_owned())
+        );
+    }
+
+    #[test]
+    fn fact_reads_rises_once_after_a_price_rule_a_hub_and_a_short_name_change() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        set_two(&mut cx);
+        let mut harness = harness(cx);
+        let mut reads = harness.state().page.fact_reads;
+
+        // The Prices chip saves the app-wide value price.
+        click_role(&mut harness, Role::Button, "Prices Forge sell 5%");
+        click_role(&mut harness, Role::Button, "Forge buy max");
+        reads += 1;
+        assert_eq!(harness.state().page.fact_reads, reads, "value price");
+        harness.run_steps(5);
+        assert_eq!(harness.state().page.fact_reads, reads, "value price once");
+        assert_eq!(
+            harness
+                .state_mut()
+                .shared
+                .store
+                .value_price()
+                .expect("the value price"),
+            PriceRule::HighestBuy
+        );
+
+        harness
+            .state_mut()
+            .shared
+            .store
+            .set_price_rule(
+                RuleTarget::Item(RAM),
+                Some(RuleValue::Fixed(
+                    Money::parse_isk("10.00").expect("a price"),
+                )),
+                NOW,
+            )
+            .expect("the rule saves");
+        harness.run_steps(3);
+        reads += 1;
+        assert_eq!(harness.state().page.fact_reads, reads, "a price rule");
+        harness.run_steps(5);
+        assert_eq!(harness.state().page.fact_reads, reads, "a price rule once");
+
+        let id = harness
+            .state_mut()
+            .shared
+            .store
+            .add_hub("Home hub")
+            .expect("the hub");
+        harness.run_steps(3);
+        reads += 1;
+        assert_eq!(harness.state().page.fact_reads, reads, "a hub");
+        harness.run_steps(5);
+        assert_eq!(harness.state().page.fact_reads, reads, "a hub once");
+        assert!(id > 0);
+
+        let ctx = harness.ctx.clone();
+        assert!(short_names::set(
+            &ctx,
+            &mut harness.state_mut().shared,
+            MAIN,
+            "Mainny"
+        ));
+        harness.run_steps(3);
+        reads += 1;
+        assert_eq!(harness.state().page.fact_reads, reads, "a short name");
+        harness.run_steps(5);
+        assert_eq!(harness.state().page.fact_reads, reads, "a short name once");
+        let facts = harness.state().page.facts.as_ref().expect("the facts");
+        let main = facts
+            .characters
+            .iter()
+            .find(|owner| owner.id == MAIN)
+            .expect("Main");
+        assert_eq!(main.short, "Mainny");
+    }
+
+    #[test]
+    fn the_old_character_filter_is_carried_over_to_the_new_key_once() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        set_two(&mut cx);
+        cx.store
+            .set_setting(OLD_FILTER_SETTING, &ALT.to_string())
+            .expect("the old filter saves");
+        let mut harness = harness(cx);
+
+        assert_eq!(
+            harness.state().page.pick,
+            Pick::Only(BTreeSet::from([MAIN]))
+        );
+        assert_eq!(
+            harness
+                .state_mut()
+                .shared
+                .store
+                .setting(PICK_SETTING)
+                .expect("the new key reads"),
+            Some(MAIN.to_string())
+        );
+        assert_eq!(
+            harness
+                .state_mut()
+                .shared
+                .store
+                .setting(OLD_FILTER_SETTING)
+                .expect("the old key reads"),
+            Some(ALT.to_string()),
+            "the old setting is left alone"
+        );
+        assert_eq!(harness.state().page.old_filter, None);
+    }
+
+    #[test]
+    fn when_the_picked_row_vanishes_the_page_picks_all_places() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        set_main(&mut cx);
+        let mut harness = harness(cx);
+        let items_left = harness.get_by_label("Items").rect().min.x;
+        let place = harness
+            .query_all_by_label("Jita 4-4")
+            .map(|node| node.rect())
+            .find(|rect| rect.center().x < items_left)
+            .expect("the Jita place row");
+        let pos = place.center();
+        harness.hover_at(pos);
+        for pressed in [true, false] {
+            harness.event(Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        harness.run_steps(3);
+        assert_eq!(harness.state().page.spot, Spot::Place(JITA));
+
+        let reads = harness.state().page.fact_reads;
+        harness
+            .state_mut()
+            .shared
+            .session
+            .replace(data(MAIN, vec![asset(2, RAM, HOME_FORT, 120, false)]));
+        harness.run_steps(3);
+        assert_eq!(harness.state().page.fact_reads, reads + 1);
+        assert_eq!(harness.state().page.spot, Spot::All);
+    }
+}
