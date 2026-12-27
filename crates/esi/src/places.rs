@@ -91,7 +91,8 @@ pub fn name_structures(
                 continue;
             }
         }
-        report.asked += 1;
+        // Counts the places asked in one run, far from the top of usize.
+        report.asked = report.asked.saturating_add(1);
         match check(&mut layer, auth, &usable, id, names.get(&id), now) {
             Ok(Check::Entry(entry)) => {
                 names.insert(id, entry);

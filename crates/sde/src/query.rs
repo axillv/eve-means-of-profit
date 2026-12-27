@@ -312,8 +312,9 @@ fn rank(lower: &str, needle: &str) -> u8 {
 fn later_word_starts_with(lower: &str, needle: &str) -> bool {
     lower.char_indices().any(|(index, c)| {
         (c == ' ' || c == '-')
-            && lower
-                .get(index + c.len_utf8()..)
+            && index
+                .checked_add(c.len_utf8())
+                .and_then(|next| lower.get(next..))
                 .is_some_and(|rest| rest.starts_with(needle))
     })
 }

@@ -6,12 +6,17 @@
 pub fn group_thousands(n: i64) -> String {
     let digits = n.unsigned_abs().to_string();
     let len = digits.len();
-    let mut out = String::with_capacity(len + len / 3 + 1);
+    // The longest i64 has 19 digits, 6 commas and a sign.
+    let mut out = String::with_capacity(26);
     if n < 0 {
         out.push('-');
     }
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (len - i).is_multiple_of(3) {
+        if i > 0
+            && len
+                .checked_sub(i)
+                .is_some_and(|left| left.is_multiple_of(3))
+        {
             out.push(',');
         }
         out.push(c);

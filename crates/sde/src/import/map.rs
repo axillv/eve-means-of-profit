@@ -201,8 +201,8 @@ fn security_millionths(text: &str) -> Option<i32> {
     let power = 10_i128.checked_pow(scale.unsigned_abs())?;
     let millionths = if scale >= 0 {
         all_digits.checked_mul(power)?
-    } else if all_digits % power == 0 {
-        all_digits / power
+    } else if all_digits.checked_rem(power)? == 0 {
+        all_digits.checked_div(power)?
     } else {
         return None;
     };

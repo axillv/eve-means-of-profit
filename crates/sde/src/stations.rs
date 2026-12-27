@@ -377,9 +377,9 @@ fn roman(number: u32) -> Option<String> {
     let mut rest = number;
     let mut text = String::new();
     for (value, numeral) in NUMERALS {
-        while rest >= value {
+        while let Some(left) = rest.checked_sub(value) {
             text.push_str(numeral);
-            rest -= value;
+            rest = left;
         }
     }
     Some(text)
