@@ -814,7 +814,8 @@ mod gates {
 }
 
 /// The two scripts that decide whether checks count as passed, run against made-up GitHub answers.
-#[cfg(all(test, unix))]
+#[cfg(unix)]
+#[cfg(test)]
 mod earlier_checks {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -995,9 +996,11 @@ if [ -n "$filter" ]; then jq -r "$filter" "$ANSWERS/$file"; else cat "$ANSWERS/$
             let bad = run(COMMIT, "main", "push", status, conclusion);
             github.runs(std::slice::from_ref(&bad));
             github.refuses("run 7 for");
-            // Nor does a pass beside it hide it.
+            // Nor does a pass beside it hide it, in either order.
             let good = run(COMMIT, "main", "push", "completed", "\"success\"");
-            github.runs(&[good, bad]);
+            github.runs(&[good.clone(), bad.clone()]);
+            github.refuses("run 7 for");
+            github.runs(&[bad, good]);
             github.refuses("run 7 for");
         }
     }
