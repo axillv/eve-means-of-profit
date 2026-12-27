@@ -14,7 +14,7 @@ use mop_market::book::PriceRule;
 use mop_store::StoreError;
 
 use crate::Shared;
-use crate::build::inputs::price_text;
+use crate::build::inputs::rule_name;
 use crate::net_worth::Range;
 use crate::net_worth::data::load::{Loaded, load};
 use crate::net_worth::data::pricer::PriceSource;
@@ -220,7 +220,7 @@ fn loaded_body(cx: &mut Shared, loaded: &Loaded, price: PriceRule) -> Body {
     let hover = format!(
         "{} ISK · {}",
         last.total.format_isk(),
-        basis_text(price_text(price), last.source),
+        basis_text(rule_name(price), last.source),
     );
     let since = summary.and_then(|summary| summary.since);
     let change = since.map(|since| {
@@ -274,7 +274,7 @@ fn change_hover_text(since: Since, price: PriceRule) -> String {
     format!(
         "{} ISK at {}, since {}",
         since.change.amount.format_isk(),
-        price_text(price),
+        rule_name(price),
         utc_text(since.from_at),
     )
 }
@@ -443,8 +443,8 @@ fn month_name(month: &str) -> Option<&'static str> {
     })
 }
 
-/// The price source after the rule's name: `Forge sell, 5% price · 9 Sep 01:30` for a copy,
-/// `Forge sell, 5% price · 9 Sep` for a history day, else the name alone.
+/// The price source after the rule's name: `Forge sell 5% · 9 Sep 01:30` for a copy,
+/// `Forge sell 5% · 9 Sep` for a history day, else the name alone.
 pub(super) fn basis_text(label: &str, source: PriceSource) -> String {
     match source {
         PriceSource::Copy {
@@ -529,7 +529,7 @@ mod tests {
         let (change, split) = hover_texts(Some(since), PriceRule::SellFivePercent);
         assert_eq!(
             change.as_deref(),
-            Some("7,708,667.89 ISK at Forge sell, 5% price, since 2001-09-02 01:46")
+            Some("7,708,667.89 ISK at Forge sell 5%, since 2001-09-02 01:46")
         );
         assert_eq!(
             split.as_deref(),
@@ -569,7 +569,7 @@ mod tests {
         let since = since(999_914_400, "804,000.00", "192,000.00", "612,000.00");
         assert_eq!(
             change_hover_text(since, PriceRule::SellFivePercent),
-            "804,000.00 ISK at Forge sell, 5% price, since 2001-09-08 02:00"
+            "804,000.00 ISK at Forge sell 5%, since 2001-09-08 02:00"
         );
     }
 
@@ -595,7 +595,7 @@ mod tests {
     }
     #[test]
     fn basis_text_names_the_copy_time_or_the_history_day() {
-        let label = "Forge sell, 5% price";
+        let label = "Forge sell 5%";
         assert_eq!(
             basis_text(
                 label,
@@ -603,7 +603,7 @@ mod tests {
                     published_at: Some(999_999_000)
                 }
             ),
-            "Forge sell, 5% price · 9 Sep 01:30"
+            "Forge sell 5% · 9 Sep 01:30"
         );
         assert_eq!(
             basis_text(
@@ -612,7 +612,7 @@ mod tests {
                     newest_day: Some(11_567)
                 }
             ),
-            "Forge sell, 5% price · 2 Sep"
+            "Forge sell 5% · 2 Sep"
         );
         assert_eq!(
             basis_text(label, PriceSource::Copy { published_at: None }),

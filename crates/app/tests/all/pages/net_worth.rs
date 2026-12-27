@@ -185,7 +185,7 @@ fn the_today_net_worth_block_shows_the_total_its_change_and_the_basis() {
     let tip = crate::ui::hover(&mut harness, "18.31 M ISK");
     assert!(
         tip.iter()
-            .any(|text| text == "18,308,667.89 ISK · Forge sell, 5% price · 9 Sep 01:30"),
+            .any(|text| text == "18,308,667.89 ISK · Forge sell 5% · 9 Sep 01:30"),
         "{tip:?}"
     );
     assert!(shown(&harness, "+7.71 M"), "the change shows");
@@ -194,8 +194,7 @@ fn the_today_net_worth_block_shows_the_total_its_change_and_the_basis() {
         shown(&harness, "Price moves +192 K, everything else +7.52 M"),
         "the change splits into price moves and everything else"
     );
-    let change_hover =
-        "7,708,667.89 ISK at Forge sell, 5% price, since 2001-09-02 01:46".to_owned();
+    let change_hover = "7,708,667.89 ISK at Forge sell 5%, since 2001-09-02 01:46".to_owned();
     assert_eq!(
         crate::ui::hover(&mut harness, "+7.71 M"),
         vec![change_hover],
@@ -264,7 +263,7 @@ fn one_today_net_worth_point_has_no_change_and_names_the_unpriced_types() {
     assert!(
         !total_tip
             .iter()
-            .any(|text| text.contains(" at Forge sell, 5% price, since ")),
+            .any(|text| text.contains(" at Forge sell 5%, since ")),
         "a single point has no change hover: {total_tip:?}"
     );
     assert!(
@@ -277,7 +276,7 @@ fn one_today_net_worth_point_has_no_change_and_names_the_unpriced_types() {
     assert!(
         !texts
             .iter()
-            .any(|text| text.contains(" at Forge sell, 5% price, since ")),
+            .any(|text| text.contains(" at Forge sell 5%, since ")),
         "no change hover exists: {texts:?}"
     );
     assert!(
@@ -330,7 +329,7 @@ fn stored_points_show_without_a_login() {
     );
     assert_eq!(
         crate::ui::hover(&mut harness, "+7.71 M"),
-        vec!["7,708,667.89 ISK at Forge sell, 5% price, since 2001-09-02 01:46".to_owned()],
+        vec!["7,708,667.89 ISK at Forge sell 5%, since 2001-09-02 01:46".to_owned()],
         "the change's hover names its amount, basis and earlier point"
     );
     assert_eq!(
@@ -464,7 +463,7 @@ fn the_today_net_worth_block_reloads_after_the_page_was_hidden() {
     );
     assert_eq!(
         crate::ui::hover(&mut harness, "+804 K"),
-        vec!["804,000.00 ISK at Forge sell, 5% price, since 2001-09-08 02:00".to_owned()],
+        vec!["804,000.00 ISK at Forge sell 5%, since 2001-09-08 02:00".to_owned()],
         "the change's hover names yesterday's point"
     );
     assert_eq!(

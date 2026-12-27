@@ -32,10 +32,10 @@ fn a_plan_shows_its_rule_and_a_pick_saves_it_at_once() {
     let mut harness = start(&env);
     harness.run();
     assert!(shown(&harness, "Buy rule"));
-    assert_eq!(chip_value(&harness, "Prices"), "Forge buy highest");
+    assert_eq!(chip_value(&harness, "Prices"), "Forge buy max");
 
     open_chip(&mut harness, "Prices");
-    click(&mut harness, "Forge sell, weighted average");
+    click(&mut harness, "Forge sell average");
     assert_eq!(chip_value(&harness, "Prices"), "Forge sell average");
     assert_eq!(
         stored_rule(&env, "Buy rule"),
@@ -86,11 +86,11 @@ fn a_new_plan_takes_the_default_rule_and_an_older_plan_keeps_its_own() {
     harness.run();
 
     create_plan(&mut harness, "hobgoblin", "Hobgoblin II", "10");
-    assert_eq!(chip_value(&harness, "Prices"), "Forge buy middle");
+    assert_eq!(chip_value(&harness, "Prices"), "Forge buy median");
     assert_eq!(stored_rule(&env, "Hobgoblin II × 10"), PriceRule::BuyMedian);
 
     open_plan(&mut harness, "Old buy");
-    assert_eq!(chip_value(&harness, "Prices"), "Forge buy highest");
+    assert_eq!(chip_value(&harness, "Prices"), "Forge buy max");
 
     open_plan(&mut harness, "Old walk");
     assert_eq!(chip_value(&harness, "Prices"), "Forge sell 5%");

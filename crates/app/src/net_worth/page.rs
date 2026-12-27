@@ -20,6 +20,7 @@ use mop_store::net_worth::ImportReport;
 use mop_store::{NetWorthSettings, Store, StoreError};
 
 use crate::Shared;
+use crate::build::inputs::rule_name;
 use crate::characters;
 use crate::empty;
 use crate::kit::cards::table_card;
@@ -43,7 +44,6 @@ use crate::status::{Notice, logfile};
 use crate::table::model::{Cell, Column, ColumnKind, Row, SortKey, row_height};
 use crate::table::{HEADER_HEIGHT, Table};
 use crate::theme::{Style, height, space, text};
-use crate::wallet::data::rule_label;
 
 /// One day, in seconds.
 const ONE_DAY: i64 = 86_400;
@@ -614,7 +614,7 @@ fn refresh_model(page: &mut NetWorthPage, cx: &mut Shared, now: i64, sep: Separa
     let names = display_names(cx);
     // The points keep the words of what they were read for until the next ones are in.
     let (range, price) = page.read_for.unwrap_or((page.range, page.price));
-    let price = rule_label(price);
+    let price = rule_name(price);
     let from = range_start(range, now);
     let range_days = range.days();
     let name_fn = |key: &CharacterKey| name_of(key, &names);
@@ -1003,7 +1003,7 @@ fn draw_chips(
         .collect();
     let price_options: Vec<(PriceRule, &str)> = crate::build::inputs::PRICE_RULES
         .into_iter()
-        .map(|rule| (rule, rule_label(rule)))
+        .map(|rule| (rule, rule_name(rule)))
         .collect();
     let mut open_range = page.menus.range;
     let mut open_price = page.menus.price;
@@ -1036,7 +1036,7 @@ fn draw_chips(
             &style,
             "net worth",
             "Prices",
-            rule_label(price),
+            rule_name(price),
             &price_options,
             &mut open_price,
             &mut price_rect,

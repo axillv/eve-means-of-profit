@@ -15,7 +15,7 @@ use mop_market::fuzzwork::Side;
 use mop_store::Density;
 
 use crate::Shared;
-use crate::build::inputs::PRICE_RULES;
+use crate::build::inputs::{PRICE_RULES, rule_name};
 use crate::characters;
 use crate::empty;
 use crate::kit::cards::{Setup, setup_card_with, table_card};
@@ -32,7 +32,6 @@ use crate::status::Notice;
 use crate::table::Table;
 use crate::table::model::{Column, ColumnKind, Direction, row_height};
 use crate::theme::{Style, space, text, width};
-use crate::wallet::data::rule_label;
 use crate::wallet::page::age_words;
 
 use super::data::{self, StoreInputs};
@@ -81,7 +80,9 @@ const PLACE_WIDTH: Width = Width(158.0, 100.0);
 const UNITS_WIDTH: Width = Width(98.0, 82.0);
 const VOLUME_WIDTH: Width = Width(88.0, 68.0);
 const VALUE_WIDTH: Width = Width(90.0, 66.0);
-const PRICE_WIDTH: Width = Width(110.0, 90.0);
+const PRICE_WIDTH: Width = Width(112.0, 104.0);
+/// The sell average's column: its heading is the longest.
+const AVERAGE_WIDTH: Width = Width(130.0, 122.0);
 /// The width of the compact Items search field.
 const ITEMS_SEARCH: f32 = 180.0;
 /// The column of the Items table that holds the value.
@@ -712,7 +713,7 @@ fn draw_setup(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage, actions: &mut
     };
     let price_options: Vec<(PriceRule, &str)> = PRICE_RULES
         .into_iter()
-        .map(|rule| (rule, rule_label(rule)))
+        .map(|rule| (rule, rule_name(rule)))
         .collect();
     let mut open_prices = page.menus.prices_open;
     let mut prices_rect = page.menus.prices_rect;
@@ -744,7 +745,7 @@ fn draw_setup(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage, actions: &mut
                 &style,
                 "assets prices",
                 "Prices",
-                rule_label(rule_shown),
+                rule_name(rule_shown),
                 &price_options,
                 &mut open_prices,
                 &mut prices_rect,
@@ -1391,7 +1392,12 @@ fn draw_items_body(
     ];
     for price in model::PRICE_COLUMNS {
         if columns.shown(price.id) {
-            wanted.push((price.id, price.label, ColumnKind::Money, PRICE_WIDTH));
+            let width = if price.id == "sell_average" {
+                AVERAGE_WIDTH
+            } else {
+                PRICE_WIDTH
+            };
+            wanted.push((price.id, price.label, ColumnKind::Money, width));
         }
     }
     let widths: Vec<Width> = wanted.iter().map(|(_, _, _, width)| *width).collect();
@@ -1941,7 +1947,7 @@ mod tests {
 
         click_role(&mut harness, Role::Button, "Columns Standard");
         harness
-            .get_by_role_and_label(Role::CheckBox, "Forge sell")
+            .get_by_role_and_label(Role::CheckBox, "Forge sell min")
             .click();
         harness.run_steps(3);
         harness.key_press(Key::Escape);

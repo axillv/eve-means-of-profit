@@ -640,16 +640,19 @@ mod tests {
         let jeve = jeve_profile();
         let (mut harness, _) = start(&env, &jeve, Vec::new(), CountingForge::all_rows());
         harness.run();
-        assert!(!shown(&harness, "Forge sell"), "no price column at start");
+        assert!(
+            !shown(&harness, "Forge sell min"),
+            "no price column at start"
+        );
 
         click(&mut harness, "Columns Standard");
-        for label in ["Forge sell", "Forge buy", "Sell average"] {
+        for label in ["Forge sell min", "Forge buy max", "Forge sell average"] {
             click_role_label(&mut harness, egui::accesskit::Role::CheckBox, label);
         }
         // The popover stays open while ticking: its checkbox is still drawn beside the header.
         assert_eq!(
             harness
-                .query_all_by_label("Forge sell")
+                .query_all_by_label("Forge sell min")
                 .filter(|node| node.accesskit_node().role() == egui::accesskit::Role::CheckBox)
                 .count(),
             1
@@ -703,13 +706,13 @@ mod tests {
         drop(harness);
         let (mut harness, _) = start(&env, &jeve, Vec::new(), CountingForge::all_rows());
         harness.run();
-        for label in ["Forge sell", "Forge buy", "Sell average"] {
+        for label in ["Forge sell min", "Forge buy max", "Forge sell average"] {
             assert!(shown(&harness, label), "{label} is shown again");
         }
 
         // Unticking all clears the setting.
         click(&mut harness, "Columns Standard +3");
-        for label in ["Forge sell", "Forge buy", "Sell average"] {
+        for label in ["Forge sell min", "Forge buy max", "Forge sell average"] {
             click_role_label(&mut harness, egui::accesskit::Role::CheckBox, label);
         }
         harness.key_press(Key::Escape);
