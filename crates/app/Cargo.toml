@@ -39,7 +39,7 @@ winresource = "0.1"
 bzip2 = "0.6.1"
 egui_kittest = { version = "0.36.2", features = ["eframe", "wgpu", "snapshot"] }
 flate2 = "1.1.10"
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde_json = "1.0.154"
 tempfile = "3.27.0"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
