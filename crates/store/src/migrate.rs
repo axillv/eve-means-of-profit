@@ -644,6 +644,15 @@ ALTER TABLE net_worth_records ADD COLUMN contract_collateral INTEGER;
 ALTER TABLE net_worth_records ADD COLUMN contract_set INTEGER REFERENCES item_sets (id);
 ";
 
+/// The hidden points step of the user database layout: the moments of the net worth history the
+/// player took off the chart. The records of those moments stay as they are.
+const HIDDEN_POINTS_LAYOUT: &str = "
+CREATE TABLE net_worth_hidden_points (
+    at INTEGER PRIMARY KEY,
+    hidden_at INTEGER NOT NULL
+);
+";
+
 /// One layout step: the SQL that builds it and, optionally, the data it copies after that SQL.
 struct Step {
     sql: &'static str,
@@ -671,6 +680,10 @@ const STEPS: &[Step] = &[
     },
     Step {
         sql: CONTRACTS_LAYOUT,
+        after: None,
+    },
+    Step {
+        sql: HIDDEN_POINTS_LAYOUT,
         after: None,
     },
 ];

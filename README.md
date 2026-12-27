@@ -59,6 +59,10 @@ Net worth counts your open contracts in two lines:
 
 Contracts offered to you count once you accept them. Contracts you made for your corporation do not count.
 
+### Net worth
+
+The chart shows the last update of each day. To take a wrong one off, right-click it and choose Remove point. It leaves the chart and the totals, and the day shows its update before that, if it has one. The point stays saved: Removed points, beside the filters, lists every one with a Bring back button.
+
 ## Install
 
 Downloads are on the [releases page](https://github.com/axillv/eve-means-of-profit/releases). The first version is 0.1.0. If the page is empty, it is not out yet. In the file names below, `<version>` is the version number.

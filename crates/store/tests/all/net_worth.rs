@@ -431,4 +431,146 @@ mod tests {
             "{err}"
         );
     }
+    /// Two characters over three updates: the second update holds 48 billion where 4.8 was right.
+    fn three_updates(store: &mut Store) -> Vec<Record> {
+        let records = vec![
+            seen(a(), 1_000, with_assets(&[(34, 900)])),
+            seen(b(), 1_000, wallet_only("50.25")),
+            seen(a(), 2_000, wallet_only("48000000000.01")),
+            seen(b(), 2_000, wallet_only("51.75")),
+            seen(a(), 3_000, wallet_only("4800000000.02")),
+        ];
+        for record in &records {
+            store.add_record(record).expect("add");
+        }
+        records
+    }
+
+    #[test]
+    fn a_hidden_point_leaves_every_character_s_records_and_comes_back_unchanged() {
+        let (_dir, path, mut store) = open_temp();
+        let all = three_updates(&mut store);
+
+        assert!(store.hide_point(2_000, 5_000).expect("hide"));
+
+        let left = vec![all[0].clone(), all[1].clone(), all[4].clone()];
+        assert_eq!(store.records(0, 9_000).expect("records"), left);
+        assert_eq!(store.hidden_points().expect("hidden"), vec![2_000]);
+        // Nothing is deleted, and the choice is still there after a restart.
+        drop(store);
+        let stored: i64 = raw(&path)
+            .query_row("SELECT count(*) FROM net_worth_records", [], |row| {
+                row.get(0)
+            })
+            .expect("count");
+        assert_eq!(stored, 5);
+        let mut store = Store::open(&path, 6_000).expect("reopen").store;
+        assert_eq!(store.records(0, 9_000).expect("records"), left);
+
+        assert!(store.show_point(2_000).expect("show"));
+
+        assert_eq!(store.records(0, 9_000).expect("records"), all);
+        assert_eq!(store.hidden_points().expect("hidden"), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn after_a_hidden_point_each_character_carries_its_last_shown_record() {
+        let (_dir, _path, mut store) = open_temp();
+        let all = three_updates(&mut store);
+        store.hide_point(2_000, 5_000).expect("hide");
+
+        // b has no record at 3,000: its 50.25 from the first update stands in, not the hidden 51.75.
+        assert_eq!(
+            store.records(2_500, 3_500).expect("records"),
+            vec![all[0].clone(), all[1].clone(), all[4].clone()],
+            "a's first record comes before its own at 3,000"
+        );
+        assert_eq!(
+            store.records(9_000, 9_000).expect("records"),
+            vec![all[1].clone(), all[4].clone()]
+        );
+    }
+
+    #[test]
+    fn a_hidden_point_can_be_read_as_if_it_were_shown_while_the_others_stay_hidden() {
+        let (_dir, _path, mut store) = open_temp();
+        let all = three_updates(&mut store);
+        store.hide_point(1_000, 5_000).expect("hide");
+        store.hide_point(2_000, 5_000).expect("hide");
+        store.hide_point(3_000, 5_000).expect("hide");
+
+        assert_eq!(
+            store.hidden_points().expect("hidden"),
+            vec![3_000, 2_000, 1_000]
+        );
+        assert_eq!(
+            store.hidden_point_records(2_000).expect("records"),
+            vec![all[2].clone(), all[3].clone()]
+        );
+        // b's record at 2,000 is hidden, so only a is known at 3,000.
+        assert_eq!(
+            store.hidden_point_records(3_000).expect("records"),
+            vec![all[4].clone()]
+        );
+        store.show_point(1_000).expect("show");
+        assert_eq!(
+            store.hidden_point_records(3_000).expect("records"),
+            vec![all[0].clone(), all[1].clone(), all[4].clone()]
+        );
+    }
+
+    #[test]
+    fn hiding_the_moment_a_character_was_removed_does_not_bring_it_back() {
+        let (_dir, _path, mut store) = open_temp();
+        let first = seen(b(), 1_000, wallet_only("50.25"));
+        let removed = Record {
+            character: b(),
+            at: 2_000,
+            snapshot: Snapshot::Removed,
+        };
+        let later = seen(a(), 3_000, wallet_only("7.00"));
+        for record in [&first, &removed, &later] {
+            store.add_record(record).expect("add");
+        }
+        store.hide_point(2_000, 5_000).expect("hide");
+
+        assert_eq!(
+            store.records(0, 9_000).expect("records"),
+            vec![first, removed, later.clone()]
+        );
+        assert_eq!(store.records(3_000, 9_000).expect("records"), vec![later]);
+    }
+
+    #[test]
+    fn only_a_recorded_moment_can_be_hidden_and_only_once() {
+        let (_dir, _path, mut store) = open_temp();
+        three_updates(&mut store);
+
+        assert!(!store.hide_point(1_999, 5_000).expect("no such moment"));
+        assert!(store.hide_point(2_000, 5_000).expect("hide"));
+        assert!(!store.hide_point(2_000, 6_000).expect("hidden already"));
+        assert!(!store.show_point(1_000).expect("not hidden"));
+        assert_eq!(store.hidden_points().expect("hidden"), vec![2_000]);
+    }
+
+    #[test]
+    fn importing_again_does_not_bring_a_hidden_point_back() {
+        let (_dir, _path, mut store) = open_temp();
+        let list = vec![
+            imported(a(), 1_000, imported_jeve()),
+            imported(a(), 2_000, imported_jeve()),
+        ];
+        store.import_records(&list).expect("import");
+        store.hide_point(2_000, 5_000).expect("hide");
+
+        let again = store.import_records(&list).expect("import again");
+
+        assert_eq!((again.added, again.duplicates), (0, 2));
+        assert_eq!(
+            store.records(0, 9_000).expect("records"),
+            list.get(..1).expect("the first")
+        );
+        store.show_point(2_000).expect("show");
+        assert_eq!(store.records(0, 9_000).expect("records"), list);
+    }
 }

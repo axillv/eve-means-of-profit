@@ -122,6 +122,7 @@ impl Store {
 
     /// Stores jEve's records. Each one is skipped when the same character at the same time was
     /// imported before, or when it is at or after that character's first record seen by the app.
+    /// Records at hidden points count for both, so importing again brings no hidden point back.
     /// Any other kind of record refuses the whole list, and nothing is written.
     pub fn import_records(&mut self, records: &[Record]) -> Result<ImportReport> {
         let tx = self.conn.transaction()?;
@@ -179,28 +180,75 @@ impl Store {
         Ok(report)
     }
 
-    /// The records from `from` to `to` (Unix seconds, both included), each character's latest record
-    /// before `from` first, in time order.
+    /// Every record from `from` to `to`, both included, and each character's latest one before
+    /// `from`, oldest first. What a character held at a hidden point is left out, so its latest
+    /// record before that point stands in; that a character was removed from the app is kept, so
+    /// it does not come back into later points.
     pub fn records(&mut self, from: i64, to: i64) -> Result<Vec<Record>> {
+        self.records_showing(from, to, None)
+    }
+
+    /// The records of the hidden point at `at`, and each character's latest one before it: what
+    /// [`Store::records`] would give for that moment if the point were shown again.
+    pub fn hidden_point_records(&mut self, at: i64) -> Result<Vec<Record>> {
+        self.records_showing(at, at, Some(at))
+    }
+
+    /// [`Store::records`], with the point at `shown` read as if it were not hidden.
+    fn records_showing(&mut self, from: i64, to: i64, shown: Option<i64>) -> Result<Vec<Record>> {
         let tx = self.read_tx()?;
+        let hidden = "SELECT at FROM net_worth_hidden_points WHERE at IS NOT ?3";
         let sql = format!(
-            "SELECT {RECORD_COLUMNS} FROM net_worth_records WHERE at BETWEEN ?1 AND ?2 \
+            "SELECT {RECORD_COLUMNS} FROM net_worth_records \
+             WHERE at BETWEEN ?1 AND ?2 AND (kind = {KIND_REMOVED} OR at NOT IN ({hidden})) \
              UNION ALL \
              SELECT {RECORD_COLUMNS} FROM net_worth_records AS carried \
-             WHERE carried.at < ?1 AND carried.id = ( \
+             WHERE carried.at < ?1 AND carried.at NOT IN ({hidden}) AND carried.id = ( \
                 SELECT latest.id FROM net_worth_records AS latest \
                 WHERE latest.character_id IS carried.character_id \
                   AND latest.character_name IS carried.character_name AND latest.at < ?1 \
+                  AND (latest.kind = {KIND_REMOVED} OR latest.at NOT IN ({hidden})) \
                 ORDER BY latest.at DESC, latest.id DESC LIMIT 1) \
              ORDER BY at, id"
         );
-        let raws = raw_rows(&tx, &sql, params![from, to])?;
+        let raws = raw_rows(&tx, &sql, params![from, to, shown])?;
         let records = raws
             .into_iter()
             .map(|raw| raw.into_record(&tx))
             .collect::<Result<Vec<_>>>()?;
         tx.commit()?;
         Ok(records)
+    }
+
+    /// Takes the point at `at` off the chart and out of the totals, for every character recorded
+    /// at that moment. Its records stay stored. Returns whether it changed anything: `false` when
+    /// no record was made at `at`, or the point is hidden already.
+    pub fn hide_point(&mut self, at: i64, now: i64) -> Result<bool> {
+        let changed = self.conn.execute(
+            "INSERT OR IGNORE INTO net_worth_hidden_points (at, hidden_at) \
+             SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM net_worth_records WHERE at = ?1)",
+            params![at, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Puts a hidden point back as it was. Returns `false` when the point was not hidden.
+    pub fn show_point(&mut self, at: i64) -> Result<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM net_worth_hidden_points WHERE at = ?1",
+            params![at],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// The moments of the hidden points, newest first.
+    pub fn hidden_points(&self) -> Result<Vec<i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT at FROM net_worth_hidden_points ORDER BY at DESC")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(StoreError::from)
     }
 
     /// Every character with any record, once each: ids in rising order, then names in order.
