@@ -108,6 +108,17 @@ pub(crate) const STALE_DATA_SECS: i64 = 86_400;
 /// Unix seconds, from the system or a fixed value in tests.
 pub type Clock = Box<dyn Fn() -> i64 + Send>;
 
+/// Put in the egui context's temporary memory (under `Id::NULL`) to show this text in place of a
+/// folder or file path in a picture. A normal start never sets it, so the real path shows.
+#[derive(Debug, Clone)]
+pub struct ShownPath(pub String);
+
+/// The [`ShownPath`] set by a picture, or `real`, the page's own text for the path.
+pub(crate) fn shown_path_or(ui: &Ui, real: impl FnOnce() -> String) -> String {
+    ui.data(|data| data.get_temp::<ShownPath>(egui::Id::NULL))
+        .map_or_else(real, |shown| shown.0)
+}
+
 /// Where the app keeps its files, and the network and the clock it uses.
 pub struct AppConfig {
     /// Holds `sde.sqlite` (the game data) and `user.sqlite` (the user's own data).
@@ -717,14 +728,22 @@ fn came_back(
     }
     match pending::clear(folder) {
         Ok(()) => {
+            // Without this the start-up check would offer the failed version again at once. Going back
+            // matters more, so a failed write only reaches the log.
+            if let Err(error) = pending::write_failed(folder, failed_version) {
+                status::logfile::write("error", &format!("Update: {error}"));
+            }
             if let Ok(target) = target {
                 remove_replaced(target);
             }
             (
                 BeforeWindow::Run {
-                    notices: vec![Notice::info(format!(
-                        "Version {failed_version} did not start, so the app went back to {back_on}."
-                    ))],
+                    notices: vec![
+                        Notice::info(format!(
+                            "Version {failed_version} did not start, so the app went back to {back_on}."
+                        ))
+                        .in_view(),
+                    ],
                     first_start: false,
                 },
                 None,
@@ -2390,7 +2409,7 @@ impl App {
     }
 
     /// Takes a finished check. The player's own request always answers; the automatic one speaks
-    /// only of news it has not already shown.
+    /// only of news it has not already shown, and never of a version that failed to start here.
     fn new_version(&mut self, manual: bool, result: Result<Check, UpdateError>) {
         let manual = manual || self.version_check.answer;
         self.version_check = VersionCheck::default();
@@ -2400,15 +2419,20 @@ impl App {
                     .new_release
                     .as_ref()
                     .is_some_and(|found| found.version == release.version);
-                if manual || !already {
-                    self.shared.notices.push(
-                        Notice::info(format!(
-                            "Version {} is out (you have {}).",
-                            release.version,
-                            settings_window::VERSION
-                        ))
-                        .with_action(Action::WhatsNew),
+                let failed = pending::read_failed(&update_folder(&self.shared.data_dir))
+                    == Some(release.version);
+                if manual || !(already || failed) {
+                    let mut text = format!(
+                        "Version {} is out (you have {}).",
+                        release.version,
+                        settings_window::VERSION
                     );
+                    if failed {
+                        text.push_str(" It did not start last time.");
+                    }
+                    self.shared
+                        .notices
+                        .push(Notice::info(text).with_action(Action::WhatsNew));
                 }
                 self.new_release = Some(release);
             }
@@ -3097,6 +3121,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_version_that_did_not_start_is_offered_only_when_asked_for() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+        let update = update_folder(&app.shared.data_dir);
+        pending::write_failed(
+            &update,
+            Version::parse("0.2.0").expect("the version parses"),
+        )
+        .expect("the failed version is saved");
+
+        app.check_for_new_version(false);
+        run_until_answered(&ctx, &mut app);
+        assert!(app.shared.notices.is_empty(), "not offered again unasked");
+
+        app.check_for_new_version(true);
+        run_until_answered(&ctx, &mut app);
+        assert_eq!(
+            app.shared.notices,
+            vec![
+                Notice::info("Version 0.2.0 is out (you have 0.1.0). It did not start last time.")
+                    .with_action(Action::WhatsNew)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_release_after_the_one_that_did_not_start_is_announced() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+        let update = update_folder(&app.shared.data_dir);
+        pending::write_failed(
+            &update,
+            Version::parse("0.1.9").expect("the version parses"),
+        )
+        .expect("the failed version is saved");
+
+        app.check_for_new_version(false);
+        run_until_answered(&ctx, &mut app);
+        assert_eq!(
+            app.shared.notices,
+            vec![
+                Notice::info("Version 0.2.0 is out (you have 0.1.0).")
+                    .with_action(Action::WhatsNew)
+            ]
+        );
+    }
+
     /// A release whose install can be exercised without a network answer.
     fn release(notes: &str) -> Release {
         Release {
@@ -3165,6 +3239,10 @@ mod tests {
         run_until_version_update_answered(&ctx, &mut app);
 
         let reason = match Platform::current() {
+            // Every `.exe` can be replaced, so on Windows the update stops at the empty release.
+            Some(Platform::Windows) => {
+                "the release has no file eve-means-of-profit-0.2.0-windows-x86_64.exe"
+            }
             Some(_) => "this copy was not started from a release file, so it cannot update itself",
             None => "there is no build of the app for this system",
         };
@@ -4770,7 +4848,14 @@ mod tests {
                 if fs::metadata(&path).expect("the metadata").is_dir() {
                     walk(&path, out);
                 } else {
-                    out.push((path.clone(), fs::read(&path).expect("the file bytes")));
+                    // A held update lock blocks reading starting.lock through a second handle on
+                    // Windows, so record that file without reading its bytes on every system.
+                    let bytes = if path.ends_with(STARTING_LOCK) {
+                        Vec::new()
+                    } else {
+                        fs::read(&path).expect("the file bytes")
+                    };
+                    out.push((path.clone(), bytes));
                 }
             }
         }
@@ -5963,7 +6048,7 @@ mod tests {
     fn roll_back_with_the_kept_database_missing_puts_the_newest_database_back() {
         let state = build_roll_back_state(RollBackPoint::Journals);
         let live = state.data.join(USER_DB);
-        let kept = state.update.join("previous/user.sqlite");
+        let kept = state.update.join("previous").join(USER_DB);
         fs::remove_file(&kept).expect("the kept database is gone");
         let (before, update_lock) = before_window(
             &state.data,
@@ -6420,7 +6505,45 @@ mod tests {
         );
         assert!(update_lock.is_none());
         assert_eq!(pending::read(&state.update), Ok(None));
+        assert_eq!(
+            pending::read_failed(&state.update),
+            Some(update_version("0.2.0"))
+        );
         assert_eq!(fs::read(&state.program).expect("the program"), b"old");
+    }
+
+    #[test]
+    fn coming_back_works_when_the_failed_version_cannot_be_saved() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::RolledBack, true))
+            .expect("the note is written");
+        fs::create_dir(update.join(pending::FAILED_FILE)).expect("the obstacle folder");
+
+        let (before, update_lock) = before_window(
+            &data,
+            update_version("0.1.0"),
+            Ok(Target::AppImage(program)),
+        );
+        let BeforeWindow::Run { notices, .. } = &before else {
+            panic!("the window does not open: {before:?}");
+        };
+        assert!(
+            notices.iter().all(Notice::must_show),
+            "an error may not cover the message"
+        );
+        assert_eq!(
+            before,
+            BeforeWindow::Run {
+                notices: vec![Notice::info(
+                    "Version 0.2.0 did not start, so the app went back to 0.1.0."
+                )],
+                first_start: false,
+            }
+        );
+        assert!(update_lock.is_none());
+        assert_eq!(pending::read(&update), Ok(None));
+        assert_eq!(pending::read_failed(&update), None);
     }
 
     #[test]
