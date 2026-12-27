@@ -577,6 +577,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_worth_label_names_the_saved_rule_as_settings_does() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut cx = shared(&dir);
+        for (rule, label) in [
+            (PriceRule::WalkSell, "Assets at Forge sell 5%"),
+            (PriceRule::SellFivePercent, "Assets at Forge sell 5%"),
+            (PriceRule::LowestSell, "Assets at Forge sell min"),
+            (
+                PriceRule::SellWeightedAverage,
+                "Assets at Forge sell average",
+            ),
+            (PriceRule::SellMedian, "Assets at Forge sell median"),
+            (PriceRule::HighestBuy, "Assets at Forge buy max"),
+            (PriceRule::BuyFivePercent, "Assets at Forge buy 5%"),
+            (PriceRule::BuyWeightedAverage, "Assets at Forge buy average"),
+            (PriceRule::BuyMedian, "Assets at Forge buy median"),
+        ] {
+            cx.store.set_value_price(rule).expect("saved rule");
+            assert_eq!(worth(&mut cx).expect("worth").label, label, "{rule:?}");
+        }
+    }
+
     fn add_point(cx: &mut Shared, at: i64, holdings: &[(u64, TypeId, u64)]) {
         for (character, type_id, quantity) in holdings {
             let mut assets = BTreeMap::new();
