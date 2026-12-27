@@ -294,6 +294,10 @@ impl Auth {
 
     /// Saves the key, or keeps it as unsaved with the reason.
     fn save_key(&mut self, character_id: u64, token: RefreshToken, now: i64) {
+        if self.closing.load(Ordering::SeqCst) {
+            // The player is leaving: what they pressed no longer needs an answer.
+            self.stop_asking();
+        }
         match self.secrets.store.set(character_id, &token) {
             Ok(()) => {
                 self.unsaved.remove(&character_id);

@@ -1334,6 +1334,36 @@ mod tests {
     }
 
     #[test]
+    fn a_pressed_refresh_opens_no_keychain_question_once_the_app_closes() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_character(dir.path(), "ok");
+        let store = Memory::default();
+        store.seed(CHARACTER, "R1");
+        store.closed.store(true, Ordering::SeqCst);
+        let switch = Arc::new(Mutex::new(None));
+        let http = ClosesDuringRenewal {
+            answers: Fake::with(vec![token_reply("access-2", "R2")]),
+            switch: Arc::clone(&switch),
+        };
+        let secrets = Secrets {
+            store: Box::new(store.clone()),
+            fallback: None,
+        };
+        let mut auth = Auth::open(dir.path(), Box::new(http), secrets, CLIENT).expect("open");
+        *locked(&switch) = Some(auth.closing_switch());
+
+        auth.ask_again();
+        auth.access_token(CHARACTER, NOW).expect("the renewal ends");
+        assert!(!store.may_ask.load(Ordering::SeqCst));
+        assert_eq!(store.holds(CHARACTER).as_deref(), Some("R1"));
+
+        // The same for the last save, when the press has not ended yet.
+        auth.ask_again();
+        assert_eq!(auth.close().len(), 1);
+        assert_eq!(store.holds(CHARACTER).as_deref(), Some("R1"));
+    }
+
+    #[test]
     fn closing_saves_the_key_and_renews_nothing_afterwards() {
         let mut setup = setup(vec![token_reply(&character_token(), "R1"), jwks_reply()]);
         setup.store.refuse_set.store(true, Ordering::SeqCst);

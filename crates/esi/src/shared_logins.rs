@@ -110,6 +110,15 @@ struct State {
     read_old_again: bool,
 }
 
+/// What came of reading the refused old entries once more.
+enum ReadAgain {
+    Nothing,
+    /// At least one was read, and the shared entry holds it.
+    Saved,
+    /// The player refused again before any could be read.
+    Refused,
+}
+
 /// What one save changes.
 enum Change<'a> {
     Nothing,
@@ -207,9 +216,17 @@ impl SharedStore {
             .loaded
             .as_mut()
             .ok_or_else(|| EsiError::Keychain("the logins are not loaded".to_owned()))?;
-        if again && let Err(EntryError::Refused(reason)) = self.read_unread(loaded) {
-            state.closed = Some(reason.clone());
-            return Err(EsiError::Keychain(reason));
+        if again {
+            match self.read_unread(loaded) {
+                Ok(ReadAgain::Saved) => state.reopened = None,
+                // This press has had its question, so what was closed before is closed again.
+                Ok(ReadAgain::Refused) => state.closed = state.reopened.take(),
+                Err(EntryError::Refused(reason)) => state.closed = Some(reason),
+                Ok(ReadAgain::Nothing) | Err(_) => {}
+            }
+            if let Some(reason) = &state.closed {
+                return Err(EsiError::Keychain(reason.clone()));
+            }
         }
         state
             .loaded
@@ -269,13 +286,14 @@ impl SharedStore {
     }
 
     /// Reads one entry of an older version into `data`, or notes in `unread` why it could not.
+    /// Gives whether the player refused it.
     fn take_over(
         &self,
         data: &mut Logins,
         unread: &mut BTreeMap<u64, String>,
         id: u64,
         entry: &Listed,
-    ) {
+    ) -> bool {
         match self.entries.read(&entry.account) {
             Ok(text) => {
                 let moved = Moved {
@@ -286,31 +304,47 @@ impl SharedStore {
                 if before.is_none_or(|before| before.text.as_ref() != Some(&text)) {
                     data.logins.insert(id, text);
                 }
+                false
             }
-            Err(EntryError::NotFound) => {}
+            Err(EntryError::NotFound) => false,
             Err(error) => {
+                let refused = matches!(error, EntryError::Refused(_));
                 unread.insert(id, keychain_error(error).to_string());
+                refused
             }
         }
     }
 
-    /// Reads only the old entries that could not be read before. Nothing is deleted here: the
-    /// older version must still find them during this run.
-    fn read_unread(&self, loaded: &mut Loaded) -> Result<(), EntryError> {
+    /// Reads only the old entries that could not be read before, up to the first one the player
+    /// refuses again. Nothing is deleted here: the older version must still find them during this run.
+    fn read_unread(&self, loaded: &mut Loaded) -> Result<ReadAgain, EntryError> {
         let list = self.entries.list()?;
         let asked = std::mem::take(&mut loaded.unread);
+        let mut refused = false;
         for (entry, id) in list.iter().filter_map(|e| Some((e, character_of(e)?))) {
+            let Some(reason) = asked.get(&id) else {
+                continue;
+            };
             // Dealt with since, by a new login in another running app: that login is the newer one.
-            let done = |m: &Moved| m.changed == entry.changed;
-            if asked.contains_key(&id) && !loaded.data.moved.get(&id).is_some_and(done) {
-                self.take_over(&mut loaded.data, &mut loaded.unread, id, entry);
+            let moved = loaded.data.moved.get(&id);
+            if moved.is_some_and(|m| m.changed == entry.changed) {
+                continue;
+            }
+            if refused {
+                loaded.unread.insert(id, reason.clone());
+            } else {
+                refused = self.take_over(&mut loaded.data, &mut loaded.unread, id, entry);
             }
         }
         if loaded.unread.len() < asked.len() {
             // When it fails, the old entries are still there for the next start.
             self.commit(loaded, &Change::Nothing)?;
+            Ok(ReadAgain::Saved)
+        } else if refused {
+            Ok(ReadAgain::Refused)
+        } else {
+            Ok(ReadAgain::Nothing)
         }
-        Ok(())
     }
 
     /// Saves the logins with `change` under the next number. `loaded` changes only when it is saved.
@@ -356,6 +390,11 @@ impl SharedStore {
                 // Another running app took the number first.
                 Err(EntryError::Exists) => continue,
                 Err(error) => return Err(error),
+            }
+            // Another running app may have saved twice since the list above and deleted this number
+            // in between. Its entry then counts and lacks this save, so it is saved again on top.
+            if highest(&self.entries.list()?) > number {
+                continue;
             }
             loaded.data = data;
             loaded.number = number;
@@ -414,7 +453,10 @@ impl SharedStore {
 impl SecretStore for SharedStore {
     fn ask_again(&self) {
         let mut state = self.state();
-        state.reopened = state.closed.take();
+        // A second press during the first keeps the reason the first one found.
+        if let Some(reason) = state.closed.take() {
+            state.reopened = Some(reason);
+        }
         state.read_old_again = state.loaded.as_ref().is_some_and(|l| !l.unread.is_empty());
     }
 
@@ -482,22 +524,18 @@ impl SecretStore for SharedStore {
     /// Adds, reads and removes an entry of this build's own, which never makes macOS ask.
     fn probe(&self) -> Result<(), String> {
         let text = |error: EntryError| keychain_error(error).to_string();
-        // One left behind by a crash may belong to another build, so it is not read.
-        match self.entries.delete(PROBE) {
-            Ok(()) | Err(EntryError::NotFound) => {}
-            Err(error) => return Err(text(error)),
-        }
+        // One left behind by a crash may belong to another build, so it is not read. Another copy
+        // of the app may be checking with the same entry, so only the add and the read count.
+        drop(self.entries.delete(PROBE));
         match self.entries.add(PROBE, PROBE) {
             Ok(()) => {}
-            // Another copy of the app is checking at this moment, so the keychain works.
             Err(EntryError::Exists) => return Ok(()),
             Err(error) => return Err(text(error)),
         }
         let read = self.entries.read(PROBE);
-        match self.entries.delete(PROBE) {
-            Ok(()) => {}
-            Err(EntryError::NotFound) => return Ok(()),
-            Err(error) => return Err(text(error)),
+        drop(self.entries.delete(PROBE));
+        if matches!(read, Err(EntryError::NotFound)) {
+            return Ok(());
         }
         if read.map_err(text)? == PROBE {
             Ok(())

@@ -790,3 +790,116 @@ fn a_shared_entry_denied_while_an_old_one_is_read_again_is_asked_once() {
     store.stop_asking();
     assert_eq!(mac.windows(), 2, "the old entry, then the shared one");
 }
+
+#[test]
+fn a_save_whose_number_another_app_has_already_passed_is_saved_again() {
+    let mac = Mac::with_five_old();
+    let one = mac.start("v1");
+    five(&one);
+    // Between the first app's list and its add, another app saved 2 and 3 and deleted 1 and 2.
+    let ours = mac.inner().items["characters-1"].text.clone();
+    let theirs = ours.replace(r#""90000002":"R2""#, r#""90000002":"N2""#);
+    assert_ne!(ours, theirs);
+    mac.inner().before_add = Some((shared(3), theirs));
+    one.set(FIVE[0], &token("N1")).unwrap();
+
+    assert_eq!(one.get(FIVE[0]).unwrap(), Some(token("N1")));
+    assert_eq!(one.get(FIVE[1]).unwrap(), Some(token("N2")));
+    let numbers: Vec<_> = (mac.accounts().into_iter())
+        .filter(|account| account.starts_with(SHARED))
+        .collect();
+    assert_eq!(numbers, vec![shared(4)]);
+    drop(one);
+    let next = mac.start("v1");
+    assert_eq!(next.get(FIVE[0]).unwrap(), Some(token("N1")));
+    assert_eq!(next.get(FIVE[1]).unwrap(), Some(token("N2")));
+}
+
+#[test]
+fn a_press_with_three_denied_old_entries_stops_at_the_first_deny() {
+    let mac = Mac::with_five_old();
+    mac.inner().denied = FIVE[..3].iter().map(|id| per_character(*id)).collect();
+    let store = mac.start("v1");
+    assert_eq!(store.get(FIVE[4]).unwrap(), Some(token("R5")));
+    assert_eq!(mac.windows(), 5);
+
+    store.ask_again();
+    assert_eq!(store.get(FIVE[4]).unwrap(), Some(token("R5")));
+    for id in &FIVE[..3] {
+        assert!(matches!(store.get(*id), Err(EsiError::Keychain(_))));
+    }
+    store.stop_asking();
+    assert_eq!(mac.windows(), 1);
+
+    mac.inner().denied.clear();
+    store.ask_again();
+    assert_eq!(five(&store), texts(R));
+    store.stop_asking();
+    assert_eq!(mac.windows(), 3, "allowed: each once");
+}
+
+/// A store with an old entry and then another build's newer shared entry refused.
+fn both_refused(mac: &Mac) -> SharedStore {
+    mac.inner().denied = vec![per_character(FIVE[2])];
+    let store = mac.start("v1");
+    assert!(matches!(store.get(FIVE[2]), Err(EsiError::Keychain(_))));
+    mac.start("v2").set(FIVE[0], &token("N1")).unwrap();
+    let newest = shared(highest(&mac.app("v1").list().unwrap()));
+    mac.inner().denied.push(newest);
+    assert!(store.set(FIVE[1], &token("X")).is_err());
+    assert!(matches!(store.get(FIVE[1]), Err(EsiError::Keychain(_))));
+    mac.windows();
+    store
+}
+
+#[test]
+fn allow_during_a_press_keeps_the_logins_open_after_it() {
+    let mac = Mac::with_five_old();
+    let store = both_refused(&mac);
+    mac.inner().denied.clear();
+    store.ask_again();
+    assert_eq!(store.get(FIVE[1]).unwrap(), Some(token("R2")));
+    store.stop_asking();
+    assert_eq!(five(&store), texts(["N1", "R2", "R3", "R4", "R5"]));
+}
+
+#[test]
+fn a_deny_of_the_old_entry_ends_the_question_for_that_press() {
+    let mac = Mac::with_five_old();
+    let store = both_refused(&mac);
+    store.ask_again();
+    assert!(matches!(store.get(FIVE[1]), Err(EsiError::Keychain(_))));
+    assert!(store.set(FIVE[1], &token("X")).is_err());
+    assert_eq!(mac.windows(), 1);
+    store.stop_asking();
+    assert!(matches!(store.get(FIVE[1]), Err(EsiError::Keychain(_))));
+    assert_eq!(mac.windows(), 0);
+}
+
+#[test]
+fn a_second_press_during_the_first_does_not_leave_the_question_open() {
+    let dir = TempDir::new().unwrap();
+    let mac = Mac::with_five_old();
+    five(&mac.start("v1"));
+    mac.inner().denied = vec![shared(1)];
+    // Through the store the app uses, which must pass the end of the press on.
+    let store = open(dir.path(), &mac, "v2").store;
+    assert!(store.get(FIVE[0]).is_err());
+    mac.windows();
+
+    store.ask_again();
+    store.ask_again();
+    store.stop_asking();
+    assert!(store.get(FIVE[0]).is_err());
+    assert_eq!(mac.windows(), 0);
+}
+
+#[test]
+fn a_check_entry_that_cannot_be_deleted_is_no_missing_keychain() {
+    let mac = Mac::default();
+    // The add works, the delete does not: another copy has just put its own there.
+    mac.inner().writes_left = Some(1);
+    assert_eq!(mac.start("v1").probe(), Ok(()));
+    mac.inner().writes_left = None;
+    assert_eq!(mac.start("v1").probe(), Ok(()));
+}
