@@ -133,7 +133,8 @@ impl Notice {
         self
     }
 
-    fn must_show(&self) -> bool {
+    /// Whether an error may not cover this notice now.
+    pub(crate) fn must_show(&self) -> bool {
         self.in_view && !self.read
     }
 
@@ -337,14 +338,17 @@ fn error_card(notices: &[Notice], error: Option<usize>) -> Vec<usize> {
 }
 
 fn front_index(notices: &[Notice]) -> Option<usize> {
-    notices
+    let error = notices
         .iter()
-        .rposition(Notice::must_show)
-        .or_else(|| {
-            notices
-                .iter()
-                .rposition(|notice| notice.level == Level::Error)
-        })
+        .rposition(|notice| notice.level == Level::Error);
+    // Only a read error gives way: a notice in view must not cover newer messages itself.
+    let read_error = error
+        .and_then(|index| notices.get(index))
+        .is_some_and(|notice| notice.read);
+    let in_view = notices.iter().rposition(Notice::must_show);
+    in_view
+        .filter(|_| read_error)
+        .or(error)
         .or_else(|| notices.len().checked_sub(1))
 }
 
@@ -1196,6 +1200,24 @@ mod tests {
         assert!(shown(&harness, "Later error"));
         assert!(!shown(&harness, "The app went back"));
         assert_eq!(harness.state().notices.len(), 4);
+    }
+
+    #[test]
+    fn a_notice_kept_in_view_does_not_cover_newer_messages() {
+        let mut harness = bar(vec![
+            Notice::info("The app went back").in_view(),
+            Notice::info("Newer notice"),
+        ]);
+        settle(&mut harness);
+        assert!(shown(&harness, "Newer notice"));
+        assert!(!shown(&harness, "The app went back"));
+
+        click(&mut harness, "2 messages");
+        harness.state_mut().notices.push(Notice::error("New error"));
+        settle(&mut harness);
+        let error = harness.get_by_label("New error").rect();
+        let kept = harness.get_by_label("The app went back").rect();
+        assert!(error.bottom() < kept.top(), "{error:?} {kept:?}");
     }
 
     #[test]

@@ -715,13 +715,13 @@ fn came_back(
     if going_back && finish_going_back(data_dir, folder, true).is_err() {
         return stop_going_back(folder);
     }
-    // Without this the start-up check would offer the failed version again at once. Going back
-    // matters more, so a failed write only reaches the log.
-    if let Err(error) = pending::write_failed(folder, failed_version) {
-        status::logfile::write("error", &format!("Update: {error}"));
-    }
     match pending::clear(folder) {
         Ok(()) => {
+            // Without this the start-up check would offer the failed version again at once. Going back
+            // matters more, so a failed write only reaches the log.
+            if let Err(error) = pending::write_failed(folder, failed_version) {
+                status::logfile::write("error", &format!("Update: {error}"));
+            }
             if let Ok(target) = target {
                 remove_replaced(target);
             }
@@ -6502,6 +6502,13 @@ mod tests {
             &data,
             update_version("0.1.0"),
             Ok(Target::AppImage(program)),
+        );
+        let BeforeWindow::Run { notices, .. } = &before else {
+            panic!("the window does not open: {before:?}");
+        };
+        assert!(
+            notices.iter().all(Notice::must_show),
+            "an error may not cover the message"
         );
         assert_eq!(
             before,
