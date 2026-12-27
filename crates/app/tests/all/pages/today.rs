@@ -204,7 +204,9 @@ fn today_lists_the_beaten_orders_and_copies_the_price_to_type() {
 
     crate::ui::click(&mut harness, "Buy Morphite beaten");
     assert!(
-        shown(&harness, "4 orders · sell 9,711,000.00 · escrow 21,000.00"),
+        crate::ui::on_row(&harness, "Orders", &["4"])
+            && crate::ui::on_row(&harness, "Sell", &["9.7M"])
+            && crate::ui::on_row(&harness, "Escrow", &["21,000"]),
         "an order row shows Orders"
     );
 }
@@ -227,7 +229,7 @@ fn a_filling_button_goes_to_its_page() {
     loaded(&mut harness);
 
     crate::ui::click(&mut harness, "Plans: Pick a product");
-    assert!(shown(&harness, "Steps"), "Pick a product shows Build");
+    assert!(shown(&harness, "New plan"), "Pick a product shows Build");
 
     rail(&mut harness, "Today");
     crate::ui::click(&mut harness, "Jobs: Add character");

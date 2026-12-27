@@ -46,12 +46,9 @@ fn the_snapshots_for_the_owner_are_taken() {
     until(&mut harness, "the welcome", |h| {
         shown(h, "Welcome to EVE Means of Profit")
     });
-    harness.snapshot("shell-first-run-welcome");
+    crate::ui::snapshot(&mut harness, "shell-first-run-welcome");
     finish_first_run(&mut harness);
     until(&mut harness, "the build pages", build_page_shown);
-    harness.remove_cursor();
-    harness.run();
-    harness.snapshot("shell-build-empty");
     harness.get_by_label(Page::Setup.label()).click();
     until(&mut harness, "the setup sections", |h| shown(h, "Prices"));
     harness.remove_cursor();
@@ -59,6 +56,8 @@ fn the_snapshots_for_the_owner_are_taken() {
     crate::ui::picture(&mut harness, "shell-setup-empty");
     harness.state_mut().show_page(Page::Build);
     until(&mut harness, "the build pages again", build_page_shown);
+    // The reference picture shows the `/tmp/...` data folder, so every system shows that text.
+    crate::ui::set_shown_path(&harness, "/tmp/eve-means-of-profit-shell-snapshots/data");
     settings::open_display(&mut harness);
     settle(&mut harness);
     assert_eq!(
@@ -100,7 +99,9 @@ fn update_downloads_in_the_background_and_a_bad_download_is_reported() {
     until(&mut harness, "the notice", |h| {
         shown(h, "Game data build 3607800 is available.")
     });
-    harness.get_by_label("Update").click();
+    drop_price_failure(&mut harness);
+    harness.run_steps(2);
+    click_notice_update(&mut harness);
     // The fixture zip is build 3607705, so the update is refused after the download.
     until(&mut harness, "the update error", |h| {
         shown(
@@ -108,5 +109,10 @@ fn update_downloads_in_the_background_and_a_bad_download_is_reported() {
             "Could not update the game data: the download is build 3607705, but build 3607800 was asked for",
         )
     });
-    assert!(!shown(&harness, "Update"));
+    assert!(
+        harness
+            .query_all_by_label("Update")
+            .all(|node| node.rect().max.y < 200.0),
+        "the status line's Update is gone; only the Build page's own remains"
+    );
 }

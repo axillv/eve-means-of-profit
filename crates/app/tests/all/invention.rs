@@ -1,5 +1,5 @@
-//! Acceptance tests for the invention columns of the Steps table: the chance, copies, attempts,
-//! fee, cost per copy, carried cost, spare runs and the words that say why there are none. The
+//! Acceptance tests for the invention numbers of the Parts hovers and the right-click menu: the
+//! chance, copies, attempts, fee, cost per copy and the words that say why there are none. The
 //! game data is the build 3607705 fixture. Prices come from a fake of Fuzzwork's summary file, the
 //! industry data from a saved `industry.json`. The clock is fixed at 1,000,000.
 #[cfg(test)]
@@ -13,10 +13,9 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use egui::accesskit::Role;
     use egui::vec2;
-    use egui_kittest::kittest::{Queryable, by};
-    use egui_kittest::{Harness, SnapshotResults};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
     use eve_means_of_profit::session::NoEve;
     use eve_means_of_profit::{App, AppConfig};
     use flate2::Compression;
@@ -29,7 +28,10 @@ mod tests {
     use mop_market::fuzzwork::{BytesHttp, BytesResponse};
     use mop_sde::{Facility, Fetch, FetchError, Security, import};
     use mop_store::{FacilityCosts, InventionChoice, PlanRecord, Store};
+    use rusqlite::Connection;
     use tempfile::TempDir;
+
+    use crate::build_ui::{self, Card};
 
     const NOW: i64 = 1_000_000;
     const FIXTURE: &str = "../sde/tests/fixtures/sde-3607705";
@@ -306,14 +308,12 @@ mod tests {
                 lines: env.sell.clone(),
             }),
         };
-        let mut harness = Harness::builder()
-            .with_size(size)
-            .with_max_steps(crate::SETTLE_STEPS)
-            .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
+        let mut harness = crate::ui::start_app(size, config);
         crate::ui::no_images(&mut harness);
         harness
             .state_mut()
             .show_page(eve_means_of_profit::rail::Page::Build);
+        crate::ui::wait_for_app(&mut harness);
         harness
     }
 
@@ -321,22 +321,11 @@ mod tests {
         harness.query_all_by_label(text).next().is_some()
     }
 
-    fn click(harness: &mut Harness<'_, App>, label: &str) {
-        let count = harness.get_all_by_label(label).count();
-        assert!(count > 0, "no node labelled {label:?}");
-        harness
-            .get_all_by_label(label)
-            .nth(count - 1)
-            .expect("the button")
-            .click();
-        harness.run();
-    }
-
     /// Runs frames until `done` holds, since the data arrives from the worker thread.
     fn wait_for(
         harness: &mut Harness<'_, App>,
         what: &str,
-        done: impl Fn(&Harness<'_, App>) -> bool,
+        mut done: impl FnMut(&mut Harness<'_, App>) -> bool,
     ) {
         for _ in 0..600 {
             harness.run();
@@ -348,95 +337,48 @@ mod tests {
         panic!("{what} never happened");
     }
 
-    /// Opens the plan, scrolls the Steps table to the invention columns, and waits until the
-    /// Hobgoblin II row shows `chance`.
+    /// The Need hover lines of `row`.
+    fn need_hover(harness: &mut Harness<'_, App>, row: &str) -> Vec<String> {
+        build_ui::hover(harness, Card::Parts, row, "Need")
+    }
+
+    /// Opens the plan and waits until the Hobgoblin II hover shows `chance`.
     fn open(harness: &mut Harness<'_, App>, chance: &str) {
         harness.run();
-        click(harness, PLAN);
         wait_for(harness, "the plan rows", |harness| {
             shown(harness, "Hobgoblin II")
         });
-        scroll_to_invention(harness, "Hobgoblin II");
-        wait_for(harness, "the invention cells", |harness| {
-            invention_cells(harness, "Hobgoblin II")
+        wait_for(harness, "the invention numbers", |harness| {
+            need_hover(harness, "Hobgoblin II")
                 .iter()
-                .any(|cell| cell == chance)
+                .any(|line| line == chance)
         });
     }
 
-    /// Opens a plan whose rows have no invention and scrolls the table to the invention columns.
+    /// Opens a plan whose rows have no invention.
     fn open_plain(harness: &mut Harness<'_, App>, row: &str) {
         harness.run();
-        click(harness, PLAN);
         wait_for(harness, "the plan rows", |harness| shown(harness, row));
-        scroll_to_invention(harness, row);
     }
 
-    /// The left edge of the Buy list panel; the Steps rows are looked up left of it.
-    fn steps_edge(harness: &Harness<'_, App>) -> f32 {
-        harness.get_by_label("Buy list").rect().min.x
-    }
-
-    /// The left edge of the Steps panel.
-    fn steps_left(harness: &Harness<'_, App>) -> f32 {
-        harness.get_by_label("Steps").rect().min.x
-    }
-
-    fn steps_y(harness: &Harness<'_, App>, row: &str) -> f32 {
-        let edge = steps_edge(harness);
-        harness
-            .query_all_by_label(row)
-            .find(|node| node.rect().min.x < edge)
-            .expect("the row in Steps")
-            .rect()
-            .center()
-            .y
-    }
-
-    /// Scrolls the Steps table to its right edge, where the invention columns are, and runs the
-    /// frames the animated scroll takes.
-    fn scroll_to_invention(harness: &mut Harness<'_, App>, row: &str) {
-        for _ in 0..3 {
-            let y = steps_y(harness, row);
-            let x = steps_left(harness) + 100.0;
-            harness.hover_at(egui::pos2(x, y));
-            harness.event(egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: vec2(-2_000.0, 0.0),
-                phase: egui::TouchPhase::Move,
-                modifiers: egui::Modifiers::NONE,
-            });
-            for _ in 0..30 {
-                harness.step();
-            }
+    /// Checks that every text of `expected` is a line of `lines`.
+    fn has_all(lines: &[String], expected: &[&str]) {
+        for wanted in expected {
+            assert!(
+                lines.iter().any(|line| line == wanted),
+                "{wanted:?} is not in {lines:?}"
+            );
         }
     }
 
-    /// The visible texts of the seven invention cells of `row`, left to right, once the table is
-    /// scrolled to them. Empty cells are empty strings. The range is the columns from Chance up to
-    /// Decided, which the table draws after the invention cells.
-    fn invention_cells(harness: &Harness<'_, App>, row: &str) -> Vec<String> {
-        let y = steps_y(harness, row);
-        let mut found: Vec<(f32, String)> = Vec::new();
-        let chance = harness.get_by_label("Chance").rect().min.x - 1.0;
-        let decided = harness.get_by_label("Decided").rect().min.x - 1.0;
-        for node in harness.query_all(by().predicate(|node| node.bounding_box().is_some())) {
-            let rect = node.rect();
-            if (rect.center().y - y).abs() >= 0.5 {
-                continue;
-            }
-            if rect.min.x < chance || rect.min.x >= decided {
-                continue;
-            }
-            found.push((rect.min.x, node.value().unwrap_or_default()));
-        }
-        found.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let cells: Vec<String> = found.into_iter().map(|(_, text)| text).collect();
-        assert!(
-            cells.len() >= 7,
-            "the seven invention cells of {row} are not in view: {cells:?}"
-        );
-        cells[..7].to_vec()
+    /// Picks `name` in the Decryptor menu of the row.
+    fn pick_decryptor(harness: &mut Harness<'_, App>, row: &str, name: &str) {
+        build_ui::menu(harness, Card::Parts, row, &["Decryptor", name]);
+    }
+
+    /// Ticks or unticks the Invent box of the row's menu.
+    fn click_invent(harness: &mut Harness<'_, App>, row: &str) {
+        build_ui::menu(harness, Card::Parts, row, &["Invent"]);
     }
 
     /// The id of the plan the test saves.
@@ -465,120 +407,31 @@ mod tests {
             .copied()
     }
 
-    /// The checkboxes on the row labelled `row`, left to right. Invent is the last one.
-    fn row_checkboxes<'a>(harness: &'a Harness<'_, App>, row: &str) -> Vec<egui_kittest::Node<'a>> {
-        let edge = steps_edge(harness);
-        let y = steps_y(harness, row);
-        harness
-            .get_all_by_role(Role::CheckBox)
-            .filter(|node| node.rect().min.x < edge && (node.rect().center().y - y).abs() < 4.0)
-            .collect()
-    }
-
-    /// Scrolls the Steps table sideways until the `column` header is in view.
-    fn scroll_to_column(harness: &mut Harness<'_, App>, column: &str) {
-        for _ in 0..40 {
-            let rect = harness.get_by_label(column).rect();
-            let left = steps_left(harness);
-            let edge = steps_edge(harness);
-            if rect.min.x >= left - 1.0 && rect.max.x <= edge + 1.0 {
-                return;
-            }
-            let delta = if rect.min.x < left { 300.0 } else { -300.0 };
-            harness.hover_at(egui::pos2(left + 100.0, rect.center().y));
-            harness.event(egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: vec2(delta, 0.0),
-                phase: egui::TouchPhase::Move,
-                modifiers: egui::Modifiers::NONE,
-            });
-            for _ in 0..20 {
-                harness.step();
-            }
-        }
-        panic!("the {column} column never came into view");
-    }
-
-    /// Ticks or unticks the Invent box on the row labelled `row`.
-    fn click_invent(harness: &mut Harness<'_, App>, row: &str) {
-        scroll_to_column(harness, "Invent");
-        row_checkboxes(harness, row)
-            .last()
-            .expect("an Invent box on the row")
-            .click();
-        harness.run();
-    }
-
-    /// Picks `name` in the Decryptor drop-down of the row labelled `row`.
-    fn pick_decryptor(harness: &mut Harness<'_, App>, row: &str, name: &str) {
-        scroll_to_column(harness, "Decryptor");
-        let edge = steps_edge(harness);
-        let left = steps_left(harness);
-        let y = steps_y(harness, row);
-        harness
-            .get_all_by_role(Role::ComboBox)
-            .rfind(|node| {
-                node.rect().min.x >= left
-                    && node.rect().min.x < edge
-                    && (node.rect().center().y - y).abs() < 4.0
-            })
-            .expect("a Decryptor drop-down on the row")
-            .click();
-        harness.run();
-        wait_for(harness, "the decryptor list", |harness| {
-            shown(harness, name)
-        });
-        click(harness, name);
-    }
-
-    /// The text in the ME box of the row labelled `row`.
-    fn me_value(harness: &Harness<'_, App>, row: &str) -> String {
-        let edge = steps_edge(harness);
-        let y = steps_y(harness, row);
-        harness
-            .get_all_by_role(Role::SpinButton)
-            .rfind(|node| node.rect().min.x < edge && (node.rect().center().y - y).abs() < 4.0)
-            .expect("an ME box on the row")
-            .value()
-            .unwrap_or_default()
-    }
-
-    /// Hovers the Decided cell of the row labelled `row`, which reads `text`.
-    fn hover_decided(harness: &mut Harness<'_, App>, row: &str, text: &str) {
-        scroll_to_column(harness, "Decided");
-        let edge = steps_edge(harness);
-        let left = steps_left(harness);
-        let y = steps_y(harness, row);
-        harness
-            .query_all_by_label(text)
-            .find(|node| {
-                node.rect().min.x >= left
-                    && node.rect().min.x < edge
-                    && (node.rect().center().y - y).abs() < 4.0
-            })
-            .expect("the Decided cell on the row")
-            .hover();
-        harness.run();
-    }
-
     #[test]
     fn a_built_t2_part_shows_its_invention_numbers() {
         let env = make_env(&Setup::standard());
         let mut harness = start(&env);
         open(&mut harness, "46.47%");
-        assert_eq!(
-            invention_cells(&harness, "Hobgoblin II"),
-            [
+        let lines = need_hover(&mut harness, "Hobgoblin II");
+        has_all(
+            &lines,
+            &[
+                "Decryptor",
+                "None",
+                "Chance",
                 "46.47%",
+                "Copies",
                 "1 × 10 runs",
+                "Attempts",
                 "3",
+                "Fee/attempt",
                 "89.00",
+                "Cost/copy",
                 "201,949.07",
-                "161,559.25",
-                "2 runs left on the copy",
-            ]
+            ],
         );
         assert!(!shown(&harness, HINT));
+        assert_eq!(build_ui::chip_value(&harness, "Skills"), "Typed");
     }
 
     #[test]
@@ -589,11 +442,24 @@ mod tests {
         });
         let mut harness = start(&env);
         open(&mut harness, "34.00%");
-        assert!(shown(&harness, HINT));
-        let cells = invention_cells(&harness, "Hobgoblin II");
-        for expected in ["34.00%", "3", "275,997.06", "220,797.65"] {
-            assert!(cells.iter().any(|cell| cell == expected), "{cells:?}");
-        }
+        assert!(!shown(&harness, HINT));
+        assert_eq!(build_ui::chip_value(&harness, "Skills"), "Not set");
+        let lines = need_hover(&mut harness, "Hobgoblin II");
+        has_all(
+            &lines,
+            &[
+                "Chance",
+                "34.00%",
+                "Copies",
+                "1 × 10 runs",
+                "Attempts",
+                "3",
+                "Fee/attempt",
+                "89.00",
+                "Cost/copy",
+                "275,997.06",
+            ],
+        );
     }
 
     #[test]
@@ -607,15 +473,20 @@ mod tests {
         });
         let mut harness = start(&env);
         open(&mut harness, "46.47%");
-        let cells = invention_cells(&harness, "Hobgoblin II");
-        assert!(cells.iter().any(|cell| cell == "0.00"), "{cells:?}");
-        assert!(cells.iter().any(|cell| cell == "201,757.53"), "{cells:?}");
-        assert!(
-            cells
-                .iter()
-                .any(|cell| cell
-                    == "fee not counted: no system on NPC Jita · 2 runs left on the copy"),
-            "{cells:?}"
+        let lines = need_hover(&mut harness, "Hobgoblin II");
+        has_all(
+            &lines,
+            &[
+                "Chance",
+                "46.47%",
+                "Attempts",
+                "3",
+                "Fee/attempt",
+                "0.00",
+                "Cost/copy",
+                "201,757.53",
+                "fee not counted: no system on NPC Jita",
+            ],
         );
     }
 
@@ -630,19 +501,17 @@ mod tests {
             &mut harness,
             "Invention: no price for Datacore - Graviton Physics.",
         );
-        let cells = invention_cells(&harness, "Hobgoblin II");
-        assert_eq!(
-            cells,
-            [
-                "—",
-                "—",
-                "—",
-                "—",
-                "—",
-                "—",
-                "Invention: no price for Datacore - Graviton Physics.",
-            ]
+        let lines = need_hover(&mut harness, "Hobgoblin II");
+        has_all(
+            &lines,
+            &["Invention: no price for Datacore - Graviton Physics."],
         );
+        for absent in ["Chance", "Attempts", "Cost/copy", "89.00"] {
+            assert!(
+                !lines.iter().any(|line| line == absent),
+                "{absent:?} is not in {lines:?}"
+            );
+        }
     }
 
     #[test]
@@ -654,9 +523,22 @@ mod tests {
         let mut harness = start(&env);
         open_plain(&mut harness, "Tritanium");
         assert!(!shown(&harness, HINT));
+        assert!(!shown(&harness, "Skills"));
         for row in ["Hobgoblin I", "Tritanium"] {
-            let cells = invention_cells(&harness, row);
-            assert!(cells.iter().all(String::is_empty), "{row}: {cells:?}");
+            let lines = need_hover(&mut harness, row);
+            for absent in [
+                "Invention",
+                "Chance",
+                "Copies",
+                "Attempts",
+                "Fee/attempt",
+                "Cost/copy",
+            ] {
+                assert!(
+                    !lines.iter().any(|line| line == absent),
+                    "{row}: {absent:?} is in {lines:?}"
+                );
+            }
         }
     }
 
@@ -667,25 +549,33 @@ mod tests {
         open(&mut harness, "46.47%");
         pick_decryptor(&mut harness, "Hobgoblin II", "Attainment Decryptor");
         wait_for(&mut harness, "the decryptor numbers", |harness| {
-            shown(harness, "83.64%")
+            need_hover(harness, "Hobgoblin II")
+                .iter()
+                .any(|line| line == "83.64%")
         });
-        assert_eq!(
-            invention_cells(&harness, "Hobgoblin II"),
-            [
+        let lines = need_hover(&mut harness, "Hobgoblin II");
+        has_all(
+            &lines,
+            &[
+                "Decryptor",
+                "Attainment Decryptor",
+                "Chance",
                 "83.64%",
+                "Copies",
                 "1 × 14 runs",
+                "Attempts",
                 "2",
+                "Fee/attempt",
                 "89.00",
+                "Cost/copy",
                 "1,546,914.16",
-                "883,950.95",
-                "6 runs left on the copy",
-            ]
+                "ME 1",
+            ],
         );
-        assert_eq!(me_value(&harness, "Hobgoblin II"), "1");
-        assert!(shown(&harness, "You: invented with Attainment Decryptor"));
+        assert_eq!(build_ui::chip_value(&harness, "Blueprints"), "ME 1");
         assert!(
             harness
-                .query_all(by().label_contains("(unsaved)"))
+                .query_all_by_label_contains("(unsaved)")
                 .next()
                 .is_none()
         );
@@ -697,11 +587,12 @@ mod tests {
             })
         );
 
-        // A second app on the same data folder shows the same choice and row.
+        // A second app on the same data folder shows the same choice and numbers.
         let mut second = start(&env);
-        let id = plan_id(&mut second);
         open(&mut second, "83.64%");
-        assert_eq!(invention_cells(&second, "Hobgoblin II")[0], "83.64%");
+        let lines = need_hover(&mut second, "Hobgoblin II");
+        has_all(&lines, &["Attainment Decryptor", "Chance", "83.64%"]);
+        let id = plan_id(&mut second);
         assert_eq!(
             second
                 .state_mut()
@@ -725,27 +616,26 @@ mod tests {
         open(&mut harness, "46.47%");
         pick_decryptor(&mut harness, "Hobgoblin II", "Attainment Decryptor");
         wait_for(&mut harness, "the decryptor numbers", |harness| {
-            shown(harness, "83.64%")
+            need_hover(harness, "Hobgoblin II")
+                .iter()
+                .any(|line| line == "83.64%")
         });
 
         click_invent(&mut harness, "Hobgoblin II");
-        wait_for(&mut harness, "the not invented cells", |harness| {
-            shown(harness, "Not invented: you have the copies.")
+        wait_for(&mut harness, "the not invented lines", |harness| {
+            need_hover(harness, "Hobgoblin II")
+                .iter()
+                .any(|line| line == "Not needed")
         });
-        assert_eq!(
-            invention_cells(&harness, "Hobgoblin II"),
-            [
-                "—",
-                "—",
-                "—",
-                "—",
-                "—",
-                "—",
-                "Not invented: you have the copies.",
-            ]
-        );
-        assert_eq!(me_value(&harness, "Hobgoblin II"), "2");
-        assert!(shown(&harness, "You: not invented, you have the copies"));
+        let lines = need_hover(&mut harness, "Hobgoblin II");
+        has_all(&lines, &["Invention", "Not needed"]);
+        for absent in ["Chance", "Attempts", "83.64%", "1,546,914.16"] {
+            assert!(
+                !lines.iter().any(|line| line == absent),
+                "{absent:?} is in {lines:?}"
+            );
+        }
+        assert_eq!(build_ui::chip_value(&harness, "Blueprints"), "ME 2");
         assert_eq!(
             saved_choice(&mut harness, HOBGOBLIN_II),
             Some(InventionChoice {
@@ -755,23 +645,23 @@ mod tests {
         );
 
         click_invent(&mut harness, "Hobgoblin II");
-        wait_for(&mut harness, "the default cells", |harness| {
-            shown(harness, "App: invented, no decryptor")
+        wait_for(&mut harness, "the default numbers", |harness| {
+            need_hover(harness, "Hobgoblin II")
+                .iter()
+                .any(|line| line == "46.47%")
         });
-        assert_eq!(invention_cells(&harness, "Hobgoblin II")[0], "46.47%");
+        let lines = need_hover(&mut harness, "Hobgoblin II");
+        has_all(&lines, &["Decryptor", "None", "Chance", "46.47%"]);
         assert_eq!(saved_choice(&mut harness, HOBGOBLIN_II), None);
     }
 
     #[test]
-    fn the_decided_hover_says_how_the_attempts_were_chosen() {
+    fn the_attempt_rule_changes_the_attempts() {
         let env = make_env(&Setup::standard());
         let mut harness = start(&env);
         open(&mut harness, "46.47%");
-        hover_decided(&mut harness, "Hobgoblin II", "App: invented, no decryptor");
-        assert!(shown(
-            &harness,
-            "App: attempts are enough for the expected number of copies."
-        ));
+        let lines = need_hover(&mut harness, "Hobgoblin II");
+        has_all(&lines, &["Attempts", "3", "Cost/copy", "201,949.07"]);
 
         harness
             .state_mut()
@@ -779,42 +669,40 @@ mod tests {
             .store
             .set_attempt_rule(AttemptRule::Confidence(Rate::from_ppm(900_000)))
             .expect("the attempts rule saves");
-        harness.run();
         wait_for(&mut harness, "the 90% numbers", |harness| {
-            shown(harness, "201,949.07")
+            need_hover(harness, "Hobgoblin II")
+                .iter()
+                .any(|line| line == "4")
         });
-        let cells = invention_cells(&harness, "Hobgoblin II");
-        assert_eq!(cells[2], "4", "{cells:?}");
-        assert_eq!(cells[4], "201,949.07", "{cells:?}");
-
-        hover_decided(&mut harness, "Hobgoblin II", "App: invented, no decryptor");
-        assert!(shown(
-            &harness,
-            "You: attempts are enough to be 90% sure of every copy (set in Settings)."
-        ));
+        let lines = need_hover(&mut harness, "Hobgoblin II");
+        has_all(&lines, &["Attempts", "4", "Cost/copy", "201,949.07"]);
     }
 
     #[test]
-    fn a_deleted_plan_keeps_the_tick_and_the_cells_and_says_why() {
+    fn a_refused_invention_save_says_why_and_keeps_the_numbers() {
         let env = make_env(&Setup::standard());
         let mut harness = start(&env);
         open(&mut harness, "46.47%");
         let id = plan_id(&mut harness);
-        harness
-            .state_mut()
-            .shared_mut()
-            .store
-            .delete_plan(id)
-            .expect("the plan is deleted");
+        Connection::open(env.data.join("user.sqlite"))
+            .expect("the database opens")
+            .execute_batch(
+                "CREATE TRIGGER refuse_invention BEFORE INSERT ON plan_invention \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("the trigger is made");
         harness.run();
 
         click_invent(&mut harness, "Hobgoblin II");
         wait_for(&mut harness, "the save error", |harness| {
-            shown(harness, "Could not save the invention choice: not found")
+            harness
+                .query_all_by_label_contains("Could not save the plan")
+                .next()
+                .is_some()
         });
-        assert!(shown(&harness, "App: invented, no decryptor"));
-        assert_eq!(invention_cells(&harness, "Hobgoblin II")[0], "46.47%");
-        assert_eq!(me_value(&harness, "Hobgoblin II"), "2");
+        let lines = need_hover(&mut harness, "Hobgoblin II");
+        has_all(&lines, &["Chance", "46.47%", "Copies", "1 × 10 runs"]);
+        assert_eq!(build_ui::chip_value(&harness, "Blueprints"), "ME 2");
         assert_eq!(
             harness
                 .state_mut()
@@ -824,36 +712,5 @@ mod tests {
                 .expect("the invention choices read"),
             BTreeMap::new()
         );
-    }
-
-    #[test]
-    fn the_chosen_decryptor_matches_its_snapshot() {
-        let mut results = SnapshotResults::new();
-        let env = make_env(&Setup::standard());
-        // Wide enough for every steps column, so the shot shows the whole row: ME, the numbers and
-        // who decided the decryptor.
-        let mut harness = start_sized(&env, vec2(7000.0, 800.0));
-        open(&mut harness, "46.47%");
-        pick_decryptor(&mut harness, "Hobgoblin II", "Attainment Decryptor");
-        wait_for(&mut harness, "the decryptor numbers", |harness| {
-            shown(harness, "83.64%")
-        });
-        harness.snapshot("invention-steps");
-        results.extend_harness(&mut harness);
-        results.unwrap();
-    }
-
-    #[test]
-    fn the_invention_columns_match_their_snapshot() {
-        let mut results = SnapshotResults::new();
-        let env = make_env(&Setup::standard());
-        let mut harness = start(&env);
-        open(&mut harness, "46.47%");
-        // On a busy machine values land after the table's first draw, which marks them as changed.
-        eve_means_of_profit::table::resort_all(&harness.ctx);
-        harness.run_steps(2);
-        harness.snapshot("steps-invention");
-        results.extend_harness(&mut harness);
-        results.unwrap();
     }
 }

@@ -164,6 +164,24 @@ pub struct Model {
     pub net: Money,
 }
 
+/// What the ledger part of the Wallet model is built from.
+pub struct Totals<'a> {
+    pub history: &'a History,
+    pub pick: &'a Pick,
+    pub period: Period,
+    pub now: i64,
+    pub balances: &'a BTreeMap<u64, Money>,
+}
+
+/// The ledger and what the shown and prior periods lack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerPart {
+    pub ledger: Ledger,
+    pub since: Option<i64>,
+    pub late: Option<String>,
+    pub partial: Option<String>,
+}
+
 /// What the model is built from.
 pub struct Input<'a> {
     pub history: &'a History,
@@ -325,20 +343,36 @@ fn first_lack(
     Ok(None)
 }
 
-/// Builds the Wallet page's model from the kept history.
-pub fn build(input: &Input<'_>) -> Result<Model, LedgerError> {
-    let own: BTreeSet<i64> = input
-        .history
+fn own_of(history: &History) -> Result<BTreeSet<i64>, LedgerError> {
+    history
         .characters
         .iter()
         .map(|character| i64::try_from(character.id).map_err(|_error| LedgerError::OutOfRange))
-        .collect::<Result<_, _>>()?;
-    let ticked: Vec<&CharacterHistory> = input
-        .history
+        .collect()
+}
+
+fn ticked_of<'a>(history: &'a History, pick: &Pick) -> Vec<&'a CharacterHistory> {
+    history
         .characters
         .iter()
-        .filter(|character| input.pick.holds(character.id))
-        .collect();
+        .filter(|character| pick.holds(character.id))
+        .collect()
+}
+
+fn start_of(period: Period, now: i64) -> Result<Option<i64>, LedgerError> {
+    match period.seconds() {
+        Some(seconds) => Ok(Some(
+            now.checked_sub(seconds).ok_or(LedgerError::OutOfRange)?,
+        )),
+        None => Ok(None),
+    }
+}
+
+/// The ledger over the ticked characters: its lines, the oldest kept line, and why the shown
+/// period or the prior one does not compare.
+pub fn totals(input: &Totals<'_>) -> Result<LedgerPart, LedgerError> {
+    let own = own_of(input.history)?;
+    let ticked = ticked_of(input.history, input.pick);
     let spans: Vec<Span<'_>> = ticked
         .iter()
         .map(|character| Span::of(character, input.balances.get(&character.id).copied()))
@@ -347,15 +381,7 @@ pub fn build(input: &Input<'_>) -> Result<Model, LedgerError> {
         .iter()
         .flat_map(|character| character.journal.iter().map(|row| row.at))
         .min();
-    let start = match input.period.seconds() {
-        Some(seconds) => Some(
-            input
-                .now
-                .checked_sub(seconds)
-                .ok_or(LedgerError::OutOfRange)?,
-        ),
-        None => None,
-    };
+    let start = start_of(input.period, input.now)?;
     let mut entries: Vec<Entry<'_>> = Vec::new();
     for (character, span) in ticked.iter().zip(&spans) {
         add_entries(character, &span.gaps, &mut entries)?;
@@ -378,7 +404,7 @@ pub fn build(input: &Input<'_>) -> Result<Model, LedgerError> {
         }
         _ => (None, None),
     };
-    let mut totals = ledger(
+    let mut ledger = ledger(
         &entries,
         &own,
         input.now,
@@ -388,19 +414,39 @@ pub fn build(input: &Input<'_>) -> Result<Model, LedgerError> {
     )?;
     // Against a period with missing lines a change would be the missing lines, not the player's.
     if partial.is_some() {
-        totals.change = None;
-        for line in &mut totals.lines {
+        ledger.change = None;
+        for line in &mut ledger.lines {
             line.change = None;
         }
     }
     let late = late.or_else(|| start.and(partial.clone()));
-    let (trades, trade_counts, sold, bought) = build_trades(input, &ticked, start)?;
-    let (lines, line_counts, income, expense, net) = build_lines(input, &ticked, &own, start)?;
-    Ok(Model {
-        ledger: totals,
+    Ok(LedgerPart {
+        ledger,
         since: oldest,
         late,
         partial,
+    })
+}
+
+/// Builds the Wallet page's model from the kept history.
+pub fn build(input: &Input<'_>) -> Result<Model, LedgerError> {
+    let own = own_of(input.history)?;
+    let ticked = ticked_of(input.history, input.pick);
+    let start = start_of(input.period, input.now)?;
+    let part = totals(&Totals {
+        history: input.history,
+        pick: input.pick,
+        period: input.period,
+        now: input.now,
+        balances: input.balances,
+    })?;
+    let (trades, trade_counts, sold, bought) = build_trades(input, &ticked, start)?;
+    let (lines, line_counts, income, expense, net) = build_lines(input, &ticked, &own, start)?;
+    Ok(Model {
+        ledger: part.ledger,
+        since: part.since,
+        late: part.late,
+        partial: part.partial,
         trades,
         trade_counts,
         sold,

@@ -63,13 +63,13 @@ use mop_update::install::{Target, install, remove_replaced};
 use mop_update::release::{Platform, Release};
 use mop_update::{UpdateError, Version, flow, pending, verify};
 
-use assets::{AssetsPage, AssetsPanel};
-use build::{BuildPage, BuildPanel};
+use assets::AssetsPage;
+use build::BuildPage;
 use claims::ClaimsState;
 use first_run::{Reply, Startup};
 use jobs::{JobsPage, JobsPanel};
-use net_worth::{NetWorthPage, NetWorthPanel};
-use orders::{OrdersPage, OrdersPanel};
+use net_worth::NetWorthPage;
+use orders::OrdersPage;
 use rail::Page;
 use selection::Selection;
 use session::{EveAccess, Loaded, Session};
@@ -107,6 +107,17 @@ pub(crate) const INDUSTRY_AGE_SECS: i64 = 3_600;
 pub(crate) const STALE_DATA_SECS: i64 = 86_400;
 /// Unix seconds, from the system or a fixed value in tests.
 pub type Clock = Box<dyn Fn() -> i64 + Send>;
+
+/// Put in the egui context's temporary memory (under `Id::NULL`) to show this text in place of a
+/// folder or file path in a picture. A normal start never sets it, so the real path shows.
+#[derive(Debug, Clone)]
+pub struct ShownPath(pub String);
+
+/// The [`ShownPath`] set by a picture, or `real`, the page's own text for the path.
+pub(crate) fn shown_path_or(ui: &Ui, real: impl FnOnce() -> String) -> String {
+    ui.data(|data| data.get_temp::<ShownPath>(egui::Id::NULL))
+        .map_or_else(real, |shown| shown.0)
+}
 
 /// Where the app keeps its files, and the network and the clock it uses.
 pub struct AppConfig {
@@ -191,7 +202,7 @@ pub struct Shared {
     pub session: Session,
     /// The item, place and character picked on the pages. Not saved.
     pub selection: Selection,
-    /// The EVE industry data the Steps table reads: cost indices and adjusted prices.
+    /// The EVE industry data the Build page reads: cost indices and adjusted prices.
     pub industry: IndustryData,
     /// The live plan reservations and the running jobs, read by every page.
     pub claims: ClaimsState,
@@ -257,59 +268,14 @@ impl Shared {
     }
 }
 
-/// Saves the open panels of `page` under `panels.<page>`; `None` is no change and saves nothing. A
-/// save that fails becomes an error notice.
-fn save_panels(cx: &mut Shared, page: &str, text: Option<String>) {
-    let Some(text) = text else {
-        return;
-    };
-    if let Err(error) = cx.store.set_setting(&format!("panels.{page}"), &text) {
-        cx.notices.push(Notice::error(format!(
-            "Could not save the settings: {error}"
-        )));
-    }
-}
-
 /// The page docks, each shaped by its saved panel list.
 struct Docks {
-    build: DockState<BuildPanel>,
-    assets: DockState<AssetsPanel>,
-    net_worth: DockState<NetWorthPanel>,
-    orders: DockState<OrdersPanel>,
     jobs: DockState<JobsPanel>,
 }
 
 /// Builds every page's dock from its default layout and the panel list saved for it.
 fn saved_docks(store: &Store) -> Result<Docks, mop_store::StoreError> {
     Ok(Docks {
-        build: dock::with_saved(
-            store,
-            "build",
-            dock::build_layout(),
-            &dock::BUILD_PANELS,
-            BuildPanel::title,
-        )?,
-        assets: dock::with_saved(
-            store,
-            "assets",
-            dock::assets_layout(),
-            &dock::ASSETS_PANELS,
-            AssetsPanel::title,
-        )?,
-        net_worth: dock::with_saved(
-            store,
-            "net_worth",
-            dock::net_worth_layout(),
-            &dock::NET_WORTH_PANELS,
-            NetWorthPanel::title,
-        )?,
-        orders: dock::with_saved(
-            store,
-            "orders",
-            dock::orders_layout(),
-            &[OrdersPanel::Orders],
-            OrdersPanel::title,
-        )?,
         jobs: dock::with_saved(
             store,
             "jobs",
@@ -717,14 +683,22 @@ fn came_back(
     }
     match pending::clear(folder) {
         Ok(()) => {
+            // Without this the start-up check would offer the failed version again at once. Going back
+            // matters more, so a failed write only reaches the log.
+            if let Err(error) = pending::write_failed(folder, failed_version) {
+                status::logfile::write("error", &format!("Update: {error}"));
+            }
             if let Ok(target) = target {
                 remove_replaced(target);
             }
             (
                 BeforeWindow::Run {
-                    notices: vec![Notice::info(format!(
-                        "Version {failed_version} did not start, so the app went back to {back_on}."
-                    ))],
+                    notices: vec![
+                        Notice::info(format!(
+                            "Version {failed_version} did not start, so the app went back to {back_on}."
+                        ))
+                        .in_view(),
+                    ],
                     first_start: false,
                 },
                 None,
@@ -1222,15 +1196,11 @@ pub struct App {
     page: Page,
     what_to_build_page: WhatToBuildPage,
     build_page: BuildPage,
-    build_dock: DockState<BuildPanel>,
     assets_page: AssetsPage,
-    assets_dock: DockState<AssetsPanel>,
     net_worth_page: NetWorthPage,
-    net_worth_dock: DockState<NetWorthPanel>,
     net_worth_seen: BTreeMap<u64, u64>,
     net_worth_started: bool,
     orders_page: OrdersPage,
-    orders_dock: DockState<OrdersPanel>,
     wallet_page: wallet::page::WalletPage,
     jobs_page: JobsPage,
     jobs_dock: DockState<JobsPanel>,
@@ -1396,15 +1366,11 @@ impl App {
             page_saved: page,
             what_to_build_page: WhatToBuildPage::default(),
             build_page: BuildPage::default(),
-            build_dock: docks.build,
-            assets_page: AssetsPage,
-            assets_dock: docks.assets,
+            assets_page: AssetsPage::default(),
             net_worth_page: NetWorthPage::default(),
-            net_worth_dock: docks.net_worth,
             net_worth_seen: BTreeMap::new(),
             net_worth_started: false,
-            orders_page: OrdersPage,
-            orders_dock: docks.orders,
+            orders_page: OrdersPage::default(),
             wallet_page: wallet::page::WalletPage::default(),
             jobs_page: JobsPage,
             jobs_dock: docks.jobs,
@@ -1451,6 +1417,16 @@ impl App {
     /// How many times the Stockpiles page data was rebuilt.
     pub fn stockpiles_loads(&self) -> u64 {
         self.stockpiles_page.loads()
+    }
+
+    /// The plan on screen on the Build page.
+    pub fn build_plan(&self) -> Option<i64> {
+        self.build_page.selected
+    }
+
+    /// How many times the Build page was worked out.
+    pub fn build_loads(&self) -> u64 {
+        self.build_page.loads()
     }
 
     /// Sets what hides the app on a close request; returning false lets the close go through.
@@ -1755,50 +1731,23 @@ impl App {
             Page::Markets => markets::page::show(ui, &mut self.shared),
             Page::WhatToBuild => self.show_what_to_build(ui),
             Page::Build => {
-                let text = dock::show_page(
+                build::show(
+                    &mut self.build_page,
+                    &mut self.stockpiles_page,
                     ui,
-                    &style,
-                    "build",
-                    &dock::BUILD_PANELS,
-                    &mut self.build_dock,
-                    BuildPanel::title,
-                    |ui, panel| build::show(&mut self.build_page, panel, ui, &mut self.shared),
+                    &mut self.shared,
                 );
-                save_panels(&mut self.shared, "build", text);
+                self.open_built_plan();
             }
             Page::Assets => {
-                let text = dock::show_page(
-                    ui,
-                    &style,
-                    "assets",
-                    &dock::ASSETS_PANELS,
-                    &mut self.assets_dock,
-                    AssetsPanel::title,
-                    |ui, panel| assets::show(&mut self.assets_page, panel, ui, &mut self.shared),
-                );
-                save_panels(&mut self.shared, "assets", text);
+                assets::page::show(ui, &mut self.shared, &mut self.assets_page);
             }
             Page::NetWorth => {
-                let text = dock::show_page(
-                    ui,
-                    &style,
-                    "net_worth",
-                    &dock::NET_WORTH_PANELS,
-                    &mut self.net_worth_dock,
-                    NetWorthPanel::title,
-                    |ui, panel| {
-                        net_worth::show(&mut self.net_worth_page, panel, ui, &mut self.shared);
-                    },
-                );
-                save_panels(&mut self.shared, "net_worth", text);
+                net_worth::page::show(ui, &mut self.shared, &mut self.net_worth_page);
             }
-            Page::Orders => dock::show_locked(
-                ui,
-                &style,
-                &mut self.orders_dock,
-                OrdersPanel::title,
-                |ui, panel| orders::show(&mut self.orders_page, panel, ui, &mut self.shared),
-            ),
+            Page::Orders => {
+                orders::page::show(ui, &mut self.shared, &mut self.orders_page);
+            }
             Page::Wallet => {
                 wallet::page::show(ui, &mut self.shared, &mut self.wallet_page);
             }
@@ -1832,25 +1781,14 @@ impl App {
         }
     }
 
-    /// Opens the plan a `Build what is short` click made, once the Stockpiles page has been drawn.
-    /// A request skips a plan already on screen, so that one is loaded directly; a plan with
-    /// unsaved edits asks about leaving first.
+    /// Opens the plan a `Build what is short` click made, once the page it was clicked on is drawn.
     fn open_built_plan(&mut self) {
         let Some(id) = self.stockpiles_page.open_plan.take() else {
             return;
         };
         self.go_to(Page::Build);
-        if self.build_page.selected == Some(id) {
-            if self.build_page.dirty {
-                self.build_page.dialog =
-                    Some(build::state::Dialog::Leave(build::state::Next::Select(id)));
-            } else {
-                self.build_page.load(id, &mut self.shared);
-            }
-        } else {
-            self.build_page
-                .request(build::state::Next::Select(id), &mut self.shared);
-        }
+        self.build_page.open_plan(id);
+        self.ctx.request_repaint();
     }
 
     fn first_run_screen(&mut self, ui: &mut Ui) {
@@ -1920,6 +1858,7 @@ impl App {
         characters::tick(&mut self.shared, &self.ctx);
         markets::history_import::tick(&mut self.shared, &self.ctx);
         markets::hub_update::tick(&mut self.shared, &self.ctx);
+        orders::page::tick(&mut self.shared, &self.ctx, &mut self.orders_page);
         // The keep-refreshing setting's own tick: one quiet refresh each time its gap runs out.
         self.refresh_when_due();
         self.refresh_industry_when_due();
@@ -2073,6 +2012,7 @@ impl App {
                 Ok(sde) => {
                     self.shared.sde = Some(sde);
                     self.installed = Some(build);
+                    self.assets_page.game_data_changed();
                     if update {
                         self.shared
                             .notices
@@ -2225,7 +2165,7 @@ impl App {
     fn refresh_industry_when_due(&mut self) {
         if !self.industry_loaded
             || !matches!(self.page, Page::Build)
-            || self.build_page.record.is_none()
+            || self.build_page.selected.is_none()
         {
             return;
         }
@@ -2390,7 +2330,7 @@ impl App {
     }
 
     /// Takes a finished check. The player's own request always answers; the automatic one speaks
-    /// only of news it has not already shown.
+    /// only of news it has not already shown, and never of a version that failed to start here.
     fn new_version(&mut self, manual: bool, result: Result<Check, UpdateError>) {
         let manual = manual || self.version_check.answer;
         self.version_check = VersionCheck::default();
@@ -2400,15 +2340,20 @@ impl App {
                     .new_release
                     .as_ref()
                     .is_some_and(|found| found.version == release.version);
-                if manual || !already {
-                    self.shared.notices.push(
-                        Notice::info(format!(
-                            "Version {} is out (you have {}).",
-                            release.version,
-                            settings_window::VERSION
-                        ))
-                        .with_action(Action::WhatsNew),
+                let failed = pending::read_failed(&update_folder(&self.shared.data_dir))
+                    == Some(release.version);
+                if manual || !(already || failed) {
+                    let mut text = format!(
+                        "Version {} is out (you have {}).",
+                        release.version,
+                        settings_window::VERSION
                     );
+                    if failed {
+                        text.push_str(" It did not start last time.");
+                    }
+                    self.shared
+                        .notices
+                        .push(Notice::info(text).with_action(Action::WhatsNew));
                 }
                 self.new_release = Some(release);
             }
@@ -3097,6 +3042,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_version_that_did_not_start_is_offered_only_when_asked_for() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+        let update = update_folder(&app.shared.data_dir);
+        pending::write_failed(
+            &update,
+            Version::parse("0.2.0").expect("the version parses"),
+        )
+        .expect("the failed version is saved");
+
+        app.check_for_new_version(false);
+        run_until_answered(&ctx, &mut app);
+        assert!(app.shared.notices.is_empty(), "not offered again unasked");
+
+        app.check_for_new_version(true);
+        run_until_answered(&ctx, &mut app);
+        assert_eq!(
+            app.shared.notices,
+            vec![
+                Notice::info("Version 0.2.0 is out (you have 0.1.0). It did not start last time.")
+                    .with_action(Action::WhatsNew)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_release_after_the_one_that_did_not_start_is_announced() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+        let update = update_folder(&app.shared.data_dir);
+        pending::write_failed(
+            &update,
+            Version::parse("0.1.9").expect("the version parses"),
+        )
+        .expect("the failed version is saved");
+
+        app.check_for_new_version(false);
+        run_until_answered(&ctx, &mut app);
+        assert_eq!(
+            app.shared.notices,
+            vec![
+                Notice::info("Version 0.2.0 is out (you have 0.1.0).")
+                    .with_action(Action::WhatsNew)
+            ]
+        );
+    }
+
     /// A release whose install can be exercised without a network answer.
     fn release(notes: &str) -> Release {
         Release {
@@ -3165,6 +3160,10 @@ mod tests {
         run_until_version_update_answered(&ctx, &mut app);
 
         let reason = match Platform::current() {
+            // Every `.exe` can be replaced, so on Windows the update stops at the empty release.
+            Some(Platform::Windows) => {
+                "the release has no file eve-means-of-profit-0.2.0-windows-x86_64.exe"
+            }
             Some(_) => "this copy was not started from a release file, so it cannot update itself",
             None => "there is no build of the app for this system",
         };
@@ -3332,44 +3331,6 @@ mod tests {
             app.activity().as_deref(),
             Some("Updating game data: 1.0 MB"),
             "a game-data update shows first"
-        );
-    }
-
-    #[test]
-    fn a_tick_saves_the_open_panels_under_the_page_key() {
-        let dir = TempDir::new().expect("a temp folder");
-        let mut cx = shared(&dir);
-        save_panels(&mut cx, "build", Some("Plans,Buy list".to_owned()));
-        assert_eq!(
-            cx.store
-                .setting("panels.build")
-                .expect("the setting reads")
-                .as_deref(),
-            Some("Plans,Buy list")
-        );
-        save_panels(&mut cx, "build", None);
-        assert_eq!(
-            cx.store
-                .setting("panels.build")
-                .expect("the setting reads")
-                .as_deref(),
-            Some("Plans,Buy list"),
-            "no tick saves nothing"
-        );
-    }
-
-    #[test]
-    fn a_failed_panel_save_becomes_an_error_notice() {
-        let dir = TempDir::new().expect("a temp folder");
-        let mut cx = shared(&dir);
-        // A space is not allowed in a setting name, so the store refuses the key.
-        save_panels(&mut cx, "Build page", Some("Plans".to_owned()));
-        assert_eq!(cx.notices.len(), 1);
-        assert!(
-            cx.notices[0]
-                .text
-                .starts_with("Could not save the settings:"),
-            "the notice names the save failure"
         );
     }
 
@@ -4089,45 +4050,18 @@ mod tests {
         assert_eq!(app.build_page.selected, Some(id));
         assert_eq!(app.stockpiles_page.open_plan, None);
 
-        // The plan is on screen with an unsaved edit: the leave dialog asks first.
-        app.build_page.dirty = true;
-        app.page = Page::Stockpiles;
-        app.stockpiles_page.open_plan = Some(id);
-        app.open_built_plan();
-        assert_eq!(app.page, Page::Build);
-        assert_eq!(
-            app.build_page.dialog,
-            Some(build::state::Dialog::Leave(build::state::Next::Select(id)))
-        );
-
-        // Leaving loads the plan again and drops the edit.
-        app.build_page
-            .go(build::state::Next::Select(id), &mut app.shared);
-        assert!(!app.build_page.dirty);
-        assert_eq!(app.build_page.selected, Some(id));
-
-        // A different plan on screen with unsaved edits is asked about through the usual request.
+        // Another click opens the plan it made over the one on screen.
         let other = app
             .shared
             .store
             .create_plan(&record("Kit (short) 2"), NOW)
             .expect("the other plan is saved");
-        app.build_page.dirty = true;
         app.page = Page::Stockpiles;
         app.stockpiles_page.open_plan = Some(other);
         app.open_built_plan();
         assert_eq!(app.page, Page::Build);
-        assert_eq!(
-            app.build_page.dialog,
-            Some(build::state::Dialog::Leave(build::state::Next::Select(
-                other
-            )))
-        );
-        assert_eq!(
-            app.build_page.selected,
-            Some(id),
-            "the plan on screen waits for the answer"
-        );
+        assert_eq!(app.build_page.selected, Some(other));
+        assert_eq!(app.stockpiles_page.open_plan, None);
     }
 
     #[test]
@@ -4564,20 +4498,16 @@ mod tests {
                 page.label()
             );
         }
-        harness.state_mut().show_page(Page::Setup);
-        harness.run_steps(2);
-        assert_eq!(
-            harness.query_all_by_label("Panels").count(),
-            0,
-            "Settings draws no Panels menu"
-        );
-        harness.state_mut().show_page(Page::Build);
-        harness.run_steps(2);
-        assert_eq!(
-            harness.query_all_by_label("Panels").count(),
-            1,
-            "Build keeps its Panels menu"
-        );
+        for page in [Page::Setup, Page::Build, Page::Stockpiles] {
+            harness.state_mut().show_page(page);
+            harness.run_steps(2);
+            assert_eq!(
+                harness.query_all_by_label("Panels").count(),
+                0,
+                "{} draws no Panels menu",
+                page.label()
+            );
+        }
     }
 
     #[test]
@@ -4770,7 +4700,14 @@ mod tests {
                 if fs::metadata(&path).expect("the metadata").is_dir() {
                     walk(&path, out);
                 } else {
-                    out.push((path.clone(), fs::read(&path).expect("the file bytes")));
+                    // A held update lock blocks reading starting.lock through a second handle on
+                    // Windows, so record that file without reading its bytes on every system.
+                    let bytes = if path.ends_with(STARTING_LOCK) {
+                        Vec::new()
+                    } else {
+                        fs::read(&path).expect("the file bytes")
+                    };
+                    out.push((path.clone(), bytes));
                 }
             }
         }
@@ -5963,7 +5900,7 @@ mod tests {
     fn roll_back_with_the_kept_database_missing_puts_the_newest_database_back() {
         let state = build_roll_back_state(RollBackPoint::Journals);
         let live = state.data.join(USER_DB);
-        let kept = state.update.join("previous/user.sqlite");
+        let kept = state.update.join("previous").join(USER_DB);
         fs::remove_file(&kept).expect("the kept database is gone");
         let (before, update_lock) = before_window(
             &state.data,
@@ -6420,7 +6357,45 @@ mod tests {
         );
         assert!(update_lock.is_none());
         assert_eq!(pending::read(&state.update), Ok(None));
+        assert_eq!(
+            pending::read_failed(&state.update),
+            Some(update_version("0.2.0"))
+        );
         assert_eq!(fs::read(&state.program).expect("the program"), b"old");
+    }
+
+    #[test]
+    fn coming_back_works_when_the_failed_version_cannot_be_saved() {
+        let (_dir, data, program) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        pending::write(&update, &note(&program, pending::Stage::RolledBack, true))
+            .expect("the note is written");
+        fs::create_dir(update.join(pending::FAILED_FILE)).expect("the obstacle folder");
+
+        let (before, update_lock) = before_window(
+            &data,
+            update_version("0.1.0"),
+            Ok(Target::AppImage(program)),
+        );
+        let BeforeWindow::Run { notices, .. } = &before else {
+            panic!("the window does not open: {before:?}");
+        };
+        assert!(
+            notices.iter().all(Notice::must_show),
+            "an error may not cover the message"
+        );
+        assert_eq!(
+            before,
+            BeforeWindow::Run {
+                notices: vec![Notice::info(
+                    "Version 0.2.0 did not start, so the app went back to 0.1.0."
+                )],
+                first_start: false,
+            }
+        );
+        assert!(update_lock.is_none());
+        assert_eq!(pending::read(&update), Ok(None));
+        assert_eq!(pending::read_failed(&update), None);
     }
 
     #[test]

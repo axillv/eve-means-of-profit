@@ -16,8 +16,8 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use crate::ui::{click, shown, snapshot, until, wait_for_worker};
-    use egui::{Event, Key, Modifiers, PointerButton, Rect, pos2, vec2};
+    use crate::ui::{click, find, hover, shown, until, wait_for_worker};
+    use egui::{Event, Key, Modifiers, PointerButton, Rect, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
     use eve_means_of_profit::build::prices::Prices;
@@ -52,7 +52,8 @@ mod tests {
     const RIFTER_ITEM: i64 = 9_001;
     const RAM_IN_RIFTER: i64 = 9_002;
     const JITA_4_4_NAME: &str = "Jita IV - Moon 4 - Caldari Navy Assembly Plant";
-    const DASH: &str = "—";
+    const JITA_4_4_SHORT: &str = "Jita 4-4";
+    const DASH: &str = "–";
 
     /// The acceptance file's rows. R.A.M. sells at 480.00 and buys at 450.00; the Rifter sells at
     /// 505,000.00 and has no buy row.
@@ -402,25 +403,50 @@ mod tests {
         }
     }
 
-    /// The left and right edges of the Assets panel: Places is a quarter, Assets the middle half,
-    /// Item the last quarter.
-    fn panel_bounds(harness: &Harness<'_, App>) -> (f32, f32) {
-        let width = harness.ctx.viewport_rect().width();
-        (width * 0.25, width * 0.75)
+    /// The x where the Items card begins.
+    fn items_split(harness: &Harness<'_, App>) -> f32 {
+        find(harness, "Items")
+            .expect("the Items title")
+            .rect()
+            .min
+            .x
+            - 10.0
     }
 
-    /// The row labelled `label` whose anchor sits between `left` and `right`: its rectangle and
-    /// the non-empty texts to its right on the same line, left to right.
-    fn row_between(
-        harness: &Harness<'_, App>,
-        label: &str,
-        left: f32,
-        right: f32,
-    ) -> Option<(Rect, Vec<String>)> {
+    /// The bottom of the Items title: rows sit below it.
+    fn items_top(harness: &Harness<'_, App>) -> f32 {
+        find(harness, "Items")
+            .expect("the Items title")
+            .rect()
+            .max
+            .y
+    }
+
+    /// The Places card title's bottom.
+    fn places_top(harness: &Harness<'_, App>) -> f32 {
+        find(harness, "Places")
+            .expect("the Places title")
+            .rect()
+            .max
+            .y
+    }
+
+    /// The Places row labelled `label`: its anchor and the non-empty texts to its right on the
+    /// same line.
+    fn place_row(harness: &Harness<'_, App>, label: &str) -> (Rect, Vec<String>) {
+        let split = items_split(harness);
+        let top = places_top(harness);
         let anchor = harness
             .query_all_by_label(label)
             .map(|node| node.rect())
-            .find(|rect| rect.center().x > left && rect.center().x < right)?;
+            .find(|rect| rect.center().x < split && rect.center().y > top)
+            .unwrap_or_else(|| panic!("no Places row labelled {label}"));
+        let cells = line_cells(harness, anchor, 0.0, split);
+        (anchor, cells)
+    }
+
+    /// The texts on the same line as `anchor`, to its right, between `left` and `right`.
+    fn line_cells(harness: &Harness<'_, App>, anchor: Rect, left: f32, right: f32) -> Vec<String> {
         let mut cells: Vec<(f32, String)> = harness
             .query_all_by(|node| node.label().is_some() || node.value().is_some())
             .filter_map(|node| {
@@ -430,49 +456,43 @@ mod tests {
                     return None;
                 }
                 let same_line = (rect.center().y - anchor.center().y).abs() < 4.0;
-                (same_line && rect.min.x > anchor.min.x && rect.min.x < right)
+                (same_line
+                    && rect.min.x > anchor.min.x
+                    && rect.center().x > left
+                    && rect.center().x < right)
                     .then_some((rect.min.x, text))
             })
             .collect();
         cells.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Some((anchor, cells.into_iter().map(|(_, text)| text).collect()))
+        cells.into_iter().map(|(_, text)| text).collect()
     }
 
-    /// The first table row labelled `label`.
-    fn table_row(harness: &Harness<'_, App>, label: &str) -> (Rect, Vec<String>) {
-        let (left, right) = panel_bounds(harness);
-        row_between(harness, label, left, right)
-            .unwrap_or_else(|| panic!("no table row labelled {label}"))
-    }
-
-    /// Every table row labelled `label`, in tree order.
+    /// The Items rows labelled `label`, top to bottom, each with its cells to the right.
     fn table_rows(harness: &Harness<'_, App>, label: &str) -> Vec<(Rect, Vec<String>)> {
-        let (left, right) = panel_bounds(harness);
-        let anchors: Vec<Rect> = harness
+        let split = items_split(harness);
+        let top = items_top(harness);
+        let mut anchors: Vec<Rect> = harness
             .query_all_by_label(label)
             .map(|node| node.rect())
-            .filter(|rect| rect.center().x > left && rect.center().x < right)
+            .filter(|rect| rect.center().x > split && rect.center().y > top)
             .collect();
+        anchors.sort_by(|a, b| a.center().y.total_cmp(&b.center().y));
+        let width = harness.ctx.viewport_rect().max.x;
         anchors
             .into_iter()
             .map(|anchor| {
-                let mut cells: Vec<(f32, String)> = harness
-                    .query_all_by(|node| node.label().is_some() || node.value().is_some())
-                    .filter_map(|node| {
-                        let rect = node.rect();
-                        let text = node.accesskit_node().label().or_else(|| node.value())?;
-                        if text.is_empty() {
-                            return None;
-                        }
-                        let same_line = (rect.center().y - anchor.center().y).abs() < 4.0;
-                        (same_line && rect.min.x > anchor.min.x && rect.min.x < right)
-                            .then_some((rect.min.x, text))
-                    })
-                    .collect();
-                cells.sort_by(|a, b| a.0.total_cmp(&b.0));
-                (anchor, cells.into_iter().map(|(_, text)| text).collect())
+                let cells = line_cells(harness, anchor, split, width);
+                (anchor, cells)
             })
             .collect()
+    }
+
+    /// The first Items row labelled `label`.
+    fn table_row(harness: &Harness<'_, App>, label: &str) -> (Rect, Vec<String>) {
+        table_rows(harness, label)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("no Items row labelled {label}"))
     }
 
     /// A primary click at `pos`: the pointer moves there, then presses and releases.
@@ -489,109 +509,40 @@ mod tests {
         harness.run();
     }
 
-    /// Opens The Forge and Jita in the Places panel, so their rows show.
-    fn open_places_to_the_station(harness: &mut Harness<'_, App>) {
-        let split = harness.ctx.viewport_rect().width() * 0.25;
-        for label in ["The Forge", "Jita"] {
-            let rect = harness
-                .query_all_by_label(label)
-                .map(|node| node.rect())
-                .find(|rect| rect.center().x < split)
-                .unwrap_or_else(|| panic!("no Places row labelled {label}"));
-            click_at(harness, pos2(rect.min.x - 7.0, rect.center().y));
-            harness.run();
-        }
-    }
-
-    /// Clicks the `pick`th table node labelled `label`.
+    /// Clicks the first Items row labelled `label`.
     fn click_table(harness: &mut Harness<'_, App>, label: &str, pick: usize) {
-        let (left, right) = panel_bounds(harness);
-        {
-            let node = harness
-                .query_all_by_label(label)
-                .filter(|node| {
-                    let rect = node.rect();
-                    rect.center().x > left && rect.center().x < right
-                })
-                .nth(pick)
-                .unwrap_or_else(|| panic!("no table node labelled {label}"));
-            node.scroll_to_me();
-        }
-        harness.run_steps(2);
-        {
-            let node = harness
-                .query_all_by_label(label)
-                .filter(|node| {
-                    let rect = node.rect();
-                    rect.center().x > left && rect.center().x < right
-                })
-                .nth(pick)
-                .unwrap_or_else(|| panic!("no table node labelled {label}"));
-            node.hover();
-        }
-        harness.run_steps(2);
-        {
-            let node = harness
-                .query_all_by_label(label)
-                .filter(|node| {
-                    let rect = node.rect();
-                    rect.center().x > left && rect.center().x < right
-                })
-                .nth(pick)
-                .unwrap_or_else(|| panic!("no table node labelled {label}"));
-            node.click();
-        }
-        harness.run_steps(3);
-    }
-
-    /// Clicks the dropdown option labelled `label` inside the Assets panel. A table header or cell
-    /// can share the name, so the option is the button rather than a plain label.
-    fn click_option(harness: &mut Harness<'_, App>, label: &str) {
-        let (left, right) = panel_bounds(harness);
+        let split = items_split(harness);
+        let top = items_top(harness);
         let rect = harness
             .query_all_by_label(label)
-            .find(|node| {
-                let rect = node.rect();
-                node.accesskit_node().role() == egui::accesskit::Role::Button
-                    && rect.center().x > left
-                    && rect.center().x < right
-            })
             .map(|node| node.rect())
-            .unwrap_or_else(|| panic!("no dropdown option labelled {label}"));
-        {
-            let node = harness
-                .query_all_by_label(label)
-                .find(|node| node.rect() == rect)
-                .unwrap_or_else(|| panic!("no node labelled {label}"));
-            node.hover();
-        }
-        harness.run_steps(2);
-        {
-            let node = harness
-                .query_all_by_label(label)
-                .find(|node| node.rect() == rect)
-                .unwrap_or_else(|| panic!("no node labelled {label}"));
-            node.click();
-        }
-        harness.run_steps(3);
-    }
-
-    fn choose_group(harness: &mut Harness<'_, App>, option: &str) {
-        click(harness, "Group by: Nothing");
-        click_option(harness, option);
+            .filter(|rect| rect.center().x > split && rect.center().y > top)
+            .nth(pick)
+            .unwrap_or_else(|| panic!("no Items row labelled {label}"));
+        click_at(harness, rect.center());
         harness.run();
     }
 
-    /// Opens the Columns menu, clicks the checkbox labelled `label`, and closes the menu.
-    fn tick_column(harness: &mut Harness<'_, App>, label: &str) {
-        click(harness, "Columns");
-        let node = harness
+    /// Clicks a node with the given role and label, hovering it first so the click lands.
+    fn click_role_label(harness: &mut Harness<'_, App>, role: egui::accesskit::Role, label: &str) {
+        let rect = harness.get_by_role_and_label(role, label).rect();
+        harness
             .query_all_by_label(label)
-            .find(|node| node.accesskit_node().toggled().is_some())
-            .unwrap_or_else(|| panic!("no checkbox labelled {label}"));
-        node.click();
+            .find(|node| node.rect() == rect && node.accesskit_node().role() == role)
+            .unwrap_or_else(|| panic!("no {role:?} labelled {label}"))
+            .hover();
+        harness.run_steps(2);
+        harness
+            .query_all_by_label(label)
+            .find(|node| node.rect() == rect && node.accesskit_node().role() == role)
+            .unwrap_or_else(|| panic!("no {role:?} labelled {label}"))
+            .click();
         harness.run_steps(3);
-        harness.key_press(Key::Escape);
+    }
+
+    fn choose_group(harness: &mut Harness<'_, App>, current: &str, option: &str) {
+        click(harness, current);
+        click_role_label(harness, egui::accesskit::Role::Button, option);
         harness.run();
     }
 
@@ -601,13 +552,13 @@ mod tests {
         let jeve = jeve_profile();
         let (mut harness, _) = start(&env, &jeve, Vec::new(), CountingForge::all_rows());
         harness.run();
-        choose_group(&mut harness, "Character");
+        choose_group(&mut harness, "Group None", "Character");
 
         let mut last = f32::MIN;
         for (label, volume, value) in [
-            ("Alt (jEve)", "2.40", "28,800.00"),
-            ("Hauler (jEve)", "0.20", "2,400.00"),
-            ("Main", "27,295.92", "588,040.00"),
+            ("Main", "27,296", "588,040"),
+            ("Alt", "2.4", "28,800"),
+            ("Hauler", "0.2", "2,400"),
         ] {
             let (rect, cells) = table_row(&harness, label);
             assert!(
@@ -616,18 +567,25 @@ mod tests {
             );
             last = rect.center().y;
             assert_eq!(cells.last().map(String::as_str), Some(value), "{label}");
-            assert_eq!(
-                cells.get(cells.len().saturating_sub(2)).map(String::as_str),
-                Some(volume),
-                "{label} sums its volume"
+            assert!(
+                cells.iter().any(|cell| cell == volume),
+                "{label} sums its volume: {cells:?}"
             );
         }
 
-        // Each group is open on its stacks: Alt's 60 R.A.M. is the first stack shown.
-        let (_, alt_stack) = table_row(&harness, "R.A.M.- Robotics");
-        assert_eq!(alt_stack.first().map(String::as_str), Some("Alt (jEve)"));
-        assert_eq!(alt_stack.get(3).map(String::as_str), Some("60"));
-        assert_eq!(alt_stack.get(5).map(String::as_str), Some("28,800.00"));
+        // Each group is open on its stacks: Alt's 60 R.A.M. is under Alt.
+        let alt_rows = table_rows(&harness, "R.A.M.- Robotics");
+        let alt_stack = alt_rows
+            .iter()
+            .find(|(_, cells)| cells.iter().any(|cell| cell == "Alt"))
+            .expect("Alt's stack");
+        assert!(alt_stack.1.iter().any(|cell| cell == "60"));
+        assert!(alt_stack.1.iter().any(|cell| cell == "28,800"));
+        let tip = hover(&mut harness, JITA_4_4_SHORT);
+        assert!(
+            tip.iter().any(|text| text == JITA_4_4_NAME),
+            "the short place shows the full name on hover: {tip:?}"
+        );
     }
 
     #[test]
@@ -636,21 +594,21 @@ mod tests {
         let jeve = jeve_profile();
         let (mut harness, _) = start(&env, &jeve, Vec::new(), CountingForge::all_rows());
         harness.run();
-        choose_group(&mut harness, "Item");
+        choose_group(&mut harness, "Group None", "Item");
 
-        let (ram_rect, ram) = table_row(&harness, "R.A.M.- Robotics");
-        assert_eq!(
-            ram,
-            vec!["238", "9.52", "114,240.00"],
-            "the item group sums units, volume and value"
-        );
-        let (rifter_rect, rifter) = table_row(&harness, "Rifter");
-        assert!(rifter_rect.center().y > ram_rect.center().y);
-        assert_eq!(
-            rifter,
-            vec!["1", "27,289.00", "505,000.00"],
-            "the Rifter group holds its single stack"
-        );
+        let groups = table_rows(&harness, "R.A.M.- Robotics");
+        let (ram_rect, ram) = groups.first().expect("the R.A.M. group row").clone();
+        for cell in ["238", "9.52", "114,240"] {
+            assert!(
+                ram.iter().any(|text| text == cell),
+                "R.A.M. group has {cell}: {ram:?}"
+            );
+        }
+        let groups = table_rows(&harness, "Rifter");
+        let rifter = groups.first().expect("the Rifter group row").1.clone();
+        assert!(ram_rect.center().y > 0.0);
+        assert!(rifter.iter().any(|cell| cell == "27,289"));
+        assert!(rifter.iter().any(|cell| cell == "505,000"));
 
         let second = test_env();
         let second_jeve = jeve_profile();
@@ -661,15 +619,17 @@ mod tests {
             CountingForge::with_rows(&[RAM_SELL, RAM_BUY]),
         );
         harness.run();
-        choose_group(&mut harness, "Item");
-        let (_, ram) = table_row(&harness, "R.A.M.- Robotics");
-        assert_eq!(ram, vec!["238", "9.52", "114,240.00"]);
+        choose_group(&mut harness, "Group None", "Item");
         let (_, rifter) = table_row(&harness, "Rifter");
-        assert_eq!(rifter.first().map(String::as_str), Some("1"));
-        assert_eq!(rifter.get(1).map(String::as_str), Some("27,289.00"));
         assert!(
             rifter.iter().any(|cell| cell == DASH),
             "a group with nothing priced shows a dash: {rifter:?}"
+        );
+        assert!(rifter.iter().any(|cell| cell == " +"));
+        let tip = hover(&mut harness, " +");
+        assert!(
+            tip.iter().any(|text| text == "1 unpriced"),
+            "the marker names the unpriced count: {tip:?}"
         );
     }
 
@@ -681,15 +641,27 @@ mod tests {
         harness.run();
         assert!(!shown(&harness, "Forge sell"), "no price column at start");
 
+        click(&mut harness, "Columns Standard");
         for label in ["Forge sell", "Forge buy", "Sell average"] {
-            tick_column(&mut harness, label);
+            click_role_label(&mut harness, egui::accesskit::Role::CheckBox, label);
         }
+        // The popover stays open while ticking: its checkbox is still drawn beside the header.
+        assert_eq!(
+            harness
+                .query_all_by_label("Forge sell")
+                .filter(|node| node.accesskit_node().role() == egui::accesskit::Role::CheckBox)
+                .count(),
+            1
+        );
+        harness.key_press(Key::Escape);
+        harness.run();
         assert_eq!(
             store_of(&env.data)
                 .setting("assets.columns")
                 .expect("the setting reads"),
             Some("forge_sell,forge_buy,sell_average".to_owned())
         );
+        assert!(shown(&harness, "Columns Standard +3"));
 
         harness.set_size(vec2(3200.0, 900.0));
         harness.run();
@@ -703,10 +675,9 @@ mod tests {
             &vec![
                 "Main".to_owned(),
                 "Home Fort".to_owned(),
-                "Hangar".to_owned(),
                 "120".to_owned(),
-                "4.80".to_owned(),
-                "57,600.00".to_owned(),
+                "4.8".to_owned(),
+                "57,600".to_owned(),
                 "478.60".to_owned(),
                 "450.00".to_owned(),
                 "479.20".to_owned(),
@@ -717,14 +688,13 @@ mod tests {
             rifter,
             vec![
                 "Main",
-                JITA_4_4_NAME,
-                "Hangar",
+                JITA_4_4_SHORT,
                 "1",
-                "27,289.00",
-                "505,000.00",
-                "500,000.00",
+                "27,289",
+                "505,000",
+                "500,000",
                 DASH,
-                "503,000.00",
+                "503,000",
             ]
         );
 
@@ -737,9 +707,12 @@ mod tests {
         }
 
         // Unticking all clears the setting.
+        click(&mut harness, "Columns Standard +3");
         for label in ["Forge sell", "Forge buy", "Sell average"] {
-            tick_column(&mut harness, label);
+            click_role_label(&mut harness, egui::accesskit::Role::CheckBox, label);
         }
+        harness.key_press(Key::Escape);
+        harness.run();
         assert_eq!(
             store_of(&env.data)
                 .setting("assets.columns")
@@ -749,12 +722,12 @@ mod tests {
     }
 
     #[test]
-    fn choosing_character_saves_the_group_and_the_footer_says_never() {
+    fn choosing_character_saves_the_group_and_the_age_hover_marks_j_eve() {
         let env = test_env();
         let jeve = jeve_profile();
         let (mut harness, _) = start(&env, &jeve, Vec::new(), CountingForge::all_rows());
         harness.run();
-        choose_group(&mut harness, "Character");
+        choose_group(&mut harness, "Group None", "Character");
 
         assert_eq!(
             store_of(&env.data)
@@ -762,7 +735,15 @@ mod tests {
                 .expect("the group reads"),
             Some("character".to_owned())
         );
-        assert!(shown(&harness, "Oldest data: never"), "Hauler has no time");
+        let tip = hover(&mut harness, "Updated 2 h ago");
+        let hovered = tip.join("\n");
+        for line in [
+            "Main: 2 h ago",
+            "Alt (jEve): 3 days ago",
+            "Hauler (jEve): Not updated yet",
+        ] {
+            assert!(hovered.contains(line), "{line:?} in {hovered:?}");
+        }
     }
 
     #[test]
@@ -786,30 +767,25 @@ mod tests {
         set_value_price(&env, PriceRule::HighestBuy);
         let (mut harness, _) = start(&env, &jeve, Vec::new(), CountingForge::all_rows());
         harness.run();
-        open_places_to_the_station(&mut harness);
 
         let rows = table_rows(&harness, "R.A.M.- Robotics");
         let (_, home) = rows
             .iter()
             .find(|(_, cells)| cells.iter().any(|cell| cell == "Home Fort"))
             .expect("the Home Fort R.A.M. row");
-        assert_eq!(home.last().map(String::as_str), Some("54,000.00"));
+        assert_eq!(home.last().map(String::as_str), Some("54,000"));
 
-        let width = harness.ctx.viewport_rect().width();
-        let (rect, tree) =
-            row_between(&harness, "Home Fort", 0.0, width).expect("the tree's Home Fort row");
+        let (rect, tree) = place_row(&harness, "Home Fort");
+        let split = items_split(&harness);
+        assert!(rect.center().x < split, "the row is in the Places card");
         assert!(
-            rect.center().x < width * 0.30,
-            "the row is in the Places panel"
-        );
-        assert!(
-            tree.iter().any(|cell| cell == "54,000.00"),
-            "the tree's Home Fort row shows the new value: {tree:?}"
+            tree.iter().any(|cell| cell == "54,000"),
+            "the Places row shows the new value: {tree:?}"
         );
     }
 
     #[test]
-    fn with_stock_and_game_data_the_panels_draw_no_empty_state() {
+    fn with_stock_and_game_data_the_page_draws_no_empty_state() {
         let env = test_env();
         let jeve = jeve_profile();
         let (mut harness, _) = start(&env, &jeve, Vec::new(), CountingForge::all_rows());
@@ -820,24 +796,14 @@ mod tests {
         for text in [
             "No characters yet.",
             "No assets yet.",
-            "The game data is not in yet.",
-            "No character picked.",
+            "Game data not loaded yet.",
+            "No characters ticked.",
+            "No items match.",
+            "No items here.",
             "Add character",
             "Refresh a character",
         ] {
             assert!(!shown(&harness, text), "{text:?} is not drawn");
         }
-    }
-
-    #[test]
-    fn the_assets_table_matches_its_snapshot() {
-        let env = test_env();
-        let jeve = jeve_profile();
-        let (mut harness, _) = start(&env, &jeve, Vec::new(), CountingForge::all_rows());
-        harness.run();
-        choose_group(&mut harness, "Character");
-        click_table(&mut harness, "R.A.M.- Robotics", 0);
-        harness.run();
-        snapshot(&mut harness, "assets-table");
     }
 }

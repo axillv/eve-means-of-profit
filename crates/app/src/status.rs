@@ -3,8 +3,10 @@
 //!
 //! The front message is the newest error, or the newest notice when there is no error; the others
 //! follow newest first. An unread error opens the card with the newest one until Hide or Dismiss;
-//! notices stay on the line and open every message on the card when asked. Equal neighbours fold
-//! into one message with a `×<n>` tag.
+//! notices stay on the line and open every message on the card when asked. A notice marked
+//! [`Notice::in_view`] is never covered by an error before it is read: it joins the error on the
+//! card, and comes before read errors on the line. Equal neighbours fold into one message with a
+//! `×<n>` tag.
 
 pub mod logfile;
 
@@ -72,6 +74,8 @@ pub struct Notice {
     pub level: Level,
     pub text: String,
     pub action: Option<Action>,
+    /// Whether an error may not cover this notice before the player has read it.
+    in_view: bool,
     /// Tells this message from every other one, so a click stays with the message it began on.
     id: u64,
     times: u32,
@@ -95,6 +99,7 @@ impl Notice {
             level: Level::Notice,
             text,
             action: None,
+            in_view: false,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             times: 1,
             read: false,
@@ -109,6 +114,7 @@ impl Notice {
             level: Level::Error,
             text,
             action: None,
+            in_view: false,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             times: 1,
             read: false,
@@ -121,6 +127,17 @@ impl Notice {
         self
     }
 
+    /// Keeps this notice in view beside any error until the player hides or dismisses it.
+    pub fn in_view(mut self) -> Self {
+        self.in_view = true;
+        self
+    }
+
+    /// Whether an error may not cover this notice now.
+    pub(crate) fn must_show(&self) -> bool {
+        self.in_view && !self.read
+    }
+
     /// How many times in a row this message came.
     pub fn times(&self) -> u32 {
         self.times
@@ -131,16 +148,13 @@ impl Notice {
 enum CardView {
     None,
     Open,
+    /// The newest unread error with the notices that must stay in view: how many are shown.
     Error(usize),
 }
 
 impl CardView {
     fn is_shown(self) -> bool {
         !matches!(self, Self::None)
-    }
-
-    fn is_error(self) -> bool {
-        matches!(self, Self::Error(_))
     }
 }
 
@@ -175,10 +189,11 @@ pub fn show(
     let unread_error = notices
         .iter()
         .rposition(|notice| notice.level == Level::Error && !notice.read);
+    let on_error_card = error_card(notices, unread_error);
     let card_view = if open {
         CardView::Open
-    } else if let Some(index) = unread_error {
-        CardView::Error(index)
+    } else if unread_error.is_some() {
+        CardView::Error(on_error_card.len())
     } else {
         CardView::None
     };
@@ -227,7 +242,7 @@ pub fn show(
     }
     if card_view.is_shown() {
         let indices = match card_view {
-            CardView::Error(index) => vec![index],
+            CardView::Error(_) => on_error_card,
             CardView::Open => order,
             CardView::None => Vec::new(),
         };
@@ -309,10 +324,31 @@ fn fold_neighbours(notices: &mut Vec<Notice>) {
     }
 }
 
+/// The messages on the card an unread error opens: that error, then the notices it may not cover,
+/// newest first.
+fn error_card(notices: &[Notice], error: Option<usize>) -> Vec<usize> {
+    let mut shown: Vec<usize> = error.into_iter().collect();
+    shown.extend(
+        (0..notices.len())
+            .rev()
+            .filter(|&index| Some(index) != error)
+            .filter(|&index| notices.get(index).is_some_and(Notice::must_show)),
+    );
+    shown
+}
+
 fn front_index(notices: &[Notice]) -> Option<usize> {
-    notices
+    let error = notices
         .iter()
-        .rposition(|notice| notice.level == Level::Error)
+        .rposition(|notice| notice.level == Level::Error);
+    // Only a read error gives way: a notice in view must not cover newer messages itself.
+    let read_error = error
+        .and_then(|index| notices.get(index))
+        .is_some_and(|notice| notice.read);
+    let in_view = notices.iter().rposition(Notice::must_show);
+    in_view
+        .filter(|_| read_error)
+        .or(error)
         .or_else(|| notices.len().checked_sub(1))
 }
 
@@ -490,8 +526,9 @@ fn line_buttons(card_view: CardView, count: usize, one_message: bool) -> Vec<(Li
     let mut buttons = vec![(LineButton::Refresh, "Refresh all".to_owned())];
     if card_view.is_shown() {
         buttons.push((LineButton::Hide, "Hide".to_owned()));
-        if card_view.is_error() && count > 1 {
-            let more = count - 1;
+        if let CardView::Error(shown) = card_view
+            && let Some(more) = count.checked_sub(shown).filter(|&more| more > 0)
+        {
             buttons.push((LineButton::More(more), format!("{more} more")));
         }
     } else if count > 1 {
@@ -1132,6 +1169,80 @@ mod tests {
         assert!(shown(&harness, "Old error"));
         assert!(!shown(&harness, "Later notice"));
         assert!(shown(&harness, "ERROR"));
+    }
+
+    #[test]
+    fn a_notice_kept_in_view_shows_beside_a_newer_error_until_it_is_hidden() {
+        let mut harness = bar(vec![
+            Notice::info("Older notice"),
+            Notice::info("The app went back").in_view(),
+        ]);
+        settle(&mut harness);
+        assert!(card_rect(&harness).is_none(), "no card without an error");
+        assert!(shown(&harness, "The app went back"));
+
+        harness
+            .state_mut()
+            .notices
+            .push(Notice::error("First error"));
+        harness
+            .state_mut()
+            .notices
+            .push(Notice::error("Later error"));
+        settle(&mut harness);
+        assert!(shown(&harness, "Later error"));
+        assert!(shown(&harness, "The app went back"));
+        assert!(!shown(&harness, "First error"));
+        assert!(!shown(&harness, "Older notice"));
+        assert!(shown(&harness, "2 more"));
+
+        click(&mut harness, "Hide");
+        assert!(shown(&harness, "Later error"));
+        assert!(!shown(&harness, "The app went back"));
+        assert_eq!(harness.state().notices.len(), 4);
+    }
+
+    #[test]
+    fn a_notice_kept_in_view_does_not_cover_newer_messages() {
+        let mut harness = bar(vec![
+            Notice::info("The app went back").in_view(),
+            Notice::info("Newer notice"),
+        ]);
+        settle(&mut harness);
+        assert!(shown(&harness, "Newer notice"));
+        assert!(!shown(&harness, "The app went back"));
+
+        click(&mut harness, "2 messages");
+        harness.state_mut().notices.push(Notice::error("New error"));
+        settle(&mut harness);
+        let error = harness.get_by_label("New error").rect();
+        let kept = harness.get_by_label("The app went back").rect();
+        assert!(error.bottom() < kept.top(), "{error:?} {kept:?}");
+    }
+
+    #[test]
+    fn a_notice_kept_in_view_comes_before_a_read_error_and_can_be_dismissed() {
+        let mut harness = bar(vec![Notice::error("Old error")]);
+        settle(&mut harness);
+        click(&mut harness, "Hide");
+        harness
+            .state_mut()
+            .notices
+            .push(Notice::info("The app went back").in_view());
+        settle(&mut harness);
+        assert!(shown(&harness, "The app went back"));
+        assert!(!shown(&harness, "Old error"));
+
+        harness.state_mut().notices.push(Notice::error("New error"));
+        settle(&mut harness);
+        assert!(shown(&harness, "New error"));
+        assert!(shown(&harness, "The app went back"));
+        assert!(shown(&harness, "1 more"));
+        click_nth(&mut harness, "Dismiss", 1);
+        assert_eq!(
+            texts(&harness),
+            vec!["Old error".to_owned(), "New error".to_owned()]
+        );
     }
 
     #[test]

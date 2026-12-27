@@ -289,6 +289,94 @@ mod gates {
         }
     }
 
+    /// Why a program could be published without having been started, if it could.
+    fn start_gap(release: &str) -> Option<String> {
+        const VERSION: &str = "${{ needs.check.outputs.version }}";
+        for (name, script, program, body) in [
+            (
+                "windows",
+                "./.github/start-check.ps1",
+                format!("\"eve-means-of-profit-{VERSION}-windows-x86_64.exe\""),
+                r#"        timeout-minutes: 5
+        shell: pwsh
+        run: COMMAND"#,
+            ),
+            (
+                "linux",
+                ".github/start-check.sh",
+                format!("\"./eve-means-of-profit-{VERSION}-linux-x86_64.AppImage\""),
+                r#"        timeout-minutes: 5
+        shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          set -euo pipefail
+          chmod +x "eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage"
+          COMMAND"#,
+            ),
+            (
+                "macos",
+                ".github/start-check.sh",
+                "\"$RUNNER_TEMP/finished/EVE Means of Profit.app/Contents/MacOS/eve-means-of-profit\""
+                    .to_owned(),
+                r#"        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          ditto -x -k "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip" "$RUNNER_TEMP/finished"
+          COMMAND"#,
+            ),
+        ] {
+            let build = job(release, name).unwrap_or_default();
+            let Some((before, _)) = build.split_once("- uses: actions/upload-artifact") else {
+                return Some(format!("{name} hands over no program"));
+            };
+            let Some(start) = step(before, "Start the finished program") else {
+                return Some(format!("{name} does not start its program first"));
+            };
+            if start.contains(" if: ") {
+                return Some(format!("{name} can skip the start"));
+            }
+            // The whole step, so nothing before or after the command can hide its result.
+            let command = format!("{script} {program} \"{VERSION}\"");
+            if start.trim_end() != body.replace("COMMAND", &command) {
+                return Some(format!("{name} does not start the finished program"));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn every_finished_program_is_started_before_it_is_handed_over() {
+        assert_eq!(start_gap(RELEASE), None);
+        for (from, to, gap) in [
+            (
+                "      - name: Start the finished program\n",
+                "      - name: Start the finished program\n        if: false\n",
+                "windows can skip the start",
+            ),
+            (
+                "          chmod +x \"eve-means",
+                "          exit 0\n          chmod +x \"eve-means",
+                "linux does not start the finished program",
+            ),
+            (
+                ".github/start-check.sh \"./eve-means",
+                "echo \"./eve-means",
+                "linux does not start the finished program",
+            ),
+            (
+                "Contents/MacOS/eve-means-of-profit\" \"${{ needs.check.outputs.version }}\"",
+                "Contents/MacOS/eve-means-of-profit\" \"${{ needs.check.outputs.version }}\" || true",
+                "macos does not start the finished program",
+            ),
+        ] {
+            assert!(RELEASE.contains(from), "the release file has no {from}");
+            let changed = RELEASE.replacen(from, to, 1);
+            assert_eq!(start_gap(&changed).as_deref(), Some(gap));
+        }
+    }
+
     /// The condition of a check that runs even when an earlier check failed.
     const AFTER_SETUP: &str = "${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' && (steps.deps.outcome == 'success' || steps.deps.outcome == 'skipped') }}";
 

@@ -6,7 +6,7 @@ use egui::{
     Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 
-use super::frame::{Pair, pairs};
+use super::frame::{Pair, PairHover, pairs_with_hover, pairs_with_hovers};
 use super::{ButtonKind, add_button};
 use crate::theme::{Style, height, space, text, width};
 
@@ -133,18 +133,52 @@ pub fn setup_card(
     setup: Setup<'_>,
     chips: impl FnOnce(&mut Ui),
 ) -> bool {
-    setup_card_parts(ui, style, setup, Some(chips))
+    setup_card_parts(ui, style, setup, None, Some(chips))
+}
+
+/// Draws the setup card as [`setup_card`], and the numbers show `hover` while the pointer is over
+/// any of them.
+pub fn setup_card_with_hover(
+    ui: &mut Ui,
+    style: &Style,
+    setup: Setup<'_>,
+    hover: Option<&dyn Fn(&mut Ui)>,
+    chips: impl FnOnce(&mut Ui),
+) -> bool {
+    setup_card_parts(ui, style, setup, hover.map(CardHover::Numbers), Some(chips))
+}
+
+/// Draws the setup card like [`setup_card`], with the value of the pair at `hover.0` showing
+/// `hover.1` draws while hovered.
+pub fn setup_card_with(
+    ui: &mut Ui,
+    style: &Style,
+    setup: Setup<'_>,
+    hover: Option<PairHover<'_>>,
+    chips: impl FnOnce(&mut Ui),
+) -> bool {
+    setup_card_parts(ui, style, setup, hover.map(CardHover::Pair), Some(chips))
 }
 
 /// Draws [`setup_card`] as one line, with no chips and no gap for them.
 pub fn setup_card_line(ui: &mut Ui, style: &Style, setup: Setup<'_>) -> bool {
-    setup_card_parts(ui, style, setup, None::<fn(&mut Ui)>)
+    setup_card_parts(ui, style, setup, None, None::<fn(&mut Ui)>)
+}
+
+/// Where a setup card's hover shows.
+#[derive(Clone, Copy)]
+enum CardHover<'a> {
+    /// Over any of the numbers.
+    Numbers(&'a dyn Fn(&mut Ui)),
+    /// Over the value of one pair.
+    Pair(PairHover<'a>),
 }
 
 fn setup_card_parts(
     ui: &mut Ui,
     style: &Style,
     setup: Setup<'_>,
+    hover: Option<CardHover<'_>>,
     chips: Option<impl FnOnce(&mut Ui)>,
 ) -> bool {
     // The line, the gap and the chips are exact: none of them takes the layout's item spacing.
@@ -188,11 +222,23 @@ fn setup_card_parts(
                                 ui.add_space(space::M);
                             }
                             let width = pairs_width(ui, style, setup.numbers);
-                            ui.allocate_ui_with_layout(
+                            let pair_hover = match hover {
+                                Some(CardHover::Pair(pair)) => Some(pair),
+                                Some(CardHover::Numbers(_)) | None => None,
+                            };
+                            let drawn = ui.allocate_ui_with_layout(
                                 vec2(width, height::CONTROL),
                                 Layout::left_to_right(Align::Center),
-                                |ui| pairs(ui, style, setup.numbers),
+                                |ui| pairs_with_hover(ui, style, setup.numbers, pair_hover),
                             );
+                            if let Some(CardHover::Numbers(hover)) = hover {
+                                ui.interact(
+                                    drawn.response.rect,
+                                    ui.id().with("setup numbers"),
+                                    Sense::hover(),
+                                )
+                                .on_hover_ui(|ui| hover(ui));
+                            }
                         }
                     });
                 }
@@ -208,6 +254,58 @@ fn setup_card_parts(
         });
     ui.spacing_mut().item_spacing.y = spacing.y;
     clicked
+}
+
+/// Draws a setup card whose first line holds controls: `left` content, then `numbers` at the right
+/// end with one hover each, then `chips` under a card gap. Numbers that do not fit beside the left
+/// content take a line of their own.
+pub fn object_card(
+    ui: &mut Ui,
+    style: &Style,
+    left: impl FnOnce(&mut Ui),
+    numbers: &[Pair<'_>],
+    hovers: &[Option<&str>],
+    chips: impl FnOnce(&mut Ui),
+) {
+    let spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    super::sheet_frame(style)
+        .inner_margin(vec2(space::L, space::M))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                let row_size = vec2(ui.available_width(), height::CONTROL);
+                let (rect, _) = ui.allocate_exact_size(row_size, Sense::hover());
+                let mut row = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                row.spacing_mut().item_spacing.x = space::M;
+                left(&mut row);
+                let width = pairs_width(ui, style, numbers);
+                let free = rect.right() - row.min_rect().right() - space::XL;
+                let (line, from) = if width <= free {
+                    (rect, rect.right() - width)
+                } else {
+                    ui.add_space(space::S);
+                    let (line, _) = ui.allocate_exact_size(row_size, Sense::hover());
+                    (line, line.left())
+                };
+                let mut row = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(Rect::from_min_max(pos2(from, line.top()), line.max))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                row.spacing_mut().item_spacing = Vec2::ZERO;
+                pairs_with_hovers(&mut row, style, numbers, hovers, space::XL);
+                ui.add_space(space::M);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(space::S, space::S);
+                    chips(ui);
+                });
+            });
+        });
+    ui.spacing_mut().item_spacing.y = spacing.y;
 }
 
 /// The width of the Hub settings dialog, in points.

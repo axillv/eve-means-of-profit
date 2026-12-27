@@ -1518,7 +1518,7 @@ fn cost_receipt(
 }
 
 /// An age word such as `just now`, `4 min ago`, `2 h ago` or `3 d ago`.
-fn ago(now: i64, at: i64) -> String {
+pub(crate) fn ago(now: i64, at: i64) -> String {
     let seconds = now.saturating_sub(at).max(0);
     if seconds < 60 {
         "just now".to_owned()

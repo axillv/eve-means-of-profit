@@ -109,8 +109,10 @@ fn draw_chip(
     let value_galley = super::text_galley(ui, value, colors.value, font, false);
     let pad = 10.0;
     let gap = space::XS;
+    // A chip without a label starts at its value.
+    let label_gap = if label.is_empty() { 0.0 } else { gap };
     let mark = 4.0;
-    let width = pad + label_galley.size().x + gap + value_galley.size().x + gap + mark + pad;
+    let width = pad + label_galley.size().x + label_gap + value_galley.size().x + gap + mark + pad;
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     ui.painter().rect(
         rect,
@@ -121,16 +123,16 @@ fn draw_chip(
     );
     let y = rect.center().y;
     let mut x = rect.min.x + pad;
-    for (galley, part, color) in [
-        (label_galley, label, style.mute),
-        (value_galley, value, colors.value),
+    for (galley, part, color, after) in [
+        (label_galley, label, style.mute, label_gap),
+        (value_galley, value, colors.value, gap),
     ] {
         let pos = pos2(x, y - galley.size().y / 2.0);
         let part_rect = Rect::from_min_size(pos, galley.size());
         // The parts stay readable on their own; only the chip itself takes the click.
         ui.interact(part_rect, response.id.with(part), Sense::hover())
             .widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), part));
-        x += galley.size().x + gap;
+        x += galley.size().x + after;
         ui.painter().galley(pos, galley, color);
     }
     let tip = vec![
@@ -145,7 +147,7 @@ fn draw_chip(
         WidgetInfo::labeled(
             WidgetType::Button,
             ui.is_enabled(),
-            format!("{label} {value}"),
+            format!("{label} {value}").trim_start(),
         )
     });
     response
@@ -161,8 +163,81 @@ pub fn text_input(
     width: f32,
     align: Align,
 ) -> Response {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height::CONTROL), Sense::hover());
+    input_field(
+        ui,
+        style,
+        text,
+        label,
+        None,
+        width,
+        height::CONTROL,
+        text::BODY,
+        align,
+    )
+}
+
+/// Draws a search field: a text field with `hint` in grey while it is empty. Its accessible name
+/// is the hint. `compact` draws it 24 points tall in the small text.
+pub fn search_input(
+    ui: &mut Ui,
+    style: &Style,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+    compact: bool,
+) -> Response {
+    let (field_height, font) = if compact {
+        (height::COMPACT, text::LABEL)
+    } else {
+        (height::CONTROL, text::BODY)
+    };
+    input_field(
+        ui,
+        style,
+        text,
+        hint,
+        Some(hint),
+        width,
+        field_height,
+        font,
+        Align::Min,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one field: its text, names, optional hint, width, height, font and alignment"
+)]
+fn input_field(
+    ui: &mut Ui,
+    style: &Style,
+    text: &mut String,
+    label: &str,
+    hint: Option<&str>,
+    width: f32,
+    field_height: f32,
+    font: text::Text,
+    align: Align,
+) -> Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, field_height), Sense::hover());
     paint_field(ui, style, rect, style.line);
+    if let Some(hint) = hint
+        && text.is_empty()
+    {
+        let rich = RichText::new(hint).font(font.font()).color(style.mute);
+        let max_text = (rect.width() - 2.0 * FIELD_PAD).max(0.0);
+        let galley = WidgetText::from(rich).into_galley(
+            ui,
+            Some(TextWrapMode::Truncate),
+            max_text,
+            font.font(),
+        );
+        let pos = pos2(
+            rect.left() + FIELD_PAD,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(pos, galley, style.mute);
+    }
     let mut child = ui.new_child(
         UiBuilder::new()
             .max_rect(rect)
@@ -171,7 +246,7 @@ pub fn text_input(
     let current = text.clone();
     let response = child.add(
         TextEdit::singleline(text)
-            .font(text::BODY.font())
+            .font(font.font())
             .text_color(style.text)
             .frame(Frame::NONE.inner_margin(Margin::symmetric(8, 0)))
             .desired_width(rect.width())

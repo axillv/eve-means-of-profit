@@ -13,6 +13,8 @@
 
 A desktop app for EVE Online traders and industrialists, for Windows, Linux and macOS. It shows what to haul between two markets, what to restock, and what your characters own. Your data stays on your computer. There is no server behind the app.
 
+It's an early release. It is opinionated today, and everything can change, UI included. [Tell me what you need](https://discord.gg/YTbCbuYGR5).
+
 Need help or have feedback? [Join the Discord](https://discord.gg/YTbCbuYGR5).
 
 ## What it does
@@ -20,11 +22,12 @@ Need help or have feedback? [Join the Discord](https://discord.gg/YTbCbuYGR5).
 | Page | What it shows |
 | --- | --- |
 | Markets | What to buy in one place and sell in another, and what to restock. More below. |
-| Orders | Your characters' market orders, each beside the best price in The Forge, Jita's region. |
+| Orders | Your characters' market orders, each beside the best price in its own market, and what broker fees and sales tax cost you. |
 | Wallet | What you earned and spent by type, your trades and your wallet journal, for the characters you tick. |
 | Stockpiles | Items you want to keep in stock, what you hold, and what is short. A target is an amount you type or follows what one of your hubs is short of. An item you build opens to its materials. Copy multibuy copies the shopping list for EVE's multibuy window. |
-| Assets | Everything your characters own and where it sits. |
+| Assets | Everything your characters own, where it sits and what it is worth. |
 | Net worth | What your items, orders and wallets are worth, and how that changes over time. |
+| Build | Plans for producing items: products and quantities, which parts are cheaper to build or buy, the buy list for EVE's multibuy window, and cost and profit. |
 | Industry jobs | Your characters' industry jobs and when they end. |
 | Characters | Your EVE logins, and what the app reads from jEveAssets (jEve), if you use that tool. |
 | Settings | Fees and skills, freight services, facilities, prices, display, updates and backups. |
@@ -79,7 +82,7 @@ At start, the app asks GitHub whether a newer version is out. You can turn this 
 
 The app first downloads EVE's public game data: item names, volumes, recipes and the map. Then it offers two choices:
 
-- **Try without logging in** opens a page called Build, where you plan the production of one item. Build is not in the list on the left. For trading, click Markets there.
+- **Try without logging in** opens a page called Build, where you plan the production of one item. Build is in the list on the left. For trading, click Markets there.
 - **Import from jEve** opens Characters, with the characters from your jEveAssets profile. Skip it if you don't use jEveAssets.
 
 Markets works without a login for NPC stations. Your own orders, sales and skills need one, and so do player structures. Your assets need a login or a jEveAssets profile.

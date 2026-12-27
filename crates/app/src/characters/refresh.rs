@@ -519,6 +519,7 @@ mod tests {
             status,
             start: 0,
             end: 0,
+            completed: None,
             facility_id: STATION,
             station_id: 0,
             output_location_id: 0,

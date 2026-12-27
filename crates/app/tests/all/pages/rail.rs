@@ -3,7 +3,7 @@ use super::*;
 use eve_means_of_profit::rail;
 
 /// The pages on the rail, top to bottom, with Characters and Settings at the bottom.
-fn rail_pages() -> [Page; 9] {
+fn rail_pages() -> [Page; 10] {
     [
         Page::Markets,
         Page::Orders,
@@ -11,6 +11,7 @@ fn rail_pages() -> [Page; 9] {
         Page::Stockpiles,
         Page::Assets,
         Page::NetWorth,
+        Page::Build,
         Page::Jobs,
         Page::Characters,
         Page::Setup,
@@ -18,19 +19,17 @@ fn rail_pages() -> [Page; 9] {
 }
 
 /// The pages that have no rail entry.
-const HIDDEN: [Page; 3] = [Page::Today, Page::WhatToBuild, Page::Build];
+const HIDDEN: [Page; 2] = [Page::Today, Page::WhatToBuild];
 
 /// Today's panel titles on `page`, keyed by page. Markets has its own tests in `markets.rs`.
 fn page_panels(page: Page) -> &'static [&'static str] {
     match page {
         Page::Today => &["Today"],
-        Page::Markets | Page::Stockpiles | Page::Wallet => &[],
+        Page::Markets | Page::NetWorth | Page::Stockpiles | Page::Wallet | Page::Assets => &[],
         Page::WhatToBuild => &["What could I build?"],
-        Page::Build => &["Plans", "Plan", "Steps", "Buy list"],
+        Page::Build => &["New plan"],
         Page::Jobs => &["Industry jobs"],
         Page::Orders => &["Orders"],
-        Page::Assets => &["Places", "Assets"],
-        Page::NetWorth => &["Net worth", "By character", "Right now"],
         Page::Characters => &["Accounts", "jEve data"],
         Page::Setup => &["Facilities", "Freight services", "Price rules"],
     }
@@ -400,11 +399,9 @@ pub(super) fn markets_harness(env: &Env) -> Harness<'static, App> {
         eve: Box::new(FakeEve::new(Vec::new(), None)),
         market: Box::new(crate::offline::Offline),
     };
-    let mut harness = Harness::builder()
-        .with_size(vec2(1280.0, 720.0))
-        .with_max_steps(crate::SETTLE_STEPS)
-        .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
+    let mut harness = crate::ui::start_app(vec2(1280.0, 720.0), config);
     crate::ui::no_images(&mut harness);
     harness.state_mut().shared_mut().market = Arc::new(Prices::new(Box::new(EmptyForge)));
+    crate::ui::wait_for_app(&mut harness);
     harness
 }

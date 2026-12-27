@@ -135,6 +135,24 @@ impl Pick {
     }
 }
 
+/// The words a tick filter chip and its All row use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Words {
+    /// The label on the chip.
+    pub chip: &'static str,
+    /// The label of the first row, which ticks every listed entry.
+    pub all_row: &'static str,
+    /// The value shown when every listed entry is counted.
+    pub all_word: &'static str,
+}
+
+/// The words of the Characters filter.
+const CHARACTERS: Words = Words {
+    chip: CHIP_LABEL,
+    all_row: ALL_ROW,
+    all_word: ALL_WORD,
+};
+
 /// One character the popover lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry<'a> {
@@ -157,10 +175,23 @@ pub fn character_filter(
     entries: &[Entry<'_>],
     all_value: Option<&str>,
 ) -> Option<Pick> {
+    tick_filter(ui, style, CHARACTERS, salt, pick, entries, all_value)
+}
+
+/// Draws a filter chip and its popover of ticks, using `words` for the chip and All row.
+pub fn tick_filter(
+    ui: &mut Ui,
+    style: &Style,
+    words: Words,
+    salt: impl std::hash::Hash,
+    pick: &Pick,
+    entries: &[Entry<'_>],
+    all_value: Option<&str>,
+) -> Option<Pick> {
     let frame = ui.ctx().cumulative_frame_nr();
     let id = filter_id(ui, salt);
     let listed: Vec<u64> = entries.iter().map(|entry| entry.id).collect();
-    let value = chip_value(pick, &listed);
+    let value = chip_value(pick, &listed, words.all_word);
     let mut open = ui
         .data(|data| data.get_temp::<bool>(id.with(OPEN)))
         .unwrap_or(false);
@@ -178,7 +209,7 @@ pub fn character_filter(
     } else {
         ChipState::Plain
     };
-    let anchor = chip(ui, style, CHIP_LABEL, &value, state);
+    let anchor = chip(ui, style, words.chip, &value, state);
     if anchor.clicked() {
         open = !open;
         ui.data_mut(|data| data.insert_temp(id.with(OPEN), open));
@@ -208,7 +239,7 @@ pub fn character_filter(
         .order(Order::Foreground)
         .fixed_pos(pos2(anchor.rect.left(), y))
         .show(ui.ctx(), |ui| {
-            popup_body(ui, style, pick, entries, &listed, all_value, scroll_max)
+            popup_body(ui, style, words, pick, entries, all_value, scroll_max)
         });
     ui.data_mut(|data| data.insert_temp(id.with(RECT), shown.response.rect));
     shown.inner
@@ -224,11 +255,11 @@ fn filter_id(ui: &Ui, salt: impl std::hash::Hash) -> Id {
 }
 
 /// `All` when every listed character is counted, else the counted over the listed count.
-fn chip_value(pick: &Pick, listed: &[u64]) -> String {
+fn chip_value(pick: &Pick, listed: &[u64], all_word: &str) -> String {
     let count = pick.count(listed);
     let total = listed.len();
     if count == total {
-        ALL_WORD.to_owned()
+        all_word.to_owned()
     } else {
         format!("{count}/{total}")
     }
@@ -284,19 +315,20 @@ fn popup_frame(style: &Style) -> Frame {
 fn popup_body(
     ui: &mut Ui,
     style: &Style,
+    words: Words,
     pick: &Pick,
     entries: &[Entry<'_>],
-    listed: &[u64],
     all_value: Option<&str>,
     scroll_max: f32,
 ) -> Option<Pick> {
     let mut changed = None;
+    let listed: Vec<u64> = entries.iter().map(|entry| entry.id).collect();
     popup_frame(style).show(ui, |ui| {
         ui.set_width(width::POPOVER);
         ui.spacing_mut().item_spacing.y = 0.0;
-        let all_ticked = every_counted(pick, listed);
-        if row(ui, style, ALL_ROW, all_value, all_ticked) {
-            changed = Some(pick.all_toggled(listed));
+        let all_ticked = every_counted(pick, &listed);
+        if row(ui, style, words.all_row, all_value, all_ticked) {
+            changed = Some(pick.all_toggled(&listed));
         }
         ui.add_space(space::XS);
         separator(ui, style);
@@ -310,7 +342,7 @@ fn popup_body(
                     for entry in entries {
                         let ticked = pick.holds(entry.id);
                         if row(ui, style, entry.name, entry.value, ticked) {
-                            changed = Some(pick.toggled(entry.id, listed));
+                            changed = Some(pick.toggled(entry.id, &listed));
                         }
                     }
                 });
@@ -320,7 +352,13 @@ fn popup_body(
 }
 
 /// One row of the list: a tick box, a name and an optional value. Returns whether it was clicked.
-fn row(ui: &mut Ui, style: &Style, name: &str, value: Option<&str>, ticked: bool) -> bool {
+pub(crate) fn row(
+    ui: &mut Ui,
+    style: &Style,
+    name: &str,
+    value: Option<&str>,
+    ticked: bool,
+) -> bool {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), height::CONTROL), Sense::click());
     if response.hovered() {

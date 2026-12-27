@@ -14,11 +14,11 @@ use mop_sde::invention::{InventionActivity, InventionProduct, split_skills};
 
 /// What one attempt's invention numbers work out to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Numbers {
-    pub chance: Chance,
-    pub copy: InventedCopy,
-    pub need: InventionNeed,
-    pub attempt_cost: Money,
+pub(crate) struct Numbers {
+    pub(crate) chance: Chance,
+    pub(crate) copy: InventedCopy,
+    pub(crate) need: InventionNeed,
+    pub(crate) attempt_cost: Money,
 }
 
 /// What the invention numbers of one part are worked out from.
@@ -26,34 +26,37 @@ pub struct Numbers {
 /// `datacores` are `(quantity, unit price)` pairs per attempt; `decryptor_price` is the price of the
 /// decryptor when one is used; `fee` is the invention job's fee for one attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InventionInput<'a> {
-    pub product: &'a InventionProduct,
-    pub t2_runs: u64,
-    pub skills: Skills,
-    pub decryptor: Option<&'a Decryptor>,
-    pub rule: AttemptRule,
-    pub datacores: &'a [(u64, Money)],
-    pub decryptor_price: Option<Money>,
-    pub fee: Money,
+pub(crate) struct InventionInput<'a> {
+    pub(crate) product: &'a InventionProduct,
+    pub(crate) t2_runs: u64,
+    pub(crate) skills: Skills,
+    pub(crate) decryptor: Option<&'a Decryptor>,
+    pub(crate) rule: AttemptRule,
+    pub(crate) datacores: &'a [(u64, Money)],
+    pub(crate) decryptor_price: Option<Money>,
+    pub(crate) fee: Money,
 }
 
 /// The invention of one T2 part, for the Steps table and the buy list.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InventionLine {
-    pub type_id: TypeId,
-    pub need: InventionNeed,
-    pub attempt_cost: Money,
+pub(crate) struct InventionLine {
+    pub(crate) type_id: TypeId,
+    pub(crate) need: InventionNeed,
+    pub(crate) attempt_cost: Money,
     /// The datacores an attempt uses: type id and quantity per attempt.
-    pub materials: Vec<(TypeId, u64)>,
+    pub(crate) materials: Vec<(TypeId, u64)>,
     /// The decryptor an attempt uses, if any.
-    pub decryptor: Option<TypeId>,
+    pub(crate) decryptor: Option<TypeId>,
 }
 
 /// The levels of an activity's two science skills and its encryption skill, from the saved levels.
 ///
 /// A skill with no saved level counts as 0. `None` when the activity's skills cannot be split into
 /// two sciences and an encryption skill.
-pub fn skills_for(activity: &InventionActivity, saved: &BTreeMap<TypeId, u8>) -> Option<Skills> {
+pub(crate) fn skills_for(
+    activity: &InventionActivity,
+    saved: &BTreeMap<TypeId, u8>,
+) -> Option<Skills> {
     let (science1, science2, encryption) = split_skills(activity)?;
     let level = |type_id| saved.get(&type_id).copied().unwrap_or(0);
     Some(Skills {
@@ -66,7 +69,7 @@ pub fn skills_for(activity: &InventionActivity, saved: &BTreeMap<TypeId, u8>) ->
 /// The fee of one invention attempt: the fee of a one-run invention job at the invention index.
 ///
 /// The job runs in the manufacturing facility, so only its cost index is replaced.
-pub fn fee_per_attempt(
+pub(crate) fn fee_per_attempt(
     t2_item_value: Money,
     manufacturing: &CostSetup,
     invention_index: Rate,
@@ -81,7 +84,7 @@ pub fn fee_per_attempt(
 }
 
 /// The invention numbers of one attempt at the input's product, and what its T2 runs need.
-pub fn invention_numbers(input: &InventionInput<'_>) -> Result<Numbers, String> {
+pub(crate) fn invention_numbers(input: &InventionInput<'_>) -> Result<Numbers, String> {
     let chance = chance(input.product.probability, input.skills, input.decryptor)
         .map_err(|error| error.to_string())?;
     let copy = invented_copy(input.product.quantity, input.decryptor)
@@ -96,40 +99,6 @@ pub fn invention_numbers(input: &InventionInput<'_>) -> Result<Numbers, String> 
         need,
         attempt_cost: one_attempt,
     })
-}
-
-/// The line the Steps table and the buy list show for one part's invention numbers.
-///
-/// `fee` is the invention job's fee per attempt, shown on its own so the player can see what the
-/// fee adds to the materials. The money amounts use the app's ISK format.
-pub fn line_text(numbers: &Numbers, fee: Money) -> String {
-    let copies = if numbers.need.copies == 1 {
-        "copy"
-    } else {
-        "copies"
-    };
-    let mut text = format!(
-        "{}% · {} {copies} of {} runs · {} attempts · fee {} per attempt · {} per copy · carried {}",
-        numbers.chance.percent_string(),
-        numbers.need.copies,
-        numbers.copy.runs,
-        numbers.need.attempts,
-        fee.format_isk(),
-        numbers.need.cost_per_copy.format_isk(),
-        numbers.need.carried.format_isk(),
-    );
-    if numbers.need.spare_runs > 0 {
-        let runs = if numbers.need.spare_runs == 1 {
-            "run"
-        } else {
-            "runs"
-        };
-        text.push_str(&format!(
-            " · {} {runs} left on the copy",
-            numbers.need.spare_runs
-        ));
-    }
-    text
 }
 
 #[cfg(test)]
@@ -268,7 +237,6 @@ mod tests {
 
     #[test]
     fn a_part_copy_line_matches_the_expected_numbers() {
-        let fee = isk("89.00");
         let product = hobgoblin();
         let cores = datacores();
         let numbers = invention_numbers(&base(&product, None, &cores)).expect("the numbers fit");
@@ -288,15 +256,10 @@ mod tests {
         assert_eq!(numbers.need.cost_per_copy.format_isk(), "201,949.07");
         assert_eq!(numbers.need.carried.format_isk(), "161,559.25");
         assert_eq!(numbers.need.spare_runs, 2);
-        assert_eq!(
-            line_text(&numbers, fee),
-            "46.47% · 1 copy of 10 runs · 3 attempts · fee 89.00 per attempt · 201,949.07 per copy · carried 161,559.25 · 2 runs left on the copy"
-        );
     }
 
     #[test]
     fn the_attainment_decryptor_line_matches_its_numbers() {
-        let fee = isk("89.00");
         let product = hobgoblin();
         let cores = datacores();
         let numbers = invention_numbers(&InventionInput {
@@ -320,10 +283,6 @@ mod tests {
         assert_eq!(numbers.need.cost_per_copy.format_isk(), "1,546,914.16");
         assert_eq!(numbers.need.carried.format_isk(), "883,950.95");
         assert_eq!(numbers.need.spare_runs, 6);
-        assert_eq!(
-            line_text(&numbers, fee),
-            "83.64% · 1 copy of 14 runs · 2 attempts · fee 89.00 per attempt · 1,546,914.16 per copy · carried 883,950.95 · 6 runs left on the copy"
-        );
     }
 
     #[test]
@@ -346,7 +305,6 @@ mod tests {
 
     #[test]
     fn confidence_counts_over_the_whole_batch() {
-        let fee = isk("89.00");
         let product = hobgoblin();
         let cores = datacores();
         let numbers = invention_numbers(&InventionInput {
@@ -358,10 +316,6 @@ mod tests {
         assert_eq!(numbers.need.copies, 10);
         assert_eq!(numbers.need.attempts, 28);
         assert_eq!(numbers.need.carried.format_isk(), "2,019,490.67");
-        assert_eq!(
-            line_text(&numbers, fee),
-            "46.47% · 10 copies of 10 runs · 28 attempts · fee 89.00 per attempt · 201,949.07 per copy · carried 2,019,490.67"
-        );
     }
 
     #[test]
@@ -378,8 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn one_spare_run_reads_as_a_single_run() {
-        let fee = isk("89.00");
+    fn nine_runs_leave_one_run_on_the_copy() {
         let product = hobgoblin();
         let cores = datacores();
         let numbers = invention_numbers(&InventionInput {
@@ -388,10 +341,6 @@ mod tests {
         })
         .expect("the numbers fit");
         assert_eq!(numbers.need.spare_runs, 1);
-        assert!(
-            line_text(&numbers, fee).ends_with(" · 1 run left on the copy"),
-            "one spare run is singular"
-        );
     }
 
     #[test]

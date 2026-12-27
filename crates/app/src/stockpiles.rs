@@ -9,6 +9,7 @@ mod import;
 mod page;
 
 pub(crate) use data::PageData;
+pub(crate) use page::ago;
 
 pub use import::import_file;
 

@@ -182,6 +182,7 @@ mod tests {
             status,
             start: end - 86_400,
             end,
+            completed: None,
             facility_id: HOME_FORT,
             station_id: HOME_FORT,
             output_location_id: HOME_FORT,
@@ -268,14 +269,12 @@ mod tests {
             eve: Box::new(FakeEve { characters }),
             market: Box::new(crate::offline::Offline),
         };
-        let mut harness = Harness::builder()
-            .with_size(vec2(1280.0, 800.0))
-            .with_max_steps(crate::SETTLE_STEPS)
-            .build_eframe(move |cc| crate::ui::start_on_today(&cc.egui_ctx, config));
+        let mut harness = crate::ui::start_app(vec2(1280.0, 800.0), config);
         crate::ui::no_images(&mut harness);
         harness
             .state_mut()
-            .show_page(eve_means_of_profit::rail::Page::Build);
+            .show_page(eve_means_of_profit::rail::Page::Jobs);
+        crate::ui::wait_for_app(&mut harness);
         harness
     }
 

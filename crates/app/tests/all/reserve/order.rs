@@ -1,11 +1,5 @@
 use super::*;
 
-/// Asserts the Steps table shows no `row`.
-fn assert_no_row(harness: &Harness<'_, App>, row: &str) {
-    let found = row_nodes(harness, row);
-    assert!(found.is_empty(), "{row} is shown: {found:?}");
-}
-
 #[test]
 fn claims_are_taken_in_the_plan_order_a_then_b() {
     let env = stock_environment();
@@ -18,29 +12,13 @@ fn claims_are_taken_in_the_plan_order_a_then_b() {
     assign(&env, 501, b);
 
     let mut harness = start(&env, login());
-    click(&mut harness, "Hobgoblin A");
-    assert_cells(
-        &harness,
-        "Hobgoblin I",
-        &[("Need", "10"), ("Own", "7"), ("Make", "3")],
-    );
-    assert_cells(
-        &harness,
-        "Tritanium",
-        &[("Need", "1,527"), ("Own", "1,500"), ("Buy", "27")],
-    );
+    build_ui::open_plan(&mut harness, "Hobgoblin A");
+    assert_part(&mut harness, "Hobgoblin I", "Build", "10", Some("7"), "3");
+    assert_buy(&harness, "Tritanium", "1,527", "1,500", "27");
 
-    click(&mut harness, "Hobgoblin B");
-    assert_cells(
-        &harness,
-        "Hobgoblin I",
-        &[("Need", "2"), ("Own", "1"), ("Make", "1")],
-    );
-    assert_cells(
-        &harness,
-        "Tritanium",
-        &[("Need", "509"), ("Own", "509"), ("Buy", "0")],
-    );
+    build_ui::open_plan(&mut harness, "Hobgoblin B");
+    assert_part(&mut harness, "Hobgoblin I", "Build", "2", Some("1"), "1");
+    assert_buy(&harness, "Tritanium", "509", "509", MISSING);
 }
 
 #[test]
@@ -56,25 +34,13 @@ fn the_plan_served_first_takes_the_shared_units() {
     set_order(&env, &[b, a]);
 
     let mut harness = start(&env, login());
-    click(&mut harness, "Hobgoblin B");
-    assert_cells(
-        &harness,
-        "Hobgoblin I",
-        &[("Need", "2"), ("Own", "2"), ("Make", "0")],
-    );
-    assert_no_row(&harness, "Tritanium");
+    build_ui::open_plan(&mut harness, "Hobgoblin B");
+    assert_part(&mut harness, "Hobgoblin I", "Build", "2", Some("2"), "0");
+    assert_buy(&harness, "Tritanium", "0", MISSING, MISSING);
 
-    click(&mut harness, "Hobgoblin A");
-    assert_cells(
-        &harness,
-        "Hobgoblin I",
-        &[("Need", "10"), ("Own", "6"), ("Make", "4")],
-    );
-    assert_cells(
-        &harness,
-        "Tritanium",
-        &[("Need", "2,036"), ("Own", "1,500"), ("Buy", "536")],
-    );
+    build_ui::open_plan(&mut harness, "Hobgoblin A");
+    assert_part(&mut harness, "Hobgoblin I", "Build", "10", Some("6"), "4");
+    assert_buy(&harness, "Tritanium", "2,036", "1,500", "536");
 }
 
 #[test]
@@ -89,17 +55,9 @@ fn a_plan_that_does_not_reserve_sees_every_claim() {
     set_order(&env, &[b, a]);
 
     let mut harness = start(&env, login());
-    click(&mut harness, "Hobgoblin A");
-    assert_cells(
-        &harness,
-        "Hobgoblin I",
-        &[("Need", "10"), ("Own", "6"), ("Make", "4")],
-    );
-    assert_cells(
-        &harness,
-        "Tritanium",
-        &[("Need", "2,036"), ("Own", "1,500"), ("Buy", "536")],
-    );
+    build_ui::open_plan(&mut harness, "Hobgoblin A");
+    assert_part(&mut harness, "Hobgoblin I", "Build", "10", Some("6"), "4");
+    assert_buy(&harness, "Tritanium", "2,036", "1,500", "536");
 }
 
 #[test]
@@ -114,20 +72,20 @@ fn a_saved_edit_changes_what_the_next_plan_gets() {
     assign(&env, 501, b);
 
     let mut harness = start(&env, login());
-    click(&mut harness, "Hobgoblin A");
-    harness
-        .get_by(|node| node.role() == Role::TextInput && node.value().as_deref() == Some("10"))
-        .click();
-    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    harness.event(Event::Text("3".to_owned()));
-    harness.run();
-    click(&mut harness, "Save");
-
-    click(&mut harness, "Hobgoblin B");
-    assert_cells(
-        &harness,
-        "Hobgoblin I",
-        &[("Need", "2"), ("Own", "2"), ("Make", "0")],
+    build_ui::open_plan(&mut harness, "Hobgoblin A");
+    build_ui::open_chip(&mut harness, "Products");
+    build_ui::enter(&mut harness, "Quantity Hobgoblin II", "3");
+    build_ui::close(&mut harness);
+    assert_eq!(
+        store(&env).plan_products(a).expect("the products"),
+        [mop_core::plan::PlanProduct {
+            type_id: HOBGOBLIN_II,
+            quantity: 3,
+        }],
+        "the quantity is saved at once"
     );
-    assert_no_row(&harness, "Tritanium");
+
+    build_ui::open_plan(&mut harness, "Hobgoblin B");
+    assert_part(&mut harness, "Hobgoblin I", "Build", "2", Some("2"), "0");
+    assert_buy(&harness, "Tritanium", "0", MISSING, MISSING);
 }
