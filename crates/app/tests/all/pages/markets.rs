@@ -961,5 +961,12 @@ fn a_zoomed_screen_keeps_every_control_on_the_page() {
         let rect = harness.get_by_label(label).rect();
         assert!(rect.right() <= 840.0, "{label} {rect:?}");
     }
-    crate::ui::picture(&mut harness, "markets-zoomed");
+    // The table's faded edges blend a little differently on each system. A changed digit still
+    // differs by far more.
+    crate::ui::hide_database_size(&harness);
+    harness.run_steps(1);
+    harness.snapshot_options(
+        "markets-zoomed",
+        &egui_kittest::SnapshotOptions::default().threshold(3.0),
+    );
 }
