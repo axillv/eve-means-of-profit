@@ -1969,14 +1969,20 @@ impl App {
     /// starts no new work.
     fn install_ready_update(&mut self) {
         while let Ok(event) = self.events.try_recv() {
-            match event {
-                // The progress comes before its result, so it must not be left for later: it would
-                // show an update that has already ended.
+            // The progress comes before its result, so it must not be left for later: it would show
+            // an update that has already ended.
+            let now = matches!(
+                event,
                 Event::Progress { .. }
-                | Event::Finished {
-                    answer: Some(_), ..
-                } => self.apply(event),
-                other => self.held_events.push(other),
+                    | Event::Finished {
+                        answer: Some(_),
+                        ..
+                    }
+            );
+            if now {
+                self.apply(event);
+            } else {
+                self.held_events.push(event);
             }
         }
     }
