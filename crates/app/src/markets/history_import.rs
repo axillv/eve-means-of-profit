@@ -70,6 +70,8 @@ const HUB_ITEM_DAYS: i64 = 32;
 
 /// What a day's request could not do because its date cannot be written.
 const OUT_OF_RANGE: &str = "The sales history day is out of range.";
+/// The failure when the worker's day ends without sending an answer.
+const WORKER_STOPPED: &str = "The background worker has stopped. Restart the app.";
 
 /// The client the days are read through. A local wrapper lets an `Arc` implement the feed trait,
 /// so the state and the worker can share one client.
@@ -278,6 +280,12 @@ pub(crate) fn set_progress_for_test(ctx: &Context, done: usize, total: usize) {
     inner.done = done;
     inner.total = total;
 }
+
+/// Runs a test's action just after the worker opened its store, before writing rows.
+#[cfg(test)]
+type AfterOpen = (PathBuf, Box<dyn FnOnce() + Send>);
+#[cfg(test)]
+pub(crate) static AFTER_OPEN: Mutex<Option<AfterOpen>> = Mutex::new(None);
 
 /// Whether a run is going.
 pub fn running(ctx: &Context) -> bool {
@@ -1053,7 +1061,48 @@ fn pump(cx: &mut Shared, ctx: &Context, held: &Handle, now: i64) {
         inner.saves.saving = false;
         inner.last_ended = Some(now);
         inner.remaining.clear();
-        inner.failure = Some("The background worker has stopped. Restart the app.".to_owned());
+        inner.failure = Some(WORKER_STOPPED.to_owned());
+    }
+}
+
+/// Sends a failure answer if the day ends without an answer, such as when the worker panics.
+struct AnswerGuard {
+    day: i64,
+    tx: Sender<Answer>,
+    ctx: Context,
+    sent: bool,
+}
+
+impl AnswerGuard {
+    fn new(day: i64, tx: Sender<Answer>, ctx: Context) -> Self {
+        Self {
+            day,
+            tx,
+            ctx,
+            sent: false,
+        }
+    }
+
+    /// Sends the day's normal answer and disarms the guard.
+    fn send(mut self, outcome: Outcome) {
+        drop(self.tx.send(Answer {
+            day: self.day,
+            outcome,
+        }));
+        self.sent = true;
+        self.ctx.request_repaint();
+    }
+}
+
+impl Drop for AnswerGuard {
+    fn drop(&mut self) {
+        if !self.sent {
+            drop(self.tx.send(Answer {
+                day: self.day,
+                outcome: Outcome::Failed(WORKER_STOPPED.to_owned()),
+            }));
+            self.ctx.request_repaint();
+        }
     }
 }
 
@@ -1071,6 +1120,7 @@ struct Job {
 
 impl Job {
     fn run(self) {
+        let guard = AnswerGuard::new(self.need.day, self.tx.clone(), self.ctx.clone());
         let outcome = match day_text(self.need.day) {
             Some(text) => {
                 // An empty list asks for every region of the file.
@@ -1090,11 +1140,7 @@ impl Job {
             }
             None => Outcome::Failed(OUT_OF_RANGE.to_owned()),
         };
-        drop(self.tx.send(Answer {
-            day: self.need.day,
-            outcome,
-        }));
-        self.ctx.request_repaint();
+        guard.send(outcome);
     }
 
     /// Opens the worker's own store, marking the day as saving first so the window does not prune.
@@ -1111,6 +1157,20 @@ impl Job {
             Ok(store) => store,
             Err(text) => return Outcome::Failed(text),
         };
+        #[cfg(test)]
+        {
+            let action = {
+                let mut gate = lock(&AFTER_OPEN);
+                if gate.as_ref().is_some_and(|(dir, _)| *dir == self.data_dir) {
+                    gate.take().map(|(_, action)| action)
+                } else {
+                    None
+                }
+            };
+            if let Some(action) = action {
+                action();
+            }
+        }
         let mut pause = |duration: Duration| thread::sleep(duration);
         match store_day_rows(
             &mut store,
@@ -1733,7 +1793,7 @@ mod tests {
     use std::ops::ControlFlow;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicI64, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::Duration;
 
@@ -3432,5 +3492,112 @@ mod tests {
         assert_eq!(next_rows(450, Duration::from_millis(10)), 500);
         assert_eq!(next_rows(200, Duration::from_millis(50)), 200);
         assert_eq!(next_rows(200, Duration::from_millis(100)), 200);
+    }
+
+    fn panic_history_client() -> ! {
+        panic!("the test history client panics");
+    }
+
+    struct PanickingHistory;
+
+    impl BytesHttp for PanickingHistory {
+        fn get_bytes(
+            &self,
+            _url: &str,
+            _if_none_match: Option<&str>,
+        ) -> Result<BytesResponse, MarketError> {
+            panic_history_client();
+        }
+    }
+
+    /// Checks that a panicking worker's day was cleaned up and its data version hold was let go.
+    fn assert_panicked_worker_was_cleaned_up(cx: &mut Shared, ctx: &Context) {
+        assert!(!running(ctx), "no run is going after the worker panicked");
+        assert!(!busy(ctx), "no day is out after the worker panicked");
+        assert!(
+            !lock(&handle(ctx).inner).saves.saving,
+            "saving is cleared after the worker panicked"
+        );
+        assert_eq!(failure(ctx).as_deref(), Some(WORKER_STOPPED));
+
+        let before = cx.store.data_version();
+        let mut other = Store::open(&cx.data_dir.join(crate::USER_DB), (cx.clock)())
+            .expect("the second connection opens")
+            .store;
+        other
+            .set_setting("test.after_worker_panic", &before.to_string())
+            .expect("the second connection writes");
+        assert_ne!(
+            cx.store.data_version(),
+            before,
+            "the data version follows a write again"
+        );
+    }
+
+    #[test]
+    fn a_panicking_client_still_sends_the_failed_answer() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(LATE));
+        let ctx = Context::default();
+        let mut cx = shared(&dir, ctx.clone(), &clock);
+        add_hub(&mut cx.store, "Forge", JITA, JITA);
+        load_session(&mut cx, &[]);
+        enable(&mut cx, &ctx, Arc::new(PanickingHistory));
+
+        settle_until(&mut cx, &ctx, &clock, "the worker panic", |_, ctx| {
+            !running(ctx) && failure(ctx).is_some()
+        });
+        for _ in 0..3 {
+            clock.fetch_add(2, Ordering::SeqCst);
+            tick(&mut cx, &ctx);
+        }
+        assert_panicked_worker_was_cleaned_up(&mut cx, &ctx);
+    }
+
+    #[test]
+    fn a_panic_after_opening_the_store_still_sends_the_failed_answer() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(LATE));
+        let ctx = Context::default();
+        let mut cx = shared(&dir, ctx.clone(), &clock);
+        add_hub(&mut cx.store, "Forge", JITA, JITA);
+        load_session(&mut cx, &[]);
+        let (reached, wait_reached) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        *lock(&AFTER_OPEN) = Some((
+            cx.data_dir.clone(),
+            Box::new(move || {
+                reached.send(()).expect("the test waits for the open");
+                if gate.recv().is_ok() {
+                    panic!("the worker stops after opening its store");
+                }
+            }),
+        ));
+        enable(&mut cx, &ctx, Arc::new(FakeHistory::new()));
+        clock.fetch_add(2, Ordering::SeqCst);
+        tick(&mut cx, &ctx);
+        wait_reached
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the worker opened its store");
+
+        // A tick while the worker waits after opening holds the data version.
+        clock.fetch_add(2, Ordering::SeqCst);
+        tick(&mut cx, &ctx);
+        assert!(lock(&handle(&ctx).inner).saves.saving);
+        let held_version = cx.store.data_version();
+        release.send(()).expect("the worker goes on");
+        settle_until(&mut cx, &ctx, &clock, "the worker panic", |_, ctx| {
+            !running(ctx) && failure(ctx).is_some()
+        });
+        for _ in 0..3 {
+            clock.fetch_add(2, Ordering::SeqCst);
+            tick(&mut cx, &ctx);
+        }
+        assert_panicked_worker_was_cleaned_up(&mut cx, &ctx);
+        assert_eq!(
+            cx.store.setting("test.after_worker_panic").expect("read"),
+            Some(held_version.to_string()),
+            "the second write went through after the hold was let go"
+        );
     }
 }
