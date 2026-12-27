@@ -18,6 +18,7 @@ use crate::status::Notice;
 
 pub mod chart;
 pub mod data;
+pub mod model;
 pub mod plot;
 pub mod record;
 pub mod summary;
