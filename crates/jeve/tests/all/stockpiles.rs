@@ -62,6 +62,7 @@ mod tests {
             type_id,
             units,
             ignore_multiplier,
+            ..Target::default()
         }
     }
 

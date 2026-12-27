@@ -3,154 +3,120 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use egui::{Button, RichText, Ui};
 use mop_core::freight::Packing;
 use mop_core::industry::{RecipeBook, TypeId};
 use mop_core::plan::PlanProduct;
-use mop_core::reserve::ClaimedLine;
 use mop_core::stock::{CharacterId, Places, StockScope};
-use mop_core::stockpile::Stockpile;
+use mop_sde::Sde;
 use mop_store::PlanRecord;
 use mop_store::Store;
 use mop_store::reservations::PlanStock;
 
-use super::StockpilesPage;
 use crate::Shared;
 use crate::build::state::report;
 
+use super::data::{Contents, Row, starting_parts, stock_places};
+
 /// What the short rows split into: the products of the plan, in the table's order, and the names
-/// of the rows left out for want of a recipe.
+/// of the rows left out because they are not ticked or have no recipe.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Split {
     pub(crate) products: Vec<PlanProduct>,
     pub(crate) left_out: Vec<String>,
 }
 
-/// Splits the rows short under the stockpile's mode into one product per row, with its short
-/// count, and the names of the rows the game data has no recipe for, both in the table's order.
-pub(crate) fn split(
-    rows: &[ClaimedLine],
-    names: &BTreeMap<TypeId, String>,
-    recipes: &RecipeBook,
-) -> Split {
+/// Splits the short rows into one product per row, with its short count. When any row is ticked
+/// Build only the ticked rows go in; otherwise every short row the game data has a recipe for.
+/// Rows left out are named in table order.
+pub(crate) fn split(rows: &[Row], recipes: &RecipeBook) -> Split {
     let mut split = Split::default();
+    let ticked = rows.iter().any(|row| row.build);
     for row in rows.iter().filter(|row| row.short > 0) {
-        if recipes.get(row.line.type_id).is_none() {
-            split.left_out.push(name(row.line.type_id, names));
-            continue;
+        let include = if ticked {
+            row.build
+        } else {
+            recipes.get(row.type_id).is_some()
+        };
+        if include {
+            split.products.push(PlanProduct {
+                type_id: row.type_id,
+                quantity: row.short,
+            });
+        } else {
+            split.left_out.push(row.name.clone());
         }
-        split.products.push(PlanProduct {
-            type_id: row.line.type_id,
-            quantity: row.short,
-        });
     }
     split
 }
 
-/// The name of `type_id`, or `type <id>` when the table had none.
-fn name(type_id: TypeId, names: &BTreeMap<TypeId, String>) -> String {
-    names
-        .get(&type_id)
-        .cloned()
-        .unwrap_or_else(|| format!("type {type_id}"))
-}
-
-/// Everything one click writes with: the stockpile's name, its rows in the table's order, the
-/// type names, the game data's recipes, the store, every stock character and the clock.
+/// Everything one click writes with: the stockpile's name and id, its rows in the table's order,
+/// the game data's recipes, the store, every stock character, the plan's stock places and the
+/// clock.
 pub(crate) struct Input<'a> {
+    pub(crate) id: i64,
     pub(crate) name: &'a str,
-    pub(crate) rows: &'a [ClaimedLine],
-    pub(crate) names: &'a BTreeMap<TypeId, String>,
+    pub(crate) rows: &'a [Row],
     pub(crate) recipes: &'a RecipeBook,
+    pub(crate) sde: &'a Sde,
     pub(crate) store: &'a mut Store,
     pub(crate) characters: &'a BTreeSet<CharacterId>,
+    pub(crate) places: &'a Places,
     /// The plan this stockpile's button wrote earlier this run, if any.
     pub(crate) remembered: Option<i64>,
     pub(crate) now: i64,
 }
 
-/// Writes one plan from the rows the app can build. Returns its id, or the text to report: nothing
-/// is written when no row can be built or a write is refused.
+/// Writes one plan from the rows that go in. Returns its id, or the text to report: nothing is
+/// written when no row can be built or a write is refused.
 pub(crate) fn write(mut input: Input<'_>) -> Result<i64, String> {
-    let split = split(input.rows, input.names, input.recipes);
+    let split = split(input.rows, input.recipes);
     let Some(first) = split.products.first().copied() else {
         return Err(format!(
             "Nothing in {} is short that the app can build",
             input.name
         ));
     };
-    let id = match input.remembered {
+    // After a restart the plan saved against the stockpile is the one to go on with.
+    let known = match input.remembered {
+        Some(id) => Some(id),
+        None => input
+            .store
+            .stockpile_plans()
+            .map_err(|error| format!("Could not read the stockpile's plans: {error}"))?
+            .into_iter()
+            .filter(|(_, stockpile)| *stockpile == input.id)
+            .map(|(plan, _)| plan)
+            .max(),
+    };
+    let id = match known {
         Some(id) => match input.store.plan(id) {
             Ok(Some(_)) => id,
-            Ok(None) => new_plan(&mut input, first)?,
+            Ok(None) => new_plan(&mut input, first, &split.products)?,
             Err(error) => return Err(format!("Could not make the plan: {error}")),
         },
-        None => new_plan(&mut input, first)?,
+        None => new_plan(&mut input, first, &split.products)?,
     };
     input
         .store
         .set_plan_products(id, &split.products, input.now)
         .map_err(|error| format!("Could not save the plan: {error}"))?;
+    input
+        .store
+        .set_stockpile_plan(id, input.id)
+        .map_err(|error| format!("Could not record the stockpile's plan: {error}"))?;
     Ok(id)
-}
-
-/// The rows and context of the Contents panel's short buttons.
-pub(crate) struct Buttons<'a> {
-    pub(crate) id: i64,
-    pub(crate) stockpile: &'a Stockpile,
-    pub(crate) rows: &'a [ClaimedLine],
-    pub(crate) names: &'a BTreeMap<TypeId, String>,
-    /// The game data's recipes, `None` when they could not be read: nothing is called buildable
-    /// then.
-    pub(crate) recipes: Option<&'a RecipeBook>,
-}
-
-/// Draws `Buy what is short` and `Build what is short`, and the rows the app cannot build.
-pub(crate) fn buttons(
-    page: &mut StockpilesPage,
-    ui: &mut Ui,
-    cx: &mut Shared,
-    buttons: &Buttons<'_>,
-) {
-    let short = buttons.rows.iter().any(|row| row.short > 0);
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(short, Button::new("Buy what is short"))
-            .on_hover_text("Puts the short rows in a buy list with prices and freight.")
-            .clicked()
-        {
-            page.buy.open(buttons.id, buttons.stockpile.name.clone());
-        }
-        if ui
-            .add_enabled(
-                short && buttons.recipes.is_some(),
-                Button::new("Build what is short"),
-            )
-            .on_hover_text("Puts every short row the app can build in one plan.")
-            .on_disabled_hover_text("The game data's recipes could not be read.")
-            .clicked()
-        {
-            clicked(page, buttons, cx);
-        }
-    });
-    if let Some(recipes) = buttons.recipes {
-        let split = split(buttons.rows, buttons.names, recipes);
-        if !split.left_out.is_empty() {
-            ui.label(
-                RichText::new(format!(
-                    "Left out, nothing to build: {}",
-                    split.left_out.join(", ")
-                ))
-                .color(cx.style.neg),
-            );
-        }
-    }
 }
 
 /// Does what a click on `Build what is short` does: writes the plan, remembers it under the
 /// stockpile, marks the claims stale and asks the Build page to show it.
-fn clicked(page: &mut StockpilesPage, buttons: &Buttons<'_>, cx: &mut Shared) {
-    let Some(recipes) = buttons.recipes else {
+pub(crate) fn clicked(
+    remembered: &mut BTreeMap<i64, i64>,
+    open_plan: &mut Option<i64>,
+    contents: &Contents,
+    recipes: Option<&RecipeBook>,
+    cx: &mut Shared,
+) {
+    let (Some(recipes), Some(sde)) = (recipes, cx.sde.as_ref()) else {
         return;
     };
     let characters = cx
@@ -159,30 +125,38 @@ fn clicked(page: &mut StockpilesPage, buttons: &Buttons<'_>, cx: &mut Shared) {
         .iter()
         .map(|owned| owned.character_id)
         .collect();
+    let places = stock_places(sde, &cx.session, contents.materials_at);
     let now = (cx.clock)();
     let made = write(Input {
-        name: &buttons.stockpile.name,
-        rows: buttons.rows,
-        names: buttons.names,
+        id: contents.id,
+        name: &contents.name,
+        rows: &contents.rows,
         recipes,
+        sde,
         store: &mut cx.store,
         characters: &characters,
-        remembered: page.built.get(&buttons.id).copied(),
+        places: &places,
+        remembered: remembered.get(&contents.id).copied(),
         now,
     });
     match made {
         Ok(plan) => {
             cx.claims.mark_stale();
-            page.built.insert(buttons.id, plan);
-            page.open_plan = Some(plan);
+            remembered.insert(contents.id, plan);
+            *open_plan = Some(plan);
         }
         Err(text) => report(cx, text),
     }
 }
 
 /// Creates a plan named `<stockpile name> (short)` or the first free number after it, with `first`
-/// as its product and no builds, ME or pasted stock. Returns its id.
-fn new_plan(input: &mut Input<'_>, first: PlanProduct) -> Result<i64, String> {
+/// as its product, the starting parts as its ticked build parts, its stock scope and Reserve on.
+/// Returns its id.
+fn new_plan(
+    input: &mut Input<'_>,
+    first: PlanProduct,
+    products: &[PlanProduct],
+) -> Result<i64, String> {
     let taken: Vec<String> = input
         .store
         .plans()
@@ -195,12 +169,14 @@ fn new_plan(input: &mut Input<'_>, first: PlanProduct) -> Result<i64, String> {
         .settings()
         .map_err(|error| format!("Could not make the plan: {error}"))?
         .default_price_rule;
+    let product_ids: Vec<TypeId> = products.iter().map(|product| product.type_id).collect();
+    let build = starting_parts(&product_ids, input.recipes, input.sde);
     let record = PlanRecord {
         id: 0,
         name: free_name(&taken, input.name),
         product: first.type_id,
         quantity: first.quantity,
-        build: BTreeSet::new(),
+        build,
         me: BTreeMap::new(),
         manufacturing: None,
         reactions: None,
@@ -218,7 +194,7 @@ fn new_plan(input: &mut Input<'_>, first: PlanProduct) -> Result<i64, String> {
         .map_err(|error| format!("Could not make the plan: {error}"))?;
     let scope = StockScope {
         characters: input.characters.clone(),
-        places: Places::All,
+        places: input.places.clone(),
     };
     input
         .store
@@ -256,9 +232,12 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use mop_core::industry::{Activity, Recipe};
+    use mop_core::money::Money;
+    use mop_core::reserve::ShortMode;
     use mop_core::stock::Asset;
     use mop_core::stock::CharacterAssets;
-    use mop_core::stockpile::{Have, Line, Status};
+    use mop_core::stockpile::{Have, Place};
+    use mop_core::volume::Volume;
     use mop_esi::character_data::{CharacterData, Fetched, OwnedAssets};
     use mop_esi::characters::{Character, Login};
     use mop_esi::industry::IndustryData;
@@ -273,12 +252,14 @@ mod tests {
     use crate::claims::ClaimsState;
     use crate::selection::Selection;
     use crate::session::{NoEve, Session};
+    use crate::stockpiles::data::{Footer, FreightCost};
     use crate::theme::Style;
     use crate::worker::Worker;
 
     /// Hobgoblin II, Rifter and Tritanium: the types of the acceptance rows. The fixture has a
     /// recipe for the first two and none for the mineral.
-    const HOBGOBLIN_II: TypeId = 2456;
+    const HOBGOBLIN_II: TypeId = 2_456;
+    const PARTICLE_ACCELERATOR: TypeId = 11_688;
     const RIFTER: TypeId = 587;
     const TRITANIUM: TypeId = 34;
     const NOW: i64 = 1_000_000;
@@ -307,48 +288,62 @@ mod tests {
         sde.recipe_book().expect("the recipes read")
     }
 
-    /// One stockpile row: `type_id` is short `units`.
-    fn short(type_id: TypeId, units: u64) -> ClaimedLine {
-        ClaimedLine {
-            line: Line {
-                type_id,
-                target: units,
-                have: Have::default(),
-                total: 0,
-                short: units,
-                status: Status::Short,
-            },
-            claimed: 0,
-            by: Vec::new(),
-            free: 0,
-            short: units,
-            status: Status::Short,
+    /// One stockpile row that is short `units`, with `build` set as asked.
+    fn row(type_id: TypeId, name: &str, build: bool, short: u64) -> Row {
+        Row {
+            type_id,
+            name: name.to_owned(),
+            build,
+            follows: Vec::new(),
+            typed: true,
+            target: Some(short),
+            unread: false,
+            have: 0,
+            by_source: Have::default(),
+            reserved: 0,
+            reserved_by: Vec::new(),
+            full: Some(0),
+            low: true,
+            short,
+            volume: None,
+            price: None,
+            cost: None,
+            needs: Vec::new(),
+            materials: Vec::new(),
         }
     }
 
-    fn named(entries: &[(TypeId, &str)]) -> BTreeMap<TypeId, String> {
-        entries
-            .iter()
-            .map(|(type_id, name)| (*type_id, (*name).to_owned()))
-            .collect()
+    /// A saved stockpile named Kit, so plans can link to it.
+    fn kit(store: &mut Store) -> i64 {
+        store
+            .create_stockpile("Kit", None)
+            .expect("the stockpile is made")
     }
 
     /// One click's input over `rows`, remembered plan `remembered`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one click's parts, spelled out in the tests"
+    )]
     fn input<'a>(
         store: &'a mut Store,
-        rows: &'a [ClaimedLine],
-        names: &'a BTreeMap<TypeId, String>,
+        id: i64,
+        rows: &'a [Row],
         recipes: &'a RecipeBook,
+        sde: &'a Sde,
         characters: &'a BTreeSet<CharacterId>,
+        places: &'a Places,
         remembered: Option<i64>,
     ) -> Input<'a> {
         Input {
+            id,
             name: "Kit",
             rows,
-            names,
             recipes,
+            sde,
             store,
             characters,
+            places,
             remembered,
             now: NOW,
         }
@@ -395,23 +390,13 @@ mod tests {
                 },
             );
         }
-        let names = named(&[
-            (RIFTER, "Rifter"),
-            (TRITANIUM, "Tritanium"),
-            (HOBGOBLIN_II, "Hobgoblin II"),
-        ]);
         let rows = [
-            short(RIFTER, 1),
-            short(TRITANIUM, 2),
-            short(HOBGOBLIN_II, 3),
-            {
-                // A row with nothing short stays out of both lists.
-                let mut none = short(RIFTER, 0);
-                none.short = 0;
-                none
-            },
+            row(RIFTER, "Rifter", false, 1),
+            row(TRITANIUM, "Tritanium", false, 2),
+            row(HOBGOBLIN_II, "Hobgoblin II", false, 3),
+            row(RIFTER, "Rifter", false, 0),
         ];
-        let rows_split = split(&rows, &names, &recipes);
+        let rows_split = split(&rows, &recipes);
         assert_eq!(
             rows_split.products,
             vec![
@@ -427,21 +412,20 @@ mod tests {
         );
         assert_eq!(rows_split.left_out, vec!["Tritanium".to_owned()]);
 
-        // A type the table had no name for still reads.
-        let empty = named(&[]);
-        assert_eq!(split(&[short(34, 1)], &empty, &recipes).left_out, {
-            vec!["type 34".to_owned()]
-        });
+        // A ticked row sends only the ticked short rows into the plan.
+        let ticked = [
+            row(HOBGOBLIN_II, "Hobgoblin II", true, 3),
+            row(RIFTER, "Rifter", false, 1),
+        ];
+        let rows_split = split(&ticked, &recipes);
         assert_eq!(
-            split(&[short(RIFTER, 1)], &names, &recipes),
-            Split {
-                products: vec![PlanProduct {
-                    type_id: RIFTER,
-                    quantity: 1
-                }],
-                left_out: Vec::new(),
-            }
+            rows_split.products,
+            vec![PlanProduct {
+                type_id: HOBGOBLIN_II,
+                quantity: 3
+            }]
         );
+        assert_eq!(rows_split.left_out, vec!["Rifter".to_owned()]);
     }
 
     #[test]
@@ -450,24 +434,23 @@ mod tests {
         let mut store = store(&dir);
         let sde = fixture_sde(&dir);
         let recipes = recipes(&sde);
+        let kit_id = kit(&mut store);
         let rows = [
-            short(HOBGOBLIN_II, 3),
-            short(RIFTER, 1),
-            short(TRITANIUM, 60_000),
+            row(HOBGOBLIN_II, "Hobgoblin II", false, 3),
+            row(RIFTER, "Rifter", false, 1),
+            row(TRITANIUM, "Tritanium", false, 60_000),
         ];
-        let names = named(&[
-            (HOBGOBLIN_II, "Hobgoblin II"),
-            (RIFTER, "Rifter"),
-            (TRITANIUM, "Tritanium"),
-        ]);
         let characters = BTreeSet::from([MAIN]);
+        let places = Places::Only(BTreeSet::from([JITA_4_4]));
 
         let id = write(input(
             &mut store,
+            kit_id,
             &rows,
-            &names,
             &recipes,
+            &sde,
             &characters,
+            &places,
             None,
         ))
         .expect("the plan is written");
@@ -479,6 +462,7 @@ mod tests {
         assert_eq!(record.name, "Kit (short)");
         assert_eq!(record.product, HOBGOBLIN_II);
         assert_eq!(record.quantity, 3);
+        assert_eq!(record.build, BTreeSet::from([PARTICLE_ACCELERATOR]));
         assert_eq!(
             products(&mut store, id),
             vec![
@@ -496,20 +480,26 @@ mod tests {
             store.plan_stock(id).expect("the stock reads"),
             PlanStock::Characters(StockScope {
                 characters: BTreeSet::from([MAIN]),
-                places: Places::All,
+                places: places.clone(),
             })
         );
         assert_eq!(store.reserving_plans().expect("the plans read"), vec![id]);
         assert_eq!(store.plans().expect("the plans list").len(), 1);
+        assert_eq!(
+            store.stockpile_plans().expect("the links read"),
+            BTreeMap::from([(id, kit_id)])
+        );
 
         // Pressing again with only Rifter short updates that same plan.
-        let rows = [short(RIFTER, 1)];
+        let rows = [row(RIFTER, "Rifter", false, 1)];
         let again = write(input(
             &mut store,
+            kit_id,
             &rows,
-            &names,
             &recipes,
+            &sde,
             &characters,
+            &places,
             Some(id),
         ))
         .expect("the plan is updated");
@@ -530,17 +520,20 @@ mod tests {
         let mut store = store(&dir);
         let sde = fixture_sde(&dir);
         let recipes = recipes(&sde);
-        let rows = [short(RIFTER, 1)];
-        let names = named(&[(RIFTER, "Rifter")]);
+        let kit_id = kit(&mut store);
+        let rows = [row(RIFTER, "Rifter", false, 1)];
         let characters = BTreeSet::from([MAIN]);
+        let places = Places::All;
         saved(&mut store, "Kit (short)");
 
         let id = write(input(
             &mut store,
+            kit_id,
             &rows,
-            &names,
             &recipes,
+            &sde,
             &characters,
+            &places,
             None,
         ))
         .expect("the plan is written");
@@ -559,10 +552,12 @@ mod tests {
         store.delete_plan(deleted).expect("the plan is deleted");
         let fresh = write(input(
             &mut store,
+            kit_id,
             &rows,
-            &names,
             &recipes,
+            &sde,
             &characters,
+            &places,
             Some(deleted),
         ))
         .expect("a fresh plan is written");
@@ -583,16 +578,19 @@ mod tests {
         let mut store = store(&dir);
         let sde = fixture_sde(&dir);
         let recipes = recipes(&sde);
-        let rows = [short(TRITANIUM, 60_000)];
-        let names = named(&[(TRITANIUM, "Tritanium")]);
+        let kit_id = kit(&mut store);
+        let rows = [row(TRITANIUM, "Tritanium", false, 60_000)];
         let characters = BTreeSet::from([MAIN]);
+        let places = Places::All;
 
         let error = write(input(
             &mut store,
+            kit_id,
             &rows,
-            &names,
             &recipes,
+            &sde,
             &characters,
+            &places,
             None,
         ))
         .expect_err("nothing can be built");
@@ -696,16 +694,35 @@ mod tests {
         }
     }
 
-    /// A stockpile the buttons only read the name of.
-    fn kit() -> Stockpile {
-        Stockpile {
-            id: 1,
+    /// A Contents carrying `rows` for stockpile `id`, named Kit.
+    fn contents(id: i64, rows: Vec<Row>, materials_at: Place) -> Contents {
+        Contents {
+            id,
             name: "Kit".to_owned(),
-            group: None,
-            multiplier: 1,
-            targets: Vec::new(),
-            includes: Vec::new(),
-            filters: Vec::new(),
+            about: String::new(),
+            mode: ShortMode::default(),
+            no_filters: false,
+            warn_under: mop_core::stockpile::DEFAULT_WARN_UNDER,
+            follows: false,
+            computed: BTreeSet::new(),
+            target_value: Money::ZERO,
+            unpriced_targets: 0,
+            full: Some(0),
+            price_rule: Default::default(),
+            published_at: None,
+            materials_at,
+            rows,
+            footer: Footer {
+                buy: mop_core::buylist::BuyList {
+                    rows: Vec::new(),
+                    volume: Volume::default(),
+                    value: Money::ZERO,
+                    incomplete: Vec::new(),
+                    oldest_priced_at: None,
+                },
+                freight: FreightCost::NotCounted,
+                unknown_materials: 0,
+            },
         }
     }
 
@@ -714,62 +731,69 @@ mod tests {
         let dir = TempDir::new().expect("a temp folder");
         let mut cx = shared(&dir);
         give_stock(&mut cx, RIFTER, 1);
+        let kit_id = cx
+            .store
+            .create_stockpile("Kit", None)
+            .expect("the stockpile is made");
         let recipes = cx
             .sde
             .as_ref()
             .expect("the game data")
             .recipe_book()
             .expect("the recipes read");
-        let names = named(&[
-            (HOBGOBLIN_II, "Hobgoblin II"),
-            (RIFTER, "Rifter"),
-            (TRITANIUM, "Tritanium"),
-        ]);
-        let stockpile = kit();
-        let rows = [
-            short(HOBGOBLIN_II, 3),
-            short(RIFTER, 1),
-            short(TRITANIUM, 60_000),
-        ];
-        let mut page = StockpilesPage::default();
-        let buttons = Buttons {
-            id: 1,
-            stockpile: &stockpile,
-            rows: &rows,
-            names: &names,
-            recipes: Some(&recipes),
-        };
+        let contents = contents(
+            kit_id,
+            vec![
+                row(HOBGOBLIN_II, "Hobgoblin II", true, 3),
+                row(RIFTER, "Rifter", false, 1),
+                row(TRITANIUM, "Tritanium", false, 60_000),
+            ],
+            Place::Location(JITA_4_4),
+        );
+        let mut remembered = BTreeMap::new();
+        let mut open_plan = None;
 
-        clicked(&mut page, &buttons, &mut cx);
+        clicked(
+            &mut remembered,
+            &mut open_plan,
+            &contents,
+            Some(&recipes),
+            &mut cx,
+        );
 
-        let plan = page.open_plan.expect("the plan is shown on Build");
-        assert_eq!(page.built.get(&1), Some(&plan));
+        let plan = open_plan.expect("the plan is shown on Build");
+        assert_eq!(remembered.get(&kit_id), Some(&plan));
         assert_eq!(
             products(&mut cx.store, plan),
-            vec![
-                PlanProduct {
-                    type_id: HOBGOBLIN_II,
-                    quantity: 3
-                },
-                PlanProduct {
-                    type_id: RIFTER,
-                    quantity: 1
-                },
-            ]
+            vec![PlanProduct {
+                type_id: HOBGOBLIN_II,
+                quantity: 3
+            }]
+        );
+        assert_eq!(
+            cx.store.stockpile_plans().expect("the links read"),
+            BTreeMap::from([(plan, kit_id)])
+        );
+        assert_eq!(
+            cx.store.plan_stock(plan).expect("the stock reads"),
+            PlanStock::Characters(StockScope {
+                characters: BTreeSet::from([MAIN]),
+                places: Places::Only(BTreeSet::from([JITA_4_4])),
+            })
         );
         assert!(cx.claims.needs_refresh(&[]), "the claims are marked stale");
 
         // Pressing again goes through the remembered plan and keeps it the only one.
-        let rows = [short(RIFTER, 1)];
-        let buttons = Buttons {
-            id: 1,
-            stockpile: &stockpile,
-            rows: &rows,
-            names: &names,
-            recipes: Some(&recipes),
-        };
-        clicked(&mut page, &buttons, &mut cx);
-        assert_eq!(page.open_plan, Some(plan));
+        let mut contents = contents;
+        contents.rows = vec![row(RIFTER, "Rifter", false, 1)];
+        clicked(
+            &mut remembered,
+            &mut open_plan,
+            &contents,
+            Some(&recipes),
+            &mut cx,
+        );
+        assert_eq!(open_plan, Some(plan));
         assert_eq!(
             products(&mut cx.store, plan),
             vec![PlanProduct {
@@ -785,26 +809,31 @@ mod tests {
         let dir = TempDir::new().expect("a temp folder");
         let mut cx = shared(&dir);
         give_stock(&mut cx, RIFTER, 1);
+        let kit_id = cx
+            .store
+            .create_stockpile("Kit", None)
+            .expect("the stockpile is made");
         let recipes = cx
             .sde
             .as_ref()
             .expect("the game data")
             .recipe_book()
             .expect("the recipes read");
-        let names = named(&[(RIFTER, "Rifter")]);
-        let stockpile = kit();
-        let rows = [short(RIFTER, 1)];
-        let mut page = StockpilesPage::default();
-        let buttons = Buttons {
-            id: 1,
-            stockpile: &stockpile,
-            rows: &rows,
-            names: &names,
-            recipes: Some(&recipes),
-        };
-
-        clicked(&mut page, &buttons, &mut cx);
-        let plan = page.open_plan.expect("the plan is shown on Build");
+        let contents = contents(
+            kit_id,
+            vec![row(RIFTER, "Rifter", false, 1)],
+            Place::Everywhere,
+        );
+        let mut remembered = BTreeMap::new();
+        let mut open_plan = None;
+        clicked(
+            &mut remembered,
+            &mut open_plan,
+            &contents,
+            Some(&recipes),
+            &mut cx,
+        );
+        let plan = open_plan.expect("the plan is shown on Build");
 
         // The player edits the plan on Build: only another character's stock, Reserve off.
         let alt = StockScope {
@@ -818,8 +847,17 @@ mod tests {
             .set_reserve(plan, false)
             .expect("the reserve is turned off");
 
-        // Pressing again only replaces the product list.
-        clicked(&mut page, &buttons, &mut cx);
+        // Pressing again after a restart, with nothing remembered, only replaces the product list.
+        remembered.clear();
+        clicked(
+            &mut remembered,
+            &mut open_plan,
+            &contents,
+            Some(&recipes),
+            &mut cx,
+        );
+        assert_eq!(open_plan, Some(plan));
+        assert_eq!(cx.store.plans().expect("the plans read").len(), 1);
         assert_eq!(
             cx.store.plan_stock(plan).expect("the stock reads"),
             PlanStock::Characters(alt)
