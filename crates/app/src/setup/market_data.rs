@@ -53,6 +53,8 @@ const EVERY_REGION: u32 = 0;
 const MAX_AGE_MINUTES: i64 = 1_440;
 /// The most a saved sales history age may be, in days.
 const MAX_HISTORY_DAYS: i64 = 30;
+/// How long Delete stays off after the number in the question changed, in seconds.
+const READ_SECS: f64 = 0.5;
 /// The panel reads the store again after this many seconds, so new rows show up.
 const RELOAD_SECS: i64 = 10;
 
@@ -213,6 +215,15 @@ fn save_periods(store: &mut Store, periods: &BTreeMap<u32, i64>) -> Result<(), S
 
 fn period_error(error: &StoreError) -> String {
     format!("Could not save the sales history period: {error}")
+}
+
+/// The rows of each region's newest complete day, once known.
+pub(crate) fn rows_a_day(store: &Store) -> Result<BTreeMap<u32, u64>, String> {
+    Ok(store
+        .setting(KEY_ROWS_A_DAY)
+        .map_err(|error| format!("Could not read the sales history: {error}"))?
+        .and_then(|text| parse_pairs(&text))
+        .unwrap_or_default())
 }
 
 /// Saves the rows of each region's newest day, beside the other regions' rows.
@@ -377,14 +388,25 @@ struct Request {
     keep: Option<i64>,
 }
 
+/// The store's own revision and the one other connections raise.
+type Counted = (u64, u64);
+
+fn counted_now(cx: &Shared) -> Counted {
+    (cx.store.revision(), cx.store.data_version())
+}
+
 /// A choice that deletes days, held until the player confirms it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Ask {
     request: Request,
     /// The days that go.
     dropped: u64,
     /// The disk space before and after, when a day's rows are known.
     sizes: Option<(u64, u64)>,
+    /// What the store held when the days were counted.
+    counted_at: Counted,
+    /// When the number last changed on screen, in the window's own seconds.
+    changed_at: Option<f64>,
 }
 
 /// What the section read from the store and the game data.
@@ -885,6 +907,8 @@ fn ask_for(cx: &mut Shared, snapshot: &Snapshot, request: &Request) -> Result<Op
         request: request.clone(),
         dropped,
         sizes: size(stored).zip(stored.checked_sub(dropped).and_then(size)),
+        counted_at: counted_now(cx),
+        changed_at: None,
     }))
 }
 
@@ -920,8 +944,8 @@ fn weigh(
 }
 
 /// Asks before days are deleted, and passes the choice on once the player confirms it. The download
-/// waits meanwhile, and the days are counted again on Delete: when they changed, the question shows
-/// the new number instead.
+/// waits meanwhile. A day that was still on its way is counted as soon as it is in, and Delete is
+/// off for a moment after the number changed, so a click meant for the earlier one does nothing.
 fn confirm(
     panel: &mut Panel,
     ctx: &egui::Context,
@@ -930,10 +954,46 @@ fn confirm(
     sep: Separators,
     saves: &mut Saves,
 ) {
-    let Some(ask) = panel.ask.clone() else {
+    let Some(mut ask) = panel.ask.clone() else {
         return;
     };
     markets::history_import::hold(ctx, (cx.clock)());
+    let busy = markets::history_import::busy(ctx);
+    let time = ctx.input(|input| input.time);
+    if !busy && counted_now(cx) != ask.counted_at {
+        match ask_for(cx, snapshot, &ask.request) {
+            Ok(Some(now)) => {
+                let changed_at = if now.dropped == ask.dropped {
+                    ask.changed_at
+                } else {
+                    Some(time)
+                };
+                ask = Ask { changed_at, ..now };
+            }
+            // Nothing is left to delete.
+            Ok(None) => ask.dropped = 0,
+            Err(error) => {
+                cx.notices
+                    .push(Notice::error(format!("Market data: {error}")));
+                panel.typed.remove(&ask.request.region);
+                panel.ask = None;
+                markets::history_import::release(ctx);
+                return;
+            }
+        }
+        if ask.dropped == 0 {
+            saves.accept(&ask.request);
+            panel.typed.remove(&ask.request.region);
+            panel.ask = None;
+            markets::history_import::release(ctx);
+            return;
+        }
+        panel.ask = Some(ask.clone());
+    }
+    let unread = ask.changed_at.is_some_and(|at| time - at < READ_SECS);
+    if unread {
+        ctx.request_repaint();
+    }
     let style = &cx.style.clone();
     let mut cancel = false;
     let mut delete = false;
@@ -964,23 +1024,13 @@ fn confirm(
         },
         |ui| {
             // A day still on its way would be deleted without being counted.
-            let still = !markets::history_import::busy(ctx);
+            let still = !busy && !unread;
             delete = add_enabled_button(ui, style, still, "Delete", ButtonKind::Primary).clicked();
             cancel = add_button(ui, style, "Cancel", ButtonKind::Plain).clicked();
         },
     );
     if delete {
-        match ask_for(cx, snapshot, &ask.request) {
-            Ok(Some(now)) if now.dropped != ask.dropped => {
-                panel.ask = Some(now);
-                ctx.request_repaint();
-                return;
-            }
-            Ok(_) => saves.accept(&ask.request),
-            Err(error) => cx
-                .notices
-                .push(Notice::error(format!("Market data: {error}"))),
-        }
+        saves.accept(&ask.request);
     }
     if delete || cancel || closed {
         // The row shows what is saved again: the new period, or the old one after Cancel.

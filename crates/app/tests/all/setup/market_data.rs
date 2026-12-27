@@ -430,7 +430,7 @@ fn a_count_that_fails_changes_nothing() {
 }
 
 #[test]
-fn days_that_arrive_behind_the_question_are_asked_about_again() {
+fn days_that_arrive_behind_the_question_change_its_number() {
     let folders = Folders::new();
     with_amarr(&folders);
     hold_ninety_days(&folders);
@@ -439,13 +439,17 @@ fn days_that_arrive_behind_the_question_are_asked_about_again() {
     assert!(shown(&harness, "Delete 60 days of sales history?"));
 
     store_days(&folders, 10_000_043, 100);
-    click(&mut harness, "Delete");
+    harness.run_steps(1);
+    assert!(shown(&harness, "Delete 70 days of sales history?"));
+    // This click was meant for 60 days.
+    harness.get_by_label("Delete").click();
+    harness.run_steps(1);
     assert!(shown(&harness, "Delete 70 days of sales history?"));
     assert_eq!(
         saved(&folders, KEY_KEEP_REGIONS).as_deref(),
-        Some("10000002=90,10000043=90"),
-        "the first answer was for another number"
+        Some("10000002=90,10000043=90")
     );
+    harness.run_steps(20);
     click(&mut harness, "Delete");
     assert_eq!(
         saved(&folders, KEY_KEEP_REGIONS).as_deref(),

@@ -3,6 +3,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::RangeInclusive;
 
 use mop_core::industry::TypeId;
 use mop_core::money::Money;
@@ -378,6 +379,53 @@ enum PruneArea<'a> {
     Except(&'a [u32]),
 }
 
+/// The rows a prune drops, for the delete and for the count a question names: the days the player
+/// is told are the days that go.
+const DROPPED: &str = "day < ?1
+    AND (?2 IS NULL OR region = ?2)
+    AND region NOT IN (SELECT region FROM spared_region)
+    AND day < COALESCE(
+        (SELECT first_day FROM kept_longer
+         WHERE kept_longer.type_id = market_history.type_id
+           AND kept_longer.region = market_history.region), ?1)";
+
+/// Fills the tables [`DROPPED`] reads and returns the one region it is for, if any.
+fn prepare_prune(
+    conn: &Connection,
+    area: PruneArea<'_>,
+    before_day: i64,
+    longer: &BTreeMap<(u32, TypeId), i64>,
+) -> Result<Option<i64>> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS kept_longer (
+             type_id INTEGER NOT NULL, region INTEGER NOT NULL, first_day INTEGER NOT NULL,
+             PRIMARY KEY (type_id, region)) WITHOUT ROWID;
+         CREATE TEMP TABLE IF NOT EXISTS spared_region (region INTEGER PRIMARY KEY);
+         DELETE FROM kept_longer;
+         DELETE FROM spared_region;",
+    )?;
+    let mut keep =
+        conn.prepare("INSERT INTO kept_longer (type_id, region, first_day) VALUES (?1, ?2, ?3)")?;
+    for ((region, type_id), first_day) in longer {
+        if *first_day < before_day {
+            keep.execute(params![i64::from(*type_id), i64::from(*region), first_day])?;
+        }
+    }
+    match area {
+        PruneArea::Every => Ok(None),
+        PruneArea::Only(region) => Ok(Some(i64::from(region))),
+        PruneArea::Except(regions) => {
+            for region in regions {
+                conn.execute(
+                    "INSERT OR IGNORE INTO spared_region (region) VALUES (?1)",
+                    params![i64::from(*region)],
+                )?;
+            }
+            Ok(None)
+        }
+    }
+}
+
 impl Store {
     /// Every market in the price history, by id.
     pub fn history_markets(&self) -> Result<Vec<HistoryMarket>> {
@@ -724,13 +772,15 @@ impl Store {
     }
 
     /// Drops every saved day before `before_day`, in all regions. An item in `longer` keeps its days
-    /// from its own first day on, when that day is the earlier one. Returns the rows removed.
+    /// from its own first day on, when that day is the earlier one. Only the items in `types` are
+    /// touched, so a long history can go in steps. Returns the rows removed.
     pub fn prune_day_history(
         &mut self,
         before_day: i64,
         longer: &BTreeMap<(u32, TypeId), i64>,
+        types: RangeInclusive<TypeId>,
     ) -> Result<u64> {
-        self.prune_days(PruneArea::Every, before_day, longer, false)
+        self.prune_days(PruneArea::Every, before_day, longer, types)
     }
 
     /// Drops one region's saved days before `before_day`, as [`Self::prune_day_history`] does.
@@ -740,8 +790,9 @@ impl Store {
         region: u32,
         before_day: i64,
         longer: &BTreeMap<(u32, TypeId), i64>,
+        types: RangeInclusive<TypeId>,
     ) -> Result<u64> {
-        self.prune_days(PruneArea::Only(region), before_day, longer, false)
+        self.prune_days(PruneArea::Only(region), before_day, longer, types)
     }
 
     /// Drops the saved days before `before_day` of every region not in `regions`, as
@@ -751,20 +802,45 @@ impl Store {
         regions: &[u32],
         before_day: i64,
         longer: &BTreeMap<(u32, TypeId), i64>,
+        types: RangeInclusive<TypeId>,
     ) -> Result<u64> {
-        self.prune_days(PruneArea::Except(regions), before_day, longer, false)
+        self.prune_days(PruneArea::Except(regions), before_day, longer, types)
     }
 
-    /// How many different days a prune of one region, or of every region, would drop rows from.
-    /// Nothing is dropped.
+    /// The lowest item with a saved day from `from` up.
+    pub fn next_history_type(&self, from: TypeId) -> Result<Option<TypeId>> {
+        let found: Option<i64> = self.conn.query_row(
+            "SELECT MIN(type_id) FROM market_history WHERE type_id >= ?1",
+            params![i64::from(from)],
+            |row| row.get(0),
+        )?;
+        found
+            .map(|type_id| TypeId::try_from(type_id).map_err(|_outside| StoreError::TooLarge))
+            .transpose()
+    }
+
+    /// How many different days a prune of one region, or of every region, would drop rows from, and
+    /// how many are saved. Nothing is dropped.
     pub fn days_to_prune(
         &mut self,
         region: Option<u32>,
         before_day: i64,
         longer: &BTreeMap<(u32, TypeId), i64>,
-    ) -> Result<u64> {
+    ) -> Result<(u64, u64)> {
         let area = region.map_or(PruneArea::Every, PruneArea::Only);
-        self.prune_days(area, before_day, longer, true)
+        let tx = self.conn.transaction()?;
+        let only = prepare_prune(&tx, area, before_day, longer)?;
+        let (dropped, saved): (i64, i64) = tx.query_row(
+            &format!(
+                "SELECT COUNT(DISTINCT CASE WHEN {DROPPED} THEN day END), COUNT(DISTINCT day)
+                 FROM market_history WHERE ?2 IS NULL OR region = ?2"
+            ),
+            params![before_day, only],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        tx.commit()?;
+        let count = |days: i64| u64::try_from(days).ok().ok_or(StoreError::TooLarge);
+        Ok((count(dropped)?, count(saved)?))
     }
 
     /// The regions with any saved day.
@@ -795,63 +871,24 @@ impl Store {
             .ok_or(StoreError::TooLarge)
     }
 
-    /// Drops the rows of a prune and returns how many, or with `count_days` only counts their
-    /// different days: the days a question names are the days its answer drops.
     fn prune_days(
         &mut self,
         area: PruneArea<'_>,
         before_day: i64,
         longer: &BTreeMap<(u32, TypeId), i64>,
-        count_days: bool,
+        types: RangeInclusive<TypeId>,
     ) -> Result<u64> {
-        const DROPPED: &str = "FROM market_history
-             WHERE day < ?1
-               AND (?2 IS NULL OR region = ?2)
-               AND region NOT IN (SELECT region FROM spared_region)
-               AND day < COALESCE(
-                   (SELECT first_day FROM kept_longer
-                    WHERE kept_longer.type_id = market_history.type_id
-                      AND kept_longer.region = market_history.region), ?1)";
         let tx = self.conn.transaction()?;
-        tx.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS kept_longer (
-                 type_id INTEGER NOT NULL, region INTEGER NOT NULL, first_day INTEGER NOT NULL,
-                 PRIMARY KEY (type_id, region)) WITHOUT ROWID;
-             CREATE TEMP TABLE IF NOT EXISTS spared_region (region INTEGER PRIMARY KEY);
-             DELETE FROM kept_longer;
-             DELETE FROM spared_region;",
+        let only = prepare_prune(&tx, area, before_day, longer)?;
+        let removed = tx.execute(
+            &format!("DELETE FROM market_history WHERE type_id BETWEEN ?3 AND ?4 AND {DROPPED}"),
+            params![
+                before_day,
+                only,
+                i64::from(*types.start()),
+                i64::from(*types.end())
+            ],
         )?;
-        for ((region, type_id), first_day) in longer {
-            if *first_day < before_day {
-                tx.execute(
-                    "INSERT INTO kept_longer (type_id, region, first_day) VALUES (?1, ?2, ?3)",
-                    params![i64::from(*type_id), i64::from(*region), first_day],
-                )?;
-            }
-        }
-        let mut only = None;
-        match area {
-            PruneArea::Every => {}
-            PruneArea::Only(region) => only = Some(i64::from(region)),
-            PruneArea::Except(regions) => {
-                for region in regions {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO spared_region (region) VALUES (?1)",
-                        params![i64::from(*region)],
-                    )?;
-                }
-            }
-        }
-        if count_days {
-            let days: i64 = tx.query_row(
-                &format!("SELECT COUNT(DISTINCT day) {DROPPED}"),
-                params![before_day, only],
-                |row| row.get(0),
-            )?;
-            tx.commit()?;
-            return u64::try_from(days).ok().ok_or(StoreError::TooLarge);
-        }
-        let removed = tx.execute(&format!("DELETE {DROPPED}"), params![before_day, only])?;
         tx.commit()?;
         u64::try_from(removed).ok().ok_or(StoreError::TooLarge)
     }
@@ -2050,7 +2087,7 @@ mod tests {
 
         assert_eq!(
             store
-                .prune_day_history(20_485, &BTreeMap::new())
+                .prune_day_history(20_485, &BTreeMap::new(), 0..=TypeId::MAX)
                 .expect("prune"),
             3
         );
@@ -2099,10 +2136,10 @@ mod tests {
         let counted = store
             .days_to_prune(Some(FORGE_REGION), 103, &longer)
             .expect("count");
-        assert_eq!(counted, 3, "100, 101 and 102, each once");
+        assert_eq!(counted, (3, 5), "100, 101 and 102, each once, of five");
         assert_eq!(
             store.days_to_prune(None, 104, &longer).expect("count"),
-            4,
+            (4, 5),
             "a day of several regions counts once"
         );
         assert_eq!(store.day_history_rows().expect("rows"), 30, "none dropped");
@@ -2113,7 +2150,7 @@ mod tests {
         );
 
         let removed = store
-            .prune_region_history(FORGE_REGION, 103, &longer)
+            .prune_region_history(FORGE_REGION, 103, &longer, 0..=TypeId::MAX)
             .expect("prune");
 
         assert_eq!(removed, 4, "34 loses 100 to 102, 35 only 100");
@@ -2123,7 +2160,7 @@ mod tests {
         assert_eq!(days_of(&store, 34, 10_000_032).len(), 5);
         // Nothing of the earlier list is left for the next prune.
         let removed = store
-            .prune_region_history(FORGE_REGION, 103, &BTreeMap::new())
+            .prune_region_history(FORGE_REGION, 103, &BTreeMap::new(), 0..=TypeId::MAX)
             .expect("prune");
         assert_eq!(removed, 2);
     }
@@ -2134,7 +2171,12 @@ mod tests {
         three_regions(&mut store);
 
         let removed = store
-            .prune_other_regions(&[FORGE_REGION, DOMAIN_REGION], 104, &BTreeMap::new())
+            .prune_other_regions(
+                &[FORGE_REGION, DOMAIN_REGION],
+                104,
+                &BTreeMap::new(),
+                0..=TypeId::MAX,
+            )
             .expect("prune");
 
         assert_eq!(removed, 8);
@@ -2156,5 +2198,20 @@ mod tests {
             BTreeMap::from([(FORGE_REGION, 2), (10_000_032, 2)])
         );
         assert!(store.day_rows_by_region(99).expect("rows").is_empty());
+    }
+
+    #[test]
+    fn a_prune_in_steps_touches_only_its_items() {
+        let (_dir, _path, mut store) = open_temp();
+        three_regions(&mut store);
+        assert_eq!(store.next_history_type(0).expect("type"), Some(34));
+        assert_eq!(store.next_history_type(35).expect("type"), Some(35));
+        assert_eq!(store.next_history_type(36).expect("type"), None);
+        let removed = store
+            .prune_region_history(FORGE_REGION, 104, &BTreeMap::new(), 0..=34)
+            .expect("prune");
+        assert_eq!(removed, 4);
+        assert_eq!(days_of(&store, 34, FORGE_REGION), [104]);
+        assert_eq!(days_of(&store, 35, FORGE_REGION).len(), 5);
     }
 }
