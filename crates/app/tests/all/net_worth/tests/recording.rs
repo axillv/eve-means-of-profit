@@ -1,5 +1,9 @@
 use super::*;
 
+use mop_core::contracts::{
+    Availability, Contract, ContractItem, ContractItems, ContractKind, ContractStatus,
+};
+
 #[test]
 fn the_first_frame_records_nothing_and_the_next_refresh_records_one() {
     let dir = TempDir::new().expect("a temp folder");
@@ -101,20 +105,14 @@ fn a_job_of_another_activity_than_its_recipe_adds_nothing_and_is_an_error() {
     )));
 }
 
-/// Main's assets were listed at 990,000: 160 PAU and a blueprint.
-#[test]
-fn contracts_are_recorded_and_nothing_is_counted_twice() {
-    use mop_core::contracts::{
-        Availability, Contract, ContractItem, ContractItems, ContractKind, ContractStatus,
-    };
-    const OTHER: i64 = 2_112_999_999;
-    let main = i64::try_from(MAIN).expect("an id that fits");
-    let contract = |id: i64, issued: i64, goods: &[(u32, u64)]| Contract {
+/// A contract Main has put up: `goods` for no ISK, open.
+fn contract(id: i64, issued: i64, goods: &[(u32, u64)]) -> Contract {
+    Contract {
         contract_id: id,
         kind: ContractKind::ItemExchange,
         status: ContractStatus::Outstanding,
         availability: Availability::Public,
-        issuer_id: main,
+        issuer_id: i64::try_from(MAIN).expect("an id that fits"),
         issuer_corporation_id: 98_000_001,
         assignee_id: 0,
         acceptor_id: 0,
@@ -132,6 +130,7 @@ fn contracts_are_recorded_and_nothing_is_counted_twice() {
         expires: NOW + 90_000,
         accepted: None,
         completed: None,
+        last_open: None,
         items: ContractItems::Read(
             (1..)
                 .zip(goods)
@@ -147,7 +146,14 @@ fn contracts_are_recorded_and_nothing_is_counted_twice() {
         ),
         bids: Vec::new(),
         bids_final: false,
-    };
+    }
+}
+
+/// Main's assets were listed at 990,000: 160 PAU and a blueprint.
+#[test]
+fn contracts_are_recorded_and_nothing_is_counted_twice() {
+    const OTHER: i64 = 2_112_999_999;
+    let main = i64::try_from(MAIN).expect("an id that fits");
     let price = Some(Money::from_ten_thousandths(6_000_000_000));
     let ended = |contract: Contract| Contract {
         status: ContractStatus::Finished,
@@ -156,7 +162,11 @@ fn contracts_are_recorded_and_nothing_is_counted_twice() {
         ..contract
     };
     let dir = TempDir::new().expect("a temp folder");
-    let mut harness = start(&dir);
+    let mut harness = start_with_characters(
+        &dir,
+        Box::new(EmptyForge),
+        vec![character(MAIN, "Main"), character(ALT, "Alt")],
+    );
     let mut data = main_data();
     data.contracts = Some(fetched(vec![
         // For sale since before the asset list: the asking price counts.
@@ -178,6 +188,7 @@ fn contracts_are_recorded_and_nothing_is_counted_twice() {
         Contract {
             issuer_id: OTHER,
             acceptor_id: main,
+            price: Some(Money::from_ten_thousandths(1_000_000_000)),
             ..ended(contract(4, 980_000, &[(TRITANIUM, 7), (BLUEPRINT, 1)]))
         },
         // A gift: its goods count at their own price, the blueprint not at all.
@@ -188,18 +199,48 @@ fn contracts_are_recorded_and_nothing_is_counted_twice() {
             items: ContractItems::NotGiven,
             ..contract(6, 980_000, &[])
         },
+        // Taken back after the asset list was made: the goods are the player's again.
+        Contract {
+            status: ContractStatus::Cancelled,
+            last_open: Some(990_000),
+            price,
+            ..contract(7, 980_000, &[(PAU, 3)])
+        },
+        // The alt has accepted this one, which only the alt's newer list shows.
+        contract(8, 980_000, &[(PAU, 50)]),
     ]));
+    let mut alt = CharacterData::new(ALT);
+    alt.contracts = Some(Fetched {
+        fetched_at: 996_000,
+        ..fetched(vec![Contract {
+            acceptor_id: i64::try_from(ALT).expect("an id that fits"),
+            ..Contract {
+                price: None,
+                ..ended(contract(8, 980_000, &[(PAU, 50)]))
+            }
+        }])
+    });
+    harness.state_mut().shared_mut().session.replace(alt);
     harness.state_mut().shared_mut().session.replace(data);
     harness.run();
     let records = store_of(&dir.path().join("data"))
         .records(0, NOW)
         .expect("records read");
-    let Snapshot::Seen(holdings) = &records[0].snapshot else {
+    let record = records
+        .iter()
+        .find(|record| record.character == CharacterKey::Id(MAIN))
+        .expect("Main's record");
+    let Snapshot::Seen(holdings) = &record.snapshot else {
         panic!("expected a seen record");
     };
+    // 600,000.00 came in for the sale and 100,000.00 went out for the purchase.
+    assert_eq!(
+        holdings.wallet,
+        Some(Money::from_ten_thousandths(17_345_678_900))
+    );
     assert_eq!(
         holdings.assets,
-        Some(BTreeMap::from([(PAU, 130), (TRITANIUM, 7)]))
+        Some(BTreeMap::from([(PAU, 133), (TRITANIUM, 7)]))
     );
     assert_eq!(
         holdings.contracts,
@@ -209,6 +250,63 @@ fn contracts_are_recorded_and_nothing_is_counted_twice() {
             collateral: Money::from_ten_thousandths(2_100_000_000),
         })
     );
+}
+
+#[test]
+fn a_sender_is_recorded_again_once_when_only_the_alt_shows_the_contract_accepted() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start_with_characters(
+        &dir,
+        Box::new(EmptyForge),
+        vec![character(MAIN, "Main"), character(ALT, "Alt")],
+    );
+    let mut main = main_data();
+    main.contracts = Some(fetched(vec![contract(8, 980_000, &[(PAU, 50)])]));
+    harness.state_mut().shared_mut().session.replace(main);
+    harness.run();
+    assert_eq!(stored_records(&dir), 1);
+    let accepted = |fetched_at| {
+        let mut alt = CharacterData::new(ALT);
+        alt.contracts = Some(Fetched {
+            fetched_at,
+            ..fetched(vec![Contract {
+                status: ContractStatus::Finished,
+                acceptor_id: i64::try_from(ALT).expect("an id that fits"),
+                completed: Some(989_000),
+                ..contract(8, 980_000, &[(PAU, 50)])
+            }])
+        });
+        alt
+    };
+    harness
+        .state_mut()
+        .shared_mut()
+        .session
+        .replace(accepted(996_000));
+    harness.run();
+    assert_eq!(stored_records(&dir), 3, "the alt and Main again");
+    let records = store_of(&dir.path().join("data"))
+        .records(0, NOW)
+        .expect("records read");
+    let held: Vec<bool> = records
+        .iter()
+        .filter(|record| record.character == CharacterKey::Id(MAIN))
+        .map(|record| match &record.snapshot {
+            Snapshot::Seen(holdings) => holdings
+                .contracts
+                .as_ref()
+                .is_some_and(|contracts| !contracts.items.is_empty()),
+            Snapshot::Imported(_) | Snapshot::Removed => panic!("expected a seen record"),
+        })
+        .collect();
+    assert_eq!(held, [true, false], "the sender no longer holds the goods");
+    harness
+        .state_mut()
+        .shared_mut()
+        .session
+        .replace(accepted(997_000));
+    harness.run();
+    assert_eq!(stored_records(&dir), 4, "only the alt: Main is unchanged");
 }
 
 #[test]

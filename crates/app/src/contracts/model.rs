@@ -68,7 +68,8 @@ pub enum State {
     Cancelled,
     Deleted,
     Reversed,
-    /// EVE stopped listing it before the app saw how it ended.
+    /// The app can no longer see how it stands: EVE stopped listing it, or the login may not read
+    /// contracts any more.
     Unlisted,
 }
 
@@ -203,8 +204,9 @@ pub struct Model {
     /// The lines of each segment, in the order of [`Segment::ALL`].
     pub counts: [usize; 5],
     /// Net worth's Contracts and Contract collateral of the ticked characters.
-    pub on_contract: Money,
-    pub collateral: Money,
+    /// `None` when none of them has a contract list.
+    pub on_contract: Option<Money>,
+    pub collateral: Option<Money>,
     pub sold: Money,
     pub bought: Money,
     /// Rewards paid for couriers sent, and earned for couriers carried.
@@ -240,6 +242,10 @@ pub fn build(input: &Input<'_>) -> Result<Model, OutOfRange> {
         .iter()
         .filter(|character| input.pick.holds(character.listed.id))
     {
+        if character.listed.listed_at.is_some() {
+            model.on_contract.get_or_insert(Money::ZERO);
+            model.collateral.get_or_insert(Money::ZERO);
+        }
         let id = i64::try_from(character.listed.id).map_err(|_error| OutOfRange)?;
         for kept in &character.contracts {
             let line = line(input, character, id, kept, &mut model)?;
@@ -304,10 +310,15 @@ fn line(
     let issuer = contract.issuer_id == id;
     let role = role(contract, issuer);
     let due = due(contract);
-    let state = state(kept, issuer, due, input.now);
+    let listed = kept.gone_at.is_none() && character.listed.listed_at.is_some();
+    let state = state(contract, listed, issuer, due, input.now);
     let counted = counted(input, character, id, kept)?;
-    model.on_contract = plus(model.on_contract, counted.0)?;
-    model.collateral = plus(model.collateral, counted.1)?;
+    if let Some(sum) = &mut model.on_contract {
+        *sum = plus(*sum, counted.0)?;
+    }
+    if let Some(sum) = &mut model.collateral {
+        *sum = plus(*sum, counted.1)?;
+    }
     let items = items(input, contract)?;
     let (name, note, icon) = heading(contract, &items);
     let isk = if state.has_isk() {
@@ -398,9 +409,7 @@ fn due(contract: &Contract) -> Option<i64> {
     contract.accepted?.checked_add(days.checked_mul(DAY)?)
 }
 
-fn state(kept: &KeptContract, issuer: bool, due: Option<i64>, now: i64) -> State {
-    let contract = &kept.contract;
-    let listed = kept.gone_at.is_none();
+fn state(contract: &Contract, listed: bool, issuer: bool, due: Option<i64>, now: i64) -> State {
     match contract.status {
         ContractStatus::Outstanding | ContractStatus::InProgress if !listed => State::Unlisted,
         ContractStatus::Outstanding if now >= contract.expires => State::Expired,
@@ -440,7 +449,7 @@ fn counted(
     id: i64,
     kept: &KeptContract,
 ) -> Result<(Money, Money), OutOfRange> {
-    if kept.gone_at.is_some() {
+    if kept.gone_at.is_some() || character.listed.listed_at.is_none() {
         return Ok((Money::ZERO, Money::ZERO));
     }
     let counted = contracts::count(
@@ -646,6 +655,7 @@ mod tests {
             expires: NOW + 12 * DAY + 4 * 3_600,
             accepted: None,
             completed: None,
+            last_open: None,
             items: ContractItems::NotGiven,
             bids: Vec::new(),
             bids_final: false,
@@ -688,6 +698,7 @@ mod tests {
                     assets: Some(NOW),
                     wallet: Some(NOW),
                 },
+                listed_at: Some(NOW),
             },
             contracts,
         }
@@ -885,7 +896,21 @@ mod tests {
             Period::Month,
         );
         assert_eq!(model.lines[0].state, State::Unlisted);
-        assert_eq!(model.on_contract, Money::ZERO);
+        assert_eq!(model.on_contract, Some(Money::ZERO));
+    }
+
+    #[test]
+    fn a_character_that_may_not_read_contracts_has_no_sums() {
+        let mut kessa = of(
+            KESSA,
+            "Kessa Dorn",
+            vec![kept(sale(1, ContractStatus::Outstanding))],
+        );
+        kessa.listed.listed_at = None;
+        let model = built(&[kessa], &Pick::All, Period::Month);
+        assert_eq!((model.on_contract, model.collateral), (None, None));
+        assert_eq!(model.lines[0].state, State::Unlisted);
+        assert_eq!(model.lines[0].counted, Money::ZERO);
     }
 
     #[test]
@@ -915,7 +940,7 @@ mod tests {
         assert_eq!(states, [State::Open, State::Expired, State::Finished]);
         assert_eq!(month.counts, [3, 1, 0, 0, 2]);
         assert_eq!(month.sold, isk_of("240,000,000.00"));
-        assert_eq!(month.on_contract, isk_of("480,000,000.00"));
+        assert_eq!(month.on_contract, Some(isk_of("480,000,000.00")));
         let all = built(&characters, &Pick::All, Period::All);
         assert_eq!(all.sold, isk_of("480,000,000.00"));
     }
@@ -952,15 +977,15 @@ mod tests {
         assert_eq!(both.couriers, isk_of("5,000,000.00"));
         assert_eq!(both.hauling, isk_of("5,000,000.00"));
         assert_eq!(both.sold, Money::ZERO);
-        assert_eq!(both.on_contract, isk_of("5,000,000.00"));
-        assert_eq!(both.collateral, isk_of("210,000,000.00"));
+        assert_eq!(both.on_contract, Some(isk_of("5,000,000.00")));
+        assert_eq!(both.collateral, Some(isk_of("210,000,000.00")));
         let tamo = built(
             &characters,
             &Pick::Only([TAMO].into_iter().collect()),
             Period::Month,
         );
         assert_eq!((tamo.lines.len(), tamo.couriers), (2, Money::ZERO));
-        assert_eq!(tamo.collateral, Money::ZERO);
+        assert_eq!(tamo.collateral, Some(Money::ZERO));
     }
 
     #[test]

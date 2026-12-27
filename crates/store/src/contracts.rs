@@ -160,6 +160,7 @@ fn keep_details(now: &mut Contract, before: &Contract) {
     }
     now.bids.sort_by_key(|bid| bid.bid_id);
     now.bids_final |= before.bids_final;
+    now.last_open = now.last_open.max(before.last_open);
 }
 
 fn check(at: i64, contracts: &[Contract]) -> Result<()> {
@@ -221,9 +222,9 @@ fn write(tx: &Transaction<'_>, character: i64, at: i64, contract: &Contract) -> 
         "INSERT INTO contracts (character_id, contract_id, kind, status, availability, issuer_id, \
          issuer_corporation_id, assignee_id, acceptor_id, for_corporation, title, price, reward, \
          collateral, buyout, volume, days_to_complete, start_location_id, end_location_id, issued, \
-         expires, accepted, completed, items_state, bids_final, first_seen, gone_at) \
+         expires, accepted, completed, items_state, bids_final, first_seen, gone_at, last_open) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, \
-         ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, NULL) \
+         ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, NULL, ?27) \
          ON CONFLICT (character_id, contract_id) DO UPDATE SET kind = excluded.kind, \
          status = excluded.status, availability = excluded.availability, \
          issuer_id = excluded.issuer_id, \
@@ -237,7 +238,7 @@ fn write(tx: &Transaction<'_>, character: i64, at: i64, contract: &Contract) -> 
          end_location_id = excluded.end_location_id, issued = excluded.issued, \
          expires = excluded.expires, accepted = excluded.accepted, \
          completed = excluded.completed, items_state = excluded.items_state, \
-         bids_final = excluded.bids_final, gone_at = NULL",
+         bids_final = excluded.bids_final, gone_at = NULL, last_open = excluded.last_open",
     )?
     .execute(params![
         character,
@@ -266,6 +267,7 @@ fn write(tx: &Transaction<'_>, character: i64, at: i64, contract: &Contract) -> 
         items_state,
         contract.bids_final,
         at,
+        contract.last_open,
     ])?;
     let mut items = tx.prepare_cached(
         "INSERT OR IGNORE INTO contract_items (character_id, contract_id, record_id, type_id, \
@@ -331,7 +333,7 @@ fn kept(tx: &Transaction<'_>, character: i64) -> Result<Vec<KeptContract>> {
         "SELECT contract_id, kind, status, availability, issuer_id, issuer_corporation_id, \
          assignee_id, acceptor_id, for_corporation, title, price, reward, collateral, buyout, \
          volume, days_to_complete, start_location_id, end_location_id, issued, expires, accepted, \
-         completed, items_state, bids_final, first_seen, gone_at \
+         completed, items_state, bids_final, first_seen, gone_at, last_open \
          FROM contracts WHERE character_id = ?1 ORDER BY contract_id",
     )?;
     let mut rows = stmt.query(params![character])?;
@@ -367,6 +369,7 @@ fn kept(tx: &Transaction<'_>, character: i64) -> Result<Vec<KeptContract>> {
             expires: row.get(19)?,
             accepted: row.get(20)?,
             completed: row.get(21)?,
+            last_open: row.get(26)?,
             items: match state {
                 UNREAD => ContractItems::Unread,
                 NOT_GIVEN => ContractItems::NotGiven,
@@ -487,6 +490,7 @@ mod tests {
             expires: 90_000,
             accepted: None,
             completed: None,
+            last_open: Some(900),
             items: ContractItems::Read(vec![ContractItem {
                 record_id: 5_001,
                 type_id: 17_715,

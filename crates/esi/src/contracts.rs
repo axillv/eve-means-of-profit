@@ -24,6 +24,9 @@ const MAX_PAGES: u32 = 100;
 /// The most item and bid requests of one refresh. EVE allows 300 answers in 15 minutes for each
 /// character; what is left over is asked for by the next refresh.
 const MAX_DETAILS: usize = 200;
+/// The most unusable answers of one refresh. Fewer are passed over, so one contract EVE cannot
+/// open does not hold up the others; more mean EVE itself is in trouble.
+const MAX_FAILURES: usize = 10;
 
 /// Reads the character's contracts. Items and bids already in `held` are kept, not asked for
 /// again. When EVE stops answering part way, the contracts still come back, and the next refresh
@@ -42,11 +45,16 @@ pub fn read_contracts(
         .iter()
         .map(|contract| (contract.contract_id, contract))
         .collect();
+    let listed_at = page_one.headers.last_modified.unwrap_or(now);
     for contract in &mut contracts {
+        if contract.status.is_live() {
+            contract.last_open = Some(listed_at);
+        }
         if let Some(known) = known.get(&contract.contract_id) {
             contract.items = known.items.clone();
             contract.bids = known.bids.clone();
             contract.bids_final = known.bids_final;
+            contract.last_open = contract.last_open.or(known.last_open);
         }
         if !has_goods(contract.kind) {
             contract.items = ContractItems::NotGiven;
@@ -124,6 +132,7 @@ fn read_details(
         )
     });
     let mut asked = 0;
+    let mut failures = 0;
     for contract in order {
         let ended = contract.status != ContractStatus::Outstanding;
         if contract.items == ContractItems::Unread {
@@ -137,8 +146,9 @@ fn read_details(
                 // An open contract is asked for again: a refusal can pass, and lost items cannot
                 // be read later.
                 Detail::Refused if ended => contract.items = ContractItems::NotGiven,
-                Detail::Refused | Detail::Skip => {}
-                Detail::Stop => return,
+                Detail::Refused => {}
+                Detail::Skip if failures < MAX_FAILURES => failures += 1,
+                Detail::Skip | Detail::Stop => return,
             }
         }
         if contract.kind == ContractKind::Auction && !contract.bids_final {
@@ -153,8 +163,8 @@ fn read_details(
                     contract.bids_final = ended;
                 }
                 Detail::Refused => contract.bids_final = ended,
-                Detail::Skip => {}
-                Detail::Stop => return,
+                Detail::Skip if failures < MAX_FAILURES => failures += 1,
+                Detail::Skip | Detail::Stop => return,
             }
         }
     }
@@ -179,9 +189,8 @@ fn detail<T>(
     now: i64,
     parse: fn(&Value, &str) -> Result<T, EsiError>,
 ) -> Detail<T> {
-    let answer = layer.get(now, path, Some(token), group);
-    // The rows are kept with the contract, so the answer need not stay in the shared cache.
-    layer.forget(path);
+    // The rows are kept with the contract, so the answer need not go to the shared cache.
+    let answer = layer.get_once(now, path, Some(token), group);
     let rows = answer.and_then(|answer| {
         array(&answer.body, path)?
             .iter()
@@ -191,7 +200,9 @@ fn detail<T>(
     match rows {
         Ok(rows) => Detail::Rows(rows),
         Err(EsiError::NotFound { .. } | EsiError::Forbidden { .. }) => Detail::Refused,
-        Err(EsiError::BadData { .. }) => Detail::Skip,
+        Err(EsiError::BadData { .. } | EsiError::Server(_) | EsiError::Unexpected { .. }) => {
+            Detail::Skip
+        }
         Err(_) => Detail::Stop,
     }
 }
@@ -220,6 +231,7 @@ fn contract(row: &Value, route: &str) -> Result<Contract, EsiError> {
         expires: time(row, "date_expired", route)?,
         accepted: optional_time(row, "date_accepted", route)?,
         completed: optional_time(row, "date_completed", route)?,
+        last_open: None,
         items: ContractItems::Unread,
         bids: Vec::new(),
         bids_final: false,
@@ -309,6 +321,7 @@ pub(crate) struct SavedContract {
     expires: i64,
     accepted: Option<i64>,
     completed: Option<i64>,
+    last_open: Option<i64>,
     items: SavedItems,
     bids: Vec<SavedBid>,
     bids_final: bool,
@@ -364,6 +377,7 @@ impl From<&Contract> for SavedContract {
             expires: contract.expires,
             accepted: contract.accepted,
             completed: contract.completed,
+            last_open: contract.last_open,
             items: match &contract.items {
                 ContractItems::Unread => SavedItems::Unread,
                 ContractItems::NotGiven => SavedItems::NotGiven,
@@ -422,6 +436,7 @@ impl SavedContract {
             expires: self.expires,
             accepted: self.accepted,
             completed: self.completed,
+            last_open: self.last_open,
             items: match self.items {
                 SavedItems::Unread => ContractItems::Unread,
                 SavedItems::NotGiven => ContractItems::NotGiven,

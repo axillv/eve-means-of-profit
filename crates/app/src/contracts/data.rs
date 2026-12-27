@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use mop_core::contracts::ReadTimes;
+use mop_core::contracts::{self, ContractList, ReadTimes};
 use mop_core::industry::TypeId;
 use mop_store::Store;
 use mop_store::contracts::KeptContract;
@@ -14,6 +14,9 @@ pub struct Listed {
     pub id: u64,
     pub name: String,
     pub times: ReadTimes,
+    /// When EVE made the held contract list; `None` when the login may not read contracts, or they
+    /// were never read.
+    pub listed_at: Option<i64>,
 }
 
 /// One character's kept contracts.
@@ -44,6 +47,19 @@ pub fn read(
             })
         })
         .collect()
+}
+
+/// Brings each kept contract up to the newest copy any own character holds, as net worth does.
+pub fn catch_up(characters: &mut [CharacterContracts], lists: Vec<ContractList<'_>>) {
+    let newest = contracts::newest(lists);
+    for character in characters {
+        let Some(at) = character.listed.listed_at else {
+            continue;
+        };
+        for kept in &mut character.contracts {
+            contracts::catch_up(&mut kept.contract, at, &newest);
+        }
+    }
 }
 
 /// The item types, places and parties the contracts name.

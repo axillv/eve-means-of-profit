@@ -105,6 +105,11 @@ impl ContractStatus {
         Self::ALL.into_iter().find(|status| status.name() == name)
     }
 
+    /// Whether it is still waiting to be accepted or delivered.
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Outstanding | Self::InProgress)
+    }
+
     /// Whether both sides got what the contract promised.
     pub fn is_finished(self) -> bool {
         matches!(
@@ -220,6 +225,8 @@ pub struct Contract {
     pub expires: i64,
     pub accepted: Option<i64>,
     pub completed: Option<i64>,
+    /// When EVE last listed it as open or under way; `None` when the app only saw it ended.
+    pub last_open: Option<i64>,
     pub items: ContractItems,
     pub bids: Vec<Bid>,
     /// The bids were read after the auction ended, so they need no other read.
@@ -227,10 +234,14 @@ pub struct Contract {
 }
 
 impl Contract {
+    fn highest_bid(&self) -> Option<&Bid> {
+        self.bids.iter().max_by_key(|bid| bid.amount)
+    }
+
     /// What the goods are offered for: the highest bid of an auction, or its starting bid while
     /// there is none; the price of any other contract. `None` when it is 0 or not given.
     pub fn asking(&self) -> Option<Money> {
-        let highest = self.bids.iter().map(|bid| bid.amount).max();
+        let highest = self.highest_bid().map(|bid| bid.amount);
         let asked = match self.kind {
             ContractKind::Auction => highest.or(self.price),
             ContractKind::ItemExchange
@@ -263,6 +274,9 @@ pub struct Counted {
     pub received: BTreeMap<TypeId, u64>,
     /// Goods handed over that the asset list still shows.
     pub given: BTreeMap<TypeId, u64>,
+    /// ISK that has moved since the wallet was read: above zero when it is still to show there,
+    /// below zero when the wallet still holds what was paid.
+    pub wallet: Money,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,62 +297,212 @@ pub fn count(
     character: i64,
     times: ReadTimes,
 ) -> Result<Counted, ContractsTooLarge> {
-    // A list that was never read holds nothing, so nothing can be counted twice beside it.
-    let left_assets = |at: i64| times.assets.is_none_or(|read| read >= at);
-    let left_wallet = |at: i64| times.wallet.is_none_or(|read| read >= at);
     let mut counted = Counted::default();
     for contract in contracts {
         let issuer = contract.issuer_id == character && !contract.for_corporation;
         let acceptor = contract.acceptor_id == character;
-        let goods_gone = left_assets(contract.issued);
-        match contract.status {
-            ContractStatus::Outstanding if issuer => {
-                if goods_gone {
-                    count_offered(&mut counted, contract)?;
-                }
-                if left_wallet(contract.issued) {
-                    add(&mut counted.isk, contract.reward)?;
-                }
-            }
-            ContractStatus::InProgress if contract.kind == ContractKind::Courier => {
-                if issuer && goods_gone {
-                    add(&mut counted.collateral, contract.collateral)?;
-                }
-                if acceptor && left_wallet(contract.accepted.unwrap_or(contract.issued)) {
-                    add(&mut counted.collateral, contract.collateral)?;
-                }
-            }
-            status if status.is_finished() => {
-                let Some(completed) = contract.completed else {
-                    continue;
-                };
-                // The asset list is from before the end of the contract.
-                let behind = !left_assets(completed);
-                if contract.kind == ContractKind::Courier && issuer && goods_gone && behind {
-                    add(&mut counted.collateral, contract.collateral)?;
-                }
-                if contract.kind.trades_goods() {
-                    if issuer {
-                        settle(&mut counted, contract, false, behind, !goods_gone)?;
-                    }
-                    if acceptor {
-                        settle(&mut counted, contract, true, behind, behind)?;
-                    }
-                }
-            }
-            ContractStatus::Outstanding
-            | ContractStatus::InProgress
-            | ContractStatus::FinishedIssuer
-            | ContractStatus::FinishedContractor
-            | ContractStatus::Finished
-            | ContractStatus::Cancelled
-            | ContractStatus::Rejected
-            | ContractStatus::Failed
-            | ContractStatus::Deleted
-            | ContractStatus::Reversed => {}
+        if issuer {
+            count_issuer(&mut counted, contract, times)?;
+        }
+        if acceptor {
+            count_acceptor(&mut counted, contract, times)?;
         }
     }
     Ok(counted)
+}
+
+/// Whether a list read at `read` already shows what happened at `at`. One that was never read holds
+/// nothing, so there is nothing to correct in it.
+fn shows(read: Option<i64>, at: i64) -> bool {
+    read.is_none_or(|read| read >= at)
+}
+
+/// Whether a list read at `read` shows the end of the contract. Without an end time from EVE, a
+/// list from when the contract was still listed as open does not.
+fn shows_end(read: Option<i64>, contract: &Contract) -> bool {
+    match (contract.completed, contract.last_open) {
+        (Some(completed), _) => shows(read, completed),
+        (None, Some(open)) => read.is_none_or(|read| read > open),
+        (None, None) => true,
+    }
+}
+
+fn count_issuer(
+    counted: &mut Counted,
+    contract: &Contract,
+    times: ReadTimes,
+) -> Result<(), ContractsTooLarge> {
+    let goods_gone = shows(times.assets, contract.issued);
+    let reward_gone = shows(times.wallet, contract.issued);
+    let assets_end = shows_end(times.assets, contract);
+    let wallet_end = shows_end(times.wallet, contract);
+    let courier = contract.kind == ContractKind::Courier;
+    match contract.status {
+        ContractStatus::Outstanding => {
+            if goods_gone {
+                count_offered(counted, contract)?;
+            }
+            if reward_gone {
+                add(&mut counted.isk, contract.reward)?;
+            }
+        }
+        ContractStatus::InProgress => {
+            if courier && goods_gone {
+                add(&mut counted.collateral, contract.collateral)?;
+            }
+            if !reward_gone {
+                take(&mut counted.wallet, contract.reward)?;
+            }
+        }
+        ContractStatus::Finished
+        | ContractStatus::FinishedIssuer
+        | ContractStatus::FinishedContractor => {
+            if courier && goods_gone && !assets_end {
+                add(&mut counted.collateral, contract.collateral)?;
+            }
+            if contract.kind.trades_goods() {
+                settle(counted, contract, false, !assets_end, !goods_gone)?;
+                if !wallet_end {
+                    add(&mut counted.wallet, contract.asking())?;
+                }
+            }
+            if !reward_gone {
+                take(&mut counted.wallet, contract.reward)?;
+            }
+        }
+        // The hauler's collateral takes the place of the goods, and the reward comes back.
+        ContractStatus::Failed => {
+            if !wallet_end {
+                add(&mut counted.wallet, contract.collateral)?;
+                if reward_gone {
+                    add(&mut counted.wallet, contract.reward)?;
+                }
+            }
+        }
+        // The goods and the reward come back.
+        ContractStatus::Cancelled
+        | ContractStatus::Rejected
+        | ContractStatus::Deleted
+        | ContractStatus::Reversed => {
+            if goods_gone && !assets_end {
+                if courier {
+                    add(&mut counted.collateral, contract.collateral)?;
+                }
+                if contract.kind.trades_goods() {
+                    for item in contract.items.list().iter().filter(|item| item.included) {
+                        add_units(&mut counted.received, item)?;
+                    }
+                }
+            }
+            if reward_gone && !wallet_end {
+                add(&mut counted.wallet, contract.reward)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn count_acceptor(
+    counted: &mut Counted,
+    contract: &Contract,
+    times: ReadTimes,
+) -> Result<(), ContractsTooLarge> {
+    let courier = contract.kind == ContractKind::Courier;
+    let locked = shows(times.wallet, contract.accepted.unwrap_or(contract.issued));
+    let wallet_end = shows_end(times.wallet, contract);
+    match contract.status {
+        ContractStatus::InProgress => {
+            if courier && locked {
+                add(&mut counted.collateral, contract.collateral)?;
+            }
+        }
+        ContractStatus::Finished
+        | ContractStatus::FinishedIssuer
+        | ContractStatus::FinishedContractor => {
+            if courier && locked && !wallet_end {
+                add(&mut counted.wallet, contract.collateral)?;
+            }
+            if contract.kind.trades_goods() {
+                let behind = !shows_end(times.assets, contract);
+                settle(counted, contract, true, behind, behind)?;
+                // EVE takes a bid from the wallet when it is made, not when the auction ends.
+                let paid = match contract.highest_bid() {
+                    Some(bid) if contract.kind == ContractKind::Auction => {
+                        shows(times.wallet, bid.at)
+                    }
+                    Some(_) | None => wallet_end,
+                };
+                if !paid {
+                    take(&mut counted.wallet, contract.asking())?;
+                }
+            }
+            if !wallet_end {
+                add(&mut counted.wallet, contract.reward)?;
+            }
+        }
+        // A failed courier costs the hauler the collateral.
+        ContractStatus::Failed => {
+            if courier && !locked {
+                take(&mut counted.wallet, contract.collateral)?;
+            }
+        }
+        ContractStatus::Outstanding
+        | ContractStatus::Cancelled
+        | ContractStatus::Rejected
+        | ContractStatus::Deleted
+        | ContractStatus::Reversed => {}
+    }
+    Ok(())
+}
+
+/// One character's contract list and when EVE made it.
+#[derive(Debug, Clone, Copy)]
+pub struct ContractList<'a> {
+    pub at: i64,
+    pub contracts: &'a [Contract],
+}
+
+/// The newest copy of each contract over every own character. Two of them can share a contract, and
+/// their lists are read at different times.
+pub fn newest<'a>(
+    lists: impl IntoIterator<Item = ContractList<'a>>,
+) -> BTreeMap<i64, (i64, &'a Contract)> {
+    let mut newest: BTreeMap<i64, (i64, &Contract)> = BTreeMap::new();
+    for list in lists {
+        for contract in list.contracts {
+            let held = newest
+                .entry(contract.contract_id)
+                .or_insert((list.at, contract));
+            if list.at > held.0 {
+                *held = (list.at, contract);
+            }
+        }
+    }
+    newest
+}
+
+/// Brings a contract listed at `at` up to a newer copy of it: its state, who accepted it and when.
+/// Returns whether that changed anything.
+pub fn catch_up(
+    contract: &mut Contract,
+    at: i64,
+    newest: &BTreeMap<i64, (i64, &Contract)>,
+) -> bool {
+    let Some((newer_at, newer)) = newest.get(&contract.contract_id) else {
+        return false;
+    };
+    if *newer_at <= at || newer.status == contract.status {
+        return false;
+    }
+    contract.status = newer.status;
+    contract.acceptor_id = newer.acceptor_id;
+    contract.accepted = newer.accepted;
+    contract.completed = newer.completed;
+    contract.last_open = contract.last_open.max(newer.last_open);
+    if newer.bids.len() > contract.bids.len() {
+        contract.bids.clone_from(&newer.bids);
+    }
+    true
 }
 
 /// The goods the issuer has put up on an open contract.
@@ -383,6 +547,13 @@ fn settle(
 fn add(sum: &mut Money, amount: Option<Money>) -> Result<(), ContractsTooLarge> {
     if let Some(amount) = amount {
         *sum = sum.checked_add(amount).ok_or(ContractsTooLarge)?;
+    }
+    Ok(())
+}
+
+fn take(sum: &mut Money, amount: Option<Money>) -> Result<(), ContractsTooLarge> {
+    if let Some(amount) = amount {
+        *sum = sum.checked_sub(amount).ok_or(ContractsTooLarge)?;
     }
     Ok(())
 }
@@ -451,6 +622,7 @@ mod tests {
             expires: 100_000,
             accepted: None,
             completed: None,
+            last_open: None,
             items: ContractItems::Unread,
             bids: Vec::new(),
             bids_final: false,
@@ -719,6 +891,151 @@ mod tests {
                 "{status:?}"
             );
         }
+    }
+
+    #[test]
+    fn goods_on_a_cancelled_contract_come_back_at_once() {
+        for status in [
+            ContractStatus::Cancelled,
+            ContractStatus::Rejected,
+            ContractStatus::Deleted,
+        ] {
+            let ended = Contract {
+                last_open: Some(COMPLETED),
+                reward: Some(isk("5.00")),
+                ..sale(status)
+            };
+            let sums = counted(ended.clone(), at(COMPLETED, COMPLETED));
+            assert_eq!(sums.received, BTreeMap::from([(GILA, 1)]), "{status:?}");
+            assert_eq!(sums.wallet, isk("5.00"), "{status:?}");
+            assert_eq!(sums.isk, Money::ZERO, "{status:?}");
+            assert_eq!(
+                counted(ended.clone(), at(COMPLETED + 1, COMPLETED + 1)),
+                Counted::default(),
+                "{status:?}: newer lists show it"
+            );
+            assert_eq!(
+                counted(ended, at(ISSUED - 1, ISSUED - 1)),
+                Counted::default(),
+                "{status:?}: the lists never missed it"
+            );
+        }
+        let courier = Contract {
+            last_open: Some(COMPLETED),
+            ..courier(ContractStatus::Cancelled)
+        };
+        let sums = counted(courier, at(COMPLETED, COMPLETED));
+        assert_eq!(sums.collateral, isk("210,000,000.00"));
+        assert_eq!(sums.wallet, isk("5,000,000.00"));
+    }
+
+    #[test]
+    fn cancelling_and_listing_again_keeps_the_goods_counted_once() {
+        let cancelled = Contract {
+            last_open: Some(COMPLETED),
+            ..sale(ContractStatus::Cancelled)
+        };
+        let again = Contract {
+            contract_id: 2,
+            issued: COMPLETED + 100,
+            ..sale(ContractStatus::Outstanding)
+        };
+        let sums = count(&[cancelled, again], ME, at(COMPLETED, 10_000)).expect("counts");
+        assert_eq!(sums.received, BTreeMap::from([(GILA, 1)]));
+        assert_eq!(sums.isk, Money::ZERO);
+    }
+
+    #[test]
+    fn a_wallet_older_than_a_trade_is_corrected_on_both_sides() {
+        let old = at(10_000, COMPLETED - 1);
+        assert_eq!(counted(sold(), old).wallet, isk("240,000,000.00"));
+        let bought = Contract {
+            issuer_id: OTHER,
+            acceptor_id: ME,
+            ..sold()
+        };
+        assert_eq!(counted(bought, old).wallet, isk("-240,000,000.00"));
+        assert_eq!(counted(sold(), FRESH).wallet, Money::ZERO);
+    }
+
+    #[test]
+    fn a_winning_bid_left_the_wallet_when_it_was_made() {
+        let won = Contract {
+            kind: ContractKind::Auction,
+            issuer_id: OTHER,
+            acceptor_id: ME,
+            bids: vec![Bid {
+                bid_id: 1,
+                bidder_id: ME,
+                amount: isk("171,000,000.00"),
+                at: ACCEPTED,
+            }],
+            ..sold()
+        };
+        assert_eq!(
+            counted(won.clone(), at(10_000, ACCEPTED)).wallet,
+            Money::ZERO
+        );
+        assert_eq!(
+            counted(won, at(10_000, ACCEPTED - 1)).wallet,
+            isk("-171,000,000.00")
+        );
+    }
+
+    #[test]
+    fn a_wallet_older_than_a_delivery_gets_the_collateral_and_reward() {
+        let ended = |status| Contract {
+            issuer_id: OTHER,
+            acceptor_id: ME,
+            accepted: Some(ACCEPTED),
+            completed: Some(COMPLETED),
+            ..courier(status)
+        };
+        let delivered = ended(ContractStatus::Finished);
+        assert_eq!(
+            counted(delivered.clone(), at(10_000, COMPLETED - 1)).wallet,
+            isk("215,000,000.00")
+        );
+        assert_eq!(
+            counted(delivered, at(10_000, ACCEPTED - 1)).wallet,
+            isk("5,000,000.00"),
+            "the wallet still holds the collateral"
+        );
+        assert_eq!(
+            counted(ended(ContractStatus::Failed), at(10_000, ACCEPTED - 1)).wallet,
+            isk("-210,000,000.00")
+        );
+        let lost = Contract {
+            issuer_id: ME,
+            acceptor_id: OTHER,
+            ..ended(ContractStatus::Failed)
+        };
+        assert_eq!(
+            counted(lost, at(10_000, COMPLETED - 1)).wallet,
+            isk("215,000,000.00")
+        );
+    }
+
+    #[test]
+    fn a_senders_older_copy_follows_the_newer_one() {
+        let mut sent = Contract {
+            last_open: Some(ACCEPTED),
+            ..sale(ContractStatus::Outstanding)
+        };
+        let accepted = sold();
+        let lists = || {
+            [ContractList {
+                at: 5_000,
+                contracts: std::slice::from_ref(&accepted),
+            }]
+        };
+        assert!(!catch_up(&mut sent, 5_000, &newest(lists())), "not older");
+        assert!(catch_up(&mut sent, 4_000, &newest(lists())));
+        assert_eq!(
+            (sent.status, sent.acceptor_id, sent.completed),
+            (ContractStatus::Finished, OTHER, Some(COMPLETED))
+        );
+        assert_eq!(counted(sent, FRESH), Counted::default());
     }
 
     #[test]

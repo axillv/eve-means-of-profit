@@ -83,6 +83,13 @@ struct Names {
 
 type PartyNames = BTreeMap<i64, String>;
 
+/// The rows of the table, and what each stands for: a line of the model, or one of its items.
+#[derive(Debug, Default)]
+struct TableRows {
+    rows: Vec<Row>,
+    shown: BTreeMap<u64, (usize, Option<usize>)>,
+}
+
 /// Everything the Contracts page holds between frames.
 #[derive(Default)]
 pub struct ContractsPage {
@@ -107,6 +114,8 @@ pub struct ContractsPage {
     parties_asked: Option<u64>,
     model_key: Option<ModelKey>,
     model: Option<Model>,
+    /// The rows of the model and the open contracts, built with them and not while drawing.
+    table: TableRows,
     /// Where the item values come from, such as `Forge sell 5%`, and when they were published.
     price_label: &'static str,
     published_at: Option<i64>,
@@ -168,6 +177,8 @@ fn read_key(cx: &Shared) -> ReadKey {
                 id: character.id,
                 name: character.name.clone(),
                 times: record::read_times(cx.session.character_data(character.id)),
+                listed_at: record::contract_list(cx.session.character_data(character.id))
+                    .map(|list| list.at),
             };
             (listed, cx.session.revision(character.id))
         })
@@ -212,7 +223,8 @@ fn take_read(cx: &mut Shared, page: &mut ContractsPage) {
     };
     page.read_rx = None;
     match result {
-        Ok(held) => {
+        Ok(mut held) => {
+            data::catch_up(&mut held, record::contract_lists(&cx.session));
             page.failed = false;
             look_up_names(cx, page, &held);
             page.held = Some(held);
@@ -375,6 +387,15 @@ fn refresh_model(cx: &mut Shared, page: &mut ContractsPage, now: i64) {
             None
         }
     };
+    rebuild_rows(page);
+}
+
+fn rebuild_rows(page: &mut ContractsPage) {
+    page.table = page
+        .model
+        .as_ref()
+        .map(|model| table_rows(model, &page.open))
+        .unwrap_or_default();
 }
 
 /// When the contracts of the ticked characters were read: the oldest of them.
@@ -461,11 +482,11 @@ fn draw_setup(ui: &mut Ui, cx: &mut Shared, page: &mut ContractsPage) {
         [one] => (*one).to_owned(),
         some => format!("{} characters", some.len()),
     };
-    let amount = |of: fn(&Model) -> Money| {
-        page.model.as_ref().map_or_else(
-            || fmt::MISSING.to_owned(),
-            |model| fmt::short(of(model), sep),
-        )
+    let amount = |of: fn(&Model) -> Option<Money>| {
+        page.model
+            .as_ref()
+            .and_then(of)
+            .map_or_else(|| fmt::MISSING.to_owned(), |sum| fmt::short(sum, sep))
     };
     let (on_contract, collateral) = (
         amount(|model| model.on_contract),
@@ -596,6 +617,9 @@ fn draw_table_card(ui: &mut Ui, cx: &Shared, page: &mut ContractsPage) -> bool {
     {
         page.open.insert(key);
     }
+    if toggled.is_some() {
+        rebuild_rows(page);
+    }
     update
 }
 
@@ -626,10 +650,10 @@ fn money_cell(amount: Option<Money>) -> Cell {
 }
 
 /// The rows of the table, with the items of each open contract under it.
-fn rows<'a>(model: &'a Model, open: &BTreeSet<u64>) -> (Vec<Row>, BTreeMap<u64, Shown<'a>>) {
+fn table_rows(model: &Model, open: &BTreeSet<u64>) -> TableRows {
     let mut rows = Vec::with_capacity(model.lines.len());
     let mut shown = BTreeMap::new();
-    for line in &model.lines {
+    for (at, line) in model.lines.iter().enumerate() {
         rows.push(Row {
             key: line.key,
             depth: 0,
@@ -647,11 +671,11 @@ fn rows<'a>(model: &'a Model, open: &BTreeSet<u64>) -> (Vec<Row>, BTreeMap<u64, 
                 text_cell(&line.character),
             ],
         });
-        shown.insert(line.key, Shown::Contract(line));
+        shown.insert(line.key, (at, None));
         if line.items.len() < 2 || !open.contains(&line.key) {
             continue;
         }
-        for item in &line.items {
+        for (index, item) in line.items.iter().enumerate() {
             let key = item_key(line.key, item);
             let mut cells = vec![
                 text_cell(&item.name),
@@ -665,10 +689,10 @@ fn rows<'a>(model: &'a Model, open: &BTreeSet<u64>) -> (Vec<Row>, BTreeMap<u64, 
                 depth: 1,
                 cells,
             });
-            shown.insert(key, Shown::Item(item));
+            shown.insert(key, (at, Some(index)));
         }
     }
-    (rows, shown)
+    TableRows { rows, shown }
 }
 
 fn columns(panel: f32) -> Vec<Column> {
@@ -713,7 +737,15 @@ fn show_table(
 ) -> Option<u64> {
     let style = cx.style;
     let columns = columns(ui.available_width());
-    let (rows, shown) = rows(model, &page.open);
+    let rows = &page.table.rows;
+    let shown = |key: u64| -> Option<Shown<'_>> {
+        let (at, item) = page.table.shown.get(&key)?;
+        let line = model.lines.get(*at)?;
+        match item {
+            None => Some(Shown::Contract(line)),
+            Some(index) => line.items.get(*index).map(Shown::Item),
+        }
+    };
     let table_height = (ui.available_height() - (height::CARD_FOOTER + 1.0)).max(0.0);
     let (rect, _) =
         ui.allocate_exact_size(vec2(ui.available_width(), table_height), Sense::hover());
@@ -726,7 +758,7 @@ fn show_table(
             page,
         };
         let mut draw = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
-            match shown.get(&key) {
+            match shown(key) {
                 Some(Shown::Contract(line)) => {
                     if look.contract(ui, line, column) {
                         arrow.set(Some(key));
@@ -744,7 +776,7 @@ fn show_table(
             |ui| {
                 Table::new(Id::new("Contracts"), &columns)
                     .own_arrows()
-                    .show_with(ui, &style, cx.density, &rows, None, &mut draw)
+                    .show_with(ui, &style, cx.density, rows, None, &mut draw)
             },
         )
         .inner
@@ -766,7 +798,7 @@ fn show_table(
     arrow
         .get()
         .or(clicked)
-        .filter(|key| matches!(shown.get(key), Some(Shown::Contract(line)) if line.items.len() > 1))
+        .filter(|key| matches!(shown(*key), Some(Shown::Contract(line)) if line.items.len() > 1))
 }
 
 /// What every cell of the table is drawn with.
@@ -808,7 +840,7 @@ impl Look<'_> {
                 };
                 let response = paint_cell(ui, line.state.label(), color, false);
                 if line.state == State::Unlisted {
-                    response.on_hover_text("EVE no longer lists it");
+                    response.on_hover_text("How it ended is not known");
                 }
             }
             "isk" => match line.isk {

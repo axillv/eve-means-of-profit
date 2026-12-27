@@ -760,6 +760,7 @@ mod tests {
             expires: 90_000,
             accepted: None,
             completed: None,
+            last_open: None,
             items: ContractItems::NotGiven,
             bids: Vec::new(),
             bids_final: false,

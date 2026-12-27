@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use mop_core::contracts::{self, Contract, ReadTimes};
+use mop_core::contracts::{self, Contract, ContractList, ReadTimes};
 use mop_core::industry::{Activity, RecipeBook, TypeId};
 use mop_core::money::Money;
 use mop_core::net_worth::{CharacterKey, ContractHoldings, Holdings, Record, Snapshot, points};
@@ -21,6 +21,7 @@ use mop_store::Store;
 use mop_store::price_history::PointPrices;
 
 use crate::Shared;
+use crate::session::Session;
 use crate::status::Notice;
 
 /// The category of blueprints: their stacks are not valued.
@@ -74,9 +75,30 @@ pub fn tick(shared: &mut Shared, seen: &mut BTreeMap<u64, u64>, started: &mut bo
     };
     // The refresh goes through from here on, so the revisions are taken as seen.
     seen.extend(revisions);
+    let others = sharing(&shared.session, &changed);
+    // What the other sides of a changed contract were last recorded with, to record them again
+    // only when the newer copy changes that.
+    let last: BTreeMap<CharacterKey, Snapshot> = if others.is_empty() {
+        BTreeMap::new()
+    } else {
+        match shared.store.records(now, now) {
+            Ok(records) => records
+                .into_iter()
+                .map(|record| (record.character, record.snapshot))
+                .collect(),
+            Err(error) => {
+                shared.notices.push(Notice::error(format!(
+                    "Could not record net worth: {error}"
+                )));
+                BTreeMap::new()
+            }
+        }
+    };
     let mut recorded = Vec::new();
-    for id in changed {
-        let snapshot = match holdings(shared.session.character_data(id), sde, &recipes) {
+    for id in changed.iter().chain(&others).copied() {
+        let list = own_contracts(&shared.session, id);
+        let data = shared.session.character_data(id);
+        let snapshot = match holdings(data, list.as_deref(), sde, &recipes) {
             Ok(Some((holdings, missing_recipe))) => {
                 if missing_recipe {
                     shared.notices.push(Notice::error(concat!(
@@ -94,6 +116,9 @@ pub fn tick(shared: &mut Shared, seen: &mut BTreeMap<u64, u64>, started: &mut bo
                 continue;
             }
         };
+        if others.contains(&id) && last.get(&CharacterKey::Id(id)) == Some(&snapshot) {
+            continue;
+        }
         let record = Record {
             character: CharacterKey::Id(id),
             at: now,
@@ -111,10 +136,63 @@ pub fn tick(shared: &mut Shared, seen: &mut BTreeMap<u64, u64>, started: &mut bo
     }
 }
 
+/// The contract list held for a character and when EVE made it; `None` when it was never read, or
+/// may not be read any more.
+pub(crate) fn contract_list(data: Option<&CharacterData>) -> Option<ContractList<'_>> {
+    let held = data?.contracts.as_ref()?;
+    Some(ContractList {
+        at: held.last_modified.unwrap_or(held.fetched_at),
+        contracts: &held.data,
+    })
+}
+
+/// The held contract lists of every login character.
+pub(crate) fn contract_lists(session: &Session) -> Vec<ContractList<'_>> {
+    session
+        .characters()
+        .iter()
+        .filter_map(|character| contract_list(session.character_data(character.id)))
+        .collect()
+}
+
+/// A character's contracts, each brought up to the newest copy any own character holds.
+fn own_contracts(session: &Session, id: u64) -> Option<Vec<Contract>> {
+    let list = contract_list(session.character_data(id))?;
+    let newest = contracts::newest(contract_lists(session));
+    let mut own = list.contracts.to_vec();
+    for contract in &mut own {
+        contracts::catch_up(contract, list.at, &newest);
+    }
+    Some(own)
+}
+
+/// The characters whose own copy of a contract is older than the one a changed character holds.
+fn sharing(session: &Session, changed: &[u64]) -> Vec<u64> {
+    let newest = contracts::newest(
+        changed
+            .iter()
+            .filter_map(|id| contract_list(session.character_data(*id))),
+    );
+    session
+        .characters()
+        .iter()
+        .map(|character| character.id)
+        .filter(|id| !changed.contains(id))
+        .filter(|id| {
+            contract_list(session.character_data(*id)).is_some_and(|list| {
+                list.contracts
+                    .iter()
+                    .any(|own| contracts::catch_up(&mut own.clone(), list.at, &newest))
+            })
+        })
+        .collect()
+}
+
 /// The holdings of a character, and whether a job had no recipe for its activity. `None` when the
 /// session holds no data at all for the character.
 fn holdings(
     data: Option<&CharacterData>,
+    contracts: Option<&[Contract]>,
     sde: &Sde,
     recipes: &RecipeBook,
 ) -> Result<Option<(Holdings, bool)>, String> {
@@ -133,17 +211,19 @@ fn holdings(
         }
         None => (None, false),
     };
-    let contracts = match data.contracts.as_ref() {
-        Some(fetched) => Some(contract_holdings(
+    let mut wallet = data.wallet.as_ref().map(|fetched| fetched.data);
+    let contracts = match contracts {
+        Some(list) => Some(contract_holdings(
             data,
-            &fetched.data,
+            list,
             sde,
             assets.as_mut(),
+            wallet.as_mut(),
         )?),
         None => None,
     };
     let holdings = Holdings {
-        wallet: data.wallet.as_ref().map(|fetched| fetched.data),
+        wallet,
         assets,
         sell_orders: orders.map(sell_total).transpose()?,
         buy_escrow: orders.map(escrow_total).transpose()?,
@@ -166,16 +246,28 @@ pub(crate) fn read_times(data: Option<&CharacterData>) -> ReadTimes {
 }
 
 /// What the character's contracts add. `assets` is corrected where the asset list is older than a
-/// contract that has ended: goods sold are taken out, goods bought are put in.
+/// contract that has ended: goods sold are taken out, goods bought or given back are put
+/// in. `wallet` is corrected in the same way.
 fn contract_holdings(
     data: &CharacterData,
     list: &[Contract],
     sde: &Sde,
     assets: Option<&mut BTreeMap<TypeId, u64>>,
+    wallet: Option<&mut Money>,
 ) -> Result<ContractHoldings, String> {
     let character = i64::try_from(data.character_id).map_err(|error| error.to_string())?;
     let counted = contracts::count(list, character, read_times(Some(data)))
         .map_err(|error| error.to_string())?;
+    if let Some(wallet) = wallet
+        && counted.wallet != Money::ZERO
+    {
+        let sum = wallet
+            .checked_add(counted.wallet)
+            .ok_or_else(|| TOO_LARGE.to_owned())?;
+        // A payment larger than the old balance was made from ISK that came in after it. What was
+        // left is not known, and is at least nothing.
+        *wallet = sum.max(Money::ZERO);
+    }
     if let Some(assets) = assets {
         for (type_id, units) in without_blueprints(counted.received, sde)? {
             let held = assets.entry(type_id).or_insert(0);

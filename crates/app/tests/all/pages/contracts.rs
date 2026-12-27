@@ -98,6 +98,7 @@ fn blank(id: i64, kind: ContractKind, status: ContractStatus, left: i64) -> Cont
         expires: W_NOW + left,
         accepted: None,
         completed: None,
+        last_open: None,
         items: ContractItems::NotGiven,
         bids: Vec::new(),
         bids_final: false,

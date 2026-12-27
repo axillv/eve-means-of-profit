@@ -598,6 +598,7 @@ CREATE TABLE contracts (
     expires INTEGER NOT NULL,
     accepted INTEGER,
     completed INTEGER,
+    last_open INTEGER,
     items_state INTEGER NOT NULL CHECK (items_state BETWEEN 0 AND 2),
     bids_final INTEGER NOT NULL CHECK (bids_final IN (0, 1)),
     first_seen INTEGER NOT NULL CHECK (first_seen >= 0),

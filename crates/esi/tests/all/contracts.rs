@@ -183,6 +183,7 @@ mod tests {
             expires: 1_793_611_800,
             accepted: None,
             completed: None,
+            last_open: Some(1_792_404_000),
             items: ContractItems::NotGiven,
             bids: Vec::new(),
             bids_final: false,
@@ -250,6 +251,11 @@ mod tests {
         assert_eq!(contract.status, ContractStatus::Finished);
         assert_eq!(contract.acceptor_id, 90_000_002);
         assert_eq!(contract.items.list().len(), 1);
+        assert_eq!(
+            contract.last_open,
+            Some(1_792_404_000),
+            "the time it was last listed as open stays"
+        );
     }
 
     #[test]
@@ -315,6 +321,52 @@ mod tests {
         let second = read(&dir, &fake, &first.data, AFTER).expect("second");
         assert_eq!(fake.asked(), [LIST.to_owned(), items_path(1)]);
         assert_eq!(second.data[0].items.list().len(), 1);
+    }
+
+    #[test]
+    fn a_contract_eve_cannot_open_does_not_hold_up_the_others() {
+        let dir = TempDir::new().expect("dir");
+        let fake = Fake::default();
+        fake.answer(
+            LIST,
+            200,
+            &json!([
+                row(1, "item_exchange", "outstanding"),
+                row(2, "item_exchange", "finished"),
+            ]),
+        );
+        fake.answer(&items_path(1), 500, &json!({}));
+        fake.answer(&items_path(2), 200, &gila());
+        let read = read(&dir, &fake, &[], NOW).expect("contracts");
+        assert_eq!(read.data[0].items, ContractItems::Unread);
+        assert_eq!(read.data[1].items.list().len(), 1);
+    }
+
+    #[test]
+    fn eve_failing_on_everything_ends_the_refresh_early() {
+        let dir = TempDir::new().expect("dir");
+        let fake = Fake::default();
+        let rows: Vec<Value> = (1..=30)
+            .map(|id| row(id, "item_exchange", "finished"))
+            .collect();
+        fake.answer(LIST, 200, &json!(rows));
+        for id in 1..=30 {
+            fake.answer(&items_path(id), 503, &json!({}));
+        }
+        let read = read(&dir, &fake, &[], NOW).expect("the list still comes back");
+        assert_eq!(read.data.len(), 30);
+        assert_eq!(fake.asked().len(), 12, "the list and eleven tries");
+    }
+
+    #[test]
+    fn items_stay_out_of_the_shared_cache_file() {
+        let dir = TempDir::new().expect("dir");
+        let fake = Fake::default();
+        fake.answer(LIST, 200, &json!([row(1, "item_exchange", "finished")]));
+        fake.answer(&items_path(1), 200, &gila());
+        read(&dir, &fake, &[], NOW).expect("contracts");
+        let cache = std::fs::read_to_string(dir.path().join("esi-http.json")).expect("the cache");
+        assert!(cache.contains("/contracts?page=1") && !cache.contains("/items"));
     }
 
     #[test]
