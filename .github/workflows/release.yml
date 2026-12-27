@@ -48,6 +48,7 @@ jobs:
           set -euo pipefail
           cp target/release/eve-means-of-profit.exe eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe
       - name: Start the finished program
+        timeout-minutes: 5
         shell: pwsh
         run: ./.github/start-check.ps1 "eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe" "${{ needs.check.outputs.version }}"
       - uses: actions/upload-artifact@v4
@@ -89,6 +90,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb imagemagick mesa-vulkan-drivers libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 libxrandr2
       - name: Start the finished program
+        timeout-minutes: 5
         shell: bash
         env:
           # The build machine may not be able to mount an AppImage.
@@ -113,6 +115,7 @@ jobs:
       - run: cargo build --release -p eve-means-of-profit --locked
       - run: packaging/macos/bundle.sh target/release/eve-means-of-profit "${{ needs.check.outputs.version }}" dist
       - name: Start the finished program
+        timeout-minutes: 5
         shell: bash
         run: |
           set -euo pipefail

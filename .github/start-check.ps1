@@ -96,7 +96,10 @@ try {
 
   if (-not $screenshotOk) {
     Write-Host "Screenshot failed: $screenshotError"
-    $failed = $true
+    # A release is judged by the program alone: a build machine that takes no pictures must not stop it.
+    if (-not $Version) {
+      $failed = $true
+    }
   }
 } finally {
   if ($null -ne $app) {
