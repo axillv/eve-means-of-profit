@@ -275,7 +275,14 @@ fn until(harness: &mut Harness<'_, App>, what: &str, done: impl Fn(&Harness<'_, 
         }
         thread::sleep(Duration::from_millis(10));
     }
-    panic!("{what} did not happen");
+    let notices: Vec<String> = harness
+        .state_mut()
+        .shared_mut()
+        .notices
+        .iter()
+        .map(|notice| notice.text.clone())
+        .collect();
+    panic!("{what} did not happen; the app says {notices:?}");
 }
 
 fn rail(harness: &mut Harness<'_, App>, label: &str) {

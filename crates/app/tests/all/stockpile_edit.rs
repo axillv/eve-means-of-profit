@@ -1018,6 +1018,8 @@ mod tests {
         click(&mut harness, "Amamake builds");
         click(&mut harness, "Edit");
         assert!(shown(&harness, "Edit stockpile"));
+        // The window is centred with the size of the frame before: let it settle first.
+        crate::ui::wait_for_app(&mut harness);
         snapshot(&mut harness, "stockpile_edit");
     }
 }
