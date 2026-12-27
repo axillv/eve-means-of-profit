@@ -33,8 +33,9 @@ struct Inner {
     before_add: Option<(String, String)>,
 }
 
-/// A keychain as macOS was measured to behave: reading an entry of another build opens a window
-/// every time (the player presses Allow, never Always Allow); nothing else does.
+/// A keychain as macOS was measured to behave: reading an entry of another build asks the player
+/// every time, and nothing else does. A question is counted once here. On a real Mac it is one
+/// window when they press Always Allow, and two when they press Allow.
 #[derive(Clone, Default)]
 struct Mac(Arc<Mutex<Inner>>);
 
