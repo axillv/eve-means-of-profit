@@ -267,7 +267,7 @@ fn to_signed(magnitude: u128, negative: bool) -> Result<i64, ParseNumberError> {
 }
 
 /// `numerator / denominator` rounded half away from zero; `None` for a zero denominator.
-pub(crate) fn div_round(numerator: i128, denominator: i128) -> Option<i128> {
+pub fn div_round(numerator: i128, denominator: i128) -> Option<i128> {
     let quotient = numerator.checked_div(denominator)?;
     let remainder = numerator.checked_rem(denominator)?;
     if remainder.unsigned_abs().checked_mul(2)? < denominator.unsigned_abs() {

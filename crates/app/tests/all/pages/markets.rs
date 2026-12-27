@@ -31,7 +31,9 @@ const JITA_SYSTEM: u32 = 30_000_142;
 const AMARR_SYSTEM: u32 = 30_002_187;
 const FORGE: u32 = 10_000_002;
 const DOMAIN: u32 = 10_000_043;
-const AT_NOW: &str = "Mon, 12 Jan 1970 13:46:40 GMT";
+/// Day 51 of 1970, so the histories below reach back more than the 30 days Markets compares.
+const NOW: i64 = 1_000_000 + 40 * 86_400;
+const AT_NOW: &str = "Sat, 21 Feb 1970 13:46:40 GMT";
 
 /// One item of the fixed Markets data set: the same prices, volumes and stock at both stations.
 struct MarketItem {
@@ -284,11 +286,18 @@ fn json_list(orders: &[String]) -> String {
 }
 
 /// Twelve ordinary days ending at the fixed clock's day, all at one price and volume.
-fn history_json(price: &str, volume: u64) -> String {
+/// The 51 days up to yesterday. The last 7 have this price and volume, the ones before `older`.
+fn history_json(price: &str, volume: u64, older: (&str, u64)) -> String {
     let mut rows = Vec::new();
-    for day in 1..=11 {
+    for day in 0..=50 {
+        let (month, date) = if day < 31 {
+            (1, day + 1)
+        } else {
+            (2, day - 30)
+        };
+        let (price, volume) = if day < 44 { older } else { (price, volume) };
         rows.push(format!(
-            r#"{{"average":{price},"date":"1970-01-{day:02}","highest":{price},"lowest":{price},"order_count":3,"volume":{volume}}}"#
+            r#"{{"average":{price},"date":"1970-{month:02}-{date:02}","highest":{price},"lowest":{price},"order_count":3,"volume":{volume}}}"#
         ));
     }
     format!("[{}]", rows.join(","))
@@ -389,11 +398,21 @@ impl EsiFake {
             );
             histories.insert(
                 (FORGE, item.type_id),
-                history_json(item.jita_sell, item.sold_day),
+                history_json(
+                    item.jita_sell,
+                    item.sold_day,
+                    (item.jita_sell, item.sold_day),
+                ),
             );
+            // Zydrine sold less before this week, and Mexallon cost more.
+            let older = match item.type_id {
+                39 => (item.amarr_bid, 40),
+                36 => ("70.00", item.sold_day),
+                _ => (item.amarr_bid, item.sold_day),
+            };
             histories.insert(
                 (DOMAIN, item.type_id),
-                history_json(item.amarr_bid, item.sold_day),
+                history_json(item.amarr_bid, item.sold_day, older),
             );
         }
         Self {
@@ -525,6 +544,12 @@ fn seeded_env() -> Env {
 
 /// A 1280x720 App harness with Main logged in, the clock fixed at NOW and no network.
 fn markets_harness(env: &Env) -> Harness<'static, App> {
+    // The game data was checked just now, so no check runs against the test's missing network.
+    Store::open(&env.data.join("user.sqlite"), NOW)
+        .expect("the store opens")
+        .store
+        .set_setting("last_sde_check", &NOW.to_string())
+        .expect("the check time saves");
     let config = AppConfig {
         data_dir: env.data.clone(),
         cache_dir: env.cache.clone(),
@@ -615,6 +640,63 @@ fn restock_picture_shows_sold_out_and_capped_rows() {
     assert!(shown(&harness, ITEMS[0].name));
     assert!(shown(&harness, ITEMS[6].name));
     crate::ui::snapshot(&mut harness, "markets-restock");
+}
+
+/// Hovers the first label on screen that reads `text` and returns every tip line shown.
+fn tips(harness: &mut Harness<'_, App>, text: &str) -> Vec<String> {
+    crate::ui::hover(harness, text)
+}
+
+#[test]
+fn the_period_switch_changes_the_sales_and_not_the_tags() {
+    let (env, mut harness) = market_harness();
+    // 70 a day this week against (23 x 40 + 7 x 70) / 30 = 47 a day over 30 days.
+    assert!(
+        shown(&harness, "\u{25b2} 49% 70"),
+        "the arrow says how far this week is from the 30 days"
+    );
+    assert!(shown(&harness, "Dip"));
+    let dip = tips(&mut harness, "Dip");
+    // Mexallon lists at 46.00: 70.00 was the middle of 30 days, 42.00 of the last 7.
+    assert!(
+        dip.iter()
+            .any(|tip| tip.contains("Hub: 34% under 30d median, 10% over 7d median")),
+        "the tag names both medians: {dip:?}"
+    );
+    crate::ui::picture(&mut harness, "markets-dip-hover");
+    harness.remove_cursor();
+    harness.run_steps(2);
+
+    crate::ui::click(&mut harness, "30d");
+    harness.run_steps(3);
+    assert!(
+        shown(&harness, "\u{25b2} 49% 47"),
+        "the number changes and the arrow stays"
+    );
+    assert!(shown(&harness, "Dip"), "the tag does not follow the switch");
+    // 1,410 in 30 days is 47 a day: 7 days are 329, and 300 are listed.
+    assert!(shown(&harness, "29"), "To buy follows the switch");
+    crate::ui::snapshot(&mut harness, "markets-restock-30d");
+
+    let greyed = tips(&mut harness, "90d");
+    assert!(
+        greyed
+            .iter()
+            .any(|tip| tip == "30 days kept. Raise Keep in Market data"),
+        "{greyed:?}"
+    );
+    crate::ui::click(&mut harness, "90d");
+    harness.run_steps(3);
+    assert!(
+        shown(&harness, "\u{25b2} 49% 47"),
+        "the greyed period cannot be picked"
+    );
+    let saved = Store::open(&env.data.join("user.sqlite"), NOW)
+        .expect("the store opens")
+        .store
+        .setting("markets.period")
+        .expect("the setting reads");
+    assert_eq!(saved.as_deref(), Some("30"), "the period is remembered");
 }
 
 /// The messages of the window's bottom line, over a page with its table filled.
@@ -865,7 +947,13 @@ fn a_zoomed_screen_keeps_every_control_on_the_page() {
     let (_env, mut harness) = market_harness();
     harness.set_size(vec2(840.0, 509.0));
     harness.run_steps(4);
-    for label in ["Hub settings", "Update", "Flagged 0", "Copy multibuy"] {
+    for label in [
+        "Hub settings",
+        "Update",
+        "Flagged 1",
+        "90d",
+        "Copy multibuy",
+    ] {
         let rect = harness.get_by_label(label).rect();
         assert!(rect.right() <= 840.0, "{label} {rect:?}");
     }

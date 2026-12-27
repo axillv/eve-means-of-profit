@@ -293,7 +293,7 @@ fn week_need(week: u64, stock_days: u64, listed: u64) -> Result<(u64, u64), rest
         .checked_mul(stock_days)
         .ok_or(restock::RestockError::OutOfRange)?;
     let wanted = total.div_ceil(7);
-    let short = restock::wanted_units(week, stock_days, listed)?;
+    let short = restock::wanted_units(restock::Sold::week(week), stock_days, listed)?;
     Ok((wanted, short))
 }
 
@@ -827,6 +827,7 @@ mod tests {
                 source_sold_a_week: None,
                 sold_a_week: region_week,
                 sell: Vec::new(),
+                ..BookDetail::default()
             },
         );
         let places = inputs::Places {

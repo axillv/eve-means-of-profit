@@ -268,7 +268,20 @@ fn paint_field_outline(ui: &Ui, style: &Style, rect: Rect, outline: Color32) {
 /// Returns the index of the cell clicked this frame, if any.
 pub fn choices(ui: &mut Ui, style: &Style, labels: &[&str], selected: usize) -> Option<usize> {
     let names: Vec<String> = labels.iter().map(|label| (*label).to_owned()).collect();
-    draw_segments(ui, style, &names, selected)
+    draw_segments(ui, style, &names, selected, None)
+}
+
+/// Draws [`choices`] whose last cell is greyed out and says why on hover, when `last_off` has the
+/// words.
+pub fn choices_last_off(
+    ui: &mut Ui,
+    style: &Style,
+    labels: &[&str],
+    selected: usize,
+    last_off: Option<&str>,
+) -> Option<usize> {
+    let names: Vec<String> = labels.iter().map(|label| (*label).to_owned()).collect();
+    draw_segments(ui, style, &names, selected, last_off)
 }
 
 /// Draws a row of filter segments such as "All 14 | Buy now 6", with `selected` filled. Returns
@@ -286,10 +299,16 @@ pub fn segments(
         .iter()
         .map(|(label, count)| format!("{label} {count}"))
         .collect();
-    draw_segments(ui, style, &names, selected)
+    draw_segments(ui, style, &names, selected, None)
 }
 
-fn draw_segments(ui: &mut Ui, style: &Style, names: &[String], selected: usize) -> Option<usize> {
+fn draw_segments(
+    ui: &mut Ui,
+    style: &Style,
+    names: &[String],
+    selected: usize,
+    last_off: Option<&str>,
+) -> Option<usize> {
     if names.is_empty() {
         return None;
     }
@@ -298,6 +317,8 @@ fn draw_segments(ui: &mut Ui, style: &Style, names: &[String], selected: usize) 
         .map(|index| {
             if index == selected {
                 style.text
+            } else if last_off.is_some() && index + 1 == names.len() {
+                style.mute.gamma_multiply(0.5)
             } else {
                 style.mute
             }
@@ -342,11 +363,17 @@ fn draw_segments(ui: &mut Ui, style: &Style, names: &[String], selected: usize) 
             ui.painter()
                 .rect_filled(cell, CornerRadius::ZERO, style.row);
         }
-        let response = ui.interact(cell, row.id.with(index), Sense::click());
+        let off = last_off.filter(|_| index + 1 == names.len());
+        let sense = if off.is_some() {
+            Sense::hover()
+        } else {
+            Sense::click()
+        };
+        let response = ui.interact(cell, row.id.with(index), sense);
         response.widget_info(|| {
             WidgetInfo::selected(
                 WidgetType::Button,
-                ui.is_enabled(),
+                ui.is_enabled() && off.is_none(),
                 index == selected,
                 name.as_str(),
             )
@@ -354,6 +381,9 @@ fn draw_segments(ui: &mut Ui, style: &Style, names: &[String], selected: usize) 
         super::paint_centered(ui, cell, Arc::clone(galley), *color);
         if response.clicked() {
             clicked = Some(index);
+        }
+        if let Some(why) = off {
+            response.on_hover_text(why);
         }
         x += cell.width();
         if index + 1 < names.len() {

@@ -212,6 +212,8 @@ fn setup_card_parts(
 
 /// The width of the Hub settings dialog, in points.
 pub const DIALOG_WIDTH: f32 = 940.0;
+/// The width of a dialog that only asks a question, in points.
+const QUESTION_WIDTH: f32 = 420.0;
 
 /// The label column of a form card's narrow rows, in points.
 pub const NARROW_LABEL: f32 = 130.0;
@@ -540,6 +542,35 @@ pub fn dialog(
     left: impl FnOnce(&mut Ui),
     right: impl FnOnce(&mut Ui),
 ) -> bool {
+    dialog_of(ctx, style, id, title, DIALOG_WIDTH, body, left, right)
+}
+
+/// Draws the small [`dialog`] that asks before something is done, with only `right` in its footer.
+pub fn question(
+    ctx: &Context,
+    style: &Style,
+    id: Id,
+    title: &str,
+    body: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui),
+) -> bool {
+    dialog_of(ctx, style, id, title, QUESTION_WIDTH, body, |_| {}, right)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a dialog's own arguments and the width its two kinds differ in"
+)]
+fn dialog_of(
+    ctx: &Context,
+    style: &Style,
+    id: Id,
+    title: &str,
+    full_width: f32,
+    body: impl FnOnce(&mut Ui),
+    left: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui),
+) -> bool {
     const BORDER: f32 = 1.0;
     let chrome = 2.0 * BORDER + height::CARD_HEADER + 2.0 * space::L + height::CARD_FOOTER;
     let screen = ctx.content_rect();
@@ -563,7 +594,7 @@ pub fn dialog(
         )
         .show(ctx, |ui| {
             // On a small or zoomed window the dialog is as wide as the screen allows.
-            let width = DIALOG_WIDTH.min(screen.width() - 2.0 * space::M);
+            let width = full_width.min(screen.width() - 2.0 * space::M);
             ui.set_width(width - 2.0 * BORDER);
             ui.spacing_mut().item_spacing.y = 0.0;
             let (rect, _) = ui.allocate_exact_size(

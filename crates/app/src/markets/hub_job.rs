@@ -767,7 +767,11 @@ fn fetch_books(
         });
         let selling: Vec<&book::Order> =
             serving.into_iter().filter(|order| !order.is_buy).collect();
-        let detail = books::book_detail(&selling, &days, &source_days, today);
+        // ESI's history reaches back more than a year.
+        let full = today
+            .checked_sub(books::Period::Quarter.days())
+            .zip(today.checked_sub(1));
+        let detail = books::book_detail(&selling, &days, &source_days, today, full);
         details.insert(type_id, detail);
         books.push(book);
         items.push(Fetched {

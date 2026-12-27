@@ -31,7 +31,9 @@ const DAY_10: &str = "1970-01-11";
 const DAY_11: &str = "1970-01-12";
 const KEY_ALL_REGIONS: &str = "market_data.all_regions";
 const KEY_PRICE_LIMIT: &str = "market_data.price_limit_min";
-const KEY_ROWS_PER_DAY: &str = "market_data.rows_per_day";
+const KEY_HELD: &str = "market_data.held";
+const KEY_KEEP_REGIONS: &str = "market_data.keep_regions";
+const KEY_ROWS_A_DAY: &str = "market_data.rows_by_region";
 const KEY_UPDATED_AT: &str = "market_data.updated_at";
 
 /// Adds Domain, Amarr and Amarr VIII to the imported game data, as the Markets tests do, so the
@@ -89,6 +91,29 @@ fn saved(folders: &Folders, key: &str) -> Option<String> {
     folders.store().setting(key).expect("the setting reads")
 }
 
+/// The regions held, or the first or last day they all share, from the held ranges.
+fn held_part(folders: &Folders, key: &str) -> Option<String> {
+    let text = saved(folders, KEY_HELD)?;
+    let parts: Vec<Vec<&str>> = text
+        .split(',')
+        .map(|part| part.split(':').collect())
+        .collect();
+    let first = parts.first()?;
+    assert!(
+        parts.iter().all(|part| part[1..] == first[1..]),
+        "the regions hold the same days: {text}"
+    );
+    Some(match key {
+        KEY_HAVE_FROM => first[1].to_owned(),
+        KEY_HAVE_TO => first[2].to_owned(),
+        _ => parts
+            .iter()
+            .map(|part| part[0])
+            .collect::<Vec<_>>()
+            .join(","),
+    })
+}
+
 /// The text of the field with this caption.
 fn field_text(harness: &Harness<'_, App>, caption: &str) -> Option<String> {
     harness
@@ -107,21 +132,26 @@ fn the_market_data_section_matches_its_picture() {
     with_amarr(&folders);
     seed_sales_history(&folders);
     save(&folders, KEY_UPDATED_AT, &(NOW - 3_600).to_string());
-    save(&folders, KEY_ROWS_PER_DAY, "1555");
+    save(&folders, KEY_KEEP_REGIONS, "10000002=365,10000043=30");
+    save(&folders, KEY_ROWS_A_DAY, "10000002=10126,10000043=4936");
 
     let mut harness = start_at(&folders, vec2(1280.0, 720.0));
     open_section(&mut harness, "Market data");
 
     assert!(
-        shown(&harness, "Keep 1 year"),
-        "the keep dropdown starts at 1 year"
+        shown(&harness, "Keep The Forge 1 year") && shown(&harness, "Keep Domain 30 days"),
+        "each region has its own period"
     );
     assert!(
-        shown(&harness, "17.5 MB"),
+        shown(&harness, "155.2 MB") && shown(&harness, "6.2 MB"),
+        "each region shows the room it takes"
+    );
+    assert!(
+        shown(&harness, "19.8 MB"),
         "the stored size shows in the Disk space card"
     );
     assert!(
-        shown(&harness, "21 MB"),
+        shown(&harness, "161.4 MB"),
         "the planned size shows in the Disk space card"
     );
     assert!(
@@ -162,13 +192,22 @@ fn keep_and_all_regions_survive_a_fresh_context() {
     let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
     open_section(&mut harness, "Market data");
 
-    crate::ui::pick(&mut harness, "Keep", "90 days");
+    crate::ui::pick(&mut harness, "Keep Domain", "90 days");
+    assert_eq!(
+        saved(&folders, KEY_KEEP_REGIONS).as_deref(),
+        Some("10000002=30,10000043=90"),
+        "a new install starts at 30 days and only the picked region changes"
+    );
     all_regions_checkbox(&harness).click();
     harness.run_steps(3);
 
-    assert_eq!(saved(&folders, KEY_KEEP_DAYS).as_deref(), Some("90"));
+    assert_eq!(
+        saved(&folders, KEY_KEEP_DAYS).as_deref(),
+        Some("90"),
+        "every region takes the longest period"
+    );
     assert_eq!(saved(&folders, KEY_ALL_REGIONS).as_deref(), Some("1"));
-    assert!(shown(&harness, "All regions"), "the chip says all regions");
+    assert!(shown(&harness, "Keep 90 days"), "one period for them all");
     assert!(
         !shown(&harness, "+ Region"),
         "no region button shows with all regions"
@@ -186,7 +225,460 @@ fn keep_and_all_regions_survive_a_fresh_context() {
         Some(Toggled::True),
         "the tick reads back on"
     );
-    assert!(shown(&fresh, "All regions"), "the chip says all regions");
+    all_regions_checkbox(&fresh).click();
+    fresh.run_steps(3);
+    assert!(
+        shown(&fresh, "Keep The Forge 30 days") && shown(&fresh, "Keep Domain 90 days"),
+        "each region has its own period back"
+    );
+}
+
+/// Day 400, for tests that store many days: a stored day is never before 1970.
+const LATE: i64 = 400 * 86_400;
+
+/// The app on day 400 with the sales history download left off.
+fn start_late(folders: &Folders) -> Harness<'static, App> {
+    let mut harness = import_harness(folders, &Arc::new(AtomicI64::new(LATE)));
+    click(&mut harness, Page::Setup.label());
+    open_section(&mut harness, "Market data");
+    harness
+}
+
+/// 90 held days of The Forge and Domain, the newest yesterday, with one row a day each.
+fn hold_ninety_days(folders: &Folders) {
+    let today = LATE / 86_400;
+    let mut store = folders.store();
+    let rows: Vec<_> = (today - 90..today)
+        .map(|day| (34, history_day(day)))
+        .collect();
+    for region in [10_000_002, 10_000_043] {
+        store.add_day_history(region, &rows).expect("the days save");
+    }
+    drop(store);
+    let held = format!("{}:{}", today - 90, today - 1);
+    save(
+        folders,
+        KEY_HELD,
+        &format!("10000002:{held},10000043:{held}"),
+    );
+    save(folders, KEY_KEEP_REGIONS, "10000002=90,10000043=90");
+    save(folders, KEY_ROWS_A_DAY, "10000002=10126,10000043=4936");
+}
+
+#[test]
+fn a_shorter_period_asks_before_it_deletes() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    hold_ninety_days(&folders);
+    let mut harness = start_late(&folders);
+
+    crate::ui::pick(&mut harness, "Keep Domain", "30 days");
+    assert!(shown(&harness, "Delete 60 days of sales history?"));
+    assert!(shown(&harness, "18.6 MB to 6.2 MB"));
+    assert_eq!(
+        saved(&folders, KEY_KEEP_REGIONS).as_deref(),
+        Some("10000002=90,10000043=90"),
+        "nothing changes before the answer"
+    );
+    harness.state_mut().shared_mut().notices.clear();
+    harness.remove_cursor();
+    harness.run();
+    crate::ui::picture(&mut harness, "settings-market-data-delete");
+
+    click(&mut harness, "Cancel");
+    assert!(!shown(&harness, "Delete 60 days of sales history?"));
+    assert!(shown(&harness, "Keep Domain 90 days"));
+    assert_eq!(
+        saved(&folders, KEY_KEEP_REGIONS).as_deref(),
+        Some("10000002=90,10000043=90")
+    );
+    assert_eq!(
+        folders
+            .store()
+            .day_history(34, 10_000_043)
+            .expect("days")
+            .len(),
+        90
+    );
+
+    crate::ui::pick(&mut harness, "Keep Domain", "30 days");
+    click(&mut harness, "Delete");
+    assert_eq!(
+        saved(&folders, KEY_KEEP_REGIONS).as_deref(),
+        Some("10000002=90,10000043=30")
+    );
+    assert!(shown(&harness, "Keep Domain 30 days"));
+
+    crate::ui::pick(&mut harness, "Keep Domain", "1 year");
+    assert!(
+        !shown(&harness, "Cancel"),
+        "a longer period deletes nothing and asks nothing"
+    );
+    assert_eq!(
+        saved(&folders, KEY_KEEP_REGIONS).as_deref(),
+        Some("10000002=90,10000043=365")
+    );
+}
+
+/// Stores `days` days up to yesterday of one item in a region, on day 400.
+fn store_days(folders: &Folders, region: u32, days: i64) {
+    let today = LATE / 86_400;
+    let rows: Vec<_> = (today - days..today)
+        .map(|day| (34, history_day(day)))
+        .collect();
+    folders
+        .store()
+        .add_day_history(region, &rows)
+        .expect("the days save");
+}
+
+fn stored_days(folders: &Folders, region: u32) -> usize {
+    folders.store().day_history(34, region).expect("days").len()
+}
+
+/// Starts the download on day 400 with every day missing at EVE Ref, and lets it plan and prune.
+fn let_it_prune(harness: &mut Harness<'_, App>, clock: &Arc<AtomicI64>) {
+    harness
+        .state_mut()
+        .import_sales_history_at_start(Arc::new(Everef::new()));
+    settle_steps(harness, clock, 8);
+}
+
+#[test]
+fn all_regions_on_keeps_the_days_of_a_region_not_in_use() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    // All regions was on at a year once; both regions in use were shortened since.
+    store_days(&folders, 10_000_032, 365);
+    save(&folders, KEY_KEEP_DAYS, "365");
+    save(&folders, KEY_KEEP_REGIONS, "10000002=30,10000043=30");
+    let clock = Arc::new(AtomicI64::new(LATE));
+    let mut harness = import_harness(&folders, &clock);
+    click(&mut harness, Page::Setup.label());
+    open_section(&mut harness, "Market data");
+
+    all_regions_checkbox(&harness).click();
+    harness.run_steps(3);
+    assert!(shown(&harness, "Keep 1 year"), "30 days would drop 335");
+    let_it_prune(&mut harness, &clock);
+    assert_eq!(stored_days(&folders, 10_000_032), 365);
+}
+
+#[test]
+fn a_region_added_after_all_regions_keeps_its_days() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    with_sinq(&folders);
+    store_days(&folders, 10_000_032, 365);
+    save(&folders, KEY_KEEP_DAYS, "365");
+    save(&folders, KEY_KEEP_REGIONS, "10000002=30,10000043=30");
+    save(&folders, KEY_ALL_REGIONS, "1");
+    save(&folders, KEY_HELD, "0:35:399");
+    let clock = Arc::new(AtomicI64::new(LATE));
+    let mut harness = import_harness(&folders, &clock);
+    click(&mut harness, Page::Setup.label());
+    open_section(&mut harness, "Market data");
+
+    all_regions_checkbox(&harness).click();
+    harness.run_steps(3);
+    assert_eq!(
+        saved(&folders, KEY_KEEP_REGIONS).as_deref(),
+        Some("10000002=30,10000032=365,10000043=30")
+    );
+    click(&mut harness, "+ Region");
+    type_into(&mut harness, "Search Region", "sinq");
+    click_nth(&mut harness, "Sinq Laison", 0);
+    assert!(shown(&harness, "Keep Sinq Laison 1 year"));
+    let_it_prune(&mut harness, &clock);
+    assert_eq!(stored_days(&folders, 10_000_032), 365);
+}
+
+#[test]
+fn the_question_counts_the_stored_days_when_the_held_text_is_unreadable() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    hold_ninety_days(&folders);
+    save(&folders, KEY_HELD, "nonsense");
+    let mut harness = start_late(&folders);
+    crate::ui::pick(&mut harness, "Keep Domain", "30 days");
+    assert!(shown(&harness, "Delete 60 days of sales history?"));
+}
+
+#[test]
+fn a_count_that_fails_changes_nothing() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    hold_ninety_days(&folders);
+    let mut harness = start_late(&folders);
+    Connection::open(folders.data.join("user.sqlite"))
+        .expect("the store opens")
+        .execute_batch("ALTER TABLE market_history RENAME TO market_history_gone")
+        .expect("the table is hidden");
+
+    crate::ui::pick(&mut harness, "Keep Domain", "30 days");
+    assert_eq!(
+        saved(&folders, KEY_KEEP_REGIONS).as_deref(),
+        Some("10000002=90,10000043=90")
+    );
+    let notices = harness.state_mut().shared_mut().notices.clone();
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.text.contains("Could not count the saved days")),
+        "{notices:?}"
+    );
+}
+
+#[test]
+fn days_that_arrive_behind_the_question_are_asked_about_again() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    hold_ninety_days(&folders);
+    let mut harness = start_late(&folders);
+    crate::ui::pick(&mut harness, "Keep Domain", "30 days");
+    assert!(shown(&harness, "Delete 60 days of sales history?"));
+
+    store_days(&folders, 10_000_043, 100);
+    click(&mut harness, "Delete");
+    assert!(shown(&harness, "Delete 70 days of sales history?"));
+    assert_eq!(
+        saved(&folders, KEY_KEEP_REGIONS).as_deref(),
+        Some("10000002=90,10000043=90"),
+        "the first answer was for another number"
+    );
+    click(&mut harness, "Delete");
+    assert_eq!(
+        saved(&folders, KEY_KEEP_REGIONS).as_deref(),
+        Some("10000002=90,10000043=30")
+    );
+}
+
+#[test]
+fn the_download_waits_while_the_question_is_open() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    hold_ninety_days(&folders);
+    save(&folders, KEY_KEEP_REGIONS, "10000002=365,10000043=90");
+    let clock = Arc::new(AtomicI64::new(LATE));
+    let mut harness = import_harness(&folders, &clock);
+    let fake = Everef::new();
+    let requests = fake.clone();
+    harness
+        .state_mut()
+        .import_sales_history_at_start(Arc::new(fake));
+    click(&mut harness, Page::Setup.label());
+    open_section(&mut harness, "Market data");
+    settle_steps(&mut harness, &clock, 5);
+    assert!(history_import::running(&harness.ctx));
+
+    crate::ui::pick(&mut harness, "Keep Domain", "30 days");
+    settle_steps(&mut harness, &clock, 3);
+    let asked = requests.calls().len();
+    for _ in 0..10 {
+        clock.fetch_add(1, Ordering::SeqCst);
+        harness.run_steps(1);
+    }
+    assert_eq!(
+        requests.calls().len(),
+        asked,
+        "no request behind the question"
+    );
+    click(&mut harness, "Cancel");
+    settle_steps(&mut harness, &clock, 5);
+    assert!(requests.calls().len() > asked, "the run goes on");
+    assert_eq!(stored_days(&folders, 10_000_043), 90);
+}
+
+#[test]
+fn a_saved_period_that_cannot_be_read_drops_no_day() {
+    for (key, value) in [(KEY_KEEP_REGIONS, "10000002=x"), (KEY_KEEP_DAYS, "abc")] {
+        let folders = Folders::new();
+        with_amarr(&folders);
+        store_days(&folders, 10_000_002, 300);
+        save(&folders, KEY_KEEP_DAYS, "30");
+        save(&folders, KEY_KEEP_REGIONS, "10000002=365,10000043=30");
+        save(
+            &folders,
+            KEY_ALL_REGIONS,
+            if key == KEY_KEEP_DAYS { "1" } else { "0" },
+        );
+        save(&folders, key, value);
+        let clock = Arc::new(AtomicI64::new(LATE));
+        let mut harness = import_harness(&folders, &clock);
+        let_it_prune(&mut harness, &clock);
+        assert_eq!(stored_days(&folders, 10_000_002), 300, "{key}, page closed");
+        click(&mut harness, Page::Setup.label());
+        open_section(&mut harness, "Market data");
+        settle_steps(&mut harness, &clock, 8);
+        assert_eq!(stored_days(&folders, 10_000_002), 300, "{key}, page open");
+    }
+}
+
+#[test]
+fn an_all_regions_switch_that_cannot_be_read_drops_no_day() {
+    for open in [false, true] {
+        let folders = Folders::new();
+        with_amarr(&folders);
+        store_days(&folders, 10_000_002, 300);
+        save(&folders, KEY_KEEP_DAYS, "365");
+        save(&folders, KEY_KEEP_REGIONS, "10000002=30,10000043=30");
+        save(&folders, KEY_ALL_REGIONS, "yes");
+        let clock = Arc::new(AtomicI64::new(LATE));
+        let mut harness = import_harness(&folders, &clock);
+        if open {
+            click(&mut harness, Page::Setup.label());
+            open_section(&mut harness, "Market data");
+            assert!(shown(&harness, "Keep The Forge 1 year"));
+        }
+        let_it_prune(&mut harness, &clock);
+        assert_eq!(stored_days(&folders, 10_000_002), 300, "page open: {open}");
+    }
+}
+
+#[test]
+fn days_of_a_deleted_hubs_region_keep_the_default_period() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    store_days(&folders, 10_000_032, 30);
+    save(&folders, KEY_KEEP_DAYS, "7");
+    save(&folders, KEY_KEEP_REGIONS, "10000002=7,10000043=7");
+    let clock = Arc::new(AtomicI64::new(LATE));
+    let mut harness = import_harness(&folders, &clock);
+    let_it_prune(&mut harness, &clock);
+    assert_eq!(stored_days(&folders, 10_000_032), 30);
+}
+
+#[test]
+fn an_older_database_with_days_and_no_saved_choice_keeps_a_year() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    store_days(&folders, 10_000_002, 200);
+    let clock = Arc::new(AtomicI64::new(LATE));
+    let mut harness = import_harness(&folders, &clock);
+    let_it_prune(&mut harness, &clock);
+    assert_eq!(stored_days(&folders, 10_000_002), 200);
+    assert_eq!(saved(&folders, KEY_KEEP_DAYS).as_deref(), Some("365"));
+}
+
+#[test]
+fn a_longer_period_never_asks() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    // A rare item's days from a hub update reach back further than the 90 days picked.
+    store_days(&folders, 10_000_043, 120);
+    save(&folders, KEY_KEEP_DAYS, "30");
+    save(&folders, KEY_KEEP_REGIONS, "10000002=30,10000043=30");
+    let mut harness = start_late(&folders);
+    crate::ui::pick(&mut harness, "Keep Domain", "90 days");
+    assert!(!shown(&harness, "Cancel"));
+    assert_eq!(
+        saved(&folders, KEY_KEEP_REGIONS).as_deref(),
+        Some("10000002=30,10000043=90")
+    );
+}
+
+#[test]
+fn a_typed_period_saves_in_its_unit_and_refuses_what_is_out_of_range() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    save(&folders, KEY_ROWS_A_DAY, "10000002=10126,10000043=4936");
+    let mut harness = start_at(&folders, vec2(1280.0, 720.0));
+    open_section(&mut harness, "Market data");
+
+    crate::ui::pick(&mut harness, "Keep Domain", "Other");
+    replace_into(&mut harness, "Keep Domain number", "6");
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    assert_eq!(
+        saved(&folders, KEY_KEEP_REGIONS).as_deref(),
+        Some("10000002=30,10000043=180"),
+        "30 days show as 1 month, so the 6 is months"
+    );
+    harness.remove_cursor();
+    harness.run();
+    crate::ui::picture(&mut harness, "settings-market-data-typed");
+
+    for bad in ["0", "25", "x"] {
+        replace_into(&mut harness, "Keep Domain number", bad);
+        harness.key_press(Key::Enter);
+        harness.run_steps(3);
+        assert!(shown(&harness, "7 days to 2 years"), "{bad}");
+    }
+    assert_eq!(
+        saved(&folders, KEY_KEEP_REGIONS).as_deref(),
+        Some("10000002=30,10000043=180")
+    );
+    drop(harness);
+
+    let mut fresh = start_at(&folders, vec2(1280.0, 720.0));
+    open_section(&mut fresh, "Market data");
+    assert!(shown(&fresh, "Keep Domain Other"));
+    assert_eq!(
+        field_text(&fresh, "Keep Domain number").as_deref(),
+        Some("6")
+    );
+}
+
+#[test]
+fn an_earlier_install_keeps_the_period_it_had() {
+    for (key, value, words) in [
+        // A period picked before, and a year downloaded without ever picking one.
+        (KEY_KEEP_DAYS, "730", "2 years"),
+        (KEY_HAVE_FROM, "-354", "1 year"),
+    ] {
+        let folders = Folders::new();
+        with_amarr(&folders);
+        save(&folders, key, value);
+        let mut harness = start_at(&folders, vec2(1280.0, 720.0));
+        open_section(&mut harness, "Market data");
+        for region in ["The Forge", "Domain"] {
+            assert!(
+                shown(&harness, &format!("Keep {region} {words}")),
+                "{key}: {region} keeps {words}"
+            );
+        }
+    }
+}
+
+#[test]
+fn removing_a_region_with_days_asks_and_deletes_them() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    with_sinq(&folders);
+    let today = LATE / 86_400;
+    let rows: Vec<_> = (today - 30..today)
+        .map(|day| (34, history_day(day)))
+        .collect();
+    folders
+        .store()
+        .add_day_history(10_000_032, &rows)
+        .expect("the days save");
+    save(
+        &folders,
+        KEY_HELD,
+        &format!("10000032:{}:{}", today - 30, today - 1),
+    );
+    save(&folders, KEY_KEEP_REGIONS, "10000032=30");
+    save(&folders, KEY_EXTRA_REGIONS, "10000032");
+    let mut harness = start_late(&folders);
+
+    click(&mut harness, "Remove Sinq Laison");
+    assert!(shown(&harness, "Delete 30 days of sales history?"));
+    assert_eq!(
+        saved(&folders, KEY_EXTRA_REGIONS).as_deref(),
+        Some("10000032")
+    );
+    click(&mut harness, "Delete");
+
+    assert_eq!(saved(&folders, KEY_EXTRA_REGIONS), None);
+    assert_eq!(saved(&folders, KEY_HELD).as_deref(), Some(""));
+    assert!(
+        folders
+            .store()
+            .day_history(34, 10_000_032)
+            .expect("days")
+            .is_empty()
+    );
 }
 
 #[test]
@@ -206,13 +698,10 @@ fn an_extra_region_shows_with_a_remove_mark_and_saves() {
         Some("10000032"),
         "the added region is saved as its id"
     );
-    assert!(
-        shown(&harness, "Sinq Laison"),
-        "the added region's name shows in its chip"
-    );
+    assert!(shown(&harness, "Sinq Laison"), "the added region has a row");
     assert!(
         shown(&harness, "Remove Sinq Laison"),
-        "the chip has a remove mark"
+        "the row has a remove button"
     );
     drop(harness);
 
@@ -230,7 +719,7 @@ fn an_extra_region_shows_with_a_remove_mark_and_saves() {
     );
     assert!(
         !shown(&fresh, "Remove Sinq Laison"),
-        "the removed region chip is gone"
+        "the removed region's row is gone"
     );
 }
 
@@ -255,29 +744,24 @@ fn a_bad_saved_extra_region_skips_what_does_not_parse_and_merges_hub_regions() {
 }
 
 #[test]
-fn the_regions_row_grows_when_its_chips_wrap_in_a_narrow_card() {
+fn a_regions_row_stays_inside_a_narrow_card() {
     let folders = Folders::new();
     with_amarr(&folders);
     with_sinq(&folders);
     save(&folders, KEY_EXTRA_REGIONS, "10000032");
-    let mut harness = start_at(&folders, vec2(640.0, 900.0));
+    save(&folders, KEY_KEEP_REGIONS, "10000032=180,10000043=180");
+    let mut harness = start_at(&folders, vec2(840.0, 720.0));
     open_section(&mut harness, "Market data");
 
-    let first = harness.get_by_label("Jita 4-4").rect();
-    let last = harness.get_by_label("Remove Sinq Laison").rect();
+    let edge = harness.get_by_label("+ Region").rect().right();
+    let remove = harness.get_by_label("Remove Sinq Laison").rect();
+    let unit = harness.get_by_label("Keep Sinq Laison unit months").rect();
     assert!(
-        last.top() - first.top() > 10.0,
-        "the chips wrap onto more than one line: {first:?} against {last:?}"
+        unit.right() <= remove.left() && remove.right() <= edge,
+        "nothing overlaps or leaves the card: {unit:?}, {remove:?}, {edge}"
     );
-    let keep = harness.get_by_label("Keep").rect();
-    assert!(
-        last.bottom() < keep.top(),
-        "the wrapped row grows above the next row: {last:?} against {keep:?}"
-    );
-    assert!(
-        harness.get_by_label("Regions").rect().bottom() < keep.top(),
-        "the Regions label stays in its grown row"
-    );
+    let forge = harness.get_by_label("Keep The Forge 30 days").rect();
+    assert!(forge.bottom() < remove.top(), "each region has its own row");
 }
 
 #[test]
@@ -607,13 +1091,16 @@ fn the_first_run_saves_the_days_newest_first_for_the_route_regions() {
         "the rest is one descending run: {:?}",
         &calls[3..6]
     );
-    assert_eq!(saved(&folders, KEY_HAVE_FROM).as_deref(), Some("-79"));
-    assert_eq!(saved(&folders, KEY_HAVE_TO).as_deref(), Some("10"));
+    assert_eq!(held_part(&folders, KEY_HAVE_FROM).as_deref(), Some("-79"));
+    assert_eq!(held_part(&folders, KEY_HAVE_TO).as_deref(), Some("10"));
     assert_eq!(
-        saved(&folders, KEY_HAVE_REGIONS).as_deref(),
+        held_part(&folders, KEY_HAVE_REGIONS).as_deref(),
         Some("10000002,10000043")
     );
-    assert_eq!(saved(&folders, KEY_ROWS_PER_DAY).as_deref(), Some("2"));
+    assert_eq!(
+        saved(&folders, KEY_ROWS_A_DAY).as_deref(),
+        Some("10000002=1,10000043=1")
+    );
     assert!(saved(&folders, KEY_UPDATED_AT).is_some());
 
     let store = folders.store();
@@ -654,7 +1141,7 @@ fn extra_regions_are_downloaded_and_bad_ids_are_skipped() {
     });
 
     assert_eq!(
-        saved(&folders, KEY_HAVE_REGIONS).as_deref(),
+        held_part(&folders, KEY_HAVE_REGIONS).as_deref(),
         Some("10000002,10000032,10000043"),
         "the added region is fetched like the hubs' regions"
     );
@@ -706,12 +1193,12 @@ fn a_second_start_asks_for_nothing_and_a_later_start_only_for_the_new_day() {
     let calls = requests.calls();
     assert_eq!(calls.len(), first + 1, "only the new day is asked for");
     assert_eq!(calls.last().map(String::as_str), Some(DAY_11));
-    assert_eq!(saved(&folders, KEY_HAVE_FROM).as_deref(), Some("-78"));
-    assert_eq!(saved(&folders, KEY_HAVE_TO).as_deref(), Some("11"));
+    assert_eq!(held_part(&folders, KEY_HAVE_FROM).as_deref(), Some("-78"));
+    assert_eq!(held_part(&folders, KEY_HAVE_TO).as_deref(), Some("11"));
 }
 
 #[test]
-fn a_changed_destination_region_drops_the_held_range_and_fetches_again() {
+fn a_changed_destination_region_fetches_only_the_new_region() {
     let folders = Folders::new();
     with_amarr(&folders);
     save(&folders, KEY_KEEP_DAYS, "90");
@@ -728,7 +1215,7 @@ fn a_changed_destination_region_drops_the_held_range_and_fetches_again() {
         requests.calls().len() >= 90 && !history_import::running(&h.ctx)
     });
     assert_eq!(
-        saved(&folders, KEY_HAVE_REGIONS).as_deref(),
+        held_part(&folders, KEY_HAVE_REGIONS).as_deref(),
         Some("10000002,10000043")
     );
 
@@ -743,18 +1230,21 @@ fn a_changed_destination_region_drops_the_held_range_and_fetches_again() {
     }
 
     settle_until(&mut harness, &clock, "the changed route", |h| {
-        requests.calls().len() >= 180 && !history_import::running(&h.ctx)
+        requests.calls().len() >= 120 && !history_import::running(&h.ctx)
     });
 
     let calls = requests.calls();
-    assert_eq!(calls.len(), 180, "the whole window is fetched again");
+    assert_eq!(calls.len(), 120, "a new region starts at 30 days");
     assert_eq!(&calls[90..93], &[DAY_10, DAY_9, DAY_8], "newest first");
     assert_eq!(
-        saved(&folders, KEY_HAVE_REGIONS).as_deref(),
-        Some("10000002,10000032")
+        saved(&folders, KEY_HELD).as_deref(),
+        Some("10000002:-79:10,10000032:-19:10"),
+        "the region still in use keeps its 90 days and the old one is not held"
     );
-    assert_eq!(saved(&folders, KEY_HAVE_FROM).as_deref(), Some("-79"));
-    assert_eq!(saved(&folders, KEY_HAVE_TO).as_deref(), Some("10"));
+    assert_eq!(
+        saved(&folders, KEY_KEEP_REGIONS).as_deref(),
+        Some("10000002=90,10000043=90")
+    );
 }
 
 #[test]
@@ -781,12 +1271,12 @@ fn a_missing_yesterday_is_skipped_quietly_and_asked_again() {
     assert_eq!(calls.len(), 90, "the run goes on past the missing day");
     assert_eq!(&calls[..3], &[DAY_10, DAY_9, DAY_8], "newest first");
     assert_eq!(
-        saved(&folders, KEY_HAVE_FROM).as_deref(),
+        held_part(&folders, KEY_HAVE_FROM).as_deref(),
         Some("-79"),
         "the older days are saved"
     );
     assert_eq!(
-        saved(&folders, KEY_HAVE_TO).as_deref(),
+        held_part(&folders, KEY_HAVE_TO).as_deref(),
         Some("9"),
         "the held range ends on the day before yesterday"
     );
@@ -813,7 +1303,7 @@ fn a_missing_yesterday_is_skipped_quietly_and_asked_again() {
     assert_eq!(calls.last().map(String::as_str), Some(DAY_10));
     assert_eq!(history_import::failure(&harness.ctx), None);
     assert_eq!(
-        saved(&folders, KEY_HAVE_TO).as_deref(),
+        held_part(&folders, KEY_HAVE_TO).as_deref(),
         Some("9"),
         "the held range still ends on the day before yesterday"
     );
@@ -848,7 +1338,7 @@ fn a_missing_day_before_yesterday_drops_the_newer_days_with_it() {
         "the newer day is dropped with the missing one"
     );
     assert_eq!(
-        saved(&folders, KEY_HAVE_TO).as_deref(),
+        held_part(&folders, KEY_HAVE_TO).as_deref(),
         Some("8"),
         "the held range does not move"
     );
@@ -880,7 +1370,7 @@ fn a_missing_day_before_yesterday_drops_the_newer_days_with_it() {
         "both days are asked again an hour later"
     );
     assert_eq!(
-        saved(&folders, KEY_HAVE_TO).as_deref(),
+        held_part(&folders, KEY_HAVE_TO).as_deref(),
         Some("10"),
         "the range moves only once both days are saved"
     );
@@ -983,8 +1473,8 @@ fn a_shorter_keep_prunes_old_days_and_moves_the_held_range() {
     settle_steps(&mut harness, &clock, 20);
 
     assert!(requests.calls().is_empty(), "nothing is downloaded");
-    assert_eq!(saved(&folders, KEY_HAVE_FROM).as_deref(), Some("310"));
-    assert_eq!(saved(&folders, KEY_HAVE_TO).as_deref(), Some("399"));
+    assert_eq!(held_part(&folders, KEY_HAVE_FROM).as_deref(), Some("310"));
+    assert_eq!(held_part(&folders, KEY_HAVE_TO).as_deref(), Some("399"));
     let kept = folders
         .store()
         .day_history(34, 10_000_002)
@@ -1005,5 +1495,5 @@ fn without_the_start_call_no_request_is_made() {
 
     assert!(requests.calls().is_empty());
     assert!(!history_import::running(&harness.ctx));
-    assert_eq!(saved(&folders, KEY_HAVE_FROM), None);
+    assert_eq!(saved(&folders, KEY_HELD), None);
 }

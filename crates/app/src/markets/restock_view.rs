@@ -10,7 +10,8 @@ use mop_core::industry::TypeId;
 use mop_core::market_flags::{self, Limits, Quote};
 use mop_core::money::Money;
 use mop_core::restock::{
-    CapReason, DaysLeft, RestockItem, RestockRow, RestockSettings, SalesRate, restock,
+    CapReason, DaysLeft, RestockItem, RestockRow, RestockSettings, SalesRate, Sold, chosen_sold,
+    restock,
 };
 use mop_store::FeeSettings;
 use mop_store::hubs::{BuyStyle, Hub, RateMode};
@@ -301,14 +302,6 @@ fn days_category(days: DaysLeft) -> u8 {
     }
 }
 
-fn chosen_week(item: &RestockItem, rate: SalesRate) -> Option<u64> {
-    match rate {
-        SalesRate::Region => item.region_sold_a_week,
-        SalesRate::Yours => item.your_sold_a_week,
-    }
-    .filter(|units| *units > 0)
-}
-
 fn days_tenths(days: DaysLeft) -> Option<u64> {
     match days {
         DaysLeft::Days(tenths) => Some(tenths),
@@ -316,21 +309,17 @@ fn days_tenths(days: DaysLeft) -> Option<u64> {
     }
 }
 
-/// Exact days left compare: listed units over the chosen week's units, without rounding.
+/// Exact days left compare: listed units over the chosen units, without rounding.
 fn compare_days(left: &Line, right: &Line, rate: SalesRate) -> Ordering {
-    let left_week = chosen_week(&left.item, rate);
-    let right_week = chosen_week(&right.item, rate);
-    match (left_week, right_week) {
-        (Some(left_week), Some(right_week)) => {
-            // A u64 times a u64 always fits in u128, so this cannot overflow.
-            match (
-                u128::from(left.row.listed).checked_mul(u128::from(right_week)),
-                u128::from(right.row.listed).checked_mul(u128::from(left_week)),
-            ) {
-                (Some(a), Some(b)) => a.cmp(&b),
-                _ => days_tenths(left.row.days_left).cmp(&days_tenths(right.row.days_left)),
-            }
-        }
+    match (
+        chosen_sold(&left.item, rate),
+        chosen_sold(&right.item, rate),
+    ) {
+        (Some(left_sold), Some(right_sold)) => left_sold
+            .compare_lasting(left.row.listed, right_sold, right.row.listed)
+            .unwrap_or_else(|| {
+                days_tenths(left.row.days_left).cmp(&days_tenths(right.row.days_left))
+            }),
         _ => days_tenths(left.row.days_left).cmp(&days_tenths(right.row.days_left)),
     }
 }
@@ -521,9 +510,9 @@ fn restock_sale(
             )
         }
     };
-    let sold_week = match hub.rate_mode {
-        RateMode::Region => item.region_sold_a_week,
-        RateMode::Yours => item.your_sold_a_week,
+    let sold = match hub.rate_mode {
+        RateMode::Region => item.region_sold,
+        RateMode::Yours => item.your_sold_a_week.map(Sold::week),
     };
     let comparison = sell_ways::compare(&sell_ways::CompareInput {
         book,
@@ -536,7 +525,7 @@ fn restock_sale(
         freight: inputs.freight,
         units_to_buy: row.to_buy,
         listed: row.listed,
-        sold_week,
+        sold,
         source_label: hover::source_label(source_name, buy_order),
         ways,
     });
@@ -646,18 +635,6 @@ fn cost_cell(row: &RestockRow, sep: Separators) -> Cell {
     }
 }
 
-/// Half up to tenths of a day for ``week_units / 7``.
-fn per_day_tenths(week_units: u64) -> Option<i128> {
-    let product = i128::from(week_units).checked_mul(10)?;
-    let quotient = product.checked_div(7)?;
-    let remainder = product.checked_rem(7)?;
-    if remainder.checked_mul(2)? >= 7 {
-        quotient.checked_add(1)
-    } else {
-        Some(quotient)
-    }
-}
-
 /// A whole number grouped with the player's separators.
 fn grouped_with(value: u64, sep: Separators) -> String {
     let digits = value.to_string();
@@ -673,8 +650,8 @@ fn grouped_with(value: u64, sep: Separators) -> String {
 }
 
 /// Units sold a day: one decimal under 10, else whole and grouped, as `kit::fmt::per_day`.
-fn per_day_text(week_units: u64, sep: Separators) -> String {
-    let Some(tenths) = per_day_tenths(week_units) else {
+fn per_day_text(sold: Sold, sep: Separators) -> String {
+    let Some(tenths) = sold.tenths_a_day() else {
         return "0".to_owned();
     };
     if tenths < 100 {
@@ -749,10 +726,12 @@ fn days_cell(days: DaysLeft, sep: Separators) -> Cell {
     }
 }
 
-fn sold_cell(week_units: Option<u64>, sep: Separators) -> Cell {
-    week_units.map_or_else(missing_cell, |week_units| Cell {
-        plain: plain_number(&per_day_text(week_units, Separators::CommaDot)),
-        ..Cell::int(i128::from(week_units), per_day_text(week_units, sep))
+/// Units sold a day, led by how far the last 7 days are from the 30-day average when it is much.
+fn sold_cell(sold: Option<Sold>, change: Option<i64>, sep: Separators) -> Cell {
+    sold.map_or_else(missing_cell, |sold| Cell {
+        lead: change.map(books::change_text),
+        plain: plain_number(&per_day_text(sold, Separators::CommaDot)),
+        ..Cell::int(i128::from(sold.units), per_day_text(sold, sep))
     })
 }
 
@@ -788,7 +767,13 @@ fn restock_cells(
         Cell::text(line.name.clone()),
         Cell::int(i128::from(row.listed), grouped(row.listed)),
         price,
-        sold_cell(line.item.region_sold_a_week, sep),
+        sold_cell(
+            line.item.region_sold,
+            data.details
+                .get(&row.type_id)
+                .and_then(|detail| detail.change),
+            sep,
+        ),
         days_cell(row.days_left, sep),
         buy,
         cost_cell(row, sep),
@@ -963,7 +948,7 @@ fn columns(buy_orders: bool) -> Vec<Column> {
             column("item", "Item", ColumnKind::Text, 200.0),
             column("listed", "Listed", ColumnKind::Number, 74.0),
             column("price", "Price", ColumnKind::Money, 126.0),
-            column("sold", "Sold/day", ColumnKind::Number, 84.0),
+            column("sold", "Sold/day", ColumnKind::Number, 118.0),
             column("days", "Days left", ColumnKind::Number, 92.0),
             column("buy", "To buy", ColumnKind::Number, 118.0),
             column("cost", "Cost", ColumnKind::Money, 84.0),
@@ -1005,15 +990,12 @@ fn hover_row(
         .as_ref()
         .and_then(|comparison| comparison.list.profit_unit);
     let rate = match hub.rate_mode {
-        RateMode::Region => line.item.region_sold_a_week,
-        RateMode::Yours => line.item.your_sold_a_week,
+        RateMode::Region => line.item.region_sold,
+        RateMode::Yours => line.item.your_sold_a_week.map(Sold::week),
     }
-    .filter(|units| *units > 0);
+    .filter(|sold| sold.units > 0);
     let sep = numbers::style(ui.ctx()).separators;
-    let sold = rate.map_or_else(
-        || fmt::MISSING.to_owned(),
-        |week_units| per_day_text(week_units, sep),
-    );
+    let sold = rate.map_or_else(|| fmt::MISSING.to_owned(), |sold| per_day_text(sold, sep));
     let stock = format!("{} days", hub.stock_days);
     let listed = grouped(line.row.listed);
     let restock_lines = [
@@ -1059,12 +1041,23 @@ fn price_cell(ui: &mut Ui, style: &Style, data: &PageData, line: &Line) -> bool 
         .font(crate::theme::text::BODY.font())
         .color(style.text);
     let response = ui.add(Label::new(label).selectable(false));
-    if let Some(receipt) = &line.profit {
+    let medians = price_lines(data, line.row.type_id);
+    if line.profit.is_some() || medians.is_some() {
         response.on_hover_ui(|ui| {
-            hover::show_profit(ui, style, &line.name, receipt, &line.profit_source);
+            if let Some(receipt) = &line.profit {
+                hover::show_profit(ui, style, &line.name, receipt, &line.profit_source);
+            }
+            if let Some(medians) = &medians {
+                ui.label(medians);
+            }
         });
     }
     true
+}
+
+/// Both ends' prices against their 30-day and 7-day medians.
+fn price_lines(data: &PageData, type_id: TypeId) -> Option<String> {
+    books::price_lines(book_of(data, type_id)?, data.details.get(&type_id)?)
 }
 
 /// The one-entry buy-style menu of an Item cell.
@@ -1101,7 +1094,12 @@ fn item_cell(
     };
     name.context_menu(|ui| item_menu(ui, line, pending_style));
     for tag in &line.tags {
-        let response = marks::tag(ui, style, tag.word, tag.tone).on_hover_text(tag.hover.as_str());
+        let hover = match tag.word {
+            "Spike" | "Dip" => price_lines(data, line.row.type_id),
+            _ => None,
+        };
+        let response = marks::tag(ui, style, tag.word, tag.tone)
+            .on_hover_text(hover.unwrap_or_else(|| tag.hover.clone()));
         response.context_menu(|ui| item_menu(ui, line, pending_style));
     }
 }
@@ -1421,7 +1419,7 @@ mod tests {
             type_id,
             listed,
             sell_orders: None,
-            region_sold_a_week: Some(70),
+            region_sold: Some(Sold::week(70)),
             your_sold_a_week: Some(35),
             unit_cost: tt_money(1_000),
             unit_profit: tt_money(100),
@@ -1461,10 +1459,10 @@ mod tests {
     #[test]
     fn copied_rates_and_days_are_the_numbers_on_screen() {
         // 13,300 a week is 1,900 a day; 6 a week is 0.9 a day. The keys stay exact for sorting.
-        let sold = sold_cell(Some(13_300), Separators::DotComma);
+        let sold = sold_cell(Some(Sold::week(13_300)), None, Separators::DotComma);
         assert_eq!((sold.text.as_str(), sold.plain.as_str()), ("1.900", "1900"));
         assert_eq!(sold.key, SortKey::Int(13_300));
-        let slow = sold_cell(Some(6), Separators::DotComma);
+        let slow = sold_cell(Some(Sold::week(6)), None, Separators::DotComma);
         assert_eq!((slow.text.as_str(), slow.plain.as_str()), ("0,9", "0.9"));
         let days = days_cell(DaysLeft::Days(5), Separators::CommaDot);
         assert_eq!((days.text.as_str(), days.plain.as_str()), ("0.5", "0.5"));
@@ -1619,14 +1617,20 @@ mod tests {
 
     #[test]
     fn sold_and_days_texts_follow_one_decimal_under_ten() {
-        assert_eq!(per_day_text(0, Separators::CommaDot), "0");
-        assert_eq!(per_day_text(6, Separators::CommaDot), "0.9");
-        assert_eq!(per_day_text(44, Separators::CommaDot), "6.3");
-        assert_eq!(per_day_text(70, Separators::CommaDot), "10");
-        assert_eq!(per_day_text(315, Separators::CommaDot), "45");
-        assert_eq!(per_day_text(13_300, Separators::CommaDot), "1,900");
-        assert_eq!(per_day_text(44, Separators::DotComma), "6,3");
-        assert_eq!(per_day_text(13_300, Separators::DotComma), "1.900");
+        assert_eq!(per_day_text(Sold::week(0), Separators::CommaDot), "0");
+        assert_eq!(per_day_text(Sold::week(6), Separators::CommaDot), "0.9");
+        assert_eq!(per_day_text(Sold::week(44), Separators::CommaDot), "6.3");
+        assert_eq!(per_day_text(Sold::week(70), Separators::CommaDot), "10");
+        assert_eq!(per_day_text(Sold::week(315), Separators::CommaDot), "45");
+        assert_eq!(
+            per_day_text(Sold::week(13_300), Separators::CommaDot),
+            "1,900"
+        );
+        assert_eq!(per_day_text(Sold::week(44), Separators::DotComma), "6,3");
+        assert_eq!(
+            per_day_text(Sold::week(13_300), Separators::DotComma),
+            "1.900"
+        );
         assert_eq!(days_left_text(5, Separators::CommaDot), "0.5");
         assert_eq!(days_left_text(30, Separators::CommaDot), "3.0");
         assert_eq!(days_left_text(35, Separators::CommaDot), "3.5");
@@ -1644,7 +1648,7 @@ mod tests {
             },
             item: RestockItem {
                 listed: 121,
-                region_sold_a_week: Some(1_000),
+                region_sold: Some(Sold::week(1_000)),
                 ..an_item(1, 121)
             },
             name: "Longer".to_owned(),
@@ -1669,7 +1673,7 @@ mod tests {
             },
             item: RestockItem {
                 listed: 116,
-                region_sold_a_week: Some(1_000),
+                region_sold: Some(Sold::week(1_000)),
                 ..an_item(2, 116)
             },
             name: "Shorter".to_owned(),
@@ -1839,7 +1843,7 @@ mod tests {
             type_id: 34,
             listed: 20,
             sell_orders: None,
-            region_sold_a_week: Some(70),
+            region_sold: Some(Sold::week(70)),
             your_sold_a_week: Some(35),
             unit_cost: tt_money(100_000_000_000),
             unit_profit: tt_money(100),
@@ -2100,6 +2104,7 @@ mod tests {
                 source_sold_a_week: None,
                 sold_a_week: Some(70),
                 sell: Vec::new(),
+                ..BookDetail::default()
             },
         )]);
         let card = mop_core::freight::RateCard {
@@ -2207,6 +2212,7 @@ mod tests {
                 source_sold_a_week: None,
                 sold_a_week: Some(240),
                 sell: Vec::new(),
+                ..BookDetail::default()
             },
         )]);
         if !sellers {
@@ -2379,6 +2385,7 @@ mod tests {
                 source_sold_a_week: None,
                 sold_a_week: Some(240),
                 sell: Vec::new(),
+                ..BookDetail::default()
             },
         )]);
         // Accounting 5 charges 3.375% sales tax and the typed broker rate is 1%.

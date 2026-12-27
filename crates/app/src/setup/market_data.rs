@@ -3,35 +3,52 @@
 //! store is read when the section opens, after its own changes, every ten seconds while it stays
 //! open and when a sales history run ends.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use egui::{
-    Align, CornerRadius, CursorIcon, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
-    WidgetInfo, WidgetType, pos2, vec2,
-};
-use egui_phosphor::regular::X;
+use egui::{Align, Id, Label, Layout, RichText, Ui};
 use mop_sde::Sde;
 use mop_store::{Store, StoreError};
 
 use super::parts;
 use crate::Shared;
-use crate::kit::cards::{FormRows, dialog_form_card};
+use crate::kit::cards::{FormRows, dialog_form_card, dialog_form_card_with, question};
+use crate::kit::controls::text_input;
 use crate::kit::fmt::{self, Separators};
 use crate::kit::numbers;
-use crate::kit::{ButtonKind, add_small_button};
+use crate::kit::{ButtonKind, add_button, add_enabled_button, add_small_button};
 use crate::markets;
 use crate::orders::rows::utc_text;
 use crate::status::Notice;
-use crate::theme::{Style, height, space, text};
+use crate::theme::{Style, space, text};
 
 /// The width the `Keep` dropdown takes, in points.
 const KEEP_WIDTH: f32 = 120.0;
 /// The most regions the region search offers.
 const REGION_SEARCH_LIMIT: usize = 10;
-/// The bytes one stored sales history row takes, measured on a busy day.
-const DAY_ROW_BYTES: u64 = 37;
-/// The three choices the `Keep` dropdown offers, as days and their words.
-const KEEP_CHOICES: [(i64, &str); 3] = [(90, "90 days"), (365, "1 year"), (730, "2 years")];
+/// The width of a typed period's number, in points: a row with a remove button still fits the
+/// smallest window.
+const TYPED_WIDTH: f32 = 72.0;
+/// The width of the unit dropdown beside a typed period, in points.
+const UNIT_WIDTH: f32 = 100.0;
+/// The bytes one stored sales history row takes, measured on a day of two regions.
+const DAY_ROW_BYTES: u64 = 42;
+/// The periods a `Keep` dropdown offers, as days and their words.
+const KEEP_CHOICES: [(i64, &str); 5] = [
+    (7, "7 days"),
+    (30, "30 days"),
+    (90, "90 days"),
+    (365, "1 year"),
+    (730, "2 years"),
+];
+/// The fewest and the most days a region may keep.
+const MIN_KEEP_DAYS: i64 = 7;
+const MAX_KEEP_DAYS: i64 = 730;
+/// The days a region keeps until the player picks another period.
+const DEFAULT_KEEP_DAYS: i64 = 30;
+/// The days an install from before each region had its own period kept without a saved choice.
+const EARLIER_KEEP_DAYS: i64 = 365;
+/// The key of the one period used with all regions on, where a region id is expected.
+const EVERY_REGION: u32 = 0;
 /// The most a saved price or order book age may be, in minutes.
 const MAX_AGE_MINUTES: i64 = 1_440;
 /// The most a saved sales history age may be, in days.
@@ -39,40 +56,235 @@ const MAX_HISTORY_DAYS: i64 = 30;
 /// The panel reads the store again after this many seconds, so new rows show up.
 const RELOAD_SECS: i64 = 10;
 
+/// The period with all regions on. Before each region had its own, the period of them all.
 const KEY_KEEP_DAYS: &str = "market_data.keep_days";
+/// Each region's period, as `region=days` joined with commas.
+const KEY_KEEP_REGIONS: &str = "market_data.keep_regions";
+/// Each region's rows on its newest day, as `region=rows` joined with commas.
+const KEY_ROWS_A_DAY: &str = "market_data.rows_by_region";
+/// What an earlier install has saved once it downloaded any sales history.
+const DOWNLOADED_KEYS: [&str; 3] = [
+    "market_data.held",
+    "market_data.have_from",
+    "market_data.updated_at",
+];
 const KEY_ALL_REGIONS: &str = "market_data.all_regions";
 const KEY_EXTRA_REGIONS: &str = "market_data.extra_regions";
 const KEY_PRICE_LIMIT: &str = "market_data.price_limit_min";
 const KEY_BOOK_LIMIT: &str = "market_data.book_limit_min";
 const KEY_HISTORY_LIMIT: &str = "market_data.history_limit_days";
 const KEY_UPDATED_AT: &str = "market_data.updated_at";
-const KEY_ROWS_PER_DAY: &str = "market_data.rows_per_day";
 
-/// The saved Market data choices. `updated_at` and `rows_per_day` are written by the daily download
+/// How long the sales history is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Periods {
+    pub(crate) all_regions: bool,
+    /// The days kept with all regions on, and of every region until `regions` is saved.
+    every: i64,
+    /// Each region's own days, once saved.
+    regions: Option<BTreeMap<u32, i64>>,
+    /// The days of a region that has none of its own once `regions` is saved.
+    others: i64,
+}
+
+impl Periods {
+    /// The days one region keeps while all regions is off.
+    pub(crate) fn of(&self, region: u32) -> i64 {
+        match &self.regions {
+            Some(regions) => regions.get(&region).copied().unwrap_or(self.others),
+            None => self.every,
+        }
+    }
+
+    /// The days kept of each region with all regions on.
+    pub(crate) fn every_region(&self) -> i64 {
+        self.every
+    }
+
+    /// The longest period saved, which a region no longer in use keeps.
+    pub(crate) fn longest(&self) -> i64 {
+        self.regions
+            .iter()
+            .flat_map(BTreeMap::values)
+            .copied()
+            .fold(self.every.max(self.others), i64::max)
+    }
+}
+
+/// Reads how long the sales history is kept. A failed read is an error and never a default, because
+/// a shorter period deletes days.
+pub(crate) fn saved_periods(store: &mut Store) -> Result<Periods, String> {
+    let read = |key: &str| {
+        store
+            .setting(key)
+            .map_err(|error| format!("Could not read the sales history period: {error}"))
+    };
+    let days_text = read(KEY_KEEP_DAYS)?;
+    let saved = days_text
+        .as_deref()
+        .and_then(|text| text.parse::<i64>().ok())
+        .filter(|days| (MIN_KEEP_DAYS..=MAX_KEEP_DAYS).contains(days));
+    let regions_text = read(KEY_KEEP_REGIONS)?;
+    let regions = regions_text.as_deref().and_then(parse_periods);
+    let lost = (days_text.is_some() && saved.is_none())
+        || (regions_text.is_some() && regions.is_none())
+        || (saved.is_none() && regions.is_some());
+    let every = if lost {
+        // A saved period cannot be read. The longest there is drops no day.
+        MAX_KEEP_DAYS
+    } else if let Some(days) = saved {
+        days
+    } else {
+        let mut downloaded = false;
+        for key in DOWNLOADED_KEYS {
+            downloaded |= read(key)?.is_some();
+        }
+        // Hub updates save days too, so an install that never reached EVE Ref may hold old ones.
+        let span = store
+            .history_span()
+            .map_err(|error| format!("Could not read the sales history period: {error}"))?;
+        downloaded |= span > DEFAULT_KEEP_DAYS;
+        if downloaded {
+            EARLIER_KEEP_DAYS
+        } else {
+            DEFAULT_KEEP_DAYS
+        }
+    };
+    let switch = read(KEY_ALL_REGIONS)?;
+    if switch
+        .as_deref()
+        .is_some_and(|text| !matches!(text, "0" | "1"))
+    {
+        // Whether all regions was on cannot be read, so each region keeps the longer of the two.
+        return Ok(Periods {
+            all_regions: false,
+            every,
+            regions: regions.map(|regions| {
+                regions
+                    .into_iter()
+                    .map(|(region, days)| (region, days.max(every)))
+                    .collect()
+            }),
+            others: every.max(DEFAULT_KEEP_DAYS),
+        });
+    }
+    Ok(Periods {
+        all_regions: switch.as_deref() == Some("1"),
+        every,
+        regions,
+        others: DEFAULT_KEEP_DAYS,
+    })
+}
+
+/// Whether each region's own period has been saved.
+pub(crate) fn periods_are_settled(store: &Store) -> Result<bool, String> {
+    Ok(store
+        .setting(KEY_KEEP_REGIONS)
+        .map_err(|error| period_error(&error))?
+        .is_some_and(|text| parse_periods(&text).is_some()))
+}
+
+/// Gives each region in `regions`, and each with a stored day, the period all of them shared so far,
+/// so nothing kept is dropped and a region added later starts at the default.
+pub(crate) fn settle_periods(store: &mut Store, regions: &BTreeSet<u32>) -> Result<(), String> {
+    let periods = saved_periods(store)?;
+    if periods.regions.is_some() {
+        return Ok(());
+    }
+    store
+        .set_setting(KEY_KEEP_DAYS, &periods.every.to_string())
+        .map_err(|error| period_error(&error))?;
+    let stored = store
+        .regions_with_history()
+        .map_err(|error| period_error(&error))?;
+    let own = regions
+        .iter()
+        .chain(&stored)
+        .map(|region| (*region, periods.every))
+        .collect();
+    save_periods(store, &own)
+}
+
+fn save_periods(store: &mut Store, periods: &BTreeMap<u32, i64>) -> Result<(), String> {
+    store
+        .set_setting(KEY_KEEP_REGIONS, &joined_pairs(periods))
+        .map_err(|error| period_error(&error))
+}
+
+fn period_error(error: &StoreError) -> String {
+    format!("Could not save the sales history period: {error}")
+}
+
+/// Saves the rows of each region's newest day, beside the other regions' rows.
+pub(crate) fn save_rows_a_day(store: &mut Store, rows: &BTreeMap<u32, u64>) -> Result<(), String> {
+    let fail = |error: StoreError| format!("Could not save the sales history: {error}");
+    let mut saved = store
+        .setting(KEY_ROWS_A_DAY)
+        .map_err(fail)?
+        .and_then(|text| parse_pairs::<u64>(&text))
+        .unwrap_or_default();
+    saved.extend(rows);
+    store
+        .set_setting(KEY_ROWS_A_DAY, &joined_pairs(&saved))
+        .map_err(fail)
+}
+
+fn joined_pairs<T: std::fmt::Display>(pairs: &BTreeMap<u32, T>) -> String {
+    pairs
+        .iter()
+        .map(|(region, value)| format!("{region}={value}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Pairs saved as `region=value`. `None` when any part does not parse.
+fn parse_pairs<T: std::str::FromStr>(text: &str) -> Option<BTreeMap<u32, T>> {
+    text.split(',')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let (region, value) = part.split_once('=')?;
+            Some((region.parse().ok()?, value.parse().ok()?))
+        })
+        .collect()
+}
+
+/// The saved periods, when every one is in range.
+fn parse_periods(text: &str) -> Option<BTreeMap<u32, i64>> {
+    parse_pairs::<i64>(text).filter(|periods| {
+        periods
+            .values()
+            .all(|days| (MIN_KEEP_DAYS..=MAX_KEEP_DAYS).contains(days))
+    })
+}
+
+/// The saved Market data choices. `updated_at` and `rows_a_day` are written by the daily download
 /// and only read here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MarketData {
-    pub(crate) keep_days: i64,
-    pub(crate) all_regions: bool,
+    pub(crate) periods: Periods,
     pub(crate) price_limit_min: i64,
     pub(crate) book_limit_min: i64,
     pub(crate) history_limit_days: i64,
     pub(crate) extra_regions: Vec<u32>,
     pub(crate) updated_at: Option<i64>,
-    pub(crate) rows_per_day: Option<u64>,
+    pub(crate) rows_a_day: BTreeMap<u32, u64>,
 }
 
 impl Default for MarketData {
     fn default() -> Self {
         Self {
-            keep_days: 365,
-            all_regions: false,
+            periods: Periods {
+                all_regions: false,
+                every: DEFAULT_KEEP_DAYS,
+                regions: None,
+                others: DEFAULT_KEEP_DAYS,
+            },
             price_limit_min: 30,
             book_limit_min: 15,
             history_limit_days: 2,
             extra_regions: Vec::new(),
             updated_at: None,
-            rows_per_day: None,
+            rows_a_day: BTreeMap::new(),
         }
     }
 }
@@ -97,7 +309,82 @@ pub(crate) struct Panel {
     books_error: Option<String>,
     history_error: Option<String>,
     region_search: parts::Search,
+    /// The periods being typed, by region.
+    typed: BTreeMap<u32, Typed>,
+    /// The deletion the player is asked about.
+    ask: Option<Ask>,
     was_running: bool,
+}
+
+/// The unit a period is typed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    Days,
+    Months,
+    Years,
+}
+
+impl Unit {
+    const ALL: [(Unit, &'static str); 3] = [
+        (Unit::Days, "days"),
+        (Unit::Months, "months"),
+        (Unit::Years, "years"),
+    ];
+
+    /// The days of one unit. Two years are the most a region keeps.
+    fn days(self) -> i64 {
+        match self {
+            Unit::Days => 1,
+            Unit::Months => 30,
+            Unit::Years => 365,
+        }
+    }
+}
+
+/// A period being typed: its number and unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Typed {
+    text: String,
+    unit: Unit,
+}
+
+impl Typed {
+    /// A saved period in its largest whole unit.
+    fn of(days: i64) -> Self {
+        let unit = [Unit::Years, Unit::Months]
+            .into_iter()
+            .find(|unit| days % unit.days() == 0)
+            .unwrap_or(Unit::Days);
+        Self {
+            text: (days / unit.days()).to_string(),
+            unit,
+        }
+    }
+
+    /// The days typed, when a region may keep that many.
+    fn days(&self, sep: Separators) -> Option<i64> {
+        parse_whole_i64(&self.text, sep)?
+            .checked_mul(self.unit.days())
+            .filter(|days| (MIN_KEEP_DAYS..=MAX_KEEP_DAYS).contains(days))
+    }
+}
+
+/// What the player asked of one region: a period, or `None` to remove it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Request {
+    region: u32,
+    name: String,
+    keep: Option<i64>,
+}
+
+/// A choice that deletes days, held until the player confirms it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ask {
+    request: Request,
+    /// The days that go.
+    dropped: u64,
+    /// The disk space before and after, when a day's rows are known.
+    sizes: Option<(u64, u64)>,
 }
 
 /// What the section read from the store and the game data.
@@ -132,10 +419,22 @@ struct Field {
 /// Saves the panel asks the store for this frame.
 #[derive(Default)]
 struct Saves {
-    keep: Option<i64>,
+    keep: Option<(u32, i64)>,
     all_regions: Option<bool>,
-    extras: Option<Vec<u32>>,
+    added: Option<u32>,
+    removed: Option<u32>,
+    /// A shorter or longer period, or a removal, to weigh against the stored days.
+    wish: Option<Request>,
     ages: Vec<(&'static str, i64)>,
+}
+
+impl Saves {
+    fn accept(&mut self, request: &Request) {
+        match request.keep {
+            Some(days) => self.keep = Some((request.region, days)),
+            None => self.removed = Some(request.region),
+        }
+    }
 }
 
 /// What the Updated row shows.
@@ -158,8 +457,7 @@ enum UpdatedTone {
 pub(crate) fn load(store: &mut Store, notices: &mut Vec<Notice>) -> MarketData {
     let default = MarketData::default();
     MarketData {
-        keep_days: read_keep_days(store, notices).unwrap_or(default.keep_days),
-        all_regions: read_flag(store, notices, KEY_ALL_REGIONS, default.all_regions),
+        periods: read_periods(store, notices).unwrap_or(default.periods),
         price_limit_min: read_whole(
             store,
             notices,
@@ -186,7 +484,9 @@ pub(crate) fn load(store: &mut Store, notices: &mut Vec<Notice>) -> MarketData {
         ),
         extra_regions: read_extra_regions(store, notices),
         updated_at: read_optional(store, notices, KEY_UPDATED_AT),
-        rows_per_day: read_optional(store, notices, KEY_ROWS_PER_DAY),
+        rows_a_day: stored(store, notices, KEY_ROWS_A_DAY)
+            .and_then(|text| parse_pairs(&text))
+            .unwrap_or_default(),
     }
 }
 
@@ -247,7 +547,7 @@ pub(crate) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     sales_card(
         ui,
         &style,
-        cx.sde.as_ref(),
+        cx,
         panel,
         &snapshot,
         running,
@@ -261,8 +561,13 @@ pub(crate) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     if update_clicked {
         markets::history_import::request(ui.ctx());
     }
-    if apply_saves(&mut saves, cx) {
+    if let Some(request) = saves.wish.take() {
+        weigh(panel, cx, &snapshot, &request, &mut saves);
+    }
+    confirm(panel, ui.ctx(), cx, &snapshot, sep, &mut saves);
+    if apply_saves(&mut saves, ui.ctx(), &snapshot, cx) {
         panel.snapshot = None;
+        ui.ctx().request_repaint();
     }
 }
 
@@ -301,7 +606,15 @@ pub(super) fn region_names(sde: Option<&Sde>, ids: &[u32]) -> BTreeMap<u32, Stri
         .collect()
 }
 
-/// The first card: the daily sales history's regions, keep period and last update.
+/// One region's row: its id, name, hub places and whether the player added it.
+struct RegionRow<'a> {
+    region: u32,
+    label: &'a str,
+    places: String,
+    removable: bool,
+}
+
+/// The first card: a row for each region of the daily sales history, and its last update.
 #[expect(
     clippy::too_many_arguments,
     reason = "the card's data, panel, shared state and the saves it collects"
@@ -309,7 +622,7 @@ pub(super) fn region_names(sde: Option<&Sde>, ids: &[u32]) -> BTreeMap<u32, Stri
 fn sales_card(
     ui: &mut Ui,
     style: &Style,
-    sde: Option<&Sde>,
+    cx: &Shared,
     panel: &mut Panel,
     snapshot: &Snapshot,
     running: bool,
@@ -317,39 +630,66 @@ fn sales_card(
     update_clicked: &mut bool,
 ) {
     let data = &snapshot.data;
+    let sep = numbers::style(ui.ctx()).separators;
     let mut picked = None;
-    let mut removed = None;
-    dialog_form_card(ui, style, "Sales history", |rows| {
-        regions_row(
-            rows,
-            style,
-            snapshot,
-            &mut panel.region_search,
-            sde,
-            &mut picked,
-            &mut removed,
-        );
-        rows.narrow("Keep", |ui| {
-            let options: Vec<(i64, String)> = KEEP_CHOICES
-                .iter()
-                .map(|(days, words)| (*days, (*words).to_owned()))
-                .collect();
-            if let Some(days) = parts::dropdown(
-                ui,
-                style,
-                "Keep",
-                KEEP_WIDTH,
-                Some(data.keep_days),
-                "1 year",
-                &options,
-            ) && days != data.keep_days
-            {
-                saves.keep = Some(days);
+    let search = &mut panel.region_search;
+    let button = |ui: &mut Ui| {
+        if !data.periods.all_regions {
+            picked = add_region(ui, style, cx.sde.as_ref(), search);
+        }
+    };
+    let typed = &mut panel.typed;
+    dialog_form_card_with(ui, style, "Sales history", button, |rows| {
+        let mut keep_row = |rows: &mut FormRows<'_>, row: &RegionRow<'_>| {
+            let days = if row.region == EVERY_REGION {
+                data.periods.every_region()
+            } else {
+                data.periods.of(row.region)
+            };
+            let wish = region_row(rows, style, row, days, &data.rows_a_day, typed, sep);
+            let keep = match wish {
+                Wish::Nothing => return,
+                Wish::Keep(keep) => Some(keep),
+                Wish::Remove => None,
+            };
+            let every = row.region == EVERY_REGION;
+            saves.wish = Some(Request {
+                region: row.region,
+                name: if every { "All" } else { row.label }.to_owned(),
+                keep,
+            });
+        };
+        if data.periods.all_regions {
+            let row = RegionRow {
+                region: EVERY_REGION,
+                label: "Keep",
+                places: String::new(),
+                removable: false,
+            };
+            keep_row(rows, &row);
+        } else {
+            for hub in &snapshot.hubs {
+                let row = RegionRow {
+                    region: hub.region_id,
+                    label: &hub.name,
+                    places: hub.stations.join(", "),
+                    removable: false,
+                };
+                keep_row(rows, &row);
             }
-        });
+            for (id, name) in &snapshot.extras {
+                let row = RegionRow {
+                    region: *id,
+                    label: name,
+                    places: String::new(),
+                    removable: true,
+                };
+                keep_row(rows, &row);
+            }
+        }
         rows.narrow("All regions", |ui| {
-            if parts::check(ui, style, "All regions", "On", data.all_regions) {
-                saves.all_regions = Some(!data.all_regions);
+            if parts::check(ui, style, "All regions", "On", data.periods.all_regions) {
+                saves.all_regions = Some(!data.periods.all_regions);
             }
             ui.add_space(space::M);
             parts::mute(ui, style, "every item, more disk space");
@@ -383,205 +723,302 @@ fn sales_card(
             });
         });
     });
-    if let Some((id, _name)) = picked {
+    if let Some(id) = picked {
         if !data.extra_regions.contains(&id) {
-            let mut ids = data.extra_regions.clone();
-            ids.push(id);
-            saves.extras = Some(ids);
+            saves.added = Some(id);
         }
         panel.region_search = parts::Search::default();
     }
-    if let Some(id) = removed {
-        let ids: Vec<u32> = data
-            .extra_regions
-            .iter()
-            .copied()
-            .filter(|held| *held != id)
-            .collect();
-        saves.extras = Some(ids);
-    }
 }
 
-/// The Regions row: one chip per hub region or extra region, wrapping when the window is narrow,
-/// then the button that searches for another region. With all regions chosen it is one chip.
-fn regions_row(
-    rows: &mut FormRows<'_>,
-    style: &Style,
-    snapshot: &Snapshot,
-    search: &mut parts::Search,
-    sde: Option<&Sde>,
-    picked: &mut Option<(u32, String)>,
-    removed: &mut Option<u32>,
-) {
-    wrapped_row(rows, style, "Regions", |ui| {
-        if snapshot.data.all_regions {
-            region_chip(ui, style, "All regions", &[], false);
-            return;
-        }
-        for hub in &snapshot.hubs {
-            region_chip(ui, style, &hub.name, &hub.stations, false);
-        }
-        for (id, name) in &snapshot.extras {
-            if region_chip(ui, style, name, &[], true) {
-                *removed = Some(*id);
-            }
-        }
-        let button = add_small_button(ui, style, "+ Region", ButtonKind::Plain);
-        let mut find = |query: &str| match sde {
-            Some(sde) => sde
-                .search_regions(query, REGION_SEARCH_LIMIT)
-                .map_err(|error| format!("Could not search the regions: {error}")),
-            None => Ok(Vec::new()),
-        };
-        if let Some(found) = parts::search_popup(
-            style,
-            &button,
-            "Region",
-            crate::theme::width::POPOVER,
-            search,
-            &mut find,
-        ) {
-            *picked = Some(found);
-        }
-    });
-}
-
-/// A form row whose content wraps when the row is not wide enough, growing downwards.
-fn wrapped_row(rows: &mut FormRows<'_>, style: &Style, label: &str, content: impl FnOnce(&mut Ui)) {
-    let ui = rows.ui();
-    let width = ui.available_width();
-    let left = ui.cursor().left();
-    ui.allocate_ui_with_layout(
-        vec2(width, height::FORM_ROW),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(space::L);
-            ui.allocate_ui_with_layout(
-                vec2(crate::kit::cards::NARROW_LABEL, height::FORM_ROW),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.set_min_width(crate::kit::cards::NARROW_LABEL);
-                    ui.label(
-                        RichText::new(label)
-                            .font(text::BODY.font())
-                            .color(style.mute),
-                    );
-                },
-            );
-            ui.add_space(space::M);
-            let right =
-                (width - space::L - crate::kit::cards::NARROW_LABEL - space::M - space::L).max(0.0);
-            ui.allocate_ui_with_layout(
-                vec2(right, height::FORM_ROW),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(space::S, space::S);
-                        content(ui);
-                    });
-                },
-            );
-            ui.add_space(space::L);
-        },
-    );
-    let bottom = ui.cursor().top();
-    ui.painter().hline(
-        left..=left + width,
-        bottom - 0.5,
-        Stroke::new(1.0, style.row),
-    );
-}
-
-/// One region chip: the region's name in grey, its hubs' short names after it, and when the player
-/// added the region a small remove mark at the end. Returns whether the remove mark was clicked.
-fn region_chip(
+/// The button that searches for another region. Returns the id picked.
+fn add_region(
     ui: &mut Ui,
     style: &Style,
-    region: &str,
-    stations: &[String],
-    removable: bool,
-) -> bool {
-    let font = text::LABEL.font();
-    let region_galley = ui
-        .painter()
-        .layout_no_wrap(region.to_owned(), font.clone(), style.mute);
-    let region_size = region_galley.size();
-    let stations_text = stations.join(", ");
-    let stations_galley =
-        ui.painter()
-            .layout_no_wrap(stations_text.clone(), font.clone(), style.text);
-    let stations_size = stations_galley.size();
-    let mark_galley = ui.painter().layout_no_wrap(X.to_owned(), font, style.mute);
-    let mark_size = mark_galley.size();
-    let pad = space::S;
-    let gap = space::S;
-    let mut width = 2.0 * pad + region_size.x;
-    let has_stations = !stations_text.is_empty();
-    if has_stations {
-        width += gap + stations_size.x;
+    sde: Option<&Sde>,
+    search: &mut parts::Search,
+) -> Option<u32> {
+    let button = add_small_button(ui, style, "+ Region", ButtonKind::Plain);
+    let mut find = |query: &str| match sde {
+        Some(sde) => sde
+            .search_regions(query, REGION_SEARCH_LIMIT)
+            .map_err(|error| format!("Could not search the regions: {error}")),
+        None => Ok(Vec::new()),
+    };
+    parts::search_popup(
+        style,
+        &button,
+        "Region",
+        crate::theme::width::POPOVER,
+        search,
+        &mut find,
+    )
+    .map(|(id, _name)| id)
+}
+
+/// What the player asked of a region's row this frame.
+enum Wish {
+    Nothing,
+    Keep(i64),
+    Remove,
+}
+
+/// One region's row: its period, its hub places, a button to remove an added region, and at the
+/// right the room it takes. A period outside the list is typed as a number and a unit.
+fn region_row(
+    rows: &mut FormRows<'_>,
+    style: &Style,
+    row: &RegionRow<'_>,
+    days: i64,
+    rows_a_day: &BTreeMap<u32, u64>,
+    typed: &mut BTreeMap<u32, Typed>,
+    sep: Separators,
+) -> Wish {
+    let region = row.region;
+    let listed = KEEP_CHOICES.iter().any(|(choice, _)| *choice == days);
+    if !listed {
+        typed.entry(region).or_insert_with(|| Typed::of(days));
     }
-    if removable {
-        width += gap + mark_size.x;
-    }
-    let (rect, response) = ui.allocate_exact_size(vec2(width, height::COMPACT), Sense::hover());
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(style.control_radius),
-        style.bg,
-        Stroke::new(1.0, style.line),
-        StrokeKind::Inside,
-    );
-    let y = rect.center().y;
-    let mut x = rect.left() + pad;
-    let region_rect = Rect::from_min_size(pos2(x, y - region_size.y / 2.0), region_size);
-    ui.painter()
-        .galley(region_rect.min, region_galley, style.mute);
-    x += region_size.x;
-    if has_stations {
-        x += gap;
-        let stations_rect = Rect::from_min_size(pos2(x, y - stations_size.y / 2.0), stations_size);
-        ui.painter()
-            .galley(stations_rect.min, stations_galley, style.text);
-        ui.interact(stations_rect, response.id.with("stations"), Sense::hover())
-            .widget_info(|| {
-                WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), stations_text.as_str())
+    let mut wish = Wish::Nothing;
+    let name = if region == EVERY_REGION {
+        "Keep".to_owned()
+    } else {
+        format!("Keep {}", row.label)
+    };
+    rows.narrow(row.label, |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let size = rows_of(rows_a_day, region)
+                .and_then(|rows| planned_bytes(rows, days))
+                .map_or_else(
+                    || fmt::MISSING.to_owned(),
+                    |bytes| parts::sized(&size_text(bytes), sep),
+                );
+            parts::mute(ui, style, &size);
+            ui.add_space(space::M);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = space::M;
+                let mut options: Vec<(Option<i64>, String)> = KEEP_CHOICES
+                    .iter()
+                    .map(|(days, words)| (Some(*days), (*words).to_owned()))
+                    .collect();
+                options.push((None, "Other".to_owned()));
+                let current = (!typed.contains_key(&region)).then_some(days);
+                match parts::dropdown(ui, style, &name, KEEP_WIDTH, Some(current), "", &options) {
+                    Some(Some(picked)) => {
+                        typed.remove(&region);
+                        if picked != days {
+                            wish = Wish::Keep(picked);
+                        }
+                    }
+                    Some(None) => {
+                        typed.insert(region, Typed::of(days));
+                    }
+                    None => {}
+                }
+                let mut error = false;
+                if let Some(entry) = typed.get_mut(&region) {
+                    let mut done = parts::committed(Some(&text_input(
+                        ui,
+                        style,
+                        &mut entry.text,
+                        &format!("{name} number"),
+                        TYPED_WIDTH,
+                        Align::Max,
+                    )));
+                    let units = Unit::ALL.map(|(unit, words)| (unit, words.to_owned()));
+                    let label = format!("{name} unit");
+                    if let Some(unit) =
+                        parts::dropdown(ui, style, &label, UNIT_WIDTH, Some(entry.unit), "", &units)
+                    {
+                        entry.unit = unit;
+                        done = true;
+                    }
+                    let wanted = entry.days(sep);
+                    error = wanted.is_none();
+                    if done
+                        && let Some(wanted) = wanted
+                        && wanted != days
+                    {
+                        wish = Wish::Keep(wanted);
+                    }
+                }
+                if error {
+                    parts::after_field(ui, style, "", Some("7 days to 2 years"));
+                } else if !row.places.is_empty() {
+                    ui.add(
+                        Label::new(
+                            RichText::new(row.places.as_str())
+                                .font(text::BODY.font())
+                                .color(style.mute),
+                        )
+                        .truncate(),
+                    );
+                }
+                if row.removable {
+                    let remove = add_small_button(ui, style, "Remove", ButtonKind::Plain);
+                    let label = format!("Remove {}", row.label);
+                    remove.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_str())
+                    });
+                    if remove.clicked() {
+                        wish = Wish::Remove;
+                    }
+                }
             });
-        x += stations_size.x;
-    }
-    if has_stations {
-        ui.interact(region_rect, response.id.with("region"), Sense::hover())
-            .widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), region));
-    }
-    let mut removed = false;
-    if removable {
-        x += gap;
-        let mark_rect = Rect::from_min_size(pos2(x, y - mark_size.y / 2.0), mark_size);
-        let mark = ui
-            .interact(mark_rect, response.id.with("remove"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let name = format!("Remove {region}");
-        mark.widget_info(|| {
-            WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), name.as_str())
         });
-        let color = if mark.hovered() {
-            style.accent
-        } else {
-            style.mute
-        };
-        ui.painter().galley(mark_rect.min, mark_galley, color);
-        if mark.clicked() {
-            removed = true;
+    });
+    wish
+}
+
+/// The question a request needs, or `None` when it deletes nothing.
+fn ask_for(cx: &mut Shared, snapshot: &Snapshot, request: &Request) -> Result<Option<Ask>, String> {
+    let region = (request.region != EVERY_REGION).then_some(request.region);
+    let (dropped, stored) = markets::history_import::days_dropped(cx, region, request.keep)?;
+    if dropped == 0 {
+        return Ok(None);
+    }
+    let size = |days: u64| {
+        let days = i64::try_from(days).ok()?;
+        planned_bytes(rows_of(&snapshot.data.rows_a_day, request.region)?, days)
+    };
+    Ok(Some(Ask {
+        request: request.clone(),
+        dropped,
+        sizes: size(stored).zip(stored.checked_sub(dropped).and_then(size)),
+    }))
+}
+
+/// Passes a request on when it deletes nothing, else asks first. When the days cannot be counted
+/// nothing changes.
+fn weigh(
+    panel: &mut Panel,
+    cx: &mut Shared,
+    snapshot: &Snapshot,
+    request: &Request,
+    saves: &mut Saves,
+) {
+    let periods = &snapshot.data.periods;
+    let now = if request.region == EVERY_REGION {
+        periods.every_region()
+    } else {
+        periods.of(request.region)
+    };
+    // A longer period drops nothing: days already past the one in use leave on their own.
+    if request.keep.is_some_and(|keep| keep >= now) {
+        saves.accept(request);
+        return;
+    }
+    match ask_for(cx, snapshot, request) {
+        Ok(None) => saves.accept(request),
+        Ok(ask) => panel.ask = ask,
+        Err(error) => {
+            panel.typed.remove(&request.region);
+            cx.notices
+                .push(Notice::error(format!("Market data: {error}")));
         }
     }
-    let combined = if has_stations {
-        format!("{region} {stations_text}")
-    } else {
-        region.to_owned()
+}
+
+/// Asks before days are deleted, and passes the choice on once the player confirms it. The download
+/// waits meanwhile, and the days are counted again on Delete: when they changed, the question shows
+/// the new number instead.
+fn confirm(
+    panel: &mut Panel,
+    ctx: &egui::Context,
+    cx: &mut Shared,
+    snapshot: &Snapshot,
+    sep: Separators,
+    saves: &mut Saves,
+) {
+    let Some(ask) = panel.ask.clone() else {
+        return;
     };
-    response
-        .widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), combined.as_str()));
-    removed
+    markets::history_import::hold(ctx, (cx.clock)());
+    let style = &cx.style.clone();
+    let mut cancel = false;
+    let mut delete = false;
+    let days = fmt::field(&ask.dropped.to_string(), sep);
+    let unit = if ask.dropped == 1 { "day" } else { "days" };
+    let closed = question(
+        ctx,
+        style,
+        Id::new("delete sales history"),
+        &format!("Delete {days} {unit} of sales history?"),
+        |ui| {
+            crate::kit::cards::form_rows(ui, style, |rows| {
+                rows.narrow("Region", |ui| {
+                    parts::value(ui, style, &ask.request.name);
+                });
+                if let Some(keep) = ask.request.keep {
+                    rows.narrow("Keep", |ui| {
+                        parts::value(ui, style, &period_words(keep));
+                    });
+                }
+                if let Some((before, after)) = ask.sizes {
+                    let words = format!("{} to {}", size_text(before), size_text(after));
+                    rows.narrow("Disk space", |ui| {
+                        parts::value(ui, style, &parts::sized(&words, sep));
+                    });
+                }
+            });
+        },
+        |ui| {
+            // A day still on its way would be deleted without being counted.
+            let still = !markets::history_import::busy(ctx);
+            delete = add_enabled_button(ui, style, still, "Delete", ButtonKind::Primary).clicked();
+            cancel = add_button(ui, style, "Cancel", ButtonKind::Plain).clicked();
+        },
+    );
+    if delete {
+        match ask_for(cx, snapshot, &ask.request) {
+            Ok(Some(now)) if now.dropped != ask.dropped => {
+                panel.ask = Some(now);
+                ctx.request_repaint();
+                return;
+            }
+            Ok(_) => saves.accept(&ask.request),
+            Err(error) => cx
+                .notices
+                .push(Notice::error(format!("Market data: {error}"))),
+        }
+    }
+    if delete || cancel || closed {
+        // The row shows what is saved again: the new period, or the old one after Cancel.
+        panel.typed.remove(&ask.request.region);
+        panel.ask = None;
+        markets::history_import::release(ctx);
+    }
+}
+
+/// A period as the player reads it, such as `6 months`.
+fn period_words(days: i64) -> String {
+    if let Some((_, words)) = KEEP_CHOICES.iter().find(|(choice, _)| *choice == days) {
+        return (*words).to_owned();
+    }
+    let typed = Typed::of(days);
+    let words = Unit::ALL
+        .iter()
+        .find(|(unit, _)| *unit == typed.unit)
+        .map_or("", |(_, words)| words);
+    let words = if typed.text == "1" {
+        words.trim_end_matches('s')
+    } else {
+        words
+    };
+    format!("{} {words}", typed.text)
+}
+
+/// A day's rows of one region, or of them all with every region.
+fn rows_of(rows_a_day: &BTreeMap<u32, u64>, region: u32) -> Option<u64> {
+    if region != EVERY_REGION {
+        return rows_a_day.get(&region).copied();
+    }
+    if rows_a_day.is_empty() {
+        return None;
+    }
+    rows_a_day
+        .values()
+        .try_fold(0_u64, |sum, rows| sum.checked_add(*rows))
 }
 
 /// The Updated row's value: the day a run is fetching, a failed run, the saved time or not yet.
@@ -745,10 +1182,7 @@ fn disk_card(ui: &mut Ui, style: &Style, snapshot: &Snapshot) {
                 .as_ref()
                 .ok()
                 .and_then(|rows| rows.checked_mul(DAY_ROW_BYTES));
-            let planned = snapshot
-                .data
-                .rows_per_day
-                .and_then(|per_day| planned_bytes(per_day, snapshot.data.keep_days));
+            let planned = planned_total(snapshot);
             match planned.map(|future| now.map_or(future, |bytes| future.max(bytes))) {
                 Some(bytes) => {
                     parts::value(ui, style, &parts::sized(&size_text(bytes), sep));
@@ -761,29 +1195,152 @@ fn disk_card(ui: &mut Ui, style: &Style, snapshot: &Snapshot) {
     });
 }
 
-/// Saves the values the cards collected, returning whether any was saved.
-fn apply_saves(saves: &mut Saves, cx: &mut Shared) -> bool {
-    let mut changed = false;
-    if let Some(days) = saves.keep
-        && save_text(
-            &mut cx.store,
-            &mut cx.notices,
-            KEY_KEEP_DAYS,
-            &days.to_string(),
-        )
-    {
-        changed = true;
+/// The most the kept periods of the regions shown take, when a day's rows of any are known.
+fn planned_total(snapshot: &Snapshot) -> Option<u64> {
+    let data = &snapshot.data;
+    if data.periods.all_regions {
+        return planned_bytes(
+            rows_of(&data.rows_a_day, EVERY_REGION)?,
+            data.periods.every_region(),
+        );
     }
-    if let Some(on) = saves.all_regions {
-        let value = if on { "1" } else { "0" };
-        if save_text(&mut cx.store, &mut cx.notices, KEY_ALL_REGIONS, value) {
-            changed = true;
+    let mut total = None;
+    for region in shown_regions(snapshot) {
+        if let Some(rows) = data.rows_a_day.get(&region) {
+            let bytes = planned_bytes(*rows, data.periods.of(region))?;
+            total = Some(total.unwrap_or(0_u64).checked_add(bytes)?);
         }
     }
-    if let Some(ids) = &saves.extras
-        && save_extra_regions(&mut cx.store, &mut cx.notices, ids)
-    {
-        changed = true;
+    total
+}
+
+/// The regions that have a row while all regions is off.
+fn shown_regions(snapshot: &Snapshot) -> BTreeSet<u32> {
+    snapshot
+        .hubs
+        .iter()
+        .map(|hub| hub.region_id)
+        .chain(snapshot.extras.iter().map(|(id, _)| *id))
+        .collect()
+}
+
+/// Saves one region's period, or the one of them all.
+fn save_period(
+    store: &mut Store,
+    shown: &BTreeSet<u32>,
+    region: u32,
+    days: i64,
+) -> Result<(), String> {
+    settle_periods(store, shown)?;
+    if region == EVERY_REGION {
+        return store
+            .set_setting(KEY_KEEP_DAYS, &days.to_string())
+            .map_err(|error| period_error(&error));
+    }
+    let mut regions = saved_periods(store)?.regions.unwrap_or_default();
+    regions.insert(region, days);
+    save_periods(store, &regions)
+}
+
+/// Turns all regions on or off without dropping a day. On, they take the longest period of the
+/// regions, or the longest one ever saved when that would drop a stored day. Off, a region that
+/// would drop days keeps the period all of them had, and so does every other region with days.
+fn save_all_regions(
+    cx: &mut Shared,
+    ctx: &egui::Context,
+    shown: &BTreeSet<u32>,
+    on: bool,
+) -> Result<(), String> {
+    use markets::history_import::{days_dropped, split_every};
+    settle_periods(&mut cx.store, shown)?;
+    let periods = saved_periods(&mut cx.store)?;
+    let mut regions = periods.regions.clone().unwrap_or_default();
+    if on {
+        let own = shown.iter().map(|region| periods.of(*region)).max();
+        let own = own.unwrap_or(periods.every);
+        let (dropped, _) = days_dropped(cx, None, Some(own))?;
+        let days = if dropped == 0 { own } else { periods.longest() };
+        save_period(&mut cx.store, shown, EVERY_REGION, days)?;
+    } else {
+        let stored = cx
+            .store
+            .regions_with_history()
+            .map_err(|error| period_error(&error))?;
+        // Counting reads the whole history, so only the few regions in use are counted. The others
+        // just never get a shorter period.
+        for region in stored {
+            if !shown.contains(&region) {
+                regions.insert(region, periods.of(region).max(periods.every));
+            }
+        }
+        for region in shown {
+            let own = periods.of(*region);
+            let (dropped, _) = days_dropped(cx, Some(*region), Some(own))?;
+            let longer = own.max(periods.every);
+            regions.insert(*region, if dropped > 0 { longer } else { own });
+        }
+        save_periods(&mut cx.store, &regions)?;
+        split_every(cx, ctx, shown)?;
+    }
+    cx.store
+        .set_setting(KEY_ALL_REGIONS, if on { "1" } else { "0" })
+        .map_err(|error| period_error(&error))
+}
+
+/// Adds a region at the default period, or at the one it still has from an earlier hub.
+fn save_added(cx: &mut Shared, shown: &BTreeSet<u32>, region: u32) -> Result<(), String> {
+    settle_periods(&mut cx.store, shown)?;
+    let days = saved_periods(&mut cx.store)?.of(region);
+    save_period(&mut cx.store, shown, region, days)?;
+    let mut ids = extra_regions(&mut cx.store).map_err(|error| period_error(&error))?;
+    if !ids.contains(&region) {
+        ids.push(region);
+    }
+    save_extra_regions(&mut cx.store, &ids).map_err(|error| period_error(&error))
+}
+
+/// Removes an added region, its days and its period.
+fn save_removed(
+    cx: &mut Shared,
+    ctx: &egui::Context,
+    shown: &BTreeSet<u32>,
+    region: u32,
+) -> Result<(), String> {
+    settle_periods(&mut cx.store, shown)?;
+    let mut ids = extra_regions(&mut cx.store).map_err(|error| period_error(&error))?;
+    ids.retain(|id| *id != region);
+    save_extra_regions(&mut cx.store, &ids).map_err(|error| period_error(&error))?;
+    let mut regions = saved_periods(&mut cx.store)?.regions.unwrap_or_default();
+    regions.remove(&region);
+    save_periods(&mut cx.store, &regions)?;
+    markets::history_import::forget_region(cx, ctx, region)
+}
+
+/// Saves the values the cards collected, returning whether any was saved.
+fn apply_saves(
+    saves: &mut Saves,
+    ctx: &egui::Context,
+    snapshot: &Snapshot,
+    cx: &mut Shared,
+) -> bool {
+    let shown = shown_regions(snapshot);
+    let mut done = Vec::new();
+    if let Some((region, days)) = saves.keep {
+        done.push(save_period(&mut cx.store, &shown, region, days));
+    }
+    if let Some(on) = saves.all_regions {
+        done.push(save_all_regions(cx, ctx, &shown, on));
+    }
+    if let Some(region) = saves.added {
+        done.push(save_added(cx, &shown, region));
+    }
+    if let Some(region) = saves.removed {
+        done.push(save_removed(cx, ctx, &shown, region));
+    }
+    let mut changed = !done.is_empty();
+    for error in done.into_iter().filter_map(Result::err) {
+        cx.notices
+            .push(Notice::error(format!("Market data: {error}")));
     }
     for (key, value) in saves.ages.drain(..) {
         if save_text(&mut cx.store, &mut cx.notices, key, &value.to_string()) {
@@ -794,21 +1351,12 @@ fn apply_saves(saves: &mut Saves, cx: &mut Shared) -> bool {
 }
 
 /// Saves the extra region ids joined with commas; an empty list clears the setting.
-fn save_extra_regions(store: &mut Store, notices: &mut Vec<Notice>, ids: &[u32]) -> bool {
+fn save_extra_regions(store: &mut Store, ids: &[u32]) -> Result<(), StoreError> {
     if ids.is_empty() {
-        match store.clear_setting(KEY_EXTRA_REGIONS) {
-            Ok(()) => true,
-            Err(error) => {
-                notices.push(Notice::error(format!(
-                    "Market data: could not clear {KEY_EXTRA_REGIONS}: {error}"
-                )));
-                false
-            }
-        }
-    } else {
-        let text = ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-        save_text(store, notices, KEY_EXTRA_REGIONS, &text)
+        return store.clear_setting(KEY_EXTRA_REGIONS);
     }
+    let text = ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    store.set_setting(KEY_EXTRA_REGIONS, &text)
 }
 
 /// The saved hubs' From and To, or the old Main run route's two stations when no hub is saved.
@@ -970,29 +1518,64 @@ fn read_whole(
     }
 }
 
-/// A saved keep choice, or `None` when it is missing or bad.
-fn read_keep_days(store: &mut Store, notices: &mut Vec<Notice>) -> Option<i64> {
-    let text = stored(store, notices, KEY_KEEP_DAYS)?;
-    match text.parse::<i64>() {
-        Ok(value) if KEEP_CHOICES.iter().any(|(days, _)| *days == value) => Some(value),
-        _ => {
-            bad_value(store, notices, KEY_KEEP_DAYS);
-            None
-        }
+/// Saves every region's period as [`saved_periods`] reads it now, each region with a stored day too.
+fn settle_longer(store: &mut Store) -> Result<(), String> {
+    settle_periods(store, &BTreeSet::new())?;
+    let periods = saved_periods(store)?;
+    let stored = store
+        .regions_with_history()
+        .map_err(|error| period_error(&error))?;
+    let mut regions = periods.regions.clone().unwrap_or_default();
+    for region in stored {
+        regions.insert(region, periods.of(region));
     }
+    save_periods(store, &regions)
 }
 
-/// A saved on or off switch, or the default when it is missing or bad.
-fn read_flag(store: &mut Store, notices: &mut Vec<Notice>, key: &str, default: bool) -> bool {
-    let Some(text) = stored(store, notices, key) else {
-        return default;
-    };
-    match text.as_str() {
-        "1" => true,
-        "0" => false,
-        _ => {
-            bad_value(store, notices, key);
-            default
+/// The saved periods. A period this page cannot use shows a notice and is cleared, after one that
+/// holds every stored day is saved in its place.
+fn read_periods(store: &mut Store, notices: &mut Vec<Notice>) -> Option<Periods> {
+    let days_bad = stored(store, notices, KEY_KEEP_DAYS).is_some_and(|text| {
+        !text
+            .parse::<i64>()
+            .is_ok_and(|days| (MIN_KEEP_DAYS..=MAX_KEEP_DAYS).contains(&days))
+    });
+    let regions_bad =
+        stored(store, notices, KEY_KEEP_REGIONS).is_some_and(|text| parse_periods(&text).is_none());
+    if days_bad || regions_bad {
+        match saved_periods(store) {
+            // The period read in its place is saved first, so clearing the text shortens nothing.
+            Ok(periods) => {
+                save_text(store, notices, KEY_KEEP_DAYS, &periods.every.to_string());
+            }
+            Err(error) => {
+                notices.push(Notice::error(format!("Market data: {error}")));
+                return None;
+            }
+        }
+        if regions_bad {
+            bad_value(store, notices, KEY_KEEP_REGIONS);
+        } else {
+            notices.push(Notice::error(format!(
+                "Market data: {KEY_KEEP_DAYS} had a value this page cannot use."
+            )));
+        }
+    }
+    let switch_bad = stored(store, notices, KEY_ALL_REGIONS)
+        .is_some_and(|text| !matches!(text.as_str(), "0" | "1"));
+    if switch_bad {
+        // The longer periods are written down before the text is cleared and reads as off.
+        if let Err(error) = settle_longer(store) {
+            notices.push(Notice::error(format!("Market data: {error}")));
+            return None;
+        }
+        bad_value(store, notices, KEY_ALL_REGIONS);
+    }
+    match saved_periods(store) {
+        Ok(periods) => Some(periods),
+        Err(error) => {
+            notices.push(Notice::error(format!("Market data: {error}")));
+            None
         }
     }
 }
@@ -1077,7 +1660,7 @@ mod tests {
         assert_eq!(size_text(999), "999 B");
         assert_eq!(size_text(17_500_001), "17.5 MB");
         assert_eq!(size_text(21_000_275), "21 MB");
-        assert_eq!(planned_bytes(1_555, 365), Some(21_000_275));
+        assert_eq!(planned_bytes(1_555, 365), Some(23_838_150));
         assert_eq!(planned_bytes(1, -1), None);
     }
 
