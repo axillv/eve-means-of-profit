@@ -1,5 +1,14 @@
 //! The Fees and skills section: the skills and standings of the character who sells, which set the
 //! sales tax and the broker fee paid at Jita 4-4, and a broker fee typed by hand.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use egui::Ui;
 use mop_core::fees::{Standing, npc_broker_rate, sales_tax_rate};

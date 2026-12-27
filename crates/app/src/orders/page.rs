@@ -1,5 +1,14 @@
 //! The Orders page: the fee bill over the Wallet journal and the open orders table with how each
 //! order stands against its market.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};

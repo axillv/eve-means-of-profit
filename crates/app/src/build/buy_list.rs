@@ -1,5 +1,14 @@
 //! The buy list of a plan: what to buy, what each line costs, and what each freight service on the
 //! plan's route charges to carry it. Nothing here draws.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::collections::BTreeMap;
 

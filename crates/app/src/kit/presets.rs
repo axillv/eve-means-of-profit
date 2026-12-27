@@ -2,6 +2,15 @@
 //!
 //! A Cargo or Budget chip offers a few named numbers plus a one-off number the player types. The
 //! chip shows the number in force and opens a small popup to pick another one.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use egui::{
     Align, Area, CornerRadius, Frame, Id, Key, Layout, Order, Rect, Response, RichText, Sense,

@@ -1,5 +1,14 @@
 //! The Wallet page's pure model: the ledger over the ticked characters, the trades and the
 //! journal lines shown by the period and filters. No store, network or clock.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 

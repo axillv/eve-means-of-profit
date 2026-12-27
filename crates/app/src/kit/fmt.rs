@@ -2,6 +2,15 @@
 //!
 //! Every number the pages show comes through here, so a page never formats ISK, a count or a
 //! rate itself and every page follows the player's chosen separators.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use mop_core::money::Money;
 use mop_core::volume::Volume;

@@ -2,6 +2,15 @@
 //! and the filters that say what counts. Each field is checked on every change, its error shows
 //! under it, and Save stays off while one has an error. Save runs on the worker; a refusal from the
 //! store stays in the window.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};

@@ -4,6 +4,15 @@
 //!
 //! The page keeps its state in one object, held in the egui context under one id. Jobs on the worker send [`Msg`]s over a channel the page owns; [`show`] takes them
 //! in at the start of the frame.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 pub mod accounts;
 mod jeve;

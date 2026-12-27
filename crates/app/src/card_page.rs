@@ -3,6 +3,15 @@
 //!
 //! The player hides the cards they do not need; the hidden ones are saved per page, and the last
 //! shown card can never be hidden.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use egui::{Align, Frame, Id, Layout, ScrollArea, Ui, vec2};
 

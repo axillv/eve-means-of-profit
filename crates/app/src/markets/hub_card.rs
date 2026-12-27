@@ -1,5 +1,14 @@
 //! The hub card: one trade hub's seven-day sales, fees and net, its settings button and its
 //! Buy, Sell, Budget and Cargo chips.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use egui::{Context, FontId, Rect, Sense, TextStyle, Ui, pos2, vec2};
 use mop_core::money::Money;

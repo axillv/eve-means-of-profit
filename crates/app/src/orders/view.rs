@@ -1,4 +1,13 @@
 //! The rows, counts and hover receipts of the Orders page.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use egui::{Color32, Ui};
 use mop_core::industry::TypeId;

@@ -2,6 +2,15 @@
 //! the columns of the Summary, Standard and Technical levels. Four named views set the question
 //! and the sort; a Blueprint filter and a skills toggle narrow the rows. The dead ends are left
 //! out of the ranking and counted on a line under the table, each reason a toggle showing its rows.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};

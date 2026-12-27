@@ -1,5 +1,14 @@
 //! The `Build what is short` button: the stockpile's short rows as one plan, or the rows that
 //! cannot be built left out.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 

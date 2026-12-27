@@ -2,6 +2,15 @@
 //! period, the ages at which the Markets header marks data stale, and the disk room it takes. The
 //! store is read when the section opens, after its own changes, every ten seconds while it stays
 //! open and when a sales history run ends.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 

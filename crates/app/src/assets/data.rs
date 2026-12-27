@@ -1,5 +1,14 @@
 //! What the Assets page reads once: the character stock, the game data, the held market file,
 //! the price rules and the player's hubs. The page draws and sorts only what [`read`] built.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

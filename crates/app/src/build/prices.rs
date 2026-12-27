@@ -2,6 +2,15 @@
 //! worker thread owns the market and is the only one to download; after each download it copies
 //! the rows into [`Held`], which the page reads, so a download never holds up a frame.
 //! Prices the player types are kept here too, per plan, for the rest of the session.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::collections::BTreeMap;
 use std::panic::{self, AssertUnwindSafe};

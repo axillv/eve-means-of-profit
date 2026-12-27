@@ -1,5 +1,14 @@
 //! The Accounts card: the player's accounts, their characters and PLEX counts, and the controls
 //! that add, rename and set PLEX on them.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use egui::{
     Align, Area, Button, Id, Key, Label, Layout, Order, Rect, RichText, Sense, Ui, pos2, vec2,

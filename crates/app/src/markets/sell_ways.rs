@@ -2,6 +2,15 @@
 //!
 //! "Sell now" sells into the hub's buy orders; "List" places a sell order one step under the
 //! cheapest ask. Both totals are exact: tax, the list broker fee and freight are counted once.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::collections::BTreeMap;
 

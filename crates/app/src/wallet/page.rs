@@ -1,4 +1,13 @@
 //! The Wallet page: the setup card, the ledger, the trades and the journal over the kept history.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::cell::Cell as Flag;
 use std::collections::{BTreeMap, BTreeSet};

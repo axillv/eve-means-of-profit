@@ -1,6 +1,15 @@
 //! The Price history section of the Settings page: the readings kept for each market, how long they
 //! are kept and how much room they take, with the settings that change them. Sizes are estimates;
 //! the card footer shows the database file's real size.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::collections::BTreeMap;
 

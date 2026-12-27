@@ -1,5 +1,14 @@
 //! The hover receipt of a Restock or Explore row: the asks, the player's position, demand,
 //! tags, restock lines, profits and buys, laid out from data the caller already worked out.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use egui::{Align, CornerRadius, Frame, Label, Layout, Margin, RichText, Sense, Ui, vec2};
 use mop_core::fees::{BrokerFee, broker_charge};

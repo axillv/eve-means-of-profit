@@ -1,6 +1,15 @@
 //! The first-run screens: checking, downloading and importing the game data, the welcome that
 //! offers trying without a login or importing from jEve, and the two ways a start can stop short
 //! (cancelled, or failed).
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use egui::{ProgressBar, RichText, Ui};
 

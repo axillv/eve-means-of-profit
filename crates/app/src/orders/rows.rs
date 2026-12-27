@@ -1,5 +1,14 @@
 //! The data of the Orders table: every market order of the login characters, with how it stands
 //! against The Forge's best price. Nothing here draws or asks the network.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use mop_core::format::group_thousands;
 use mop_core::money::Money;

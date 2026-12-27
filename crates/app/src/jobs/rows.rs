@@ -1,5 +1,14 @@
 //! The data of the Jobs table: every job of the login characters, with what it makes, when it ends
 //! and the plans it can be linked to. Nothing here draws or asks the network.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
