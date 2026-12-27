@@ -11,7 +11,7 @@ use mop_core::job_cost::JobCost;
 use mop_core::make_or_buy::{Choice, Reason};
 use mop_core::money::Money;
 use mop_core::plan::{Plan, PlanProduct};
-use mop_core::plan_cost::{CostParts, PlanTotals, plan_totals, value_of};
+use mop_core::plan_cost::{CostParts, OutOfRange, PlanTotals, Valued, plan_totals, value_of};
 use mop_core::reserve;
 use mop_core::stock::{CharacterId, LocationId};
 use mop_core::volume::Volume;
@@ -59,6 +59,22 @@ pub(crate) struct Economics {
     pub(crate) profit: Figure,
     /// The parts of the cost, for its hover.
     pub(crate) parts: CostParts,
+}
+
+impl Economics {
+    /// No amounts, and the reason on each.
+    fn unknown(reason: &str) -> Self {
+        let figure = Figure {
+            value: None,
+            missing: vec![reason.to_owned()],
+        };
+        Self {
+            cost: figure.clone(),
+            sell: figure.clone(),
+            profit: figure,
+            parts: CostParts::default(),
+        }
+    }
 }
 
 /// One plan of the Plans list.
@@ -492,7 +508,15 @@ pub(crate) fn work(loaded: &Loaded, sources: &Sources, cx: &mut Shared) -> Resul
     let now = (cx.clock)();
     let costs = costs::compute(loaded, sources, &plan, cx);
     let lines = costs::counted_lines(&costs.inventions);
-    let bought = buy_list::work(loaded, sources, &plan, &lines, cx, now)?;
+    let bought = buy_list::work(
+        loaded,
+        sources,
+        &plan,
+        &lines,
+        &costs.inventions.left_out,
+        cx,
+        now,
+    )?;
     Ok(Worked {
         plan,
         costs,
@@ -553,7 +577,7 @@ fn show_plan(
         }
     };
     shown.economics = if loaded.made.is_empty() {
-        add_up(loaded, sources, &worked, cx)
+        add_up(loaded, sources, &worked, &worked, cx)
     } else {
         economics(loaded, sources, cx)
     };
@@ -577,29 +601,30 @@ fn show_plan(
     shown
 }
 
-/// The whole plan's money. Units the linked jobs already make are costed like the rest, so the
-/// profit does not move when a job starts.
+/// The whole plan's money. What the linked jobs already took is valued at today's prices like stock,
+/// and only what is still to buy is charged freight, so starting a job does not move the profit.
 pub(crate) fn economics(loaded: &Loaded, sources: &Sources, cx: &mut Shared) -> Economics {
     let whole = Loaded {
         made: BTreeMap::new(),
         ..loaded.clone()
     };
-    match work(&whole, sources, cx) {
-        Ok(worked) => add_up(&whole, sources, &worked, cx),
-        Err(_) => Economics::default(),
+    let worked = match work(&whole, sources, cx) {
+        Ok(worked) => worked,
+        Err(reason) => return Economics::unknown(&reason),
+    };
+    if loaded.made.is_empty() {
+        return add_up(&whole, sources, &worked, &worked, cx);
+    }
+    match work(loaded, sources, cx) {
+        Ok(left) => add_up(&whole, sources, &worked, &left, cx),
+        Err(reason) => Economics::unknown(&reason),
     }
 }
 
-fn add_up(loaded: &Loaded, sources: &Sources, worked: &Worked, cx: &mut Shared) -> Economics {
+/// What the plan's products sell for on the market. A typed price is what the player pays, not what a
+/// product sells for, so it is not read here.
+fn sold_value(loaded: &Loaded, sources: &Sources) -> Result<Valued, OutOfRange> {
     let rule = loaded.record.price_rule;
-    let price_of = |type_id: TypeId| {
-        loaded
-            .typed
-            .get(&type_id)
-            .map(|typed| typed.per_unit)
-            .or_else(|| prices::live(&sources.held, type_id, rule).map(|live| live.per_unit))
-    };
-    // A typed price is what the player pays, not what a product sells for.
     let sell_prices: BTreeMap<TypeId, Money> = loaded
         .products
         .iter()
@@ -608,13 +633,38 @@ fn add_up(loaded: &Loaded, sources: &Sources, worked: &Worked, cx: &mut Shared) 
             Some((product.type_id, live.per_unit))
         })
         .collect();
-    let sold = value_of(
+    let units = loaded
+        .products
+        .iter()
+        .map(|product| (product.type_id, product.quantity));
+    value_of(units, &sell_prices)
+}
+
+/// Adds up `worked`, the whole plan, of which `left` is still to do.
+fn add_up(
+    loaded: &Loaded,
+    sources: &Sources,
+    worked: &Worked,
+    left: &Worked,
+    cx: &mut Shared,
+) -> Economics {
+    const RANGE: &str = "the amounts do not fit the supported range";
+    let to_buy: BTreeMap<TypeId, u64> = left
+        .bought
+        .list
+        .rows
+        .iter()
+        .map(|row| (row.type_id, row.to_buy))
+        .collect();
+    let rule = loaded.record.price_rule;
+    let price_of = |type_id: TypeId| {
         loaded
-            .products
-            .iter()
-            .map(|product| (product.type_id, product.quantity)),
-        &sell_prices,
-    );
+            .typed
+            .get(&type_id)
+            .map(|typed| typed.per_unit)
+            .or_else(|| prices::live(&sources.held, type_id, rule).map(|live| live.per_unit))
+    };
+    let sold = sold_value(loaded, sources);
     let used: Vec<(TypeId, u64)> = worked
         .plan
         .steps
@@ -626,7 +676,13 @@ fn add_up(loaded: &Loaded, sources: &Sources, worked: &Worked, cx: &mut Shared) 
                 .list
                 .rows
                 .iter()
-                .map(|row| (row.type_id, row.from_stock)),
+                // Whatever is not to buy any more came from stock, or went into a job that did.
+                .map(|row| {
+                    let still = to_buy.get(&row.type_id).copied().unwrap_or(0);
+                    // A floor at 0 is meant here: a line can need less in all than is left to buy
+                    // once stock went to another line, and then none of it came from stock.
+                    (row.type_id, row.needed.saturating_sub(still))
+                }),
         )
         .collect();
     let used_prices: BTreeMap<TypeId, Money> = used
@@ -640,10 +696,10 @@ fn add_up(loaded: &Loaded, sources: &Sources, worked: &Worked, cx: &mut Shared) 
         missing: Vec::new(),
     });
     let (Ok(sold), Ok(held)) = (sold, held) else {
-        return Economics::default();
+        return Economics::unknown(RANGE);
     };
     let mut name = |type_id: TypeId| type_name(type_id, cx.sde.as_ref(), &mut cx.notices);
-    let mut missing: Vec<String> = worked.bought.missing.clone();
+    let mut missing: Vec<String> = left.bought.missing.clone();
     for type_id in &held.unpriced {
         let line = format!("{}: no price", name(*type_id));
         if !missing.contains(&line) {
@@ -658,17 +714,17 @@ fn add_up(loaded: &Loaded, sources: &Sources, worked: &Worked, cx: &mut Shared) 
         .map(|type_id| format!("{}: no price", name(*type_id)))
         .collect();
     let (Some(job_total), Some(fee_total)) = (jobs.value, fees.value) else {
-        return Economics::default();
+        return Economics::unknown(jobs.missing.first().map_or(RANGE, String::as_str));
     };
     let parts = CostParts {
-        to_buy: worked.bought.list.value,
-        freight: worked.bought.delivered.freight,
+        to_buy: left.bought.list.value,
+        freight: left.bought.delivered.freight,
         jobs: job_total,
         invention: fee_total,
         from_stock: held.value,
     };
     let Ok(PlanTotals { cost, sell, profit }) = plan_totals(&parts, sold.value) else {
-        return Economics::default();
+        return Economics::unknown(RANGE);
     };
     // Without any price for the products there is nothing to compare the cost with.
     let sellable = sold.unpriced.len() < loaded.products.len();
@@ -703,7 +759,7 @@ fn job_figure(worked: &Worked, cx: &mut Shared) -> Figure {
     if costs.pending {
         return Figure {
             value: Some(Money::ZERO),
-            missing: vec!["Job cost: EVE's cost data is not loaded yet".to_owned()],
+            missing: vec![format!("Job cost: {}", costs::NOT_LOADED)],
         };
     }
     let mut missing = Vec::new();
@@ -1266,7 +1322,13 @@ mod tests {
         assert_eq!((row.need, row.own, row.running, row.left), (10, 3, 3, 7));
         // Seven runs take 3,563 Tritanium; 1,000 are held.
         assert_eq!(buy_of(&shown, TRITANIUM).buy, 2_563);
-        assert_eq!(shown.economics, before);
+        let after = &shown.economics;
+        assert_eq!(after.cost, before.cost);
+        assert_eq!(after.sell, before.sell);
+        assert_eq!(after.profit, before.profit);
+        // 10,252 + 490 + 1,400 + 11,200 are left to buy; the rest is what the job took.
+        assert_eq!(after.parts.to_buy, isk("23342.00"));
+        assert_eq!(after.parts.from_stock, isk("15718.00"));
     }
 
     #[test]
@@ -1447,5 +1509,207 @@ mod tests {
         assert_ne!(kept, now, "the new prices ask for a load");
         // The load's own write alone asks for none.
         assert_eq!(kept.store_revision, now.store_revision);
+    }
+
+    /// The industry data as EVE gives it, with no adjusted price, and one facility in Jita.
+    fn facility_in_jita(cx: &mut Shared) -> i64 {
+        use mop_esi::character_data::Fetched;
+        use mop_esi::industry::CostIndices;
+        const JITA: u32 = 30_000_142;
+        let indices = CostIndices {
+            manufacturing: Some(mop_core::money::Rate::from_ppm(50_000)),
+            ..CostIndices::default()
+        };
+        cx.industry.systems = Some(Fetched {
+            data: BTreeMap::from([(JITA, indices)]),
+            fetched_at: NOW,
+            last_modified: None,
+            expires: None,
+        });
+        cx.industry.prices = Some(Fetched {
+            data: BTreeMap::new(),
+            fetched_at: NOW,
+            last_modified: None,
+            expires: None,
+        });
+        let raitaru = mop_sde::Facility {
+            structure: Some(35_825),
+            security: mop_sde::Security::High,
+            rigs: Vec::new(),
+        };
+        let id = cx.store.add_facility("Raitaru", &raitaru).expect("saved");
+        let costs = mop_store::FacilityCosts {
+            system: Some(JITA),
+            tax: Some(mop_core::money::Rate::from_ppm(10_000)),
+        };
+        cx.store.set_facility_costs(id, &costs).expect("saved");
+        id
+    }
+
+    #[test]
+    fn the_first_product_fills_a_plan_saved_without_one() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        let empty = PlanProduct {
+            type_id: 0,
+            quantity: 4,
+        };
+        let record = first_record(
+            "New plan".to_owned(),
+            empty,
+            PriceRule::SellFivePercent,
+            BTreeSet::new(),
+        );
+        let id = cx.store.create_plan(&record, NOW).expect("saved");
+        let (mut data, mut selected) = (PageData::default(), Some(id));
+        data.ensure(&mut selected, &mut cx);
+        assert!(data.shown.as_ref().is_some_and(|plan| plan.error.is_some()));
+        actions::change(id, Change::AddProduct(RIFTER), &data.game, &mut cx);
+        let rifters = PlanProduct {
+            type_id: RIFTER,
+            quantity: 4,
+        };
+        assert_eq!(cx.store.plan_products(id).expect("read"), [rifters]);
+        data.ensure(&mut selected, &mut cx);
+        assert_eq!(
+            data.shown.as_ref().and_then(|plan| plan.error.clone()),
+            None
+        );
+    }
+
+    #[test]
+    fn datacores_without_a_price_stay_on_the_buy_list_and_are_named() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (mut cx, mut data, mut selected) = drones(&dir);
+        let id = selected.expect("a plan is selected");
+        actions::change(id, Change::AddProduct(HOBGOBLIN_II), &data.game, &mut cx);
+        // Neither EVE's cost data nor a datacore price is there.
+        data.ensure(&mut selected, &mut cx);
+        let shown = data.shown.as_ref().expect("the plan is shown");
+        let datacores: Vec<&BuyRow> = shown
+            .buy
+            .iter()
+            .filter(|row| row.name.starts_with("Datacore"))
+            .collect();
+        assert_eq!(datacores.len(), 2, "{:?}", shown.buy);
+        for row in datacores {
+            assert!(row.buy > 0);
+            assert_eq!(row.cost, None);
+            assert!(
+                shown
+                    .buy_totals
+                    .missing
+                    .contains(&format!("{}: no price", row.name)),
+                "{:?}",
+                shown.buy_totals.missing
+            );
+            let line = format!("{}\t{}", row.name, row.buy);
+            assert!(shown.buy_totals.multibuy.contains(&line));
+        }
+    }
+
+    #[test]
+    fn a_job_that_used_the_hangar_leaves_cost_and_profit_as_they_were() {
+        use mop_core::freight::RateCard;
+        let dir = TempDir::new().expect("a temp folder");
+        let (mut cx, mut data, mut selected) = drones(&dir);
+        let id = selected.expect("a plan is selected");
+        let route = cx.store.add_route(30_000_142, 30_002_187).expect("saved");
+        let card = RateCard {
+            minimum: Some(isk("100000.00")),
+            ..RateCard::default()
+        };
+        cx.store
+            .add_service(
+                route,
+                "Courier",
+                &card,
+                mop_sde::map::RouteKind::Shortest,
+                Some(9),
+            )
+            .expect("saved");
+        let owned = "Tritanium\t5090\nPyerite\t70\nIsogen\t40\nNocxium\t20";
+        let game = &data.game;
+        actions::change(id, Change::Route(Some(route)), game, &mut cx);
+        actions::change(id, Change::Stock(PlanStock::Pasted), game, &mut cx);
+        actions::change(id, Change::Pasted(owned.to_owned()), game, &mut cx);
+        data.ensure(&mut selected, &mut cx);
+        let before = data.shown.clone().expect("the plan is shown");
+        assert_eq!(before.buy_totals.lines, 0);
+        assert_eq!(before.economics.parts.freight, Money::ZERO);
+        // 20,360 + 700 + 2,000 + 16,000 of minerals from the hangar.
+        assert_eq!(before.economics.cost.value, Some(isk("39060.00")));
+
+        // The job takes the minerals and makes all ten.
+        actions::change(id, Change::Pasted(String::new()), &data.game, &mut cx);
+        cx.claims
+            .set_made(BTreeMap::from([(id, BTreeMap::from([(HOBGOBLIN_I, 10)]))]));
+        let sources = Sources::read(&mut cx, &data.game);
+        let loaded = state::load(id, &data.game.recipes, &mut cx).expect("the plan loads");
+        let after = economics(&loaded, &sources, &mut cx);
+        assert_eq!(after, before.economics);
+    }
+
+    #[test]
+    fn a_copy_keeps_the_jobs_its_quantities_already_count() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (mut cx, _, selected) = drones(&dir);
+        let id = selected.expect("a plan is selected");
+        let jobs = BTreeSet::from([503]);
+        crate::claims::save_counted_jobs(&mut cx.store, id, &jobs).expect("saved");
+        let copy = actions::duplicate(id, &mut cx).expect("the plan is copied");
+        let counted =
+            |cx: &Shared, id| crate::claims::counted_jobs(&cx.store, id).expect("the jobs read");
+        assert_eq!(counted(&cx, copy), jobs);
+        actions::delete(copy, &mut cx);
+        assert_eq!(counted(&cx, copy), BTreeSet::new());
+    }
+
+    #[test]
+    fn the_first_facility_settles_a_plan_nobody_changed() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (mut cx, mut data, mut selected) = drones(&dir);
+        data.ensure(&mut selected, &mut cx);
+        let facility = facility_in_jita(&mut cx);
+        let product = PlanProduct {
+            type_id: HOBGOBLIN_II,
+            quantity: 10,
+        };
+        let fresh = actions::create(product, &data.game, &mut cx).expect("made");
+        let touched = actions::create(product, &data.game, &mut cx).expect("made");
+        actions::change(
+            touched,
+            Change::Make(HOBGOBLIN_I, false),
+            &data.game,
+            &mut cx,
+        );
+        let builds = |cx: &mut Shared, id| {
+            let plan = cx.store.plan(id).expect("read").expect("the plan");
+            plan.build.contains(&HOBGOBLIN_I)
+        };
+        assert!(!builds(&mut cx, fresh), "a new plan starts by buying it");
+        for id in [fresh, touched] {
+            let pick = Change::Manufacturing(Some(facility));
+            actions::change(id, pick, &data.game, &mut cx);
+        }
+        // A Hobgoblin I sells for 27,500 and its minerals cost 3,906.
+        assert!(builds(&mut cx, fresh));
+        assert!(!builds(&mut cx, touched), "the player's own side stays");
+    }
+
+    #[test]
+    fn undo_brings_back_the_sides_a_reset_replaced() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (mut cx, data, selected) = drones(&dir);
+        let id = selected.expect("a plan is selected");
+        actions::change(id, Change::Make(HOBGOBLIN_II, true), &data.game, &mut cx);
+        let undo = actions::sides(id, &mut cx).expect("the sides read");
+        actions::change(id, Change::Reset, &data.game, &mut cx);
+        let switched = |cx: &Shared| state::switched(&cx.store, id).expect("the parts read");
+        assert_eq!(switched(&cx), BTreeSet::new());
+        actions::restore(&undo, &mut cx);
+        assert_eq!(switched(&cx), BTreeSet::from([HOBGOBLIN_II]));
+        let plan = cx.store.plan(id).expect("read").expect("the plan");
+        assert_eq!(plan.build, BTreeSet::from([HOBGOBLIN_II]));
     }
 }

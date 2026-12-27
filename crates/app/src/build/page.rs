@@ -57,6 +57,8 @@ pub(crate) struct Controls {
     /// The card on screen when only one fits: the parts, or the buy list.
     pub(crate) card: usize,
     pub(crate) price: buys::PriceEdit,
+    /// What the last Reset replaced, until the player changes something else.
+    pub(crate) undo: Option<actions::Sides>,
 }
 
 /// What every part of the page draws with.
@@ -210,6 +212,10 @@ fn plan(
     // The cards take what the setup card leaves of the window, wherever the page is scrolled to.
     let above = ui.next_widget_position().y - top;
     let size = vec2(ui.available_width(), (window - above).max(CARDS_HEIGHT));
+    let undo = controls
+        .undo
+        .as_ref()
+        .is_some_and(|sides| sides.plan == shown.id);
     if size.x < SIDE_BY_SIDE {
         let mut picked = None;
         let current = controls.card.min(1);
@@ -220,7 +226,7 @@ fn plan(
         ui.allocate_ui_with_layout(size, column, |ui| {
             if current == 0 {
                 let filter = &mut controls.parts_filter;
-                parts::card(ui, look, shown, &data.game, filter, tabs, asked);
+                parts::card(ui, look, shown, &data.game, undo, filter, tabs, asked);
             } else {
                 let filter = &mut controls.buy_filter;
                 buys::card(ui, look, shown, filter, &mut controls.price, tabs, asked);
@@ -243,6 +249,7 @@ fn plan(
                 look,
                 shown,
                 &data.game,
+                undo,
                 &mut controls.parts_filter,
                 title,
                 asked,
@@ -508,7 +515,18 @@ fn apply(page: &mut BuildPage, action: Action, ui: &Ui, cx: &mut Shared) {
         Action::Stage(id, stage) => actions::stage(id, stage, cx),
         Action::Plan(change) => {
             if let Some(id) = page.selected {
+                page.controls.undo = if change == actions::Change::Reset {
+                    actions::sides(id, cx)
+                } else {
+                    None
+                };
                 actions::change(id, change, &page.data.game, cx);
+                page.changed = true;
+            }
+        }
+        Action::UndoReset => {
+            if let Some(sides) = page.controls.undo.take() {
+                actions::restore(&sides, cx);
                 page.changed = true;
             }
         }

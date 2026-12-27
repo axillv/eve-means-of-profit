@@ -7,6 +7,7 @@ use mop_core::freight::Packing;
 use mop_core::industry::{RecipeBook, TypeId};
 use mop_core::plan::PlanProduct;
 use mop_core::stock::{CharacterId, Places, StockScope};
+use mop_core::stockpile::counts_job;
 use mop_sde::Sde;
 use mop_store::PlanRecord;
 use mop_store::Store;
@@ -162,30 +163,55 @@ pub(crate) fn clicked(
 /// Remembers which jobs the plan's quantities already take into account, so linking one of them to
 /// the plan does not take it off a second time.
 fn remember_counted(plan: i64, contents: &Contents, recipes: &RecipeBook, cx: &mut Shared) {
-    let counts_jobs: BTreeMap<TypeId, bool> = split(&contents.rows, recipes)
+    let products: BTreeSet<TypeId> = split(&contents.rows, recipes)
         .products
         .iter()
-        .filter_map(|product| {
-            let row = contents
-                .rows
-                .iter()
-                .find(|row| row.type_id == product.type_id)?;
-            Some((row.type_id, row.by_source.jobs > 0))
-        })
+        .map(|product| product.type_id)
         .collect();
+    if let Err(error) = save_counted(plan, contents.id, &products, cx) {
+        report(cx, format!("Could not save the plan: {error}"));
+    }
+}
+
+fn save_counted(
+    plan: i64,
+    stockpile: i64,
+    products: &BTreeSet<TypeId>,
+    cx: &mut Shared,
+) -> mop_store::Result<()> {
+    let assignments = cx.store.job_assignments()?;
+    let filters = cx
+        .store
+        .stockpile(stockpile)?
+        .map_or_else(Vec::new, |stockpile| stockpile.filters);
+    let sde = cx.sde.as_ref();
+    let locate = |place| sde.and_then(|sde| super::locate(sde, &cx.session, place));
+    let mut running = BTreeSet::new();
+    for job in &cx.claims.running {
+        // The stockpile leaves out a job that makes a part for another plan.
+        let for_a_part = match assignments.get(&job.job_id) {
+            Some(&linked) => !cx
+                .store
+                .plan_products(linked)?
+                .iter()
+                .any(|product| product.type_id == job.product),
+            None => false,
+        };
+        if products.contains(&job.product)
+            && !for_a_part
+            && counts_job(&filters, job.character_id, job.place, &locate)
+        {
+            running.insert(job.job_id);
+        }
+    }
     let characters: Vec<_> = cx
         .session
         .characters()
         .iter()
         .filter_map(|character| cx.session.character_data(character.id))
         .collect();
-    let saved = cx.store.job_assignments().and_then(|assignments| {
-        let jobs = claims::jobs_already_counted(&characters, &assignments, plan, &counts_jobs);
-        claims::save_counted_jobs(&mut cx.store, plan, &jobs)
-    });
-    if let Err(error) = saved {
-        report(cx, format!("Could not save the plan: {error}"));
-    }
+    let jobs = claims::jobs_already_counted(&characters, &assignments, plan, products, &running);
+    claims::save_counted_jobs(&mut cx.store, plan, &jobs)
 }
 
 /// Creates a plan named `<stockpile name> (short)` or the first free number after it, with `first`
@@ -946,6 +972,65 @@ mod tests {
         assert_eq!(
             store.stockpile_plans().expect("the links"),
             BTreeMap::from([(id, kit)])
+        );
+    }
+
+    #[test]
+    fn only_the_jobs_the_stockpile_counts_are_remembered() {
+        use mop_core::reserve::RunningJob;
+        use mop_core::stockpile::{Characters, Filter, Source, Stockpile};
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        let kit = kit(&mut cx.store);
+        cx.store
+            .save_stockpile(&Stockpile {
+                id: kit,
+                name: "Kit".to_owned(),
+                group: None,
+                multiplier: 1,
+                targets: Vec::new(),
+                includes: Vec::new(),
+                filters: vec![Filter {
+                    characters: Characters::All,
+                    place: Place::Location(JITA_4_4),
+                    sources: [Source::Jobs].into(),
+                }],
+                warn_under: mop_core::stockpile::DEFAULT_WARN_UNDER,
+                freight: None,
+                materials_at: Place::Everywhere,
+            })
+            .expect("the stockpile is saved");
+        let plan = saved(&mut cx.store, "Kit (short)");
+        let job = |job_id, units, place| RunningJob {
+            job_id,
+            character_id: MAIN,
+            product: RIFTER,
+            units,
+            place,
+        };
+        // 5 for Jita, which the stockpile counts, and 3 for Amarr, which it does not. The third
+        // delivers to Jita too, but makes a part for a plan of Hobgoblins.
+        cx.claims.running = vec![
+            job(501, 5, JITA_4_4),
+            job(502, 3, 60_008_494),
+            job(503, 1, JITA_4_4),
+        ];
+        let other = saved(&mut cx.store, "Drones");
+        let drones = [PlanProduct {
+            type_id: HOBGOBLIN_II,
+            quantity: 1,
+        }];
+        cx.store
+            .set_plan_products(other, &drones, NOW)
+            .expect("the products are saved");
+        cx.store
+            .assign_job(503, other, NOW)
+            .expect("the job is linked");
+
+        save_counted(plan, kit, &BTreeSet::from([RIFTER]), &mut cx).expect("the jobs are saved");
+        assert_eq!(
+            claims::counted_jobs(&cx.store, plan).expect("the jobs read"),
+            BTreeSet::from([501])
         );
     }
 }

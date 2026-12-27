@@ -287,35 +287,36 @@ pub fn forget_counted_jobs(store: &mut Store, plan: i64) -> mop_store::Result<()
     store.clear_setting(&counted_key(plan))
 }
 
-/// The jobs a stockpile's shortfall already takes into account for a plan's products: the running
-/// ones when the stockpile counts jobs of that product, and the delivered ones linked to the plan,
-/// whose output is in the hangar.
+/// The jobs a stockpile's shortfall already takes into account for a plan's `products`: the `running`
+/// ones the stockpile counted, and the delivered ones linked to the plan, whose output is in the
+/// hangar. A job that ended after the hangar was last read is not in it yet.
 pub fn jobs_already_counted(
     characters: &[&CharacterData],
     assignments: &BTreeMap<i64, i64>,
     plan: i64,
-    counts_jobs: &BTreeMap<TypeId, bool>,
+    products: &BTreeSet<TypeId>,
+    running: &BTreeSet<i64>,
 ) -> BTreeSet<i64> {
-    characters
-        .iter()
-        .filter_map(|data| data.jobs.as_ref())
-        .flat_map(|jobs| &jobs.data)
-        .filter(|job| PRODUCTION.contains(&job.activity_id))
-        .filter(|job| {
-            let Some(counts) = job
-                .product_type_id
-                .and_then(|product| counts_jobs.get(&product))
-            else {
-                return false;
-            };
-            match job.status {
-                JobStatus::Active | JobStatus::Ready => *counts,
-                JobStatus::Delivered => assignments.get(&job.job_id) == Some(&plan),
-                JobStatus::Paused | JobStatus::Cancelled | JobStatus::Reverted => false,
-            }
-        })
-        .map(|job| job.job_id)
-        .collect()
+    let mut counted = running.clone();
+    for data in characters {
+        let Some(jobs) = &data.jobs else { continue };
+        let hangar_read = data.assets.as_ref().map(|assets| assets.fetched_at);
+        counted.extend(
+            jobs.data
+                .iter()
+                .filter(|job| {
+                    job.status == JobStatus::Delivered
+                        && PRODUCTION.contains(&job.activity_id)
+                        && assignments.get(&job.job_id) == Some(&plan)
+                        && job
+                            .product_type_id
+                            .is_some_and(|product| products.contains(&product))
+                        && hangar_read.is_none_or(|at| at >= job.end)
+                })
+                .map(|job| job.job_id),
+        );
+    }
+    counted
 }
 
 fn is_running(status: JobStatus) -> bool {
@@ -640,9 +641,10 @@ mod tests {
             &[&main],
             &BTreeMap::new(),
             plan,
-            &BTreeMap::from([(2454, true)]),
+            &BTreeSet::from([2454]),
+            &BTreeSet::from([503]),
         );
-        assert_eq!(counted, BTreeSet::from([501, 503]));
+        assert_eq!(counted, BTreeSet::from([503]));
         save_counted_jobs(&mut store, plan, &counted).expect("the jobs are saved");
 
         // Linking 503 afterwards leaves all 4 to build, and a job started later comes off.
@@ -656,20 +658,40 @@ mod tests {
     }
 
     #[test]
-    fn a_stockpile_that_does_not_count_jobs_leaves_them_to_the_plan() {
-        let main = character(MAIN, main_jobs());
-        let no_jobs = BTreeMap::from([(2454, false)]);
-        // Delivered units are in the hangar the stockpile counts, so a linked delivered job is
-        // counted already; the running ones are not.
+    fn a_delivered_job_counts_once_the_hangar_was_read_after_it() {
+        let drones = BTreeSet::from([2454]);
+        let none = BTreeSet::new();
+        // Job 505 is delivered and linked to plan 7; 503 still runs and the stockpile left it out.
         let links = BTreeMap::from([(503, 7), (505, 7)]);
-        assert_eq!(
-            jobs_already_counted(&[&main], &links, 7, &no_jobs),
-            BTreeSet::from([505])
-        );
-        assert_eq!(
-            jobs_already_counted(&[&main], &links, 8, &no_jobs),
-            BTreeSet::new()
-        );
+        let mut jobs = main_jobs();
+        for job in &mut jobs {
+            job.end = 1_000;
+        }
+        let mut main = character(MAIN, jobs);
+        let counted = |main: &CharacterData, plan| {
+            jobs_already_counted(&[main], &links, plan, &drones, &none)
+        };
+        let hangar = |at| {
+            Some(Fetched {
+                data: mop_esi::character_data::OwnedAssets {
+                    assets: mop_core::stock::CharacterAssets {
+                        character_id: MAIN_ID,
+                        updated: None,
+                        assets: Vec::new(),
+                    },
+                    names: BTreeMap::new(),
+                },
+                fetched_at: at,
+                last_modified: None,
+                expires: None,
+            })
+        };
+        main.assets = hangar(999);
+        assert_eq!(counted(&main, 7), BTreeSet::new());
+        main.assets = hangar(1_000);
+        assert_eq!(counted(&main, 7), BTreeSet::from([505]));
+        // It is linked to plan 7 alone.
+        assert_eq!(counted(&main, 8), BTreeSet::new());
     }
 
     #[test]

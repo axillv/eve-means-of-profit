@@ -39,6 +39,8 @@ pub(crate) enum Action {
     Stage(i64, Option<PlanStage>),
     /// A change to the plan on screen.
     Plan(Change),
+    /// Brings back the sides the last Reset replaced.
+    UndoReset,
     /// Reads the invention skills of a character.
     ReadSkills(u64),
     OpenSettings(SetupPanel),
@@ -89,6 +91,13 @@ pub(crate) fn change(id: i64, change: Change, game: &Game, cx: &mut Shared) {
         Change::Price(type_id, Some(price)) => cx.store.set_manual_price(id, type_id, price, now),
         Change::Price(type_id, None) => cx.store.clear_manual_price(id, type_id),
         Change::AddProduct(type_id) => products(id, cx, |list| {
+            // A plan saved before it had a product holds an empty row: the first product fills it.
+            if let [empty] = list.as_mut_slice()
+                && empty.type_id == 0
+            {
+                empty.type_id = type_id;
+                return;
+            }
             if !list.iter().any(|product| product.type_id == type_id) {
                 list.push(PlanProduct {
                     type_id,
@@ -110,7 +119,11 @@ pub(crate) fn change(id: i64, change: Change, game: &Game, cx: &mut Shared) {
         Change::Reset => take_cheaper(id, game, cx)
             .and_then(|()| state::save_switched(&mut cx.store, id, &BTreeSet::new())),
         Change::PriceRule(rule) => record(id, cx, |record| record.price_rule = rule),
-        Change::Manufacturing(facility) => record(id, cx, |record| record.manufacturing = facility),
+        Change::Manufacturing(facility) => {
+            let fresh = untouched(id, game, cx);
+            record(id, cx, |record| record.manufacturing = facility)
+                .and_then(|()| settle_fresh(fresh, id, game, cx))
+        }
         Change::Reactions(facility) => record(id, cx, |record| record.reactions = facility),
         Change::Route(route) => record(id, cx, |record| {
             // A service belongs to one route, so another route starts with its cheapest.
@@ -148,6 +161,68 @@ pub(crate) fn change(id: i64, change: Change, game: &Game, cx: &mut Shared) {
     cx.claims.mark_stale();
     if let Err(error) = saved {
         report(cx, format!("Could not save the plan: {error}"));
+    }
+}
+
+/// The side of every part of a plan, to bring back after a Reset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sides {
+    pub(crate) plan: i64,
+    build: BTreeSet<TypeId>,
+    switched: BTreeSet<TypeId>,
+}
+
+/// The sides of a plan as they are saved. `None` when they cannot be read, which is reported.
+pub(crate) fn sides(plan: i64, cx: &mut Shared) -> Option<Sides> {
+    let read = cx.store.plan(plan).and_then(|record| {
+        let switched = state::switched(&cx.store, plan)?;
+        Ok(record.map(|record| Sides {
+            plan,
+            build: record.build,
+            switched,
+        }))
+    });
+    match read {
+        Ok(sides) => sides,
+        Err(error) => {
+            report(cx, format!("Could not read the plan: {error}"));
+            None
+        }
+    }
+}
+
+/// Saves the sides a Reset replaced again.
+pub(crate) fn restore(sides: &Sides, cx: &mut Shared) {
+    let saved = record(sides.plan, cx, |record| {
+        record.build.clone_from(&sides.build);
+    })
+    .and_then(|()| state::save_switched(&mut cx.store, sides.plan, &sides.switched));
+    cx.claims.mark_stale();
+    if let Err(error) = saved {
+        report(cx, format!("Could not save the plan: {error}"));
+    }
+}
+
+/// Whether a plan still builds the parts it started with, none of them switched by the player. Its
+/// sides could not be compared without a facility, so the first one picked settles them.
+fn untouched(id: i64, game: &Game, cx: &mut Shared) -> bool {
+    let Some(loaded) = load(id, &game.recipes, cx) else {
+        return false;
+    };
+    let Some(sde) = cx.sde.as_ref() else {
+        return false;
+    };
+    let products: Vec<TypeId> = loaded.products.iter().map(|row| row.type_id).collect();
+    loaded.record.manufacturing.is_none()
+        && loaded.by_you.is_empty()
+        && loaded.record.build == starting_parts(&products, &game.recipes, sde)
+}
+
+fn settle_fresh(fresh: bool, id: i64, game: &Game, cx: &mut Shared) -> mop_store::Result<()> {
+    if fresh {
+        take_cheaper(id, game, cx)
+    } else {
+        Ok(())
     }
 }
 
@@ -264,8 +339,11 @@ pub(crate) fn duplicate(id: i64, cx: &mut Shared) -> Option<i64> {
     match cx.store.duplicate_plan(id, now) {
         Ok(copy) => {
             // The copy has the same sides, so it says of the same ones that the player chose them.
+            // The same goes for the jobs its quantities already take into account.
             let kept = state::switched(&cx.store, id)
-                .and_then(|parts| state::save_switched(&mut cx.store, copy, &parts));
+                .and_then(|parts| state::save_switched(&mut cx.store, copy, &parts))
+                .and_then(|()| crate::claims::counted_jobs(&cx.store, id))
+                .and_then(|jobs| crate::claims::save_counted_jobs(&mut cx.store, copy, &jobs));
             if let Err(error) = kept {
                 report(cx, format!("Could not save the plan: {error}"));
             }
@@ -285,11 +363,10 @@ pub(crate) fn rename(id: i64, name: &str, cx: &mut Shared) {
 }
 
 pub(crate) fn delete(id: i64, cx: &mut Shared) {
-    let deleted = cx
-        .store
-        .delete_plan(id)
-        .and_then(|()| crate::claims::forget_counted_jobs(&mut cx.store, id))
-        .and_then(|()| state::save_switched(&mut cx.store, id, &BTreeSet::new()));
+    // The plan goes last: ids are used again, so a new plan must not find what an old one left.
+    let deleted = crate::claims::forget_counted_jobs(&mut cx.store, id)
+        .and_then(|()| state::save_switched(&mut cx.store, id, &BTreeSet::new()))
+        .and_then(|()| cx.store.delete_plan(id));
     // A deleted plan holds nothing any more, so the plans after it can take its stock.
     cx.claims.mark_stale();
     if let Err(error) = deleted {

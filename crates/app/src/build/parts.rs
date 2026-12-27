@@ -101,11 +101,16 @@ impl Receipt {
 }
 
 /// Draws the Parts card with `left` in its header: the title, or the tabs of a narrow page.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the page's look, its data, whether a reset can be undone, the filter and what is asked for"
+)]
 pub(crate) fn card(
     ui: &mut Ui,
     look: &Look,
     shown: &Shown,
     game: &Game,
+    undo: bool,
     filter: &mut usize,
     left: impl FnOnce(&mut Ui),
     asked: &mut Vec<Action>,
@@ -128,7 +133,7 @@ pub(crate) fn card(
                 }
             },
             |ui| {
-                table_and_footer(ui, look, shown, game, active.get(), asked);
+                table_and_footer(ui, look, shown, game, undo, active.get(), asked);
             },
         );
     });
@@ -146,6 +151,7 @@ fn table_and_footer(
     look: &Look,
     shown: &Shown,
     game: &Game,
+    undo: bool,
     filter: usize,
     asked: &mut Vec<Action>,
 ) {
@@ -228,7 +234,7 @@ fn table_and_footer(
     if let Some(type_id) = clicked {
         asked.push(Action::Item(type_id));
     }
-    let clicks = footer(ui, look, shown, asked);
+    let clicks = footer(ui, look, shown, undo, asked);
     if clicks.two_rows != two_rows {
         ui.data_mut(|data| data.insert_temp(two_rows_id, clicks.two_rows));
         ui.ctx().request_repaint();
@@ -748,7 +754,13 @@ fn append_invention(lines: &mut Vec<HoverLine>, row: &PartRow, look: Look) {
 }
 
 /// Draws the footer pairs and Reset choices button.
-fn footer(ui: &mut Ui, look: &Look, shown: &Shown, asked: &mut Vec<Action>) -> FooterClicks {
+fn footer(
+    ui: &mut Ui,
+    look: &Look,
+    shown: &Shown,
+    undo: bool,
+    asked: &mut Vec<Action>,
+) -> FooterClicks {
     let style = &look.style;
     let sep = look.sep;
     let job_text = figure_text(&shown.job_cost, sep);
@@ -778,14 +790,25 @@ fn footer(ui: &mut Ui, look: &Look, shown: &Shown, asked: &mut Vec<Action>) -> F
         });
         hovers.push(Some(hover.as_str()));
     }
-    let plain = FooterButton {
-        label: "Reset choices",
-        kind: crate::kit::ButtonKind::Plain,
-        enabled: shown.can_reset,
-        hover: Some("Takes the cheaper way for every part."),
+    let plain = if undo {
+        FooterButton {
+            label: "Undo reset",
+            kind: crate::kit::ButtonKind::Plain,
+            enabled: true,
+            hover: Some("Brings back the choices the reset replaced."),
+        }
+    } else {
+        FooterButton {
+            label: "Reset choices",
+            kind: crate::kit::ButtonKind::Plain,
+            enabled: shown.can_reset,
+            hover: Some("Takes the cheaper way for every part."),
+        }
     };
     let clicks = frame::footer_actions(ui, style, &pairs, &hovers, Some(plain), None);
-    if clicks.plain && shown.can_reset {
+    if clicks.plain && undo {
+        asked.push(Action::UndoReset);
+    } else if clicks.plain && shown.can_reset {
         asked.push(Action::Plan(Change::Reset));
     }
     clicks

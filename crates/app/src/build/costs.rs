@@ -24,6 +24,9 @@ use super::sources::Sources;
 use super::state::{Loaded, NO_REACTIONS, me_with, type_name};
 use crate::Shared;
 
+/// Why a cost is missing until EVE's industry data is in.
+pub(crate) const NOT_LOADED: &str = "EVE's cost data is not loaded yet";
+
 /// Shown while the industry data is still loading.
 pub(crate) const PENDING: &str = "…";
 
@@ -59,6 +62,10 @@ pub(crate) struct Inventions {
     pub(crate) skills: Vec<(TypeId, String)>,
     /// How many attempts the plan buys.
     pub(crate) rule: AttemptRule,
+    /// What each part without a price for its attempts still needs bought.
+    pub(crate) unpriced: Vec<InventionLine>,
+    /// Why a part's datacores are not on the buy list at all, one line each.
+    pub(crate) left_out: Vec<String>,
 }
 
 impl Default for Inventions {
@@ -68,6 +75,8 @@ impl Default for Inventions {
             skills_unset: false,
             skills: Vec::new(),
             rule: AttemptRule::Expected,
+            unpriced: Vec::new(),
+            left_out: Vec::new(),
         }
     }
 }
@@ -383,6 +392,16 @@ fn invention_lines(
     };
     for part in &parts {
         let shown = shown_part(part, &setup, cx);
+        if let InventionShown::Unavailable(reason) = &shown {
+            // How many attempts a part needs does not hang on prices, so the list still names them.
+            match unpriced_line(part, &setup) {
+                Some(line) => inventions.unpriced.push(line),
+                None => {
+                    let name = type_name(part.type_id, cx.sde.as_ref(), &mut cx.notices);
+                    inventions.left_out.push(format!("{name}: {reason}"));
+                }
+            }
+        }
         inventions.parts.insert(part.type_id, shown);
     }
     Ok(inventions)
@@ -398,6 +417,7 @@ pub(crate) fn counted_lines(inventions: &Inventions) -> Vec<InventionLine> {
             InventionShown::Counted { line, .. } => Some(line.clone()),
             InventionShown::Not | InventionShown::Unavailable(_) => None,
         })
+        .chain(inventions.unpriced.iter().cloned())
         .collect()
 }
 
@@ -504,6 +524,34 @@ fn shown_part(part: &Part, setup: &PartSetup<'_>, cx: &mut Shared) -> InventionS
     })
 }
 
+/// What a part's attempts need bought, worked out with every price at zero: only the amounts are
+/// read from it.
+fn unpriced_line(part: &Part, setup: &PartSetup<'_>) -> Option<InventionLine> {
+    let datacores: Vec<(u64, Money)> = part
+        .activity
+        .materials
+        .iter()
+        .map(|&(_, quantity)| (quantity, Money::ZERO))
+        .collect();
+    let shown = count_part(&CountInput {
+        type_id: part.type_id,
+        activity: &part.activity,
+        product: &part.product,
+        t2_runs: part.runs,
+        choice: part.choice,
+        skills: skills_for(&part.activity, &setup.sources.skills),
+        rule: setup.rule,
+        datacores: &datacores,
+        decryptor: part.decryptor.as_ref(),
+        decryptor_price: part.decryptor.as_ref().map(|_| Money::ZERO),
+        fee: Ok(Money::ZERO),
+    });
+    match shown {
+        InventionShown::Counted { line, .. } => Some(line),
+        InventionShown::Not | InventionShown::Unavailable(_) => None,
+    }
+}
+
 /// The unit prices of an activity's datacores, in file order, with the first type without one.
 fn priced_datacores(
     materials: &[(TypeId, u64)],
@@ -596,6 +644,9 @@ fn compute_inner(
         for step in &plan.steps {
             costs.jobs.insert(step.type_id, Err(PENDING.to_owned()));
         }
+        // What the inventions need bought is known without EVE's cost data; only their fees are not.
+        let waiting = Err(NOT_LOADED.to_owned());
+        costs.inventions = invention_lines(loaded, sources, plan, &waiting, cx)?;
         return Ok(());
     }
     let recipes = &sources.recipes;

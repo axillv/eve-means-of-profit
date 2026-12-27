@@ -61,6 +61,7 @@ pub(crate) fn work(
     sources: &Sources,
     plan: &Plan,
     invention: &[InventionLine],
+    left_out: &[String],
     cx: &mut Shared,
     now: i64,
 ) -> Result<Bought, String> {
@@ -95,6 +96,7 @@ pub(crate) fn work(
             (LinePrice::Priced { .. }, _) => format!("{}: no volume", row.name),
         })
         .collect();
+    missing.extend(left_out.iter().cloned());
     if charged.is_none() && !list.cargo().is_empty() {
         missing.push(match chosen.and_then(|index| offers.get(index)) {
             Some(offer) => match &offer.outcome {
