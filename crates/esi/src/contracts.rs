@@ -89,7 +89,8 @@ fn read_list(
                 });
             }
             layer.forget(route);
-            run += 1;
+            // At most two runs.
+            run = 2;
             continue;
         }
         let mut contracts = Vec::new();
@@ -139,7 +140,8 @@ fn read_details(
             if asked == MAX_DETAILS {
                 return;
             }
-            asked += 1;
+            // Never past MAX_DETAILS, checked just above.
+            asked = asked.saturating_add(1);
             let path = format!("{route}/{}/items", contract.contract_id);
             match detail(layer, token, &path, group, now, item) {
                 Detail::Rows(rows) => contract.items = ContractItems::Read(rows),
@@ -147,7 +149,10 @@ fn read_details(
                 // be read later.
                 Detail::Refused if ended => contract.items = ContractItems::NotGiven,
                 Detail::Refused => {}
-                Detail::Skip if failures < MAX_FAILURES => failures += 1,
+                // Never past MAX_FAILURES, checked in the arm itself.
+                Detail::Skip if failures < MAX_FAILURES => {
+                    failures = failures.saturating_add(1);
+                }
                 Detail::Skip | Detail::Stop => return,
             }
         }
@@ -155,7 +160,8 @@ fn read_details(
             if asked == MAX_DETAILS {
                 return;
             }
-            asked += 1;
+            // Never past MAX_DETAILS, checked just above.
+            asked = asked.saturating_add(1);
             let path = format!("{route}/{}/bids", contract.contract_id);
             match detail(layer, token, &path, group, now, bid) {
                 Detail::Rows(rows) => {
@@ -163,7 +169,10 @@ fn read_details(
                     contract.bids_final = ended;
                 }
                 Detail::Refused => contract.bids_final = ended,
-                Detail::Skip if failures < MAX_FAILURES => failures += 1,
+                // Never past MAX_FAILURES, checked in the arm itself.
+                Detail::Skip if failures < MAX_FAILURES => {
+                    failures = failures.saturating_add(1);
+                }
                 Detail::Skip | Detail::Stop => return,
             }
         }

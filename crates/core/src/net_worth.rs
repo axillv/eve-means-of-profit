@@ -1008,6 +1008,7 @@ mod tests {
             BTreeMap::from([
                 (Part::Assets, BTreeMap::from([(11399, 2)])),
                 (Part::IndustryJobs, BTreeMap::from([(11399, 3)])),
+                (Part::Contracts, BTreeMap::new()),
             ])
         );
         assert!(valued.unknown.is_empty());

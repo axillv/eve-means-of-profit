@@ -64,7 +64,7 @@ impl Store {
             .into_iter()
             .map(|kept| (kept.contract.contract_id, kept))
             .collect();
-        let mut changes = 0;
+        let mut changes: usize = 0;
         for contract in contracts {
             let before = previous.get(&contract.contract_id);
             let mut merged = contract.clone();
@@ -82,7 +82,8 @@ impl Store {
             }
             if let Some(event) = event {
                 append(&tx, character, at, event, &merged)?;
-                changes += 1;
+                // One per contract given or kept, far below usize::MAX.
+                changes = changes.saturating_add(1);
             }
         }
         let listed: BTreeSet<i64> = contracts.iter().map(|found| found.contract_id).collect();
@@ -93,7 +94,8 @@ impl Store {
                     params![character, id, at],
                 )?;
                 append(&tx, character, at, Event::Gone, &before.contract)?;
-                changes += 1;
+                // One per contract given or kept, far below usize::MAX.
+                changes = changes.saturating_add(1);
             }
         }
         tx.commit()?;
