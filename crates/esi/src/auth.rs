@@ -183,6 +183,7 @@ impl Auth {
             now,
         )?;
         let claims = self.verify(tokens.access.as_str(), now)?;
+        self.ask_again();
         // A refused save must not stop the login: the key is kept to retry and to renew with.
         self.save_key(claims.character_id, tokens.refresh, now);
         let character = match self.characters.upsert(Character {
@@ -230,6 +231,12 @@ impl Auth {
             return Ok(token);
         }
         self.renew(character_id, now)
+    }
+
+    /// The player pressed something that needs the logins, so a keychain they refused before may
+    /// ask them once more.
+    pub fn ask_again(&self) {
+        self.secrets.store.ask_again();
     }
 
     /// Why the character's key is not saved, or `None` when it is saved.

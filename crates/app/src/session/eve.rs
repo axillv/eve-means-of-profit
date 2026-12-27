@@ -100,6 +100,9 @@ pub trait EveAccess: Send {
     /// Completes the login begun last with the code the wait gave: trades it for tokens and adds
     /// the character. Quick; the wait for the browser is [`PendingLogin::wait`].
     fn finish_login(&mut self, code: &str) -> Result<Character, EsiError>;
+    /// The player asked for a refresh, so a keychain they refused before may ask them once more.
+    /// The default keeps no keychain, so fakes need not implement it.
+    fn ask_keychain_again(&mut self) {}
     /// Fetches each kind of one character's data that is due, and gives one result per kind. When
     /// the shared ESI state cannot be opened, that is one result for assets, so the player reads one
     /// notice and the app counts one ask.
@@ -306,6 +309,10 @@ pub fn start_notice_text(problem: &ListProblem) -> String {
 }
 
 impl EveAccess for LiveEve {
+    fn ask_keychain_again(&mut self) {
+        self.auth.ask_again();
+    }
+
     fn characters(&self) -> Vec<Character> {
         self.auth.characters().to_vec()
     }

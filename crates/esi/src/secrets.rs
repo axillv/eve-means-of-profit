@@ -36,6 +36,10 @@ pub trait SecretStore: Send {
         }
     }
 
+    /// The player asked for something that needs the logins: a store the player had refused may
+    /// ask once more. Without this call it stays quiet, so nothing automatic repeats the question.
+    fn ask_again(&self) {}
+
     /// Whether the store itself, not a copy in memory, can give the character's login right now.
     fn readable(&self, character_id: u64) -> bool {
         matches!(self.get(character_id), Ok(Some(_)))
@@ -204,6 +208,10 @@ pub struct KeychainFirst {
 }
 
 impl SecretStore for KeychainFirst {
+    fn ask_again(&self) {
+        self.keychain.ask_again();
+    }
+
     fn get(&self, character_id: u64) -> Result<Option<RefreshToken>, EsiError> {
         match self.file.get(character_id) {
             Ok(Some(token)) => Ok(Some(token)),

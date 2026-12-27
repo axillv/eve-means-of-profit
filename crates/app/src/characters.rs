@@ -281,7 +281,7 @@ pub fn refresh_all(cx: &mut Shared, ctx: &Context, explicit: bool) {
             .iter()
             .map(|character| character.id)
             .collect();
-        start_refresh(&mut inner, cx, ctx, &ids);
+        start_refresh(&mut inner, cx, ctx, &ids, explicit);
     }
     if explicit {
         jeve::read_again(&mut inner, cx, ctx);
@@ -414,11 +414,11 @@ fn act(inner: &mut Inner, cx: &mut Shared, ctx: &Context, click: list::Click) {
                 .iter()
                 .map(|character| character.id)
                 .collect();
-            start_refresh(inner, cx, ctx, &ids);
+            start_refresh(inner, cx, ctx, &ids, true);
         }
         list::Click::Refresh(id) => {
             crate::table::resort_all(ctx);
-            start_refresh(inner, cx, ctx, &[id]);
+            start_refresh(inner, cx, ctx, &[id], true);
         }
         list::Click::Remove(id) => {
             let name = name_of(cx, id);
@@ -510,7 +510,9 @@ fn run_login(
     }
 }
 
-fn start_refresh(inner: &mut Inner, cx: &mut Shared, ctx: &Context, ids: &[u64]) {
+/// `pressed` is set when the player pressed a refresh button: only then may a keychain they
+/// refused before ask them once more.
+fn start_refresh(inner: &mut Inner, cx: &mut Shared, ctx: &Context, ids: &[u64], pressed: bool) {
     let mut targets: Vec<refresh::Target> = cx
         .session
         .characters()
@@ -541,6 +543,9 @@ fn start_refresh(inner: &mut Inner, cx: &mut Shared, ctx: &Context, ids: &[u64])
     let tx = inner.tx.clone();
     let ctx = ctx.clone();
     queue(inner, cx, move || {
+        if pressed {
+            lock_eve(&eve).ask_keychain_again();
+        }
         refresh::run(&eve, targets, names, &data_dir, now, &|msg| {
             send(&tx, &ctx, msg);
         });
@@ -588,7 +593,7 @@ fn apply(inner: &mut Inner, cx: &mut Shared, ctx: &Context, msg: Msg) {
             inner.waiting = None;
             let id = character.id;
             cx.session.put_character(character);
-            start_refresh(inner, cx, ctx, &[id]);
+            start_refresh(inner, cx, ctx, &[id], false);
         }
         Msg::Refreshed(outcome) => apply_outcome(cx, *outcome),
         Msg::RefreshDone(notice) => {

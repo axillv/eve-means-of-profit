@@ -651,3 +651,47 @@ fn a_renewed_login_goes_to_the_file_when_the_keychain_went_away_after_it_was_rea
         r#"{"version":1,"tokens":{"90000001":"N1"}}"#
     );
 }
+
+#[test]
+fn after_a_deny_each_press_asks_once_and_allow_brings_every_login_back() {
+    let dir = TempDir::new().unwrap();
+    let mac = Mac::with_five_old();
+    five(&mac.start("v1"));
+    five(&mac.start("v1"));
+    mac.windows();
+    mac.inner().denied = vec![shared(2)];
+    // Through the store the app uses, which must pass the press on.
+    let store = open(dir.path(), &mac, "v2").store;
+    let all_closed = || {
+        FIVE.iter()
+            .all(|id| matches!(store.get(*id), Err(EsiError::Keychain(_))))
+    };
+    assert!(all_closed() && all_closed());
+    assert_eq!(mac.windows(), 1);
+
+    store.ask_again();
+    assert!(all_closed() && all_closed());
+    assert_eq!(mac.windows(), 1, "denied again");
+
+    store.ask_again();
+    mac.inner().denied.clear();
+    store.set(90_000_006, &token("R6")).unwrap();
+    assert_eq!(five(&*store), texts(R));
+    assert_eq!(store.get(90_000_006).unwrap(), Some(token("R6")));
+    assert_eq!(mac.windows(), 1);
+}
+
+#[test]
+fn a_press_reads_only_the_denied_old_entry_again() {
+    let mac = Mac::with_five_old();
+    mac.inner().denied = vec![per_character(FIVE[2])];
+    let store = mac.start("v1");
+    assert!(store.get(FIVE[2]).is_err());
+    store.set(FIVE[0], &token("N1")).unwrap();
+    mac.windows();
+
+    mac.inner().denied.clear();
+    store.ask_again();
+    assert_eq!(five(&store), texts(["N1", "R2", "R3", "R4", "R5"]));
+    assert_eq!(mac.windows(), 1);
+}

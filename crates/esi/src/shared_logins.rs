@@ -93,14 +93,15 @@ struct Loaded {
     data: Logins,
     /// The number of the entry `data` came from; 0 when there is none.
     number: u64,
-    /// Characters whose old entry could not be read, with the reason. Not asked again until the next start.
+    /// Characters whose old entry could not be read, with the reason. Not asked again until the
+    /// player acts or the next start.
     unread: BTreeMap<u64, String>,
 }
 
 #[derive(Default)]
 struct State {
     loaded: Option<Loaded>,
-    /// Why the shared entry stays closed for this run: asking again would show the same question again.
+    /// Why the shared entry stays closed until the player acts: asking again would show the same question again.
     closed: Option<String>,
 }
 
@@ -320,7 +321,7 @@ impl SharedStore {
         Err(EntryError::Exists)
     }
 
-    /// Remembers a refusal, so the same question is not shown again in this run.
+    /// Remembers a refusal, so the same question is not shown again on its own.
     fn close_if_refused(state: &mut State, error: EntryError) -> EsiError {
         if let EntryError::Refused(reason) = &error {
             state.closed = Some(reason.clone());
@@ -360,6 +361,15 @@ impl SharedStore {
 }
 
 impl SecretStore for SharedStore {
+    fn ask_again(&self) {
+        let mut state = self.state();
+        state.closed = None;
+        if state.loaded.as_ref().is_some_and(|l| !l.unread.is_empty()) {
+            // Loading again reads the old entries that were refused. Every save is in the keychain.
+            state.loaded = None;
+        }
+    }
+
     fn get(&self, character_id: u64) -> Result<Option<RefreshToken>, EsiError> {
         let mut state = self.state();
         if let Some(token) = Self::find(self.loaded(&mut state)?, character_id)? {

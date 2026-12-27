@@ -8,7 +8,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::thread::{self, sleep};
     use std::time::{Duration, Instant};
@@ -134,6 +134,7 @@ mod tests {
         tokens: Arc<Mutex<BTreeMap<u64, String>>>,
         refuse_get: Arc<AtomicBool>,
         refuse_set: Arc<AtomicBool>,
+        asked_again: Arc<AtomicUsize>,
     }
 
     impl Memory {
@@ -147,6 +148,10 @@ mod tests {
     }
 
     impl SecretStore for Memory {
+        fn ask_again(&self) {
+            self.asked_again.fetch_add(1, Ordering::SeqCst);
+        }
+
         fn get(&self, character_id: u64) -> Result<Option<RefreshToken>, EsiError> {
             if self.refuse_get.load(Ordering::SeqCst) {
                 return Err(EsiError::Keychain("unavailable".to_owned()));
@@ -1543,6 +1548,27 @@ mod tests {
         assert_eq!(refresh.len(), 2);
         assert!(body_text(&refresh[0]).contains("refresh_token=R_file"));
         assert!(body_text(&refresh[1]).contains("refresh_token=R_key"));
+    }
+
+    #[test]
+    fn a_new_login_lets_the_keychain_ask_again_and_a_renewal_does_not() {
+        let mut setup = setup(vec![
+            token_reply(&character_token(), "R1"),
+            jwks_reply(),
+            token_reply("fresh-access", "R2"),
+        ]);
+        let asked = Arc::clone(&setup.store.asked_again);
+        setup
+            .auth
+            .finish_login(&start(), "code", NOW)
+            .expect("login");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        setup
+            .auth
+            .access_token(CHARACTER, 1_792_405_140)
+            .expect("renewal");
+        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R2"));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     #[test]

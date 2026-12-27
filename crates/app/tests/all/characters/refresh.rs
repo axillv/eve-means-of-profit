@@ -71,6 +71,29 @@ fn the_session_load_refreshes_every_character_and_the_prices_once() {
 }
 
 #[test]
+fn only_a_pressed_refresh_lets_the_keychain_ask_again() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open_raw(&env, &eve);
+    drop(settle_start(&mut harness));
+    assert_eq!(eve.log(|log| log.refreshed.clone()), vec![ALT, MAIN]);
+    assert_eq!(
+        eve.log(|log| log.asked_again),
+        0,
+        "the refresh at the start"
+    );
+
+    press(&mut harness, "Refresh all", 1);
+    assert_eq!(
+        eve.log(|log| log.asked_again),
+        1,
+        "the status line's button"
+    );
+    press(&mut harness, "Refresh all", 0);
+    assert_eq!(eve.log(|log| log.asked_again), 2, "the page's button");
+}
+
+#[test]
 fn the_status_line_and_the_page_each_refresh_all() {
     let env = env();
     let eve = FakeEve::new(&env, partial);

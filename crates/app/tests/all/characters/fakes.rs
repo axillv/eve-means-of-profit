@@ -100,6 +100,8 @@ pub(super) struct Log {
     pub(super) opened: Vec<String>,
     pub(super) begun: usize,
     pub(super) keychain: usize,
+    /// How often the app let the keychain ask again.
+    pub(super) asked_again: usize,
 }
 
 #[derive(Clone)]
@@ -190,6 +192,10 @@ impl EveAccess for FakeEve {
             return Err(EsiError::StateMismatch);
         }
         Ok(character(GAMMA, "Gamma", Login::Ok))
+    }
+
+    fn ask_keychain_again(&mut self) {
+        self.write(|log| log.asked_again += 1);
     }
 
     fn refresh_all(&mut self, data: &mut CharacterData, _now: i64) -> Results {
