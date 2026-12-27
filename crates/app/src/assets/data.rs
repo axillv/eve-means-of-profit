@@ -170,10 +170,13 @@ pub(super) fn read(cx: &mut Shared, ctx: &egui::Context) -> Result<Facts, String
         for &place in &place_ids {
             let full = place_full(cx, sde, &typed_names, place);
             let geo = geo_of(sde, &cx.session, place).map_err(|error| game_data_error(&error))?;
-            let short = match hubs.get(&place) {
-                Some(name) => name.clone(),
-                None if is_station(place) => crate::markets::short_station(&full),
-                None => full.clone(),
+            let short = if is_station(place) {
+                match hubs.get(&place) {
+                    Some(name) => name.clone(),
+                    None => crate::markets::short_station(&full),
+                }
+            } else {
+                full.clone()
             };
             place_rows.push((place, short, full, geo));
         }

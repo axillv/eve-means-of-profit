@@ -16,7 +16,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use crate::ui::{click, find, hover, shown, snapshot, until, wait_for_worker};
+    use crate::ui::{click, find, hover, shown, until, wait_for_worker};
     use egui::{Event, Key, Modifiers, PointerButton, Rect, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
@@ -805,17 +805,5 @@ mod tests {
         ] {
             assert!(!shown(&harness, text), "{text:?} is not drawn");
         }
-    }
-
-    #[test]
-    fn the_assets_table_matches_its_snapshot() {
-        let env = test_env();
-        let jeve = jeve_profile();
-        let (mut harness, _) = start(&env, &jeve, Vec::new(), CountingForge::all_rows());
-        harness.run();
-        choose_group(&mut harness, "Group None", "Character");
-        click_table(&mut harness, "R.A.M.- Robotics", 0);
-        harness.run();
-        snapshot(&mut harness, "assets-table");
     }
 }

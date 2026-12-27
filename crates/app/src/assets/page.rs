@@ -60,6 +60,8 @@ const ONE_DAY: i64 = 86_400;
 /// The width of the Places card at its widest, and its narrowest.
 const PLACES_WIDE: f32 = 270.0;
 const PLACES_NARROW: f32 = 190.0;
+/// The part of the page's width the Places card takes between the two.
+const PLACES_SHARE: f32 = 0.26;
 /// The side padding of a Places row and the indent of each depth.
 const PLACE_SIDE: f32 = 16.0;
 const PLACE_DEPTH: f32 = 12.0;
@@ -68,14 +70,18 @@ const PLACE_ARROW_SLOT: f32 = 12.0;
 const PLACE_ARROW_GAP: f32 = 4.0;
 /// The width of the picked Places row's amber bar.
 const CHOSEN_BAR: f32 = 3.0;
+/// The width of an Items table column where there is room, and at its narrowest.
+#[derive(Debug, Clone, Copy)]
+struct Width(f32, f32);
+
 /// The widths of the Items table columns.
-const ITEM_WIDTH: f32 = 170.0;
-const CHARACTER_WIDTH: f32 = 104.0;
-const PLACE_WIDTH: f32 = 158.0;
-const UNITS_WIDTH: f32 = 98.0;
-const VOLUME_WIDTH: f32 = 88.0;
-const VALUE_WIDTH: f32 = 90.0;
-const PRICE_WIDTH: f32 = 110.0;
+const ITEM_WIDTH: Width = Width(170.0, 134.0);
+const CHARACTER_WIDTH: Width = Width(104.0, 90.0);
+const PLACE_WIDTH: Width = Width(158.0, 100.0);
+const UNITS_WIDTH: Width = Width(98.0, 82.0);
+const VOLUME_WIDTH: Width = Width(88.0, 68.0);
+const VALUE_WIDTH: Width = Width(90.0, 66.0);
+const PRICE_WIDTH: Width = Width(110.0, 90.0);
 /// The width of the compact Items search field.
 const ITEMS_SEARCH: f32 = 180.0;
 /// The column of the Items table that holds the value.
@@ -314,10 +320,15 @@ fn carry_over_old_filter(cx: &mut Shared, page: &mut AssetsPage) {
         return;
     };
     let stock = cx.session.stock();
+    // A login whose assets are not fetched yet counts too, so it stays left out once they arrive.
     let listed: BTreeSet<u64> = stock
         .iter()
         .filter_map(|owned| u64::try_from(owned.character_id).ok())
+        .chain(cx.session.characters().iter().map(|saved| saved.id))
         .collect();
+    if listed.is_empty() {
+        return;
+    }
     let chosen: BTreeSet<u64> = listed
         .iter()
         .copied()
@@ -802,7 +813,10 @@ fn draw_cards(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage, actions: &mut
     let sep = numbers::style(ui.ctx()).separators;
     let rect = ui.available_rect_before_wrap();
     let room = rect.width();
-    let places_width = PLACES_WIDE.min(room / 3.0).max(PLACES_NARROW).min(room);
+    let places_width = PLACES_WIDE
+        .min(room * PLACES_SHARE)
+        .max(PLACES_NARROW)
+        .min(room);
     let items_left = (rect.min.x + places_width + space::M).min(rect.max.x);
     let places_rect = Rect::from_min_max(rect.min, pos2(rect.min.x + places_width, rect.max.y));
     let items_rect = Rect::from_min_max(pos2(items_left, rect.min.y), rect.max);
@@ -1312,28 +1326,31 @@ fn draw_items_body(
         spot,
         Spot::Place(_) | Spot::Loose(_, _) | Spot::Container(_)
     );
-    let mut columns_list = vec![
-        column("item", "Item", ColumnKind::Text, ITEM_WIDTH),
-        column("character", "Character", ColumnKind::Text, CHARACTER_WIDTH),
+    let mut wanted = vec![
+        ("item", "Item", ColumnKind::Text, ITEM_WIDTH),
+        ("character", "Character", ColumnKind::Text, CHARACTER_WIDTH),
         if in_column {
-            column("in", "In", ColumnKind::Text, PLACE_WIDTH)
+            ("in", "In", ColumnKind::Text, PLACE_WIDTH)
         } else {
-            column("place", "Place", ColumnKind::Text, PLACE_WIDTH)
+            ("place", "Place", ColumnKind::Text, PLACE_WIDTH)
         },
-        column("units", "Units", ColumnKind::Number, UNITS_WIDTH),
-        column("volume", "m³", ColumnKind::Number, VOLUME_WIDTH),
-        column("value", "Value", ColumnKind::Money, VALUE_WIDTH),
+        ("units", "Units", ColumnKind::Number, UNITS_WIDTH),
+        ("volume", "m³", ColumnKind::Number, VOLUME_WIDTH),
+        ("value", "Value", ColumnKind::Money, VALUE_WIDTH),
     ];
     for price in model::PRICE_COLUMNS {
         if columns.shown(price.id) {
-            columns_list.push(column(
-                price.id,
-                price.label,
-                ColumnKind::Money,
-                PRICE_WIDTH,
-            ));
+            wanted.push((price.id, price.label, ColumnKind::Money, PRICE_WIDTH));
         }
     }
+    let widths: Vec<Width> = wanted.iter().map(|(_, _, _, width)| *width).collect();
+    // The card keeps one `space::S` free at each side of its columns.
+    let widths = fit_widths(&widths, ui.available_width() - 2.0 * space::S);
+    let columns_list: Vec<Column> = wanted
+        .into_iter()
+        .zip(widths)
+        .map(|((id, label, kind, _), width)| column(id, label, kind, width))
+        .collect();
     let mut draw = |ui: &mut Ui, key: u64, column_id: &'static str| -> bool {
         draw_items_cell(ui, style, sep, density, items, key, column_id)
     };
@@ -1352,6 +1369,22 @@ fn draw_items_body(
     {
         *clicked_item = Some(entry.type_id);
     }
+}
+
+/// The column widths in `room` points: their full widths when these fit, else all narrowed by the
+/// same share of what each can give up, down to their narrowest.
+fn fit_widths(widths: &[Width], room: f32) -> Vec<f32> {
+    let full: f32 = widths.iter().map(|width| width.0).sum();
+    let narrow: f32 = widths.iter().map(|width| width.1).sum();
+    let share = if full <= room || full <= narrow {
+        1.0
+    } else {
+        ((room - narrow) / (full - narrow)).max(0.0)
+    };
+    widths
+        .iter()
+        .map(|width| width.1 + (width.0 - width.1) * share)
+        .collect()
 }
 
 fn column(id: &'static str, label: &str, kind: ColumnKind, width: f32) -> Column {
@@ -1988,6 +2021,39 @@ mod tests {
             "the old setting is left alone"
         );
         assert_eq!(harness.state().page.old_filter, None);
+    }
+
+    #[test]
+    fn a_character_left_out_before_its_assets_arrive_stays_left_out() {
+        for fetched in [Vec::new(), vec![MAIN]] {
+            let dir = TempDir::new().expect("a temp folder");
+            let mut cx = shared(&dir);
+            cx.session.set_saved(Saved {
+                characters: vec![character(MAIN, "Main"), character(ALT, "Alt")],
+                data: fetched
+                    .into_iter()
+                    .map(|id| data(id, vec![asset(1, RAM, JITA, 40, false)]))
+                    .collect(),
+                structures: StructureNames::new(),
+            });
+            cx.session.mark_loaded();
+            cx.store
+                .set_setting(OLD_FILTER_SETTING, &ALT.to_string())
+                .expect("the old filter saves");
+            let harness = harness(cx);
+            assert_eq!(
+                harness.state().page.pick,
+                Pick::Only(BTreeSet::from([MAIN]))
+            );
+        }
+    }
+
+    #[test]
+    fn columns_narrow_together_only_when_they_do_not_fit() {
+        let widths = [Width(100.0, 60.0), Width(80.0, 60.0)];
+        assert_eq!(fit_widths(&widths, 200.0), vec![100.0, 80.0]);
+        assert_eq!(fit_widths(&widths, 150.0), vec![80.0, 70.0]);
+        assert_eq!(fit_widths(&widths, 90.0), vec![60.0, 60.0]);
     }
 
     #[test]

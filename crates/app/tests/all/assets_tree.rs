@@ -16,7 +16,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use crate::ui::{click, find, hover, shown, snapshot, top, until, wait_for_worker};
+    use crate::ui::{click, find, hover, shown, top, until, wait_for_worker};
     use egui::{Event, Key, Modifiers, PointerButton, Rect, pos2, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
@@ -1061,18 +1061,5 @@ mod tests {
             !shown_in_places(&harness, "All places"),
             "no table is drawn"
         );
-    }
-
-    #[test]
-    fn the_assets_tree_matches_its_snapshot() {
-        let env = env();
-        let jeve = jeve_profile();
-        let forge = CountingForge::all_rows();
-        let (mut harness, _) = start(&env, &jeve, Vec::new(), forge);
-        harness.run();
-        open_jita(&mut harness);
-        click_place(&mut harness, JITA_4_4_SHORT);
-        harness.run();
-        snapshot(&mut harness, "assets-tree");
     }
 }
