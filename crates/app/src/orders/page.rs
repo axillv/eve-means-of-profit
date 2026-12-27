@@ -6,7 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Align, Context, Id, Label, Layout, Rect, RichText, Sense, Ui, UiBuilder, vec2};
+use egui::{
+    Align, Color32, Context, Id, Label, Layout, Rect, RichText, Sense, TextStyle, Ui, UiBuilder,
+    vec2,
+};
 use mop_core::fees::relist_fee as compute_relist_fee;
 use mop_core::industry::TypeId;
 use mop_core::money::Money;
@@ -1518,6 +1521,46 @@ fn draw_table(
     update_clicked
 }
 
+/// The space a table cell keeps free beside its text, both sides together.
+const CELL_SIDES: f32 = 16.0;
+
+/// The shown columns for a table `panel` wide. The Character column fits the longest name of the
+/// lines, and the Item column takes what is left.
+fn fitted_columns(ui: &Ui, page: &OrdersPage, all_columns: &[Column], panel: f32) -> Vec<Column> {
+    let names: BTreeSet<&str> = page
+        .lines
+        .iter()
+        .map(|line| line.character.as_str())
+        .collect();
+    let font = TextStyle::Body.resolve(ui.style());
+    let longest = names
+        .into_iter()
+        .map(|name| {
+            ui.painter()
+                .layout_no_wrap(name.to_owned(), font.clone(), Color32::PLACEHOLDER)
+                .size()
+                .x
+        })
+        .fold(0.0, f32::max);
+    let fit = |mut column: Column| {
+        if column.id == "character" {
+            column.width = column.width.max((longest + CELL_SIDES).ceil());
+        }
+        column
+    };
+    let shown = |column: &Column| !page.hidden.iter().any(|id| id.as_str() == column.id);
+    let fixed: f32 = all_columns
+        .iter()
+        .filter(|column| column.id != "item" && shown(column))
+        .map(|column| fit(column.clone()).width)
+        .sum();
+    view::columns(panel - fixed)
+        .into_iter()
+        .filter(shown)
+        .map(fit)
+        .collect()
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one table: its columns, cells and footer"
@@ -1532,17 +1575,7 @@ fn show_rows(
     sep: Separators,
 ) {
     let style = cx.style;
-    let panel = ui.available_width();
-    let fixed: f32 = all_columns
-        .iter()
-        .filter(|column| column.id != "item")
-        .filter(|column| !page.hidden.iter().any(|id| id.as_str() == column.id))
-        .map(|column| column.width)
-        .sum();
-    let columns: Vec<Column> = view::columns(panel - fixed)
-        .into_iter()
-        .filter(|column| !page.hidden.iter().any(|id| id.as_str() == column.id))
-        .collect();
+    let columns = fitted_columns(ui, page, all_columns, ui.available_width());
     let cells_by_key: BTreeMap<u64, &[Cell]> = page
         .rows
         .iter()
