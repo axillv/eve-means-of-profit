@@ -196,6 +196,7 @@ fn a_failed_save_says_so_and_keeps_the_old_choice() {
 
     click(&mut harness, "Range 30 days");
     click(&mut harness, "7 days");
+    settle(&mut harness, "the save error", |h| !errors(h).is_empty());
     assert!(
         shown(&harness, "Range 30 days"),
         "the old range is still shown"
@@ -234,6 +235,14 @@ fn a_failed_read_says_so_once_and_uses_the_defaults() {
     settle(&mut harness, "the default card", |h| {
         shown(h, "Show All parts")
     });
+    // Something else saves meanwhile: the page reads its settings again and says nothing new.
+    harness
+        .state_mut()
+        .shared_mut()
+        .store
+        .set_setting("another.page", "1")
+        .expect("the other setting is saved");
+    harness.run_steps(3);
     let read_errors: Vec<String> = errors(&mut harness)
         .into_iter()
         .filter(|text| text.starts_with("Could not read the net worth settings: "))

@@ -151,7 +151,9 @@ pub struct Day {
     pub source: String,
 }
 
-/// A change that might be missing because the two compared points were not fetched alike.
+/// The change between two points. It counts only what both of them know: a character added or
+/// removed in between, a part fetched for the first time and PLEX without a price are left out,
+/// since none of them is a gain or a loss.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeResult {
     Change {
@@ -159,7 +161,10 @@ pub enum ChangeResult {
         percent: Option<i64>,
         price_moves: Option<Money>,
         everything_else: Option<Money>,
+        /// What was left out, one line each: a character, or a character and its parts.
+        left_out: Vec<String>,
     },
+    /// The two points know nothing in common; the text says so.
     Missing(String),
 }
 
@@ -290,15 +295,14 @@ pub fn build(input: &Input<'_>) -> Result<Option<Model>, ModelError> {
         });
     }
 
-    let summary = summarise(input, &days)?;
     let segments = segments(&days);
     let total = days.last().map_or(Money::ZERO, |day| day.total);
     let axis = axis_for(total_max(&days));
     let day_ticks = day_ticks_of(&days);
     let incomplete = incomplete_names(last_point, input);
     let unpriced = last_unpriced(last_point, input, &shown_bands)?;
-    let since = since_change(input, summary.as_ref())?;
-    let over_range = over_range_change(input, summary.as_ref())?;
+    let since = since_change(input)?;
+    let over_range = over_range_change(input)?;
     let (characters, character_totals) = character_rows(last_point, input)?;
     let parts = part_rows(last_point, input, &shown_bands, total)?;
 
@@ -494,9 +498,11 @@ fn day_source(point: &ValuedPoint, input: &Input<'_>) -> String {
     if all_imported {
         return format!("jEve, recorded {time}");
     }
-    if let PriceSource::History {
-        newest_day: Some(day),
-    } = point.source
+    let priced_on = match point.source {
+        PriceSource::Copy { published_at } => published_at.map(day_of),
+        PriceSource::History { newest_day } => newest_day,
+    };
+    if let Some(day) = priced_on
         && day != day_of(at)
     {
         return format!("{} of {}, recorded {time}", input.price, short_day(day));
@@ -671,155 +677,198 @@ fn month_name(month: i64) -> &'static str {
     }
 }
 
-/// The total of one point under the filters, for the repriced point.
-fn point_total(point: &ValuedPoint, input: &Input<'_>) -> Result<Money, ModelError> {
-    let shown_bands: Vec<Band> = Band::ALL
-        .into_iter()
-        .filter(|band| input.shown.contains(band))
+/// What two points both know under the filters, and the names of what only one of them does.
+struct Common {
+    parts: BTreeSet<(CharacterKey, Part)>,
+    accounts: BTreeSet<i64>,
+    left_out: Vec<String>,
+}
+
+/// Works out what `first` and `last` can be compared on.
+fn common(first: &ValuedPoint, last: &ValuedPoint, input: &Input<'_>) -> Common {
+    let mut parts = BTreeSet::new();
+    let mut left_out = Vec::new();
+    let keys: BTreeSet<&CharacterKey> = first
+        .members
+        .keys()
+        .chain(last.members.keys())
+        .filter(|key| input.pick.holds(filter_id(key)))
         .collect();
-    let values = shown_values(point, input, &shown_bands)?;
+    for key in keys {
+        let (Some(before), Some(after)) = (first.members.get(key), last.members.get(key)) else {
+            left_out.push((input.name)(key));
+            continue;
+        };
+        let mut missing = Vec::new();
+        for band in Band::ALL {
+            let Band::Part(part) = band else {
+                continue;
+            };
+            if !input.shown.contains(&band) {
+                continue;
+            }
+            match (
+                before.unknown.contains(&part),
+                after.unknown.contains(&part),
+            ) {
+                (false, false) => {
+                    parts.insert((key.clone(), part));
+                }
+                // Unknown on both days: the page already marks it as incomplete.
+                (true, true) => {}
+                _ => missing.push(band.label()),
+            }
+        }
+        if !missing.is_empty() {
+            left_out.push(format!("{}: {}", (input.name)(key), missing.join(", ")));
+        }
+    }
+    left_out.sort();
+    let mut accounts = BTreeSet::new();
+    if input.shown.contains(&Band::Plex) {
+        let before = counted_accounts(first, input);
+        let after = counted_accounts(last, input);
+        // A count of zero needs no price: its value is known.
+        let known = |point: &ValuedPoint, ids: &BTreeSet<i64>| {
+            point.plex_price.is_some()
+                || ids.iter().all(|id| {
+                    point
+                        .plex_by_account
+                        .get(id)
+                        .is_none_or(|&units| units == 0)
+                })
+        };
+        let priced = known(first, &before) && known(last, &after);
+        if priced {
+            accounts = before.intersection(&after).copied().collect();
+        }
+        if before != after || !priced {
+            left_out.push(Band::Plex.label().to_owned());
+        }
+    }
+    Common {
+        parts,
+        accounts,
+        left_out,
+    }
+}
+
+/// The accounts with a PLEX count on a point's day, zero included, that the pick counts.
+fn counted_accounts(point: &ValuedPoint, input: &Input<'_>) -> BTreeSet<i64> {
+    point
+        .plex_by_account
+        .iter()
+        .filter(|&(id, _units)| match input.pick {
+            Pick::All => true,
+            Pick::Only(_) => input.accounts.iter().any(|account| {
+                account.id == *id
+                    && account
+                        .characters
+                        .iter()
+                        .any(|held| input.pick.holds(*held))
+            }),
+        })
+        .map(|(id, _units)| *id)
+        .collect()
+}
+
+/// The sum of what `common` names at one point.
+fn common_total(point: &ValuedPoint, common: &Common) -> Result<Money, ModelError> {
     let mut total = Money::ZERO;
-    for value in values {
-        total = total
-            .checked_add(value.amount)
-            .ok_or(ModelError::Overflow)?;
+    for (key, part) in &common.parts {
+        let amount = point
+            .members
+            .get(key)
+            .and_then(|member| member.parts.get(part))
+            .copied()
+            .unwrap_or(Money::ZERO);
+        total = total.checked_add(amount).ok_or(ModelError::Overflow)?;
+    }
+    if let Some(price) = point.plex_price {
+        for id in &common.accounts {
+            let units = point.plex_by_account.get(id).copied().unwrap_or(0);
+            let value = price.checked_mul_qty(units).ok_or(ModelError::Overflow)?;
+            total = total.checked_add(value).ok_or(ModelError::Overflow)?;
+        }
     }
     Ok(total)
 }
 
-/// The summary over the filtered day totals and the repriced point.
-fn summarise(input: &Input<'_>, days: &[Day]) -> Result<Option<summary::Summary>, ModelError> {
-    let totals: Vec<(i64, Money)> = days.iter().map(|day| (day.at, day.total)).collect();
-    let repriced = match input.repriced {
-        Some(point) => Some(point_total(point, input)?),
+/// The change from `first` to `last` over what both know, split when `repriced` gives `first` at
+/// the prices of `last`.
+fn change_between(
+    first: &ValuedPoint,
+    last: &ValuedPoint,
+    repriced: Option<&ValuedPoint>,
+    input: &Input<'_>,
+) -> Result<ChangeResult, ModelError> {
+    let common = common(first, last, input);
+    if common.parts.is_empty() && common.accounts.is_empty() {
+        let day = short_day(day_of(first.value.at));
+        return Ok(ChangeResult::Missing(format!(
+            "Nothing to compare with {day}"
+        )));
+    }
+    let totals = [
+        (first.value.at, common_total(first, &common)?),
+        (last.value.at, common_total(last, &common)?),
+    ];
+    let repriced = match repriced {
+        Some(point) => Some(common_total(point, &common)?),
         None => None,
     };
-    Ok(summary::summarise(&totals, repriced)?)
+    let summary = summary::summarise(&totals, repriced)?;
+    let since = summary.and_then(|summary| summary.since);
+    let Some(over) = summary.and_then(|summary| summary.over_range) else {
+        // Two points always have a change over their range.
+        return Err(ModelError::Overflow);
+    };
+    Ok(ChangeResult::Change {
+        amount: over.change.amount,
+        percent: over.change.percent,
+        price_moves: since.map(|since| since.price_moves),
+        everything_else: since.map(|since| since.everything_else),
+        left_out: common.left_out,
+    })
 }
 
-/// What a point does not know under the filters: each `(character, part)` never fetched, and
-/// `None` when the counted PLEX has no price.
-type Unknowns = BTreeSet<Option<(CharacterKey, Part)>>;
-
-/// The unknowns of a point. Two points are compared only when theirs are the same.
-fn unknown_set(point: &ValuedPoint, input: &Input<'_>) -> Result<Unknowns, ModelError> {
-    let mut unknown = BTreeSet::new();
-    for (key, member) in &point.members {
-        if !input.pick.holds(filter_id(key)) {
-            continue;
-        }
-        for part in Part::ALL {
-            if input.shown.contains(&Band::Part(part)) && member.unknown.contains(&part) {
-                unknown.insert(Some((key.clone(), part)));
-            }
-        }
-    }
-    if input.shown.contains(&Band::Plex) && plex_band_value(point, input)?.incomplete {
-        unknown.insert(None);
-    }
-    Ok(unknown)
+/// The change between the last two points, over what both know.
+fn since_change(input: &Input<'_>) -> Result<Option<Since2>, ModelError> {
+    let ([.., previous, last], Some(repriced)) = (input.points, input.repriced) else {
+        return Ok(None);
+    };
+    Ok(Some(Since2 {
+        label: days_between(previous, last),
+        change: change_between(previous, last, Some(repriced), input)?,
+    }))
 }
 
-/// A missing comparison's reason naming the day with more unknowns.
-fn missing_reason(first: &Unknowns, first_at: i64, last: &Unknowns, last_at: i64) -> String {
-    let (at, missing) = if last.len() >= first.len() {
-        (last_at, last)
-    } else {
-        (first_at, first)
-    };
-    let day = short_day(day_of(at));
-    if missing.iter().all(Option::is_none) {
-        format!("PLEX had no price on {day}")
-    } else {
-        format!("Not everything was fetched on {day}")
-    }
-}
-
-/// The change between the last two points, guarded by their unknown sets.
-fn since_change(
-    input: &Input<'_>,
-    summary: Option<&summary::Summary>,
-) -> Result<Option<Since2>, ModelError> {
-    let Some(since) = summary.and_then(|summary| summary.since.as_ref()) else {
-        return Ok(None);
-    };
-    let [.., previous, last] = input.points else {
-        return Ok(None);
-    };
-    let label = days_text(
-        day_of(last.value.at)
-            .saturating_sub(day_of(previous.value.at))
-            .max(1),
-    );
-    let previous_unknown = unknown_set(previous, input)?;
-    let last_unknown = unknown_set(last, input)?;
-    let change = if previous_unknown == last_unknown {
-        ChangeResult::Change {
-            amount: since.change.amount,
-            percent: since.change.percent,
-            price_moves: Some(since.price_moves),
-            everything_else: Some(since.everything_else),
-        }
-    } else {
-        ChangeResult::Missing(missing_reason(
-            &previous_unknown,
-            previous.value.at,
-            &last_unknown,
-            last.value.at,
-        ))
-    };
-    Ok(Some(Since2 { label, change }))
-}
-
-/// The change from the first to the last point, guarded by their unknown sets.
-fn over_range_change(
-    input: &Input<'_>,
-    summary: Option<&summary::Summary>,
-) -> Result<Option<Over>, ModelError> {
-    if input.points.len() < 3 {
-        return Ok(None);
-    }
-    let (Some(first), Some(last)) = (input.points.first(), input.points.last()) else {
-        return Ok(None);
-    };
-    let Some(change) = summary.and_then(|summary| summary.over_range.as_ref()) else {
+/// The change from the first to the last point, over what both know. Two points give none, since
+/// it would repeat [`since_change`].
+fn over_range_change(input: &Input<'_>) -> Result<Option<Over>, ModelError> {
+    let [first, _, .., last] = input.points else {
         return Ok(None);
     };
     let close = i128::from(first.value.at) - i128::from(input.from) < i128::from(RANGE_SLACK);
-    let label = if close {
-        match input.range_days {
-            None => "all time".to_owned(),
-            Some(365) => "1 year".to_owned(),
-            Some(days) => days_text(days.max(1)),
-        }
-    } else {
-        days_text(
-            day_of(last.value.at)
-                .saturating_sub(day_of(first.value.at))
-                .max(1),
-        )
-    };
-    let first_unknown = unknown_set(first, input)?;
-    let last_unknown = unknown_set(last, input)?;
-    let result = if first_unknown == last_unknown {
-        ChangeResult::Change {
-            amount: change.change.amount,
-            percent: change.change.percent,
-            price_moves: None,
-            everything_else: None,
-        }
-    } else {
-        ChangeResult::Missing(missing_reason(
-            &first_unknown,
-            first.value.at,
-            &last_unknown,
-            last.value.at,
-        ))
+    let label = match (close, input.range_days) {
+        (true, None) => "all time".to_owned(),
+        (true, Some(365)) => "1 year".to_owned(),
+        (true, Some(days)) => days_text(days.max(1)),
+        (false, _) => days_between(first, last),
     };
     Ok(Some(Over {
         label,
-        change: result,
+        change: change_between(first, last, None, input)?,
     }))
+}
+
+/// The days between two points, at least one.
+fn days_between(first: &ValuedPoint, last: &ValuedPoint) -> String {
+    days_text(
+        day_of(last.value.at)
+            .saturating_sub(day_of(first.value.at))
+            .max(1),
+    )
 }
 
 /// One day or many.
@@ -994,10 +1043,11 @@ fn prices_text(band: Band, point: &ValuedPoint, input: &Input<'_>) -> String {
     }
     match part {
         Part::Assets | Part::IndustryJobs => input.price.to_owned(),
-        Part::Wallet => MISSING.to_owned(),
+        Part::Wallet | Part::Contracts | Part::ContractCollateral | Part::Implants => {
+            MISSING.to_owned()
+        }
         Part::SellOrders => "Own price".to_owned(),
         Part::BuyEscrow => "Escrow".to_owned(),
-        Part::Contracts | Part::ContractCollateral | Part::Implants => "jEve".to_owned(),
     }
 }
 
@@ -1349,7 +1399,8 @@ mod tests {
         let last = model.days.last().expect("last day");
         assert_eq!(last.total, model.total);
         assert_eq!(last.total, isk("8,935,641,614.19"));
-        assert_eq!(last.source, "Forge sell 5%, recorded 01:46");
+        // The prices of the made-up history were published on its first day.
+        assert_eq!(last.source, "Forge sell 5% of 9 Sep, recorded 01:46");
         let shares: Vec<(Band, Money, i64, &str)> = model
             .parts
             .iter()
@@ -1590,7 +1641,7 @@ mod tests {
     }
 
     #[test]
-    fn both_comparisons_are_guarded_by_the_unknown_sets() {
+    fn a_part_fetched_for_the_first_time_is_no_gain() {
         let points = vec![
             point(
                 BASE,
@@ -1662,13 +1713,26 @@ mod tests {
         assert_eq!(since.label, "1 day");
         assert_eq!(
             since.change,
-            ChangeResult::Missing("Not everything was fetched on 10 Sep".to_owned())
+            ChangeResult::Change {
+                amount: Money::ZERO,
+                percent: Some(0),
+                price_moves: Some(Money::ZERO),
+                everything_else: Some(Money::ZERO),
+                left_out: vec!["Kessa Dorn: Assets".to_owned()],
+            },
+            "the 50.00 of assets fetched for the first time are no gain"
         );
         let over = model.over_range.expect("over range");
         assert_eq!(over.label, "90 days");
         assert_eq!(
             over.change,
-            ChangeResult::Missing("Not everything was fetched on 9 Sep".to_owned())
+            ChangeResult::Change {
+                amount: Money::ZERO,
+                percent: Some(0),
+                price_moves: None,
+                everything_else: None,
+                left_out: vec!["Kessa Dorn: Assets".to_owned()],
+            }
         );
     }
 
@@ -1709,6 +1773,7 @@ mod tests {
                 percent: Some(909),
                 price_moves: Some(Money::ZERO),
                 everything_else: Some(isk("10.00")),
+                left_out: Vec::new(),
             }
         );
         assert_eq!(
@@ -1718,6 +1783,7 @@ mod tests {
                 percent: Some(2_000),
                 price_moves: None,
                 everything_else: None,
+                left_out: Vec::new(),
             }
         );
     }
@@ -1865,6 +1931,7 @@ mod tests {
                     percent: Some(1_000),
                     price_moves: Some(isk("50.00")),
                     everything_else: Some(isk("50.00")),
+                    left_out: Vec::new(),
                 }
             );
         }
@@ -1916,6 +1983,7 @@ mod tests {
                 percent: Some(2_000),
                 price_moves: None,
                 everything_else: None,
+                left_out: Vec::new(),
             }
         );
 
@@ -2279,9 +2347,27 @@ mod tests {
                 .expect("points")
         };
         let model = build_with(&all_bands());
-        let missing = ChangeResult::Missing("PLEX had no price on 11 Sep".to_owned());
-        assert_eq!(model.since.expect("since").change, missing);
-        assert_eq!(model.over_range.expect("over range").change, missing);
+        let left_out = vec!["PLEX vault".to_owned()];
+        assert_eq!(
+            model.since.expect("since").change,
+            ChangeResult::Change {
+                amount: Money::ZERO,
+                percent: Some(0),
+                price_moves: Some(Money::ZERO),
+                everything_else: Some(Money::ZERO),
+                left_out: left_out.clone(),
+            }
+        );
+        assert_eq!(
+            model.over_range.expect("over range").change,
+            ChangeResult::Change {
+                amount: Money::ZERO,
+                percent: Some(0),
+                price_moves: None,
+                everything_else: None,
+                left_out,
+            }
+        );
 
         let mut without = all_bands();
         without.remove(&Band::Plex);
@@ -2292,6 +2378,7 @@ mod tests {
                 percent: Some(0),
                 price_moves: Some(Money::ZERO),
                 everything_else: Some(Money::ZERO),
+                left_out: Vec::new(),
             }
         );
     }
@@ -2319,5 +2406,176 @@ mod tests {
             bands(&[Part::Assets]),
             vec![Band::Part(Part::Assets), Band::Part(Part::Wallet)]
         );
+    }
+
+    #[test]
+    fn a_character_added_or_removed_between_two_days_is_no_gain_or_loss() {
+        let wallet = |key: CharacterKey, at: i64, amount: &str| {
+            (key, member(at, &[(Part::Wallet, amount)], false, &[]))
+        };
+        let at = |day: i64| BASE + day * DAY;
+        let day = |number: i64, members: Vec<(CharacterKey, MemberValue)>| {
+            point(at(number), members, &[], None, copy_source())
+        };
+        let points = [
+            day(
+                0,
+                vec![
+                    wallet(kessa(), at(0), "100.00"),
+                    wallet(orin(), at(0), "40.00"),
+                ],
+            ),
+            day(1, vec![wallet(kessa(), at(1), "110.00")]),
+            day(
+                2,
+                vec![
+                    wallet(kessa(), at(2), "115.00"),
+                    wallet(tamo(), at(2), "17,770.00"),
+                ],
+            ),
+        ];
+        let repriced = day(1, vec![wallet(kessa(), at(1), "110.00")]);
+        let model = build_default(
+            &points,
+            Some(&repriced),
+            &Pick::All,
+            &all_bands(),
+            BASE,
+            Some(90),
+        )
+        .expect("model")
+        .expect("points");
+        assert_eq!(model.total, isk("17,885.00"), "the total counts everyone");
+        assert_eq!(
+            model.since.expect("since").change,
+            ChangeResult::Change {
+                amount: isk("5.00"),
+                percent: Some(455),
+                price_moves: Some(Money::ZERO),
+                everything_else: Some(isk("5.00")),
+                left_out: vec!["Tamo Rhul".to_owned()],
+            }
+        );
+        assert_eq!(
+            model.over_range.expect("over range").change,
+            ChangeResult::Change {
+                amount: isk("15.00"),
+                percent: Some(1_500),
+                price_moves: None,
+                everything_else: None,
+                left_out: vec!["Orin Vask".to_owned(), "Tamo Rhul".to_owned()],
+            }
+        );
+    }
+
+    #[test]
+    fn days_with_nothing_in_common_have_no_change() {
+        let points = [
+            one_member_point(BASE, "100.00", copy_source()),
+            point(
+                BASE + DAY,
+                vec![(
+                    tamo(),
+                    member(BASE + DAY, &[(Part::Wallet, "5.00")], false, &[]),
+                )],
+                &[],
+                None,
+                copy_source(),
+            ),
+        ];
+        let repriced = one_member_point(BASE, "100.00", copy_source());
+        let model = build_default(
+            &points,
+            Some(&repriced),
+            &Pick::All,
+            &all_bands(),
+            BASE,
+            Some(90),
+        )
+        .expect("model")
+        .expect("points");
+        assert_eq!(
+            model.since.expect("since").change,
+            ChangeResult::Missing("Nothing to compare with 9 Sep".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_first_plex_count_is_no_gain_and_more_plex_is() {
+        let make = |day: i64, plex: &[(i64, u64)]| {
+            point(
+                BASE + day * DAY,
+                vec![(
+                    kessa(),
+                    member(BASE + day * DAY, &[(Part::Wallet, "100.00")], false, &[]),
+                )],
+                plex,
+                plex.iter()
+                    .any(|(_, units)| *units > 0)
+                    .then_some("5,000,000.00"),
+                copy_source(),
+            )
+        };
+        let since = |before: &[(i64, u64)], after: &[(i64, u64)]| {
+            let points = [make(0, before), make(1, after)];
+            build_default(
+                &points,
+                Some(&make(0, before)),
+                &Pick::All,
+                &all_bands(),
+                BASE,
+                Some(90),
+            )
+            .expect("model")
+            .expect("points")
+            .since
+            .expect("since")
+            .change
+        };
+        let change = |amount: &str, percent: i64, left_out: Vec<String>| ChangeResult::Change {
+            amount: isk(amount),
+            percent: Some(percent),
+            price_moves: Some(Money::ZERO),
+            everything_else: Some(isk(amount)),
+            left_out,
+        };
+        assert_eq!(
+            since(&[], &[(1, 500)]),
+            change("0.00", 0, vec!["PLEX vault".to_owned()])
+        );
+        // 100 PLEX on top of 100, beside a wallet of 100.00.
+        assert_eq!(
+            since(&[(1, 100)], &[(1, 200)]),
+            change("500,000,000.00", 10_000, Vec::new())
+        );
+        // All of it used: a real loss, though a count of zero has no price.
+        assert_eq!(
+            since(&[(1, 100)], &[(1, 0)]),
+            change("-500,000,000.00", -10_000, Vec::new())
+        );
+    }
+
+    #[test]
+    fn an_older_market_copy_is_named_and_unimported_contracts_do_not_say_jeve() {
+        let source = PriceSource::Copy {
+            published_at: Some(BASE - 2 * DAY),
+        };
+        let mut only = one_member_point(BASE, "1.00", source);
+        for held in only.members.values_mut() {
+            held.parts.insert(Part::Contracts, isk("4.00"));
+        }
+        let model = build_default(&[only], None, &Pick::All, &all_bands(), BASE, Some(90))
+            .expect("model")
+            .expect("points");
+        assert_eq!(
+            model.days[0].source,
+            "Forge sell 5% of 7 Sep, recorded 01:46"
+        );
+        let contracts = model
+            .parts
+            .iter()
+            .find(|row| row.band == Band::Part(Part::Contracts))
+            .expect("the contracts row");
+        assert_eq!(contracts.prices, MISSING);
     }
 }

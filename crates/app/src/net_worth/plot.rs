@@ -89,7 +89,10 @@ pub fn show(ui: &mut Ui, cx: &Shared, model: &Model) {
     let response = ui.interact(plot, ui.id().with("net_worth_chart"), Sense::hover());
     response
         .widget_info(|| WidgetInfo::labeled(WidgetType::Other, ui.is_enabled(), "Net worth chart"));
-    hover(ui, &painter, plot, &style, &sep, model, axis_top);
+    // The response knows when a list or a window lies over the chart; the bare pointer does not.
+    if let Some(pointer) = response.hover_pos() {
+        hover(ui, &painter, plot, pointer, &style, &sep, model, axis_top);
+    }
 }
 
 /// The cumulative tops of each band on each day.
@@ -356,21 +359,20 @@ fn draw_day_labels(painter: &Painter, plot: Rect, style: &theme::Style, model: &
 }
 
 /// The guide, gold dot and receipt of the nearest day under the pointer.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one hover: where it is, the chart it reads and the style it draws in"
+)]
 fn hover(
     ui: &Ui,
     painter: &Painter,
     plot: Rect,
+    pointer: Pos2,
     style: &theme::Style,
     sep: &Separators,
     model: &Model,
     axis_top: Money,
 ) {
-    let Some(pointer) = ui.ctx().pointer_hover_pos() else {
-        return;
-    };
-    if !plot.contains(pointer) {
-        return;
-    }
     let first_at = model.days.first().map_or(0, |day| day.at);
     let last_at = model.days.last().map_or(0, |day| day.at);
     let nearest = model

@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui::{
     Align, Color32, Context, CornerRadius, Id, Label, Layout, Rect, Response, RichText, ScrollArea,
-    Sense, Ui, UiBuilder, Vec2, pos2, vec2,
+    Sense, Ui, UiBuilder, pos2, vec2,
 };
 use mop_core::industry::TypeId;
 use mop_core::money::Money;
@@ -130,6 +130,8 @@ struct FooterCell {
 pub struct NetWorthPage {
     started: bool,
     settings_revision: Option<u64>,
+    /// Whether the last settings read failed, so the player is told once and not at every save.
+    settings_failed: bool,
     range: Range,
     price: PriceRule,
     basis: PriceBasis,
@@ -143,7 +145,8 @@ pub struct NetWorthPage {
     read_seq: u64,
     model: Option<Model>,
     model_key: Option<ModelKey>,
-    unpriced_names: BTreeMap<TypeId, String>,
+    /// The range and the price rule the held points were read for.
+    read_for: Option<(Range, PriceRule)>,
     import_rx: Option<Receiver<ImportAnswer>>,
     reads: u64,
     builds: u64,
@@ -154,6 +157,7 @@ impl Default for NetWorthPage {
         Self {
             started: false,
             settings_revision: None,
+            settings_failed: false,
             range: Range::default(),
             price: PriceRule::SellFivePercent,
             basis: PriceBasis::Midpoint,
@@ -167,7 +171,7 @@ impl Default for NetWorthPage {
             read_seq: 0,
             model: None,
             model_key: None,
-            unpriced_names: BTreeMap::new(),
+            read_for: None,
             import_rx: None,
             reads: 0,
             builds: 0,
@@ -222,27 +226,18 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut NetWorthPage) {
     let has_login = !cx.session.characters().is_empty();
     let has_records = !read.characters.is_empty();
     let no_points = read.points.is_empty();
-    if !has_login && !has_records && no_points {
-        let mut add_character = false;
-        kit::sheet_body(ui, &cx.style, Vec2::ZERO, |ui| {
-            if notes::empty(ui, &cx.style, "No characters yet.", Some("Add character")) {
-                add_character = true;
-            }
-        });
-        if add_character {
-            empty::request(&ctx, Page::Characters);
-        }
-        return;
-    }
     if no_points && !has_records {
-        let mut update = false;
-        kit::sheet_body(ui, &cx.style, Vec2::ZERO, |ui| {
-            if notes::empty(ui, &cx.style, "No net worth history yet.", Some("Update")) {
-                update = true;
-            }
-        });
-        if update {
-            characters::refresh_all(cx, &ctx, true);
+        let (sentence, action) = if has_login {
+            ("No net worth history yet.", "Update")
+        } else {
+            ("No characters yet.", "Add character")
+        };
+        let importing = page.import_rx.is_some();
+        match empty_card(ui, &cx.style, sentence, action, importing) {
+            Some(EmptyClick::Import) => start_import(page, cx, &ctx, now),
+            Some(EmptyClick::Action) if has_login => characters::refresh_all(cx, &ctx, true),
+            Some(EmptyClick::Action) => empty::request(&ctx, Page::Characters),
+            None => {}
         }
         return;
     }
@@ -265,6 +260,54 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut NetWorthPage) {
         });
 }
 
+/// What the player clicked on the empty page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyClick {
+    Action,
+    Import,
+}
+
+/// The page before its first record: one sentence, the main button, and jEve's history, which
+/// needs no login.
+fn empty_card(
+    ui: &mut Ui,
+    style: &Style,
+    sentence: &str,
+    action: &str,
+    importing: bool,
+) -> Option<EmptyClick> {
+    let mut clicked = None;
+    kit::sheet_body(ui, style, vec2(space::L, space::XL), |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.spacing_mut().item_spacing = vec2(space::S, 0.0);
+        ui.label(
+            RichText::new(sentence)
+                .font(text::BODY.font())
+                .color(style.text),
+        );
+        ui.add_space(space::M);
+        ui.horizontal(|ui| {
+            if kit::add_button(ui, style, action, ButtonKind::Primary).clicked() {
+                clicked = Some(EmptyClick::Action);
+            }
+            if import_button(ui, style, importing) {
+                clicked = Some(EmptyClick::Import);
+            }
+        });
+    });
+    clicked
+}
+
+/// The jEve import button; returns whether it was clicked.
+fn import_button(ui: &mut Ui, style: &Style, importing: bool) -> bool {
+    let label = if importing {
+        "Importing…"
+    } else {
+        "Import jEve history"
+    };
+    kit::add_enabled_button(ui, style, !importing, label, ButtonKind::Plain).clicked()
+}
+
 /// Reads the saved settings on the first frame and after a change this page did not make.
 fn refresh_settings(cx: &mut Shared, page: &mut NetWorthPage) {
     if !page.started {
@@ -282,17 +325,16 @@ fn refresh_settings(cx: &mut Shared, page: &mut NetWorthPage) {
             page.basis = basis;
             page.shown = shown;
             page.chars = chars;
+            page.settings_failed = false;
         }
-        Err(error) => {
+        // The page keeps the choices it has: the defaults at the first read.
+        Err(error) if !page.settings_failed => {
+            page.settings_failed = true;
             cx.notices.push(Notice::error(format!(
                 "Could not read the net worth settings: {error}"
             )));
-            page.range = Range::default();
-            page.price = PriceRule::SellFivePercent;
-            page.basis = PriceBasis::Midpoint;
-            page.shown = all_bands();
-            page.chars = Pick::All;
         }
+        Err(_) => {}
     }
     page.settings_revision = Some(revision);
 }
@@ -398,6 +440,7 @@ fn drain_read(page: &mut NetWorthPage) {
                 logfile::write("error", &format!("Net worth failed to load: {error}"));
                 page.read_error = true;
             } else {
+                page.read_for = page.read_key.as_ref().map(|key| (key.range, key.price));
                 page.read = Some(read);
                 page.read_error = false;
                 // The count rises by one per arrived read, far from the top of u64.
@@ -432,8 +475,11 @@ fn drain_import(page: &mut NetWorthPage, cx: &mut Shared) {
         }
         ImportAnswer::Imported { report, read, key } => {
             cx.notices.push(Notice::info(format!(
-                "Imported {} points from jEve. {} already there, {} after your own data.",
-                report.added, report.duplicates, report.after_app_data
+                "Imported {} {} from jEve. {} already there, {} after your own data.",
+                report.added,
+                if report.added == 1 { "point" } else { "points" },
+                report.duplicates,
+                report.after_app_data
             )));
             match *read {
                 Ok(found) => {
@@ -441,6 +487,7 @@ fn drain_import(page: &mut NetWorthPage, cx: &mut Shared) {
                         logfile::write("error", &format!("Net worth failed to load: {error}"));
                         page.read_error = true;
                     } else {
+                        page.read_for = Some((key.range, key.price));
                         page.read = Some(found);
                         page.read_error = false;
                         page.read_key = Some(key);
@@ -455,6 +502,12 @@ fn drain_import(page: &mut NetWorthPage, cx: &mut Shared) {
             }
         }
     }
+}
+
+/// Writes why an import failed to the log; the player gets the short notice.
+fn import_failed(error: &dyn std::fmt::Display) -> ImportAnswer {
+    logfile::write("error", &format!("jEve history failed to import: {error}"));
+    ImportAnswer::Failed
 }
 
 /// Runs the whole jEve import on the worker with its own connection, then reads the points again.
@@ -475,14 +528,15 @@ fn run_import(
     let records: Vec<Record> = match read_tracker(&tracker_path(parent)) {
         Ok(Some(records)) => records,
         Ok(None) => return ImportAnswer::NoHistory,
-        Err(_) => return ImportAnswer::Failed,
+        Err(error) => return import_failed(&error),
     };
     let mut store = match Store::open(user_db, now) {
         Ok(opened) => opened.store,
-        Err(_) => return ImportAnswer::Failed,
+        Err(error) => return import_failed(&error),
     };
-    let Ok(report) = store.import_records(&records) else {
-        return ImportAnswer::Failed;
+    let report = match store.import_records(&records) {
+        Ok(report) => report,
+        Err(error) => return import_failed(&error),
     };
     let read = Box::new(read::read(user_db, sde_path, from, now));
     ImportAnswer::Imported { report, read, key }
@@ -545,7 +599,6 @@ fn refresh_model(page: &mut NetWorthPage, cx: &mut Shared, now: i64, sep: Separa
     let Some(read) = page.read.as_ref() else {
         page.model = None;
         page.model_key = None;
-        page.unpriced_names.clear();
         return;
     };
     let key = ModelKey {
@@ -559,9 +612,11 @@ fn refresh_model(page: &mut NetWorthPage, cx: &mut Shared, now: i64, sep: Separa
         return;
     }
     let names = display_names(cx);
-    let price = rule_label(page.price);
-    let from = range_start(page.range, now);
-    let range_days = page.range.days();
+    // The points keep the words of what they were read for until the next ones are in.
+    let (range, price) = page.read_for.unwrap_or((page.range, page.price));
+    let price = rule_label(price);
+    let from = range_start(range, now);
+    let range_days = range.days();
     let name_fn = |key: &CharacterKey| name_of(key, &names);
     let built = {
         let input = Input {
@@ -583,34 +638,18 @@ fn refresh_model(page: &mut NetWorthPage, cx: &mut Shared, now: i64, sep: Separa
     page.builds = page.builds.saturating_add(1);
     match built {
         Ok(Some(model)) => {
-            let ids: Vec<TypeId> = model.unpriced.keys().copied().collect();
-            page.unpriced_names = item_names(cx, &ids);
             page.model = Some(model);
         }
         Ok(None) => {
             page.model = None;
-            page.unpriced_names.clear();
         }
         Err(_) => {
             page.model = None;
-            page.unpriced_names.clear();
             cx.notices.push(Notice::error(
                 "Could not add up net worth: the sum is too large",
             ));
         }
     }
-}
-
-fn item_names(cx: &Shared, ids: &[TypeId]) -> BTreeMap<TypeId, String> {
-    let mut names = BTreeMap::new();
-    for id in ids {
-        let name = match cx.sde.as_ref().map(|sde| sde.item(*id)) {
-            Some(Ok(Some(item))) => item.name,
-            _ => format!("Type {id}"),
-        };
-        names.insert(*id, name);
-    }
-    names
 }
 
 /// The page's age words and whether they are stale.
@@ -695,6 +734,7 @@ fn draw_headline(ui: &mut Ui, style: &Style, page: &NetWorthPage, model: &Model,
     let body = text::BODY.font();
     let big = text::BIG.font();
     let total_text = fmt::short(model.total, sep);
+    let exact = format!("{} ISK", with_minus(fmt::isk(model.total, sep)));
     let mut flags: Vec<(String, String, bool)> = Vec::new();
     if !model.incomplete.is_empty() {
         flags.push(("Incomplete".to_owned(), model.incomplete.join("\n"), true));
@@ -723,7 +763,7 @@ fn draw_headline(ui: &mut Ui, style: &Style, page: &NetWorthPage, model: &Model,
     if fits {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            draw_headline_left(ui, style, &total_text, &flags);
+            draw_headline_left(ui, style, &total_text, &exact, &flags);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let mut first = true;
                 for pair in pairs.iter().rev() {
@@ -738,9 +778,8 @@ fn draw_headline(ui: &mut Ui, style: &Style, page: &NetWorthPage, model: &Model,
     } else {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            draw_headline_left(ui, style, &total_text, &flags);
+            draw_headline_left(ui, style, &total_text, &exact, &flags);
         });
-        ui.add_space(space::XS);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = PAIR_GAP;
             ui.spacing_mut().item_spacing.y = space::XS;
@@ -767,12 +806,19 @@ fn draw_headline(ui: &mut Ui, style: &Style, page: &NetWorthPage, model: &Model,
     }
 }
 
-fn draw_headline_left(ui: &mut Ui, style: &Style, total: &str, flags: &[(String, String, bool)]) {
+fn draw_headline_left(
+    ui: &mut Ui,
+    style: &Style,
+    total: &str,
+    exact: &str,
+    flags: &[(String, String, bool)],
+) {
     ui.label(
         RichText::new(total)
             .font(text::BIG.font())
             .color(style.text),
-    );
+    )
+    .on_hover_text(exact);
     ui.add_space(space::S);
     ui.label(
         RichText::new("ISK")
@@ -831,12 +877,13 @@ fn headline_pairs(model: &Model, sep: Separators) -> Vec<PairRow> {
                 percent,
                 price_moves,
                 everything_else,
+                left_out,
             } => {
                 pairs.push(PairRow {
                     label: since.label.clone(),
                     value: change_text(*amount, *percent, sep),
                     tone: tone_of(*amount),
-                    hover: None,
+                    hover: left_out_text(left_out),
                 });
                 if let Some(price_moves) = price_moves {
                     pairs.push(PairRow {
@@ -868,13 +915,16 @@ fn headline_pairs(model: &Model, sep: Separators) -> Vec<PairRow> {
     if let Some(over) = &model.over_range {
         match &over.change {
             ChangeResult::Change {
-                amount, percent, ..
+                amount,
+                percent,
+                left_out,
+                ..
             } => {
                 pairs.push(PairRow {
                     label: over.label.clone(),
                     value: change_text(*amount, *percent, sep),
                     tone: tone_of(*amount),
-                    hover: None,
+                    hover: left_out_text(left_out),
                 });
             }
             ChangeResult::Missing(reason) => {
@@ -890,12 +940,18 @@ fn headline_pairs(model: &Model, sep: Separators) -> Vec<PairRow> {
     pairs
 }
 
+/// The hover of a change that leaves something out.
+fn left_out_text(left_out: &[String]) -> Option<String> {
+    (!left_out.is_empty()).then(|| format!("Not compared:\n{}", left_out.join("\n")))
+}
+
 fn unpriced_hover(page: &NetWorthPage, unpriced: &BTreeMap<TypeId, u64>) -> String {
     let mut lines = Vec::with_capacity(unpriced.len());
     for (type_id, units) in unpriced {
         let name = page
-            .unpriced_names
-            .get(type_id)
+            .read
+            .as_ref()
+            .and_then(|read| read.names.get(type_id))
             .cloned()
             .unwrap_or_else(|| format!("Type {type_id}"));
         lines.push(format!("{name} × {units}"));
@@ -1012,14 +1068,7 @@ fn draw_chips(
             new_chars = Some(picked);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let label = if importing {
-                "Importing…"
-            } else {
-                "Import jEve history"
-            };
-            if kit::add_enabled_button(ui, &style, !importing, label, ButtonKind::Plain).clicked() {
-                import_clicked = true;
-            }
+            import_clicked = import_button(ui, &style, importing);
         });
     });
     page.menus.range = open_range;

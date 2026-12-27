@@ -71,17 +71,7 @@ fn wait_for_notice(harness: &mut Harness<'static, App>, level: Level, text: &str
     });
 }
 
-/// Adds an old record outside the page's range so the main card and its import button show.
-fn add_old_record(harness: &mut Harness<'static, App>) {
-    harness
-        .state_mut()
-        .shared_mut()
-        .store
-        .add_record(&load_record(MAIN, 1_000_000_000, Snapshot::Removed))
-        .expect("the old record is written");
-}
-
-/// Waits for the import button on the main card.
+/// Waits for the import button, which the page has before its first record too.
 fn wait_import_button(harness: &mut Harness<'static, App>) {
     settle(harness, "the import button", |h| {
         shown(h, "Import jEve history")
@@ -93,7 +83,6 @@ fn importing_jeve_history_adds_its_points_and_a_second_click_adds_none() {
     let dir = TempDir::new().expect("a temp folder");
     let profiles = jeve_folder(&dir, Some(TRACKER));
     let mut harness = start_history(&dir, Some(profiles));
-    add_old_record(&mut harness);
     open_net_worth(&mut harness);
     wait_import_button(&mut harness);
     assert!(
@@ -110,7 +99,7 @@ fn importing_jeve_history_adds_its_points_and_a_second_click_adds_none() {
     );
 
     let records = records_between(&dir, 0, HISTORY_NOW);
-    assert_eq!(records.len(), 3, "the old record and the two imported ones");
+    assert_eq!(records.len(), 2, "the two imported points and nothing else");
     let imported: Vec<Record> = records
         .iter()
         .filter(|record| matches!(record.snapshot, Snapshot::Imported(_)))
@@ -170,7 +159,7 @@ fn an_imported_point_at_or_after_the_first_seen_record_is_skipped() {
     wait_for_notice(
         &mut harness,
         Level::Notice,
-        "Imported 1 points from jEve. 0 already there, 1 after your own data.",
+        "Imported 1 point from jEve. 0 already there, 1 after your own data.",
     );
 
     let imported: Vec<Record> = records_between(&dir, 0, HISTORY_NOW)
@@ -186,7 +175,6 @@ fn a_missing_tracker_file_or_folder_says_so_and_writes_nothing() {
     let dir = TempDir::new().expect("a temp folder");
     let profiles = jeve_folder(&dir, None);
     let mut harness = start_history(&dir, Some(profiles));
-    add_old_record(&mut harness);
     open_net_worth(&mut harness);
     wait_import_button(&mut harness);
     click(&mut harness, "Import jEve history");
@@ -203,7 +191,6 @@ fn a_missing_tracker_file_or_folder_says_so_and_writes_nothing() {
 
     let other = TempDir::new().expect("a temp folder");
     let mut harness = start_history(&other, None);
-    add_old_record(&mut harness);
     open_net_worth(&mut harness);
     wait_import_button(&mut harness);
     click(&mut harness, "Import jEve history");
@@ -223,7 +210,6 @@ fn a_tracker_file_not_in_jeves_format_is_an_error_and_writes_nothing() {
     let dir = TempDir::new().expect("a temp folder");
     let profiles = jeve_folder(&dir, Some(r#"{"x":5}"#));
     let mut harness = start_history(&dir, Some(profiles));
-    add_old_record(&mut harness);
     open_net_worth(&mut harness);
     wait_import_button(&mut harness);
     click(&mut harness, "Import jEve history");

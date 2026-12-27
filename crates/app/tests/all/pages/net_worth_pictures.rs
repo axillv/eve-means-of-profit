@@ -561,6 +561,10 @@ fn networth_main_picture_shows_the_ninety_day_history() {
         "{stale:?}"
     );
     crate::ui::snapshot(&mut harness, "networth-main");
+    assert_eq!(
+        hover(&mut harness, "8.94B"),
+        vec!["8,935,641,614.19 ISK".to_owned()]
+    );
 }
 
 #[test]
@@ -678,6 +682,19 @@ fn networth_characters_picture_counts_only_tamo() {
         );
     }
     crate::ui::snapshot(&mut harness, "networth-characters");
+
+    // The list lies over the chart: pointing at a name must not open the chart's own box.
+    let name = harness
+        .get_by_role_and_label(Role::CheckBox, "Tamo Rhul")
+        .rect()
+        .center();
+    harness.hover_at(name);
+    harness.run_steps(4);
+    let drawn = drawn_texts(&harness);
+    assert!(
+        !drawn.iter().any(|text| text.contains(", recorded ")),
+        "the chart's box covers the list: {drawn:?}"
+    );
 }
 
 #[test]
@@ -725,6 +742,7 @@ fn networth_small_picture_scrolls_at_840_by_509() {
     assert!(shown(&harness, "Net worth"));
     assert!(shown(&harness, "8.94B"));
     assert!(shown(&harness, "Range 90 days"));
+    crate::ui::snapshot(&mut harness, "networth-small-top");
     let before = harness
         .query_all_by_label("Parts")
         .next()
@@ -778,6 +796,7 @@ fn networth_empty_picture_offers_a_first_character() {
     assert!(shown(&harness, "Net worth"));
     assert!(shown(&harness, "No characters yet."));
     assert!(shown(&harness, "Add character"));
+    assert!(shown(&harness, "Import jEve history"));
     assert!(!shown(&harness, "Net worth chart"));
     crate::ui::snapshot(&mut harness, "networth-empty");
 }

@@ -1,8 +1,9 @@
 //! The net worth page's read on the background worker, with its own store and game data.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use mop_core::industry::TypeId;
 use mop_core::net_worth::{CharacterKey, Part};
 use mop_sde::query::Sde;
 use mop_store::Store;
@@ -24,6 +25,8 @@ pub struct Read {
     pub characters: Vec<CharacterKey>,
     /// The player's accounts, by name.
     pub accounts: Vec<Account>,
+    /// The names of the last point's unpriced types; one the game data does not hold is absent.
+    pub names: BTreeMap<TypeId, String>,
 }
 
 /// Reads the net worth range from `from` to `now` with its own connections.
@@ -58,11 +61,23 @@ pub fn read(user_db: &Path, sde_path: &Path, from: i64, now: i64) -> Result<Read
     let accounts = store
         .accounts()
         .map_err(|error| format!("Could not read the accounts: {error}"))?;
+    let mut names = BTreeMap::new();
+    if let (Some(sde), Some(last)) = (sde.as_ref(), loaded.points.last()) {
+        for type_id in last.unpriced.keys() {
+            if let Some(item) = sde
+                .item(*type_id)
+                .map_err(|error| format!("Could not read the game data: {error}"))?
+            {
+                names.insert(*type_id, item.name);
+            }
+        }
+    }
     Ok(Read {
         points: loaded.points,
         repriced: loaded.previous_at_latest_prices,
         price_error: loaded.error,
         characters,
         accounts,
+        names,
     })
 }

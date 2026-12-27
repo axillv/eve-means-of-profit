@@ -2,7 +2,7 @@ use eve_means_of_profit::net_worth::data::read::read;
 
 use super::*;
 
-// The loading tests below use M1-134's PAU (12,612), which the game-data fixture does not
+// The loading tests below use another PAU (12,612), which the game-data fixture does not
 // hold: the app-wide price and the type's own rules price it all the same.
 pub(super) const LOAD_PAU: u32 = 12_612;
 /// The first record's time: exactly 604,800 seconds before `NOW`.
@@ -104,7 +104,7 @@ pub(super) fn add_alt(store: &mut Store, at: i64) {
         .expect("the alt record is written");
 }
 
-/// PAU's Forge history: the two sell readings and the two buy readings of M1-134.
+/// PAU's Forge history: the two sell readings and the two buy readings.
 pub(super) fn seed_history(store: &mut Store) {
     let market = forge_id(store);
     store
