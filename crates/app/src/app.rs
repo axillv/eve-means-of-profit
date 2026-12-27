@@ -108,6 +108,17 @@ pub(crate) const STALE_DATA_SECS: i64 = 86_400;
 /// Unix seconds, from the system or a fixed value in tests.
 pub type Clock = Box<dyn Fn() -> i64 + Send>;
 
+/// Put in the egui context's temporary memory (under `Id::NULL`) to show this text in place of a
+/// folder or file path in a picture. A normal start never sets it, so the real path shows.
+#[derive(Debug, Clone)]
+pub struct ShownPath(pub String);
+
+/// The [`ShownPath`] set by a picture, or `real`, the page's own text for the path.
+pub(crate) fn shown_path_or(ui: &Ui, real: impl FnOnce() -> String) -> String {
+    ui.data(|data| data.get_temp::<ShownPath>(egui::Id::NULL))
+        .map_or_else(real, |shown| shown.0)
+}
+
 /// Where the app keeps its files, and the network and the clock it uses.
 pub struct AppConfig {
     /// Holds `sde.sqlite` (the game data) and `user.sqlite` (the user's own data).
@@ -3151,6 +3162,10 @@ mod tests {
         run_until_version_update_answered(&ctx, &mut app);
 
         let reason = match Platform::current() {
+            // Every `.exe` can be replaced, so on Windows the update stops at the empty release.
+            Some(Platform::Windows) => {
+                "the release has no file eve-means-of-profit-0.2.0-windows-x86_64.exe"
+            }
             Some(_) => "this copy was not started from a release file, so it cannot update itself",
             None => "there is no build of the app for this system",
         };
@@ -4725,7 +4740,14 @@ mod tests {
                 if fs::metadata(&path).expect("the metadata").is_dir() {
                     walk(&path, out);
                 } else {
-                    out.push((path.clone(), fs::read(&path).expect("the file bytes")));
+                    // A held update lock blocks reading starting.lock through a second handle on
+                    // Windows, so record that file without reading its bytes on every system.
+                    let bytes = if path.ends_with(STARTING_LOCK) {
+                        Vec::new()
+                    } else {
+                        fs::read(&path).expect("the file bytes")
+                    };
+                    out.push((path.clone(), bytes));
                 }
             }
         }
@@ -5918,7 +5940,7 @@ mod tests {
     fn roll_back_with_the_kept_database_missing_puts_the_newest_database_back() {
         let state = build_roll_back_state(RollBackPoint::Journals);
         let live = state.data.join(USER_DB);
-        let kept = state.update.join("previous/user.sqlite");
+        let kept = state.update.join("previous").join(USER_DB);
         fs::remove_file(&kept).expect("the kept database is gone");
         let (before, update_lock) = before_window(
             &state.data,

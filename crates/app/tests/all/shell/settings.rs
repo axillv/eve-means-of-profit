@@ -243,6 +243,15 @@ fn the_settings_page_saves_150_percent_and_copies_the_data_folder_path() {
     // The Display panel is scrollable and Copy path sits at its bottom.
     let at = harness.get_by_label("Interface size").rect().center();
     scroll_display(&mut harness, at, -400.0);
+    let home = std::env::home_dir().expect("the home folder");
+    let real = folders.data.strip_prefix(&home).map_or_else(
+        |_outside| folders.data.display().to_string(),
+        |rest| PathBuf::from("~").join(rest).display().to_string(),
+    );
+    assert!(
+        shown(&harness, &real),
+        "the real data folder shows on a normal start"
+    );
     harness.get_by_label("Copy path").click();
     harness.run_steps(1);
     assert_eq!(
