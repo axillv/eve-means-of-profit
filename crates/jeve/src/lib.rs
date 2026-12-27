@@ -1,5 +1,16 @@
 //! Read-only access to jEveAssets' profile file: the characters it lists, and their
 //! assets and blueprints. The file also holds login tokens; the reader never selects them.
+// Plain sums, decimal arithmetic, `as` and `/` are refused in this crate, so that a number that does
+// not fit cannot become a wrong amount. Tests are left out, but a file may name these lints for its own.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::float_arithmetic,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 mod error;
 mod profiles;

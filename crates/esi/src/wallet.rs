@@ -100,7 +100,8 @@ pub fn read_transactions(
                 &from_id.unwrap_or_default().to_string(),
             ));
         }
-        pages += 1;
+        // Stops at MAX_PAGES above.
+        pages = pages.saturating_add(1);
         let path = match from_id {
             Some(id) => format!("{route}?from_id={id}"),
             None => route.clone(),

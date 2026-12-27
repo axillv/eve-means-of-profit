@@ -118,7 +118,9 @@ fn is_due(entry: Option<&PartyName>, now: i64) -> bool {
     if entry.name.is_some() {
         return false;
     }
-    i128::from(now) - i128::from(entry.checked_at) > i128::from(UNNAMED_AGE)
+    i128::from(now)
+        .checked_sub(i128::from(entry.checked_at))
+        .is_none_or(|age| age > i128::from(UNNAMED_AGE))
 }
 
 /// Whether one batch finished or ran out of requests.
@@ -141,10 +143,10 @@ fn ask(
     if ids.is_empty() {
         return Ok(AskEnd::Done);
     }
-    if *budget == 0 {
+    let Some(left) = budget.checked_sub(1) else {
         return Ok(AskEnd::Limit);
-    }
-    *budget -= 1;
+    };
+    *budget = left;
     match layer.post_json(now, NAMES_PATH, None, GROUP, &json!(ids)) {
         Ok(answer) => {
             let found = parse(&answer.body)?;
@@ -172,7 +174,7 @@ fn ask(
                 *learned = true;
                 return Ok(AskEnd::Done);
             }
-            let (left, right) = ids.split_at(ids.len() / 2);
+            let (left, right) = ids.split_at(ids.len().div_euclid(2));
             if ask(layer, names, left, now, learned, budget)? == AskEnd::Limit {
                 return Ok(AskEnd::Limit);
             }

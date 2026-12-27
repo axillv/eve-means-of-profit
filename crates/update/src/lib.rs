@@ -1,5 +1,16 @@
 //! The app's own updates: which version runs, whether GitHub has a newer release, checking and
 //! installing it. No UI.
+// Plain sums, decimal arithmetic, `as` and `/` are refused in this crate, so that a number that does
+// not fit cannot become a wrong amount. Tests are left out, but a file may name these lints for its own.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::float_arithmetic,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::error::Error;
 use std::fmt;

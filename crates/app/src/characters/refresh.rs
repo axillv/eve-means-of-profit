@@ -756,10 +756,18 @@ mod tests {
             Vec::new()
         }
 
+        #[expect(
+            clippy::unreachable,
+            reason = "the test must stop if a refresh ever logs in"
+        )]
         fn begin_login(&mut self) -> Result<PendingLogin, String> {
             unreachable!("a refresh does not log in")
         }
 
+        #[expect(
+            clippy::unreachable,
+            reason = "the test must stop if a refresh ever logs in"
+        )]
         fn finish_login(&mut self, _code: &str) -> Result<Character, EsiError> {
             unreachable!("a refresh does not log in")
         }

@@ -249,9 +249,9 @@ fn insert_journal_rows(tx: &Transaction<'_>, character: i64, rows: &[JournalRow]
          context_id, context_id_type, description) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
     )?;
-    let mut added = 0;
+    let mut added = 0_usize;
     for row in rows {
-        added += stmt.execute(params![
+        let new = stmt.execute(params![
             character,
             row.id,
             row.at,
@@ -268,6 +268,8 @@ fn insert_journal_rows(tx: &Transaction<'_>, character: i64, rows: &[JournalRow]
             row.context_id_type,
             row.description,
         ])?;
+        // Each row adds one or none, far from the top of usize.
+        added = added.saturating_add(new);
     }
     Ok(added)
 }
@@ -284,9 +286,9 @@ fn insert_transaction_rows(
          client_id, is_buy, is_personal, journal_ref_id, location_id, quantity, type_id, \
          unit_price) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )?;
-    let mut added = 0;
+    let mut added = 0_usize;
     for row in rows {
-        added += stmt.execute(params![
+        let new = stmt.execute(params![
             character,
             row.transaction_id,
             row.at,
@@ -299,6 +301,8 @@ fn insert_transaction_rows(
             i64::from(row.type_id),
             row.unit_price.ten_thousandths(),
         ])?;
+        // Each row adds one or none, far from the top of usize.
+        added = added.saturating_add(new);
     }
     Ok(added)
 }

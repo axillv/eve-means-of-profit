@@ -48,12 +48,11 @@ pub fn parse_stock(text: &str, resolve: &dyn Fn(&str) -> Option<TypeId>) -> Past
         stock: BTreeMap::new(),
         problems: Vec::new(),
     };
-    for (index, raw) in text.split('\n').enumerate() {
+    for (number, raw) in (1..).zip(text.split('\n')) {
         let line = raw.trim();
         if line.is_empty() {
             continue;
         }
-        let number = index + 1;
         match parse_line(line, resolve) {
             Ok((id, qty)) => add(&mut pasted, number, line, id, qty),
             Err(kind) => pasted.problems.push(LineProblem {

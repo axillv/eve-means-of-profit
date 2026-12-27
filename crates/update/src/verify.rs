@@ -36,7 +36,8 @@ pub fn check_file(
     public_key: &str,
     expected: &Expected<'_>,
 ) -> Result<(), UpdateError> {
-    let got = bytes.len() as u64;
+    // A usize never exceeds u64 on the systems the app is built for.
+    let got = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     if got != expected.size {
         return Err(UpdateError::WrongSize {
             expected: expected.size,
