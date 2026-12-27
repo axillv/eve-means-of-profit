@@ -1,12 +1,12 @@
 use super::*;
 
-/// Opens the Settings page and picks Display and updates, where the interface controls live.
+/// Opens the Settings page and picks Display, where the interface controls live.
 pub(super) fn open_display(harness: &mut Harness<'_, App>) {
     harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
     until(harness, "the settings page", |h| {
-        shown(h, "Display and updates")
+        shown(h, "Freight services")
     });
-    harness.get_by_label("Display and updates").click();
+    harness.get_by_label("Display").click();
     until(harness, "the display section", |h| {
         shown(h, "Interface size")
     });
@@ -114,7 +114,7 @@ fn ctrl_comma_and_the_view_menu_open_the_settings_page() {
     open_display(&mut harness);
     assert!(
         top_of(&harness, "Price history") < top_of(&harness, "Facilities")
-            && top_of(&harness, "Facilities") < top_of(&harness, "Display and updates"),
+            && top_of(&harness, "Facilities") < top_of(&harness, "Display"),
         "the three entries sit down the list in that order"
     );
     assert_eq!(
@@ -131,11 +131,11 @@ fn ctrl_comma_and_the_view_menu_open_the_settings_page() {
     until(&mut harness, "the View menu", |h| shown(h, "Settings…"));
     harness.get_by_label("Settings…").click();
     until(&mut harness, "the settings page from the menu", |h| {
-        shown(h, "Price history") && shown(h, "Facilities") && shown(h, "Display and updates")
+        shown(h, "Price history") && shown(h, "Facilities") && shown(h, "Display")
     });
     assert!(
         top_of(&harness, "Price history") < top_of(&harness, "Facilities")
-            && top_of(&harness, "Facilities") < top_of(&harness, "Display and updates"),
+            && top_of(&harness, "Facilities") < top_of(&harness, "Display"),
         "the menu opens the same page with the entries in that order"
     );
     assert_eq!(
@@ -194,13 +194,13 @@ fn the_settings_page_shows_the_interface_sizes_and_the_density_names() {
         "Sparse is named Roomy"
     );
     assert!(
-        top_of(&harness, "Interface size") < top_of(&harness, "Density"),
-        "the interface size is above the density"
+        top_of(&harness, "Interface size") < top_of(&harness, "Rows"),
+        "the interface size is above the rows"
     );
+    let left = |label: &str| harness.get_by_label(label).rect().left();
     assert!(
-        top_of(&harness, "Roomy") < top_of(&harness, "Normal")
-            && top_of(&harness, "Normal") < top_of(&harness, "Dense"),
-        "the density choices read Roomy, Normal, Dense"
+        left("Roomy") < left("Normal") && left("Normal") < left("Dense"),
+        "the row choices read Roomy, Normal, Dense"
     );
 }
 
@@ -253,22 +253,23 @@ fn the_settings_page_saves_150_percent_and_copies_the_data_folder_path() {
 }
 
 #[test]
-fn the_settings_page_shows_the_app_version_below_the_data_folder() {
+fn the_about_section_shows_the_app_version() {
     let folders = Folders::new();
     folders.install_game_data();
     folders.set_last_check(990_000);
     let mut harness = start(Fake::new(Latest::Body(latest_body(BUILD))), &folders);
     until(&mut harness, "the build pages", build_page_shown);
     open_display(&mut harness);
+    harness.get_by_label("About").click();
+    until(&mut harness, "the about section", |h| shown(h, "Version"));
 
     assert!(
-        shown(&harness, "Version 0.1.0"),
+        shown(&harness, "0.1.0"),
         "the running app's version is shown"
     );
-    harness.get_by_label("Version 0.1.0");
     assert!(
-        top_of(&harness, "Copy path") < top_of(&harness, "Version 0.1.0"),
-        "the version is below the data folder row"
+        top_of(&harness, "Version") < top_of(&harness, "EVE sign-up"),
+        "the version is the first row"
     );
 }
 
@@ -296,21 +297,15 @@ fn the_settings_page_shows_the_rail_choices_below_the_density() {
     open_display(&mut harness);
 
     assert!(shown(&harness, "Rail"), "Rail is listed");
+    assert!(shown(&harness, "Labels"), "the labelled choice is listed");
+    assert!(shown(&harness, "Icons"), "the icons-only choice is listed");
     assert!(
-        shown(&harness, "Icons and labels"),
-        "the labelled choice is listed"
-    );
-    assert!(
-        shown(&harness, "Icons only"),
-        "the icons-only choice is listed"
-    );
-    assert!(
-        selected(&harness, "Icons and labels"),
+        selected(&harness, "Labels"),
         "a new data folder shows icons and labels"
     );
-    assert!(!selected(&harness, "Icons only"));
+    assert!(!selected(&harness, "Icons"));
     assert!(
-        top_of(&harness, "Density") < top_of(&harness, "Rail"),
+        top_of(&harness, "Rows") < top_of(&harness, "Rail"),
         "the rail choice is below the density"
     );
 }
@@ -328,7 +323,7 @@ fn a_rail_choice_is_saved_at_once_and_resizes_a_rail_entry() {
 
     let at = harness.get_by_label("Interface size").rect().center();
     scroll_display(&mut harness, at, -200.0);
-    harness.get_by_label("Icons only").click();
+    harness.get_by_label("Icons").click();
     settle(&mut harness);
     assert!(
         saved_rail_icons_only(&folders),
@@ -342,7 +337,7 @@ fn a_rail_choice_is_saved_at_once_and_resizes_a_rail_entry() {
 
     let at = harness.get_by_label("Copy path").rect().center();
     scroll_display(&mut harness, at, 250.0);
-    harness.get_by_label("Icons and labels").click_accesskit();
+    harness.get_by_label("Labels").click_accesskit();
     settle(&mut harness);
     assert!(
         !saved_rail_icons_only(&folders),
@@ -364,20 +359,20 @@ fn the_keep_refreshing_box_saves_a_1_and_a_0_and_a_new_app_reads_them() {
     until(&mut harness, "the build pages", build_page_shown);
     open_display(&mut harness);
 
-    assert!(shown(&harness, "Refresh"), "the refresh section is listed");
+    assert!(shown(&harness, "Updates"), "the updates card is listed");
     assert!(
-        shown(&harness, "Keep refreshing while open"),
+        shown(&harness, "Auto refresh"),
         "the keep-refreshing choice is listed"
     );
     assert!(
-        !ticked(&harness, "Keep refreshing while open"),
+        !ticked(&harness, "Auto refresh"),
         "a fresh start has the choice off"
     );
     assert_eq!(saved_refresh_while_open(&folders).as_deref(), None);
 
-    click_checkbox(&mut harness, "Keep refreshing while open");
+    click_checkbox(&mut harness, "Auto refresh");
     settle(&mut harness);
-    assert!(ticked(&harness, "Keep refreshing while open"));
+    assert!(ticked(&harness, "Auto refresh"));
     assert!(harness.state_mut().shared_mut().refresh_while_open);
     assert_eq!(saved_refresh_while_open(&folders).as_deref(), Some("1"));
 
@@ -395,10 +390,10 @@ fn the_keep_refreshing_box_saves_a_1_and_a_0_and_a_new_app_reads_them() {
     let mut harness = start(Fake::new(Latest::Status(503)), &folders);
     until(&mut harness, "the build pages", build_page_shown);
     open_display(&mut harness);
-    assert!(ticked(&harness, "Keep refreshing while open"));
-    click_checkbox(&mut harness, "Keep refreshing while open");
+    assert!(ticked(&harness, "Auto refresh"));
+    click_checkbox(&mut harness, "Auto refresh");
     settle(&mut harness);
-    assert!(!ticked(&harness, "Keep refreshing while open"));
+    assert!(!ticked(&harness, "Auto refresh"));
     assert!(!harness.state_mut().shared_mut().refresh_while_open);
     assert_eq!(saved_refresh_while_open(&folders).as_deref(), Some("0"));
     drop(harness);
@@ -420,30 +415,30 @@ fn the_new_version_check_box_is_ticked_at_start_and_saves_a_0_and_a_1() {
     until(&mut harness, "the build pages", build_page_shown);
     open_display(&mut harness);
 
-    assert!(shown(&harness, "Check for a new version at start"));
+    assert!(shown(&harness, "Check at start"));
     assert!(shown(&harness, "Check now"));
     assert!(
-        ticked(&harness, "Check for a new version at start"),
+        ticked(&harness, "Check at start"),
         "a fresh store ticks the box"
     );
     assert_eq!(saved_new_version_check(&folders).as_deref(), None);
     assert!(
-        top_of(&harness, "Version 0.1.0") < top_of(&harness, "Check for a new version at start"),
-        "the version-check row sits under the version line"
+        top_of(&harness, "Updates") < top_of(&harness, "Check at start"),
+        "the version-check row sits in the updates card"
     );
     assert!(
-        top_of(&harness, "Check for a new version at start") <= top_of(&harness, "Check now"),
+        top_of(&harness, "Check at start") <= top_of(&harness, "Check now"),
         "Check now sits on the same row after the checkbox"
     );
 
-    click_checkbox(&mut harness, "Check for a new version at start");
+    click_checkbox(&mut harness, "Check at start");
     settle(&mut harness);
-    assert!(!ticked(&harness, "Check for a new version at start"));
+    assert!(!ticked(&harness, "Check at start"));
     assert_eq!(saved_new_version_check(&folders).as_deref(), Some("0"));
 
-    click_checkbox(&mut harness, "Check for a new version at start");
+    click_checkbox(&mut harness, "Check at start");
     settle(&mut harness);
-    assert!(ticked(&harness, "Check for a new version at start"));
+    assert!(ticked(&harness, "Check at start"));
     assert_eq!(saved_new_version_check(&folders).as_deref(), Some("1"));
 }
 

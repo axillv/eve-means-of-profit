@@ -137,6 +137,89 @@ pub fn volume(volume: Volume, sep: Separators) -> String {
     }
 }
 
+/// An exact decimal such as `5000000.5`, written with a dot and no groups, as a field shows it:
+/// grouped and with the player's separators, `5,000,000.5` or `5.000.000,5`.
+pub fn field(plain: &str, sep: Separators) -> String {
+    let (whole, part) = plain.split_once('.').unwrap_or((plain, ""));
+    let (sign, digits) = whole
+        .strip_prefix('-')
+        .map_or(("", whole), |digits| ("-", digits));
+    let whole = group_digits(digits, sep.group());
+    if part.is_empty() {
+        format!("{sign}{whole}")
+    } else {
+        format!("{sign}{whole}{}{part}", sep.decimal())
+    }
+}
+
+/// What the player typed with their own separators, rewritten with a comma between groups and a
+/// dot before the decimals, which is what the number parsers read. With a dot between groups,
+/// `5.000` becomes `5,000`: five thousand, never five.
+///
+/// Only the marks change. A text that is no number stays one the parsers refuse.
+pub fn typed(text: &str, sep: Separators) -> String {
+    match sep {
+        Separators::CommaDot => text.to_owned(),
+        Separators::DotComma => text
+            .chars()
+            .map(|c| match c {
+                '.' => ',',
+                ',' => '.',
+                other => other,
+            })
+            .collect(),
+        Separators::SpaceComma => text
+            .trim()
+            .chars()
+            .map(|c| match c {
+                ' ' | '\u{A0}' | '\u{202F}' => ',',
+                ',' => '.',
+                // A dot is no mark of this style: `5.000` must be refused, not read as five.
+                '.' => '?',
+                other => other,
+            })
+            .collect(),
+    }
+}
+
+/// The exact number a typed text holds, without groups and with a dot before the decimals. `None`
+/// when it is no number, or when its groups are not three digits each.
+fn plain(text: &str, sep: Separators) -> Option<String> {
+    let typed = typed(text.trim(), sep);
+    let unsigned = typed.strip_prefix('-').unwrap_or(&typed);
+    let (whole, part) = unsigned.split_once('.').unwrap_or((unsigned, "0"));
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let mut groups = whole.split(',');
+    let first = groups.next().unwrap_or_default();
+    let grouped = whole.contains(',');
+    let valid = digits(part)
+        && digits(first)
+        && (!grouped || first.len() <= 3)
+        && groups.all(|group| group.len() == 3 && digits(group));
+    valid.then(|| typed.replace(',', ""))
+}
+
+/// The whole number a typed text holds: `None` for decimals, a sign, or anything that is no number.
+pub fn whole(text: &str, sep: Separators) -> Option<u64> {
+    let text = text.trim();
+    // Digits grouped with spaces mean the same in every style, such as a pasted `500 000 000`.
+    let sep = if text.contains(char::is_whitespace) {
+        Separators::SpaceComma
+    } else {
+        sep
+    };
+    plain(text, sep)?.parse().ok()
+}
+
+/// A field's number, written with `from`, rewritten with `to`. A text that is no number stays as
+/// it was typed.
+pub fn restyle(text: &str, from: Separators, to: Separators) -> String {
+    if from == to {
+        return text.to_owned();
+    }
+    plain(text, from).map_or_else(|| text.to_owned(), |plain| field(&plain, to))
+}
+
 /// A count of things, grouped, followed by the noun: `1 item`, `0 items`, `1,204 stacks`.
 ///
 /// The noun takes a plain `s` in the plural; callers pass nouns that do.
@@ -220,7 +303,7 @@ mod tests {
     use mop_core::volume::Volume;
 
     use super::Separators::{CommaDot, DotComma, SpaceComma};
-    use super::{cell, count, isk, per_day, short, volume};
+    use super::{cell, count, field, isk, per_day, restyle, short, typed, volume, whole};
 
     fn tt(count: i64) -> Money {
         Money::from_ten_thousandths(count)
@@ -236,6 +319,73 @@ mod tests {
 
     fn m3(text: &str) -> Volume {
         Volume::parse_decimal(text).expect("a volume")
+    }
+
+    #[test]
+    fn a_field_shows_an_exact_number_with_the_players_marks() {
+        assert_eq!(field("5000000.5", CommaDot), "5,000,000.5");
+        assert_eq!(field("5000000.5", DotComma), "5.000.000,5");
+        assert_eq!(field("5000000.5", SpaceComma), "5\u{202F}000\u{202F}000,5");
+        assert_eq!(field("300", DotComma), "300");
+        assert_eq!(field("-1250.25", DotComma), "-1.250,25");
+    }
+
+    #[test]
+    fn a_typed_number_is_read_with_the_players_marks() {
+        let read = |text: &str, sep| {
+            let text = typed(text, sep);
+            Money::parse_isk(&text).ok()
+        };
+        let isk = |ten_thousandths| Some(Money::from_ten_thousandths(ten_thousandths));
+        assert_eq!(read("5,000", CommaDot), isk(50_000_000));
+        assert_eq!(read("5.000", DotComma), isk(50_000_000));
+        assert_eq!(read("1.234,56", DotComma), isk(12_345_600));
+        assert_eq!(read("1 234,56", SpaceComma), isk(12_345_600));
+        assert_eq!(read("1\u{202F}234,56", SpaceComma), isk(12_345_600));
+        assert_eq!(read("5.000", SpaceComma), None);
+        // Marks of another style are refused, never read as another amount.
+        assert_eq!(read("300.00", DotComma), None);
+        assert_eq!(read("1,234.56", DotComma), None);
+        assert_eq!(read("1.234,56", CommaDot), None);
+    }
+
+    #[test]
+    fn a_field_changes_its_marks_and_keeps_its_number() {
+        assert_eq!(restyle("5,000,000.5", CommaDot, DotComma), "5.000.000,5");
+        assert_eq!(restyle("5.000.000,5", DotComma, CommaDot), "5,000,000.5");
+        assert_eq!(restyle("", CommaDot, DotComma), "");
+        assert_eq!(restyle("1.5", DotComma, CommaDot), "1.5");
+    }
+
+    #[test]
+    fn a_whole_number_is_never_read_ten_times_too_large() {
+        assert_eq!(whole("1,440", CommaDot), Some(1_440));
+        assert_eq!(whole("1.440", DotComma), Some(1_440));
+        assert_eq!(whole("1 440", SpaceComma), Some(1_440));
+        assert_eq!(whole("1440", DotComma), Some(1_440));
+        assert_eq!(whole("500 000 000", CommaDot), Some(500_000_000));
+        assert_eq!(whole("500 000 000", DotComma), Some(500_000_000));
+        assert_eq!(whole("5 00", CommaDot), None);
+        for (text, sep) in [
+            ("2,5", CommaDot),
+            ("1.5", DotComma),
+            ("1,5", DotComma),
+            ("1.5", SpaceComma),
+            ("-3", CommaDot),
+            ("", CommaDot),
+            ("1,44", CommaDot),
+        ] {
+            assert_eq!(whole(text, sep), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_shown_field_reads_back_as_the_same_number() {
+        for sep in [CommaDot, DotComma, SpaceComma] {
+            let amount = Money::from_ten_thousandths(30_000_000_001_234);
+            let shown = field(&amount.to_plain(), sep);
+            assert_eq!(Money::parse_isk(&typed(&shown, sep)), Ok(amount), "{shown}");
+        }
     }
 
     #[test]

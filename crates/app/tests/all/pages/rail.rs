@@ -24,15 +24,14 @@ const HIDDEN: [Page; 3] = [Page::Today, Page::WhatToBuild, Page::Build];
 fn page_panels(page: Page) -> &'static [&'static str] {
     match page {
         Page::Today => &["Today"],
-        Page::Markets | Page::Wallet | Page::NetWorth => &[],
+        Page::Markets | Page::NetWorth | Page::Stockpiles | Page::Wallet => &[],
         Page::WhatToBuild => &["What could I build?"],
         Page::Build => &["Plans", "Plan", "Steps", "Buy list"],
-        Page::Stockpiles => &["Stockpiles", "Contents"],
         Page::Jobs => &["Industry jobs"],
         Page::Orders => &["Orders"],
         Page::Assets => &["Places", "Assets"],
-        Page::Characters => &["Characters", "jEve data"],
-        Page::Setup => &["Facilities", "Freight services", "Price rule"],
+        Page::Characters => &["Accounts", "jEve data"],
+        Page::Setup => &["Facilities", "Freight services", "Price rules"],
     }
 }
 
@@ -81,7 +80,7 @@ fn the_settings_entry_is_on_the_rail_once_and_shows_the_settings_panels() {
 
     harness.state_mut().show_page(Page::Setup);
     harness.run();
-    for panel in ["Facilities", "Freight services", "Price rule"] {
+    for panel in ["Facilities", "Freight services", "Price rules"] {
         assert!(shown(&harness, panel), "{panel} is shown");
     }
 }

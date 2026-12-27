@@ -1,10 +1,11 @@
 //! The page frame, the page header and the card footer: the parts every rebuilt page shares.
 
 use egui::{
-    Align, Color32, Frame, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2, vec2,
+    Align, Color32, Frame, Layout, Rect, RichText, Sense, Stroke, TextStyle, Ui, UiBuilder, Vec2,
+    vec2,
 };
 
-use super::{ButtonKind, add_button};
+use super::{ButtonKind, add_button, add_enabled_button};
 use crate::theme::{Style, height, space, text};
 
 /// The page frame: no fill, the page margin around `add`, laid out downwards.
@@ -39,6 +40,28 @@ pub fn page_header(
     header: Header<'_>,
     tabs: impl FnOnce(&mut Ui),
 ) -> bool {
+    page_header_buttons(ui, style, header, None, tabs).0
+}
+
+/// Draws [`page_header`] with a plain button left of the action. Returns whether the action and
+/// the plain button were clicked.
+pub fn page_header_with_plain(
+    ui: &mut Ui,
+    style: &Style,
+    header: Header<'_>,
+    plain: Option<&str>,
+    tabs: impl FnOnce(&mut Ui),
+) -> (bool, bool) {
+    page_header_buttons(ui, style, header, plain, tabs)
+}
+
+fn page_header_buttons(
+    ui: &mut Ui,
+    style: &Style,
+    header: Header<'_>,
+    plain: Option<&str>,
+    tabs: impl FnOnce(&mut Ui),
+) -> (bool, bool) {
     // The row and its gap are exact: neither inserts the layout's item spacing.
     let spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -47,6 +70,7 @@ pub fn page_header(
         Sense::hover(),
     );
     let mut clicked = false;
+    let mut plain_clicked = false;
     {
         let mut row = ui.new_child(
             UiBuilder::new()
@@ -65,8 +89,14 @@ pub fn page_header(
             if let Some(action) = header.action {
                 clicked = add_button(ui, style, action, ButtonKind::Act).clicked();
             }
-            if let Some(age) = header.age {
+            if let Some(plain) = plain {
                 if header.action.is_some() {
+                    ui.add_space(space::M);
+                }
+                plain_clicked = add_button(ui, style, plain, ButtonKind::Plain).clicked();
+            }
+            if let Some(age) = header.age {
+                if header.action.is_some() || plain.is_some() {
                     ui.add_space(space::M);
                 }
                 let color = if header.age_stale {
@@ -83,7 +113,7 @@ pub fn page_header(
     }
     ui.add_space(space::M);
     ui.spacing_mut().item_spacing.y = spacing.y;
-    clicked
+    (clicked, plain_clicked)
 }
 
 /// The tone a footer value is drawn in.
@@ -202,6 +232,182 @@ pub fn footer_with_hover(
     }
     ui.spacing_mut().item_spacing.y = spacing.y;
     clicked
+}
+
+/// One button of a footer row.
+#[derive(Debug, Clone, Copy)]
+pub struct FooterButton<'a> {
+    pub label: &'a str,
+    pub kind: ButtonKind,
+    pub enabled: bool,
+    /// Text shown while the pointer rests on the button.
+    pub hover: Option<&'a str>,
+}
+
+/// Which of a footer's buttons were clicked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FooterClicks {
+    pub plain: bool,
+    pub primary: bool,
+    /// Whether the buttons took a row of their own.
+    pub two_rows: bool,
+}
+
+/// The width a pair takes on one row.
+fn pair_width(ui: &mut Ui, style: &Style, pair: &Pair<'_>) -> f32 {
+    let font = text::BODY.font();
+    let label = super::text_galley(ui, pair.label, style.mute, font.clone(), false);
+    let value = super::text_galley(ui, pair.value, style.text, font, false);
+    label.size().x + space::S + value.size().x
+}
+
+/// The width a footer button takes.
+fn button_width(ui: &mut Ui, style: &Style, button: &FooterButton<'_>) -> f32 {
+    let font = TextStyle::Button.resolve(ui.style());
+    let galley = super::text_galley(
+        ui,
+        button.label,
+        style.text,
+        font,
+        button.kind == ButtonKind::Primary,
+    );
+    galley.size().x + 2.0 * 12.0
+}
+
+/// Draws a footer like [`footer_with_hover`] with one hover per pair and a plain button left of
+/// the gold one. When both do not fit in one row, the buttons take a second one
+/// and the pairs stand closer.
+pub fn footer_actions(
+    ui: &mut Ui,
+    style: &Style,
+    pairs: &[Pair<'_>],
+    hovers: &[Option<&str>],
+    plain: Option<FooterButton<'_>>,
+    primary: Option<FooterButton<'_>>,
+) -> FooterClicks {
+    let inner_width = (ui.available_width() - 2.0 * space::L).max(0.0);
+    let mut buttons_width = 0.0;
+    if let Some(button) = &primary {
+        buttons_width += button_width(ui, style, button);
+    }
+    if let Some(button) = &plain {
+        if primary.is_some() {
+            buttons_width += space::M;
+        }
+        buttons_width += button_width(ui, style, button);
+    }
+    let pairs_width: f32 = pairs
+        .iter()
+        .enumerate()
+        .map(|(index, pair)| pair_width(ui, style, pair) + if index > 0 { space::XL } else { 0.0 })
+        .sum();
+    let two_rows = pairs_width + space::M + buttons_width > inner_width;
+    let spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(
+        line.left()..=line.right(),
+        line.center().y,
+        Stroke::new(1.0, style.line),
+    );
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), height::CARD_FOOTER),
+        Sense::hover(),
+    );
+    let inner = Rect::from_min_max(
+        rect.min + vec2(space::L, 0.0),
+        rect.max - vec2(space::L, 0.0),
+    );
+    let mut clicks = FooterClicks {
+        two_rows,
+        ..FooterClicks::default()
+    };
+    {
+        let mut row = ui.new_child(
+            UiBuilder::new()
+                .max_rect(inner)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        row.spacing_mut().item_spacing = Vec2::ZERO;
+        let gap = if two_rows { space::M } else { space::XL };
+        pairs_with_hovers(&mut row, style, pairs, hovers, gap);
+        if two_rows {
+            let (rect, _) = ui.allocate_exact_size(
+                vec2(ui.available_width(), height::CARD_FOOTER),
+                Sense::hover(),
+            );
+            row = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(rect.shrink2(vec2(space::L, 0.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            row.spacing_mut().item_spacing = Vec2::ZERO;
+        }
+        row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(button) = primary {
+                let response =
+                    add_enabled_button(ui, style, button.enabled, button.label, button.kind);
+                let response = if let Some(hover) = button.hover {
+                    if button.enabled {
+                        response.on_hover_text(hover)
+                    } else {
+                        response.on_disabled_hover_text(hover)
+                    }
+                } else {
+                    response
+                };
+                clicks.primary = response.clicked();
+            }
+            if let Some(button) = plain {
+                if primary.is_some() {
+                    ui.add_space(space::M);
+                }
+                let response =
+                    add_enabled_button(ui, style, button.enabled, button.label, button.kind);
+                let response = if let Some(hover) = button.hover {
+                    if button.enabled {
+                        response.on_hover_text(hover)
+                    } else {
+                        response.on_disabled_hover_text(hover)
+                    }
+                } else {
+                    response
+                };
+                clicks.plain = response.clicked();
+            }
+        });
+    }
+    ui.spacing_mut().item_spacing.y = spacing.y;
+    clicks
+}
+
+/// Draws `pairs` with one optional hover text per pair, sharing the pair drawing.
+fn pairs_with_hovers(
+    ui: &mut Ui,
+    style: &Style,
+    pairs: &[Pair<'_>],
+    hovers: &[Option<&str>],
+    gap: f32,
+) {
+    for (index, pair) in pairs.iter().enumerate() {
+        if index > 0 {
+            ui.add_space(gap);
+        }
+        ui.label(
+            RichText::new(pair.label)
+                .font(text::BODY.font())
+                .color(style.mute),
+        );
+        ui.add_space(space::S);
+        let value = ui.label(
+            RichText::new(pair.value)
+                .font(text::BODY.font())
+                .color(tone_color(style, pair.tone)),
+        );
+        if let Some(Some(reason)) = hovers.get(index) {
+            value.on_hover_text(*reason);
+        }
+    }
 }
 
 #[cfg(test)]

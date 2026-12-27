@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeSet, VecDeque};
+    use std::collections::VecDeque;
     use std::fs;
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -16,6 +16,7 @@ mod tests {
     use mop_esi::error::EsiError;
     use mop_esi::http::{Http, HttpRequest, HttpResponse};
     use mop_esi::layer::{BASE_URL, Layer};
+    use mop_esi::permissions;
     use mop_esi::saved::{forget, load_character, save_character};
     use mop_esi::secrets::{FileStore, SecretStore, Secrets};
     use mop_esi::token::RefreshToken;
@@ -103,6 +104,10 @@ mod tests {
     }
 
     fn setup(replies: Vec<Reply>) -> Setup {
+        setup_with_scopes(replies, &[])
+    }
+
+    fn setup_with_scopes(replies: Vec<Reply>, scopes: &[&str]) -> Setup {
         let dir = TempDir::new().expect("temp dir");
         let fake = Fake {
             replies: Arc::new(Mutex::new(replies.into())),
@@ -118,7 +123,7 @@ mod tests {
             list.upsert(Character {
                 id,
                 name: format!("Pilot {id}"),
-                scopes: BTreeSet::new(),
+                scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
                 added_at: NOW,
                 login: Login::Ok,
             })
@@ -608,6 +613,38 @@ mod tests {
                 "https://esi.evetech.net/characters/2112625428/assets?page=1",
                 "https://esi.evetech.net/characters/2112625428/orders",
                 "https://esi.evetech.net/characters/2112625428/industry/jobs?include_completed=true",
+                "https://esi.evetech.net/characters/2112625428/wallet",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_login_with_only_assets_and_wallet_skips_the_other_kinds() {
+        let replies = vec![ok(&[], "[]"), ok(&[], "10.5")];
+        let mut setup = setup_with_scopes(replies, &[permissions::ASSETS, permissions::WALLET]);
+        let mut data = CharacterData::new(CHARACTER);
+        let mut layer = Layer::open(setup.dir.path(), &setup.fake).expect("open layer");
+        let results = refresh_all(&mut data, &mut setup.auth, &mut layer, NOW);
+        let kinds: Vec<Kind> = results.iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(kinds, Kind::ALL);
+        let outcomes: Vec<&Result<Refreshed, EsiError>> =
+            results.iter().map(|(_, result)| result).collect();
+        assert!(matches!(outcomes[0], Ok(Refreshed::Fetched)));
+        assert!(matches!(
+            outcomes[1],
+            Err(EsiError::NoPermission { permission }) if *permission == "Market orders"
+        ));
+        assert!(matches!(
+            outcomes[2],
+            Err(EsiError::NoPermission { permission }) if *permission == "Jobs"
+        ));
+        assert!(matches!(outcomes[3], Ok(Refreshed::Fetched)));
+        let calls = setup.fake.esi_calls();
+        let urls: Vec<&str> = calls.iter().map(|call| call.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "https://esi.evetech.net/characters/2112625428/assets?page=1",
                 "https://esi.evetech.net/characters/2112625428/wallet",
             ]
         );
