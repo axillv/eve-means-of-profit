@@ -73,7 +73,7 @@ fn import_from_jeve_from_the_welcome_opens_characters() {
     harness.state_mut().show_page(Page::Today);
     harness.get_by_label("Import from jEve").click();
     until(&mut harness, "the characters page", |h| {
-        shown(h, "jEve data") && shown(h, "No jEve data file found.")
+        shown(h, "jEve data") && shown(h, "No jEve data file.")
     });
     assert!(!shown(&harness, "Welcome to EVE Means of Profit"));
 }

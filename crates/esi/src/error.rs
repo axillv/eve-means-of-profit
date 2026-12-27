@@ -42,6 +42,8 @@ pub enum EsiError {
     NoKeychain,
     /// No character with this id is added.
     UnknownCharacter(u64),
+    /// The login does not hold the permission for this call; `permission` is its label.
+    NoPermission { permission: &'static str },
     /// The system could not give random bytes for a login.
     Random(String),
     /// EVE refused the request: the character has not given the app this permission, or the login was revoked.
@@ -70,6 +72,15 @@ impl EsiError {
             path: path.to_owned(),
             reason: reason.into(),
         }
+    }
+
+    /// The error for a login that does not hold `scope`, naming its label.
+    pub(crate) fn no_permission(scope: &'static str) -> Self {
+        let permission = match crate::permissions::label(scope) {
+            Some(label) => label,
+            None => scope,
+        };
+        Self::NoPermission { permission }
     }
 }
 
@@ -107,6 +118,10 @@ impl fmt::Display for EsiError {
             Self::Keychain(reason) => write!(f, "the system keychain failed: {reason}"),
             Self::NoKeychain => write!(f, "no system keychain was found"),
             Self::UnknownCharacter(id) => write!(f, "no character with id {id} is added"),
+            Self::NoPermission { permission } => write!(
+                f,
+                "the login has no permission for {permission}. Tick it under Characters, Permissions, then log in again"
+            ),
             Self::Random(reason) => write!(f, "could not get random bytes: {reason}"),
             Self::Forbidden { route } => write!(
                 f,

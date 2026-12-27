@@ -20,6 +20,8 @@ pub mod kit;
 pub mod markets;
 pub mod net_worth;
 pub mod orders;
+pub mod permission_line;
+pub mod permissions;
 pub mod rail;
 pub mod selection;
 pub mod session;
@@ -63,7 +65,6 @@ use mop_update::{UpdateError, Version, flow, pending, verify};
 
 use assets::{AssetsPage, AssetsPanel};
 use build::{BuildPage, BuildPanel};
-use characters::{CharactersPage, CharactersPanel};
 use claims::ClaimsState;
 use first_run::{Reply, Startup};
 use jobs::{JobsPage, JobsPanel};
@@ -103,7 +104,7 @@ const INDUSTRY_ERROR_RETRY_SECS: i64 = 300;
 /// Steps total line shows an older age in amber.
 pub(crate) const INDUSTRY_AGE_SECS: i64 = 3_600;
 /// Character data older than this (one day, in seconds) is worth a warning at start.
-const STALE_DATA_SECS: i64 = 86_400;
+pub(crate) const STALE_DATA_SECS: i64 = 86_400;
 /// Unix seconds, from the system or a fixed value in tests.
 pub type Clock = Box<dyn Fn() -> i64 + Send>;
 
@@ -269,14 +270,13 @@ fn save_panels(cx: &mut Shared, page: &str, text: Option<String>) {
     }
 }
 
-/// The eight page docks, each shaped by its saved panel list.
+/// The page docks, each shaped by its saved panel list.
 struct Docks {
     build: DockState<BuildPanel>,
     assets: DockState<AssetsPanel>,
     net_worth: DockState<NetWorthPanel>,
     orders: DockState<OrdersPanel>,
     jobs: DockState<JobsPanel>,
-    characters: DockState<CharactersPanel>,
 }
 
 /// Builds every page's dock from its default layout and the panel list saved for it.
@@ -316,13 +316,6 @@ fn saved_docks(store: &Store) -> Result<Docks, mop_store::StoreError> {
             dock::jobs_layout(),
             &[JobsPanel::IndustryJobs],
             JobsPanel::title,
-        )?,
-        characters: dock::with_saved(
-            store,
-            "characters",
-            dock::characters_layout(),
-            &dock::CHARACTERS_PANELS,
-            CharactersPanel::title,
         )?,
     })
 }
@@ -1241,8 +1234,6 @@ pub struct App {
     wallet_page: wallet::page::WalletPage,
     jobs_page: JobsPage,
     jobs_dock: DockState<JobsPanel>,
-    characters_page: CharactersPage,
-    characters_dock: DockState<CharactersPanel>,
     stockpiles_page: StockpilesPage,
     setup_page: SetupPage,
     /// The saved interface size, shown as the zoom factor.
@@ -1417,8 +1408,6 @@ impl App {
             wallet_page: wallet::page::WalletPage::default(),
             jobs_page: JobsPage,
             jobs_dock: docks.jobs,
-            characters_page: CharactersPage,
-            characters_dock: docks.characters,
             stockpiles_page: StockpilesPage::default(),
             setup_page: SetupPage::default(),
             interface_size: settings.interface_size,
@@ -1746,7 +1735,16 @@ impl App {
     fn pages(&mut self, ui: &mut Ui) {
         let style = self.shared.style;
         self.rail(ui, &style);
+        if permission_line::show(ui, &self.shared, self.page) {
+            characters::open_permissions(&mut self.shared, ui.ctx());
+            self.go_to(Page::Characters);
+        }
         let frame = page_frame(&style);
+        let frame = if matches!(self.page, Page::Characters) {
+            frame.inner_margin(egui::Margin::ZERO)
+        } else {
+            frame
+        };
         let panel = egui::CentralPanel::default().frame(frame);
         panel.show(ui, |ui| match self.page {
             Page::Today => {
@@ -1812,18 +1810,7 @@ impl App {
                 |ui, panel| jobs::show(&mut self.jobs_page, panel, ui, &mut self.shared),
             ),
             Page::Characters => {
-                let text = dock::show_page(
-                    ui,
-                    &style,
-                    "characters",
-                    &dock::CHARACTERS_PANELS,
-                    &mut self.characters_dock,
-                    CharactersPanel::title,
-                    |ui, panel| {
-                        characters::show(&mut self.characters_page, panel, ui, &mut self.shared);
-                    },
-                );
-                save_panels(&mut self.shared, "characters", text);
+                characters::show(ui, &mut self.shared);
             }
             Page::Stockpiles => {
                 self.stockpiles_page.show(ui, &mut self.shared);
@@ -3348,10 +3335,6 @@ mod tests {
         );
     }
 
-    fn tabs<T: Copy>(state: &DockState<T>) -> Vec<T> {
-        state.iter_all_tabs().map(|(_, tab)| *tab).collect()
-    }
-
     #[test]
     fn a_tick_saves_the_open_panels_under_the_page_key() {
         let dir = TempDir::new().expect("a temp folder");
@@ -4037,7 +4020,7 @@ mod tests {
     }
 
     #[test]
-    fn the_app_starts_the_characters_dock_from_its_saved_panel_list() {
+    fn a_saved_characters_panel_list_is_left_alone_and_the_app_starts() {
         let dir = TempDir::new().expect("a temp folder");
         let data = dir.path().join("data");
         let cache = dir.path().join("cache");
@@ -4051,10 +4034,16 @@ mod tests {
         drop(store);
 
         let app = App::new(&Context::default(), config(data, cache)).expect("the app starts");
+        let kept = app
+            .shared
+            .store
+            .setting("panels.characters")
+            .expect("the setting reads");
+        assert_eq!(kept.as_deref(), Some("Characters"));
         assert_eq!(
-            tabs(&app.characters_dock),
-            [CharactersPanel::Characters],
-            "the saved list replaces the default layout"
+            app.page,
+            Page::Markets,
+            "the Characters page no longer takes a dock layout"
         );
     }
 
