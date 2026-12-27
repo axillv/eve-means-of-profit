@@ -10,6 +10,7 @@ use mop_core::freight::unit_charge;
 use mop_core::industry::TypeId;
 use mop_core::money::{Money, Rate};
 use mop_core::price_step::one_step_under;
+use mop_core::restock::Sold;
 use mop_core::volume::Volume;
 use mop_store::hubs::BuyStyle;
 use mop_store::orders::OwnOrder;
@@ -205,7 +206,7 @@ pub struct Comparison {
     pub freight: FreightLine,
     pub excl_freight: bool,
     pub listed: u64,
-    pub sold_week: Option<u64>,
+    pub sold: Option<Sold>,
 }
 
 impl Comparison {
@@ -233,7 +234,7 @@ pub struct CompareInput<'a> {
     /// The row's units; both ways sell at most these.
     pub units_to_buy: u64,
     pub listed: u64,
-    pub sold_week: Option<u64>,
+    pub sold: Option<Sold>,
     pub source_label: String,
     pub ways: Ways,
 }
@@ -570,7 +571,7 @@ pub fn compare(input: &CompareInput<'_>) -> Comparison {
     }
     let mut list = sides.list;
     if list.price.is_some() {
-        list.time = Some(list_time(input.listed, input.units_to_buy, input.sold_week));
+        list.time = Some(list_time(input.listed, input.units_to_buy, input.sold));
     }
     Comparison {
         sell_now,
@@ -581,12 +582,12 @@ pub fn compare(input: &CompareInput<'_>) -> Comparison {
         freight,
         excl_freight,
         listed: input.listed,
-        sold_week: input.sold_week,
+        sold: input.sold,
     }
 }
 
-fn list_time(listed: u64, units: u64, sold_week: Option<u64>) -> TimeToSell {
-    let Some(sold_week) = sold_week.filter(|week| *week > 0) else {
+fn list_time(listed: u64, units: u64, sold: Option<Sold>) -> TimeToSell {
+    let Some(sold) = sold.filter(|sold| sold.units > 0) else {
         return TimeToSell::NoSales;
     };
     let Some(total) = listed.checked_add(units) else {
@@ -595,10 +596,10 @@ fn list_time(listed: u64, units: u64, sold_week: Option<u64>) -> TimeToSell {
     if total == 0 {
         return TimeToSell::UnderADay;
     }
-    let Some(numerator) = i128::from(total).checked_mul(7) else {
+    let Some(numerator) = i128::from(total).checked_mul(i128::from(sold.days)) else {
         return TimeToSell::NoSales;
     };
-    let denominator = i128::from(sold_week);
+    let denominator = i128::from(sold.units);
     let Some(doubled) = numerator.checked_mul(2) else {
         return TimeToSell::NoSales;
     };
@@ -642,15 +643,8 @@ fn from_cents(cents: i128) -> Option<Money> {
 }
 
 /// A rate of units sold a day, written whole from ten up and with one decimal below.
-pub fn per_day_text(week_units: u64, sep: Separators) -> String {
-    let product = i128::from(week_units).checked_mul(10).unwrap_or(0);
-    let quotient = product.checked_div(7).unwrap_or(0);
-    let remainder = product.checked_rem(7).unwrap_or(0);
-    let tenths = if remainder.checked_mul(2).unwrap_or(0) >= 7 {
-        quotient.checked_add(1).unwrap_or(quotient)
-    } else {
-        quotient
-    };
+pub fn per_day_text(sold: Sold, sep: Separators) -> String {
+    let tenths = sold.tenths_a_day().unwrap_or(0);
     if tenths < 100 {
         if tenths == 0 {
             return "0".to_owned();
@@ -761,7 +755,7 @@ mod tests {
             freight,
             units_to_buy: 262,
             listed: 22,
-            sold_week: Some(315),
+            sold: Some(Sold::week(315)),
             source_label: "Jita sell".to_owned(),
             ways,
         }
@@ -942,11 +936,17 @@ mod tests {
 
     #[test]
     fn list_time_rounds_with_a_plus_and_under_half_a_day() {
-        assert_eq!(list_time(22, 262, Some(315)), TimeToSell::Days(6));
-        assert_eq!(list_time(0, 1, Some(700)), TimeToSell::UnderADay);
-        assert_eq!(list_time(0, 5, Some(70)), TimeToSell::Days(1));
+        assert_eq!(
+            list_time(22, 262, Some(Sold::week(315))),
+            TimeToSell::Days(6)
+        );
+        assert_eq!(
+            list_time(0, 1, Some(Sold::week(700))),
+            TimeToSell::UnderADay
+        );
+        assert_eq!(list_time(0, 5, Some(Sold::week(70))), TimeToSell::Days(1));
         assert_eq!(list_time(0, 0, None), TimeToSell::NoSales);
-        assert_eq!(list_time(0, 0, Some(0)), TimeToSell::NoSales);
+        assert_eq!(list_time(0, 0, Some(Sold::week(0))), TimeToSell::NoSales);
     }
 
     #[test]

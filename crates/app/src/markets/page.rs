@@ -13,7 +13,7 @@ use mop_store::trade_routes::{DEFAULT_FROM_STATION, DEFAULT_TO_STATION};
 use crate::Shared;
 use crate::build::state::type_name;
 use crate::kit::cards::{Setup, setup_card, table_card};
-use crate::kit::controls::{self, ChipState};
+use crate::kit::controls::{self, ChipState, choices_last_off};
 use crate::kit::frame::{self, Header};
 use crate::kit::notes;
 use crate::kit::presets::{Choice, PresetEvent, Presets, preset_chip};
@@ -21,11 +21,13 @@ use crate::kit::tabs::{Tab, TabClick, object_tabs, view_tabs};
 use crate::status::Notice;
 use crate::theme::{Style, space};
 
-use super::data::{NOT_SAVED, PageData, PageHub};
+use super::books::{self, Period};
+use super::data::{NOT_SAVED, PageData, PageHub, Quarter};
 use super::explore_view;
 use super::footer;
 use super::freight;
 use super::freight_chip;
+use super::history_import;
 use super::hub_card::{self, Action, Card, CharacterShare};
 use super::hub_settings::{HubSettings, Outcome};
 use super::hub_update;
@@ -37,6 +39,8 @@ use super::{header_age, region_name, short_station};
 
 /// The egui temporary memory key of the page.
 const PAGE_KEY: &str = "markets page";
+/// The setting the picked period is saved under, as its days.
+const PERIOD_KEY: &str = "markets.period";
 /// The start of the notice one failed page load leaves.
 const LOAD_ERROR: &str = "Could not load the Markets page:";
 /// Ten-thousandths of a m³ in one whole m³.
@@ -125,7 +129,13 @@ struct Page {
     /// The saved price file age limit in minutes.
     price_limit_min: i64,
     /// The store revision the saved limits were last read at, `None` before the first read.
-    limit_revision: Option<u64>,
+    /// The days the destination region keeps, and whether its last 90 are held.
+    kept_days: i64,
+    quarter_held: bool,
+    /// The range held of that region, and the one the saved history was last read again for.
+    held: Option<(i64, i64)>,
+    reloaded_for: Option<(i64, i64)>,
+    limit_revision: Option<(u64, u32)>,
     /// The Freight chip's open menu and its cached amounts.
     freight_menu: freight_chip::Menu,
     /// The rows the table footer drew this frame, for the menu's amounts.
@@ -177,6 +187,10 @@ fn page_handle(ctx: &Context) -> Arc<Mutex<Page>> {
         hubs: HubInit::Pending,
         book_limit_min: defaults.book_limit_min,
         price_limit_min: defaults.price_limit_min,
+        kept_days: 0,
+        quarter_held: false,
+        held: None,
+        reloaded_for: None,
         limit_revision: None,
         freight_menu: freight_chip::Menu::default(),
         shown_rows: Vec::new(),
@@ -347,6 +361,7 @@ pub fn show(ui: &mut Ui, cx: &mut Shared) {
         }
     }
 
+    refresh_quarter(page, history_import::running(&ctx));
     let revision = page.data.revision();
     if page.built_revision != Some(revision) {
         let fees = match cx.store.fee_settings() {
@@ -435,13 +450,58 @@ fn build_inputs(cx: &mut Shared, data: &mut PageData, fees: &FeeSettings) -> Pag
 /// Markets frame without reading the settings every frame.
 fn refresh_limits(cx: &mut Shared, page: &mut Page) {
     let revision = cx.store.revision();
-    if page.limit_revision == Some(revision) {
+    if page.limit_revision == Some((revision, page.to_region)) {
         return;
     }
     let limits = crate::setup::market_data::load(&mut cx.store, &mut cx.notices);
     page.book_limit_min = limits.book_limit_min;
     page.price_limit_min = limits.price_limit_min;
-    page.limit_revision = Some(cx.store.revision());
+    page.data.picked_period = match cx.store.setting(PERIOD_KEY) {
+        Ok(text) => Period::ALL
+            .into_iter()
+            .find(|period| text.as_deref() == Some(period.days().to_string().as_str()))
+            .unwrap_or_default(),
+        Err(_) => page.data.picked_period,
+    };
+    page.kept_days = if limits.periods.all_regions {
+        limits.periods.every_region()
+    } else {
+        limits.periods.of(page.to_region)
+    };
+    page.held = history_import::held_days(cx, page.to_region);
+    page.quarter_held = page
+        .held
+        .is_some_and(|held| books::quarter_is_held(held, (cx.clock)().div_euclid(86_400)));
+    page.limit_revision = Some((cx.store.revision(), page.to_region));
+}
+
+/// Decides whether the 90-day figures may show, and reads the saved history again once the days
+/// they need have arrived.
+fn refresh_quarter(page: &mut Page, downloading: bool) {
+    let before = page.data.period();
+    let quarter = page.data.quarter;
+    let shown_held = page.data.details.values().any(|detail| detail.quarter_held);
+    page.data.quarter = if page.kept_days < Period::Quarter.days() {
+        Quarter::Kept(page.kept_days)
+    } else if shown_held {
+        Quarter::Ready
+    } else if page.quarter_held {
+        Quarter::Old
+    } else {
+        Quarter::Missing
+    };
+    // Read once for each range held, after the download, so a day that arrives later still counts.
+    if page.data.quarter == Quarter::Old
+        && !downloading
+        && !page.data.details.is_empty()
+        && page.reloaded_for != page.held
+    {
+        page.reloaded_for = page.held;
+        page.loaded_route = None;
+    }
+    if page.data.period() != before || page.data.quarter != quarter {
+        page.data.touch();
+    }
 }
 
 /// What the header says about the data's age: its words, whether either saved limit is passed,
@@ -1156,6 +1216,25 @@ fn draw_view_tabs(ui: &mut Ui, style: &Style, saved: bool, current: View, next: 
     }
 }
 
+/// The switch between 7, 30 and 90 days for the sold-a-day figures. Returns the period picked.
+fn draw_period(ui: &mut Ui, style: &Style, period: Period, quarter: Quarter) -> Option<Period> {
+    let labels = Period::ALL.map(|period| format!("{}d", period.days()));
+    let labels = labels.each_ref().map(String::as_str);
+    let why = match quarter {
+        Quarter::Ready => None,
+        Quarter::Kept(days) => Some(format!("{days} days kept. Raise Keep in Market data")),
+        Quarter::Missing => Some("90 days not downloaded yet".to_owned()),
+        Quarter::Old => Some("Update to show 90 days".to_owned()),
+    };
+    let selected = Period::ALL
+        .iter()
+        .position(|shown| *shown == period)
+        .unwrap_or(0);
+    choices_last_off(ui, style, &labels, selected, why.as_deref())
+        .and_then(|index| Period::ALL.get(index).copied())
+        .filter(|next| *next != period)
+}
+
 fn draw_table_card(
     ui: &mut Ui,
     cx: &mut Shared,
@@ -1170,7 +1249,16 @@ fn draw_table_card(
     let character_id = character_id(cx, data);
     let mut update_clicked = false;
     let mut open_explore = false;
-    let mut tabs = |ui: &mut Ui| draw_view_tabs(ui, &style, saved, view, next_view);
+    let period = data.period();
+    let quarter = data.quarter;
+    let priced = !data.books.is_empty();
+    let picked = std::cell::Cell::new(None);
+    let mut tabs = |ui: &mut Ui| {
+        draw_view_tabs(ui, &style, saved, view, next_view);
+        if priced && let Some(next) = draw_period(ui, &style, period, quarter) {
+            picked.set(Some(next));
+        }
+    };
     let mut shown = None;
     if data.books.is_empty() {
         table_card(
@@ -1238,6 +1326,16 @@ fn draw_table_card(
                 explore_view::show(ui, cx, data, &explore_inputs, &mut tabs).shown
             }
         });
+    }
+    if let Some(next) = picked.get() {
+        // The page reads the period back once the store changed.
+        if let Err(error) = cx.store.set_setting(PERIOD_KEY, &next.days().to_string()) {
+            cx.notices
+                .push(Notice::error(format!("Could not save the period: {error}")));
+        }
+        data.picked_period = next;
+        data.touch();
+        ctx.request_repaint();
     }
     if open_explore {
         *next_view = Some(View::Explore);
@@ -2865,7 +2963,7 @@ mod tests {
             .store
             .set_setting(&key, &value.to_string())
             .expect("the kept item saves");
-        let book = |type_id, fetched_at| crate::markets::books::Book {
+        let book = |type_id, fetched_at| books::Book {
             type_id,
             fetched_at,
             unit_volume: Volume::default(),
@@ -3467,5 +3565,38 @@ mod tests {
         }
         harness.run_steps(2);
         assert!(harness.query_by_label("Edit services").is_none());
+    }
+
+    #[test]
+    fn the_saved_history_is_read_again_for_each_range_once_the_download_ends() {
+        let ctx = Context::default();
+        let held = page_handle(&ctx);
+        let mut page = lock(&held);
+        page.data.details = BTreeMap::from([(34, books::BookDetail::default())]);
+        page.kept_days = 90;
+        page.quarter_held = true;
+        page.held = Some((20, 99));
+        page.loaded_route = Some((JITA, AMARR));
+
+        refresh_quarter(&mut page, true);
+        assert_eq!(page.data.quarter, Quarter::Old);
+        assert!(page.loaded_route.is_some(), "not while days arrive");
+        refresh_quarter(&mut page, false);
+        assert_eq!(page.loaded_route, None, "read again");
+        page.loaded_route = Some((JITA, AMARR));
+        refresh_quarter(&mut page, false);
+        assert!(page.loaded_route.is_some(), "once for one range");
+        page.held = Some((10, 99));
+        refresh_quarter(&mut page, false);
+        assert_eq!(page.loaded_route, None, "again when more days came");
+        page.data.details = BTreeMap::from([(
+            34,
+            books::BookDetail {
+                quarter_held: true,
+                ..books::BookDetail::default()
+            },
+        )]);
+        refresh_quarter(&mut page, false);
+        assert_eq!(page.data.quarter, Quarter::Ready);
     }
 }

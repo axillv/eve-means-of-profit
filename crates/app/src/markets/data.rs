@@ -18,7 +18,7 @@ use mop_store::trade_routes::{DEFAULT_FROM_STATION, DEFAULT_TO_STATION};
 use crate::kit::presets::Choice;
 use crate::status::Notice;
 
-use super::books::{Book, BookDetail};
+use super::books::{Book, BookDetail, Period};
 use super::settings_store::{self, MarketSettings};
 
 /// Shown in place of a hub's name before any hub is loaded.
@@ -87,6 +87,10 @@ pub struct PageData {
     pub reads: BTreeMap<TypeId, Vec<HubRead>>,
     pub books: Vec<Book>,
     pub details: BTreeMap<TypeId, BookDetail>,
+    /// The period picked for the sold-a-day figures.
+    pub picked_period: Period,
+    /// Whether the 90-day figures may show.
+    pub quarter: Quarter,
     pub show_hidden: bool,
     dirty: bool,
     pub(crate) loads: u64,
@@ -121,12 +125,27 @@ impl Default for PageData {
             reads: BTreeMap::new(),
             books: Vec::new(),
             details: BTreeMap::new(),
+            picked_period: Period::Week,
+            quarter: Quarter::default(),
             show_hidden: false,
             dirty: true,
             loads: 0,
             revision: 0,
         }
     }
+}
+
+/// Whether the destination region's last 90 days are there to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Quarter {
+    Ready,
+    /// The region keeps only this many days.
+    Kept(i64),
+    /// The region keeps enough days and they are not all there yet.
+    #[default]
+    Missing,
+    /// The days are there, and the hub's prices are from before its newest ones.
+    Old,
 }
 
 /// The hub lists, styles and characters read from the store.
@@ -286,6 +305,15 @@ impl PageData {
     pub fn toggle_show_hidden(&mut self) {
         self.show_hidden = !self.show_hidden;
         self.bump_revision();
+    }
+
+    /// The period the sold-a-day figures cover: the one picked, or 30 days while 90 are not held.
+    pub fn period(&self) -> Period {
+        if self.picked_period == Period::Quarter && self.quarter != Quarter::Ready {
+            Period::Month
+        } else {
+            self.picked_period
+        }
     }
 
     /// A counter that moves whenever the data the views draw from may have changed.
@@ -614,6 +642,7 @@ mod tests {
                 source_sold_a_week: None,
                 sold_a_week: None,
                 sell: Vec::new(),
+                ..BookDetail::default()
             },
         )]);
         data.accept_books(books, details);

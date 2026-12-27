@@ -636,6 +636,7 @@ fn load_saved_books(
         books_by_type(&cx.store, to.region)
             .map_err(|error| format!("Could not load the saved market data: {error}"))?
     };
+    let held = super::history_import::held_days(cx, to.region);
     let mut books = Vec::new();
     let mut details = BTreeMap::new();
     for &type_id in &saved.items {
@@ -684,7 +685,7 @@ fn load_saved_books(
         });
         let selling: Vec<&book::Order> =
             serving.into_iter().filter(|order| !order.is_buy).collect();
-        let detail = books::book_detail(&selling, &days, &source_days, today);
+        let detail = books::book_detail(&selling, &days, &source_days, today, held);
         details.insert(type_id, detail);
         books.push(book);
     }
@@ -775,6 +776,57 @@ fn saved_key(target: Target) -> String {
         Target::Hub(id, from, to) => format!("markets.saved.hub.{id}.{from}.{to}"),
         Target::Pair(from, to) => old_saved_key(from, to),
     }
+}
+
+/// The items one saved hub or unsaved pair shows, with both ends' regions and its last update.
+pub(super) struct ShownItems {
+    pub(super) hub: bool,
+    pub(super) from_region: u32,
+    pub(super) to_region: u32,
+    pub(super) fetched_at: i64,
+    /// Each item with the time its own book was fetched: an item whose update failed keeps an
+    /// older book.
+    pub(super) items: Vec<(TypeId, i64)>,
+}
+
+/// What every saved hub and every pair looked at shows. A deleted hub's list is left out.
+pub(super) fn shown_items(store: &mut mop_store::Store) -> Result<Vec<ShownItems>, StoreError> {
+    let hubs: BTreeSet<String> = store.hubs()?.iter().map(|hub| hub.id.to_string()).collect();
+    let mut shown = Vec::new();
+    for (key, text) in store.settings_starting("markets.saved.")? {
+        let hub = match key.strip_prefix("markets.saved.hub.") {
+            Some(rest) => {
+                if !rest.split('.').next().is_some_and(|id| hubs.contains(id)) {
+                    continue;
+                }
+                true
+            }
+            None => false,
+        };
+        let Some(saved) = parse_saved(&text) else {
+            continue;
+        };
+        let mut items = Vec::new();
+        for &type_id in &saved.items {
+            let mut fetched_at = saved.fetched_at;
+            if saved.kept.contains(&type_id) {
+                for region in [saved.from.1, saved.to.1] {
+                    if let Some(book) = store.order_book(region, type_id)? {
+                        fetched_at = fetched_at.min(book.fetched_at);
+                    }
+                }
+            }
+            items.push((type_id, fetched_at));
+        }
+        shown.push(ShownItems {
+            hub,
+            from_region: saved.from.1,
+            to_region: saved.to.1,
+            fetched_at: saved.fetched_at,
+            items,
+        });
+    }
+    Ok(shown)
 }
 
 fn old_saved_key(from: i64, to: i64) -> String {
@@ -1155,7 +1207,7 @@ mod tests {
             });
             let selling: Vec<&MarketOrder> =
                 serving.into_iter().filter(|order| !order.is_buy).collect();
-            let detail = books::book_detail(&selling, &plan.days, &plan.source_days, today);
+            let detail = books::book_detail(&selling, &plan.days, &plan.source_days, today, None);
             details.insert(plan.type_id, detail);
             books.push(book);
             items.push(hub_job::Fetched {
@@ -1234,6 +1286,7 @@ mod tests {
                 source_sold_a_week: None,
                 sold_a_week: None,
                 sell: Vec::new(),
+                ..BookDetail::default()
             },
         )]);
         (book, details)

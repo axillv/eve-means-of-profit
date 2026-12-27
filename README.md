@@ -44,6 +44,8 @@ Press Update to read the prices, order books and sales for the route on screen.
 
 Both show two profits per unit (Restock's Buy orders list shows what a buy order saves instead): Sell now, into the buy orders already there, and List, with your own sell order. You can set a budget and a cargo size. Copy multibuy copies the list for EVE's multibuy window.
 
+The 7d, 30d and 90d switch sets the days Sold/day covers. In Settings, Market data sets how long each region's daily sales are kept: 30 days to start with, up to 2 years.
+
 Freight is set for each hub: a hauling service, your own rates, or Self if you fly it yourself, which costs 0 ISK. A new hub starts at Not counted, and its profit then leaves freight out.
 
 ### Contracts
