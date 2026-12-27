@@ -12,7 +12,7 @@ use mop_core::industry::TypeId;
 use mop_core::money::Money;
 
 use super::data::{self, CharacterContracts, Listed};
-use super::model::{self, Input, Item, Line, Model, Note, Role, Segment, State, left_text};
+use super::model::{self, Input, Item, Line, Model, Segment, Side, State, left_text};
 use crate::Shared;
 use crate::assets::worth::Worth;
 use crate::build::state::type_name;
@@ -42,15 +42,14 @@ const CHARACTERS_SETTING: &str = "contracts.characters";
 const PERIOD_SETTING: &str = "contracts.period";
 /// The line shown when the kept contracts could not be read.
 const LOAD_ERROR: &str = "Contracts failed to load.";
-/// The narrowest Contract column.
-const NAME_MIN: f32 = 190.0;
+/// The narrowest You give column.
+const GIVE_MIN: f32 = 190.0;
+const GET_WIDTH: f32 = 170.0;
 const TYPE_WIDTH: f32 = 80.0;
 const STATE_WIDTH: f32 = 97.0;
-const ISK_WIDTH: f32 = 134.0;
-const COLLATERAL_WIDTH: f32 = 92.0;
-const WITH_WIDTH: f32 = 111.0;
-const STATION_WIDTH: f32 = 157.0;
-const LEFT_WIDTH: f32 = 76.0;
+const WITH_WIDTH: f32 = 104.0;
+const STATION_WIDTH: f32 = 140.0;
+const LEFT_WIDTH: f32 = 86.0;
 const CHARACTER_WIDTH: f32 = 104.0;
 /// The room of a fold arrow, and how far a contract's items sit in from it.
 const ARROW: f32 = 14.0;
@@ -68,6 +67,8 @@ struct ModelKey {
     pick: Pick,
     period: Period,
     segment: Segment,
+    sep: Separators,
+    structures: u64,
     minute: i64,
 }
 
@@ -134,7 +135,7 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut ContractsPage) {
     take_parties(page);
     start_read(cx, page, &ctx, now);
     start_parties(cx, page, &ctx, now);
-    refresh_model(cx, page, now);
+    refresh_model(cx, page, &ctx, now);
     draw(ui, cx, page, now);
 }
 
@@ -334,10 +335,11 @@ fn take_parties(page: &mut ContractsPage) {
     page.parties_rx = None;
 }
 
-fn refresh_model(cx: &mut Shared, page: &mut ContractsPage, now: i64) {
+fn refresh_model(cx: &mut Shared, page: &mut ContractsPage, ctx: &Context, now: i64) {
     let Some(held) = page.held.as_deref() else {
         return;
     };
+    let sep = numbers::style(ctx).separators;
     let market = cx.market.held();
     let key = ModelKey {
         read: page.reads,
@@ -347,6 +349,8 @@ fn refresh_model(cx: &mut Shared, page: &mut ContractsPage, now: i64) {
         pick: page.pick.clone(),
         period: page.period,
         segment: page.segment,
+        sep,
+        structures: structures_key(cx.session.structures()),
         minute: now.div_euclid(60),
     };
     if page.model_key.as_ref() == Some(&key) {
@@ -377,6 +381,7 @@ fn refresh_model(cx: &mut Shared, page: &mut ContractsPage, now: i64) {
         hubs: &page.names.hubs,
         parties: &page.names.parties,
         price: &|type_id| worth.as_ref()?.price(type_id),
+        structures: cx.session.structures(),
         valued: &|type_id| !page.names.blueprints.contains(&type_id),
     });
     page.model = match built {
@@ -388,15 +393,26 @@ fn refresh_model(cx: &mut Shared, page: &mut ContractsPage, now: i64) {
             None
         }
     };
-    rebuild_rows(page);
+    rebuild_rows(page, sep);
 }
 
-fn rebuild_rows(page: &mut ContractsPage) {
+fn rebuild_rows(page: &mut ContractsPage, sep: Separators) {
     page.table = page
         .model
         .as_ref()
-        .map(|model| table_rows(model, &page.open))
+        .map(|model| table_rows(model, &page.open, sep))
         .unwrap_or_default();
+}
+
+/// A fingerprint of the structure names and refusals the hover reasons depend on.
+fn structures_key(structures: &mop_esi::places::StructureNames) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for (id, entry) in structures {
+        id.hash(&mut hasher);
+        entry.name.hash(&mut hasher);
+        entry.refused.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// When the contracts of the ticked characters were read: the oldest of them.
@@ -621,7 +637,7 @@ fn draw_table_card(ui: &mut Ui, cx: &Shared, page: &mut ContractsPage) -> bool {
         page.open.insert(key);
     }
     if toggled.is_some() {
-        rebuild_rows(page);
+        rebuild_rows(page, numbers::style(ui.ctx()).separators);
     }
     update
 }
@@ -630,7 +646,7 @@ fn draw_table_card(ui: &mut Ui, cx: &Shared, page: &mut ContractsPage) -> bool {
 #[derive(Clone, Copy)]
 enum Shown<'a> {
     Contract(&'a Line),
-    Item(&'a Item),
+    Item(&'a Line, &'a Item),
 }
 
 fn item_key(line: u64, item: &Item) -> u64 {
@@ -648,12 +664,95 @@ fn number_cell(value: Option<i128>) -> Cell {
     cell("", value.map_or(SortKey::Missing, SortKey::Int))
 }
 
-fn money_cell(amount: Option<Money>) -> Cell {
-    number_cell(amount.map(|amount| i128::from(amount.ten_thousandths())))
+/// A cell whose text is its shown words and whose key sorts it.
+fn shown_cell(shown: String, key: SortKey) -> Cell {
+    Cell {
+        text: shown.clone(),
+        lead: None,
+        note: None,
+        plain: shown,
+        key,
+    }
+}
+
+fn blank_cell() -> Cell {
+    shown_cell(String::new(), SortKey::Missing)
+}
+
+fn more_text(more: usize) -> String {
+    match more {
+        1 => "+1 item".to_owned(),
+        many => format!("+{many} items"),
+    }
+}
+
+fn haul_text(volume: mop_core::volume::Volume, sep: Separators) -> String {
+    format!("Haul {} m³", fmt::volume(volume, sep))
+}
+
+fn isk_only_text(isk: Money, sep: Separators) -> String {
+    format!("{} ISK", fmt::short(isk, sep))
+}
+
+/// The words a side cell shows, or with `full` the side's full words for the receipt.
+fn side_words(side: &Side, sep: Separators, full: bool) -> String {
+    let isk_text = |isk: Money| {
+        if full {
+            format!("{} ISK", fmt::isk(isk, sep))
+        } else {
+            isk_only_text(isk, sep)
+        }
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(item) = &side.item {
+        parts.push(item.name.clone());
+        if let Some(units) = side.note.units {
+            parts.push(grouped_units(units, sep));
+        }
+        if let Some(more) = side.note.more {
+            parts.push(more_text(more));
+        }
+        if let Some(isk) = side.isk {
+            parts.push(format!("+ {}", isk_text(isk)));
+        }
+    } else if let Some(text) = &side.text {
+        parts.push(text.clone());
+        if let Some(isk) = side.isk {
+            parts.push(format!("+ {}", isk_text(isk)));
+        }
+    } else if let Some(isk) = side.isk {
+        parts.push(isk_text(isk));
+    } else if let Some(haul) = side.haul {
+        parts.push(haul_text(haul, sep));
+    } else {
+        parts.push("nothing".to_owned());
+    }
+    parts.join(" ")
+}
+
+fn side_cell(side: &Side, sep: Separators) -> Cell {
+    let key = match side.isk {
+        Some(isk) if isk > Money::ZERO => SortKey::Int(-i128::from(isk.ten_thousandths())),
+        _ => SortKey::Missing,
+    };
+    shown_cell(side_words(side, sep, false), key)
+}
+
+/// Whether an item is on the row character's give side.
+fn item_is_given(line: &Line, item: &Item) -> bool {
+    item.asked != line.issuer
+}
+
+fn item_column(line: &Line, item: &Item) -> &'static str {
+    if item_is_given(line, item) {
+        "give"
+    } else {
+        "get"
+    }
 }
 
 /// The rows of the table, with the items of each open contract under it.
-fn table_rows(model: &Model, open: &BTreeSet<u64>) -> TableRows {
+fn table_rows(model: &Model, open: &BTreeSet<u64>, sep: Separators) -> TableRows {
     let mut rows = Vec::with_capacity(model.lines.len());
     let mut shown = BTreeMap::new();
     for (at, line) in model.lines.iter().enumerate() {
@@ -661,11 +760,10 @@ fn table_rows(model: &Model, open: &BTreeSet<u64>) -> TableRows {
             key: line.key,
             depth: 0,
             cells: vec![
-                text_cell(&line.name),
+                side_cell(&line.give, sep),
+                side_cell(&line.get, sep),
                 text_cell(line.role.label()),
                 text_cell(line.state.label()),
-                money_cell(line.isk),
-                money_cell(line.collateral),
                 line.with
                     .as_deref()
                     .map_or_else(|| number_cell(None), text_cell),
@@ -680,13 +778,36 @@ fn table_rows(model: &Model, open: &BTreeSet<u64>) -> TableRows {
         }
         for (index, item) in line.items.iter().enumerate() {
             let key = item_key(line.key, item);
-            let mut cells = vec![
-                text_cell(&item.name),
-                number_cell(Some(i128::from(item.units))),
-                number_cell(None),
-                money_cell(item.worth),
-            ];
-            cells.resize_with(9, || number_cell(None));
+            let units = grouped_units(item.units, sep);
+            let item_cell = shown_cell(format!("{} {}", item.name, units), SortKey::Missing);
+            let worth_cell = shown_cell(
+                item.worth
+                    .map_or_else(|| fmt::MISSING.to_owned(), |worth| fmt::short(worth, sep)),
+                SortKey::Missing,
+            );
+            let cells = if item_is_given(line, item) {
+                vec![
+                    item_cell,
+                    blank_cell(),
+                    blank_cell(),
+                    worth_cell,
+                    blank_cell(),
+                    blank_cell(),
+                    blank_cell(),
+                    blank_cell(),
+                ]
+            } else {
+                vec![
+                    blank_cell(),
+                    item_cell,
+                    blank_cell(),
+                    worth_cell,
+                    blank_cell(),
+                    blank_cell(),
+                    blank_cell(),
+                    blank_cell(),
+                ]
+            };
             rows.push(Row {
                 key,
                 depth: 1,
@@ -699,30 +820,23 @@ fn table_rows(model: &Model, open: &BTreeSet<u64>) -> TableRows {
 }
 
 fn columns(panel: f32) -> Vec<Column> {
-    let others = TYPE_WIDTH
+    let others = GET_WIDTH
+        + TYPE_WIDTH
         + STATE_WIDTH
-        + ISK_WIDTH
-        + COLLATERAL_WIDTH
         + WITH_WIDTH
         + STATION_WIDTH
         + LEFT_WIDTH
         + CHARACTER_WIDTH;
     vec![
         column(
-            "contract",
-            "Contract",
+            "give",
+            "You give",
             ColumnKind::Text,
-            (panel - others).max(NAME_MIN),
+            (panel - others).max(GIVE_MIN),
         ),
+        column("get", "You get", ColumnKind::Text, GET_WIDTH),
         column("type", "Type", ColumnKind::Text, TYPE_WIDTH),
         column("state", "State", ColumnKind::Text, STATE_WIDTH),
-        column("isk", "ISK", ColumnKind::Money, ISK_WIDTH),
-        column(
-            "collateral",
-            "Collateral",
-            ColumnKind::Money,
-            COLLATERAL_WIDTH,
-        ),
         column("with", "With", ColumnKind::Text, WITH_WIDTH),
         column("station", "Station", ColumnKind::Text, STATION_WIDTH),
         column("left", "Time left", ColumnKind::Number, LEFT_WIDTH),
@@ -746,7 +860,7 @@ fn show_table(
         let line = model.lines.get(*at)?;
         match item {
             None => Some(Shown::Contract(line)),
-            Some(index) => line.items.get(*index).map(Shown::Item),
+            Some(index) => line.items.get(*index).map(|item| Shown::Item(line, item)),
         }
     };
     let table_height = (ui.available_height() - (height::CARD_FOOTER + 1.0)).max(0.0);
@@ -767,7 +881,7 @@ fn show_table(
                         arrow.set(Some(key));
                     }
                 }
-                Some(Shown::Item(item)) => look.item(ui, item, column),
+                Some(Shown::Item(line, item)) => look.item(ui, line, item, column),
                 None => return false,
             }
             true
@@ -826,7 +940,8 @@ impl Look<'_> {
                 | State::Unlisted
         );
         match column {
-            "contract" => return self.name(ui, line),
+            "give" => return self.side(ui, line, &line.give, column),
+            "get" => return self.side(ui, line, &line.get, column),
             "type" => {
                 paint_cell(ui, line.role.label(), style.text, false);
             }
@@ -846,24 +961,6 @@ impl Look<'_> {
                     response.on_hover_text("How it ended is not known");
                 }
             }
-            "isk" => match line.isk {
-                Some(isk) => {
-                    let color = if isk > Money::ZERO {
-                        style.pos
-                    } else {
-                        style.text
-                    };
-                    self.amount(ui, isk, true, color);
-                }
-                None => self.missing(ui),
-            },
-            "collateral" => match line.collateral {
-                Some(amount) => {
-                    paint_cell(ui, &fmt::short(amount, self.sep), style.text, false)
-                        .on_hover_text(fmt::isk(amount, self.sep));
-                }
-                None => self.missing(ui),
-            },
             "with" => match &line.with {
                 Some(name) => cut(ui, name, name, style.text),
                 None => self.missing(ui),
@@ -875,8 +972,18 @@ impl Look<'_> {
                     style.text
                 };
                 let (response, _) = cut_cell(ui, &line.place, color);
-                if line.place != line.place_full {
-                    response.on_hover_text(&line.place_full);
+                if !line.place_hover.is_empty() {
+                    response.on_hover_ui(|ui| {
+                        ui.spacing_mut().item_spacing.y = space::XS;
+                        for (index, text) in line.place_hover.iter().enumerate() {
+                            let color = if index == 0 { style.text } else { style.mute };
+                            ui.label(
+                                egui::RichText::new(text)
+                                    .font(text::BODY.font())
+                                    .color(color),
+                            );
+                        }
+                    });
                 }
             }
             "left" => match line.left {
@@ -890,64 +997,100 @@ impl Look<'_> {
         false
     }
 
-    /// Draws a contract's arrow, picture, name and note, with its details on hover.
-    fn name(&self, ui: &mut Ui, line: &Line) -> bool {
+    /// Draws one side of a contract, with its details on hover. Returns whether its arrow was clicked.
+    fn side(&self, ui: &mut Ui, line: &Line, side: &Side, column: &'static str) -> bool {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let foldable = line.items.len() > 1;
-        let sense = if foldable {
-            Sense::click()
+        let base = if quiet_terms(line.state) {
+            self.style.mute
         } else {
-            Sense::hover()
+            self.style.text
         };
-        let (rect, arrow) = ui.allocate_exact_size(vec2(ARROW, self.row), sense);
-        if foldable {
-            let folded = !self.page.open.contains(&line.key);
-            crate::table::fold_mark(ui, rect, folded, self.style.mute);
-            arrow.widget_info(|| {
-                WidgetInfo::selected(
-                    WidgetType::CollapsingHeader,
-                    ui.is_enabled(),
-                    !folded,
-                    format!("Items of {}", line.name),
-                )
-            });
-        }
-        ui.add_space(space::XS);
-        if let Some(type_id) = line.icon {
-            crate::table::cell_icon(ui, self.row, type_id);
-        }
-        let note = self.note(line.note);
-        let response = match &note {
-            None => cut_cell(ui, &line.name, self.style.text).0,
-            Some(note) => {
-                // The note keeps its room; the name takes what is left.
-                let room = ui
-                    .painter()
-                    .layout_no_wrap(note.clone(), text::BODY.font(), self.style.mute)
-                    .size()
-                    .x
-                    + space::S;
-                let name = ui
-                    .scope(|ui| {
-                        ui.set_max_width((ui.available_width() - room).max(0.0));
-                        cut_cell(ui, &line.name, self.style.text).0
-                    })
-                    .inner;
-                ui.add_space(space::S);
-                name | paint_cell(ui, note, self.style.mute, false)
+        let mut clicked = false;
+        if column == "give" {
+            let foldable = line.items.len() > 1;
+            let sense = if foldable {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let (rect, arrow) = ui.allocate_exact_size(vec2(ARROW, self.row), sense);
+            if foldable {
+                let folded = !self.page.open.contains(&line.key);
+                crate::table::fold_mark(ui, rect, folded, self.style.mute);
+                arrow.widget_info(|| {
+                    WidgetInfo::selected(
+                        WidgetType::CollapsingHeader,
+                        ui.is_enabled(),
+                        !folded,
+                        format!("Items of {}", line.name),
+                    )
+                });
             }
-        };
+            ui.add_space(space::XS);
+            clicked = arrow.clicked();
+        }
+        self.side_content(ui, side, base);
+        let response = ui.interact(
+            ui.max_rect(),
+            ui.id().with(("contract-side", line.key, column)),
+            Sense::hover(),
+        );
         self.details(response, line);
-        arrow.clicked()
+        clicked
     }
 
-    fn note(&self, note: Note) -> Option<String> {
-        match note {
-            Note::None => None,
-            Note::Units(units) => Some(grouped_units(units, self.sep)),
-            Note::More(1) => Some("+1 item".to_owned()),
-            Note::More(more) => Some(format!("+{more} items")),
-            Note::Volume(volume) => Some(format!("{} m³", fmt::volume(volume, self.sep))),
+    /// Draws a side's item, text, ISK, haul or `nothing`.
+    fn side_content(&self, ui: &mut Ui, side: &Side, base: egui::Color32) {
+        if let Some(item) = &side.item {
+            crate::table::cell_icon(ui, self.row, item.type_id);
+            let mut trailing: Vec<String> = Vec::new();
+            if let Some(units) = side.note.units {
+                trailing.push(grouped_units(units, self.sep));
+            }
+            if let Some(more) = side.note.more {
+                trailing.push(more_text(more));
+            }
+            if let Some(isk) = side.isk {
+                trailing.push(format!("+ {}", isk_only_text(isk, self.sep)));
+            }
+            self.main_and_note(ui, &item.name, base, &trailing);
+        } else if let Some(text) = &side.text {
+            let mut trailing: Vec<String> = Vec::new();
+            if let Some(isk) = side.isk {
+                trailing.push(format!("+ {}", isk_only_text(isk, self.sep)));
+            }
+            self.main_and_note(ui, text, base, &trailing);
+        } else if let Some(isk) = side.isk {
+            paint_cell(ui, &isk_only_text(isk, self.sep), base, false);
+        } else if let Some(haul) = side.haul {
+            paint_cell(ui, &haul_text(haul, self.sep), base, false);
+        } else {
+            paint_cell(ui, "nothing", self.style.mute, false);
+        }
+    }
+
+    /// Draws a name cut to the room left by its grey note, then the note.
+    fn main_and_note(&self, ui: &mut Ui, main: &str, base: egui::Color32, trailing: &[String]) {
+        let gap = space::XS;
+        let font = text::BODY.font();
+        let trailing_width: f32 = trailing
+            .iter()
+            .map(|text| {
+                ui.painter()
+                    .layout_no_wrap(text.clone(), font.clone(), self.style.mute)
+                    .size()
+                    .x
+                    + gap
+            })
+            .sum();
+        let room = (ui.available_width() - trailing_width).max(0.0);
+        ui.scope(|ui| {
+            ui.set_max_width(room);
+            drop(cut_cell(ui, main, base));
+        });
+        for text in trailing {
+            ui.add_space(gap);
+            paint_cell(ui, text, self.style.mute, false);
         }
     }
 
@@ -956,16 +1099,11 @@ impl Look<'_> {
         response.on_hover_ui(|ui| {
             let isk = |amount: Money| fmt::isk(amount, self.sep);
             let mut lines: Vec<(String, String)> = Vec::new();
-            if let Some(amount) = line.isk {
-                let label = match (line.role, amount > Money::ZERO) {
-                    (Role::Courier | Role::Hauling, _) => "Reward",
-                    (Role::Auction, _) => "Bid",
-                    (_, true) => "Asking price",
-                    (_, false) => "Price",
-                };
-                let size = isk(amount);
-                lines.push((label.to_owned(), size.trim_start_matches('-').to_owned()));
-            }
+            lines.push((
+                "You give".to_owned(),
+                side_words(&line.give, self.sep, true),
+            ));
+            lines.push(("You get".to_owned(), side_words(&line.get, self.sep, true)));
             if let Some(buyout) = line.buyout {
                 lines.push(("Buyout".to_owned(), isk(buyout)));
             }
@@ -1016,51 +1154,68 @@ impl Look<'_> {
     }
 
     /// Draws one cell of an item under its contract.
-    fn item(&self, ui: &mut Ui, item: &Item, column: &'static str) {
-        match column {
-            "contract" => {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.add_space(ARROW + ARROW + space::XS);
-                crate::table::cell_icon(ui, self.row, item.type_id);
-                cut(ui, &item.name, &item.name, self.style.text);
-            }
-            "type" => {
-                let units = grouped_units(item.units, self.sep);
-                cut(ui, &units, &units, self.style.mute);
-            }
-            "state" if item.asked => {
-                paint_cell(ui, "Wanted", self.style.mute, false);
-            }
-            "isk" => match item.worth {
-                Some(worth) => self.amount(ui, worth, false, self.style.mute),
-                None => self.missing(ui),
-            },
-            _ => {}
-        }
-    }
-
-    /// Draws an amount in full, or short where the column is too narrow for it.
-    fn amount(&self, ui: &mut Ui, amount: Money, signed: bool, color: egui::Color32) {
-        let font = text::BODY.font();
-        let sign = match (signed, amount < Money::ZERO) {
-            (_, true) => "−",
-            (true, false) => "+",
-            (false, false) => "",
-        };
-        let room = ui.available_width()
-            - ui.painter()
-                .layout_no_wrap(sign.to_owned(), font.clone(), color)
+    fn item(&self, ui: &mut Ui, line: &Line, item: &Item, column: &'static str) {
+        if column == item_column(line, item) {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let base = if quiet_terms(line.state) {
+                self.style.mute
+            } else {
+                self.style.text
+            };
+            let indent = if item_is_given(line, item) {
+                ARROW + ARROW + space::XS
+            } else {
+                ARROW
+            };
+            ui.add_space(indent);
+            crate::table::cell_icon(ui, self.row, item.type_id);
+            let note = grouped_units(item.units, self.sep);
+            let gap = space::XS;
+            let note_width = ui
+                .painter()
+                .layout_no_wrap(note.clone(), text::BODY.font(), self.style.mute)
                 .size()
-                .x;
-        let shown = numbers::fit_in(ui, amount, room, font);
-        let shown = format!("{sign}{}", shown.trim_start_matches(['-', '−']));
-        let full = fmt::isk(amount, self.sep);
-        paint_cell(ui, &shown, color, false).on_hover_text(full);
+                .x
+                + gap;
+            let room = (ui.available_width() - note_width).max(0.0);
+            let (response, cut) = ui
+                .scope(|ui| {
+                    ui.set_max_width(room);
+                    cut_cell(ui, &item.name, base)
+                })
+                .inner;
+            if cut {
+                response.on_hover_text(&item.name);
+            }
+            ui.add_space(gap);
+            paint_cell(ui, &note, self.style.mute, false);
+        } else if column == "state" {
+            match item.worth {
+                Some(worth) => {
+                    paint_cell(ui, &fmt::short(worth, self.sep), self.style.mute, false)
+                        .on_hover_text(fmt::isk(worth, self.sep));
+                }
+                None => self.missing(ui),
+            }
+        }
     }
 
     fn missing(&self, ui: &mut Ui) {
         paint_cell(ui, fmt::MISSING, self.style.mute, false);
     }
+}
+
+/// Whether a contract's ended state mutes both sides.
+fn quiet_terms(state: State) -> bool {
+    matches!(
+        state,
+        State::Failed
+            | State::Rejected
+            | State::Cancelled
+            | State::Deleted
+            | State::Reversed
+            | State::Unlisted
+    )
 }
 
 /// Draws text cut to its cell, with `full` on hover when it was cut.
