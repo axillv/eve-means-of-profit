@@ -4,6 +4,15 @@
 //!
 //! The page keeps its state in one object, held in the egui context under one id. Jobs on the worker send [`Msg`]s over a channel the page owns; [`show`] takes them
 //! in at the start of the frame.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 pub mod accounts;
 mod jeve;
@@ -91,7 +100,7 @@ fn account_read_hook(ctx: &Context) -> Option<Arc<dyn Fn() + Send + Sync>> {
 
 fn opener(ctx: &Context) -> Opener {
     ctx.data(|data| data.get_temp::<OpenerSlot>(Id::new("characters-opener")))
-        .map_or_else(|| Arc::new(open_in_browser) as Opener, |slot| slot.0)
+        .map_or_else(|| -> Opener { Arc::new(open_in_browser) }, |slot| slot.0)
 }
 
 fn login_possible(ctx: &Context) -> bool {
@@ -471,9 +480,10 @@ fn refresh_answer(characters: usize, prices: PriceState, now: i64) -> String {
     let prices = match prices {
         PriceState::Stopped => "Prices cannot refresh until the app restarts.".to_owned(),
         PriceState::Running => "Prices are already being refreshed.".to_owned(),
-        PriceState::Fresh(at) => {
-            format!("Prices can be asked for again in {}.", age_text(at - now))
-        }
+        PriceState::Fresh(at) => at.checked_sub(now).map_or_else(
+            || "Prices can be asked for again later.".to_owned(),
+            |age| format!("Prices can be asked for again in {}.", age_text(age)),
+        ),
         PriceState::Asking => "Asking for the prices.".to_owned(),
     };
     format!("{who} {prices}")

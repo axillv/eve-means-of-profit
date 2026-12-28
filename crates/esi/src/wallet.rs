@@ -114,11 +114,13 @@ pub fn read_transactions(
             }
             break;
         }
+        let mut fresh = false;
         let mut last = None;
         for row in batch {
             let parsed = transaction(row, &route)?;
             let id = parsed.transaction_id;
             if seen.insert(id) {
+                fresh = true;
                 transactions.push(parsed);
             }
             last = Some(id);
@@ -129,6 +131,11 @@ pub fn read_transactions(
         let Some(last) = last else {
             break;
         };
+        // EVE answers a from_id page with that record first and only older records after it, so a
+        // page with nothing new (just the from_id record, or none) is the end of the history.
+        if from_id.is_some() && !fresh {
+            break;
+        }
         if !asked.insert(last) {
             return Err(bad_data(&route, "from_id", &last.to_string()));
         }
@@ -571,6 +578,46 @@ mod tests {
     }
 
     #[test]
+    fn transactions_stop_when_a_page_holds_only_the_from_id_row() {
+        let page_two = concat!(
+            r#"[{"transaction_id":7000000001,"date":"2026-10-26T00:00:00Z","client_id":1000002,"#,
+            r#""is_buy":false,"is_personal":true,"journal_ref_id":9000000001,"location_id":60003760,"#,
+            r#""quantity":1,"type_id":35,"unit_price":0},"#,
+            r#"{"transaction_id":7000000000,"date":"2026-10-25T12:00:00Z","client_id":1000003,"#,
+            r#""is_buy":true,"is_personal":false,"journal_ref_id":9000000000,"location_id":60003760,"#,
+            r#""quantity":2,"type_id":36,"unit_price":1000000.0001}]"#
+        );
+        let page_three = concat!(
+            r#"[{"transaction_id":7000000000,"date":"2026-10-25T12:00:00Z","client_id":1000003,"#,
+            r#""is_buy":true,"is_personal":false,"journal_ref_id":9000000000,"location_id":60003760,"#,
+            r#""quantity":2,"type_id":36,"unit_price":1000000.0001}]"#
+        );
+        let (fake, result) = read_transactions_with(vec![
+            timed(200, None, transaction_body()),
+            timed(200, None, page_two),
+            timed(200, None, page_three),
+        ]);
+        let held = result.expect("transactions");
+        let ids: Vec<i64> = held
+            .data
+            .iter()
+            .map(|transaction| transaction.transaction_id)
+            .collect();
+        assert_eq!(ids, [7_000_000_002, 7_000_000_001, 7_000_000_000]);
+        let calls = locked(&fake.calls);
+        assert_eq!(calls.len(), 3);
+        let urls: Vec<&str> = calls.iter().map(|call| call.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                format!("{BASE_URL}{TRANSACTIONS_ROUTE}"),
+                format!("{BASE_URL}{TRANSACTIONS_ROUTE}?from_id=7000000001"),
+                format!("{BASE_URL}{TRANSACTIONS_ROUTE}?from_id=7000000000"),
+            ]
+        );
+    }
+
+    #[test]
     fn a_repeated_from_id_is_bad_data() {
         let page_one = concat!(
             r#"[{"transaction_id":7000000002,"date":"2026-10-27T12:00:00Z","client_id":1,"#,
@@ -581,7 +628,10 @@ mod tests {
             r#""quantity":1,"type_id":34,"unit_price":1}]"#
         );
         let page_two = concat!(
-            r#"[{"transaction_id":7000000001,"date":"2026-10-26T00:00:00Z","client_id":2,"#,
+            r#"[{"transaction_id":7000000005,"date":"2026-10-25T00:00:00Z","client_id":2,"#,
+            r#""is_buy":false,"is_personal":true,"journal_ref_id":1,"location_id":1,"#,
+            r#""quantity":2,"type_id":34,"unit_price":2},"#,
+            r#"{"transaction_id":7000000001,"date":"2026-10-26T00:00:00Z","client_id":2,"#,
             r#""is_buy":false,"is_personal":true,"journal_ref_id":1,"location_id":1,"#,
             r#""quantity":2,"type_id":34,"unit_price":2}]"#
         );

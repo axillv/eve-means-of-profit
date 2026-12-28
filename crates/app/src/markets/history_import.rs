@@ -1365,9 +1365,12 @@ fn store_missing_day(store: &mut Store, handle: &Handle, day: i64, now: i64) -> 
 /// the fewest; a quick one adds a quarter, not over the most.
 fn next_rows(rows: usize, took: Duration) -> usize {
     if took > Duration::from_millis(100) {
-        (rows / 2).max(SAVE_ROWS_MIN)
+        rows.checked_div(2)
+            .unwrap_or(SAVE_ROWS_MIN)
+            .max(SAVE_ROWS_MIN)
     } else if took < Duration::from_millis(50) {
-        rows.checked_add(rows / 4)
+        rows.checked_div(4)
+            .and_then(|more| rows.checked_add(more))
             .unwrap_or(SAVE_ROWS_MAX)
             .min(SAVE_ROWS_MAX)
     } else {

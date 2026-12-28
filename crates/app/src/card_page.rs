@@ -3,6 +3,15 @@
 //!
 //! The player hides the cards they do not need; the hidden ones are saved per page, and the last
 //! shown card can never be hidden.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use egui::{Align, Frame, Id, Layout, ScrollArea, Ui, vec2};
 
@@ -54,7 +63,8 @@ pub fn show(
             reset = true;
         }
         ui.menu_button("Panels", |ui| {
-            let shown_count = cards.len() - hidden.len();
+            // `hidden` holds only titles of cards, so it cannot name more than `cards.len()`.
+            let shown_count = cards.len().saturating_sub(hidden.len());
             for (index, card) in cards.iter().enumerate() {
                 let mut shown = !is_hidden(&hidden, card.title);
                 if ui.checkbox(&mut shown, card.title).changed() {

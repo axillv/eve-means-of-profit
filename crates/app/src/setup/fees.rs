@@ -1,5 +1,14 @@
 //! The Fees and skills section: the skills and standings of the character who sells, which set the
 //! sales tax and the broker fee paid at Jita 4-4, and a broker fee typed by hand.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use egui::Ui;
 use mop_core::fees::{Standing, npc_broker_rate, sales_tax_rate};
@@ -313,8 +322,8 @@ fn standing(label: &str, typed: &str, sep: Separators) -> Result<Standing, Strin
 /// second dropped, then `%`. `2,500` ppm is `0.25%`, `13,681` is `1.3681%`.
 pub(super) fn percent_text(rate: Rate) -> String {
     let ppm = rate.ppm();
-    let whole = ppm / 10_000;
-    let fraction = format!("{:04}", ppm % 10_000);
+    let whole = ppm.div_euclid(10_000);
+    let fraction = format!("{:04}", ppm.rem_euclid(10_000));
     let kept = fraction.trim_end_matches('0').len().max(2);
     let digits = fraction.get(..kept).unwrap_or(&fraction);
     format!("{whole}.{digits}%")
@@ -325,7 +334,11 @@ pub(super) fn standing_text(standing: Standing) -> String {
     let hundredths = standing.hundredths();
     let sign = if hundredths < 0 { "-" } else { "" };
     let magnitude = hundredths.unsigned_abs();
-    format!("{sign}{}.{:02}", magnitude / 100, magnitude % 100)
+    format!(
+        "{sign}{}.{:02}",
+        magnitude.div_euclid(100),
+        magnitude.rem_euclid(100)
+    )
 }
 
 #[cfg(test)]

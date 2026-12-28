@@ -1,5 +1,14 @@
 //! The plan as a tree: every step and every bought type once, under the consumer nearest the
 //! products. A built type's children are its materials in recipe order.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -138,7 +147,8 @@ fn walk<'a>(
         if products.contains(child) {
             continue;
         }
-        walk(*child, depth + 1, tree, products, drawn, out);
+        // Each level is a distinct product, far fewer than u32::MAX.
+        walk(*child, depth.saturating_add(1), tree, products, drawn, out);
     }
 }
 

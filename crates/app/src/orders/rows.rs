@@ -1,5 +1,14 @@
 //! The data of the Orders table: every market order of the login characters, with how it stands
 //! against The Forge's best price. Nothing here draws or asks the network.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use mop_core::format::group_thousands;
 use mop_core::money::Money;
@@ -84,28 +93,60 @@ pub(crate) fn utc_text(seconds: i64) -> String {
     let (year, month, day) = civil_from_days(days);
     format!(
         "{year:04}-{month:02}-{day:02} {:02}:{:02}",
-        within / 3_600,
-        within % 3_600 / 60,
+        within.div_euclid(3_600),
+        within.rem_euclid(3_600).div_euclid(60),
     )
 }
 
 /// The year, month and day of a count of days since 1970-01-01 (Howard Hinnant's civil calendar).
 pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let shifted = days + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let day_of_era = shifted - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    (year, month, day)
+    // Every i64 day count stays far inside i128 and its year fits i64.
+    fn checked(days: i64) -> Option<(i64, i64, i64)> {
+        let days = i128::from(days);
+        let shifted = days.checked_add(719_468)?;
+        let era = shifted.div_euclid(146_097);
+        let day_of_era = shifted.checked_sub(era.checked_mul(146_097)?)?;
+        let year_of_era = day_of_era
+            .checked_sub(day_of_era.checked_div(1_460)?)?
+            .checked_add(day_of_era.checked_div(36_524)?)?
+            .checked_sub(day_of_era.checked_div(146_096)?)?
+            .checked_div(365)?;
+        let day_of_year = day_of_era.checked_sub(
+            year_of_era
+                .checked_mul(365)?
+                .checked_add(year_of_era.checked_div(4)?)?
+                .checked_sub(year_of_era.checked_div(100)?)?,
+        )?;
+        let month_index = day_of_year
+            .checked_mul(5)?
+            .checked_add(2)?
+            .checked_div(153)?;
+        let day = day_of_year
+            .checked_sub(
+                month_index
+                    .checked_mul(153)?
+                    .checked_add(2)?
+                    .checked_div(5)?,
+            )?
+            .checked_add(1)?;
+        let month = if month_index < 10 {
+            month_index.checked_add(3)?
+        } else {
+            month_index.checked_sub(9)?
+        };
+        let year = year_of_era.checked_add(era.checked_mul(400)?)?;
+        let year = if month <= 2 {
+            year.checked_add(1)?
+        } else {
+            year
+        };
+        Some((
+            i64::try_from(year).ok()?,
+            i64::try_from(month).ok()?,
+            i64::try_from(day).ok()?,
+        ))
+    }
+    checked(days).unwrap_or((1970, 1, 1))
 }
 
 #[cfg(test)]

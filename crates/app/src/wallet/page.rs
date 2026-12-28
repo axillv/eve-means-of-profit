@@ -1,4 +1,13 @@
 //! The Wallet page: the setup card, the ledger, the trades and the journal over the kept history.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::cell::Cell as Flag;
 use std::collections::{BTreeMap, BTreeSet};
@@ -743,11 +752,11 @@ pub(crate) fn age_words(age: i64) -> String {
     if age < 60 {
         "just now".to_owned()
     } else if age < 3_600 {
-        format!("{} min ago", age / 60)
+        format!("{} min ago", age.div_euclid(60))
     } else if age < ONE_DAY {
-        format!("{} h ago", age / 3_600)
+        format!("{} h ago", age.div_euclid(3_600))
     } else {
-        let days = age / ONE_DAY;
+        let days = age.div_euclid(ONE_DAY);
         if days == 1 {
             "1 day ago".to_owned()
         } else {
@@ -1257,9 +1266,14 @@ fn plain_isk(amount: Money, sep: Separators) -> String {
 pub(crate) fn grouped_units(value: u64, sep: Separators) -> String {
     let digits = value.to_string();
     let len = digits.len();
-    let mut out = String::with_capacity(len + len / 3);
+    // The longest u64 has 20 digits and 6 group separators.
+    let mut out = String::with_capacity(26);
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (len - index).is_multiple_of(3) {
+        if index > 0
+            && len
+                .checked_sub(index)
+                .is_some_and(|left| left.is_multiple_of(3))
+        {
             out.push(sep.group());
         }
         out.push(digit);
@@ -1302,7 +1316,11 @@ fn percent_text(tenths: i64) -> String {
     let value = i128::from(tenths);
     let sign = if value < 0 { "−" } else { "" };
     let magnitude = value.unsigned_abs();
-    format!("{sign}{}.{}%", magnitude / 10, magnitude % 10)
+    format!(
+        "{sign}{}.{}%",
+        magnitude.div_euclid(10),
+        magnitude.rem_euclid(10)
+    )
 }
 
 fn tone_of(amount: Money) -> ValueTone {

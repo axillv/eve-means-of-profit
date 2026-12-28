@@ -2,6 +2,15 @@
 //! period, the ages at which the Markets header marks data stale, and the disk room it takes. The
 //! store is read when the section opens, after its own changes, every ten seconds while it stays
 //! open and when a sales history run ends.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -373,10 +382,10 @@ impl Typed {
     fn of(days: i64) -> Self {
         let unit = [Unit::Years, Unit::Months]
             .into_iter()
-            .find(|unit| days % unit.days() == 0)
+            .find(|unit| days.checked_rem(unit.days()) == Some(0))
             .unwrap_or(Unit::Days);
         Self {
-            text: (days / unit.days()).to_string(),
+            text: days.div_euclid(unit.days()).to_string(),
             unit,
         }
     }
@@ -1513,9 +1522,12 @@ pub(super) fn size_text(bytes: u64) -> String {
     } else {
         (KB, "kB")
     };
-    let tenths = u128::from(bytes) * 10 / u128::from(unit);
-    let whole = tenths / 10;
-    let part = tenths % 10;
+    // Ten times any u64 fits u128.
+    let tenths = u128::from(bytes)
+        .saturating_mul(10)
+        .div_euclid(u128::from(unit));
+    let whole = tenths.div_euclid(10);
+    let part = tenths.rem_euclid(10);
     if part == 0 {
         format!("{whole} {label}")
     } else {

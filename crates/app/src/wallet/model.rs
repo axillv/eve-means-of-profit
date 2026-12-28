@@ -1,5 +1,14 @@
 //! The Wallet page's pure model: the ledger over the ticked characters, the trades and the
 //! journal lines shown by the period and filters. No store, network or clock.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -829,9 +838,14 @@ fn trade_description(trade: &TransactionRow, input: &Input<'_>) -> String {
 fn grouped(n: u64, sep: Separators) -> String {
     let digits = n.to_string();
     let len = digits.len();
-    let mut out = String::with_capacity(len + len / 3);
+    // The longest u64 has 20 digits and 6 group separators.
+    let mut out = String::with_capacity(26);
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (len - index).is_multiple_of(3) {
+        if index > 0
+            && len
+                .checked_sub(index)
+                .is_some_and(|left| left.is_multiple_of(3))
+        {
             out.push(sep.group());
         }
         out.push(digit);

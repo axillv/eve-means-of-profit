@@ -2,6 +2,15 @@
 //!
 //! Every number the pages show comes through here, so a page never formats ISK, a count or a
 //! rate itself and every page follows the player's chosen separators.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use mop_core::money::Money;
 use mop_core::volume::Volume;
@@ -60,10 +69,12 @@ impl Separators {
 /// A leading `-` marks a negative amount; an amount that rounds to zero has no sign.
 pub fn isk(amount: Money, sep: Separators) -> String {
     let raw = i128::from(amount.ten_thousandths());
-    let cents = round_half_away(raw.unsigned_abs(), 100);
+    let Some(cents) = round_half_away(raw.unsigned_abs(), 100) else {
+        return MISSING.to_owned();
+    };
     let sign = if raw < 0 && cents != 0 { "-" } else { "" };
-    let whole = group_digits(&(cents / 100).to_string(), sep.group());
-    let part = cents % 100;
+    let whole = group_digits(&cents.div_euclid(100).to_string(), sep.group());
+    let part = cents.rem_euclid(100);
     format!("{sign}{whole}{}{part:02}", sep.decimal())
 }
 
@@ -77,7 +88,9 @@ pub fn short(amount: Money, sep: Separators) -> String {
     let a = raw.unsigned_abs();
     let sign = if raw < 0 { "-" } else { "" };
     if a < MILLION_TEN_THOUSANDTHS {
-        let whole = round_half_away(a, TEN_THOUSANDTHS_PER_ISK);
+        let Some(whole) = round_half_away(a, TEN_THOUSANDTHS_PER_ISK) else {
+            return MISSING.to_owned();
+        };
         if whole == 0 {
             return "0".to_owned();
         }
@@ -88,17 +101,32 @@ pub fn short(amount: Money, sep: Separators) -> String {
         .rposition(|&(_, size, _)| a >= size)
         .unwrap_or(0);
     while let Some(&(letter, size, factor)) = SHORT_UNITS.get(index) {
-        let scaled = round_half_away(a * factor, size);
-        if scaled < 1000 * factor {
+        let Some(product) = a.checked_mul(factor) else {
+            return MISSING.to_owned();
+        };
+        let Some(scaled) = round_half_away(product, size) else {
+            return MISSING.to_owned();
+        };
+        let Some(limit) = 1000_u128.checked_mul(factor) else {
+            return MISSING.to_owned();
+        };
+        if scaled < limit {
             return format_unit(sign, scaled, factor, letter, sep);
         }
-        index += 1;
+        // The loop stops at the end of SHORT_UNITS, so the index stays far below usize::MAX.
+        index = index.saturating_add(1);
     }
     // No `i64` amount reaches 1,000 T, so this only keeps a value from being lost if one ever did.
     SHORT_UNITS.last().map_or_else(
         || sign.to_owned(),
         |&(letter, size, factor)| {
-            format_unit(sign, round_half_away(a * factor, size), factor, letter, sep)
+            let Some(scaled) = a
+                .checked_mul(factor)
+                .and_then(|product| round_half_away(product, size))
+            else {
+                return MISSING.to_owned();
+            };
+            format_unit(sign, scaled, factor, letter, sep)
         },
     )
 }
@@ -115,7 +143,9 @@ pub fn cell(amount: Money, sep: Separators) -> String {
         return isk(amount, sep);
     }
     if magnitude < MILLION_TEN_THOUSANDTHS {
-        let whole = round_half_away(magnitude, TEN_THOUSANDTHS_PER_ISK);
+        let Some(whole) = round_half_away(magnitude, TEN_THOUSANDTHS_PER_ISK) else {
+            return MISSING.to_owned();
+        };
         let sign = if raw < 0 && whole != 0 { "-" } else { "" };
         return format!("{sign}{}", group_digits(&whole.to_string(), sep.group()));
     }
@@ -126,7 +156,9 @@ pub fn cell(amount: Money, sep: Separators) -> String {
 pub fn volume(volume: Volume, sep: Separators) -> String {
     let raw = i128::from(volume.ten_thousandths());
     if raw >= WHOLE_M3_FROM {
-        let whole = round_half_away(raw.unsigned_abs(), TEN_THOUSANDTHS_PER_M3);
+        let Some(whole) = round_half_away(raw.unsigned_abs(), TEN_THOUSANDTHS_PER_M3) else {
+            return MISSING.to_owned();
+        };
         return group_digits(&whole.to_string(), sep.group());
     }
     let exact = volume.to_plain();
@@ -256,8 +288,10 @@ pub fn per_day(rate: f64, sep: Separators) -> String {
 }
 
 /// Rounds `value / scale` half away from zero, for a non-negative `value` and a positive `scale`.
-fn round_half_away(value: u128, scale: u128) -> u128 {
-    (value + scale / 2) / scale
+/// `None` when the half added to `value` does not fit.
+fn round_half_away(value: u128, scale: u128) -> Option<u128> {
+    let sum = value.checked_add(scale.div_euclid(2))?;
+    Some(sum.div_euclid(scale))
 }
 
 /// Rounds a non-negative float half away from zero to a whole number.
@@ -271,8 +305,8 @@ fn round_half_away_float(value: f64) -> f64 {
 
 /// Writes one short-form unit: the grouped whole, the decimals that are not zero, then the letter.
 fn format_unit(sign: &str, scaled: u128, factor: u128, letter: char, sep: Separators) -> String {
-    let whole = group_digits(&(scaled / factor).to_string(), sep.group());
-    let part = scaled % factor;
+    let whole = group_digits(&scaled.div_euclid(factor).to_string(), sep.group());
+    let part = scaled.rem_euclid(factor);
     if part == 0 {
         return format!("{sign}{whole}{letter}");
     }
@@ -287,9 +321,13 @@ fn format_unit(sign: &str, scaled: u128, factor: u128, letter: char, sep: Separa
 /// Puts `group` between every three digits of `digits`, counted from the right.
 fn group_digits(digits: &str, group: char) -> String {
     let len = digits.len();
-    let mut out = String::with_capacity(len + len / 3 + 1);
+    let mut out = String::new();
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (len - index).is_multiple_of(3) {
+        if index > 0
+            && len
+                .checked_sub(index)
+                .is_some_and(|left| left.is_multiple_of(3))
+        {
             out.push(group);
         }
         out.push(digit);
