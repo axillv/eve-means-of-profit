@@ -684,6 +684,17 @@ mod tests {
     }
 
     #[test]
+    fn the_stock_popover_picture_is_taken_for_the_owner() {
+        let (env, _jeve, eve) = three_characters_env();
+        let mut harness = start_sized(&env, eve, 1100.0);
+        make_plan(&mut harness);
+        pick_stock(&mut harness, "Characters");
+        harness.set_size(vec2(1280.0, 720.0));
+        harness.run_steps(4);
+        crate::ui::snapshot(&mut harness, "build-stock");
+    }
+
+    #[test]
     fn a_plan_with_no_character_loads_back_unchanged() {
         let (env, _jeve, eve) = three_characters_env();
         let mut harness = start_sized(&env, eve.clone(), 1100.0);
