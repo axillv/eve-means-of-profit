@@ -1,4 +1,13 @@
 //! The Stockpiles page: the groups list, the setup card, the contents table and its footer.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::cell::Cell as Flag;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1355,6 +1364,7 @@ fn minus(value: u64) -> String {
 
 #[expect(
     clippy::cast_precision_loss,
+    clippy::as_conversions,
     reason = "a week's units sold stays far below 2^53, where f64 counts whole units exactly"
 )]
 fn sold_per_day(week: u64) -> f64 {
@@ -1508,11 +1518,11 @@ pub(crate) fn ago(now: i64, at: i64) -> String {
     if seconds < 60 {
         "just now".to_owned()
     } else if seconds < 3_600 {
-        format!("{} min ago", seconds / 60)
+        format!("{} min ago", seconds.div_euclid(60))
     } else if seconds < 86_400 {
-        format!("{} h ago", seconds / 3_600)
+        format!("{} h ago", seconds.div_euclid(3_600))
     } else {
-        format!("{} d ago", seconds / 86_400)
+        format!("{} d ago", seconds.div_euclid(86_400))
     }
 }
 
@@ -1556,7 +1566,8 @@ fn free_name(taken: &[String]) -> String {
         if !taken.contains(&candidate) {
             return candidate;
         }
-        number += 1;
+        // Each saved stockpile takes far more than one byte, so the list cannot hold 4 billion names.
+        number = number.saturating_add(1);
     }
 }
 

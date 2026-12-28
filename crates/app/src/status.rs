@@ -11,6 +11,15 @@
 //! While a dialog is open, the card and the line's own message buttons stand above it, so a message
 //! can still be read, hidden and dismissed. In a narrow window the line keeps one readable text:
 //! the running work, or else the message without its buttons, which the card holds.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 pub mod logfile;
 
@@ -398,9 +407,11 @@ fn apply_click(
 
 /// Folds a message that has just arrived into an equal one before it.
 fn fold_neighbours(notices: &mut Vec<Notice>) {
-    let mut index = 0;
-    while index + 1 < notices.len() {
-        let times = match (notices.get(index), notices.get(index + 1)) {
+    let mut index = 0_usize;
+    while let Some(next) = index.checked_add(1)
+        && next < notices.len()
+    {
+        let times = match (notices.get(index), notices.get(next)) {
             (Some(first), Some(second)) if first == second && second.stage == Stage::Arrived => {
                 Some(first.times.checked_add(second.times).unwrap_or(first.times))
             }
@@ -414,9 +425,9 @@ fn fold_neighbours(notices: &mut Vec<Notice>) {
                     first.stage = Stage::Waiting;
                 }
             }
-            notices.remove(index + 1);
+            notices.remove(next);
         } else {
-            index += 1;
+            index = next;
         }
     }
 }
@@ -598,8 +609,14 @@ fn bar_button(ui: &mut Ui, style: &Style, label: &str) -> Response {
             Stroke::new(1.0, style.line),
             StrokeKind::Inside,
         );
-        ui.painter()
-            .galley(rect.center() - galley.size() * 0.5, galley, style.text);
+        ui.painter().galley(
+            pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            style.text,
+        );
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
         response
     })
