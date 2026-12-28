@@ -46,6 +46,77 @@ jobs:
         id: toolchain
         run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
 
+      # One restore-and-save step: on a miss it saves at the end of a successful job.
+      - name: Cargo build cache
+        id: cache
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-rust-1.100.1
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-
+            ${{ runner.os }}-cargo-
+
+      # Shows what the Windows runner has so slow builds can be explained.
+      - name: Log the runner's hardware
+        id: hardware
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          try {
+            $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+            Write-Host "CPU: $($cpu.Name)"
+            Write-Host "Cores: $($cpu.NumberOfCores), logical: $($cpu.NumberOfLogicalProcessors)"
+            $memory = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+            Write-Host "Memory: $([math]::Round($memory / 1GB, 1)) GB"
+          } catch {
+            Write-Host "CPU or memory: $($_.Exception.Message)"
+          }
+          try {
+            foreach ($name in 'ImageOS', 'ImageVersion', 'RUNNER_OS', 'RUNNER_ARCH', 'RUNNER_TEMP') {
+              $value = [Environment]::GetEnvironmentVariable($name)
+              if ($value) { Write-Host "$name=$value" } else { Write-Host "$name=(not set)" }
+            }
+          } catch {
+            Write-Host "Environment: $($_.Exception.Message)"
+          }
+          try {
+            foreach ($drive in 'C', 'D') {
+              $found = Get-PSDrive -Name $drive -ErrorAction SilentlyContinue
+              if ($found) {
+                Write-Host "Drive ${drive}: $([math]::Round($found.Free / 1GB, 1)) GB free"
+              } else {
+                Write-Host "Drive ${drive}: not present"
+              }
+            }
+          } catch {
+            Write-Host "Disk space: $($_.Exception.Message)"
+          }
+          try {
+            $folder = Join-Path $env:RUNNER_TEMP 'write-check'
+            New-Item -ItemType Directory -Force -Path $folder | Out-Null
+            $bytes = New-Object byte[] 4096
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            for ($i = 0; $i -lt 200; $i++) {
+              $file = [System.IO.File]::Create((Join-Path $folder "f$i"))
+              $file.Write($bytes, 0, $bytes.Length)
+              $file.Flush($true)
+              $file.Dispose()
+            }
+            $watch.Stop()
+            Write-Host "Write 200 files with fsync: $($watch.ElapsedMilliseconds) ms"
+          } catch {
+            Write-Host "Disk write: $($_.Exception.Message)"
+          } finally {
+            Remove-Item -Recurse -Force (Join-Path $env:RUNNER_TEMP 'write-check') -ErrorAction SilentlyContinue
+          }
+          exit 0
+
       - name: Install Linux system packages
         id: deps
         if: runner.os == 'Linux'
