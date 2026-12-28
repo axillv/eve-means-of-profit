@@ -392,7 +392,7 @@ fn draw_segments(
         .map(|index| {
             if index == selected {
                 style.text
-            } else if last_off.is_some() && index + 1 == names.len() {
+            } else if last_off.is_some() && index.checked_add(1) == Some(names.len()) {
                 style.mute.gamma_multiply(0.5)
             } else {
                 style.mute
@@ -430,6 +430,7 @@ fn draw_segments(
     let mut dividers = Vec::new();
     let parts = names.iter().zip(&galleys).zip(&colors);
     for (index, ((name, galley), color)) in parts.enumerate() {
+        let at_end = index.checked_add(1) == Some(names.len());
         let cell = Rect::from_min_size(
             pos2(x, inner.min.y),
             vec2(galley.size().x + 2.0 * pad, inner.height()),
@@ -438,7 +439,7 @@ fn draw_segments(
             ui.painter()
                 .rect_filled(cell, CornerRadius::ZERO, style.row);
         }
-        let off = last_off.filter(|_| index + 1 == names.len());
+        let off = last_off.filter(|_| at_end);
         let sense = if off.is_some() {
             Sense::hover()
         } else {
@@ -461,7 +462,7 @@ fn draw_segments(
             response.on_hover_text(why);
         }
         x += cell.width();
-        if index + 1 < names.len() {
+        if !at_end {
             dividers.push(x);
             x += divider;
         }

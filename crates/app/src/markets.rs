@@ -1,4 +1,13 @@
 //! The Markets page and the helpers its modules share.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use crate::Shared;
 
@@ -30,9 +39,9 @@ pub fn header_age(age: i64, limit: i64) -> (String, bool) {
     let text = if seconds < 60 {
         "just now".to_owned()
     } else if seconds < 3_600 {
-        format!("{} min old", seconds / 60)
+        format!("{} min old", seconds.div_euclid(60))
     } else {
-        format!("{} h old", seconds / 3_600)
+        format!("{} h old", seconds.div_euclid(3_600))
     };
     (text, seconds > limit)
 }
@@ -101,9 +110,9 @@ fn roman(word: &str) -> Option<u32> {
             return None;
         }
         if value < previous {
-            total -= value;
+            total = total.checked_sub(value)?;
         } else {
-            total += value;
+            total = total.checked_add(value)?;
             previous = value;
         }
     }

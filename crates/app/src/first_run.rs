@@ -1,6 +1,15 @@
 //! The first-run screens: checking, downloading and importing the game data, the welcome that
 //! offers trying without a login or importing from jEve, and the two ways a start can stop short
 //! (cancelled, or failed).
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use egui::{ProgressBar, RichText, Ui};
 
@@ -119,8 +128,9 @@ pub fn progress_text(done: u64, total: Option<u64>) -> String {
 
 /// Bytes as megabytes (1,000,000 bytes), to one decimal, rounded half up.
 fn megabytes(bytes: u64) -> String {
-    let tenths = (u128::from(bytes) + 50_000) / 100_000;
-    format!("{}.{}", tenths / 10, tenths % 10)
+    // A u64 byte count plus half of 100,000 stays far below u128::MAX.
+    let tenths = u128::from(bytes).saturating_add(50_000).div_euclid(100_000);
+    format!("{}.{}", tenths.div_euclid(10), tenths.rem_euclid(10))
 }
 
 /// How far the download has got, from 0 to 1. Zero while the total is not known.
@@ -128,8 +138,9 @@ fn fraction(done: u64, total: Option<u64>) -> f32 {
     let Some(total) = total.filter(|total| *total > 0) else {
         return 0.0;
     };
-    let permille =
-        u16::try_from(u128::from(done.min(total)) * 1000 / u128::from(total)).unwrap_or(1000);
+    // A u64 count times 1,000 stays far below u128::MAX.
+    let scaled = u128::from(done.min(total)).saturating_mul(1000);
+    let permille = u16::try_from(scaled.div_euclid(u128::from(total))).unwrap_or(1000);
     f32::from(permille) / 1000.0
 }
 
