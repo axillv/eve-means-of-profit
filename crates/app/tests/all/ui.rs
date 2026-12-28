@@ -336,18 +336,21 @@ pub(crate) fn picture<S>(harness: &mut Harness<'_, S>, name: &str) {
     harness.snapshot(name);
 }
 
-/// Runs frames until no picture fetch is running and once more after the last one, so a failed
-/// picture shows its placeholder and a loaded one its texture in every run.
+/// Runs frames until no picture fetch is running for two frames in a row, so a failed picture
+/// shows its placeholder, a loaded one its texture, and a fallback fetch started by a failure is
+/// awaited too.
 fn settle_images<S>(harness: &mut Harness<'_, S>) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    let mut clean_frames = 0;
+    while clean_frames < 2 && Instant::now() < deadline {
         harness.run_steps(1);
-        if !images::is_fetching(&harness.ctx) || Instant::now() >= deadline {
-            break;
+        if images::is_fetching(&harness.ctx) {
+            clean_frames = 0;
+            thread::sleep(Duration::from_millis(1));
+        } else {
+            clean_frames += 1;
         }
-        thread::sleep(Duration::from_millis(1));
     }
-    harness.run_steps(1);
 }
 
 /// Takes a snapshot named `name`, with no hover highlight: the pointer is removed and frames run.
