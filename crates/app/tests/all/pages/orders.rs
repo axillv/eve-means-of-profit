@@ -2,6 +2,9 @@ use super::*;
 
 use std::sync::Arc;
 
+use eve_means_of_profit::images::{self, Fetch, Picture};
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use mop_core::money::Rate;
 use mop_market::book::{Order as BookOrder, Range};
 use mop_store::FeeSettings;
@@ -44,6 +47,9 @@ const STRONTIUM: u32 = 70_011;
 const GYRO: u32 = 70_012;
 const REPUBLIC_EMP: u32 = 70_013;
 const NANITE: u32 = 70_014;
+/// The two SKIN items of the fixture game data, in category 91 with a skin material icon.
+const VULTURE_SKIN: u32 = 78_784;
+const PROPHECY_SKIN: u32 = 55_309;
 
 const ITEMS: &[(u32, &str)] = &[
     (HOBGOBLIN, "Hobgoblin II"),
@@ -280,6 +286,28 @@ const SPECS: &[Spec] = &[
         place: JITA,
         character: KESSA,
     },
+    Spec {
+        id: 19,
+        sell: true,
+        type_id: VULTURE_SKIN,
+        price: "38,900,000.00",
+        left: 2,
+        total: 3,
+        days: 71,
+        place: JITA,
+        character: KESSA,
+    },
+    Spec {
+        id: 20,
+        sell: true,
+        type_id: PROPHECY_SKIN,
+        price: "12,400,000.00",
+        left: 1,
+        total: 1,
+        days: 63,
+        place: JITA,
+        character: TAMO,
+    },
 ];
 
 fn isk(text: &str) -> Money {
@@ -432,6 +460,24 @@ fn rival_orders() -> Vec<BookOrder> {
             true,
             "396.20",
             100,
+        ),
+        book_order(
+            907,
+            VULTURE_SKIN,
+            JITA,
+            JITA_SYSTEM,
+            false,
+            "38,450,000.00",
+            1,
+        ),
+        book_order(
+            908,
+            PROPHECY_SKIN,
+            JITA,
+            JITA_SYSTEM,
+            false,
+            "11,950,000.00",
+            1,
         ),
     ]
 }
@@ -597,6 +643,42 @@ fn orders_env() -> Env {
     env
 }
 
+/// Gzip-wrapped bytes, as the client resource server serves the SKIN icons.
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(bytes).expect("gzip writes");
+    encoder.finish().expect("gzip finishes")
+}
+
+/// The image server answers the client build, resource index and the two SKIN material icons.
+struct SkinIcons;
+
+impl Fetch for SkinIcons {
+    fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+        match url {
+            "https://binaries.eveonline.com/eveclient_TQ.json" => {
+                Ok(br#"{"build": "3857798"}"#.to_vec())
+            }
+            "https://binaries.eveonline.com/eveonline_3857798.txt" => {
+                Ok(b"app:/resfileindex.txt,1d/1d34143a37d4b739_test,11,100,120\n".to_vec())
+            }
+            "https://binaries.eveonline.com/1d/1d34143a37d4b739_test" => {
+                let index = "res:/ui/texture/classes/skins/icons/2555.png,e1/e1e464c2b1af4998_test,088e,3471,3544\n\
+                             res:/ui/texture/classes/skins/icons/2515.png,a7/a7a588e2802690ec_test,2f2d,4053,4126\n\
+                             res:/ui/texture/icons/skin-icon-16.png,ff/ff00000000000000_grey,00,200,220\n";
+                Ok(gzip(index.as_bytes()))
+            }
+            "https://resources.eveonline.com/e1/e1e464c2b1af4998_test" => {
+                Ok(gzip(include_bytes!("../../fixtures/skins/2555.png")))
+            }
+            "https://resources.eveonline.com/a7/a7a588e2802690ec_test" => {
+                Ok(gzip(include_bytes!("../../fixtures/skins/2515.png")))
+            }
+            _ => Err("offline".to_owned()),
+        }
+    }
+}
+
 fn orders_start(env: &Env) -> Harness<'static, App> {
     let config = AppConfig {
         data_dir: env.data.clone(),
@@ -607,7 +689,7 @@ fn orders_start(env: &Env) -> Harness<'static, App> {
         market: Box::new(crate::offline::Offline),
     };
     let mut harness = crate::ui::start_app(vec2(1280.0, 720.0), config);
-    crate::ui::no_images(&mut harness);
+    images::init(&harness.ctx, env.data.join("images"), Arc::new(SkinIcons));
     harness.state_mut().shared_mut().market = Arc::new(Prices::new(Box::new(EmptyForge)));
     harness
 }
@@ -622,10 +704,16 @@ fn open_orders(harness: &mut Harness<'_, App>) {
             && shown(h, "1.12B")
             && shown(h, "51.2M")
             && shown(h, "4.6%")
-            && shown(h, "978.6M")
+            && shown(h, "1.07B")
             && shown(h, "16.6M")
-            && shown(h, "Behind 5")
+            && shown(h, "Behind 7")
             && shown(h, "Updated 4 min ago")
+            && shown(h, "Vulture Deathglow Remnant SKIN")
+            && shown(h, "Prophecy Biosecurity Responders SKIN")
+    });
+    until(harness, "the SKIN icons", |h| {
+        images::is_loaded(&h.ctx, Picture::Type(VULTURE_SKIN))
+            && images::is_loaded(&h.ctx, Picture::Type(PROPHECY_SKIN))
     });
     harness.run_steps(2);
 }
@@ -656,15 +744,15 @@ fn assert_page_numbers(harness: &mut Harness<'_, App>) {
             "Characters All",
             "Period 30 days",
             "Open orders",
-            "All 18",
-            "Sell 15",
+            "All 20",
+            "Sell 17",
             "Buy 3",
-            "Behind 5",
+            "Behind 7",
         ],
     );
     assert_footer(
         harness,
-        &[("Orders", "18"), ("Sell", "978.6M"), ("Escrow", "16.6M")],
+        &[("Orders", "20"), ("Sell", "1.07B"), ("Escrow", "16.6M")],
     );
     for (label, value) in [
         ("Sales", "1.12B"),
@@ -761,7 +849,9 @@ fn orders_list_picture_shows_the_open_orders_and_fee_bill() {
     let mut harness = orders_start(&env);
     open_orders(&mut harness);
     assert_page_numbers(&mut harness);
-    crate::ui::snapshot(&mut harness, "orders-list");
+    harness.remove_cursor();
+    harness.run();
+    crate::ui::picture(&mut harness, "orders-list");
 }
 
 #[test]
