@@ -2,8 +2,8 @@
 //! line a failed load leaves above the last good data, and the hover explanation of one number.
 
 use egui::{
-    Color32, CornerRadius, Frame, Id, Margin, Rect, RichText, Sense, Ui, WidgetInfo, WidgetType,
-    pos2, vec2,
+    Color32, CornerRadius, Frame, Id, Label, Margin, Rect, RichText, Sense, Ui, WidgetInfo,
+    WidgetType, pos2, vec2,
 };
 
 use crate::theme::{Style, height, space, text};
@@ -154,6 +154,7 @@ pub fn receipt(ui: &mut Ui, style: &Style, receipt: &Receipt<'_>) {
         style,
         receipt.title,
         receipt.subtitle,
+        None,
         &lines,
         &total,
         receipt.source,
@@ -198,11 +199,49 @@ pub fn list(ui: &mut Ui, style: &Style, title_text: &str, lines: &[(&str, &str)]
 
 /// Draws a hover receipt with indented muted lines and a tone per value.
 pub fn detailed_receipt(ui: &mut Ui, style: &Style, receipt: &DetailReceipt<'_>) {
+    draw_detailed_receipt(ui, style, None, receipt);
+}
+
+/// Like [`detailed_receipt`], with a sentence under the title that says what the number means.
+pub fn explained_receipt(ui: &mut Ui, style: &Style, meaning: &str, receipt: &DetailReceipt<'_>) {
+    draw_detailed_receipt(ui, style, Some(meaning), receipt);
+}
+
+/// Draws a hover that only says what something means, with a muted line under it when `note` is set.
+pub fn explanation(ui: &mut Ui, style: &Style, meaning: &str, note: Option<&str>) {
+    Frame::new()
+        .inner_margin(margin(space::M, space::S))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            wrapped(ui, RECEIPT_WIDTH, meaning, style.text);
+            if let Some(note) = note {
+                ui.add_space(space::XS);
+                wrapped(ui, RECEIPT_WIDTH, note, style.mute);
+            }
+        });
+}
+
+/// Small text that wraps at `width`.
+fn wrapped(ui: &mut Ui, width: f32, words: &str, color: Color32) {
+    ui.scope(|ui| {
+        ui.set_max_width(width);
+        let words = RichText::new(words).font(text::SMALL.font()).color(color);
+        ui.add(Label::new(words).wrap());
+    });
+}
+
+fn draw_detailed_receipt(
+    ui: &mut Ui,
+    style: &Style,
+    meaning: Option<&str>,
+    receipt: &DetailReceipt<'_>,
+) {
     detailed(
         ui,
         style,
         receipt.title,
         receipt.subtitle,
+        meaning,
         receipt.lines,
         &receipt.total,
         receipt.source,
@@ -212,13 +251,14 @@ pub fn detailed_receipt(ui: &mut Ui, style: &Style, receipt: &DetailReceipt<'_>)
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "the parts of one receipt: title, subtitle, lines, total, source and its width"
+    reason = "the parts of one receipt: title, subtitle, meaning, lines, total, source and its width"
 )]
 fn detailed(
     ui: &mut Ui,
     style: &Style,
     title_text: &str,
     subtitle: Option<&str>,
+    meaning: Option<&str>,
     lines: &[DetailLine<'_>],
     total: &DetailLine<'_>,
     source: &str,
@@ -231,6 +271,10 @@ fn detailed(
             ui.set_min_width(width);
             ui.spacing_mut().item_spacing.y = 0.0;
             title(ui, style, title_text, subtitle);
+            if let Some(meaning) = meaning {
+                ui.add_space(space::XS);
+                wrapped(ui, width, meaning, style.text);
+            }
             ui.add_space(space::S);
             for line in lines {
                 row(ui, style, width, line, false);
