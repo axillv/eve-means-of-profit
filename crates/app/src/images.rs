@@ -273,6 +273,16 @@ fn resolve(ctx: &Context, picture: Picture) -> Picture {
     }
 }
 
+/// The picture drawn after a failure this run: a SKIN material icon that failed uses the grey
+/// SKIN icon, which is kept under its own name so a later run can fetch the material icon again.
+fn fallback_picture(state: &State, picture: Picture) -> Picture {
+    if matches!(picture, Picture::Skin(_)) && state.failed.contains(&picture) {
+        Picture::SkinGrey
+    } else {
+        picture
+    }
+}
+
 /// Sets where pictures are kept and how they are fetched, and makes the folder when it can.
 /// Called once by [`crate::App::new`].
 pub fn init(ctx: &Context, dir: impl Into<PathBuf>, fetch: Arc<dyn Fetch>) {
@@ -297,10 +307,16 @@ pub fn init(ctx: &Context, dir: impl Into<PathBuf>, fetch: Arc<dyn Fetch>) {
 pub fn is_loaded(ctx: &Context, picture: Picture) -> bool {
     let picture = resolve(ctx, picture);
     state(ctx).is_some_and(|state| {
-        state
-            .lock()
-            .is_ok_and(|state| state.textures.contains_key(&picture))
+        state.lock().is_ok_and(|state| {
+            let picture = fallback_picture(&state, picture);
+            state.textures.contains_key(&picture)
+        })
     })
+}
+
+/// Whether a picture fetch is still running in this `ctx`.
+pub fn is_fetching(ctx: &Context) -> bool {
+    state(ctx).is_some_and(|state| state.lock().is_ok_and(|state| !state.pending.is_empty()))
 }
 
 /// Draws `picture` at `size` by `size`: the loaded texture, else the kept file, else a blank square
@@ -312,10 +328,13 @@ pub fn show(ui: &mut Ui, picture: Picture, size: f32) -> Response {
 /// Draws `picture` at exactly `size` with `sense`, like `show`.
 pub fn show_at(ui: &mut Ui, picture: Picture, size: Vec2, sense: Sense) -> Response {
     let picture = resolve(ui.ctx(), picture);
-    let label = picture.alt_text();
     let Some(state) = state(ui.ctx()) else {
-        return placeholder(ui, size, sense, label);
+        return placeholder(ui, size, sense, picture.alt_text());
     };
+    let picture = state
+        .lock()
+        .map_or(picture, |state| fallback_picture(&state, picture));
+    let label = picture.alt_text();
     if let Some(texture) = state
         .lock()
         .ok()
@@ -353,6 +372,9 @@ pub fn ready(ctx: &Context, picture: Picture) -> bool {
     let Some(state) = state(ctx) else {
         return false;
     };
+    let picture = state
+        .lock()
+        .map_or(picture, |state| fallback_picture(&state, picture));
     if state
         .lock()
         .is_ok_and(|state| state.textures.contains_key(&picture))
@@ -447,8 +469,9 @@ fn fetch_picture(
     fetch.get(&url)
 }
 
-/// Fetches a SKIN material icon through the client resource index. A SKIN with no material line,
-/// or whose material icon cannot be fetched or read, gets the grey SKIN icon instead.
+/// Fetches a SKIN material icon or the grey SKIN icon through the client resource index. A
+/// material icon that has no line, or cannot be fetched or read, fails; the display then uses the
+/// grey SKIN icon, kept under its own name so a later run can fetch the material icon again.
 fn fetch_skin(
     picture: Picture,
     dir: &Path,
@@ -456,17 +479,16 @@ fn fetch_skin(
     cache: &Arc<Mutex<IndexCache>>,
 ) -> Result<Vec<u8>, String> {
     let index = load_index(cache, dir, fetch)?;
-    let is_material = matches!(picture, Picture::Skin(_));
-    let res_path = if let Picture::Skin(material) = picture {
-        format!("{SKIN_ICON_PREFIX}{material}.png")
-    } else {
-        SKIN_GREY_ICON.to_owned()
+    let res_path = match picture {
+        Picture::Skin(material) => format!("{SKIN_ICON_PREFIX}{material}.png"),
+        Picture::SkinGrey => SKIN_GREY_ICON.to_owned(),
+        Picture::Type(_)
+        | Picture::Blueprint(_)
+        | Picture::Relic(_)
+        | Picture::Character(_)
+        | Picture::Login { .. } => return Err("not a SKIN picture".to_owned()),
     };
-    match fetch_resource_icon(&index, &res_path, fetch) {
-        Ok(bytes) => Ok(bytes),
-        Err(_) if is_material => fetch_resource_icon(&index, SKIN_GREY_ICON, fetch),
-        Err(error) => Err(error),
-    }
+    fetch_resource_icon(&index, &res_path, fetch)
 }
 
 /// The SKIN icon index for this run, fetched from the client server when no saved index for the
@@ -1485,8 +1507,13 @@ mod tests {
 
         wait_for_loaded(&ctx, &[78_784]);
         assert_eq!(net.count(GREY_ICON_URL), 1);
-        let kept = cached(&cache_path(dir.path(), Picture::Skin(7777))).expect("the grey fallback");
-        assert_eq!(kept.pixels[0].to_array(), [128, 128, 128, 255]);
+        assert!(
+            !dir.path().join("skins-7777.png").exists(),
+            "the grey fallback is not kept as the material icon"
+        );
+        let grey = cached(&cache_path(dir.path(), Picture::SkinGrey)).expect("the grey icon");
+        assert_eq!(grey.pixels[0].to_array(), [128, 128, 128, 255]);
+        assert!(is_loaded(&ctx, Picture::Type(78_784)));
     }
 
     #[test]
