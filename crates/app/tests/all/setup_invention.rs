@@ -65,7 +65,7 @@ mod tests {
 
     /// A data folder with the fixture imported as the installed game data, and an empty store.
     struct Folders {
-        _dir: Option<TempDir>,
+        _dir: TempDir,
         data: PathBuf,
         cache: PathBuf,
     }
@@ -73,21 +73,8 @@ mod tests {
     impl Folders {
         fn new() -> Self {
             let dir = TempDir::new().unwrap();
-            let root = dir.path().to_path_buf();
-            Self::at(&root, Some(dir))
-        }
-
-        /// A folder with a path that does not change between runs, for a picture: the page shows
-        /// the data folder, and a temp name would make the picture differ every time.
-        fn fixed(name: &str) -> Self {
-            let root = std::env::temp_dir().join(format!("eve-means-of-profit-{name}-snapshots"));
-            drop(fs::remove_dir_all(&root));
-            Self::at(&root, None)
-        }
-
-        fn at(root: &Path, dir: Option<TempDir>) -> Self {
-            let data = root.join("data");
-            let cache = root.join("cache");
+            let data = dir.path().join("data");
+            let cache = dir.path().join("cache");
             fs::create_dir_all(&data).unwrap();
             import(&fixture(), &data.join("sde.sqlite")).unwrap();
             let folders = Self {
@@ -383,7 +370,7 @@ mod tests {
 
     #[test]
     fn the_invention_picture_is_taken_for_the_owner() {
-        let folders = Folders::fixed("invention");
+        let folders = Folders::new();
         let mut harness = start_at(&folders, vec2(1280.0, 720.0));
         crate::ui::hide_database_size(&harness);
         open_section(&mut harness, "Invention skills");
@@ -406,7 +393,7 @@ mod tests {
 
     #[test]
     fn the_markets_picture_is_taken_for_the_owner() {
-        let folders = Folders::fixed("markets");
+        let folders = Folders::new();
         let mut harness = start_at(&folders, vec2(1280.0, 720.0));
         crate::ui::hide_database_size(&harness);
         open_section(&mut harness, "Markets");

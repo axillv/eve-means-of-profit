@@ -29,7 +29,7 @@ fn the_ui_keeps_drawing_while_a_download_is_pending() {
 
 #[test]
 fn the_snapshots_for_the_owner_are_taken() {
-    let folders = Folders::fixed();
+    let folders = Folders::new();
     let (release, gate) = mpsc::channel();
     let fake = Fake::new(Latest::Body(latest_body(BUILD))).held(2, gate);
     let mut harness = start(fake, &folders);

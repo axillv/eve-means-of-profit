@@ -50,6 +50,7 @@ fn the_pictures_of_the_build_page_are_taken() {
     kit(&env);
     let mut harness = start_window(&env, &world, vec2(1280.0, 720.0));
     settle(&mut harness, "2 items short");
+    settle(&mut harness, "Updated 4 min ago");
     crate::ui::snapshot(&mut harness, "build-first-step");
 
     create_plan(&mut harness, 10);

@@ -490,6 +490,14 @@ fn the_download_waits_while_the_question_is_open() {
     );
     click(&mut harness, "Cancel");
     settle_steps(&mut harness, &clock, 5);
+    // The clock stands still from here: only the worker may need more time.
+    for _ in 0..500 {
+        if requests.calls().len() > asked {
+            break;
+        }
+        harness.run_steps(1);
+        thread::sleep(Duration::from_millis(5));
+    }
     assert!(requests.calls().len() > asked, "the run goes on");
     assert_eq!(stored_days(&folders, 10_000_043), 90);
 }
