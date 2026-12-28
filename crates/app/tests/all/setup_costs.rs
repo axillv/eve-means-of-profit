@@ -596,6 +596,26 @@ mod tests {
     }
 
     #[test]
+    fn the_seller_card_says_the_skills_and_standings_are_used_for_every_character() {
+        let folders = Folders::new();
+        let mut harness = start(&folders);
+        open_section(&mut harness, "Fees and skills");
+        let hover = "Skills and standings per character come in a later version.";
+        assert!(crate::ui::on_row(
+            &harness,
+            "Used for",
+            &["Every character"]
+        ));
+        assert_eq!(
+            crate::ui::hover(&mut harness, "Every character"),
+            vec![hover]
+        );
+        harness.remove_cursor();
+        harness.run();
+        assert_eq!(crate::ui::hover(&mut harness, "Used for"), vec![hover]);
+    }
+
+    #[test]
     fn the_fees_picture_is_taken_for_the_owner() {
         let folders = Folders::new();
         let mut harness = start_at(&folders, vec2(1280.0, 720.0));
