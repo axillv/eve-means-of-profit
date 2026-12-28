@@ -10,7 +10,7 @@ use mop_store::Store;
 use mop_store::net_worth::Account;
 
 use super::ValuedPoint;
-use super::load::load;
+use super::load::{HiddenPoint, load, load_hidden};
 
 /// What the net worth page reads at one moment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +19,8 @@ pub struct Read {
     pub points: Vec<ValuedPoint>,
     /// The point before the last, valued at the last point's prices.
     pub repriced: Option<ValuedPoint>,
+    /// The points the player took off the chart, of any date, newest first.
+    pub hidden: Vec<HiddenPoint>,
     /// Why the prices could not be read; the points are then valued without any.
     pub price_error: Option<String>,
     /// Every character with any record, ids first then names.
@@ -55,6 +57,7 @@ pub fn read(user_db: &Path, sde_path: &Path, from: i64, now: i64) -> Result<Read
         true,
         &BTreeSet::new(),
     )?;
+    let hidden = load_hidden(&mut store, sde.as_ref())?;
     let characters = store
         .net_worth_characters()
         .map_err(|error| format!("Could not read the net worth characters: {error}"))?;
@@ -75,6 +78,7 @@ pub fn read(user_db: &Path, sde_path: &Path, from: i64, now: i64) -> Result<Read
     Ok(Read {
         points: loaded.points,
         repriced: loaded.previous_at_latest_prices,
+        hidden,
         price_error: loaded.error,
         characters,
         accounts,

@@ -90,8 +90,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         logfile::write("panic", &info.to_string());
         previous_hook(info);
     }));
-    if let Err(error) = run(&data_dir, dirs.cache_dir()) {
-        let text = failure_text(&*error);
+    let mut kept_list = None;
+    if let Err(error) = run(&data_dir, dirs.cache_dir(), &mut kept_list) {
+        let text = failure_text(&*error, kept_list.as_deref());
         logfile::write("error", &text);
         show_failure(&text);
         return Err(error);
@@ -99,7 +100,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
+fn run(
+    data_dir: &Path,
+    cache_dir: &Path,
+    kept_list: &mut Option<String>,
+) -> Result<(), Box<dyn Error>> {
     let (before, update_lock) =
         before_window(data_dir, Version::parse(VERSION)?, Target::running());
     let (mut notices, first_start) = match before {
@@ -119,6 +124,7 @@ fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
         }
     };
     let eve = LiveEve::open(data_dir)?;
+    *kept_list = eve.kept_list();
     let closing = eve.closing_switch();
     if let Some(text) = eve.start_notice() {
         notices.push(Notice::error(text));
@@ -180,6 +186,8 @@ fn run(data_dir: &Path, cache_dir: &Path) -> Result<(), Box<dyn Error>> {
                     true
                 });
             }
+            // The app is open and shows the notice itself, so a later failure must not repeat it.
+            *kept_list = None;
             Ok(Box::new(app))
         }),
     )?;
@@ -211,12 +219,15 @@ fn start_line(version: &str, os: &str, arch: &str) -> String {
 
 /// The reason a start failed, as the player reads it in the message box: eframe's
 /// `app creation error:` prefix is dropped so the error from the app itself shows through.
-fn failure_text(error: &(dyn Error + 'static)) -> String {
+fn failure_text(error: &(dyn Error + 'static), kept_list: Option<&str>) -> String {
     let reason = match error.downcast_ref::<eframe::Error>() {
         Some(eframe::Error::AppCreation(inner)) => inner.to_string(),
         _ => error.to_string(),
     };
-    format!("The app could not start: {reason}")
+    match kept_list {
+        Some(note) => format!("The app could not start: {reason}\n\n{note}"),
+        None => format!("The app could not start: {reason}"),
+    }
 }
 
 /// Shows the reason a start failed, so the player sees it instead of nothing.
@@ -288,10 +299,27 @@ fn system_clock() -> i64 {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
+    use eve_means_of_profit::session::eve::kept_list_text;
+    use mop_esi::auth::Auth;
+    use mop_esi::characters::ListProblem;
+    use mop_esi::error::EsiError;
+    use mop_esi::http::{Http, HttpRequest, HttpResponse};
+    use mop_esi::secrets::{FileStore, Secrets};
+    use tempfile::TempDir;
+
     use super::{LOGIN_CLOSE_WAIT, failure_text, start_command, start_line, window_icon};
+
+    struct NoHttp;
+
+    impl Http for NoHttp {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            Err(EsiError::Network("offline".to_owned()))
+        }
+    }
 
     #[test]
     fn login_close_wait_is_longer_than_the_http_timeout() {
@@ -394,12 +422,68 @@ mod tests {
             "Made by a newer version. Update the app.",
         )));
         assert_eq!(
-            failure_text(&newer),
+            failure_text(&newer, None),
             "The app could not start: Made by a newer version. Update the app."
         );
         assert_eq!(
-            failure_text(&std::io::Error::other("disk full")),
+            failure_text(&std::io::Error::other("disk full"), None),
             "The app could not start: disk full"
         );
+    }
+
+    #[test]
+    fn kept_list_text_is_none_when_the_file_stays_in_place() {
+        let path = PathBuf::from("/data/esi/characters.json");
+        assert_eq!(kept_list_text(&ListProblem::Newer { path }), None);
+        assert_eq!(
+            kept_list_text(&ListProblem::Unreadable {
+                path: PathBuf::from("/data/esi/characters.json"),
+                reason: "permission denied".to_owned(),
+            }),
+            None
+        );
+        assert_eq!(
+            kept_list_text(&ListProblem::Stuck {
+                path: PathBuf::from("/data/esi/characters.json"),
+                reason: "read-only folder".to_owned(),
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn failure_text_names_the_kept_character_list() {
+        let dir = TempDir::new().expect("temp dir");
+        let damaged = dir.path().join("characters.json");
+        fs::write(&damaged, b"not json").expect("damaged list");
+        let secrets = Secrets {
+            store: Box::new(FileStore::new(dir.path())),
+            fallback: None,
+        };
+        let auth = Auth::open(dir.path(), Box::new(NoHttp), secrets, "client").expect("opens");
+        let kept = auth.list_problem().and_then(kept_list_text);
+        let kept_path = dir.path().join("characters.damaged.json");
+        assert_eq!(
+            kept,
+            Some(format!(
+                "The character list was damaged. It was kept as {}.",
+                kept_path.display()
+            ))
+        );
+        let db_path = dir.path().join("user.sqlite");
+        fs::create_dir(&db_path).expect("folder where the database goes");
+        let Err(db_error) = mop_store::Store::open(&db_path, 0) else {
+            panic!("opening a folder as the database should fail");
+        };
+        let db_text = db_error.to_string();
+        let failure = eframe::Error::AppCreation(Box::new(db_error));
+        assert_eq!(
+            failure_text(&failure, kept.as_deref()),
+            format!(
+                "The app could not start: {db_text}\n\nThe character list was damaged. It was kept as {}.",
+                kept_path.display()
+            )
+        );
+        assert_eq!(fs::read(&kept_path).expect("kept file"), b"not json");
     }
 }

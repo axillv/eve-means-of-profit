@@ -784,7 +784,8 @@ fn open_wallet(harness: &mut Harness<'_, App>, ready: &str) {
     loaded(harness);
     rail(harness, "Wallet");
     until(harness, "the wallet history", |h| shown(h, ready));
-    harness.run_steps(2);
+    // The names in the rows arrive after the sums.
+    crate::ui::wait_for_app(harness);
 }
 
 fn click_tab(harness: &mut Harness<'_, App>, tab: &str) {

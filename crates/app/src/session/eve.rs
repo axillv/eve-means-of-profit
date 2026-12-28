@@ -274,6 +274,11 @@ impl LiveEve {
     pub fn start_notice(&self) -> Option<String> {
         self.auth.list_problem().map(start_notice_text)
     }
+
+    /// The text naming a character list that was set aside, when it still matters after a failed start.
+    pub fn kept_list(&self) -> Option<String> {
+        self.auth.list_problem().and_then(kept_list_text)
+    }
 }
 
 /// What the player reads when a login works but could not be saved.
@@ -313,6 +318,20 @@ pub fn start_notice_text(problem: &ListProblem) -> String {
             "The list of your logged-in characters is damaged and could not be set aside ({reason}), so the app started without it. Check that the app may change files in this folder, then restart the app. Nothing was changed: {}",
             path.display()
         ),
+    }
+}
+
+/// The text naming the damaged character list that was kept aside, or `None` for problems whose
+/// file stays in place, so the next start tells it again.
+pub fn kept_list_text(problem: &ListProblem) -> Option<String> {
+    match problem {
+        ListProblem::SetAside { to } => Some(format!(
+            "The character list was damaged. It was kept as {}.",
+            to.display()
+        )),
+        ListProblem::Newer { .. } | ListProblem::Unreadable { .. } | ListProblem::Stuck { .. } => {
+            None
+        }
     }
 }
 

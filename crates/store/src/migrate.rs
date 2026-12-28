@@ -644,6 +644,15 @@ ALTER TABLE net_worth_records ADD COLUMN contract_collateral INTEGER;
 ALTER TABLE net_worth_records ADD COLUMN contract_set INTEGER REFERENCES item_sets (id);
 ";
 
+/// The hidden points step of the user database layout: the moments of the net worth history the
+/// player took off the chart. The records of those moments stay as they are.
+const HIDDEN_POINTS_LAYOUT: &str = "
+CREATE TABLE net_worth_hidden_points (
+    at INTEGER PRIMARY KEY,
+    hidden_at INTEGER NOT NULL
+);
+";
+
 /// One layout step: the SQL that builds it and, optionally, the data it copies after that SQL.
 struct Step {
     sql: &'static str,
@@ -673,6 +682,10 @@ const STEPS: &[Step] = &[
         sql: CONTRACTS_LAYOUT,
         after: None,
     },
+    Step {
+        sql: HIDDEN_POINTS_LAYOUT,
+        after: None,
+    },
 ];
 
 /// The high bytes of `PRAGMA application_id` for a file this app made ("MOP" and a zero byte); the
@@ -685,6 +698,10 @@ pub struct Store {
     pub(crate) conn: Connection,
     /// Changes [`Store::revision`] leaves out: old history leaving, which no page shows.
     pub(crate) quiet_changes: u64,
+    /// Saves another connection made, which [`Store::revision`] reports without a local write.
+    pub(crate) outside_saves: u64,
+    /// The data version to keep giving while another connection is saving, if held.
+    pub(crate) held_data_version: Option<u64>,
 }
 
 /// The store, and what happened to the file that was there before.
@@ -709,15 +726,31 @@ impl Store {
     /// Rises with every insert, update or delete this connection makes, and not with reads or while
     /// sales history past its period leaves.
     pub fn revision(&self) -> u64 {
-        // The quiet changes are part of the total, so this cannot saturate.
-        self.conn.total_changes().saturating_sub(self.quiet_changes)
+        // The quiet changes and the outside saves are part of and far below u64::MAX, so neither
+        // sum can saturate.
+        self.conn
+            .total_changes()
+            .saturating_sub(self.quiet_changes)
+            .saturating_add(self.outside_saves)
     }
 
-    /// SQLite's data version: changes when another connection commits a write.
+    /// SQLite's data version: changes when another connection commits a write. While held, it is
+    /// the value from when the hold began.
     pub fn data_version(&self) -> u64 {
-        self.conn
-            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
-            .map_or(0, |value| u64::try_from(value).unwrap_or(0))
+        if let Some(held) = self.held_data_version {
+            return held;
+        }
+        sqlite_data_version(&self.conn)
+    }
+
+    /// Holds [`Store::data_version`] at its value from now until `hold` is false, or lets it follow
+    /// SQLite's again.
+    pub fn hold_data_version(&mut self, hold: bool) {
+        match (hold, self.held_data_version) {
+            (true, None) => self.held_data_version = Some(sqlite_data_version(&self.conn)),
+            (false, _) => self.held_data_version = None,
+            (true, Some(_)) => {}
+        }
     }
 
     /// A transaction for reading: it sees one consistent state and never takes the write lock.
@@ -851,6 +884,12 @@ fn exists_with_content(path: &Path) -> Result<bool> {
     }
 }
 
+/// SQLite's data version for one connection, the value [`Store::data_version`] reports.
+fn sqlite_data_version(conn: &Connection) -> u64 {
+    conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+        .map_or(0, |value| u64::try_from(value).unwrap_or(0))
+}
+
 fn open_connection(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
     // Ask for the write lock when a transaction starts, so a save that begins after another
@@ -877,6 +916,8 @@ fn open_with(path: &Path, now: i64, steps: &[Step]) -> Result<OpenedStore> {
     let mut store = Store {
         conn: open_connection(path)?,
         quiet_changes: 0,
+        outside_saves: 0,
+        held_data_version: None,
     };
     let step = match step_of(&store.conn)? {
         Some(step) => step,
@@ -937,6 +978,8 @@ fn upgrade(path: &Path, now: i64, steps: &[Step], read_step: u32) -> Result<Open
             store: Store {
                 conn,
                 quiet_changes: 0,
+                outside_saves: 0,
+                held_data_version: None,
             },
             started_fresh: None,
         });
@@ -955,6 +998,8 @@ fn upgrade(path: &Path, now: i64, steps: &[Step], read_step: u32) -> Result<Open
         store: Store {
             conn,
             quiet_changes: 0,
+            outside_saves: 0,
+            held_data_version: None,
         },
         started_fresh: None,
     })
@@ -1069,6 +1114,8 @@ fn create_layout(path: &Path, now: i64, steps: &[Step]) -> Result<Store> {
     Ok(Store {
         conn,
         quiet_changes: 0,
+        outside_saves: 0,
+        held_data_version: None,
     })
 }
 

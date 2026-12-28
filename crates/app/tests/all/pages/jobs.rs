@@ -373,6 +373,11 @@ fn jobs_start(env: &Env, size: egui::Vec2) -> Harness<'static, App> {
     harness.state_mut().shared_mut().market = Arc::new(Prices::new(Box::new(EmptyForge)));
     harness.state_mut().show_page(Page::Jobs);
     until(&mut harness, "the jobs", |h| shown(h, "Active 11"));
+    // The button says "Updating…" while the app reads the characters again.
+    crate::ui::wait_for_app(&mut harness);
+    until(&mut harness, "the end of the update", |h| {
+        shown(h, "Update")
+    });
     harness
 }
 

@@ -1,14 +1,17 @@
 use super::*;
 
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bzip2::Compression as BzCompression;
+use bzip2::write::BzEncoder;
 use egui::vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use eve_means_of_profit::markets::hub_update;
+use eve_means_of_profit::markets::{history_import, hub_update};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use mop_core::freight::RateCard;
@@ -544,6 +547,15 @@ fn seeded_env() -> Env {
 
 /// A 1280x720 App harness with Main logged in, the clock fixed at NOW and no network.
 fn markets_harness(env: &Env) -> Harness<'static, App> {
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let at = Arc::clone(&clock);
+    markets_harness_with_clock(env, Box::new(move || at.load(Ordering::SeqCst)))
+}
+
+fn markets_harness_with_clock(
+    env: &Env,
+    clock: Box<dyn Fn() -> i64 + Send>,
+) -> Harness<'static, App> {
     // The game data was checked just now, so no check runs against the test's missing network.
     Store::open(&env.data.join("user.sqlite"), NOW)
         .expect("the store opens")
@@ -554,7 +566,7 @@ fn markets_harness(env: &Env) -> Harness<'static, App> {
         data_dir: env.data.clone(),
         cache_dir: env.cache.clone(),
         fetch: Box::new(NoNetwork),
-        clock: Box::new(|| NOW),
+        clock,
         eve: Box::new(FakeEve::new(vec![character(MAIN, "Main")], None)),
         market: Box::new(crate::offline::Offline),
     };
@@ -743,6 +755,143 @@ fn bottom_line_pictures_show_a_notice_an_error_and_all_messages() {
     harness.set_size(vec2(1024.0, 640.0));
     harness.run_steps(3);
     crate::ui::snapshot(&mut harness, "bottom-line-smallest");
+}
+
+/// Answers the first 11 days with an empty published file, then waits on the gate for the 12th.
+#[derive(Clone)]
+struct BlockingHistory {
+    calls: Arc<Mutex<Vec<String>>>,
+    body: Arc<Vec<u8>>,
+    gate: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl BlockingHistory {
+    fn new(gate: mpsc::Receiver<()>) -> Self {
+        let mut encoder = BzEncoder::new(Vec::new(), BzCompression::default());
+        encoder
+            .write_all(
+                b"average,date,highest,lowest,order_count,volume,http_last_modified,region_id,type_id\r\n",
+            )
+            .expect("the empty day compresses");
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            body: Arc::new(encoder.finish().expect("the empty day compresses")),
+            gate: Arc::new(Mutex::new(gate)),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+impl BytesHttp for BlockingHistory {
+    fn get_bytes(
+        &self,
+        url: &str,
+        _if_none_match: Option<&str>,
+    ) -> Result<BytesResponse, MarketError> {
+        let date = url
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_prefix("market-history-"))
+            .and_then(|name| name.strip_suffix(".csv.bz2"))
+            .unwrap_or_default()
+            .to_owned();
+        let count = {
+            let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+            calls.push(date);
+            calls.len()
+        };
+        if count >= 12 {
+            let released = self
+                .gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv()
+                .is_ok();
+            if !released {
+                return Err(MarketError::Network("the gate is closed".to_owned()));
+            }
+            return Ok(BytesResponse {
+                status: 500,
+                etag: None,
+                last_modified: None,
+                retry_after: None,
+                body: Vec::new(),
+            });
+        }
+        Ok(BytesResponse {
+            status: 200,
+            etag: None,
+            last_modified: None,
+            retry_after: None,
+            body: (*self.body).clone(),
+        })
+    }
+}
+
+#[test]
+fn bottom_line_history_picture_shows_the_days_saved() {
+    let env = seeded_env();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let at = Arc::clone(&clock);
+    let mut harness = markets_harness_with_clock(&env, Box::new(move || at.load(Ordering::SeqCst)));
+    loaded(&mut harness);
+    rail(&mut harness, "Markets");
+    let esi = EsiFake::new();
+    hub_update::set_clients(
+        &harness.ctx,
+        Arc::new(Feed::new(&summary_text())),
+        Arc::new(esi),
+    );
+    harness.run_steps(2);
+    click_update(&mut harness);
+    wait_update(&mut harness);
+    until(&mut harness, "the restock rows", |h| shown(h, "Tritanium"));
+    harness.run_steps(2);
+
+    let (release, wait) = mpsc::channel();
+    let fake = BlockingHistory::new(wait);
+    harness
+        .state_mut()
+        .import_sales_history_at_start(Arc::new(fake.clone()));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut reached = false;
+    while Instant::now() < deadline {
+        clock.fetch_add(2, Ordering::SeqCst);
+        harness.run_steps(1);
+        if history_import::progress(&harness.ctx) == Some((12, 30)) && fake.calls() >= 12 {
+            reached = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(reached, "the run reached 12 of 30 days");
+    clock.store(NOW, Ordering::SeqCst);
+    harness.state_mut().shared_mut().notices.clear();
+    harness.run_steps(1);
+    assert!(shown(&harness, "Market history: 12 of 30 days"));
+    assert!(
+        harness.state_mut().shared_mut().notices.is_empty(),
+        "no message covers the progress"
+    );
+    crate::ui::snapshot(&mut harness, "bottom-line-history");
+
+    release.send(()).expect("the day is released");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        clock.fetch_add(2, Ordering::SeqCst);
+        harness.run_steps(1);
+        if !history_import::running(&harness.ctx) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!history_import::running(&harness.ctx));
 }
 
 #[test]
