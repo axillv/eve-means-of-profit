@@ -20,7 +20,7 @@ pub mod state;
 pub(crate) mod stock;
 pub(crate) mod tree;
 
-pub(crate) use inputs::{PRICE_RULES, price_text, price_word};
+pub(crate) use inputs::{PRICE_RULES, rule_name};
 pub use page::{BuildPage, show};
 
 /// The setting that names the character the saved invention skills were read from. It is empty once a

@@ -554,7 +554,7 @@ fn make_receipt(row: &PartRow, shown: &Shown, look: Look) -> Receipt {
     if let Some(buy) = ways.buy {
         push_line(
             &mut lines,
-            super::price_word(shown.price_rule),
+            super::rule_name(shown.price_rule),
             fmt::isk(buy, sep),
         );
     }
@@ -631,7 +631,7 @@ fn price_source(shown: &Shown, look: Look) -> String {
     match newest {
         Some(at) => format!(
             "{}, {}",
-            super::price_word(shown.price_rule),
+            super::rule_name(shown.price_rule),
             crate::stockpiles::ago(look.now, at)
         ),
         None => "Prices not loaded".to_owned(),

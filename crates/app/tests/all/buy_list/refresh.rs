@@ -69,7 +69,7 @@ fn nothing_is_asked_after_the_start_download_until_the_player_asks() {
     assert_eq!(world.requests(), 1);
     world.at(NOW + 900);
     click(&mut harness, "Update");
-    harness.run();
+    crate::ui::wait_for_app(&mut harness);
     assert_eq!(world.requests(), 2);
 }
 

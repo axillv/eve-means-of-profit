@@ -6,7 +6,11 @@
 //! notices stay on the line and open every message on the card when asked. A notice marked
 //! [`Notice::in_view`] is never covered by an error before it is read: it joins the error on the
 //! card, and comes before read errors on the line. Equal neighbours fold into one message with a
-//! `×<n>` tag.
+//! `×<n>` tag when the later one arrives; two that were already shown apart stay apart.
+//!
+//! While a dialog is open, the card and the line's own message buttons stand above it, so a message
+//! can still be read, hidden and dismissed. In a narrow window the line keeps one readable text:
+//! the running work, or else the message without its buttons, which the card holds.
 
 pub mod logfile;
 
@@ -15,8 +19,9 @@ mod card;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use egui::{
-    Align, Color32, CornerRadius, FontId, Id, Label, Layout, Panel, Rect, Response, RichText,
-    Sense, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, WidgetType, pos2, vec2,
+    Align, Area, Color32, Context, CornerRadius, FontId, Id, Label, Layout, Order, Panel, Rect,
+    Response, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, WidgetType, pos2,
+    vec2,
 };
 use mop_esi::character_data::CharacterData;
 use mop_esi::characters::Login;
@@ -45,6 +50,10 @@ pub(crate) const STRIP: f32 = 3.0;
 /// The width kept for the level word on the line, so every message starts at the same place.
 const LEVEL_WIDTH: f32 = 52.0;
 const CUT_SLOP: f32 = 0.5;
+/// The least width at which a cut text on the line still says something, about 18 letters.
+const MIN_READABLE: f32 = 120.0;
+/// Whether Hide was held down in the last frame.
+const HIDE_HELD_ID: &str = "status hide held";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -79,8 +88,27 @@ pub struct Notice {
     /// Tells this message from every other one, so a click stays with the message it began on.
     id: u64,
     times: u32,
-    read: bool,
-    fresh: bool,
+    reading: Reading,
+    stage: Stage,
+}
+
+/// Whether the player has put a message away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    Unread,
+    /// Unread, and on screen when the mouse button went down on Hide.
+    HidePressed,
+    Read,
+}
+
+/// How far a message has come on its way to the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Pushed since the last frame.
+    Arrived,
+    /// Known to the line, but not yet painted as news on the card.
+    Waiting,
+    Painted,
 }
 
 impl PartialEq for Notice {
@@ -102,8 +130,8 @@ impl Notice {
             in_view: false,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             times: 1,
-            read: false,
-            fresh: true,
+            reading: Reading::Unread,
+            stage: Stage::Arrived,
         }
     }
 
@@ -117,8 +145,8 @@ impl Notice {
             in_view: false,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             times: 1,
-            read: false,
-            fresh: true,
+            reading: Reading::Unread,
+            stage: Stage::Arrived,
         }
     }
 
@@ -135,7 +163,16 @@ impl Notice {
 
     /// Whether an error may not cover this notice now.
     pub(crate) fn must_show(&self) -> bool {
-        self.in_view && !self.read
+        self.in_view && !self.is_read()
+    }
+
+    fn is_read(&self) -> bool {
+        self.reading == Reading::Read
+    }
+
+    /// Whether this is an error the card has not painted yet.
+    fn is_new_error(&self) -> bool {
+        self.level == Level::Error && self.stage != Stage::Painted
     }
 
     /// How many times in a row this message came.
@@ -167,6 +204,21 @@ pub(crate) enum Click {
     Dismiss { index: usize },
 }
 
+/// The text for a sales history run at its `day` of `total`, with `day` counting from one.
+fn history_text(day: usize, total: usize) -> String {
+    let unit = if total == 1 { "day" } else { "days" };
+    format!("Market history: {day} of {total} {unit}")
+}
+
+/// The activity text to show: the caller's own first, else the sales history run's.
+fn line_activity(activity: Option<&str>, ctx: &Context) -> Option<String> {
+    match activity {
+        Some(text) => Some(text.to_owned()),
+        None => crate::markets::history_import::progress(ctx)
+            .map(|(day, total)| history_text(day, total)),
+    }
+}
+
 /// Draws the status line. Returns the action whose button was pressed, if any.
 pub fn show(
     ui: &mut Ui,
@@ -178,6 +230,7 @@ pub fn show(
 ) -> Option<Action> {
     fold_neighbours(notices);
     let ctx = ui.ctx().clone();
+    let activity = line_activity(activity, &ctx);
     let open_id = Id::new("status card open");
     let mut open = ui
         .data(|data| data.get_temp::<bool>(open_id))
@@ -188,7 +241,7 @@ pub fn show(
     }
     let unread_error = notices
         .iter()
-        .rposition(|notice| notice.level == Level::Error && !notice.read);
+        .rposition(|notice| notice.level == Level::Error && !notice.is_read());
     let on_error_card = error_card(notices, unread_error);
     let card_view = if open {
         CardView::Open
@@ -199,9 +252,9 @@ pub fn show(
     };
     let front = front_index(notices);
     let order = display_order(notices);
-    let has_fresh_error = notices
-        .iter()
-        .any(|notice| notice.level == Level::Error && notice.fresh);
+    let has_fresh_error = notices.iter().any(Notice::is_new_error);
+    // A dialog blocks every layer under it, the line's too.
+    let above_dialog = ctx.memory(|memory| memory.top_modal_layer().is_some());
     let mut click = None;
     let bar = Panel::bottom("status")
         .exact_size(style.sizes.status_height)
@@ -216,13 +269,15 @@ pub fn show(
                 front,
                 card_view,
                 LineContent {
-                    activity,
+                    activity: activity.as_deref(),
                     idle,
                     characters,
+                    above_dialog,
                 },
                 &mut click,
-            );
+            )
         });
+    remember_hide_press(&ctx, notices, bar.inner, click);
     ui.painter().hline(
         bar.response.rect.x_range(),
         bar.response.rect.top(),
@@ -247,19 +302,56 @@ pub fn show(
             CardView::None => Vec::new(),
         };
         if !indices.is_empty() {
-            let (layer, sizing) =
-                card::show(&ctx, style, notices, &indices, has_fresh_error, &mut click);
+            let (layer, sizing) = card::show(
+                &ctx,
+                style,
+                notices,
+                &indices,
+                card::Showing {
+                    new_error: has_fresh_error,
+                    above_dialog,
+                },
+                &mut click,
+            );
             if has_fresh_error {
                 ctx.move_to_top(layer);
                 if !sizing {
                     for notice in notices.iter_mut() {
-                        notice.fresh = false;
+                        notice.stage = Stage::Painted;
                     }
                 }
             }
         }
     }
+    for notice in notices.iter_mut() {
+        if notice.stage == Stage::Arrived {
+            notice.stage = Stage::Waiting;
+        }
+    }
     apply_click(ui, notices, open_id, click)
+}
+
+/// Marks what is on screen when the mouse button goes down on Hide: only that is hidden when the
+/// button comes up. An error of this very frame has not been painted yet, so it is left out.
+fn remember_hide_press(
+    ctx: &Context,
+    notices: &mut [Notice],
+    hide_down: bool,
+    click: Option<Click>,
+) {
+    let id = Id::new(HIDE_HELD_ID);
+    let clicked = click == Some(Click::Hide);
+    let held = ctx.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
+    if (hide_down || clicked) && !held {
+        for notice in notices.iter_mut().filter(|notice| !notice.is_read()) {
+            notice.reading = if notice.is_new_error() {
+                Reading::Unread
+            } else {
+                Reading::HidePressed
+            };
+        }
+    }
+    ctx.data_mut(|data| data.insert_temp(id, hide_down && !clicked));
 }
 
 fn apply_click(
@@ -272,7 +364,9 @@ fn apply_click(
         Some(Click::Refresh) => Some(Action::RefreshAll),
         Some(Click::Hide) => {
             for notice in notices.iter_mut() {
-                notice.read = true;
+                if notice.reading == Reading::HidePressed {
+                    notice.reading = Reading::Read;
+                }
             }
             ui.data_mut(|data| data.insert_temp(open_id, false));
             None
@@ -302,11 +396,12 @@ fn apply_click(
     action
 }
 
+/// Folds a message that has just arrived into an equal one before it.
 fn fold_neighbours(notices: &mut Vec<Notice>) {
     let mut index = 0;
     while index + 1 < notices.len() {
         let times = match (notices.get(index), notices.get(index + 1)) {
-            (Some(first), Some(second)) if first == second => {
+            (Some(first), Some(second)) if first == second && second.stage == Stage::Arrived => {
                 Some(first.times.checked_add(second.times).unwrap_or(first.times))
             }
             _ => None,
@@ -314,8 +409,10 @@ fn fold_neighbours(notices: &mut Vec<Notice>) {
         if let Some(times) = times {
             if let Some(first) = notices.get_mut(index) {
                 first.times = times;
-                first.read = false;
-                first.fresh = true;
+                first.reading = Reading::Unread;
+                if first.stage == Stage::Painted {
+                    first.stage = Stage::Waiting;
+                }
             }
             notices.remove(index + 1);
         } else {
@@ -344,7 +441,7 @@ fn front_index(notices: &[Notice]) -> Option<usize> {
     // Only a read error gives way: a notice in view must not cover newer messages itself.
     let read_error = error
         .and_then(|index| notices.get(index))
-        .is_some_and(|notice| notice.read);
+        .is_some_and(Notice::is_read);
     let in_view = notices.iter().rposition(Notice::must_show);
     in_view
         .filter(|_| read_error)
@@ -443,6 +540,34 @@ fn button_at(ui: &mut Ui, style: &Style, rect: Rect, label: &str, of: ButtonOf) 
             .layout(Layout::left_to_right(Align::Center)),
     );
     bar_button(&mut child, style, label)
+}
+
+/// One of the line's own message buttons. Above an open dialog it gets a layer of its own at the
+/// same place, because the dialog covers the line.
+fn line_button(
+    ui: &mut Ui,
+    style: &Style,
+    rect: Rect,
+    label: &str,
+    of: ButtonOf,
+    above_dialog: bool,
+) -> Response {
+    if !above_dialog {
+        return button_at(ui, style, rect, label, of);
+    }
+    Area::new(Id::new(("status line button", of)))
+        .order(Order::Tooltip)
+        .fade_in(false)
+        .constrain(false)
+        .fixed_pos(rect.min)
+        .show(ui.ctx(), |ui| {
+            // The area takes the button's size, which keeps clicks off the dialog under it.
+            ui.allocate_rect(rect, Sense::hover());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(6), style.panel);
+            button_at(ui, style, rect, label, of)
+        })
+        .inner
 }
 
 /// The bar's frame: the panel colour, 12 px at the sides, nothing above or below.
@@ -571,12 +696,15 @@ fn place_right(
     (placed, row.right() - total)
 }
 
+/// Draws the buttons at the right. Returns whether the mouse button is down on Hide.
 fn draw_right_buttons(
     ui: &mut Ui,
     style: &Style,
     placed: &[PlacedRight],
+    above_dialog: bool,
     click: &mut Option<Click>,
-) {
+) -> bool {
+    let mut hide_down = false;
     for item in placed {
         let (of, value) = match item.button {
             LineButton::Refresh => (ButtonOf::Refresh, Click::Refresh),
@@ -585,10 +713,17 @@ fn draw_right_buttons(
                 (ButtonOf::Open, Click::Open)
             }
         };
-        if button_at(ui, style, item.rect, &item.label, of).clicked() {
+        // Refresh all is no message button: an open dialog keeps blocking it.
+        let above = above_dialog && item.button != LineButton::Refresh;
+        let response = line_button(ui, style, item.rect, &item.label, of, above);
+        if item.button == LineButton::Hide {
+            hide_down = response.is_pointer_button_down_on();
+        }
+        if response.clicked() {
             set_click(click, value);
         }
     }
+    hide_down
 }
 
 struct MessagePlan {
@@ -596,9 +731,40 @@ struct MessagePlan {
     level: Rect,
     text: Rect,
     cut: bool,
+    /// Whether a text is cut so short that it says nothing.
+    unreadable: bool,
     tag: Option<(String, Rect)>,
     action: Option<(Action, Rect)>,
-    dismiss: Rect,
+    dismiss: Option<Rect>,
+}
+
+/// Whether `shown` of a text `natural` wide is too little to read.
+fn is_unreadable(natural: f32, shown: f32) -> bool {
+    shown + CUT_SLOP < natural.min(MIN_READABLE)
+}
+
+/// The message alone, for a line with no room for its count and buttons: the card has them.
+fn plan_text_only(
+    ui: &Ui,
+    style: &Style,
+    row: Rect,
+    left_right: f32,
+    notice: &Notice,
+) -> MessagePlan {
+    let level = Rect::from_min_size(row.left_top(), vec2(LEVEL_WIDTH, row.height()));
+    let left = level.right() + space::M;
+    let room = (left_right - left).max(0.0);
+    let natural = text_width(ui, &notice.text, text::LABEL.font(), style.text);
+    MessagePlan {
+        activity: None,
+        level,
+        text: Rect::from_min_size(pos2(left, row.top()), vec2(room, row.height())),
+        cut: natural > room + CUT_SLOP,
+        unreadable: is_unreadable(natural, room),
+        tag: None,
+        action: None,
+        dismiss: None,
+    }
 }
 
 fn plan_message(
@@ -635,11 +801,14 @@ fn plan_message(
     let trailing_left = left_right - trail;
     let text_right = trailing_left - BTN_GAP;
     let natural = text_width(ui, &notice.text, text::LABEL.font(), style.text);
+    let mut activity_unreadable = false;
     let (activity_width, text_room) = match activity {
         Some(value) => {
             let activity_natural = text_width(ui, value, text::LABEL.font(), style.mute);
             let pool = (text_right - row.left() - SECTION_GAP - LEVEL_WIDTH - space::M).max(0.0);
-            split_widths(activity_natural, natural, pool)
+            let (activity_shown, text_shown) = split_widths(activity_natural, natural, pool);
+            activity_unreadable = is_unreadable(activity_natural, activity_shown);
+            (activity_shown, text_shown)
         }
         None => {
             let room = (text_right - row.left() - LEVEL_WIDTH - space::M).max(0.0);
@@ -688,9 +857,10 @@ fn plan_message(
         level: level_rect,
         text: text_rect,
         cut,
+        unreadable: activity_unreadable || is_unreadable(natural, text_room),
         tag,
         action,
-        dismiss,
+        dismiss: Some(dismiss),
     }
 }
 
@@ -699,11 +869,11 @@ fn draw_message_plan(
     style: &Style,
     notice: &Notice,
     front_index: usize,
-    activity: Option<&str>,
+    content: LineContent<'_>,
     plan: &MessagePlan,
     click: &mut Option<Click>,
 ) {
-    if let (Some(value), Some(rect)) = (activity, plan.activity) {
+    if let (Some(value), Some(rect)) = (content.activity, plan.activity) {
         truncated_label(ui, rect, value, style.mute);
     }
     plain_label(
@@ -729,14 +899,16 @@ fn draw_message_plan(
             );
         }
     }
-    if button_at(
-        ui,
-        style,
-        plan.dismiss,
-        "Dismiss",
-        ButtonOf::Dismiss(notice.id),
-    )
-    .clicked()
+    if let Some(rect) = plan.dismiss
+        && line_button(
+            ui,
+            style,
+            rect,
+            "Dismiss",
+            ButtonOf::Dismiss(notice.id),
+            content.above_dialog,
+        )
+        .clicked()
     {
         set_click(click, Click::Dismiss { index: front_index });
     }
@@ -776,8 +948,11 @@ struct LineContent<'a> {
     activity: Option<&'a str>,
     idle: &'a str,
     characters: &'a str,
+    /// Whether a dialog is open, which the message buttons must stand above.
+    above_dialog: bool,
 }
 
+/// Draws the line. Returns whether the mouse button is down on Hide.
 fn draw_line(
     ui: &mut Ui,
     style: &Style,
@@ -786,39 +961,46 @@ fn draw_line(
     card_view: CardView,
     content: LineContent<'_>,
     click: &mut Option<Click>,
-) {
+) -> bool {
     let row = ui.max_rect();
     let count = notices.len();
-    let show_message = !card_view.is_shown();
-    let notice = front.and_then(|index| notices.get(index));
-    let buttons = line_buttons(card_view, count, false);
-    let (placed, right_left) = place_right(ui, style, row, &buttons);
-    let mut left_right = right_left - SECTION_GAP;
-    let mut plan = if show_message {
-        notice.map(|notice| plan_message(ui, style, row, left_right, notice, content.activity))
-    } else {
-        None
+    let message = front
+        .and_then(|index| Some((index, notices.get(index)?)))
+        .filter(|_| !card_view.is_shown());
+    let place = |one_message: bool| {
+        let buttons = line_buttons(card_view, count, one_message);
+        let (placed, left) = place_right(ui, style, row, &buttons);
+        (placed, left - SECTION_GAP)
     };
-    if show_message && count == 1 && plan.as_ref().is_some_and(|plan| plan.cut) {
-        let buttons = line_buttons(card_view, count, true);
-        let (again, next_right_left) = place_right(ui, style, row, &buttons);
-        left_right = next_right_left - SECTION_GAP;
-        plan =
-            notice.map(|notice| plan_message(ui, style, row, left_right, notice, content.activity));
-        draw_right_buttons(ui, style, &again, click);
-    } else {
-        draw_right_buttons(ui, style, &placed, click);
-    }
-    let left_rect = Rect::from_min_max(pos2(row.left(), row.top()), pos2(left_right, row.bottom()));
-    if let (Some(notice), Some(plan), Some(index)) = (notice, plan.as_ref(), front)
-        && show_message
+    let (mut placed, mut left_right) = place(false);
+    let mut plan = message
+        .map(|(_, notice)| plan_message(ui, style, row, left_right, notice, content.activity));
+    if count == 1
+        && plan
+            .as_ref()
+            .is_some_and(|plan| plan.cut || plan.unreadable)
     {
-        draw_message_plan(ui, style, notice, index, content.activity, plan, click);
+        (placed, left_right) = place(true);
+        plan = message
+            .map(|(_, notice)| plan_message(ui, style, row, left_right, notice, content.activity));
+    }
+    // Two texts cut to nothing help nobody: the work that runs stays, and the message opens on
+    // the card. Without running work the message stays and its buttons go.
+    if plan.as_ref().is_some_and(|plan| plan.unreadable) {
+        plan = message
+            .filter(|_| content.activity.is_none())
+            .map(|(_, notice)| plan_text_only(ui, style, row, left_right, notice));
+    }
+    let hide_down = draw_right_buttons(ui, style, &placed, content.above_dialog, click);
+    let left_rect = Rect::from_min_max(pos2(row.left(), row.top()), pos2(left_right, row.bottom()));
+    if let (Some((index, notice)), Some(plan)) = (message, plan.as_ref()) {
+        draw_message_plan(ui, style, notice, index, content, plan, click);
     } else if let Some(value) = content.activity {
         truncated_label(ui, left_rect, value, style.mute);
     } else {
         draw_idle(ui, style, left_rect, content.idle, content.characters);
     }
+    hide_down
 }
 
 /// The login characters' line: `<name>: login expired` for an expired login, otherwise
@@ -866,7 +1048,9 @@ mod tests {
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
-    use super::{Action, IDLE_TEXT, Notice, bar_frame, button_text, card, characters_text, show};
+    use super::{
+        Action, IDLE_TEXT, Notice, Stage, bar_frame, button_text, card, characters_text, show,
+    };
     use crate::session::eve::NoEve;
     use crate::session::{Saved, Session};
     use crate::theme::Style;
@@ -874,6 +1058,8 @@ mod tests {
     const NOW: i64 = 1_000_000;
     const WIDTH: f32 = 1024.0;
     const HEIGHT: f32 = 640.0;
+    /// One frame at 60 a second, so a scroll takes several frames as it does on screen.
+    const FRAME: f32 = 1.0 / 60.0;
 
     fn character(id: u64, name: &str, login: Login) -> Character {
         Character {
@@ -963,6 +1149,8 @@ mod tests {
         activity: Option<String>,
         idle: String,
         characters: String,
+        /// Whether a dialog is open over the page.
+        dialog: bool,
     }
 
     fn bar_with(
@@ -979,10 +1167,12 @@ mod tests {
             activity: activity.map(str::to_owned),
             idle: idle.to_owned(),
             characters: characters.to_owned(),
+            dialog: false,
         };
         Harness::builder()
             .with_size(vec2(WIDTH, HEIGHT))
             .with_max_steps(16)
+            .with_step_dt(FRAME)
             .build_ui_state(
                 move |ui, bar: &mut Bar| {
                     style.apply(ui.ctx());
@@ -999,6 +1189,12 @@ mod tests {
                         show(ui, &style, notices, activity.as_deref(), idle, characters)
                     {
                         *action = Some(next);
+                    }
+                    if bar.dialog {
+                        egui::Modal::new(Id::new("test dialog")).show(ui.ctx(), |ui| {
+                            ui.set_min_size(vec2(600.0, 400.0));
+                            ui.label("A dialog");
+                        });
                     }
                 },
                 state,
@@ -1035,6 +1231,18 @@ mod tests {
         harness
             .ctx
             .memory(|memory| memory.area_rect(Id::new(card::CARD_ID)))
+    }
+
+    /// The card's place when it was drawn in the last frame.
+    fn card_rect_shown(harness: &Harness<'_, Bar>) -> Option<Rect> {
+        let drawn = harness.ctx.memory(|memory| {
+            memory
+                .areas()
+                .visible_layer_ids()
+                .iter()
+                .any(|layer| layer.id == Id::new(card::CARD_ID))
+        });
+        drawn.then(|| card_rect(harness)).flatten()
     }
 
     fn overlaps(a: Rect, b: Rect) -> bool {
@@ -1085,6 +1293,33 @@ mod tests {
         assert!(rect.bottom() <= bottom, "{rect:?} below {bottom}");
         click(&mut harness, "Refresh all");
         assert_eq!(harness.state().action, Some(Action::RefreshAll));
+    }
+
+    #[test]
+    fn the_sales_history_progress_shows_on_the_line_with_its_day_count() {
+        use crate::markets::history_import::set_progress_for_test;
+
+        let mut harness = bar(Vec::new());
+        set_progress_for_test(&harness.ctx, 11, 30);
+        settle(&mut harness);
+        assert!(shown(&harness, "Market history: 12 of 30 days"));
+        assert!(!shown(&harness, "No market data yet"));
+
+        let mut harness = bar(Vec::new());
+        set_progress_for_test(&harness.ctx, 0, 1);
+        settle(&mut harness);
+        assert!(shown(&harness, "Market history: 1 of 1 day"));
+    }
+
+    #[test]
+    fn a_callers_activity_goes_before_the_sales_history_progress() {
+        use crate::markets::history_import::set_progress_for_test;
+
+        let mut harness = bar_with(Vec::new(), Some("Downloading version 0.2.0"), IDLE_TEXT, "");
+        set_progress_for_test(&harness.ctx, 11, 30);
+        settle(&mut harness);
+        assert!(shown(&harness, "Downloading version 0.2.0"));
+        assert!(!shown(&harness, "Market history: 12 of 30 days"));
     }
 
     #[test]
@@ -1440,8 +1675,20 @@ mod tests {
     fn a_drawn_card_leaves_no_error_marked_as_new() {
         let mut harness = bar(vec![Notice::error("First"), Notice::error("Second")]);
         settle(&mut harness);
-        assert!(harness.state().notices.iter().all(|notice| !notice.fresh));
-        assert!(harness.state().notices.iter().all(|notice| !notice.read));
+        assert!(
+            harness
+                .state()
+                .notices
+                .iter()
+                .all(|notice| notice.stage == Stage::Painted)
+        );
+        assert!(
+            harness
+                .state()
+                .notices
+                .iter()
+                .all(|notice| !notice.is_read())
+        );
     }
 
     #[test]
@@ -1598,5 +1845,243 @@ mod tests {
             assert!(!overlaps(text_rect, *rect), "message overlaps {label}");
             assert!(!overlaps(activity_rect, *rect), "activity overlaps {label}");
         }
+    }
+
+    /// A bar under an open dialog, clicked once so that the dialog is in front.
+    fn under_a_dialog(notices: Vec<Notice>) -> Harness<'static, Bar> {
+        let mut harness = bar(Vec::new());
+        harness.state_mut().dialog = true;
+        settle(&mut harness);
+        harness.state_mut().notices = notices;
+        settle(&mut harness);
+        click(&mut harness, "A dialog");
+        harness
+    }
+
+    #[test]
+    fn an_error_can_be_hidden_opened_and_dismissed_while_a_dialog_is_open() {
+        let mut harness = under_a_dialog(vec![
+            Notice::info("Older notice"),
+            Notice::error("Something failed"),
+        ]);
+        click(&mut harness, "1 more");
+        assert!(shown(&harness, "Older notice"), "1 more opens the rest");
+        click(&mut harness, "Hide");
+        assert!(card_rect_shown(&harness).is_none(), "Hide closes the card");
+        assert_eq!(harness.state().notices.len(), 2);
+        click(&mut harness, "2 messages");
+        assert_eq!(harness.get_all_by_label("Dismiss").count(), 2);
+        click_nth(&mut harness, "Dismiss", 0);
+        assert_eq!(texts(&harness), vec!["Older notice".to_owned()]);
+        assert!(shown(&harness, "A dialog"), "the dialog stays open");
+    }
+
+    #[test]
+    fn dismiss_on_the_card_and_on_the_line_work_after_a_click_on_the_dialog() {
+        let mut harness = under_a_dialog(vec![Notice::error("Something failed")]);
+        click(&mut harness, "Dismiss");
+        assert!(harness.state().notices.is_empty());
+
+        let mut harness = under_a_dialog(vec![Notice::error("Something failed")]);
+        click(&mut harness, "Hide");
+        click(&mut harness, "Dismiss");
+        assert!(harness.state().notices.is_empty());
+    }
+
+    #[test]
+    fn a_dialog_still_keeps_clicks_off_refresh_all() {
+        let mut harness = under_a_dialog(vec![Notice::error("Something failed")]);
+        click(&mut harness, "Refresh all");
+        assert_eq!(harness.state().action, None);
+        assert_eq!(harness.state().notices.len(), 1);
+    }
+
+    #[test]
+    fn a_messages_own_action_waits_until_the_dialog_is_closed() {
+        let mut harness = under_a_dialog(vec![
+            Notice::info("Version 0.2.0 is installed. Restart to use it.")
+                .with_action(Action::RestartForUpdate),
+            Notice::error("Something failed"),
+        ]);
+        click(&mut harness, "1 more");
+        click(&mut harness, "Restart now");
+        assert_eq!(harness.state().action, None);
+        assert_eq!(harness.state().notices.len(), 2);
+        harness.state_mut().dialog = false;
+        settle(&mut harness);
+        click(&mut harness, "Restart now");
+        assert_eq!(harness.state().action, Some(Action::RestartForUpdate));
+    }
+
+    /// The smallest window at 200% interface size.
+    fn narrow(notices: Vec<Notice>, activity: Option<&str>) -> Harness<'static, Bar> {
+        let mut harness = bar_with(notices, activity, IDLE_TEXT, "");
+        harness.set_size(vec2(WIDTH * 0.5, HEIGHT * 0.5));
+        settle(&mut harness);
+        harness
+    }
+
+    #[test]
+    fn in_a_narrow_window_the_download_is_whole_and_the_message_opens_on_the_card() {
+        const DOWNLOAD: &str = "Downloading version 0.2.0: 45%";
+        const READY: &str = "Game data build 3142455 is available.";
+        let mut harness = narrow(
+            vec![Notice::info(READY).with_action(Action::Update { build: 3_142_455 })],
+            Some(DOWNLOAD),
+        );
+        let rect = harness.get_by_label(DOWNLOAD).rect();
+        assert!(rect.width() > 150.0, "the download is cut: {rect:?}");
+        click(&mut harness, "1 message");
+        assert!(shown(&harness, DOWNLOAD));
+        let card = card_rect(&harness).expect("the card has a rect");
+        let text = harness.get_by_label(READY).rect();
+        assert!(card.contains_rect(text), "{text:?} in {card:?}");
+        click(&mut harness, "Update");
+        assert_eq!(
+            harness.state().action,
+            Some(Action::Update { build: 3_142_455 })
+        );
+    }
+
+    #[test]
+    fn in_a_narrow_window_nothing_on_the_line_overlaps() {
+        const READY: &str = "Version 0.2.0 is installed. Restart to use it.";
+        const PRICES: &str = "Refreshing the prices";
+        let mut found = Vec::new();
+        for activity in [Some(PRICES), None] {
+            for (older, times) in [(0, 2), (0, 12), (0, 100), (1, 2), (1, 12), (9, 2), (9, 100)] {
+                let mut notices: Vec<Notice> = (0..older)
+                    .map(|index| Notice::info(format!("Older notice {index}")))
+                    .collect();
+                notices.extend(
+                    (0..times).map(|_| Notice::info(READY).with_action(Action::RestartForUpdate)),
+                );
+                let harness = narrow(notices, activity);
+                let labels = [
+                    READY.to_owned(),
+                    PRICES.to_owned(),
+                    format!("\u{d7}{times}"),
+                    "Restart now".to_owned(),
+                    "Dismiss".to_owned(),
+                    "1 message".to_owned(),
+                    format!("{} messages", older + 1),
+                    "Refresh all".to_owned(),
+                ];
+                let rects: Vec<(&String, Rect)> = labels
+                    .iter()
+                    .filter_map(|label| Some((label, harness.query_by_label(label)?.rect())))
+                    .collect();
+                for (at, (first_label, first)) in rects.iter().enumerate() {
+                    for (second_label, second) in rects.iter().skip(at + 1) {
+                        if overlaps(*first, *second) {
+                            found.push(format!(
+                                "{activity:?}, {older} older, x{times}: {first_label} {first:?} \
+                                 overlaps {second_label} {second:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
+    fn in_a_narrow_window_a_message_with_a_button_is_readable() {
+        const READY: &str = "Version 0.2.0 is installed. Restart to use it.";
+        let mut harness = narrow(
+            vec![Notice::info(READY).with_action(Action::RestartForUpdate)],
+            None,
+        );
+        let rect = harness.get_by_label(READY).rect();
+        assert!(rect.width() > 110.0, "the message is cut: {rect:?}");
+        click(&mut harness, "1 message");
+        click(&mut harness, "Restart now");
+        assert_eq!(harness.state().action, Some(Action::RestartForUpdate));
+    }
+
+    #[test]
+    fn an_error_that_arrives_while_hide_is_held_down_is_not_hidden() {
+        for arriving in ["New error", "Old error"] {
+            let mut harness = bar(vec![Notice::error("Old error")]);
+            settle(&mut harness);
+            press_change_release(&mut harness, "Hide", |bar| {
+                bar.notices.push(Notice::error(arriving));
+            });
+            assert!(
+                card_rect_shown(&harness).is_some(),
+                "{arriving} was hidden unread"
+            );
+            assert!(shown(&harness, arriving));
+            click(&mut harness, "Hide");
+            assert!(card_rect_shown(&harness).is_none());
+        }
+    }
+
+    #[test]
+    fn a_new_error_stays_in_view_when_it_arrives_during_a_scroll() {
+        let notices = (1..=40)
+            .map(|index| Notice::info(format!("Message number {index}")))
+            .collect();
+        let mut harness = bar(notices);
+        settle(&mut harness);
+        click(&mut harness, "40 messages");
+        let card = card_rect(&harness).expect("the card has a rect");
+        let wheel = |harness: &mut Harness<'_, Bar>| {
+            harness.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -900.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            });
+        };
+        harness.event(egui::Event::PointerMoved(card.center()));
+        wheel(&mut harness);
+        harness.run_steps(3);
+        harness.state_mut().notices.push(Notice::error("New error"));
+        harness.run_steps(60);
+        let error = harness.get_by_label("New error").rect();
+        assert!(card.contains_rect(error), "{error:?} in {card:?}");
+        wheel(&mut harness);
+        harness.run_steps(60);
+        let error = harness.get_by_label("New error").rect();
+        assert!(
+            error.bottom() < card.top(),
+            "a later scroll works: {error:?}"
+        );
+    }
+
+    #[test]
+    fn dismissing_the_message_between_two_equal_errors_keeps_both_and_the_scroll() {
+        let mut notices = vec![
+            Notice::error("Same error"),
+            Notice::info("Between"),
+            Notice::error("Same error"),
+        ];
+        notices.extend((1..=40).map(|index| Notice::info(format!("Message number {index}"))));
+        let mut harness = bar(notices);
+        settle(&mut harness);
+        click(&mut harness, "42 more");
+        let card = card_rect(&harness).expect("the card has a rect");
+        harness.event(egui::Event::PointerMoved(card.center()));
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -9000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(90);
+        let between = harness.get_by_label("Between").rect();
+        assert!(card.contains_rect(between), "scrolled to it: {between:?}");
+        let last = harness.get_all_by_label("Dismiss").count() - 2;
+        click_nth(&mut harness, "Dismiss", last);
+        assert!(!shown(&harness, "Between"));
+        assert_eq!(harness.state().notices.len(), 42, "the errors stay apart");
+        let oldest = harness
+            .get_all_by_label("Same error")
+            .last()
+            .expect("the older error")
+            .rect();
+        assert!(card.contains_rect(oldest), "the list jumped: {oldest:?}");
     }
 }

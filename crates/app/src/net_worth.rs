@@ -1,6 +1,7 @@
 //! The Net worth page: what the owned items and the wallets are worth, and how that changes.
 
 pub mod data;
+pub mod hidden;
 pub mod model;
 pub mod page;
 pub mod plot;

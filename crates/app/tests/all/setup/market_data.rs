@@ -5,7 +5,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bzip2::Compression;
 use bzip2::write::BzEncoder;
@@ -490,6 +490,14 @@ fn the_download_waits_while_the_question_is_open() {
     );
     click(&mut harness, "Cancel");
     settle_steps(&mut harness, &clock, 5);
+    // The clock stands still from here: only the worker may need more time.
+    for _ in 0..500 {
+        if requests.calls().len() > asked {
+            break;
+        }
+        harness.run_steps(1);
+        thread::sleep(Duration::from_millis(5));
+    }
     assert!(requests.calls().len() > asked, "the run goes on");
     assert_eq!(stored_days(&folders, 10_000_043), 90);
 }
@@ -875,6 +883,30 @@ fn everef_header() -> &'static str {
     "average,date,highest,lowest,order_count,volume,http_last_modified,region_id,type_id"
 }
 
+fn stored_history_rows(conn: &Connection) -> i64 {
+    conn.query_row("SELECT COUNT(*) FROM market_history", [], |row| row.get(0))
+        .expect("count rows")
+}
+
+/// A day's date as `YYYY-MM-DD`, for the Unix days these tests script.
+fn day_date(day: i64) -> String {
+    let shifted = day + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 /// A day's file with one row an item in each of `regions`, bzip2-compressed as EVE Ref sends it.
 fn day_reply(date: &str, regions: &[u32]) -> BytesResponse {
     let mut text = everef_header().to_owned();
@@ -1020,12 +1052,24 @@ fn settle_until(
     what: &str,
     done: impl Fn(&Harness<'_, App>) -> bool,
 ) {
-    for _ in 0..4_000 {
-        clock.fetch_add(2, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut last_progress = history_import::progress(&harness.ctx);
+    let mut changed_at = 0_usize;
+    let mut round = 0_usize;
+    while Instant::now() < deadline {
+        let progress = history_import::progress(&harness.ctx);
+        if progress != last_progress {
+            last_progress = progress;
+            changed_at = round;
+        }
+        if round - changed_at < 5 || round.is_multiple_of(50) {
+            clock.fetch_add(2, Ordering::SeqCst);
+        }
         harness.run_steps(1);
         if done(harness) {
             return;
         }
+        round = round.saturating_add(1);
         thread::sleep(Duration::from_millis(2));
     }
     panic!("{what} did not finish");
@@ -1499,4 +1543,108 @@ fn without_the_start_call_no_request_is_made() {
     assert!(requests.calls().is_empty());
     assert!(!history_import::running(&harness.ctx));
     assert_eq!(saved(&folders, KEY_HELD), None);
+}
+
+#[test]
+fn a_frame_while_a_day_is_saved_stays_quick_and_shows_the_progress() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    let regions = [10_000_002, 10_000_043];
+    save(&folders, KEY_KEEP_DAYS, "30");
+    save(&folders, KEY_KEEP_REGIONS, "10000002=7,10000043=7");
+    let fake = Everef::new();
+    for day in 4..=10 {
+        let date = day_date(day);
+        fake.put(&date, day_reply(&date, &regions));
+    }
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let mut harness = import_harness(&folders, &clock);
+    let requests = fake.clone();
+    let version_before = harness.state_mut().shared_mut().store.data_version();
+    let reader = Connection::open(folders.data.join("user.sqlite")).expect("read connection");
+    reader
+        .busy_timeout(Duration::from_secs(1))
+        .expect("read timeout");
+
+    // A slow disk: another connection holds the write lock while the worker tries to save.
+    let blocker = Connection::open(folders.data.join("user.sqlite")).expect("second connection");
+    blocker
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("the write lock is held");
+    harness
+        .state_mut()
+        .import_sales_history_at_start(Arc::new(fake));
+    settle_until(&mut harness, &clock, "the first request", |_| {
+        !requests.calls().is_empty()
+    });
+    thread::sleep(Duration::from_millis(30));
+
+    for _ in 0..5 {
+        clock.fetch_add(2, Ordering::SeqCst);
+        let started = Instant::now();
+        harness.run_steps(1);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a frame took {:?}",
+            started.elapsed()
+        );
+    }
+    let stored = stored_history_rows(&reader);
+    assert_eq!(stored, 0, "the day is not recorded while its save waits");
+    assert!(shown(&harness, "Market history: 1 of 7 days"));
+
+    blocker
+        .execute_batch("ROLLBACK")
+        .expect("the lock is released");
+    drop(blocker);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut saved_rows = 0_i64;
+    while saved_rows == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+        saved_rows = stored_history_rows(&reader);
+    }
+    assert!(saved_rows > 0, "the worker committed the first day's rows");
+    assert_eq!(
+        harness.state_mut().shared_mut().store.data_version(),
+        version_before,
+        "a worker commit during a save does not change the data version"
+    );
+    settle_until(&mut harness, &clock, "the first run", |h| {
+        requests.calls().len() >= 7 && !history_import::running(&h.ctx)
+    });
+    assert_ne!(
+        harness.state_mut().shared_mut().store.data_version(),
+        version_before,
+        "once the save is over the data version follows SQLite's again"
+    );
+
+    let expected: Vec<HistoryDay> = (4..=10)
+        .map(|day| HistoryDay {
+            day,
+            average: Money::from_ten_thousandths(10_000),
+            highest: Money::from_ten_thousandths(10_000),
+            lowest: Money::from_ten_thousandths(10_000),
+            volume: 10,
+            orders: 1,
+        })
+        .collect();
+    let store = folders.store();
+    for region in regions {
+        assert_eq!(
+            store.day_history(34, region).expect("rows"),
+            expected,
+            "region {region}"
+        );
+    }
+    assert_eq!(
+        saved(&folders, KEY_HELD).as_deref(),
+        Some("10000002:4:10,10000043:4:10")
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("Market history: ")
+            .next()
+            .is_none(),
+        "the progress is gone when the run ends"
+    );
 }

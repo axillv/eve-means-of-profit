@@ -6,7 +6,7 @@ use mop_market::book::PriceRule;
 
 use super::parts::{dropdown_with_hover, mute};
 use crate::Shared;
-use crate::build::inputs::PRICE_RULES;
+use crate::build::inputs::{PRICE_RULES, rule_name};
 use crate::kit::cards::dialog_form_card;
 use crate::status::Notice;
 use crate::theme::{Style, space, text};
@@ -34,20 +34,6 @@ impl Panel {
         self.build = None;
         self.value = None;
         self.error = None;
-    }
-}
-
-/// One price rule's name, as this page writes it. `WalkSell` is the old code for the default.
-pub(super) fn rule_name(rule: PriceRule) -> &'static str {
-    match rule {
-        PriceRule::WalkSell | PriceRule::SellFivePercent => "Forge sell 5%",
-        PriceRule::LowestSell => "Forge sell min",
-        PriceRule::SellWeightedAverage => "Forge sell average",
-        PriceRule::SellMedian => "Forge sell median",
-        PriceRule::HighestBuy => "Forge buy max",
-        PriceRule::BuyFivePercent => "Forge buy 5%",
-        PriceRule::BuyWeightedAverage => "Forge buy average",
-        PriceRule::BuyMedian => "Forge buy median",
     }
 }
 

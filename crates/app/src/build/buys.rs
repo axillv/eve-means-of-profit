@@ -562,10 +562,10 @@ fn cost_receipt(row: &BuyRow, shown: &Shown, look: Look) -> Receipt {
         None => match row.live_at {
             Some(at) => format!(
                 "{}, {}",
-                super::price_word(shown.price_rule),
+                super::rule_name(shown.price_rule),
                 crate::stockpiles::ago(look.now, at)
             ),
-            None => super::price_word(shown.price_rule).to_owned(),
+            None => super::rule_name(shown.price_rule).to_owned(),
         },
     };
     Receipt {
