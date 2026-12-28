@@ -353,12 +353,52 @@ fn seed_store(env: &Env) {
     save_settings(&mut store);
 }
 
-/// A history imported from jEve alone, with contracts, collateral and implants.
-fn seed_imported_store(env: &Env) {
+/// A history imported from jEve alone, with contracts, collateral and implants, and contracts
+/// below zero on the named days.
+fn seed_imported_store(env: &Env, minus_days: &[usize]) {
     let mut store = Store::open(&env.data.join("user.sqlite"), NW_NOW)
         .expect("the store opens")
         .store;
-    let records: Vec<Record> = (0..=LAST_DAY).map(imported_record).collect();
+    let mut records: Vec<Record> = (0..=LAST_DAY).map(imported_record).collect();
+    for &day in minus_days {
+        if let Snapshot::Imported(parts) = &mut records[day].snapshot {
+            parts.insert(Part::Contracts, isk("-150,000,000.00"));
+        }
+    }
+    let report = store
+        .import_records(&records)
+        .expect("the imported history is written");
+    assert_eq!(report.added, records.len());
+    save_settings(&mut store);
+}
+
+/// A real account's imported jEve history for Kessa: about 7.85B ISK in parts, with contracts
+/// below zero on 23 November and 26 October.
+fn minus_record(day: usize) -> Record {
+    let contracts = match day {
+        STRETCHED_DAY => isk("-150,000,000.00"),
+        30 => isk("-42,300,000.00"),
+        _ => isk("18,500,000.00"),
+    };
+    Record {
+        character: CharacterKey::Id(KESSA),
+        at: day_at(day),
+        snapshot: Snapshot::Imported(BTreeMap::from([
+            (Part::Assets, isk("4,974,846,234.70")),
+            (Part::Wallet, isk("1,927,413,678.38")),
+            (Part::SellOrders, isk("875,577,528.47")),
+            (Part::BuyEscrow, isk("14,467,552.85")),
+            (Part::IndustryJobs, isk("59,783,071.55")),
+            (Part::Contracts, contracts),
+        ])),
+    }
+}
+
+fn seed_minus_store(env: &Env) {
+    let mut store = Store::open(&env.data.join("user.sqlite"), NW_NOW)
+        .expect("the store opens")
+        .store;
+    let records: Vec<Record> = (0..=LAST_DAY).map(minus_record).collect();
     let report = store
         .import_records(&records)
         .expect("the imported history is written");
@@ -370,7 +410,7 @@ fn pictures_env(imported: bool) -> (Env, PathBuf) {
     let env = env();
     let jeve = seed_jeve(&env);
     if imported {
-        seed_imported_store(&env);
+        seed_imported_store(&env, &[]);
     } else {
         seed_store(&env);
     }
@@ -732,6 +772,51 @@ fn networth_jeve_picture_shows_contracts_collateral_and_implants() {
     assert_row(&harness, "Collateral", &["46,700,000.00", "18.5%", "jEve"]);
     assert_row(&harness, "Implants", &["80,800,000.00", "32.1%", "jEve"]);
     crate::ui::snapshot(&mut harness, "networth-jeve");
+}
+
+#[test]
+fn networth_jeve_minus_picture_marks_contracts_below_zero() {
+    let env = env();
+    let jeve = seed_jeve(&env);
+    seed_minus_store(&env);
+    let mut harness = pictures_start(&env, Some(jeve), login_characters(), vec2(1280.0, 720.0));
+    open_page(&mut harness, "Net worth chart");
+
+    let plot = harness
+        .query_all_by_label("Net worth chart")
+        .next()
+        .expect("the chart")
+        .rect();
+    let first = day_at(1);
+    let last = day_at(LAST_DAY);
+    let at = day_at(STRETCHED_DAY);
+    let fraction = fraction(at - first, last - first);
+    let x = plot.min.x + plot.width() * fraction;
+    let tip = hover_at(&mut harness, pos2(x, plot.center().y));
+    let mut lines: Vec<&str> = tip.iter().map(String::as_str).collect();
+    lines.sort_unstable();
+    let mut expected = [
+        "23 Nov",
+        "Net worth",
+        "Assets",
+        "4,974,846,234.70",
+        "Wallet",
+        "1,927,413,678.38",
+        "Sell orders",
+        "875,577,528.47",
+        "Jobs",
+        "59,783,071.55",
+        "Buy escrow",
+        "14,467,552.85",
+        "Contracts",
+        "−150,000,000.00",
+        "Total",
+        "7,702,088,065.95",
+        "jEve, recorded 19:40",
+    ];
+    expected.sort_unstable();
+    assert_eq!(lines, expected);
+    picture(&mut harness, "networth-jeve-minus");
 }
 
 #[test]

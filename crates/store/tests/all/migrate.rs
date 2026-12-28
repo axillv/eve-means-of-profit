@@ -1,6 +1,9 @@
 #[cfg(test)]
 mod tests {
-    use mop_core::net_worth::Snapshot;
+    use std::collections::BTreeMap;
+
+    use mop_core::money::Money;
+    use mop_core::net_worth::{CharacterKey, Part, Record, Snapshot};
     use mop_store::{Store, StoreError, copy_database};
     use rusqlite::types::{FromSql, Value};
     use rusqlite::{Connection, params};
@@ -22,6 +25,14 @@ mod tests {
             &format!("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '{name}'"),
         );
         found == 1
+    }
+
+    fn imported(character: CharacterKey, at: i64, parts: BTreeMap<Part, Money>) -> Record {
+        Record {
+            character,
+            at,
+            snapshot: Snapshot::Imported(parts),
+        }
     }
 
     fn aside_of(path: &Path) -> PathBuf {
@@ -245,7 +256,7 @@ mod tests {
         );
         assert_eq!(scalar::<i64>(&path, "SELECT created_at FROM meta"), 1_000);
         assert_eq!(scalar::<u32>(&path, "PRAGMA user_version"), 0);
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_462);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_463);
         assert_eq!(scalar::<i64>(&path, "SELECT count(*) FROM hubs"), 0);
         assert!(!table_exists(&path, "migrations"));
         assert!(!aside_of(&path).exists());
@@ -290,7 +301,7 @@ mod tests {
         drop(opened);
         assert_eq!(scalar::<i64>(&path, "SELECT count(*) FROM plans"), 1);
         assert_eq!(scalar::<i64>(&path, "SELECT created_at FROM meta"), 1_000);
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_462);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_463);
         assert_eq!(scalar::<u32>(&path, "PRAGMA user_version"), 0);
         assert!(dir.path().join("backups/user-step-1-2000.sqlite").exists());
         assert!(!aside_of(&path).exists());
@@ -302,7 +313,7 @@ mod tests {
         let path = dir.path().join("eve.db");
         drop(Store::open(&path, 1_000).expect("open"));
         raw(&path)
-            .pragma_update(None, "application_id", 1_297_043_463)
+            .pragma_update(None, "application_id", 1_297_043_464)
             .expect("mark newer");
         let before = std::fs::read(&path).expect("read");
 
@@ -1380,7 +1391,7 @@ CREATE TABLE order_placements (
             std::fs::read(dir.path().join("backups/user-step-2-3000.sqlite")).expect("backup"),
             before
         );
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_462);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_463);
         assert_eq!(
             hubs(&path),
             vec![HubRow(
@@ -1552,7 +1563,7 @@ CREATE TABLE order_placements (
                 0,
                 "step {step} rows"
             );
-            assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_462);
+            assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_463);
         }
     }
 
@@ -1736,7 +1747,7 @@ CREATE TABLE stockpile_plans (
         );
         drop(opened);
         assert!(dir.path().join("backups/user-step-4-3000.sqlite").exists());
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_462);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_463);
         let mut after = step_three_rows(&path);
         after.push(snapshot(&path, old_columns));
         assert_eq!(after, before);
@@ -1767,7 +1778,7 @@ CREATE TABLE stockpile_plans (
             std::fs::read(dir.path().join("backups/user-step-3-3000.sqlite")).expect("backup"),
             before
         );
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_462);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_463);
         assert_eq!(step_three_rows(&path), rows_before);
         assert_eq!(
             scalar::<i64>(
@@ -1922,9 +1933,91 @@ ALTER TABLE net_worth_records ADD COLUMN contract_set INTEGER REFERENCES item_se
         assert_eq!(store.records(0, 3_000).expect("records"), records);
         drop(store);
         assert!(dir.path().join("backups/user-step-5-3000.sqlite").exists());
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_462);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_463);
         let mut after = step_three_rows(&path);
         after.extend(net_worth_rows(&path));
         assert_eq!(after, before);
+    }
+
+    const STEP_SIX_LAYOUT: &str = r#"
+CREATE TABLE net_worth_hidden_points (
+    at INTEGER PRIMARY KEY,
+    hidden_at INTEGER NOT NULL
+);
+"#;
+
+    /// A file from before imported contracts could be negative upgrades in place: its imported
+    /// rows stay unchanged, then a negative Contracts amount is kept and a negative Wallet amount
+    /// is still refused.
+    #[test]
+    fn a_file_before_negative_contracts_upgrades_keeping_its_imported_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        step_three_fixture(&path);
+        let contracts = Money::from_ten_thousandths(1_200_000_000_000);
+        let implants = Money::from_ten_thousandths(700_000_000_000);
+        {
+            let conn = raw(&path);
+            conn.execute_batch(STEP_FOUR_LAYOUT).expect("step four");
+            conn.execute_batch(STEP_FIVE_LAYOUT).expect("step five");
+            conn.execute_batch(STEP_SIX_LAYOUT).expect("step six");
+            conn.execute_batch(
+                "INSERT INTO net_worth_records (id, character_id, at, kind) \
+                 VALUES (1, 90000001, 1000, 1), (2, 90000001, 2000, 1);
+                 INSERT INTO net_worth_imported (record_id, part, amount) \
+                 VALUES (1, 6, 1200000000000), (2, 7, 700000000000);",
+            )
+            .expect("two imported records");
+            conn.pragma_update(None, "application_id", 1_297_043_462)
+                .expect("mark step 6");
+        }
+        let before = net_worth_rows(&path);
+
+        let opened = Store::open(&path, 3_000).expect("open");
+
+        assert_eq!(opened.started_fresh, None);
+        let mut store = opened.store;
+        assert_eq!(net_worth_rows(&path), before);
+        let old = store.records(0, 2_000).expect("records");
+        assert_eq!(old.len(), 2);
+        assert_eq!(
+            old[0].snapshot,
+            Snapshot::Imported(BTreeMap::from([(Part::Contracts, contracts)]))
+        );
+        assert_eq!(
+            old[1].snapshot,
+            Snapshot::Imported(BTreeMap::from([(Part::Implants, implants)]))
+        );
+
+        let negative_contracts = imported(
+            CharacterKey::Id(90000002),
+            3_000,
+            BTreeMap::from([(
+                Part::Contracts,
+                Money::from_ten_thousandths(-1_500_000_000_000),
+            )]),
+        );
+        let report = store
+            .import_records(std::slice::from_ref(&negative_contracts))
+            .expect("negative contracts are kept");
+        assert_eq!(report.added, 1);
+
+        let negative_wallet = imported(
+            CharacterKey::Id(90000002),
+            4_000,
+            BTreeMap::from([(Part::Wallet, Money::from_ten_thousandths(-10_000))]),
+        );
+        let rows_before_refusal = net_worth_rows(&path);
+        let err = store
+            .import_records(&[negative_wallet])
+            .expect_err("must refuse");
+        assert!(
+            matches!(&err, StoreError::BadData(what) if what.contains("Wallet")),
+            "{err}"
+        );
+        assert_eq!(net_worth_rows(&path), rows_before_refusal);
+        drop(store);
+        assert!(dir.path().join("backups/user-step-6-3000.sqlite").exists());
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_463);
     }
 }
