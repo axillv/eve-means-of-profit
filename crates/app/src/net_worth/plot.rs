@@ -33,6 +33,8 @@ const AXIS_GAP: f32 = space::S;
 const TOTAL_WIDTH: f32 = 2.0;
 /// The width of a negative day's bar when it is the only day.
 const NEGATIVE_MIN_WIDTH: f32 = 6.0;
+/// The greatest width of a negative day's bar.
+const NEGATIVE_MAX_WIDTH: f32 = 12.0;
 /// The least height of a negative day's bar.
 const NEGATIVE_MIN_HEIGHT: f32 = 4.0;
 /// The seconds in a day, the width of a negative day's bar's day step.
@@ -381,27 +383,42 @@ fn draw_negatives(
             .and_then(|held| held.last())
             .copied()
             .unwrap_or(Money::ZERO);
-        let top_y = y_of(stack_top, axis_top, plot);
-        let bottom_y = y_of(day.total, axis_top, plot).max(top_y + NEGATIVE_MIN_HEIGHT);
         let x = x_of(day.at, first_at, last_at, plot);
-        painter.rect_filled(
-            Rect::from_min_max(
-                pos2(x - width / 2.0, top_y),
-                pos2(x + width / 2.0, bottom_y),
-            ),
-            CornerRadius::ZERO,
-            style.neg,
-        );
+        let bar = negative_bar(plot, x, width, stack_top, day.total, axis_top);
+        painter.rect_filled(bar, CornerRadius::ZERO, style.neg);
     }
 }
 
-/// The width of a negative day's bar: one day step across the plot, or the least width for one day.
+/// The red bar of one day with a part below zero, kept inside the plot.
+fn negative_bar(
+    plot: Rect,
+    x: f32,
+    width: f32,
+    stack_top: Money,
+    total: Money,
+    axis_top: Money,
+) -> Rect {
+    let mut top_y = y_of(stack_top, axis_top, plot);
+    let mut bottom_y = y_of(total, axis_top, plot).max(top_y + NEGATIVE_MIN_HEIGHT);
+    if bottom_y > plot.max.y {
+        bottom_y = plot.max.y;
+        top_y = bottom_y - NEGATIVE_MIN_HEIGHT;
+    }
+    Rect::from_min_max(
+        pos2(x - width / 2.0, top_y),
+        pos2(x + width / 2.0, bottom_y),
+    )
+}
+
+/// The width of a negative day's bar: one day step across the plot, within the least and greatest.
 fn negative_width(first_at: i64, last_at: i64, plot: Rect) -> f32 {
-    let span = last_at.saturating_sub(first_at);
+    let Some(span) = last_at.checked_sub(first_at) else {
+        return NEGATIVE_MIN_WIDTH;
+    };
     if span <= 0 {
         return NEGATIVE_MIN_WIDTH;
     }
-    fraction(DAY_SECS, span) * plot.width()
+    (fraction(DAY_SECS, span) * plot.width()).min(NEGATIVE_MAX_WIDTH)
 }
 
 /// The band names to the right of the plot.
@@ -759,7 +776,50 @@ mod tests {
     fn a_lone_day_bar_has_the_least_width() {
         let plot = plot();
         assert!((negative_width(7, 7, plot) - NEGATIVE_MIN_WIDTH).abs() < 0.01);
-        assert!((negative_width(7, 8, plot) - plot.width()).abs() < 0.01);
+        assert!((negative_width(10, 5, plot) - NEGATIVE_MIN_WIDTH).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_short_range_bar_keeps_the_greatest_width() {
+        let plot = plot();
+        assert!((negative_width(0, 1_800, plot) - NEGATIVE_MAX_WIDTH).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_ninety_day_bar_keeps_its_one_day_step() {
+        let plot = plot();
+        let span = 90 * DAY_SECS;
+        let step = fraction(DAY_SECS, span) * plot.width();
+        assert!(step <= NEGATIVE_MAX_WIDTH);
+        assert!((negative_width(0, span, plot) - step).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_negative_day_bar_starts_inside_the_plot() {
+        let plot = plot();
+        let day = Day {
+            at: 0,
+            total: isk("-150,000,000.00"),
+            values: vec![crate::net_worth::model::Value {
+                amount: isk("-150,000,000.00"),
+                incomplete: false,
+            }],
+            older: Vec::new(),
+            source: "jEve".to_owned(),
+        };
+        let tops = day_tops(&day);
+        let stack_top = tops.last().copied().unwrap_or(Money::ZERO);
+        let width = negative_width(0, DAY_SECS, plot);
+        let bar = negative_bar(
+            plot,
+            plot.center().x,
+            width,
+            stack_top,
+            day.total,
+            isk("5,000,000,000.00"),
+        );
+        assert!((bar.max.y - plot.max.y).abs() < 0.01);
+        assert!((bar.height() - NEGATIVE_MIN_HEIGHT).abs() < 0.01);
     }
 
     #[test]
