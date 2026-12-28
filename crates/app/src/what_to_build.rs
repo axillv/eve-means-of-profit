@@ -2,6 +2,15 @@
 //! the columns of the Summary, Standard and Technical levels. Four named views set the question
 //! and the sort; a Blueprint filter and a skills toggle narrow the rows. The dead ends are left
 //! out of the ranking and counted on a line under the table, each reason a toggle showing its rows.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -533,8 +542,14 @@ pub fn fit(rows: &[&RankRow], slots: &[CharacterSlots], job_days: &BTreeMap<Type
     let mut missing = 0_usize;
     for row in rows {
         match job_days.get(&row.type_id) {
-            Some(&known) => days += u64::from(known),
-            None => missing += 1,
+            Some(&known) => {
+                // Each row adds at most u32::MAX, so a table in memory stays far below u64::MAX.
+                days = days.saturating_add(u64::from(known));
+            }
+            None => {
+                // Counts the rows of one table in memory, far from the top of usize.
+                missing = missing.saturating_add(1);
+            }
         }
     }
     if missing > 0 {
@@ -731,11 +746,18 @@ fn warnings_cell(warnings: &[String]) -> Cell {
 
 /// A job time as `2 h 5 m`, or `1 d 0 h` from a day on.
 fn job_time_text(seconds: u64) -> String {
-    let days = seconds / DAY_SECS;
+    let days = seconds.div_euclid(DAY_SECS);
     if days > 0 {
-        format!("{days} d {} h", (seconds % DAY_SECS) / HOUR_SECS)
+        format!(
+            "{days} d {} h",
+            seconds.rem_euclid(DAY_SECS).div_euclid(HOUR_SECS)
+        )
     } else {
-        format!("{} h {} m", seconds / HOUR_SECS, (seconds % HOUR_SECS) / 60)
+        format!(
+            "{} h {} m",
+            seconds.div_euclid(HOUR_SECS),
+            seconds.rem_euclid(HOUR_SECS).div_euclid(60)
+        )
     }
 }
 
@@ -750,7 +772,11 @@ fn margin_text(tenths: i32) -> String {
     let tenths = i64::from(tenths);
     let sign = if tenths < 0 { "-" } else { "" };
     let magnitude = tenths.abs();
-    format!("{sign}{}.{}%", magnitude / 10, magnitude % 10)
+    format!(
+        "{sign}{}.{}%",
+        magnitude.div_euclid(10),
+        magnitude.rem_euclid(10)
+    )
 }
 
 fn margin_cell(row: &RankRow) -> Cell {

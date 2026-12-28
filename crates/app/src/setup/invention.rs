@@ -1,5 +1,14 @@
 //! The Invention skills panel: the skill levels of the character who invents, and how many
 //! attempts to buy. Every T2 plan reads both.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::collections::BTreeMap;
 
@@ -414,7 +423,7 @@ fn display_name(skill: &InventionSkill) -> &str {
 fn rule_label(rule: AttemptRule) -> String {
     match rule {
         AttemptRule::Expected => "Average".to_owned(),
-        AttemptRule::Confidence(rate) => format!("{}%", rate.ppm() / 10_000),
+        AttemptRule::Confidence(rate) => format!("{}%", rate.ppm().div_euclid(10_000)),
     }
 }
 

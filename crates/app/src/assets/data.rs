@@ -1,5 +1,14 @@
 //! What the Assets page reads once: the character stock, the game data, the held market file,
 //! the price rules and the player's hubs. The page draws and sorts only what [`read`] built.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -269,7 +278,9 @@ pub(super) fn read(cx: &mut Shared, ctx: &egui::Context) -> Result<Facts, String
 fn disambiguate_shorts(labels: &mut [(String, String)]) {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for (short, _) in labels.iter() {
-        *counts.entry(short.clone()).or_insert(0) += 1;
+        let count = counts.entry(short.clone()).or_insert(0);
+        // Counts the labels of one list in memory, far from the top of usize.
+        *count = count.saturating_add(1);
     }
     for (short, full) in labels.iter_mut() {
         if counts.get(short.as_str()).copied().unwrap_or(0) > 1 {
