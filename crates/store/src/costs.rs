@@ -1,12 +1,17 @@
 //! What job costs and fees need from the user's own setup: each facility's solar system and tax,
 //! and the fee skills, standings and broker fee the user typed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use mop_core::fees::Standing;
+use mop_core::fees::{Standing, npc_broker_rate, sales_tax_rate};
+use mop_core::industry::TypeId;
 use mop_core::money::Rate;
+use mop_core::stock::CharacterId;
 use rusqlite::{OptionalExtension, Transaction, params};
 
+use crate::character_skills::{
+    StandingKind, character_key, has_values, read_character_read, read_skill_level, read_standing,
+};
 use crate::error::{Result, StoreError};
 use crate::from_stored;
 use crate::migrate::Store;
@@ -15,6 +20,9 @@ use crate::migrate::Store;
 const MAX_RATE_PPM: u32 = 1_000_000;
 /// The highest Accounting and Broker Relations level in the game.
 const MAX_SKILL_LEVEL: u8 = 5;
+/// Accounting and Broker Relations, the two skills the sales tax and broker fee use.
+const ACCOUNTING: TypeId = 16_622;
+const BROKER_RELATIONS: TypeId = 3_446;
 
 const FACILITIES: &str = "facilities";
 const FEE_SETTINGS: &str = "fee_settings";
@@ -36,6 +44,22 @@ pub struct FeeSettings {
     pub faction_standing: Standing,
     pub corporation_standing: Standing,
     pub broker_override: Option<Rate>,
+}
+
+/// Who supplied a resolved fee profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeeSource {
+    /// The character's own stored skills and standings.
+    Character { id: u64, name: String },
+    /// The typed settings of `fee_settings` row 1.
+    Typed,
+}
+
+/// The fee profile that applies to a sale, and where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedFees {
+    pub settings: FeeSettings,
+    pub source: FeeSource,
 }
 
 fn invalid(reason: &str) -> StoreError {
@@ -77,6 +101,95 @@ fn standing_from_stored(value: i64, column: &str) -> Result<Standing> {
             "{FEE_SETTINGS} row 1, column {column}: {value} is out of range"
         ))
     })
+}
+
+fn read_fee_settings(tx: &Transaction<'_>) -> Result<FeeSettings> {
+    let raw = tx
+        .query_row(
+            "SELECT accounting, broker_relations, faction_standing, corporation_standing, \
+                broker_override_ppm FROM fee_settings WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    match raw {
+        None => Ok(FeeSettings::default()),
+        Some((accounting, broker_relations, faction, corporation, broker_override)) => {
+            Ok(FeeSettings {
+                accounting: from_stored(accounting, FEE_SETTINGS, 1, "accounting")?,
+                broker_relations: from_stored(
+                    broker_relations,
+                    FEE_SETTINGS,
+                    1,
+                    "broker_relations",
+                )?,
+                faction_standing: standing_from_stored(faction, "faction_standing")?,
+                corporation_standing: standing_from_stored(corporation, "corporation_standing")?,
+                broker_override: broker_override
+                    .map(|value| rate_from_stored(value, FEE_SETTINGS, 1, "broker_override_ppm"))
+                    .transpose()?,
+            })
+        }
+    }
+}
+
+/// A character's own fee profile when it has any stored value, with the last known name. Keeps the
+/// app-wide broker override from `legacy`.
+fn character_fee_settings(
+    tx: &Transaction<'_>,
+    character_id: u64,
+    owner_corporation_id: u32,
+    faction_id: Option<u32>,
+    legacy: FeeSettings,
+) -> Result<Option<(FeeSettings, String)>> {
+    let key = character_key(character_id)?;
+    if !has_values(tx, key)? {
+        return Ok(None);
+    }
+    let name = read_character_read(tx, key)?
+        .map(|read| read.name)
+        .unwrap_or_default();
+    let accounting = read_skill_level(tx, key, ACCOUNTING)?;
+    let broker_relations = read_skill_level(tx, key, BROKER_RELATIONS)?;
+    let faction_standing = match faction_id {
+        Some(from_id) => read_standing(tx, key, StandingKind::Faction, from_id)?,
+        None => Standing::default(),
+    };
+    let corporation_standing = read_standing(tx, key, StandingKind::NpcCorp, owner_corporation_id)?;
+    Ok(Some((
+        FeeSettings {
+            accounting,
+            broker_relations,
+            faction_standing,
+            corporation_standing,
+            broker_override: legacy.broker_override,
+        },
+        name,
+    )))
+}
+
+/// The sales tax and broker rates of a fee profile, with the app-wide broker override applied.
+fn fee_rates(settings: &FeeSettings) -> Result<(Rate, Rate)> {
+    let tax = sales_tax_rate(settings.accounting)
+        .map_err(|error| StoreError::BadData(format!("fee settings: {error}")))?;
+    let broker = match settings.broker_override {
+        Some(rate) => rate,
+        None => npc_broker_rate(
+            settings.broker_relations,
+            settings.faction_standing,
+            settings.corporation_standing,
+        )
+        .map_err(|error| StoreError::BadData(format!("fee settings: {error}")))?,
+    };
+    Ok((tax, broker))
 }
 
 impl Store {
@@ -132,48 +245,118 @@ impl Store {
 
     pub fn fee_settings(&mut self) -> Result<FeeSettings> {
         let tx = self.read_tx()?;
-        let raw = tx
-            .query_row(
-                "SELECT accounting, broker_relations, faction_standing, corporation_standing, \
-                    broker_override_ppm FROM fee_settings WHERE id = 1",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, Option<i64>>(4)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let settings = match raw {
-            None => FeeSettings::default(),
-            Some((accounting, broker_relations, faction, corporation, broker_override)) => {
-                FeeSettings {
-                    accounting: from_stored(accounting, FEE_SETTINGS, 1, "accounting")?,
-                    broker_relations: from_stored(
-                        broker_relations,
-                        FEE_SETTINGS,
-                        1,
-                        "broker_relations",
-                    )?,
-                    faction_standing: standing_from_stored(faction, "faction_standing")?,
-                    corporation_standing: standing_from_stored(
-                        corporation,
-                        "corporation_standing",
-                    )?,
-                    broker_override: broker_override
-                        .map(|value| {
-                            rate_from_stored(value, FEE_SETTINGS, 1, "broker_override_ppm")
-                        })
-                        .transpose()?,
-                }
-            }
-        };
+        let settings = read_fee_settings(&tx)?;
         tx.commit()?;
         Ok(settings)
+    }
+
+    /// The fees a character pays at a station whose owner corporation and faction are given. A
+    /// character with no stored skill or standing uses the typed settings of `fee_settings` row 1.
+    pub fn fees_for_character(
+        &mut self,
+        character_id: u64,
+        owner_corporation_id: u32,
+        faction_id: Option<u32>,
+    ) -> Result<ResolvedFees> {
+        let tx = self.read_tx()?;
+        let legacy = read_fee_settings(&tx)?;
+        let resolved = match character_fee_settings(
+            &tx,
+            character_id,
+            owner_corporation_id,
+            faction_id,
+            legacy,
+        )? {
+            Some((settings, name)) => ResolvedFees {
+                settings,
+                source: FeeSource::Character {
+                    id: character_id,
+                    name,
+                },
+            },
+            None => ResolvedFees {
+                settings: legacy,
+                source: FeeSource::Typed,
+            },
+        };
+        tx.commit()?;
+        Ok(resolved)
+    }
+
+    /// The fees a named seller pays at a station; same rules as [`Store::fees_for_character`].
+    pub fn fees_for_named_seller(
+        &mut self,
+        character_id: u64,
+        owner_corporation_id: u32,
+        faction_id: Option<u32>,
+    ) -> Result<ResolvedFees> {
+        self.fees_for_character(character_id, owner_corporation_id, faction_id)
+    }
+
+    /// The fees for a hub's seller choice. A named seller uses that character's own values or the
+    /// typed fallback. Best skilled picks the candidate with the lowest sales tax plus NPC broker
+    /// fee, with ties by character name then id. `covered` empty means every logged-in character.
+    pub fn fees_for_hub_seller(
+        &mut self,
+        seller: Option<u64>,
+        covered: &BTreeSet<CharacterId>,
+        logged_in: &[(u64, String)],
+        owner_corporation_id: u32,
+        faction_id: Option<u32>,
+    ) -> Result<ResolvedFees> {
+        if let Some(character_id) = seller {
+            return self.fees_for_character(character_id, owner_corporation_id, faction_id);
+        }
+        let tx = self.read_tx()?;
+        let legacy = read_fee_settings(&tx)?;
+        let candidates: Vec<&(u64, String)> = if logged_in.is_empty() {
+            Vec::new()
+        } else if covered.is_empty() {
+            logged_in.iter().collect()
+        } else {
+            let filtered: Vec<&(u64, String)> = logged_in
+                .iter()
+                .filter(|entry| i64::try_from(entry.0).is_ok_and(|id| covered.contains(&id)))
+                .collect();
+            if filtered.is_empty() {
+                logged_in.iter().collect()
+            } else {
+                filtered
+            }
+        };
+        if candidates.is_empty() {
+            tx.commit()?;
+            return Ok(ResolvedFees {
+                settings: legacy,
+                source: FeeSource::Typed,
+            });
+        }
+        let mut best: Option<(u32, String, u64, String, FeeSettings)> = None;
+        for (id, name) in candidates {
+            let own = character_fee_settings(&tx, *id, owner_corporation_id, faction_id, legacy)?;
+            let settings = own.as_ref().map_or(legacy, |(settings, _)| *settings);
+            let (tax, broker) = fee_rates(&settings)?;
+            let total = tax
+                .ppm()
+                .checked_add(broker.ppm())
+                .ok_or(StoreError::TooLarge)?;
+            let key_name = name.to_lowercase();
+            let better = match &best {
+                None => true,
+                Some((best_total, best_name, best_id, _, _)) => {
+                    (total, key_name.as_str(), *id) < (*best_total, best_name.as_str(), *best_id)
+                }
+            };
+            if better {
+                best = Some((total, key_name, *id, name.clone(), settings));
+            }
+        }
+        tx.commit()?;
+        let (_, _, id, name, settings) = best.ok_or(StoreError::NotFound)?;
+        Ok(ResolvedFees {
+            settings,
+            source: FeeSource::Character { id, name },
+        })
     }
 
     /// Saves the fee settings. Nothing is written when a value is refused.

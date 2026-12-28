@@ -2,7 +2,7 @@
 //! things. [`LiveEve`] is the real one. [`NoEve`] has no characters and no login; the tests use it
 //! where they do not need one.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -166,13 +166,19 @@ pub trait EveAccess: Send {
         Err(EsiError::UnknownCharacter(character_id))
     }
     /// Reads one character's fee skills and standings with one token. Quick; call it on the
-    /// worker. The default holds no login, so no character can be read.
+    /// worker. The default reads nothing, so a fake that does not need them answers empty.
     fn read_skills_and_standings(
         &mut self,
-        character_id: u64,
+        _character_id: u64,
         _now: i64,
     ) -> Result<(CharacterSkills, Vec<NpcStanding>), EsiError> {
-        Err(EsiError::UnknownCharacter(character_id))
+        Ok((
+            CharacterSkills {
+                levels: BTreeMap::new(),
+                total_sp: 0,
+            },
+            Vec::new(),
+        ))
     }
     /// Reads one character's skills alone, for a page that needs no standings. The default reads
     /// both and keeps the skills.

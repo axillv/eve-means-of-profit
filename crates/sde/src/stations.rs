@@ -29,12 +29,15 @@ const NUMERALS: [(u32, &str); 7] = [
     (1, "I"),
 ];
 
-/// An NPC station, with its English name.
+/// An NPC station, with its English name, the NPC corporation that owns it and that corporation's
+/// faction when it has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Station {
     pub id: i64,
     pub name: String,
     pub system_id: u32,
+    pub owner_id: u32,
+    pub faction_id: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +61,14 @@ struct CorporationRecord {
     #[serde(rename = "_key")]
     key: Option<u32>,
     name: Option<LocalizedName>,
+    #[serde(rename = "factionID")]
+    faction_id: Option<u32>,
+}
+
+/// An NPC corporation's name and the faction it belongs to, when it has one.
+struct Corporation {
+    name: String,
+    faction_id: Option<u32>,
 }
 
 #[derive(serde::Deserialize)]
@@ -196,7 +207,7 @@ pub(crate) fn read(
             bad_reference(STATIONS_FILE, entry.line, "operationID", entry.operation_id)
         })?;
         let orbit = orbits.name(entry.orbit_id, entry.line)?;
-        let mut name = format!("{orbit} - {corporation}");
+        let mut name = format!("{orbit} - {}", corporation.name);
         if entry.use_operation_name {
             name.push(' ');
             name.push_str(operation);
@@ -205,16 +216,24 @@ pub(crate) fn read(
             id: entry.id,
             name,
             system_id: entry.system_id,
+            owner_id: entry.owner_id,
+            faction_id: corporation.faction_id,
         });
     }
     Ok(stations)
 }
 
-fn corporation_names(source: &mut Source) -> Result<BTreeMap<u32, String>, SdeError> {
+fn corporation_names(source: &mut Source) -> Result<BTreeMap<u32, Corporation>, SdeError> {
     let mut names = BTreeMap::new();
     for (line, record) in parse_file::<CorporationRecord>(source, CORPORATIONS_FILE)? {
         let id = required(record.key, CORPORATIONS_FILE, line, "_key")?;
-        names.insert(id, english_name(record.name, CORPORATIONS_FILE, line)?);
+        names.insert(
+            id,
+            Corporation {
+                name: english_name(record.name, CORPORATIONS_FILE, line)?,
+                faction_id: record.faction_id,
+            },
+        );
     }
     Ok(names)
 }
@@ -391,13 +410,15 @@ impl Sde {
         let station = self
             .conn
             .query_row(
-                "SELECT id, name, system_id FROM stations WHERE id = ?1",
+                "SELECT id, name, system_id, owner_id, faction_id FROM stations WHERE id = ?1",
                 params![id],
                 |row| {
                     Ok(Station {
                         id: row.get(0)?,
                         name: row.get(1)?,
                         system_id: row.get(2)?,
+                        owner_id: row.get(3)?,
+                        faction_id: row.get(4)?,
                     })
                 },
             )

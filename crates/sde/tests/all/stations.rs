@@ -96,7 +96,7 @@ mod tests {
     }
 
     #[test]
-    fn the_main_fixture_station_has_its_name_and_system() {
+    fn the_main_fixture_station_has_its_name_system_owner_and_faction() {
         let dir = TempDir::new().unwrap();
         let sde = import_and_open(&fixture(), &dir);
         assert_eq!(
@@ -105,23 +105,50 @@ mod tests {
                 id: 60003760,
                 name: "Jita IV - Moon 4 - Caldari Navy Assembly Plant".to_owned(),
                 system_id: 30000142,
+                owner_id: 1_000_035,
+                faction_id: Some(500_001),
             })
         );
         assert_eq!(sde.station(1).unwrap(), None);
     }
 
     #[test]
-    fn each_of_the_seven_stations_gets_its_expected_name() {
+    fn each_of_the_eight_stations_gets_its_expected_name() {
         let dir = TempDir::new().unwrap();
         let sde = import_and_open(&stations_source(&dir), &dir);
         let expected = expected_names();
-        assert_eq!(expected.len(), 7);
+        assert_eq!(expected.len(), 8);
         let ids: Vec<i64> = expected.keys().copied().collect();
         assert_eq!(sde.station_names(&ids).unwrap(), expected);
         for (id, name) in &expected {
             let station = sde.station(*id).unwrap().unwrap();
             assert_eq!(&station.name, name);
         }
+    }
+
+    #[test]
+    fn amarr_station_keeps_its_owner_and_faction() {
+        let dir = TempDir::new().unwrap();
+        let sde = import_and_open(&stations_source(&dir), &dir);
+        assert_eq!(
+            sde.station(60008494).unwrap(),
+            Some(Station {
+                id: 60008494,
+                name: "Amarr VIII (Oris) - Emperor Family Academy".to_owned(),
+                system_id: 30002187,
+                owner_id: 1_000_061,
+                faction_id: Some(500_003),
+            })
+        );
+    }
+
+    #[test]
+    fn a_corporation_without_a_faction_stores_none() {
+        let dir = TempDir::new().unwrap();
+        let sde = import_and_open(&stations_source(&dir), &dir);
+        let station = sde.station(60000010).unwrap().unwrap();
+        assert_eq!(station.owner_id, 1_000_002);
+        assert_eq!(station.faction_id, None);
     }
 
     #[test]

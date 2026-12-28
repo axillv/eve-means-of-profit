@@ -244,9 +244,18 @@ fn write_attributes(tx: &Transaction<'_>, download: &Download) -> Result<(), Sde
 }
 
 fn write_stations(tx: &Transaction<'_>, stations: &[Station]) -> Result<(), SdeError> {
-    let mut rows = tx.prepare("INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, ?3)")?;
+    let mut rows = tx.prepare(
+        "INSERT INTO stations (id, name, system_id, owner_id, faction_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
     for station in stations {
-        rows.execute(params![station.id, station.name, station.system_id])?;
+        rows.execute(params![
+            station.id,
+            station.name,
+            station.system_id,
+            station.owner_id,
+            station.faction_id
+        ])?;
     }
     Ok(())
 }
