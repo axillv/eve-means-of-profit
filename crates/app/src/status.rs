@@ -204,6 +204,21 @@ pub(crate) enum Click {
     Dismiss { index: usize },
 }
 
+/// The text for a sales history run at its `day` of `total`, with `day` counting from one.
+fn history_text(day: usize, total: usize) -> String {
+    let unit = if total == 1 { "day" } else { "days" };
+    format!("Market history: {day} of {total} {unit}")
+}
+
+/// The activity text to show: the caller's own first, else the sales history run's.
+fn line_activity(activity: Option<&str>, ctx: &Context) -> Option<String> {
+    match activity {
+        Some(text) => Some(text.to_owned()),
+        None => crate::markets::history_import::progress(ctx)
+            .map(|(day, total)| history_text(day, total)),
+    }
+}
+
 /// Draws the status line. Returns the action whose button was pressed, if any.
 pub fn show(
     ui: &mut Ui,
@@ -215,6 +230,7 @@ pub fn show(
 ) -> Option<Action> {
     fold_neighbours(notices);
     let ctx = ui.ctx().clone();
+    let activity = line_activity(activity, &ctx);
     let open_id = Id::new("status card open");
     let mut open = ui
         .data(|data| data.get_temp::<bool>(open_id))
@@ -253,7 +269,7 @@ pub fn show(
                 front,
                 card_view,
                 LineContent {
-                    activity,
+                    activity: activity.as_deref(),
                     idle,
                     characters,
                     above_dialog,
@@ -1277,6 +1293,33 @@ mod tests {
         assert!(rect.bottom() <= bottom, "{rect:?} below {bottom}");
         click(&mut harness, "Refresh all");
         assert_eq!(harness.state().action, Some(Action::RefreshAll));
+    }
+
+    #[test]
+    fn the_sales_history_progress_shows_on_the_line_with_its_day_count() {
+        use crate::markets::history_import::set_progress_for_test;
+
+        let mut harness = bar(Vec::new());
+        set_progress_for_test(&harness.ctx, 11, 30);
+        settle(&mut harness);
+        assert!(shown(&harness, "Market history: 12 of 30 days"));
+        assert!(!shown(&harness, "No market data yet"));
+
+        let mut harness = bar(Vec::new());
+        set_progress_for_test(&harness.ctx, 0, 1);
+        settle(&mut harness);
+        assert!(shown(&harness, "Market history: 1 of 1 day"));
+    }
+
+    #[test]
+    fn a_callers_activity_goes_before_the_sales_history_progress() {
+        use crate::markets::history_import::set_progress_for_test;
+
+        let mut harness = bar_with(Vec::new(), Some("Downloading version 0.2.0"), IDLE_TEXT, "");
+        set_progress_for_test(&harness.ctx, 11, 30);
+        settle(&mut harness);
+        assert!(shown(&harness, "Downloading version 0.2.0"));
+        assert!(!shown(&harness, "Market history: 12 of 30 days"));
     }
 
     #[test]
