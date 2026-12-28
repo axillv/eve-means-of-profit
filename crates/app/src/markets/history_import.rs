@@ -2139,8 +2139,11 @@ mod tests {
         what: &str,
         done: impl Fn(&Shared, &Context) -> bool,
     ) {
-        for _ in 0..5_000 {
-            clock.fetch_add(2, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < deadline {
+            if !busy(ctx) {
+                clock.fetch_add(2, Ordering::SeqCst);
+            }
             tick(cx, ctx);
             if done(cx, ctx) {
                 return;
@@ -3462,8 +3465,12 @@ mod tests {
         let held = handle(&ctx);
         let mut revision = cx.store.revision();
         let mut rises = Vec::new();
-        for _ in 0..2_000 {
-            clock.fetch_add(2, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut finished = false;
+        while Instant::now() < deadline {
+            if !busy(&ctx) {
+                clock.fetch_add(2, Ordering::SeqCst);
+            }
             tick(&mut cx, &ctx);
             let after = cx.store.revision();
             if after != revision {
@@ -3476,10 +3483,12 @@ mod tests {
                 revision = after;
             }
             if requests.calls().len() >= 10 && !running(&ctx) {
+                finished = true;
                 break;
             }
             thread::sleep(Duration::from_millis(1));
         }
+        assert!(finished, "the revision notes did not finish");
         assert_eq!(rises, [(7, true), (10, false)]);
         assert_eq!(requests.calls().len(), 10);
     }

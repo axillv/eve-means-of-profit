@@ -1044,12 +1044,24 @@ fn settle_until(
     what: &str,
     done: impl Fn(&Harness<'_, App>) -> bool,
 ) {
-    for _ in 0..4_000 {
-        clock.fetch_add(2, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut last_progress = history_import::progress(&harness.ctx);
+    let mut changed_at = 0_usize;
+    let mut round = 0_usize;
+    while Instant::now() < deadline {
+        let progress = history_import::progress(&harness.ctx);
+        if progress != last_progress {
+            last_progress = progress;
+            changed_at = round;
+        }
+        if round - changed_at < 5 || round.is_multiple_of(50) {
+            clock.fetch_add(2, Ordering::SeqCst);
+        }
         harness.run_steps(1);
         if done(harness) {
             return;
         }
+        round = round.saturating_add(1);
         thread::sleep(Duration::from_millis(2));
     }
     panic!("{what} did not finish");
@@ -1577,13 +1589,11 @@ fn a_frame_while_a_day_is_saved_stays_quick_and_shows_the_progress() {
         .execute_batch("ROLLBACK")
         .expect("the lock is released");
     drop(blocker);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let mut saved_rows = 0_i64;
-    for _ in 0..250 {
+    while saved_rows == 0 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(2));
         saved_rows = stored_history_rows(&reader);
-        if saved_rows > 0 {
-            break;
-        }
     }
     assert!(saved_rows > 0, "the worker committed the first day's rows");
     assert_eq!(

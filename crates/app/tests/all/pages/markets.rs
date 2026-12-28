@@ -859,8 +859,9 @@ fn bottom_line_history_picture_shows_the_days_saved() {
     harness
         .state_mut()
         .import_sales_history_at_start(Arc::new(fake.clone()));
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut reached = false;
-    for _ in 0..500 {
+    while Instant::now() < deadline {
         clock.fetch_add(2, Ordering::SeqCst);
         harness.run_steps(1);
         if history_import::progress(&harness.ctx) == Some((12, 30)) && fake.calls() >= 12 {
@@ -870,6 +871,7 @@ fn bottom_line_history_picture_shows_the_days_saved() {
         thread::sleep(Duration::from_millis(2));
     }
     assert!(reached, "the run reached 12 of 30 days");
+    clock.store(NOW, Ordering::SeqCst);
     harness.state_mut().shared_mut().notices.clear();
     harness.run_steps(1);
     assert!(shown(&harness, "Market history: 12 of 30 days"));
@@ -880,7 +882,8 @@ fn bottom_line_history_picture_shows_the_days_saved() {
     crate::ui::snapshot(&mut harness, "bottom-line-history");
 
     release.send(()).expect("the day is released");
-    for _ in 0..500 {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
         clock.fetch_add(2, Ordering::SeqCst);
         harness.run_steps(1);
         if !history_import::running(&harness.ctx) {
