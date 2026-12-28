@@ -771,6 +771,8 @@ mod tests {
         set_value_price(&env, PriceRule::HighestBuy);
         let (mut harness, _) = start(&env, &jeve, Vec::new(), CountingForge::all_rows());
         harness.run();
+        click(&mut harness, "Expand all");
+        harness.run();
 
         let rows = table_rows(&harness, "R.A.M.- Robotics");
         let (_, home) = rows
