@@ -187,6 +187,8 @@ fn a_failed_save_says_so_and_keeps_the_old_choice() {
     let dir = TempDir::new().expect("a temp folder");
     let mut harness = start_with_points(&dir);
     assert!(shown(&harness, "Range 30 days"));
+    // Let any background load of the page finish before its settings table is dropped.
+    wait_for_app(&mut harness);
 
     let db = dir.path().join("data").join("user.sqlite");
     rusqlite::Connection::open(&db)
