@@ -66,8 +66,9 @@ jobs:
         id: hardware
         if: runner.os == 'Windows'
         shell: pwsh
+        timeout-minutes: 2
         run: |
-          $ErrorActionPreference = 'Continue'
+          $ErrorActionPreference = 'Stop'
           try {
             $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
             Write-Host "CPU: $($cpu.Name)"
@@ -104,16 +105,21 @@ jobs:
             $watch = [System.Diagnostics.Stopwatch]::StartNew()
             for ($i = 0; $i -lt 200; $i++) {
               $file = [System.IO.File]::Create((Join-Path $folder "f$i"))
-              $file.Write($bytes, 0, $bytes.Length)
-              $file.Flush($true)
-              $file.Dispose()
+              try {
+                $file.Write($bytes, 0, $bytes.Length)
+                $file.Flush($true)
+              } finally {
+                $file.Dispose()
+              }
             }
             $watch.Stop()
             Write-Host "Write 200 files with fsync: $($watch.ElapsedMilliseconds) ms"
           } catch {
             Write-Host "Disk write: $($_.Exception.Message)"
           } finally {
-            Remove-Item -Recurse -Force (Join-Path $env:RUNNER_TEMP 'write-check') -ErrorAction SilentlyContinue
+            if ($env:RUNNER_TEMP) {
+              Remove-Item -Recurse -Force (Join-Path $env:RUNNER_TEMP 'write-check') -ErrorAction SilentlyContinue
+            }
           }
           exit 0
 

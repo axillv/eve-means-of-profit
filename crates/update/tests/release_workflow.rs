@@ -479,41 +479,84 @@ mod gates {
           fi
           exit 1"#;
 
+    /// The Windows cache and hardware steps are present, Windows only and in order before Lint.
+    fn windows_cache_ok(checks: &str) -> bool {
+        let Some(cache) = step(checks, "Cargo build cache") else {
+            return false;
+        };
+        let Some(hardware) = step(checks, "Log the runner's hardware") else {
+            return false;
+        };
+        for found in [cache, hardware] {
+            if !found
+                .lines()
+                .any(|line| line == "        if: runner.os == 'Windows'")
+            {
+                return false;
+            }
+        }
+        if !cache.contains("uses: actions/cache@v4")
+            || !cache.contains(
+                "          path: |\n            ~/.cargo/registry\n            ~/.cargo/git\n            target\n",
+            )
+            || !cache.contains(
+                "key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-rust-1.100.1\n",
+            )
+        {
+            return false;
+        }
+        for text in [
+            "        shell: pwsh\n",
+            "        timeout-minutes: 2\n",
+            "          $ErrorActionPreference = 'Stop'\n",
+            "Write-Host \"CPU: ",
+            "Write-Host \"Memory: ",
+            "Write-Host \"Write 200 files with fsync: ",
+            "          exit 0\n",
+        ] {
+            if !hardware.contains(text) {
+                return false;
+            }
+        }
+        let position = |name: &str| checks.find(&format!("      - name: {name}\n"));
+        match (
+            position("Install Rust toolchain"),
+            position("Cargo build cache"),
+            position("Log the runner's hardware"),
+            position("Lint"),
+        ) {
+            (Some(toolchain), Some(cache), Some(hardware), Some(lint)) => {
+                toolchain < cache && cache < hardware && hardware < lint
+            }
+            _ => false,
+        }
+    }
+
     #[test]
     fn windows_caches_cargo_builds_and_logs_the_hardware_before_lint() {
         let checks = job(CHECKS, "checks").expect("there is no checks job");
-        for name in ["Cargo build cache", "Log the runner's hardware"] {
-            let found = step(&checks, name).unwrap_or_else(|| panic!("there is no step {name}"));
+        assert!(
+            windows_cache_ok(&checks),
+            "the Windows steps are missing or weakened"
+        );
+        for (from, to) in [
+            (
+                "        if: runner.os == 'Windows'\n        uses: actions/cache@v4\n",
+                "        uses: actions/cache@v4\n",
+            ),
+            ("            target\n", ""),
+            ("-rust-1.100.1\n", "\n"),
+            ("        shell: pwsh\n        timeout-minutes: 2\n", ""),
+            ("          exit 0\n", ""),
+        ] {
+            assert!(CHECKS.contains(from), "the checks have no {from}");
+            let changed =
+                job(&CHECKS.replacen(from, to, 1), "checks").expect("there is no checks job");
             assert!(
-                found.contains("if: runner.os == 'Windows'"),
-                "{name} does not run on Windows only"
+                !windows_cache_ok(&changed),
+                "a weakened Windows step still passes for {from}"
             );
         }
-        let cache = step(&checks, "Cargo build cache").unwrap();
-        assert!(
-            cache.contains("uses: actions/cache@v4"),
-            "the cache does not use actions/cache@v4"
-        );
-        for path in ["~/.cargo/registry", "~/.cargo/git", "target"] {
-            assert!(cache.contains(path), "the cache does not keep {path}");
-        }
-        assert!(
-            cache.contains(
-                "key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-rust-1.100.1"
-            ),
-            "the cache key does not name Cargo.lock and rust-1.100.1"
-        );
-        let position = |name: &str| {
-            CHECKS
-                .find(&format!("      - name: {name}\n"))
-                .unwrap_or_else(|| panic!("checks.yml has no step {name}"))
-        };
-        assert!(
-            position("Install Rust toolchain") < position("Cargo build cache")
-                && position("Cargo build cache") < position("Log the runner's hardware")
-                && position("Log the runner's hardware") < position("Lint"),
-            "cache, hardware and Lint are not in the expected order"
-        );
     }
 
     /// Why these checks could pass although one of them failed, if they could.
