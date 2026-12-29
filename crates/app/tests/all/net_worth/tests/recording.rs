@@ -721,6 +721,8 @@ fn a_failed_plex_fetch_saves_the_held_copy_without_plex_and_says_so() {
             .iter()
             .any(|text| text == "Could not fetch the PLEX price: ESI answered with status 503")
     });
+    // The error notice is left before the held copy is saved, so wait for the copy too.
+    settle(&mut harness, "the held copy", |_| copies(&dir).len() == 1);
     assert_eq!(plex.asked(), vec![PLEX_URL.to_owned()]);
     assert_eq!(stored_records(&dir), 1);
     let saved = copies(&dir);

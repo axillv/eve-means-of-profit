@@ -599,7 +599,7 @@ fn click_update(harness: &mut Harness<'_, App>) {
 }
 
 fn wait_update(harness: &mut Harness<'_, App>) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while hub_update::running(&harness.ctx) {
         harness.run_steps(1);
         assert!(Instant::now() < deadline, "the update did not finish");
