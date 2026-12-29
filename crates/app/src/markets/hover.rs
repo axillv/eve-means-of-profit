@@ -1,5 +1,14 @@
 //! The hover receipt of a Restock or Explore row: the asks, the player's position, demand,
 //! tags, restock lines, profits and buys, laid out from data the caller already worked out.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use egui::{Align, CornerRadius, Frame, Label, Layout, Margin, RichText, Sense, Ui, vec2};
 use mop_core::fees::{BrokerFee, broker_charge};
@@ -237,7 +246,9 @@ fn push_card_freight(
 ) {
     lines.push(ProfitLine {
         label: format!("Freight, {name}"),
-        value: format_cents(-freight_cents),
+        value: freight_cents
+            .checked_neg()
+            .map_or_else(|| "—".to_owned(), format_cents),
         tone: ValueTone::Plain,
         indent: false,
     });
@@ -265,7 +276,9 @@ fn push_card_freight(
         remaining = remaining.checked_sub(shown).unwrap_or(0);
         lines.push(ProfitLine {
             label,
-            value: format_cents(-shown),
+            value: shown
+                .checked_neg()
+                .map_or_else(|| "—".to_owned(), format_cents),
             tone: ValueTone::Mute,
             indent: true,
         });
@@ -297,28 +310,36 @@ fn push_cost_lines(
     });
     lines.push(ProfitLine {
         label: format!("Sales tax {}%", input.tax_rate.to_percent_string()),
-        value: format_cents(-tax_cents),
+        value: tax_cents
+            .checked_neg()
+            .map_or_else(|| "—".to_owned(), format_cents),
         tone: ValueTone::Plain,
         indent: false,
     });
     if let (Some(broker), Some(line)) = (sale_broker, input.sale_broker) {
         lines.push(ProfitLine {
             label: format!("Broker fee {}%", line.rate.to_percent_string()),
-            value: format_cents(-broker),
+            value: broker
+                .checked_neg()
+                .map_or_else(|| "—".to_owned(), format_cents),
             tone: ValueTone::Plain,
             indent: false,
         });
     }
     lines.push(ProfitLine {
         label: input.source_label.to_owned(),
-        value: format_cents(-source_cents),
+        value: source_cents
+            .checked_neg()
+            .map_or_else(|| "—".to_owned(), format_cents),
         tone: ValueTone::Plain,
         indent: false,
     });
     if let (Some(broker), Some(line)) = (source_broker, input.source_broker) {
         lines.push(ProfitLine {
             label: format!("Broker fee {}%", line.rate.to_percent_string()),
-            value: format_cents(-broker),
+            value: broker
+                .checked_neg()
+                .map_or_else(|| "—".to_owned(), format_cents),
             tone: ValueTone::Plain,
             indent: false,
         });
@@ -352,9 +373,13 @@ fn format_cents(cents: i128) -> String {
     let part = magnitude.checked_rem(100).unwrap_or(0);
     let digits = whole.to_string();
     let len = digits.len();
-    let mut grouped = String::with_capacity(len + len / 3 + 4);
+    let mut grouped = String::new();
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (len - index).is_multiple_of(3) {
+        if index > 0
+            && len
+                .checked_sub(index)
+                .is_some_and(|left| left.is_multiple_of(3))
+        {
             grouped.push(',');
         }
         grouped.push(digit);

@@ -1,5 +1,14 @@
 //! What the Build page's controls ask for. Every change is saved at once; the page then works itself
 //! out again from what is saved, so a change the store refuses never shows.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::collections::BTreeSet;
 
@@ -326,7 +335,8 @@ fn free_name(wanted: &str, taken: &BTreeSet<String>) -> String {
     let mut number = 2_u32;
     while taken.contains(&name) {
         name = format!("{wanted} {number}");
-        number += 1;
+        // A saved plan takes far more than one byte, so the set cannot hold 4 billion names.
+        number = number.saturating_add(1);
     }
     name
 }

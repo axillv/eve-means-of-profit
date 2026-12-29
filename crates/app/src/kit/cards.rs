@@ -1,5 +1,14 @@
 //! The table card, the setup card and the form card: the frames pages sit their content in, so no
 //! page builds its own.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use egui::{
     Align, Color32, Context, CornerRadius, Frame, Id, Layout, Modal, Rect, Response, RichText,
@@ -478,7 +487,8 @@ impl FormRows<'_> {
                 Stroke::new(1.0, self.style.row),
             );
         }
-        self.drawn += 1;
+        // Counts rows of one form in memory, far from the top of usize.
+        self.drawn = self.drawn.saturating_add(1);
         form_row_in(
             self.ui,
             self.style,

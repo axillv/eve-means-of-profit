@@ -2,6 +2,15 @@
 //! and the filters that say what counts. Each field is checked on every change, its error shows
 //! under it, and Save stays off while one has an error. Save runs on the worker; a refusal from the
 //! store stays in the window.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -966,7 +975,9 @@ fn load_freight(
     }
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for (_, name, _, _) in &raw {
-        *counts.entry(name.to_lowercase()).or_insert(0) += 1;
+        let count = counts.entry(name.to_lowercase()).or_insert(0);
+        // Counts freight services in memory, far from the top of usize.
+        *count = count.saturating_add(1);
     }
     let mut options: Vec<(i64, String)> = raw
         .into_iter()
@@ -1126,7 +1137,9 @@ fn left_column(ui: &mut Ui, cx: &mut Shared, form: &mut Form) {
                     close_popup(&mut form.popup);
                 }
                 PopupKey::FilterPlace(open_index) if open_index > index => {
-                    form.popup.open = Some(PopupKey::FilterPlace(open_index - 1));
+                    if let Some(previous) = open_index.checked_sub(1) {
+                        form.popup.open = Some(PopupKey::FilterPlace(previous));
+                    }
                 }
                 PopupKey::Group
                 | PopupKey::Freight
@@ -1500,7 +1513,8 @@ fn filter_card(
     dialog_form_card_with(
         ui,
         &style,
-        &format!("Filter {}", index + 1),
+        // The index is below the filter count, which fits in isize::MAX, so adding one cannot overflow.
+        &format!("Filter {}", index.saturating_add(1)),
         |ui| {
             if add_small_button(ui, &style, "Remove", ButtonKind::Plain).clicked() {
                 remove = true;
@@ -1789,7 +1803,8 @@ fn card_row<R>(ui: &mut Ui, style: &Style, drawn: &mut usize, add: impl FnOnce(&
             Stroke::new(1.0, style.row),
         );
     }
-    *drawn += 1;
+    // Counts rows drawn in one card, far from the top of usize.
+    *drawn = drawn.saturating_add(1);
     let inner = Rect::from_min_max(
         pos2(rect.left() + space::L, rect.top()),
         pos2(rect.right() - space::L, rect.bottom() - 1.0),

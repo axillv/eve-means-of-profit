@@ -1,4 +1,13 @@
 //! The Restock view: what to buy to keep the saved hub's stock list filled.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -639,9 +648,13 @@ fn cost_cell(row: &RestockRow, sep: Separators) -> Cell {
 fn grouped_with(value: u64, sep: Separators) -> String {
     let digits = value.to_string();
     let len = digits.len();
-    let mut out = String::with_capacity(len + len / 3);
+    let mut out = String::new();
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (len - index).is_multiple_of(3) {
+        if index > 0
+            && len
+                .checked_sub(index)
+                .is_some_and(|left| left.is_multiple_of(3))
+        {
             out.push(sep.group());
         }
         out.push(digit);
