@@ -265,6 +265,8 @@ fn reactions_tick_waits_for_a_reactions_facility() {
     );
     let lines = hover(&mut harness, Card::Parts, "Crystalline Carbonide", "Need");
     has_all(&lines, &["Need", "166", "To build"]);
+    harness.remove_cursor();
+    harness.run_steps(3);
 
     unfold(&mut harness, "Crystalline Carbonide", "Helium Fuel Block");
     assert_eq!(
@@ -391,4 +393,92 @@ fn an_edit_is_saved_at_once(restarted: &mut Harness<'_, App>) {
     click(restarted, "Cancel");
     assert_eq!(chip_value(restarted, "Products"), "× 11");
     assert!(shown(restarted, "Hobgoblin 10"));
+}
+
+const NEED: &str = "How many items the plan takes in total, including any already owned.";
+const MAKE: &str =
+    "Whether to build this part or buy it. Right-click to switch, if it can be built.";
+const REASON: &str =
+    "Why it says Build or Buy. The cheaper one wins, job fees included, unless it was set by hand.";
+const STAGE: &str = "How far along the plan is, from Planned to Sold. Updates by itself and never goes back. Click to set it by hand.";
+
+#[test]
+fn need_make_and_reason_say_what_they_mean_before_their_numbers() {
+    let env = make_env(&standard_facilities());
+    let mut harness = start(&env);
+    harness.run();
+    p3_plan(&mut harness);
+
+    let need = hover(&mut harness, Card::Parts, "Tritanium", "Need");
+    has_all(&need, &[NEED, "4,307", "Own", "1,000", "To buy", "3,307"]);
+    // The meaning sits directly above the receipt's first number.
+    let meaning = harness
+        .query_all_by_label(NEED)
+        .map(|node| node.rect())
+        .next()
+        .unwrap_or_else(|| panic!("the meaning shows in {need:?}"));
+    assert!(
+        harness
+            .query_all_by_label("4,307")
+            .map(|node| node.rect())
+            .any(|rect| rect.min.y >= meaning.max.y - 0.5 && rect.min.y - meaning.max.y < 24.0),
+        "{need:?}"
+    );
+
+    // A product and a mineral have nothing to compare, so only the meaning shows.
+    for name in ["Hobgoblin II", "Tritanium"] {
+        assert_eq!(hover(&mut harness, Card::Parts, name, "Make"), [MAKE]);
+        assert_eq!(hover(&mut harness, Card::Parts, name, "Reason"), [REASON]);
+    }
+    assert_eq!(hover(&mut harness, Card::Buy, "Tritanium", "Need"), [NEED]);
+}
+
+#[test]
+fn the_column_headers_say_what_they_mean() {
+    let env = make_env(&standard_facilities());
+    let mut harness = start(&env);
+    harness.run();
+    p3_plan(&mut harness);
+    for (label, count, meaning) in [("Need", 2, NEED), ("Make", 1, MAKE), ("Reason", 1, REASON)] {
+        harness.remove_cursor();
+        harness.run_steps(3);
+        let headers: Vec<egui::Pos2> = harness
+            .query_all_by_label(label)
+            .map(|node| node.rect().center())
+            .collect();
+        assert_eq!(headers.len(), count, "{label}");
+        for at in headers {
+            harness.remove_cursor();
+            harness.run_steps(3);
+            assert_eq!(crate::ui::hover_at(&mut harness, at), [meaning], "{label}");
+        }
+    }
+}
+
+/// What the Stage chip shows while the pointer rests on it.
+fn stage_hover(harness: &mut Harness<'_, App>) -> Vec<String> {
+    let chip = format!("Stage {}", chip_value(harness, "Stage"));
+    crate::build_ui::hover_text(harness, &chip)
+}
+
+#[test]
+fn the_stage_chip_says_what_it_means_and_who_set_it() {
+    let env = make_env(&standard_facilities());
+    let mut harness = start(&env);
+    harness.run();
+    p3_plan(&mut harness);
+    assert_eq!(
+        stage_hover(&mut harness),
+        [STAGE, "Follows your stock, jobs and orders."]
+    );
+    open_chip(&mut harness, "Stage");
+    assert!(
+        stage_hover(&mut harness).is_empty(),
+        "the tooltip stays hidden while the picker is open"
+    );
+    click(&mut harness, "Done");
+    assert_eq!(
+        stage_hover(&mut harness),
+        [STAGE, "Set by you. Automatic follows the game again."]
+    );
 }

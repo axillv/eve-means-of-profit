@@ -1,6 +1,15 @@
 //! The app's link to EVE: the login characters, their saved data, and the calls that fetch and name
 //! things. [`LiveEve`] is the real one. [`NoEve`] has no characters and no login; the tests use it
 //! where they do not need one.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -373,7 +382,9 @@ impl EveAccess for LiveEve {
                 let state = start.pkce.state().to_owned();
                 self.pending = Some(start);
                 Ok(PendingLogin::new(url, move |cancel| {
-                    let deadline = Instant::now() + LOGIN_WAIT;
+                    let Some(deadline) = Instant::now().checked_add(LOGIN_WAIT) else {
+                        return Err(EsiError::TimedOut);
+                    };
                     callback::wait_for_code(&state, deadline, cancel)
                 }))
             }

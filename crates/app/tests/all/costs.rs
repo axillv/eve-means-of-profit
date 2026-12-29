@@ -465,6 +465,28 @@ mod tests {
         }
     }
 
+    /// Checks the hover shows `meaning` directly above the receipt's first line `first`.
+    fn meaning_above(harness: &Harness<'_, App>, meaning: &str, first: &str) {
+        let meaning = harness
+            .query_all_by_label(meaning)
+            .map(|node| node.rect())
+            .next()
+            .unwrap_or_else(|| panic!("no hover line {meaning:?}"));
+        let directly_above = harness
+            .query_all_by_label(first)
+            .map(|node| node.rect())
+            .any(|rect| {
+                rect.min.y >= meaning.max.y - 0.5
+                    && rect.min.y - meaning.max.y < 24.0
+                    && rect.min.x <= meaning.max.x
+                    && rect.max.x >= meaning.min.x
+            });
+        assert!(
+            directly_above,
+            "{meaning:?} is not directly above {first:?}"
+        );
+    }
+
     const II_COST: &str = "125,587";
 
     #[test]
@@ -484,6 +506,67 @@ mod tests {
         );
     }
 
+    /// Checks the Make and Reason hovers and the mineral need amounts after Reset choices.
+    fn check_reset_choices(harness: &mut Harness<'_, App>) {
+        let make = build_ui::hover(harness, Card::Parts, "Hobgoblin I", "Make");
+        has_all(
+            &make,
+            &[
+                "Whether to build this part or buy it. Right-click to switch, if it can be built.",
+                "Materials/unit",
+                "3,886.00",
+                "Job cost/unit",
+                "384.70",
+                "4,270.70",
+                "27,500.00",
+                "Buy instead",
+                "Build saves/unit",
+                "23,229.30",
+            ],
+        );
+        meaning_above(
+            harness,
+            "Whether to build this part or buy it. Right-click to switch, if it can be built.",
+            "Materials/unit",
+        );
+        let reason = build_ui::hover(harness, Card::Parts, "Hobgoblin I", "Reason");
+        has_all(
+            &reason,
+            &[
+                "Why it says Build or Buy. The cheaper one wins, job fees included, unless it was set by hand.",
+                "Materials/unit",
+                "3,886.00",
+                "Job cost/unit",
+                "384.70",
+                "4,270.70",
+                "27,500.00",
+                "Buy instead",
+                "Build saves/unit",
+                "23,229.30",
+            ],
+        );
+        meaning_above(
+            harness,
+            "Why it says Build or Buy. The cheaper one wins, job fees included, unless it was set by hand.",
+            "Materials/unit",
+        );
+        harness.remove_cursor();
+        harness.run_steps(3);
+        for (name, need) in [
+            ("Tritanium", "5,040"),
+            ("Pyerite", "70"),
+            ("Isogen", "40"),
+            ("Nocxium", "20"),
+        ] {
+            let cells = build_ui::row(harness, Card::Parts, name);
+            assert_eq!(
+                cells.last().map(String::as_str),
+                Some(need),
+                "{name}: {cells:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_bought_part_suggests_building_it_and_reset_choices_takes_the_cheaper_way() {
         let env = make_env(&Setup::standard());
@@ -499,6 +582,7 @@ mod tests {
         has_all(
             &make,
             &[
+                "Whether to build this part or buy it. Right-click to switch, if it can be built.",
                 "Build",
                 "Forge sell 5%",
                 "4,270.70",
@@ -508,6 +592,11 @@ mod tests {
                 "Build saves/unit",
                 "23,229.30",
             ],
+        );
+        meaning_above(
+            &harness,
+            "Whether to build this part or buy it. Right-click to switch, if it can be built.",
+            "Build",
         );
         build_ui::click(&mut harness, "Reset choices");
         harness.run_steps(4);
@@ -530,34 +619,7 @@ mod tests {
                 "Build, 84% cheaper",
             ],
         );
-        let make = build_ui::hover(&mut harness, Card::Parts, "Hobgoblin I", "Make");
-        has_all(
-            &make,
-            &[
-                "Materials/unit",
-                "3,886.00",
-                "Job cost/unit",
-                "384.70",
-                "4,270.70",
-                "27,500.00",
-                "Buy instead",
-                "Build saves/unit",
-                "23,229.30",
-            ],
-        );
-        for (name, need) in [
-            ("Tritanium", "5,040"),
-            ("Pyerite", "70"),
-            ("Isogen", "40"),
-            ("Nocxium", "20"),
-        ] {
-            let cells = build_ui::row(&harness, Card::Parts, name);
-            assert_eq!(
-                cells.last().map(String::as_str),
-                Some(need),
-                "{name}: {cells:?}"
-            );
-        }
+        check_reset_choices(&mut harness);
         let id = harness.state().build_plan().expect("a plan on screen");
         let record = harness
             .state_mut()

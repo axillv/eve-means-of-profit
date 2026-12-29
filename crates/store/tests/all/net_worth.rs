@@ -224,6 +224,49 @@ mod tests {
     }
 
     #[test]
+    fn imported_contracts_can_be_negative_and_read_back_exactly() {
+        let (_dir, _path, mut store) = open_temp();
+        let parts = BTreeMap::from([
+            (Part::Assets, money("4450000000.00")),
+            (Part::Wallet, money("1200000000.00")),
+            (Part::Contracts, money("-150000000.00")),
+        ]);
+        let record = imported(a(), 1_000, parts);
+
+        let report = store
+            .import_records(std::slice::from_ref(&record))
+            .expect("import");
+
+        assert_eq!(report.added, 1);
+        assert_eq!(store.records(0, 2_000).expect("records"), vec![record]);
+    }
+
+    #[test]
+    fn a_part_below_zero_other_than_contracts_refuses_the_whole_import() {
+        let (_dir, path, mut store) = open_temp();
+        let name = CharacterKey::Name("TEST-NAME".to_owned());
+        let first = imported(name.clone(), 1_000, imported_jeve());
+        let second = imported(
+            name,
+            2_000,
+            BTreeMap::from([(Part::Wallet, Money::from_ten_thousandths(-1))]),
+        );
+        let before = store.records(0, 10_000).expect("records");
+
+        let err = store
+            .import_records(&[first, second])
+            .expect_err("must refuse");
+
+        assert!(
+            matches!(&err, StoreError::BadData(what) if what.contains("Wallet")),
+            "{err}"
+        );
+        assert_eq!(store.records(0, 10_000).expect("records"), before);
+        assert_eq!(count_rows(&path, "net_worth_records"), 0);
+        assert_eq!(count_rows(&path, "net_worth_imported"), 0);
+    }
+
+    #[test]
     fn a_seen_record_in_an_import_writes_nothing() {
         let (_dir, _path, mut store) = open_temp();
         let name = CharacterKey::Name("TEST-NAME".to_owned());

@@ -1,4 +1,13 @@
 //! The Contracts page: the setup card, and one table of contracts whose items open under them.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::cell::Cell as Flag;
 use std::collections::{BTreeMap, BTreeSet};
@@ -732,7 +741,9 @@ fn side_words(side: &Side, sep: Separators, full: bool) -> String {
 
 fn side_cell(side: &Side, sep: Separators) -> Cell {
     let key = match side.isk {
-        Some(isk) if isk > Money::ZERO => SortKey::Int(-i128::from(isk.ten_thousandths())),
+        Some(isk) if isk > Money::ZERO => i128::from(isk.ten_thousandths())
+            .checked_neg()
+            .map_or(SortKey::Missing, SortKey::Int),
         _ => SortKey::Missing,
     };
     shown_cell(side_words(side, sep, false), key)

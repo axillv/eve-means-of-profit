@@ -653,6 +653,21 @@ CREATE TABLE net_worth_hidden_points (
 );
 ";
 
+/// The negative contracts step of the user database layout: jEve's Contracts amount is a
+/// correction that may be below zero, while every other imported part stays at zero or above.
+const NEGATIVE_CONTRACTS_LAYOUT: &str = "
+CREATE TABLE net_worth_imported_new (
+    record_id INTEGER NOT NULL REFERENCES net_worth_records (id),
+    part INTEGER NOT NULL CHECK (part BETWEEN 0 AND 7),
+    amount INTEGER NOT NULL CHECK (amount >= 0 OR part = 6),
+    PRIMARY KEY (record_id, part)
+) WITHOUT ROWID;
+INSERT INTO net_worth_imported_new (record_id, part, amount)
+    SELECT record_id, part, amount FROM net_worth_imported;
+DROP TABLE net_worth_imported;
+ALTER TABLE net_worth_imported_new RENAME TO net_worth_imported;
+";
+
 /// The character skills step of the user database layout: each character's skill levels and NPC
 /// standings with the times they were read, a hub's chosen seller and each plan item's chosen
 /// inventor. Old fee settings and invention skill settings stay as they are.
@@ -716,6 +731,10 @@ const STEPS: &[Step] = &[
     },
     Step {
         sql: HIDDEN_POINTS_LAYOUT,
+        after: None,
+    },
+    Step {
+        sql: NEGATIVE_CONTRACTS_LAYOUT,
         after: None,
     },
     Step {
