@@ -504,6 +504,9 @@ mod gates {
         ) {
             return false;
         }
+        if restore.contains("fail-on-cache-miss: true") || restore.contains("lookup-only: true") {
+            return false;
+        }
         if !restore.contains("uses: actions/cache/restore@v4\n")
             || !restore.contains(cache_path)
             || !restore.contains(
@@ -542,6 +545,7 @@ mod gates {
             position("Lint"),
             position("Test"),
             position("Save Cargo build cache"),
+            position("Upload picture differences"),
         ) {
             (
                 Some(toolchain),
@@ -550,7 +554,14 @@ mod gates {
                 Some(lint),
                 Some(test),
                 Some(save),
-            ) => toolchain < restore && restore < hardware && hardware < lint && test < save,
+                Some(upload),
+            ) => {
+                toolchain < restore
+                    && restore < hardware
+                    && hardware < lint
+                    && test < save
+                    && save < upload
+            }
             _ => false,
         }
     }
@@ -570,6 +581,14 @@ mod gates {
             (
                 "uses: actions/cache/restore@v4",
                 "uses: actions/cache/restore@v3",
+            ),
+            (
+                "uses: actions/cache/restore@v4\n",
+                "uses: actions/cache/restore@v4\n          fail-on-cache-miss: true\n",
+            ),
+            (
+                "uses: actions/cache/restore@v4\n",
+                "uses: actions/cache/restore@v4\n          lookup-only: true\n",
             ),
             ("            target\n", ""),
             ("-${{ github.sha }}\n", "\n"),
