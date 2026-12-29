@@ -8,6 +8,23 @@ use mop_core::stockpile::{
 const HOBGOBLIN_II: u32 = 2_456;
 const RIFTER: u32 = 587;
 
+const NEED: &str = "How many items the plan takes in total, including any already owned.";
+const MAKE: &str =
+    "Whether to build this part or buy it. Right-click to switch, if it can be built.";
+const REASON: &str =
+    "Why it says Build or Buy. The cheaper one wins, job fees included, unless it was set by hand.";
+const STAGE: &str = "How far along the plan is, from Planned to Sold. Updates by itself and never goes back. Click to set it by hand.";
+
+/// Checks the hover shows each of `wanted` as a line.
+fn has_all(lines: &[String], wanted: &[&str]) {
+    for text in wanted {
+        assert!(
+            lines.iter().any(|line| line == text),
+            "{text:?} is not in {lines:?}"
+        );
+    }
+}
+
 /// A stockpile that is short of two items the game data can build.
 fn kit(env: &Env) {
     let mut store = Store::open(&env.data.join("user.sqlite"), 0)
@@ -68,8 +85,50 @@ fn the_pictures_of_the_build_page_are_taken() {
         "Particle Accelerator Unit",
         "Reason",
     );
-    assert!(!lines.is_empty(), "the hover shows");
+    has_all(&lines, &[REASON, "Make", "Buy/unit"]);
     crate::ui::picture(&mut harness, "build-hover");
+    harness.remove_cursor();
+    harness.run();
+
+    let need = build_ui::hover(
+        &mut harness,
+        Card::Parts,
+        "Particle Accelerator Unit",
+        "Need",
+    );
+    has_all(&need, &[NEED, "Blueprint", "To build"]);
+    crate::ui::picture(&mut harness, "build-hover-need");
+    harness.remove_cursor();
+    harness.run();
+
+    let make = build_ui::hover(
+        &mut harness,
+        Card::Parts,
+        "Particle Accelerator Unit",
+        "Make",
+    );
+    has_all(&make, &[MAKE, "Make", "Buy/unit"]);
+    crate::ui::picture(&mut harness, "build-hover-make");
+    harness.remove_cursor();
+    harness.run();
+
+    let chip = format!("Stage {}", build_ui::chip_value(&harness, "Stage"));
+    let stage = build_ui::hover_text(&mut harness, &chip);
+    assert_eq!(stage, [STAGE, "Follows your stock, jobs and orders."]);
+    crate::ui::picture(&mut harness, "build-hover-stage");
+    harness.remove_cursor();
+    harness.run();
+
+    let split = harness.get_by_label("Buy list").rect().min.x;
+    let at = harness
+        .query_all_by_label("Need")
+        .map(|node| node.rect())
+        .find(|rect| rect.center().x > split)
+        .expect("the Buy list Need header")
+        .center();
+    let header = crate::ui::hover_at(&mut harness, at);
+    assert_eq!(header, [NEED]);
+    crate::ui::picture(&mut harness, "build-hover-need-header");
     harness.remove_cursor();
     harness.run();
 

@@ -3,15 +3,15 @@
 
 use egui::epaint::Mesh;
 use egui::{
-    Align, Align2, Area, Color32, FontId, Frame, Id, Layout, Order, Painter, Popup, Pos2, Rect,
-    RichText, Sense, Shape, Stroke, Ui, WidgetInfo, WidgetType, pos2, vec2,
+    Align, Align2, Area, Color32, CornerRadius, FontId, Frame, Id, Layout, Order, Painter, Popup,
+    Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, WidgetInfo, WidgetType, pos2, vec2,
 };
 use mop_core::money::Money;
 use mop_core::price_history::day_of;
 
 use crate::Shared;
 use crate::kit::fmt::{self, Separators};
-use crate::kit::notes::{self, Receipt};
+use crate::kit::notes::{self, DetailLine, DetailReceipt, ValueTone};
 use crate::kit::numbers;
 use crate::net_worth::model::{Band, Day, Model, moment_text};
 use crate::orders::rows::civil_from_days;
@@ -31,6 +31,14 @@ const BELOW: f32 = 22.0;
 const AXIS_GAP: f32 = space::S;
 /// The width of the total line.
 const TOTAL_WIDTH: f32 = 2.0;
+/// The width of a negative day's bar when it is the only day.
+const NEGATIVE_MIN_WIDTH: f32 = 6.0;
+/// The greatest width of a negative day's bar.
+const NEGATIVE_MAX_WIDTH: f32 = 12.0;
+/// The least height of a negative day's bar.
+const NEGATIVE_MIN_HEIGHT: f32 = 4.0;
+/// The seconds in a day, the width of a negative day's bar's day step.
+const DAY_SECS: i64 = 86_400;
 /// The radius of a lone day's dot.
 const DOT_RADIUS: f32 = 3.0;
 /// The radius of the hover dot, its panel-coloured edge included.
@@ -69,24 +77,23 @@ pub fn show(ui: &mut Ui, cx: &Shared, model: &Model, menu: &mut Option<i64>) -> 
         ),
     );
     let painter = ui.painter().clone();
+    let tops = tops_of(model);
     let axis_top = model
         .axis
         .last()
         .copied()
         .filter(|top| *top > Money::ZERO)
         .unwrap_or_else(|| {
-            model
-                .days
-                .iter()
-                .map(|day| day.total)
+            tops.iter()
+                .filter_map(|held| held.last().copied())
                 .max()
                 .unwrap_or(Money::ZERO)
         });
-    let tops = tops_of(model);
     draw_axis(&painter, plot, &style, &sep, model, axis_top);
     draw_areas(&painter, plot, model, axis_top, &tops);
     draw_band_lines(&painter, plot, &style, model, axis_top, &tops);
     draw_total(&painter, plot, &style, model, axis_top);
+    draw_negatives(&painter, plot, &style, model, axis_top, &tops);
     draw_band_names(&painter, plot, &style, model, axis_top, &tops);
     draw_day_labels(&painter, plot, &style, model);
 
@@ -172,20 +179,21 @@ fn mark_day(
 
 /// The cumulative tops of each band on each day.
 fn tops_of(model: &Model) -> Vec<Vec<Money>> {
-    model
-        .days
-        .iter()
-        .map(|day| {
-            let mut sum = Money::ZERO;
-            let mut tops = Vec::with_capacity(day.values.len());
-            for value in &day.values {
-                // The model built the same checked sum for this day; it cannot overflow here.
-                sum = sum.checked_add(value.amount).unwrap_or(Money::ZERO);
-                tops.push(sum);
-            }
-            tops
-        })
-        .collect()
+    model.days.iter().map(day_tops).collect()
+}
+
+/// The cumulative tops of one day's bands, only parts above zero adding height.
+fn day_tops(day: &Day) -> Vec<Money> {
+    let mut sum = Money::ZERO;
+    let mut tops = Vec::with_capacity(day.values.len());
+    for value in &day.values {
+        if value.amount > Money::ZERO {
+            // The model built the same checked sum when it set the axis; it cannot overflow here.
+            sum = sum.checked_add(value.amount).unwrap_or(Money::ZERO);
+        }
+        tops.push(sum);
+    }
+    tops
 }
 
 /// The band's colour from the theme.
@@ -354,6 +362,65 @@ fn draw_total(painter: &Painter, plot: Rect, style: &theme::Style, model: &Model
     }
 }
 
+/// The red bars of the days with a part below zero: from the stack top down to the true total.
+fn draw_negatives(
+    painter: &Painter,
+    plot: Rect,
+    style: &theme::Style,
+    model: &Model,
+    axis_top: Money,
+    tops: &[Vec<Money>],
+) {
+    let first_at = model.days.first().map_or(0, |day| day.at);
+    let last_at = model.days.last().map_or(0, |day| day.at);
+    let width = negative_width(first_at, last_at, plot);
+    for (day_index, day) in model.days.iter().enumerate() {
+        if !day.values.iter().any(|value| value.amount < Money::ZERO) {
+            continue;
+        }
+        let stack_top = tops
+            .get(day_index)
+            .and_then(|held| held.last())
+            .copied()
+            .unwrap_or(Money::ZERO);
+        let x = x_of(day.at, first_at, last_at, plot);
+        let bar = negative_bar(plot, x, width, stack_top, day.total, axis_top);
+        painter.rect_filled(bar, CornerRadius::ZERO, style.neg);
+    }
+}
+
+/// The red bar of one day with a part below zero, kept inside the plot.
+fn negative_bar(
+    plot: Rect,
+    x: f32,
+    width: f32,
+    stack_top: Money,
+    total: Money,
+    axis_top: Money,
+) -> Rect {
+    let mut top_y = y_of(stack_top, axis_top, plot);
+    let mut bottom_y = y_of(total, axis_top, plot).max(top_y + NEGATIVE_MIN_HEIGHT);
+    if bottom_y > plot.max.y {
+        bottom_y = plot.max.y;
+        top_y = bottom_y - NEGATIVE_MIN_HEIGHT;
+    }
+    Rect::from_min_max(
+        pos2(x - width / 2.0, top_y),
+        pos2(x + width / 2.0, bottom_y),
+    )
+}
+
+/// The width of a negative day's bar: one day step across the plot, within the least and greatest.
+fn negative_width(first_at: i64, last_at: i64, plot: Rect) -> f32 {
+    let Some(span) = last_at.checked_sub(first_at) else {
+        return NEGATIVE_MIN_WIDTH;
+    };
+    if span <= 0 {
+        return NEGATIVE_MIN_WIDTH;
+    }
+    (fraction(DAY_SECS, span) * plot.width()).min(NEGATIVE_MAX_WIDTH)
+}
+
 /// The band names to the right of the plot.
 fn draw_band_names(
     painter: &Painter,
@@ -453,7 +520,7 @@ fn hover(
     };
     let x = mark_day(painter, plot, style, model, axis_top, day);
 
-    let mut rows: Vec<(&str, String)> = Vec::new();
+    let mut rows: Vec<(&str, String, ValueTone)> = Vec::new();
     for (index, band) in model.bands.iter().enumerate() {
         let Some(value) = day.values.get(index) else {
             continue;
@@ -466,11 +533,21 @@ fn hover(
         } else {
             with_minus(fmt::isk(value.amount, *sep))
         };
-        rows.push((band.label(), shown));
+        let tone = if value.amount < Money::ZERO {
+            ValueTone::Bad
+        } else {
+            ValueTone::Plain
+        };
+        rows.push((band.label(), shown, tone));
     }
-    let refs: Vec<(&str, &str)> = rows
+    let lines: Vec<DetailLine<'_>> = rows
         .iter()
-        .map(|(label, value)| (*label, value.as_str()))
+        .map(|(label, value, tone)| DetailLine {
+            label,
+            value: value.as_str(),
+            tone: *tone,
+            indent: false,
+        })
         .collect();
     let total_text = with_minus(fmt::isk(day.total, *sep));
     let mut source = day.source.clone();
@@ -479,14 +556,20 @@ fn hover(
         source.push_str(&day.older.join(", "));
     }
     let title = day_title(day.at);
-    let receipt = Receipt {
+    let total = DetailLine {
+        label: "Total",
+        value: total_text.as_str(),
+        tone: ValueTone::Plain,
+        indent: false,
+    };
+    let receipt = DetailReceipt {
         title: &title,
         subtitle: Some("Net worth"),
-        lines: &refs,
-        total: ("Total", total_text.as_str()),
+        lines: &lines,
+        total,
         source: source.as_str(),
     };
-    let (width, height) = receipt_size(ui, style, &receipt, refs.len());
+    let (width, height) = receipt_size(ui, style, &receipt, lines.len());
     let screen = ui.ctx().content_rect();
     let mut left = x + space::M;
     if left + width > screen.right() - WINDOW_MARGIN {
@@ -503,12 +586,17 @@ fn hover(
         .show(ui.ctx(), |ui| {
             Frame::popup(ui.style())
                 .inner_margin(0.0)
-                .show(ui, |ui| notes::receipt(ui, style, &receipt));
+                .show(ui, |ui| notes::detailed_receipt(ui, style, &receipt));
         });
 }
 
 /// The width and approximate height of a receipt.
-fn receipt_size(ui: &Ui, style: &theme::Style, receipt: &Receipt<'_>, lines: usize) -> (f32, f32) {
+fn receipt_size(
+    ui: &Ui,
+    style: &theme::Style,
+    receipt: &DetailReceipt<'_>,
+    lines: usize,
+) -> (f32, f32) {
     let small = text::SMALL.font();
     let body = text::BODY.font();
     let strong = text::Text {
@@ -528,12 +616,15 @@ fn receipt_size(ui: &Ui, style: &theme::Style, receipt: &Receipt<'_>, lines: usi
         .subtitle
         .map_or(0.0, |sub| space::S + width_of(sub, body));
     width = width.max(title + subtitle);
-    for (label, value) in receipt.lines {
-        width =
-            width.max(width_of(label, small.clone()) + width_of(value, small.clone()) + space::L);
+    for line in receipt.lines {
+        width = width.max(
+            width_of(line.label, small.clone()) + width_of(line.value, small.clone()) + space::L,
+        );
     }
     width = width.max(
-        width_of(receipt.total.0, strong.clone()) + width_of(receipt.total.1, strong) + space::L,
+        width_of(receipt.total.label, strong.clone())
+            + width_of(receipt.total.value, strong)
+            + space::L,
     );
     for line in receipt.source.split('\n') {
         width = width.max(width_of(line, small.clone()));
@@ -647,6 +738,88 @@ mod tests {
             (y_of(isk("6,025,000.00"), isk("12,050,000.00"), plot) - plot.center().y).abs() < 0.01
         );
         assert!((y_of(isk("1,000.00"), Money::ZERO, plot) - plot.max.y).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_part_below_zero_adds_no_stack_height() {
+        let day = Day {
+            at: 0,
+            total: isk("5,500,000,000.00"),
+            values: vec![
+                crate::net_worth::model::Value {
+                    amount: isk("4,450,000,000.00"),
+                    incomplete: false,
+                },
+                crate::net_worth::model::Value {
+                    amount: isk("1,200,000,000.00"),
+                    incomplete: false,
+                },
+                crate::net_worth::model::Value {
+                    amount: isk("-150,000,000.00"),
+                    incomplete: false,
+                },
+            ],
+            older: Vec::new(),
+            source: "jEve".to_owned(),
+        };
+        assert_eq!(
+            day_tops(&day),
+            vec![
+                isk("4,450,000,000.00"),
+                isk("5,650,000,000.00"),
+                isk("5,650,000,000.00"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lone_day_bar_has_the_least_width() {
+        let plot = plot();
+        assert!((negative_width(7, 7, plot) - NEGATIVE_MIN_WIDTH).abs() < 0.01);
+        assert!((negative_width(10, 5, plot) - NEGATIVE_MIN_WIDTH).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_short_range_bar_keeps_the_greatest_width() {
+        let plot = plot();
+        assert!((negative_width(0, 1_800, plot) - NEGATIVE_MAX_WIDTH).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_ninety_day_bar_keeps_its_one_day_step() {
+        let plot = plot();
+        let span = 90 * DAY_SECS;
+        let step = fraction(DAY_SECS, span) * plot.width();
+        assert!(step <= NEGATIVE_MAX_WIDTH);
+        assert!((negative_width(0, span, plot) - step).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_negative_day_bar_starts_inside_the_plot() {
+        let plot = plot();
+        let day = Day {
+            at: 0,
+            total: isk("-150,000,000.00"),
+            values: vec![crate::net_worth::model::Value {
+                amount: isk("-150,000,000.00"),
+                incomplete: false,
+            }],
+            older: Vec::new(),
+            source: "jEve".to_owned(),
+        };
+        let tops = day_tops(&day);
+        let stack_top = tops.last().copied().unwrap_or(Money::ZERO);
+        let width = negative_width(0, DAY_SECS, plot);
+        let bar = negative_bar(
+            plot,
+            plot.center().x,
+            width,
+            stack_top,
+            day.total,
+            isk("5,000,000,000.00"),
+        );
+        assert!((bar.max.y - plot.max.y).abs() < 0.01);
+        assert!((bar.height() - NEGATIVE_MIN_HEIGHT).abs() < 0.01);
     }
 
     #[test]
