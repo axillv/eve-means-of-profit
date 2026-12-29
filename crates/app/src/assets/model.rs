@@ -781,57 +781,6 @@ pub(super) const PRICE_COLUMNS: [PriceColumn; 3] = [
     },
 ];
 
-/// The optional price columns this session shows.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct PriceColumns {
-    pub(super) forge_sell: bool,
-    pub(super) forge_buy: bool,
-    pub(super) sell_average: bool,
-}
-
-impl PriceColumns {
-    /// The ticked columns a saved setting names; ids it does not know are left out.
-    pub(super) fn from_text(text: &str) -> Self {
-        let mut columns = Self::default();
-        for id in text.split(',') {
-            columns.set(id, true);
-        }
-        columns
-    }
-
-    /// The setting's text: the ticked ids in [`PRICE_COLUMNS`] order, joined by commas.
-    pub(super) fn text(self) -> String {
-        PRICE_COLUMNS
-            .iter()
-            .filter(|column| self.shown(column.id))
-            .map(|column| column.id)
-            .collect::<Vec<_>>()
-            .join(",")
-    }
-
-    pub(super) fn shown(self, id: &str) -> bool {
-        match id {
-            "forge_sell" => self.forge_sell,
-            "forge_buy" => self.forge_buy,
-            "sell_average" => self.sell_average,
-            _ => false,
-        }
-    }
-
-    pub(super) fn set(&mut self, id: &str, shown: bool) {
-        match id {
-            "forge_sell" => self.forge_sell = shown,
-            "forge_buy" => self.forge_buy = shown,
-            "sell_average" => self.sell_average = shown,
-            _ => {}
-        }
-    }
-
-    pub(super) fn any(self) -> bool {
-        self.forge_sell || self.forge_buy || self.sell_average
-    }
-}
-
 /// One stack, ready to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Stack {
@@ -981,14 +930,13 @@ pub(super) struct Items {
 }
 
 /// Builds the stack table for the picked characters, one spot, the search text and the chosen
-/// grouping and price columns.
+/// grouping.
 pub(super) fn items(
     facts: &Facts,
     pick: &Pick,
     spot: &Spot,
     query: &str,
     group: Group,
-    columns: PriceColumns,
     sep: Separators,
 ) -> Items {
     let picked = picked_assets(facts, pick);
@@ -1015,7 +963,7 @@ pub(super) fn items(
         spot,
         Spot::Place(_) | Spot::Loose(_, _) | Spot::Container(_)
     );
-    let (rows, index, groups) = build_rows(&entries, group, columns, sep, in_column);
+    let (rows, index, groups) = build_rows(&entries, group, sep, in_column);
     Items {
         entries,
         rows,
@@ -1237,7 +1185,6 @@ fn sort_entries(entries: &mut [Stack]) {
 fn build_rows(
     entries: &[Stack],
     group: Group,
-    prices: PriceColumns,
     sep: Separators,
     in_column: bool,
 ) -> (Vec<Row>, HashMap<u64, usize>, HashMap<u64, GroupDetail>) {
@@ -1245,7 +1192,7 @@ fn build_rows(
         Group::None => {
             let rows = entries
                 .iter()
-                .map(|entry| row(entry, 0, prices, sep, in_column))
+                .map(|entry| row(entry, 0, sep, in_column))
                 .collect();
             let index = entries
                 .iter()
@@ -1255,7 +1202,7 @@ fn build_rows(
             (rows, index, HashMap::new())
         }
         Group::Place | Group::Character | Group::Item => {
-            grouped_rows(entries, group, prices, sep, in_column)
+            grouped_rows(entries, group, sep, in_column)
         }
     }
 }
@@ -1265,7 +1212,6 @@ fn build_rows(
 fn grouped_rows(
     entries: &[Stack],
     group: Group,
-    prices: PriceColumns,
     sep: Separators,
     in_column: bool,
 ) -> (Vec<Row>, HashMap<u64, usize>, HashMap<u64, GroupDetail>) {
@@ -1302,7 +1248,7 @@ fn grouped_rows(
                 sum.add(entry);
             }
         }
-        rows.push(group_row(group_key, &label, &sum, group, prices, sep));
+        rows.push(group_row(group_key, &label, &sum, group, sep));
         groups.insert(
             group_key,
             GroupDetail {
@@ -1314,7 +1260,7 @@ fn grouped_rows(
         for position in members {
             if let Some(entry) = entries.get(position) {
                 index.insert(item_key(entry.item_id), position);
-                rows.push(row(entry, 1, prices, sep, in_column));
+                rows.push(row(entry, 1, sep, in_column));
             }
         }
     }
@@ -1473,8 +1419,8 @@ fn price_cell(amount: Option<Money>, sep: Separators) -> Cell {
 }
 
 /// The cells of one stack.
-fn row(entry: &Stack, depth: u32, prices: PriceColumns, sep: Separators, in_column: bool) -> Row {
-    let mut cells = vec![
+fn row(entry: &Stack, depth: u32, sep: Separators, in_column: bool) -> Row {
+    let cells = vec![
         text_cell(&entry.name),
         text_cell(&entry.character),
         text_cell(if in_column {
@@ -1487,16 +1433,10 @@ fn row(entry: &Stack, depth: u32, prices: PriceColumns, sep: Separators, in_colu
             .volume
             .map_or_else(missing_cell, |volume| volume_cell(volume, sep)),
         value_cell(entry, sep),
+        price_cell(entry.forge_sell, sep),
+        price_cell(entry.forge_buy, sep),
+        price_cell(entry.sell_average, sep),
     ];
-    if prices.forge_sell {
-        cells.push(price_cell(entry.forge_sell, sep));
-    }
-    if prices.forge_buy {
-        cells.push(price_cell(entry.forge_buy, sep));
-    }
-    if prices.sell_average {
-        cells.push(price_cell(entry.sell_average, sep));
-    }
     Row {
         key: item_key(entry.item_id),
         depth,
@@ -1506,21 +1446,14 @@ fn row(entry: &Stack, depth: u32, prices: PriceColumns, sep: Separators, in_colu
 
 /// The cells of a group row: the name, the summed volume and value, and for `Item` the summed
 /// units.
-fn group_row(
-    key: u64,
-    label: &str,
-    sum: &GroupSum,
-    group: Group,
-    prices: PriceColumns,
-    sep: Separators,
-) -> Row {
+fn group_row(key: u64, label: &str, sum: &GroupSum, group: Group, sep: Separators) -> Row {
     let units = if group == Group::Item {
         sum.units
             .map_or_else(missing_cell, |units| units_cell(units, sep))
     } else {
         missing_cell()
     };
-    let mut cells = vec![
+    let cells = vec![
         text_cell(label),
         text_cell(""),
         text_cell(""),
@@ -1533,15 +1466,10 @@ fn group_row(
                 SortKey::Int(i128::from(value.ten_thousandths())),
             )
         }),
+        missing_cell(),
+        missing_cell(),
+        missing_cell(),
     ];
-    if prices.any() {
-        cells.extend(
-            [prices.forge_sell, prices.forge_buy, prices.sell_average]
-                .into_iter()
-                .filter(|shown| *shown)
-                .map(|_| missing_cell()),
-        );
-    }
     Row {
         key,
         depth: 0,
@@ -2070,15 +1998,7 @@ mod tests {
 
     #[test]
     fn container_names_replace_the_type_name_in_places_and_items() {
-        let data = items(
-            &facts(),
-            &Pick::All,
-            &Spot::All,
-            "",
-            Group::None,
-            PriceColumns::default(),
-            CommaDot,
-        );
+        let data = items(&facts(), &Pick::All, &Spot::All, "", Group::None, CommaDot);
         let built = places_of(&facts());
         assert!(
             built
@@ -2154,15 +2074,7 @@ mod tests {
             jita.value.map(|value| value.ten_thousandths()),
             Some(5_655_200_000)
         );
-        let data = items(
-            &facts(),
-            &Pick::All,
-            &Spot::All,
-            "",
-            Group::None,
-            PriceColumns::default(),
-            CommaDot,
-        );
+        let data = items(&facts(), &Pick::All, &Spot::All, "", Group::None, CommaDot);
         let blueprint = find(&data, 5_002);
         assert!(!blueprint.valued);
         assert!(!blueprint.unpriced);
@@ -2394,18 +2306,20 @@ mod tests {
 
     #[test]
     fn all_places_lists_each_stack_with_its_units_volume_and_value() {
-        let data = items(
-            &facts(),
-            &Pick::All,
-            &Spot::All,
-            "",
-            Group::None,
-            PriceColumns::default(),
-            CommaDot,
-        );
+        let data = items(&facts(), &Pick::All, &Spot::All, "", Group::None, CommaDot);
         assert_eq!(
             text(&data.rows[0]),
-            vec!["Rifter", "Main", "Jita 4-4", "1", "27,289", "505,000",]
+            vec![
+                "Rifter",
+                "Main",
+                "Jita 4-4",
+                "1",
+                "27,289",
+                "505,000",
+                "500,000",
+                fmt::MISSING,
+                "503,000",
+            ]
         );
         assert_eq!(
             text(&data.rows[1]),
@@ -2416,6 +2330,9 @@ mod tests {
                 "120",
                 "4.8",
                 "57,600",
+                "478.60",
+                "450.00",
+                "479.20",
             ]
         );
         assert_eq!(
@@ -2427,6 +2344,9 @@ mod tests {
                 "60",
                 "2.4",
                 "28,800",
+                "478.60",
+                "450.00",
+                "479.20",
             ]
         );
         assert_eq!(
@@ -2438,6 +2358,9 @@ mod tests {
                 "40",
                 "1.6",
                 "19,200",
+                "478.60",
+                "450.00",
+                "479.20",
             ]
         );
         let ram_inside = find(&data, 9_002);
@@ -2445,7 +2368,17 @@ mod tests {
         let row = row_for(&data, 9_002);
         assert_eq!(
             text(row),
-            vec!["R.A.M.- Robotics", "Main", "Jita 4-4", "10", "0.4", "4,800",]
+            vec![
+                "R.A.M.- Robotics",
+                "Main",
+                "Jita 4-4",
+                "10",
+                "0.4",
+                "4,800",
+                "478.60",
+                "450.00",
+                "479.20",
+            ]
         );
         assert_eq!(
             data.totals,
@@ -2461,15 +2394,7 @@ mod tests {
 
     #[test]
     fn rows_have_empty_plain_text_and_exact_sort_keys() {
-        let data = items(
-            &facts(),
-            &Pick::All,
-            &Spot::All,
-            "",
-            Group::None,
-            PriceColumns::default(),
-            CommaDot,
-        );
+        let data = items(&facts(), &Pick::All, &Spot::All, "", Group::None, CommaDot);
         let row = row_for(&data, 2);
         assert!(row.cells.iter().all(|cell| cell.plain.is_empty()));
         assert_eq!(
@@ -2487,19 +2412,11 @@ mod tests {
     fn every_spot_kind_filters_the_stacks() {
         let facts = facts();
         let ids = |spot: &Spot| -> BTreeSet<ItemId> {
-            items(
-                &facts,
-                &Pick::All,
-                spot,
-                "",
-                Group::None,
-                PriceColumns::default(),
-                CommaDot,
-            )
-            .entries
-            .iter()
-            .map(|entry| entry.item_id)
-            .collect()
+            items(&facts, &Pick::All, spot, "", Group::None, CommaDot)
+                .entries
+                .iter()
+                .map(|entry| entry.item_id)
+                .collect()
         };
         assert_eq!(ids(&Spot::All).len(), 12);
         let forge = ids(&Spot::Region(Some(FORGE_ID)));
@@ -2536,19 +2453,11 @@ mod tests {
     fn the_in_column_replaces_place_for_place_loose_and_container_spots() {
         let facts = facts();
         let in_column = |spot: &Spot| -> Vec<String> {
-            items(
-                &facts,
-                &Pick::All,
-                spot,
-                "",
-                Group::None,
-                PriceColumns::default(),
-                CommaDot,
-            )
-            .rows
-            .iter()
-            .filter_map(|row| row.cells.get(2).map(|cell| cell.text.clone()))
-            .collect()
+            items(&facts, &Pick::All, spot, "", Group::None, CommaDot)
+                .rows
+                .iter()
+                .filter_map(|row| row.cells.get(2).map(|cell| cell.text.clone()))
+                .collect()
         };
         let all = in_column(&Spot::All);
         assert!(all.contains(&"Jita 4-4".to_owned()));
@@ -2577,7 +2486,6 @@ mod tests {
             &Spot::Container(9_001),
             "",
             Group::None,
-            PriceColumns::default(),
             CommaDot,
         );
         let ids: BTreeSet<ItemId> = data.entries.iter().map(|entry| entry.item_id).collect();
@@ -2597,7 +2505,6 @@ mod tests {
             &Spot::All,
             "  r.a.m.  ",
             Group::None,
-            PriceColumns::default(),
             CommaDot,
         );
         assert_eq!(data.entries.len(), 9);
@@ -2608,15 +2515,7 @@ mod tests {
         );
         assert_eq!(data.totals.stacks, 9);
         assert_eq!(data.totals.value, Some(money(1_204_800_000)));
-        let none = items(
-            &facts,
-            &Pick::All,
-            &Spot::All,
-            "zzz",
-            Group::None,
-            PriceColumns::default(),
-            CommaDot,
-        );
+        let none = items(&facts, &Pick::All, &Spot::All, "zzz", Group::None, CommaDot);
         assert!(none.entries.is_empty());
         assert_eq!(none.totals.stacks, 0);
         assert_eq!(none.totals.volume, Some(Volume::default()));
@@ -2628,15 +2527,7 @@ mod tests {
     #[test]
     fn an_unpriced_type_is_last_shows_unpriced_and_counts_its_units() {
         let facts = facts_with(twelve_stacks(), type_map(Some(money(RAM_PRICE)), None));
-        let data = items(
-            &facts,
-            &Pick::All,
-            &Spot::All,
-            "",
-            Group::None,
-            PriceColumns::default(),
-            CommaDot,
-        );
+        let data = items(&facts, &Pick::All, &Spot::All, "", Group::None, CommaDot);
         let rifter_row = row_for(&data, 9_001);
         assert_eq!(rifter_row.cells[0].text, "Rifter");
         let value_cell = &rifter_row.cells[5];
@@ -2664,15 +2555,7 @@ mod tests {
             asset(ALT, 3, RAM, JITA, JITA, 5, false, "Hangar"),
         ];
         let facts = facts_with(assets, type_map(Some(money(RAM_PRICE)), None));
-        let data = items(
-            &facts,
-            &Pick::All,
-            &Spot::All,
-            "",
-            Group::None,
-            PriceColumns::default(),
-            CommaDot,
-        );
+        let data = items(&facts, &Pick::All, &Spot::All, "", Group::None, CommaDot);
         let rifter = &data.totals.unpriced[&RIFTER];
         assert_eq!(rifter.units, Some(5));
         assert_eq!(data.totals.unpriced.len(), 1);
@@ -2683,29 +2566,13 @@ mod tests {
             asset(ALT, 2, RIFTER, JITA, JITA, 1, false, "Hangar"),
         ];
         let facts = facts_with(overflow, type_map(Some(money(RAM_PRICE)), None));
-        let data = items(
-            &facts,
-            &Pick::All,
-            &Spot::All,
-            "",
-            Group::None,
-            PriceColumns::default(),
-            CommaDot,
-        );
+        let data = items(&facts, &Pick::All, &Spot::All, "", Group::None, CommaDot);
         assert_eq!(data.totals.unpriced[&RIFTER].units, None);
     }
 
     #[test]
     fn a_blueprint_shows_a_dash_and_is_not_counted_as_unpriced() {
-        let data = items(
-            &facts(),
-            &Pick::All,
-            &Spot::All,
-            "",
-            Group::None,
-            PriceColumns::default(),
-            CommaDot,
-        );
+        let data = items(&facts(), &Pick::All, &Spot::All, "", Group::None, CommaDot);
         let entry = find(&data, 5_002);
         assert!(!entry.valued);
         assert_eq!(entry.value, None);
@@ -2719,15 +2586,7 @@ mod tests {
     #[test]
     fn the_highest_buy_price_prices_ram_and_leaves_the_rifter_unpriced() {
         let facts = facts_with(twelve_stacks(), type_map(Some(money(RAM_BUY)), None));
-        let data = items(
-            &facts,
-            &Pick::All,
-            &Spot::All,
-            "",
-            Group::None,
-            PriceColumns::default(),
-            CommaDot,
-        );
+        let data = items(&facts, &Pick::All, &Spot::All, "", Group::None, CommaDot);
         let home = find(&data, 2);
         assert_eq!(home.value, Some(money(540_000_000)));
         let home_row = row_for(&data, 2);
@@ -2749,7 +2608,6 @@ mod tests {
             &Spot::All,
             "",
             Group::None,
-            PriceColumns::default(),
             CommaDot,
         );
         assert_eq!(row_for(&data, 9_001).cells[4].text, "27,289");
@@ -2760,7 +2618,6 @@ mod tests {
             &Spot::All,
             "",
             Group::None,
-            PriceColumns::default(),
             CommaDot,
         );
         assert_eq!(row_for(&data, 9_001).cells[4].text, "2,500");
@@ -2777,7 +2634,6 @@ mod tests {
             &Spot::All,
             "",
             Group::None,
-            PriceColumns::default(),
             CommaDot,
         );
         let cell = &row_for(&data, 1).cells[4];
@@ -2789,15 +2645,7 @@ mod tests {
     fn a_value_too_large_for_money_shows_a_dash_in_the_footer() {
         let huge = type_map(Some(money(i64::MAX / 2)), Some(money(RIFTER_PRICE)));
         let facts = facts_with(twelve_stacks(), huge);
-        let data = items(
-            &facts,
-            &Pick::All,
-            &Spot::All,
-            "",
-            Group::None,
-            PriceColumns::default(),
-            CommaDot,
-        );
+        let data = items(&facts, &Pick::All, &Spot::All, "", Group::None, CommaDot);
         assert!(data.totals.too_large);
         assert_eq!(data.totals.value, None);
         assert_eq!(data.totals.stacks, 12);
@@ -2815,7 +2663,6 @@ mod tests {
             &Spot::All,
             "",
             Group::Character,
-            PriceColumns::default(),
             CommaDot,
         );
         let groups: Vec<&Row> = data.rows.iter().filter(|row| row.depth == 0).collect();
@@ -2871,15 +2718,7 @@ mod tests {
 
     #[test]
     fn grouping_by_item_sums_units_and_value_and_a_missing_price_shows_a_dash() {
-        let data = items(
-            &facts(),
-            &Pick::All,
-            &Spot::All,
-            "",
-            Group::Item,
-            PriceColumns::default(),
-            CommaDot,
-        );
+        let data = items(&facts(), &Pick::All, &Spot::All, "", Group::Item, CommaDot);
         let groups: Vec<&Row> = data.rows.iter().filter(|row| row.depth == 0).collect();
         assert_eq!(
             groups
@@ -2895,31 +2734,63 @@ mod tests {
         );
         assert_eq!(
             text(groups[0]),
-            vec!["R.A.M.- Robotics", "", "", "251", "10.04", "120,480"]
+            vec![
+                "R.A.M.- Robotics",
+                "",
+                "",
+                "251",
+                "10.04",
+                "120,480",
+                fmt::MISSING,
+                fmt::MISSING,
+                fmt::MISSING,
+            ]
         );
         assert_eq!(
             text(groups[1]),
-            vec!["Rifter", "", "", "1", "27,289", "505,000"]
+            vec![
+                "Rifter",
+                "",
+                "",
+                "1",
+                "27,289",
+                "505,000",
+                fmt::MISSING,
+                fmt::MISSING,
+                fmt::MISSING,
+            ]
         );
         assert_eq!(
             text(groups[2]),
-            vec!["Rifter Blueprint", "", "", "1", "0.01", fmt::MISSING]
+            vec![
+                "Rifter Blueprint",
+                "",
+                "",
+                "1",
+                "0.01",
+                fmt::MISSING,
+                fmt::MISSING,
+                fmt::MISSING,
+                fmt::MISSING,
+            ]
         );
         assert_eq!(
             text(groups[3]),
-            vec!["Station Container", "", "", "1", "500", "1,000"]
+            vec![
+                "Station Container",
+                "",
+                "",
+                "1",
+                "500",
+                "1,000",
+                fmt::MISSING,
+                fmt::MISSING,
+                fmt::MISSING,
+            ]
         );
 
         let facts = facts_with(twelve_stacks(), type_map(Some(money(RAM_PRICE)), None));
-        let data = items(
-            &facts,
-            &Pick::All,
-            &Spot::All,
-            "",
-            Group::Item,
-            PriceColumns::default(),
-            CommaDot,
-        );
+        let data = items(&facts, &Pick::All, &Spot::All, "", Group::Item, CommaDot);
         let groups: Vec<&Row> = data.rows.iter().filter(|row| row.depth == 0).collect();
         let rifter_group = groups
             .iter()
@@ -2937,15 +2808,7 @@ mod tests {
 
     #[test]
     fn grouping_by_place_uses_the_short_place_name() {
-        let data = items(
-            &facts(),
-            &Pick::All,
-            &Spot::All,
-            "",
-            Group::Place,
-            PriceColumns::default(),
-            CommaDot,
-        );
+        let data = items(&facts(), &Pick::All, &Spot::All, "", Group::Place, CommaDot);
         let groups: Vec<&Row> = data.rows.iter().filter(|row| row.depth == 0).collect();
         assert_eq!(
             groups
@@ -2961,20 +2824,7 @@ mod tests {
 
     #[test]
     fn optional_price_columns_show_the_forge_rows_per_unit() {
-        let prices = PriceColumns {
-            forge_sell: true,
-            forge_buy: true,
-            sell_average: true,
-        };
-        let data = items(
-            &facts(),
-            &Pick::All,
-            &Spot::All,
-            "",
-            Group::None,
-            prices,
-            CommaDot,
-        );
+        let data = items(&facts(), &Pick::All, &Spot::All, "", Group::None, CommaDot);
         let ram = row_for(&data, 2);
         assert_eq!(
             text(ram),
@@ -3009,20 +2859,7 @@ mod tests {
 
     #[test]
     fn a_blueprint_has_no_optional_price() {
-        let prices = PriceColumns {
-            forge_sell: true,
-            forge_buy: true,
-            sell_average: true,
-        };
-        let data = items(
-            &facts(),
-            &Pick::All,
-            &Spot::All,
-            "",
-            Group::None,
-            prices,
-            CommaDot,
-        );
+        let data = items(&facts(), &Pick::All, &Spot::All, "", Group::None, CommaDot);
         let row = row_for(&data, 5_002);
         assert_eq!(
             &row.cells[6..],
@@ -3044,18 +2881,21 @@ mod tests {
             ["None", "Place", "Character", "Item"]
         );
 
-        let all = PriceColumns::from_text("forge_sell,forge_buy,sell_average");
-        assert_eq!(all.text(), "forge_sell,forge_buy,sell_average");
+        let ids: Vec<&str> = PRICE_COLUMNS.iter().map(|column| column.id).collect();
+        assert_eq!(ids, ["forge_sell", "forge_buy", "sell_average"]);
+        let labels: Vec<&str> = PRICE_COLUMNS.iter().map(|column| column.label).collect();
         assert_eq!(
-            PriceColumns::from_text("bogus,forge_buy").text(),
-            "forge_buy"
+            labels,
+            [
+                rule_name(PriceRule::LowestSell),
+                rule_name(PriceRule::HighestBuy),
+                rule_name(PriceRule::SellWeightedAverage),
+            ]
         );
-        assert_eq!(PriceColumns::default().text(), "");
-        let mut prices = PriceColumns::default();
-        prices.set("forge_sell", true);
-        assert!(prices.shown("forge_sell"));
-        assert!(prices.any());
-        assert!(!prices.shown("nope"));
+        assert_eq!(PRICE_COLUMNS.len(), 3);
+        assert_eq!(PRICE_COLUMNS[0].id, "forge_sell");
+        assert_eq!(PRICE_COLUMNS[1].id, "forge_buy");
+        assert_eq!(PRICE_COLUMNS[2].id, "sell_average");
     }
 
     #[test]
@@ -3092,13 +2932,8 @@ mod tests {
             asset(MAIN, 2, RAM, HOME_FORT, HOME_FORT, 2, false, "Hangar"),
         ];
         let facts = facts_with(assets, all_prices());
-        let prices = PriceColumns {
-            forge_sell: true,
-            forge_buy: true,
-            sell_average: true,
-        };
         let check = |sep: Separators, units: &str, volume_m3: &str, value: &str| {
-            let data = items(&facts, &Pick::All, &Spot::All, "", Group::None, prices, sep);
+            let data = items(&facts, &Pick::All, &Spot::All, "", Group::None, sep);
             let grouped = row_for(&data, 1);
             assert_eq!(grouped.cells[3].text, units);
             assert_eq!(grouped.cells[4].text, "48");
@@ -3136,18 +2971,12 @@ mod tests {
 
     #[test]
     fn a_place_group_row_shows_a_third_empty_cell_and_missing_price_columns() {
-        let prices = PriceColumns {
-            forge_sell: true,
-            forge_buy: false,
-            sell_average: false,
-        };
         let data = items(
             &facts(),
             &Pick::All,
             &Spot::All,
             "",
             Group::Character,
-            prices,
             CommaDot,
         );
         let group = data.rows.first().unwrap();
@@ -3163,15 +2992,7 @@ mod tests {
     fn a_grouped_stack_keeps_its_place_over_all_places_and_its_hangar_in_one_place() {
         let facts = facts();
         let third = |spot: &Spot| -> Vec<String> {
-            let data = items(
-                &facts,
-                &Pick::All,
-                spot,
-                "",
-                Group::Character,
-                PriceColumns::default(),
-                CommaDot,
-            );
+            let data = items(&facts, &Pick::All, spot, "", Group::Character, CommaDot);
             data.rows
                 .iter()
                 .filter(|row| row.depth == 1)

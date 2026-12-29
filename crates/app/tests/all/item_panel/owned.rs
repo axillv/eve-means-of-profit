@@ -97,7 +97,7 @@ fn a_job_that_has_ended_shows_ready() {
 }
 
 #[test]
-fn the_counted_column_can_be_hidden_and_the_choice_is_saved() {
+fn the_counted_column_can_be_hidden_and_the_choice_survives_a_restart() {
     let env = env();
     with_main(&env);
     name_home_fort(&env);
@@ -111,31 +111,184 @@ fn the_counted_column_can_be_hidden_and_the_choice_is_saved() {
     );
     loaded(&mut harness);
     select(&mut harness, PAU);
-    assert!(shown(&harness, "Counted"));
+    assert!(header_shown(&harness, "Counted"));
 
     harness
         .get_all_by_label("Columns")
         .next()
-        .expect("a Columns menu")
+        .expect("a Columns button")
         .click();
     harness.run();
     harness
-        .get_all_by_label("Counted")
-        .last()
-        .expect("the Counted tick")
+        .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Counted")
         .click();
     harness.run();
-    harness.key_press(egui::Key::Escape);
+    harness
+        .get_all_by_label("Columns")
+        .next()
+        .expect("a Columns button")
+        .click();
     harness.run();
 
-    assert!(!shown(&harness, "Counted"), "the Counted column is hidden");
+    assert!(
+        !header_shown(&harness, "Counted"),
+        "the Counted column is hidden"
+    );
+    assert_eq!(header_count(&harness, "Place"), 2, "the table stays open");
+    let key = columns_key();
     let saved = harness
         .state_mut()
         .shared_mut()
         .store
-        .setting("columns.item_owned")
+        .setting(&key)
         .expect("the setting reads");
-    assert_eq!(saved.as_deref(), Some("counted"));
+    assert_eq!(saved.as_deref(), Some("hidden=counted"));
+    assert_eq!(
+        harness
+            .state_mut()
+            .shared_mut()
+            .store
+            .setting("columns.item_owned")
+            .expect("the old setting reads"),
+        None,
+        "the old setting is never written"
+    );
+    drop(harness);
+
+    let (mut harness, _) = start(
+        &env,
+        FakeEve {
+            characters: vec![character(MAIN, "Main")],
+            jeve: None,
+        },
+        Answer::Down,
+    );
+    loaded(&mut harness);
+    select(&mut harness, PAU);
+    assert!(header_shown(&harness, "Place"));
+    assert!(
+        !header_shown(&harness, "Counted"),
+        "the choice survives a restart"
+    );
+}
+
+#[test]
+fn an_older_hidden_choice_is_taken_over_and_a_new_choice_wins() {
+    let env = env();
+    with_main(&env);
+    name_home_fort(&env);
+    let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+        .expect("the store opens")
+        .store;
+    store
+        .set_setting("columns.item_owned", "counted")
+        .expect("the old setting saves");
+    let (mut harness, _) = start(
+        &env,
+        FakeEve {
+            characters: vec![character(MAIN, "Main")],
+            jeve: None,
+        },
+        Answer::Down,
+    );
+    loaded(&mut harness);
+    select(&mut harness, PAU);
+    for _ in 0..5 {
+        if !header_shown(&harness, "Counted") {
+            break;
+        }
+        harness.run();
+    }
+    assert!(
+        !header_shown(&harness, "Counted"),
+        "the older choice is taken over"
+    );
+    assert_eq!(header_count(&harness, "Place"), 2);
+    assert_eq!(
+        harness
+            .state_mut()
+            .shared_mut()
+            .store
+            .setting("columns.item_owned")
+            .expect("the old setting reads")
+            .as_deref(),
+        Some("counted")
+    );
+
+    harness
+        .get_all_by_label("Columns")
+        .next()
+        .expect("a Columns button")
+        .click();
+    harness.run();
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Counted")
+        .click();
+    harness.run();
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Place")
+        .click();
+    harness.run();
+    harness
+        .get_all_by_label("Columns")
+        .next()
+        .expect("a Columns button")
+        .click();
+    harness.run();
+    assert!(header_shown(&harness, "Counted"));
+    assert_eq!(header_count(&harness, "Place"), 1, "Owned hides Place");
+    drop(harness);
+
+    let (mut harness, _) = start(
+        &env,
+        FakeEve {
+            characters: vec![character(MAIN, "Main")],
+            jeve: None,
+        },
+        Answer::Down,
+    );
+    loaded(&mut harness);
+    select(&mut harness, PAU);
+    assert!(header_shown(&harness, "Counted"), "the new choice wins");
+    assert_eq!(
+        header_count(&harness, "Place"),
+        1,
+        "the new choice survives"
+    );
+    let layout =
+        eve_means_of_profit::table::column_layout(&harness.ctx, egui::Id::new("item panel owned"));
+    assert!(layout.hidden.contains("place"));
+    assert!(!layout.hidden.contains("counted"));
+    assert_eq!(
+        harness
+            .state_mut()
+            .shared_mut()
+            .store
+            .setting("columns.item_owned")
+            .expect("the old setting reads")
+            .as_deref(),
+        Some("counted"),
+        "the old setting stays untouched"
+    );
+}
+
+fn columns_key() -> String {
+    format!(
+        "table_columns.{:016x}",
+        egui::Id::new("item panel owned").value()
+    )
+}
+
+fn header_shown(harness: &Harness<'_, App>, label: &str) -> bool {
+    header_count(harness, label) > 0
+}
+
+fn header_count(harness: &Harness<'_, App>, label: &str) -> usize {
+    harness
+        .query_all_by(|node| {
+            node.role() == egui::accesskit::Role::Label && node.value().as_deref() == Some(label)
+        })
+        .count()
 }
 
 #[test]

@@ -232,28 +232,6 @@ impl Shared {
         }
     }
 
-    /// Saves the hidden columns of the table named `table` under `columns.<table>`. An empty list
-    /// clears the key. Returns whether the change was saved; a save that fails becomes an error
-    /// notice.
-    pub fn save_hidden_columns(&mut self, table: &str, hidden: &[String]) -> bool {
-        let key = format!("columns.{table}");
-        let text = table::hidden_to_text(hidden);
-        let saved = if text.is_empty() {
-            self.store.clear_setting(&key)
-        } else {
-            self.store.set_setting(&key, &text)
-        };
-        match saved {
-            Ok(()) => true,
-            Err(error) => {
-                self.notices.push(Notice::error(format!(
-                    "Could not save the settings: {error}"
-                )));
-                false
-            }
-        }
-    }
-
     /// Saves the `Keep refreshing while open` choice under `refresh_while_open`: `"1"` when the
     /// app keeps refreshing while it is open, `"0"` when it does not. Returns whether the choice
     /// was saved; a save that fails becomes an error notice and leaves the saved value alone.

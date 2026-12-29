@@ -28,7 +28,9 @@ use mop_store::Density;
 use std::collections::BTreeSet;
 use tempfile::tempdir;
 
+mod columns;
 mod draw;
+mod layout;
 mod model;
 mod panels;
 mod saved_sort;
