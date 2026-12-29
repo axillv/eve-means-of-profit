@@ -705,6 +705,142 @@ mod tests {
     }
 
     #[test]
+    fn a_change_of_only_the_status_or_only_the_acceptor_is_a_change() {
+        let (_dir, mut store) = open_temp();
+        assert_eq!(
+            store.record_contracts(ME, 1_000, &[sale(1)]).expect("open"),
+            1
+        );
+        let finished = Contract {
+            status: ContractStatus::Finished,
+            ..sale(1)
+        };
+        let accepted = Contract {
+            status: ContractStatus::Finished,
+            acceptor_id: BUYER,
+            ..sale(1)
+        };
+        assert_eq!(
+            store
+                .record_contracts(ME, 1_100, &[finished])
+                .expect("status"),
+            1
+        );
+        assert_eq!(
+            store
+                .record_contracts(ME, 1_200, &[accepted])
+                .expect("acceptor"),
+            1
+        );
+        assert_eq!(
+            store.contract_changes(ME).expect("changes"),
+            vec![
+                change(1, 1_000, Event::Appeared, ContractStatus::Outstanding, 0),
+                change(1, 1_100, Event::Changed, ContractStatus::Finished, 0),
+                change(1, 1_200, Event::Changed, ContractStatus::Finished, BUYER),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_later_read_with_new_items_keeps_them_beside_the_old_ones() {
+        let (_dir, mut store) = open_temp();
+        let first = sale(1);
+        store
+            .record_contracts(ME, 1_000, std::slice::from_ref(&first))
+            .expect("first");
+        let extra = ContractItem {
+            record_id: 5_002,
+            type_id: 35,
+            quantity: 2,
+            raw_quantity: Some(-1),
+            singleton: false,
+            included: true,
+        };
+        let updated = Contract {
+            items: ContractItems::Read(vec![extra.clone()]),
+            ..first.clone()
+        };
+        assert_eq!(
+            store
+                .record_contracts(ME, 1_100, &[updated])
+                .expect("update"),
+            0
+        );
+        let kept = store.contracts(ME).expect("contracts");
+        assert_eq!(
+            kept[0].contract.items,
+            ContractItems::Read(vec![first.items.list()[0].clone(), extra])
+        );
+    }
+
+    #[test]
+    fn an_old_bid_survives_a_read_that_lists_only_a_new_lower_one() {
+        let (_dir, mut store) = open_temp();
+        let auction = |bids: Vec<Bid>| Contract {
+            kind: ContractKind::Auction,
+            bids,
+            ..sale(7)
+        };
+        store
+            .record_contracts(ME, 1_000, &[auction(vec![bid(1, "241,000,000.00")])])
+            .expect("first");
+        assert_eq!(
+            store
+                .record_contracts(ME, 1_100, &[auction(vec![bid(2, "200,000,000.00")])])
+                .expect("second"),
+            0
+        );
+        let changes = store.contract_changes(ME).expect("changes");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            store.contracts(ME).expect("contracts")[0].contract.bids,
+            vec![bid(1, "241,000,000.00"), bid(2, "200,000,000.00")]
+        );
+    }
+
+    #[test]
+    fn bids_final_stays_true_when_a_later_read_does_not_set_it() {
+        let (_dir, mut store) = open_temp();
+        let first = Contract {
+            kind: ContractKind::Auction,
+            bids_final: true,
+            ..sale(7)
+        };
+        store.record_contracts(ME, 1_000, &[first]).expect("first");
+        let later = Contract {
+            kind: ContractKind::Auction,
+            bids_final: false,
+            ..sale(7)
+        };
+        assert_eq!(
+            store.record_contracts(ME, 1_100, &[later]).expect("later"),
+            0
+        );
+        assert!(
+            store.contracts(ME).expect("contracts")[0]
+                .contract
+                .bids_final
+        );
+    }
+
+    #[test]
+    fn a_fetch_time_before_zero_is_refused_and_zero_is_allowed() {
+        let (_dir, mut store) = open_temp();
+        assert!(matches!(
+            store.record_contracts(ME, -1, &[sale(1)]),
+            Err(StoreError::BadData(_))
+        ));
+        assert!(store.contracts(ME).expect("contracts").is_empty());
+        assert_eq!(
+            store
+                .record_contracts(ME, 0, &[sale(1)])
+                .expect("zero time"),
+            1
+        );
+    }
+
+    #[test]
     fn a_bad_row_writes_nothing() {
         let negative = Contract {
             price: Some(Money::from_ten_thousandths(-1)),

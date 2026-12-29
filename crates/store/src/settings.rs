@@ -533,6 +533,23 @@ mod tests {
     }
 
     #[test]
+    fn settings_starting_returns_the_full_matching_pairs_in_key_order() {
+        let (_dir, _path, mut store) = open_temp();
+        store.set_setting("invention.skill.2", "3").expect("2");
+        store.set_setting("invention.skill.10", "4").expect("10");
+        store.set_setting("invention.attempts", "7").expect("other");
+        assert_eq!(
+            store
+                .settings_starting("invention.skill.")
+                .expect("matching settings"),
+            vec![
+                ("invention.skill.10".to_string(), "4".to_string()),
+                ("invention.skill.2".to_string(), "3".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn targets_order_items_then_groups_then_categories_by_id() {
         let mut targets = [
             RuleTarget::Category(1),
