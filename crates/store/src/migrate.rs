@@ -1889,4 +1889,175 @@ mod tests {
             assert_eq!(integrity, "ok", "{}", backup.display());
         }
     }
+
+    #[test]
+    fn save_copy_refuses_a_destination_it_cannot_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eve.db");
+        let store = Store::open(&path, 1).unwrap().store;
+        let target = dir.path().join("a-folder");
+        std::fs::create_dir(&target).unwrap();
+
+        match store.save_copy(&target) {
+            Err(StoreError::Io { path, .. }) => assert_eq!(path, target),
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn copy_database_reports_a_temporary_it_cannot_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.sqlite");
+        drop(Store::open(&source, 1).unwrap());
+        let target = dir.path().join("copy.sqlite");
+        let temporary = temporary_beside(&target);
+        std::fs::create_dir(&temporary).unwrap();
+
+        match copy_database(&source, &target) {
+            Err(StoreError::Io { path, .. }) => assert_eq!(path, temporary),
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
+        assert!(temporary.is_dir());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_failed_copy_removes_its_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.sqlite");
+        drop(Store::open(&source, 1).unwrap());
+        let target = dir.path().join("existing-folder");
+        let temporary = temporary_beside(&target);
+        std::fs::create_dir(&target).unwrap();
+
+        assert!(copy_database(&source, &target).is_err());
+        assert!(!temporary.exists(), "the temporary copy was left behind");
+        assert!(target.is_dir(), "the destination folder is left alone");
+    }
+
+    #[test]
+    fn backup_now_reads_only_a_named_backup_with_two_numbers() {
+        assert_eq!(
+            backup_now(Path::new("user-step-2-1000.sqlite")),
+            Some(1_000)
+        );
+        for name in [
+            "user-step-abc-1000.sqlite",
+            "user-step-2-abcd.sqlite",
+            "user-step--1000.sqlite",
+            "user-step-2-.sqlite",
+            "user-step-2-1000.txt",
+            "notes.txt",
+        ] {
+            assert_eq!(backup_now(Path::new(name)), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn reopening_a_file_at_the_last_step_makes_no_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eve.db");
+        drop(Store::open(&path, 1_000).unwrap());
+
+        let opened = Store::open(&path, 2_000).unwrap();
+
+        assert_eq!(opened.started_fresh, None);
+        drop(opened);
+        assert!(!dir.path().join("backups").exists());
+    }
+
+    fn connection_with_hub_tables() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(LAYOUT).unwrap();
+        conn.execute_batch(HUB_LAYOUT).unwrap();
+        conn
+    }
+
+    fn child_type_ids(conn: &Connection, table: &str) -> Vec<u32> {
+        let mut stmt = conn
+            .prepare(&format!("SELECT type_id FROM {table} ORDER BY type_id"))
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<Vec<u32>>>().unwrap()
+    }
+
+    #[test]
+    fn picks_with_one_list_still_make_the_default_hub() {
+        for (picks, expected_stock, expected_hidden) in [
+            ("pinned:34", vec![34_u32], Vec::<u32>::new()),
+            ("hidden:35", Vec::new(), vec![35_u32]),
+        ] {
+            let conn = connection_with_hub_tables();
+            conn.execute(
+                "INSERT INTO app_settings (key, value) VALUES ('trade_routes.picks', ?1)",
+                params![picks],
+            )
+            .unwrap();
+
+            copy_legacy(&conn).unwrap();
+
+            let hubs: i64 = conn
+                .query_row("SELECT count(*) FROM hubs WHERE id = 1", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(hubs, 1, "{picks}");
+            assert_eq!(
+                child_type_ids(&conn, "hub_stock_items"),
+                expected_stock,
+                "{picks}"
+            );
+            assert_eq!(
+                child_type_ids(&conn, "hub_hidden"),
+                expected_hidden,
+                "{picks}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_picks_text_with_a_repeated_key_is_refused() {
+        assert!(parse("pinned:34;pinned:36").is_none());
+        assert!(parse("hidden:35;hidden:36").is_none());
+    }
+
+    #[test]
+    fn a_picks_text_with_one_kind_of_list_is_accepted() {
+        let pinned = parse("pinned:34").unwrap();
+        assert_eq!(pinned.pinned, vec![34]);
+        assert!(pinned.hidden.is_empty());
+        let hidden = parse("hidden:35").unwrap();
+        assert!(hidden.pinned.is_empty());
+        assert_eq!(hidden.hidden, vec![35]);
+    }
+
+    #[test]
+    fn picks_are_sorted_and_duplicates_are_removed() {
+        let picks = parse("pinned:36,34,36;hidden:35,35").unwrap();
+        assert_eq!(picks.pinned, vec![34, 36]);
+        assert_eq!(picks.hidden, vec![35]);
+    }
+
+    #[test]
+    fn a_step_round_trips_through_the_file_marker() {
+        let conn = Connection::open_in_memory().unwrap();
+        for step in [1_u32, 2, 6, 255] {
+            set_step(&conn, step).unwrap();
+            let id: i32 = conn
+                .pragma_query_value(None, "application_id", |row| row.get(0))
+                .unwrap();
+            assert_eq!(id, MARK + step.cast_signed());
+            assert_eq!(step_of(&conn).unwrap(), Some(step));
+        }
+    }
+
+    #[test]
+    fn a_file_without_a_step_marker_has_no_step() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert_eq!(step_of(&conn).unwrap(), None);
+        conn.pragma_update(None, "application_id", MARK).unwrap();
+        assert_eq!(step_of(&conn).unwrap(), None);
+        conn.pragma_update(None, "application_id", 123).unwrap();
+        assert_eq!(step_of(&conn).unwrap(), None);
+    }
 }
