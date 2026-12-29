@@ -316,7 +316,7 @@ fn write_standings(
 fn due_at(at: Option<i64>, now: i64) -> bool {
     match at {
         None => true,
-        Some(at) => now.saturating_sub(at) >= REFRESH_PERIOD,
+        Some(at) => now.checked_sub(at).is_some_and(|age| age >= REFRESH_PERIOD),
     }
 }
 

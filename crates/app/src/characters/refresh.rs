@@ -365,7 +365,13 @@ fn refresh_skills(
 
 /// One read failure as the notice the player sees. A missing permission says how to allow it.
 fn skills_read_error(name: &str, error: &EsiError) -> String {
-    if matches!(error, EsiError::Server(403) | EsiError::Denied(_)) {
+    if matches!(
+        error,
+        EsiError::Server(403)
+            | EsiError::Denied(_)
+            | EsiError::NoPermission { .. }
+            | EsiError::Forbidden { .. }
+    ) {
         format!("Could not read {name}: EVE refused. Log in again and allow skills and standings.")
     } else {
         format!("Could not read {name}: {error}")
@@ -1690,9 +1696,15 @@ mod tests {
 
     #[test]
     fn a_refused_read_keeps_the_last_values_and_shows_the_refusal_notice() {
-        let errors: [fn() -> EsiError; 2] = [
+        let errors: [fn() -> EsiError; 4] = [
             || EsiError::Server(403),
             || EsiError::Denied("missing permission".to_owned()),
+            || EsiError::NoPermission {
+                permission: "Skills",
+            },
+            || EsiError::Forbidden {
+                route: "/characters/90_000_001/skills".to_owned(),
+            },
         ];
         for error in errors {
             let (_dir, mut store) = open_temp();

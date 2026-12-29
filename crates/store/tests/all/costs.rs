@@ -565,8 +565,8 @@ mod tests {
             ..FeeSettings::default()
         };
         store.save_fee_settings(&typed).expect("typed");
-        save_character(&mut store, 90_000_001, "Zed", 5, 5, &[]);
-        save_character(&mut store, 90_000_002, "Amy", 0, 0, &[]);
+        save_character(&mut store, 90_000_001, "Zed", 0, 0, &[]);
+        save_character(&mut store, 90_000_002, "Amy", 5, 5, &[]);
         let logged_in = vec![
             (90_000_001, "Zed".to_owned()),
             (90_000_002, "Amy".to_owned()),
@@ -575,20 +575,20 @@ mod tests {
         // Covered subset: only Zed is covered, so Amy's better tax is not compared.
         let covered = BTreeSet::from([90_000_001]);
         let subset = seller_fees(&mut store, None, &covered, &logged_in);
-        assert_eq!(subset, resolved_character(90_000_001, "Zed", 5, 5));
+        assert_eq!(subset, resolved_character(90_000_001, "Zed", 0, 0));
 
         // No covered characters: all logged-in characters are compared.
         let all = seller_fees(&mut store, None, &BTreeSet::new(), &logged_in);
-        assert_eq!(all, resolved_character(90_000_001, "Zed", 5, 5));
+        assert_eq!(all, resolved_character(90_000_002, "Amy", 5, 5));
 
         // Covered characters not logged in fall back to all logged-in characters.
         let none_covered = BTreeSet::from([90_000_099]);
         let fallback = seller_fees(&mut store, None, &none_covered, &logged_in);
-        assert_eq!(fallback, resolved_character(90_000_001, "Zed", 5, 5));
+        assert_eq!(fallback, resolved_character(90_000_002, "Amy", 5, 5));
 
         // A named seller overrides the best choice.
-        let named = seller_fees(&mut store, Some(90_000_002), &BTreeSet::new(), &logged_in);
-        assert_eq!(named, resolved_character(90_000_002, "Amy", 0, 0));
+        let named = seller_fees(&mut store, Some(90_000_001), &BTreeSet::new(), &logged_in);
+        assert_eq!(named, resolved_character(90_000_001, "Zed", 0, 0));
     }
 
     #[test]
