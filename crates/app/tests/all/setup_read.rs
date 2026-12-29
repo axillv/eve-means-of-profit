@@ -10,8 +10,7 @@ mod tests {
     use std::io::Write;
     use std::ops::ControlFlow;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
 
@@ -32,13 +31,15 @@ mod tests {
     use mop_esi::places::{NamingReport, StructureNames};
     use mop_esi::skills::{CharacterSkills, NpcStanding, StandingFrom};
     use mop_sde::{Fetch, FetchError, import};
-    use mop_store::{FeeSettings, Store};
+    use mop_store::{CharacterStanding, FeeSettings, StandingKind, Store};
     use tempfile::TempDir;
 
     const NOW: i64 = 1_000_000;
     const FIXTURE: &str = "../sde/tests/fixtures/sde-3607705";
     /// The character these tests read.
     const ANA: u64 = 90_000_001;
+    /// A second character, to check one read never changes another's values.
+    const BEN: u64 = 90_000_002;
 
     /// The network is never used: the game data is installed and checked the same day.
     struct NoNetwork;
@@ -114,23 +115,31 @@ mod tests {
         character(ANA, "Ana Tester")
     }
 
-    /// A login with the characters given. Its read answers Ana's skills and standings; `refuse`
-    /// makes it answer EVE's refusal instead.
+    /// How a fake read can fail, if it does.
+    #[derive(Debug, Clone, Copy)]
+    enum Failure {
+        Server403,
+        NoPermission,
+        Forbidden,
+    }
+
+    /// A login with the characters given. Its read answers each character's own skills and
+    /// standings; `failure` makes it answer that error instead.
     #[derive(Clone)]
     struct FakeEve {
         characters: Vec<Character>,
-        refuse: Arc<AtomicBool>,
+        failure: Arc<Mutex<Option<Failure>>>,
     }
 
     impl FakeEve {
-        fn new(characters: Vec<Character>) -> (Self, Arc<AtomicBool>) {
-            let refuse = Arc::new(AtomicBool::new(false));
+        fn new(characters: Vec<Character>) -> (Self, Arc<Mutex<Option<Failure>>>) {
+            let failure = Arc::new(Mutex::new(None));
             (
                 Self {
                     characters,
-                    refuse: Arc::clone(&refuse),
+                    failure: Arc::clone(&failure),
                 },
-                refuse,
+                failure,
             )
         }
     }
@@ -161,13 +170,26 @@ mod tests {
             character_id: u64,
             _now: i64,
         ) -> Result<(CharacterSkills, Vec<NpcStanding>), EsiError> {
-            if self.refuse.load(Ordering::Relaxed) {
-                return Err(EsiError::Server(403));
+            let failure = *self
+                .failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(failure) = failure {
+                return Err(match failure {
+                    Failure::Server403 => EsiError::Server(403),
+                    Failure::NoPermission => EsiError::NoPermission {
+                        permission: "skills and standings",
+                    },
+                    Failure::Forbidden => EsiError::Forbidden {
+                        route: "/characters/90/skills".to_owned(),
+                    },
+                });
             }
-            if character_id != ANA {
-                return Err(EsiError::UnknownCharacter(character_id));
+            match character_id {
+                ANA => Ok((ana_skills(), ana_standings())),
+                BEN => Ok((ben_skills(), ben_standings())),
+                _ => Err(EsiError::UnknownCharacter(character_id)),
             }
-            Ok((ana_skills(), ana_standings()))
         }
 
         fn name_structures(
@@ -225,6 +247,30 @@ mod tests {
         ]
     }
 
+    /// Ben's skills: the fee skills and one invention skill, all different from Ana's.
+    fn ben_skills() -> CharacterSkills {
+        CharacterSkills {
+            levels: [(3_446, 2), (11_453, 1), (16_622, 3)].into_iter().collect(),
+            total_sp: 3_000_000,
+        }
+    }
+
+    /// Ben's standings: the Caldari State and the Caldari Navy, both positive.
+    fn ben_standings() -> Vec<NpcStanding> {
+        vec![
+            NpcStanding {
+                from_id: 500_001,
+                from: StandingFrom::Faction,
+                hundredths: 100,
+            },
+            NpcStanding {
+                from_id: 1_000_035,
+                from: StandingFrom::NpcCorp,
+                hundredths: 200,
+            },
+        ]
+    }
+
     /// The window the checks run in: tall, so that a drop-down's list fits below its box.
     fn start(env: &Env, eve: FakeEve) -> Harness<'static, App> {
         let config = AppConfig {
@@ -244,16 +290,23 @@ mod tests {
         harness
     }
 
-    /// Runs frames until the worker's start-up read has arrived, so the login is known.
+    /// Runs frames until the worker's start-up read and the automatic refresh have arrived, so
+    /// the login is known and the test's own edits do not race the refresh.
     fn wait_for_session(harness: &mut Harness<'_, App>) {
         for _ in 0..500 {
             harness.step();
             if harness.state_mut().shared_mut().session.loaded() {
-                return;
+                break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        panic!("the start-up read did not arrive");
+        assert!(
+            harness.state_mut().shared_mut().session.loaded(),
+            "the start-up read did not arrive"
+        );
+        crate::ui::wait_for_worker(harness.state_mut().shared_mut());
+        harness.run_steps(3);
+        harness.state_mut().shared_mut().notices.clear();
     }
 
     const LEVEL_LABELS: [&str; 6] = ["0", "1", "2", "3", "4", "5"];
@@ -439,15 +492,32 @@ mod tests {
             "Broker fee",
             &["1.3683%", "from skills"]
         ));
+        assert!(shown(
+            &harness,
+            "Ana Tester: Accounting IV, Broker Relations V, Caldari State 5.23, Caldari Navy -1.26"
+        ));
+        assert!(shown(&harness, "Read just now"));
+        let mut store = env.store();
+        assert_eq!(store.character_skills(ANA).unwrap(), ana_skills().levels);
         assert_eq!(
-            env.store().fee_settings().unwrap(),
-            FeeSettings {
-                accounting: 4,
-                broker_relations: 5,
-                faction_standing: standing(523),
-                corporation_standing: standing(-126),
-                broker_override: None,
-            }
+            store.character_standings(ANA).unwrap(),
+            vec![
+                CharacterStanding {
+                    from: StandingKind::NpcCorp,
+                    from_id: 1_000_035,
+                    standing: standing(-126),
+                },
+                CharacterStanding {
+                    from: StandingKind::Faction,
+                    from_id: 500_001,
+                    standing: standing(523),
+                },
+            ]
+        );
+        assert_eq!(
+            store.fee_settings().unwrap(),
+            FeeSettings::default(),
+            "the Typed fallback row is left as it was"
         );
     }
 
@@ -480,12 +550,13 @@ mod tests {
         assert_eq!(
             env.store().fee_settings().unwrap(),
             FeeSettings {
-                accounting: 4,
-                broker_relations: 5,
-                faction_standing: standing(523),
-                corporation_standing: standing(-126),
                 broker_override: Some(Rate::from_ppm(15_000)),
+                ..FeeSettings::default()
             }
+        );
+        assert_eq!(
+            env.store().character_skills(ANA).unwrap(),
+            ana_skills().levels
         );
     }
 
@@ -499,19 +570,24 @@ mod tests {
         click_level(&mut harness, "Broker Relations", "2");
         replace_text(&mut harness, "Caldari State", "2.00");
         replace_text(&mut harness, "Caldari Navy", "-0.50");
-        let before = env.store().fee_settings().unwrap();
-        assert_eq!(
-            before,
-            FeeSettings {
-                accounting: 3,
-                broker_relations: 2,
-                faction_standing: standing(200),
-                corporation_standing: standing(-50),
-                broker_override: None,
-            }
-        );
+        let before_skills = env.store().character_skills(ANA).unwrap();
+        let before_standings = env.store().character_standings(ANA).unwrap();
+        assert_eq!(before_skills.get(&16_622), Some(&3));
+        assert_eq!(before_skills.get(&3_446), Some(&2));
+        assert!(before_standings.iter().any(|entry| {
+            entry.from == StandingKind::Faction
+                && entry.from_id == 500_001
+                && entry.standing == standing(200)
+        }));
+        assert!(before_standings.iter().any(|entry| {
+            entry.from == StandingKind::NpcCorp
+                && entry.from_id == 1_000_035
+                && entry.standing == standing(-50)
+        }));
 
-        refuse.store(true, Ordering::Relaxed);
+        *refuse
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Failure::Server403);
         click(&mut harness, "Read skills");
         wait_for_notice(
             &mut harness,
@@ -539,17 +615,22 @@ mod tests {
         );
         assert_eq!(field_text(&harness, "Caldari State"), "2.00");
         assert_eq!(field_text(&harness, "Caldari Navy"), "-0.50");
-        assert_eq!(env.store().fee_settings().unwrap(), before);
+        assert_eq!(env.store().character_skills(ANA).unwrap(), before_skills);
+        assert_eq!(
+            env.store().character_standings(ANA).unwrap(),
+            before_standings
+        );
+        assert_eq!(env.store().fee_settings().unwrap(), FeeSettings::default());
     }
 
     #[test]
-    fn with_no_character_the_read_row_says_so_and_disables_read() {
+    fn with_no_character_the_read_row_says_typed_and_disables_read() {
         let env = Env::new();
         let (eve, _refuse) = FakeEve::new(Vec::new());
         let mut harness = start(&env, eve);
         open_section(&mut harness, "Fees and skills");
 
-        assert!(shown(&harness, "Character No characters"));
+        assert!(shown(&harness, "Character Typed"));
         assert!(disabled(&harness, "Read skills"));
     }
 
@@ -605,6 +686,21 @@ mod tests {
     #[test]
     fn reading_a_character_sets_every_invention_skill() {
         let env = Env::new();
+        let seeded_skills: BTreeMap<u32, u8> = [(3_446, 1), (16_622, 1)].into_iter().collect();
+        let seeded_standings = vec![CharacterStanding {
+            from: StandingKind::Faction,
+            from_id: 500_001,
+            standing: standing(100),
+        }];
+        {
+            let mut store = env.store();
+            store
+                .save_character_skills(ANA, "Ana Tester", &seeded_skills, NOW - 100)
+                .unwrap();
+            store
+                .save_character_standings(ANA, "Ana Tester", &seeded_standings, NOW - 100)
+                .unwrap();
+        }
         let (eve, _refuse) = FakeEve::new(vec![ana()]);
         let mut harness = start(&env, eve);
         open_section(&mut harness, "Invention skills");
@@ -644,18 +740,17 @@ mod tests {
                 "{name} is 0"
             );
         }
+        let mut store = env.store();
+        assert_eq!(store.character_skills(ANA).unwrap(), ana_skills().levels);
         assert_eq!(
-            env.store().invention_skills().unwrap(),
-            BTreeMap::from([
-                (11_445, 0),
-                (11_446, 0),
-                (11_452, 0),
-                (11_453, 4),
-                (21_791, 0),
-                (23_087, 0),
-                (23_121, 3),
-            ]),
-            "every listed skill is saved, the untrained ones as 0"
+            store.character_standings(ANA).unwrap(),
+            seeded_standings,
+            "the invention read leaves standings untouched"
+        );
+        assert_eq!(
+            store.invention_skills().unwrap(),
+            BTreeMap::new(),
+            "the old Typed fallback settings are not written"
         );
     }
 
@@ -666,10 +761,13 @@ mod tests {
         let mut harness = start(&env, eve);
         open_section(&mut harness, "Invention skills");
         click_level(&mut harness, "Electronic Engineering", "3");
-        let before = env.store().invention_skills().unwrap();
-        assert_eq!(before, BTreeMap::from([(11_453, 3)]));
+        let before = env.store().character_skills(ANA).unwrap();
+        let before_standings = env.store().character_standings(ANA).unwrap();
+        assert_eq!(before.get(&11_453), Some(&3));
 
-        refuse.store(true, Ordering::Relaxed);
+        *refuse
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Failure::Server403);
         click(&mut harness, "Read skills");
         wait_for_notice(
             &mut harness,
@@ -689,17 +787,22 @@ mod tests {
             Some("0"),
             "an unset row stays at 0"
         );
-        assert_eq!(env.store().invention_skills().unwrap(), before);
+        assert_eq!(env.store().character_skills(ANA).unwrap(), before);
+        assert_eq!(
+            env.store().character_standings(ANA).unwrap(),
+            before_standings
+        );
+        assert_eq!(env.store().invention_skills().unwrap(), BTreeMap::new());
     }
 
     #[test]
-    fn with_no_character_the_invention_read_row_says_so_and_disables_read() {
+    fn with_no_character_the_invention_read_row_says_typed_and_disables_read() {
         let env = Env::new();
         let (eve, _refuse) = FakeEve::new(Vec::new());
         let mut harness = start(&env, eve);
         open_section(&mut harness, "Invention skills");
 
-        assert!(shown(&harness, "Character No characters"));
+        assert!(shown(&harness, "Character Typed"));
         assert!(disabled(&harness, "Read skills"));
     }
 
@@ -765,28 +868,150 @@ mod tests {
         );
         assert_eq!(field_text(&harness, "Caldari State"), "5.23");
 
+        let mut store = env.store();
+        assert_eq!(store.fee_settings().unwrap(), FeeSettings::default());
+        assert_eq!(store.character_skills(ANA).unwrap(), ana_skills().levels);
         assert_eq!(
-            env.store().fee_settings().unwrap(),
-            FeeSettings {
-                accounting: 4,
-                broker_relations: 5,
-                faction_standing: standing(523),
-                corporation_standing: standing(-126),
-                broker_override: None,
-            }
+            store.character_standings(ANA).unwrap(),
+            vec![
+                CharacterStanding {
+                    from: StandingKind::NpcCorp,
+                    from_id: 1_000_035,
+                    standing: standing(-126),
+                },
+                CharacterStanding {
+                    from: StandingKind::Faction,
+                    from_id: 500_001,
+                    standing: standing(523),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn reading_one_character_saves_only_that_character() {
+        let env = Env::new();
+        let ana_seed: BTreeMap<u32, u8> = [(3_446, 1), (16_622, 1)].into_iter().collect();
+        let ana_seed_standings = vec![CharacterStanding {
+            from: StandingKind::Faction,
+            from_id: 500_001,
+            standing: standing(100),
+        }];
+        let ben_seed: BTreeMap<u32, u8> =
+            [(3_446, 2), (11_453, 1), (16_622, 2)].into_iter().collect();
+        let ben_seed_standings = vec![CharacterStanding {
+            from: StandingKind::Faction,
+            from_id: 500_001,
+            standing: standing(250),
+        }];
+        {
+            let mut store = env.store();
+            store
+                .save_character_skills(ANA, "Ana Tester", &ana_seed, NOW - 100)
+                .unwrap();
+            store
+                .save_character_standings(ANA, "Ana Tester", &ana_seed_standings, NOW - 100)
+                .unwrap();
+            store
+                .save_character_skills(BEN, "Ben Tester", &ben_seed, NOW - 100)
+                .unwrap();
+            store
+                .save_character_standings(BEN, "Ben Tester", &ben_seed_standings, NOW - 100)
+                .unwrap();
+        }
+        let (eve, _refuse) = FakeEve::new(vec![ana(), character(BEN, "Ben Tester")]);
+        let mut harness = start(&env, eve);
+        open_section(&mut harness, "Fees and skills");
+        assert!(shown(&harness, "Character Ana Tester"));
+
+        click(&mut harness, "Read skills");
+        wait_for_notice(
+            &mut harness,
+            Level::Notice,
+            "Read skills and standings from Ana Tester.",
+        );
+        harness.run_steps(2);
+        {
+            let mut store = env.store();
+            assert_eq!(store.character_skills(ANA).unwrap(), ana_skills().levels);
+            assert_eq!(store.character_skills(BEN).unwrap(), ben_seed);
+            assert_eq!(
+                store.character_standings(BEN).unwrap(),
+                ben_seed_standings,
+                "reading Ana leaves Ben's standings alone"
+            );
+        }
+
+        crate::ui::pick(&mut harness, "Character", "Ben Tester");
+        click(&mut harness, "Read skills");
+        wait_for_notice(
+            &mut harness,
+            Level::Notice,
+            "Read skills and standings from Ben Tester.",
+        );
+        harness.run_steps(2);
+        let mut store = env.store();
+        assert_eq!(store.character_skills(BEN).unwrap(), ben_skills().levels);
+        assert_eq!(
+            store.character_skills(ANA).unwrap(),
+            ana_skills().levels,
+            "reading Ben leaves Ana's skills alone"
         );
         assert_eq!(
-            env.store().invention_skills().unwrap(),
-            BTreeMap::from([
-                (11_445, 0),
-                (11_446, 0),
-                (11_452, 0),
-                (11_453, 4),
-                (21_791, 0),
-                (23_087, 0),
-                (23_121, 3),
-            ]),
-            "every invention skill is saved, the untrained ones as 0"
+            store.character_standings(ANA).unwrap(),
+            vec![
+                CharacterStanding {
+                    from: StandingKind::NpcCorp,
+                    from_id: 1_000_035,
+                    standing: standing(-126),
+                },
+                CharacterStanding {
+                    from: StandingKind::Faction,
+                    from_id: 500_001,
+                    standing: standing(523),
+                },
+            ],
+            "reading Ben leaves Ana's standings alone"
         );
+        assert_eq!(
+            store.character_standings(BEN).unwrap(),
+            vec![
+                CharacterStanding {
+                    from: StandingKind::NpcCorp,
+                    from_id: 1_000_035,
+                    standing: standing(200),
+                },
+                CharacterStanding {
+                    from: StandingKind::Faction,
+                    from_id: 500_001,
+                    standing: standing(100),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_manual_read_refused_for_no_permission_or_forbidden_shows_the_refusal() {
+        let env = Env::new();
+        let (eve, failure) = FakeEve::new(vec![ana()]);
+        let mut harness = start(&env, eve);
+        open_section(&mut harness, "Fees and skills");
+        for kind in [Failure::NoPermission, Failure::Forbidden] {
+            *failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(kind);
+            harness.state_mut().shared_mut().notices.clear();
+            click(&mut harness, "Read skills");
+            wait_for_notice(
+                &mut harness,
+                Level::Error,
+                "Could not read Ana Tester: EVE refused. Log in again and allow skills and standings.",
+            );
+            harness.run_steps(2);
+            assert!(shown(
+                &harness,
+                "Could not read Ana Tester: EVE refused. Log in again and allow skills and standings."
+            ));
+        }
     }
 }

@@ -39,7 +39,6 @@ use crate::settings_window;
 use crate::status::Notice;
 use crate::theme::{Style, height, space, text};
 
-const NO_CHARACTER: &str = "No characters";
 const READING: &str = "Reading";
 const REFUSED: &str = "EVE refused. Log in again and allow skills and standings.";
 
@@ -48,15 +47,17 @@ pub(super) type ReadResult = Result<(CharacterSkills, Vec<NpcStanding>), EsiErro
 /// The channel a read's answer comes back on.
 pub(super) type ReadChannel = Arc<Mutex<Receiver<ReadResult>>>;
 
-/// The read a panel waits for: the character's name and the channel the worker answers on.
+/// The read a panel waits for: the character's id and name, and the channel the worker answers on.
 #[derive(Debug, Clone)]
 pub(crate) struct Reading {
+    character: u64,
     name: String,
     result: ReadChannel,
 }
 
 /// A good read's answer: the character it read, and the skills and standings it found.
 pub(super) struct ReadAnswer {
+    pub(super) character: u64,
     pub(super) name: String,
     pub(super) skills: CharacterSkills,
     pub(super) standings: Vec<NpcStanding>,
@@ -375,34 +376,36 @@ pub(super) fn read_row(
         .iter()
         .map(|character| (character.id, character.name.clone()))
         .collect();
-    let known = character.is_some_and(|id| characters.iter().any(|(held, _)| *held == id));
-    if !known {
+    if let Some(id) = *character
+        && !characters.iter().any(|(held, _)| *held == id)
+    {
         *character = characters.first().map(|(id, _)| *id);
     }
     let style = cx.style;
     rows.narrow("Character", |ui| {
         let busy = reading.is_some();
-        let enabled = !characters.is_empty();
+        let enabled = character.is_some() && !characters.is_empty();
         parts::from_right(ui, |ui| {
             let words = if busy { READING } else { "Read skills" };
             let clicked = ui
                 .add_enabled_ui(enabled && !busy, |ui| parts::small(ui, &style, words))
                 .inner;
             let field_width = ui.available_width();
-            let picked = ui
-                .add_enabled_ui(enabled, |ui| {
-                    parts::dropdown(
-                        ui,
-                        &style,
-                        "Character",
-                        field_width,
-                        *character,
-                        NO_CHARACTER,
-                        &characters,
-                    )
-                })
-                .inner;
-            if picked.is_some() {
+            let mut options: Vec<(Option<u64>, String)> = characters
+                .iter()
+                .map(|(id, name)| (Some(*id), name.clone()))
+                .collect();
+            options.push((None, "Typed".to_owned()));
+            let picked = parts::dropdown(
+                ui,
+                &style,
+                "Character",
+                field_width,
+                Some(*character),
+                "Typed",
+                &options,
+            );
+            if let Some(picked) = picked {
                 *character = picked;
             }
             if clicked {
@@ -445,6 +448,7 @@ fn start_read(
     let now = (cx.clock)();
     let (tx, rx) = mpsc::channel();
     *reading = Some(Reading {
+        character: id,
         name,
         result: Arc::new(Mutex::new(rx)),
     });
@@ -489,7 +493,13 @@ pub(crate) fn take_invention_skills(reading: &mut Option<Reading>, cx: &mut Shar
 /// The notice for a read that failed. EVE's refusal tells the player to log in again and allow
 /// skills and standings; anything else shows the error itself.
 fn read_error(name: &str, error: &EsiError) -> String {
-    if matches!(error, EsiError::Server(403) | EsiError::Denied(_)) {
+    if matches!(
+        error,
+        EsiError::Server(403)
+            | EsiError::Denied(_)
+            | EsiError::NoPermission { .. }
+            | EsiError::Forbidden { .. }
+    ) {
         format!("Could not read {name}: {REFUSED}")
     } else {
         format!("Could not read {name}: {error}")
@@ -507,10 +517,12 @@ pub(super) fn take_read(reading: &mut Option<Reading>, cx: &mut Shared) -> Optio
         .try_recv();
     match received {
         Ok(result) => {
+            let character = held.character;
             let name = held.name.clone();
             *reading = None;
             match result {
                 Ok((skills, standings)) => Some(ReadAnswer {
+                    character,
                     name,
                     skills,
                     standings,
@@ -584,6 +596,7 @@ mod tests {
     use crate::worker::Worker;
 
     const NOW: i64 = 1_000_000;
+    const ANA: u64 = 90_000_001;
 
     /// The network, never reached: these tests never start a read.
     struct NoFetch;
@@ -644,6 +657,7 @@ mod tests {
     /// `rx` as the read Ana Tester is waiting on.
     fn waiting_on(rx: mpsc::Receiver<ReadResult>) -> Reading {
         Reading {
+            character: ANA,
             name: "Ana Tester".to_owned(),
             result: Arc::new(Mutex::new(rx)),
         }
@@ -680,6 +694,7 @@ mod tests {
             .expect("the answer is sent");
 
         let answer = take_read(&mut reading, &mut cx).expect("the answer is returned");
+        assert_eq!(answer.character, ANA);
         assert_eq!(answer.name, "Ana Tester");
         assert_eq!(answer.skills, skills);
         assert_eq!(answer.standings, standings);
@@ -726,14 +741,21 @@ mod tests {
 
     #[test]
     fn a_refused_read_says_to_log_in_again() {
-        assert_eq!(
-            read_error("Ana Tester", &EsiError::Server(403)),
-            "Could not read Ana Tester: EVE refused. Log in again and allow skills and standings."
-        );
-        assert_eq!(
-            read_error("Ana Tester", &EsiError::Denied("no scope".to_owned())),
-            "Could not read Ana Tester: EVE refused. Log in again and allow skills and standings."
-        );
+        for error in [
+            EsiError::Server(403),
+            EsiError::Denied("no scope".to_owned()),
+            EsiError::NoPermission {
+                permission: "skills",
+            },
+            EsiError::Forbidden {
+                route: "/characters/90/skills".to_owned(),
+            },
+        ] {
+            assert_eq!(
+                read_error("Ana Tester", &error),
+                "Could not read Ana Tester: EVE refused. Log in again and allow skills and standings."
+            );
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! The Fees and skills section: the skills and standings of the character who sells, which set the
-//! sales tax and the broker fee paid at Jita 4-4, and a broker fee typed by hand.
+//! The Fees and skills section: each seller character's skills and standings, the station preview,
+//! and a broker fee typed by hand.
 // Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
 #![cfg_attr(
     not(test),
@@ -10,31 +10,108 @@
     )
 )]
 
-use egui::Ui;
+use egui::{Align, Label, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use mop_core::fees::{Standing, npc_broker_rate, sales_tax_rate};
 use mop_core::industry::TypeId;
-use mop_core::money::Rate;
-use mop_esi::skills::{CharacterSkills, NpcStanding, StandingFrom};
-use mop_store::FeeSettings;
+use mop_core::money::{Money, Rate};
+use mop_esi::skills::{NpcStanding, StandingFrom};
+use mop_sde::Sde;
+use mop_store::{CharacterRead, CharacterStanding, FeeSettings, FeeSource, StandingKind};
 
 use super::fields::percent;
-use super::parts::{after_field, level_choices, mute, number_row, value};
+use super::parts::{self, after_field, level_choices, mute, number_row, value};
 use crate::Shared;
-use crate::kit::cards::{FormRows, dialog_form_card};
+use crate::kit::cards::{FormRows, NARROW_LABEL, dialog_form_card};
 use crate::kit::fmt::{self, Separators};
 use crate::kit::numbers;
+use crate::markets::short_station;
 use crate::status::Notice;
-use crate::theme::{Style, space};
+use crate::theme::{Style, space, text};
 
 const MIN_BROKER_FEE: &str = "Minimum 100.00 ISK per order.";
 /// Accounting and Broker Relations, the two skills the sales tax and broker fee use.
 const ACCOUNTING: TypeId = 16_622;
 const BROKER_RELATIONS: TypeId = 3_446;
+/// Jita 4-4, the station the preview starts at.
+const DEFAULT_STATION: i64 = 60_003_760;
+const JITA_STATION_NAME: &str = "Jita 4-4";
+/// The words shown for a station with no owner faction.
+const FACTION_WORD: &str = "Faction";
+/// The most station search results the picker offers.
+const STATION_SEARCH_LIMIT: usize = 8;
+/// The height of the receipt line under the character row, in points.
+const RECEIPT_HEIGHT: f32 = 22.0;
+/// The gap between the label column and the receipt line, as a form row has.
+const RECEIPT_GAP: f32 = 12.0;
+/// One billion ISK, in ten-thousandths of ISK.
+const BILLION_ISK_TEN_THOUSANDTHS: i64 = 10_000_000_000_000;
+/// A hundredth of a million ISK, in ten-thousandths of ISK.
+const HUNDREDTH_MILLION_TEN_THOUSANDTHS: i64 = 100_000_000;
+/// Half of [`HUNDREDTH_MILLION_TEN_THOUSANDTHS`], for rounding to two decimals of a million.
+const HALF_HUNDREDTH_MILLION: i64 = 50_000_000;
 /// The Caldari State faction and the Caldari Navy corporation.
 const CALDARI_STATE: u32 = 500_001;
 const CALDARI_NAVY: u32 = 1_000_035;
 
-/// What the section keeps between frames: the text of each field, and what the store holds.
+/// The NPC station owner and its faction, with the names the rows and receipt show.
+#[derive(Debug, Clone)]
+struct Owner {
+    station_name: String,
+    corporation_id: u32,
+    corporation_name: String,
+    faction_id: Option<u32>,
+    faction_name: String,
+}
+
+impl Owner {
+    /// Jita 4-4 and its owner, used before the game data is read and when no station is found.
+    fn jita() -> Self {
+        Self {
+            station_name: JITA_STATION_NAME.to_owned(),
+            corporation_id: CALDARI_NAVY,
+            corporation_name: corporation_name(CALDARI_NAVY),
+            faction_id: Some(CALDARI_STATE),
+            faction_name: faction_name(CALDARI_STATE),
+        }
+    }
+
+    /// The owner of the station from the game data, or Jita 4-4 when the data has no such station.
+    fn for_station(sde: Option<&Sde>, station_id: i64) -> Self {
+        if let Some(sde) = sde
+            && let Ok(Some(station)) = sde.station(station_id)
+        {
+            return Self {
+                station_name: short_station(&station.name),
+                corporation_id: station.owner_id,
+                corporation_name: corporation_name(station.owner_id),
+                faction_id: station.faction_id,
+                faction_name: station
+                    .faction_id
+                    .map_or_else(|| FACTION_WORD.to_owned(), faction_name),
+            };
+        }
+        if station_id == DEFAULT_STATION {
+            Self::jita()
+        } else {
+            Self {
+                station_name: format!("Station {station_id}"),
+                corporation_id: 0,
+                corporation_name: "Corporation".to_owned(),
+                faction_id: None,
+                faction_name: FACTION_WORD.to_owned(),
+            }
+        }
+    }
+}
+
+impl Default for Owner {
+    fn default() -> Self {
+        Self::jita()
+    }
+}
+
+/// What the section keeps between frames: the text of each field, the chosen character and
+/// station, and what the store holds for them.
 #[derive(Debug, Default)]
 pub(super) struct Panel {
     /// The section has tried to read the store. A failed read is not tried again each frame.
@@ -43,6 +120,7 @@ pub(super) struct Panel {
     loaded: bool,
     /// The separators the fields were written with.
     sep: Separators,
+    /// The settings the fields last matched in the store.
     saved: FeeSettings,
     /// The settings the last save failed for, so that its notice is not repeated each frame.
     failed: Option<FeeSettings>,
@@ -51,8 +129,18 @@ pub(super) struct Panel {
     faction: String,
     corporation: String,
     override_text: String,
-    /// The character the read dropdown shows.
+    /// The chosen character; `None` edits the Typed fallback of `fee_settings` row 1.
     character: Option<u64>,
+    /// The station the preview and the shown standings use.
+    station: i64,
+    station_search: parts::Search,
+    owner: Owner,
+    /// The name the shown fields and rates belong to: a character name or Typed.
+    source_name: String,
+    /// When the chosen character's skills and standings were last read.
+    read_age: Option<i64>,
+    /// The first load has picked the default character.
+    started: bool,
     /// The read in flight, if one is.
     reading: Option<super::Reading>,
 }
@@ -67,50 +155,167 @@ impl Panel {
 pub(super) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     if !panel.tried {
         panel.sep = numbers::style(ui.ctx()).separators;
-        load(panel, cx);
+        start(panel, cx);
     }
     if let Some(answer) = super::take_read(&mut panel.reading, cx) {
         apply_read(panel, cx, answer);
     }
+    let before = (panel.character, panel.station);
     draw(panel, ui, cx);
+    if (panel.character, panel.station) != before {
+        reload(panel, cx);
+    } else {
+        save_edits(panel, cx);
+    }
 }
 
-/// The fields take a good read's skills and standings, and the settings are saved. A save that
-/// fails leaves the typed fields as they were.
+/// Picks the first logged-in character on the first load and reads what the store holds for it.
+fn start(panel: &mut Panel, cx: &mut Shared) {
+    panel.tried = true;
+    if !panel.started {
+        panel.started = true;
+        panel.character = cx
+            .session
+            .characters()
+            .first()
+            .map(|character| character.id);
+        panel.station = DEFAULT_STATION;
+    }
+    if panel.station == 0 {
+        panel.station = DEFAULT_STATION;
+    }
+    reload(panel, cx);
+}
+
+/// Reads the chosen station's owner and the profile of the chosen character or Typed fallback.
+fn reload(panel: &mut Panel, cx: &mut Shared) {
+    panel.owner = Owner::for_station(cx.sde.as_ref(), panel.station);
+    if let Err(error) = load_target(panel, cx) {
+        panel.loaded = false;
+        cx.notices
+            .push(Notice::error(format!("Could not load the fees: {error}")));
+    }
+}
+
+/// Loads the settings the fields show for the chosen character at the chosen station. A character
+/// with no stored skill or standing row shows the Typed fallback.
+fn load_target(panel: &mut Panel, cx: &mut Shared) -> Result<(), String> {
+    let settings = match panel.character {
+        Some(id) => {
+            let resolved = cx
+                .store
+                .fees_for_character(id, panel.owner.corporation_id, panel.owner.faction_id)
+                .map_err(|error| error.to_string())?;
+            panel.source_name = match &resolved.source {
+                FeeSource::Character { name, .. } => character_name(cx, id, Some(name.as_str())),
+                FeeSource::Typed => "Typed".to_owned(),
+            };
+            let read = cx
+                .store
+                .character_read(id)
+                .map_err(|error| error.to_string())?;
+            panel.read_age = read.and_then(|read| read_time(&read));
+            resolved.settings
+        }
+        None => {
+            let settings = cx.store.fee_settings().map_err(|error| error.to_string())?;
+            panel.source_name = "Typed".to_owned();
+            panel.read_age = None;
+            settings
+        }
+    };
+    panel.loaded = true;
+    panel.saved = settings;
+    panel.failed = None;
+    put_fields(panel, settings);
+    Ok(())
+}
+
+/// A character's display name: the stored read name when it has one, else the session's name.
+fn character_name(cx: &Shared, id: u64, stored: Option<&str>) -> String {
+    if let Some(name) = stored
+        && !name.trim().is_empty()
+    {
+        return name.to_owned();
+    }
+    if let Some(character) = cx
+        .session
+        .characters()
+        .iter()
+        .find(|character| character.id == id)
+    {
+        return character.name.clone();
+    }
+    format!("Character {id}")
+}
+
+/// The latest time either the skills or the standings were read.
+fn read_time(read: &CharacterRead) -> Option<i64> {
+    read.skills_at.max(read.standings_at)
+}
+
+/// Takes a good read's skills and standings, and saves them under the character read. A save that
+/// fails leaves the fields as they were and shows what went wrong.
 fn apply_read(panel: &mut Panel, cx: &mut Shared, answer: super::ReadAnswer) {
     let super::ReadAnswer {
+        character,
         name,
         skills,
         standings,
     } = answer;
-    let settings = fees_from(&skills, &standings, panel.saved);
-    put_fields(panel, settings);
-    save(panel, cx, settings);
-    if panel.failed.is_none() {
-        cx.notices.push(Notice::info(format!(
-            "Read skills and standings from {name}."
-        )));
-    }
-}
-
-/// Reads the store once. A read that fails shows a notice once, and the fields stay unsaved.
-fn load(panel: &mut Panel, cx: &mut Shared) {
-    panel.tried = true;
-    match cx.store.fee_settings() {
-        Ok(settings) => {
-            panel.loaded = true;
-            panel.saved = settings;
-            panel.failed = None;
-            put_fields(panel, settings);
+    let stored = standings_from(standings);
+    let result = match stored {
+        Ok(standings) => {
+            let now = (cx.clock)();
+            match cx
+                .store
+                .save_character_skills(character, &name, &skills.levels, now)
+            {
+                Err(error) => Err(format!("Could not save the skills of {name}: {error}")),
+                Ok(()) => cx
+                    .store
+                    .save_character_standings(character, &name, &standings, now)
+                    .map_err(|error| format!("Could not save the standings of {name}: {error}")),
+            }
         }
-        Err(error) => cx
-            .notices
-            .push(Notice::error(format!("Could not load the fees: {error}"))),
+        Err(error) => Err(format!("Could not save the standings of {name}: {error}")),
+    };
+    match result {
+        Ok(()) => {
+            if panel.character == Some(character) {
+                reload(panel, cx);
+            }
+            cx.notices.push(Notice::info(format!(
+                "Read skills and standings from {name}."
+            )));
+        }
+        Err(error) => cx.notices.push(Notice::error(error)),
     }
 }
 
-/// The fields take a read's settings. The broker override follows them, so it is only touched when
-/// the settings it came from did.
+/// EVE's standings as the store keeps them.
+fn standings_from(standings: Vec<NpcStanding>) -> Result<Vec<CharacterStanding>, String> {
+    standings
+        .into_iter()
+        .map(|entry| {
+            let from = match entry.from {
+                StandingFrom::Agent => StandingKind::Agent,
+                StandingFrom::NpcCorp => StandingKind::NpcCorp,
+                StandingFrom::Faction => StandingKind::Faction,
+            };
+            let standing = Standing::from_hundredths(entry.hundredths)
+                .map_err(|error| format!("a standing is out of range: {error}"))?;
+            Ok(CharacterStanding {
+                from,
+                from_id: entry.from_id,
+                standing,
+            })
+        })
+        .collect()
+}
+
+/// The fields take a profile's settings. The broker override follows them, so it is only touched
+/// when the settings it came from did.
 fn put_fields(panel: &mut Panel, settings: FeeSettings) {
     panel.accounting = settings.accounting;
     panel.broker_relations = settings.broker_relations;
@@ -123,45 +328,30 @@ fn put_fields(panel: &mut Panel, settings: FeeSettings) {
         .unwrap_or_default();
 }
 
-/// The settings a read gives: Accounting and Broker Relations, and the Caldari State and Caldari
-/// Navy standings, with the broker override kept from `before`. A value EVE did not send is 0 or
-/// 0.00.
-fn fees_from(
-    skills: &CharacterSkills,
-    standings: &[NpcStanding],
-    before: FeeSettings,
-) -> FeeSettings {
-    FeeSettings {
-        accounting: level_of(skills, ACCOUNTING),
-        broker_relations: level_of(skills, BROKER_RELATIONS),
-        faction_standing: standing_of(standings, CALDARI_STATE, StandingFrom::Faction),
-        corporation_standing: standing_of(standings, CALDARI_NAVY, StandingFrom::NpcCorp),
-        broker_override: before.broker_override,
-    }
-}
-
-/// One skill's trained level, or 0 when the character has not trained it.
-fn level_of(skills: &CharacterSkills, skill: TypeId) -> u8 {
-    skills.levels.get(&skill).copied().unwrap_or(0)
-}
-
-/// The standing a given kind of entity gives, or 0.00 when there is none.
-fn standing_of(standings: &[NpcStanding], from_id: u32, from: StandingFrom) -> Standing {
-    standings
-        .iter()
-        .find(|standing| standing.from_id == from_id && standing.from == from)
-        .and_then(|standing| Standing::from_hundredths(standing.hundredths).ok())
-        .unwrap_or_default()
-}
-
 fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     let style = cx.style;
-    let faction = standing("Caldari State", &panel.faction, panel.sep);
-    let corporation = standing("Caldari Navy", &panel.corporation, panel.sep);
-    let overridden = percent(
-        "Own broker fee",
-        &fmt::typed(&panel.override_text, panel.sep),
+    let sep = panel.sep;
+    let faction_label = panel.owner.faction_name.clone();
+    let corporation_label = panel.owner.corporation_name.clone();
+    let faction = standing(&faction_label, &panel.faction, sep);
+    let corporation = standing(&corporation_label, &panel.corporation, sep);
+    let overridden = percent("Own broker fee", &fmt::typed(&panel.override_text, sep));
+    let receipt = receipt_line(
+        &panel.source_name,
+        panel.accounting,
+        panel.broker_relations,
+        &faction_label,
+        faction
+            .as_ref()
+            .copied()
+            .unwrap_or(panel.saved.faction_standing),
+        &corporation_label,
+        corporation
+            .as_ref()
+            .copied()
+            .unwrap_or(panel.saved.corporation_standing),
     );
+    let age = panel.read_age.map(|at| read_age_text((cx.clock)(), at));
     dialog_form_card(ui, &style, "Seller", |rows| {
         super::read_row(
             rows,
@@ -170,6 +360,7 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
             cx,
             super::Needs::SkillsAndStandings,
         );
+        receipt_row(rows, &style, &receipt, age.as_deref());
         skill_row(rows, &style, "Accounting", &mut panel.accounting);
         skill_row(
             rows,
@@ -180,7 +371,7 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
         number_row(
             rows,
             &style,
-            "Caldari State",
+            &faction_label,
             &mut panel.faction,
             "standing",
             faction.as_ref().err().map(String::as_str),
@@ -188,14 +379,16 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
         number_row(
             rows,
             &style,
-            "Caldari Navy",
+            &corporation_label,
             &mut panel.corporation,
             "standing",
             corporation.as_ref().err().map(String::as_str),
         );
     });
     ui.add_space(space::M);
-    dialog_form_card(ui, &style, "Fees at Jita 4-4", |rows| {
+    let title = format!("Fees at {}", panel.owner.station_name);
+    dialog_form_card(ui, &style, &title, |rows| {
+        station_row(rows, &style, panel, cx);
         results(rows, &style, panel, &faction, &corporation, &overridden);
         number_row(
             rows,
@@ -206,36 +399,211 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
             overridden.as_ref().err().map(String::as_str),
         );
     });
+}
 
-    if let (Ok(faction), Ok(corporation), Ok(broker_override)) = (faction, corporation, overridden)
-    {
-        let settings = FeeSettings {
-            accounting: panel.accounting,
-            broker_relations: panel.broker_relations,
-            faction_standing: faction,
-            corporation_standing: corporation,
-            broker_override,
+/// The station picker row: a search over the game data's NPC stations.
+fn station_row(rows: &mut FormRows<'_>, style: &Style, panel: &mut Panel, cx: &mut Shared) {
+    let shown = panel.owner.station_name.clone();
+    let mut picked = None;
+    rows.narrow("Station", |ui| {
+        let width = ui.available_width();
+        let sde = cx.sde.as_ref();
+        let mut find = |query: &str| -> Result<Vec<(u32, String)>, String> {
+            let sde = sde.ok_or_else(|| "No game data".to_owned())?;
+            let found = sde
+                .search_stations(query, STATION_SEARCH_LIMIT)
+                .map_err(|error| error.to_string())?;
+            Ok(found
+                .into_iter()
+                .filter_map(|(id, name)| u32::try_from(id).ok().map(|id| (id, name)))
+                .collect())
         };
-        if panel.loaded && settings != panel.saved && panel.failed.as_ref() != Some(&settings) {
-            save(panel, cx, settings);
+        picked = parts::search_dropdown(
+            ui,
+            style,
+            "Station",
+            width,
+            &shown,
+            &mut panel.station_search,
+            &mut find,
+        );
+    });
+    if let Some((id, full_name)) = picked {
+        let id = i64::from(id);
+        if id != panel.station {
+            panel.station = id;
+            panel.owner.station_name = short_station(&full_name);
         }
     }
 }
 
-/// Saves the settings the fields hold. A store error shows as a notice once, and the fields stay as
-/// typed; the same settings are not saved again until a field changes.
-fn save(panel: &mut Panel, cx: &mut Shared, settings: FeeSettings) {
-    match cx.store.save_fee_settings(&settings) {
-        Ok(()) => {
+/// A short muted line under the character row: who the fields and rates belong to, and when that
+/// character was last read.
+fn receipt_row(rows: &mut FormRows<'_>, style: &Style, receipt: &str, age: Option<&str>) {
+    let ui = rows.ui();
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), RECEIPT_HEIGHT), Sense::hover());
+    ui.painter().hline(
+        rect.left()..=rect.right(),
+        rect.top() - 0.5,
+        Stroke::new(1.0, style.row),
+    );
+    let left = rect.left() + space::L + NARROW_LABEL + RECEIPT_GAP;
+    let area = Rect::from_min_max(
+        pos2(left, rect.top()),
+        pos2(rect.right() - space::L, rect.bottom()),
+    );
+    let mut row = ui.new_child(
+        UiBuilder::new()
+            .max_rect(area)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = space::M;
+    row.add(Label::new(
+        RichText::new(receipt)
+            .font(text::SMALL.font())
+            .color(style.mute),
+    ));
+    if let Some(age) = age {
+        row.add(Label::new(
+            RichText::new(age)
+                .font(text::SMALL.font())
+                .color(style.mute),
+        ));
+    }
+}
+
+/// Saves the fields when they hold valid values different from what the store last held. Typed
+/// edits `fee_settings` row 1; a character's edits save that character's own skills and standings,
+/// and the broker override stays app-wide.
+fn save_edits(panel: &mut Panel, cx: &mut Shared) {
+    if !panel.loaded {
+        return;
+    }
+    let faction_label = panel.owner.faction_name.clone();
+    let corporation_label = panel.owner.corporation_name.clone();
+    let Ok(faction) = standing(&faction_label, &panel.faction, panel.sep) else {
+        return;
+    };
+    let Ok(corporation) = standing(&corporation_label, &panel.corporation, panel.sep) else {
+        return;
+    };
+    let Ok(broker_override) = percent(
+        "Own broker fee",
+        &fmt::typed(&panel.override_text, panel.sep),
+    ) else {
+        return;
+    };
+    let settings = FeeSettings {
+        accounting: panel.accounting,
+        broker_relations: panel.broker_relations,
+        faction_standing: faction,
+        corporation_standing: corporation,
+        broker_override,
+    };
+    if settings == panel.saved || panel.failed.as_ref() == Some(&settings) {
+        return;
+    }
+    let mut error = None;
+    if let Some(id) = panel.character {
+        let fields_changed = settings.accounting != panel.saved.accounting
+            || settings.broker_relations != panel.saved.broker_relations
+            || settings.faction_standing != panel.saved.faction_standing
+            || settings.corporation_standing != panel.saved.corporation_standing;
+        if fields_changed && let Err(message) = save_character_fields(panel, cx, id, &settings) {
+            error = Some(message);
+        }
+        if error.is_none()
+            && settings.broker_override != panel.saved.broker_override
+            && let Err(message) = save_override(cx, settings.broker_override)
+        {
+            error = Some(message);
+        }
+    } else if let Err(failure) = cx.store.save_fee_settings(&settings) {
+        error = Some(failure.to_string());
+    }
+    match error {
+        None => {
             panel.saved = settings;
             panel.failed = None;
+            if let Some(id) = panel.character {
+                panel.source_name = character_name(cx, id, None);
+            }
         }
-        Err(error) => {
+        Some(error) => {
             panel.failed = Some(settings);
             cx.notices
                 .push(Notice::error(format!("Could not save the fees: {error}")));
         }
     }
+}
+
+/// Saves one character's full shown fee fields, keeping every other skill and standing it holds.
+fn save_character_fields(
+    panel: &Panel,
+    cx: &mut Shared,
+    id: u64,
+    settings: &FeeSettings,
+) -> Result<(), String> {
+    let name = character_name(cx, id, None);
+    let mut skills = cx
+        .store
+        .character_skills(id)
+        .map_err(|error| error.to_string())?;
+    skills.insert(ACCOUNTING, settings.accounting);
+    skills.insert(BROKER_RELATIONS, settings.broker_relations);
+    let mut standings = cx
+        .store
+        .character_standings(id)
+        .map_err(|error| error.to_string())?;
+    if let Some(faction_id) = panel.owner.faction_id {
+        upsert_standing(
+            &mut standings,
+            StandingKind::Faction,
+            faction_id,
+            settings.faction_standing,
+        );
+    }
+    if panel.owner.corporation_id != 0 {
+        upsert_standing(
+            &mut standings,
+            StandingKind::NpcCorp,
+            panel.owner.corporation_id,
+            settings.corporation_standing,
+        );
+    }
+    cx.store
+        .save_character_typed(id, &name, Some(&skills), Some(&standings))
+        .map_err(|error| error.to_string())
+}
+
+fn upsert_standing(
+    standings: &mut Vec<CharacterStanding>,
+    from: StandingKind,
+    from_id: u32,
+    standing: Standing,
+) {
+    if let Some(entry) = standings
+        .iter_mut()
+        .find(|entry| entry.from == from && entry.from_id == from_id)
+    {
+        entry.standing = standing;
+    } else {
+        standings.push(CharacterStanding {
+            from,
+            from_id,
+            standing,
+        });
+    }
+}
+
+/// Saves the app-wide broker override without touching the Typed fallback's other fields.
+fn save_override(cx: &mut Shared, broker_override: Option<Rate>) -> Result<(), String> {
+    let mut legacy = cx.store.fee_settings().map_err(|error| error.to_string())?;
+    legacy.broker_override = broker_override;
+    cx.store
+        .save_fee_settings(&legacy)
+        .map_err(|error| error.to_string())
 }
 
 /// The two rows the app works out: the sales tax from Accounting, and the broker fee from the
@@ -251,6 +619,8 @@ fn results(
     rows.narrow("Sales tax", |ui| match sales_tax_rate(panel.accounting) {
         Ok(rate) => {
             value(ui, style, &fee_text(rate, panel.sep));
+            ui.add_space(space::M);
+            small_mute(ui, style, &fee_amount_text(rate, panel.sep));
         }
         Err(error) => after_field(ui, style, "", Some(&error.to_string())),
     });
@@ -277,16 +647,86 @@ fn results(
         Ok(rate) => {
             value(ui, style, &fee_text(rate, panel.sep)).on_hover_text(MIN_BROKER_FEE);
             ui.add_space(space::M);
+            small_mute(ui, style, &fee_amount_text(rate, panel.sep));
+            ui.add_space(space::M);
             mute(ui, style, source);
         }
         Err(error) => after_field(ui, style, "", Some(&error.to_string())),
     });
 }
 
+/// A small muted text in the body row, such as the fee amount or the read time.
+fn small_mute(ui: &mut Ui, style: &Style, words: &str) {
+    ui.add(Label::new(
+        RichText::new(words)
+            .font(text::SMALL.font())
+            .color(style.mute),
+    ));
+}
+
 /// A fee to its last decimal, with the player's own decimal mark: `3.375%` or `3,375%`.
 pub(super) fn fee_text(rate: Rate, sep: Separators) -> String {
     let text = percent_text(rate);
     format!("{}%", fmt::field(text.trim_end_matches('%'), sep))
+}
+
+/// The fee on a sale of 1B ISK, in millions with two decimals, and what it is a share of.
+fn fee_amount_text(rate: Rate, sep: Separators) -> String {
+    format!("{} on 1B ISK", amount_on_billion(rate, sep))
+}
+
+/// The amount a rate charges on 1B ISK, in millions with two decimals and the player's decimal
+/// mark: `33.75M`, `14.40M`, `12.21M`.
+fn amount_on_billion(rate: Rate, sep: Separators) -> String {
+    let gross = Money::from_ten_thousandths(BILLION_ISK_TEN_THOUSANDTHS);
+    let units = gross
+        .checked_mul_rate(rate)
+        .map_or(0, Money::ten_thousandths)
+        .max(0);
+    let hundredths = units
+        .checked_add(HALF_HUNDREDTH_MILLION)
+        .map_or(units, |value| {
+            value.div_euclid(HUNDREDTH_MILLION_TEN_THOUSANDTHS)
+        });
+    let whole = hundredths.div_euclid(100);
+    let fraction = hundredths.rem_euclid(100);
+    format!("{whole}{}{fraction:02}M", sep.decimal())
+}
+
+/// The receipt line: who the fields and rates belong to, their two skill levels in Roman numerals
+/// and the station's faction and corporation standings.
+fn receipt_line(
+    source: &str,
+    accounting: u8,
+    broker_relations: u8,
+    faction_label: &str,
+    faction: Standing,
+    corporation_label: &str,
+    corporation: Standing,
+) -> String {
+    format!(
+        "{source}: Accounting {}, Broker Relations {}, {faction_label} {}, {corporation_label} {}",
+        roman_level(accounting),
+        roman_level(broker_relations),
+        standing_text(faction),
+        standing_text(corporation),
+    )
+}
+
+/// A skill level as the receipt writes it: `0`, `IV`, `V`.
+fn roman_level(level: u8) -> &'static str {
+    match level {
+        1 => "I",
+        2 => "II",
+        3 => "III",
+        4 => "IV",
+        5 => "V",
+        _ => "0",
+    }
+}
+
+fn read_age_text(now: i64, at: i64) -> String {
+    format!("Read {}", crate::stockpiles::ago(now, at))
 }
 
 /// A row with the levels of a skill, from 0 to 5.
@@ -301,6 +741,34 @@ fn skill_row(rows: &mut FormRows<'_>, style: &Style, label: &str, level: &mut u8
 /// The standing a field holds, or what is wrong with it.
 fn standing(label: &str, typed: &str, sep: Separators) -> Result<Standing, String> {
     Standing::parse(fmt::typed(typed, sep).trim()).map_err(|error| format!("{label}: {error}"))
+}
+
+/// The faction name for an NPC faction id.
+fn faction_name(id: u32) -> String {
+    match id {
+        500_001 => "Caldari State",
+        500_002 => "Minmatar Republic",
+        500_003 => "Amarr Empire",
+        500_004 => "Gallente Federation",
+        500_006 => "CONCORD Assembly",
+        _ => return format!("Faction {id}"),
+    }
+    .to_owned()
+}
+
+/// The corporation name for an NPC corporation id.
+fn corporation_name(id: u32) -> String {
+    match id {
+        1_000_002 => "CBD Corporation",
+        1_000_007 => "Poksu Mineral Group",
+        1_000_019 => "Ishukone Corporation",
+        1_000_033 => "Caldari Business Tribunal",
+        1_000_035 => "Caldari Navy",
+        1_000_061 => "Emperor Family",
+        1_000_438 => "Deathless Custodians",
+        _ => return format!("Corporation {id}"),
+    }
+    .to_owned()
 }
 
 /// A percentage as the panels show it: at least 2 and at most 4 decimals, trailing zeros past the
@@ -329,27 +797,12 @@ pub(super) fn standing_text(standing: Standing) -> String {
 #[cfg(test)]
 mod tests {
     use mop_core::fees::Standing;
-    use mop_core::industry::TypeId;
     use mop_core::money::Rate;
-    use mop_esi::skills::{CharacterSkills, NpcStanding, StandingFrom};
-    use mop_store::FeeSettings;
 
-    use super::{Separators, fee_text, fees_from, percent_text, standing_text};
-
-    fn skills(levels: &[(TypeId, u8)]) -> CharacterSkills {
-        CharacterSkills {
-            levels: levels.iter().copied().collect(),
-            total_sp: 21_000_000,
-        }
-    }
-
-    fn npc(from_id: u32, from: StandingFrom, hundredths: i16) -> NpcStanding {
-        NpcStanding {
-            from_id,
-            from,
-            hundredths,
-        }
-    }
+    use super::{
+        Separators, amount_on_billion, fee_text, percent_text, receipt_line, roman_level,
+        standing_text,
+    };
 
     fn standing(hundredths: i16) -> Standing {
         Standing::from_hundredths(hundredths).unwrap()
@@ -380,30 +833,6 @@ mod tests {
     }
 
     #[test]
-    fn a_read_takes_the_two_skills_and_the_two_standings() {
-        let read = skills(&[(3_446, 5), (11_453, 4), (16_622, 4), (23_121, 3)]);
-        let standings = [
-            npc(500_001, StandingFrom::Faction, 523),
-            npc(1_000_035, StandingFrom::NpcCorp, -126),
-            npc(3_008_416, StandingFrom::Agent, 900),
-        ];
-        let before = FeeSettings {
-            broker_override: Some(Rate::from_ppm(15_000)),
-            ..FeeSettings::default()
-        };
-        assert_eq!(
-            fees_from(&read, &standings, before),
-            FeeSettings {
-                accounting: 4,
-                broker_relations: 5,
-                faction_standing: standing(523),
-                corporation_standing: standing(-126),
-                broker_override: Some(Rate::from_ppm(15_000)),
-            }
-        );
-    }
-
-    #[test]
     fn a_standing_keeps_its_whole_part_and_two_decimals() {
         assert_eq!(standing_text(standing(1_000)), "10.00");
         assert_eq!(standing_text(standing(-1_000)), "-10.00");
@@ -416,28 +845,82 @@ mod tests {
     }
 
     #[test]
-    fn a_read_without_the_fee_data_leaves_zero_and_keeps_the_override() {
-        let before = FeeSettings {
-            accounting: 2,
-            broker_relations: 3,
-            faction_standing: standing(100),
-            corporation_standing: standing(-200),
-            broker_override: Some(Rate::from_ppm(2_500)),
-        };
-        let standings = [
-            // A corporation standing from the faction's id is not the faction standing.
-            npc(500_001, StandingFrom::NpcCorp, 500),
-            npc(3_008_416, StandingFrom::Agent, 900),
-        ];
+    fn a_fee_on_a_billion_isk_is_shown_in_millions_with_two_decimals() {
         assert_eq!(
-            fees_from(&skills(&[]), &standings, before),
-            FeeSettings {
-                accounting: 0,
-                broker_relations: 0,
-                faction_standing: standing(0),
-                corporation_standing: standing(0),
-                broker_override: Some(Rate::from_ppm(2_500)),
-            }
+            amount_on_billion(Rate::from_ppm(33_750), Separators::CommaDot),
+            "33.75M"
+        );
+        assert_eq!(
+            amount_on_billion(Rate::from_ppm(12_211), Separators::CommaDot),
+            "12.21M"
+        );
+        assert_eq!(
+            amount_on_billion(Rate::from_ppm(14_400), Separators::CommaDot),
+            "14.40M"
+        );
+        assert_eq!(
+            amount_on_billion(Rate::from_ppm(75_000), Separators::CommaDot),
+            "75.00M"
+        );
+        assert_eq!(
+            amount_on_billion(Rate::from_ppm(30_000), Separators::CommaDot),
+            "30.00M"
+        );
+        assert_eq!(
+            amount_on_billion(Rate::from_ppm(33_750), Separators::DotComma),
+            "33,75M"
+        );
+        assert_eq!(
+            amount_on_billion(Rate::from_ppm(0), Separators::CommaDot),
+            "0.00M"
+        );
+    }
+
+    #[test]
+    fn skill_levels_show_as_roman_numerals_or_zero() {
+        assert_eq!(roman_level(0), "0");
+        assert_eq!(roman_level(1), "I");
+        assert_eq!(roman_level(4), "IV");
+        assert_eq!(roman_level(5), "V");
+    }
+
+    #[test]
+    fn the_receipt_names_the_source_skills_and_station_standings() {
+        assert_eq!(
+            receipt_line(
+                "Kessa Dorn",
+                5,
+                5,
+                "Caldari State",
+                standing(523),
+                "Caldari Navy",
+                standing(610),
+            ),
+            "Kessa Dorn: Accounting V, Broker Relations V, Caldari State 5.23, Caldari Navy 6.10"
+        );
+        assert_eq!(
+            receipt_line(
+                "Typed",
+                4,
+                4,
+                "Caldari State",
+                standing(523),
+                "Caldari Navy",
+                standing(610),
+            ),
+            "Typed: Accounting IV, Broker Relations IV, Caldari State 5.23, Caldari Navy 6.10"
+        );
+        assert_eq!(
+            receipt_line(
+                "Kessa Dorn",
+                5,
+                5,
+                "Amarr Empire",
+                standing(200),
+                "Emperor Family",
+                standing(0),
+            ),
+            "Kessa Dorn: Accounting V, Broker Relations V, Amarr Empire 2.00, Emperor Family 0.00"
         );
     }
 }
