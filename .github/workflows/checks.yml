@@ -46,19 +46,20 @@ jobs:
         id: toolchain
         run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
 
-      # One restore-and-save step: on a miss it saves at the end of a successful job.
-      - name: Cargo build cache
+      # Windows only. The key names the commit so a main push saves a fresh cache;
+      # pull requests restore the newest cache with the same Cargo.lock and Rust version.
+      - name: Restore Cargo build cache
         id: cache
         if: runner.os == 'Windows'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-rust-1.100.1
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-rust-1.100.1-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-
+            ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-rust-1.100.1
             ${{ runner.os }}-cargo-
 
       # Shows what the Windows runner has so slow builds can be explained.
@@ -144,6 +145,17 @@ jobs:
         id: test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' && (steps.deps.outcome == 'success' || steps.deps.outcome == 'skipped') }}
         run: cargo test --workspace --locked --no-fail-fast
+
+      # Only main pushes save: pull request caches would use the repository cache quota and never help main.
+      - name: Save Cargo build cache
+        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - name: Upload picture differences
         if: ${{ failure() && steps.test.outcome == 'failure' }}

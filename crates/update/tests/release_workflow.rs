@@ -481,13 +481,17 @@ mod gates {
 
     /// The Windows cache and hardware steps are present, Windows only and in order before Lint.
     fn windows_cache_ok(checks: &str) -> bool {
-        let Some(cache) = step(checks, "Cargo build cache") else {
+        let Some(restore) = step(checks, "Restore Cargo build cache") else {
+            return false;
+        };
+        let Some(save) = step(checks, "Save Cargo build cache") else {
             return false;
         };
         let Some(hardware) = step(checks, "Log the runner's hardware") else {
             return false;
         };
-        for found in [cache, hardware] {
+        let cache_path = "          path: |\n            ~/.cargo/registry\n            ~/.cargo/git\n            target\n";
+        for found in [restore, hardware] {
             if !found
                 .lines()
                 .any(|line| line == "        if: runner.os == 'Windows'")
@@ -495,13 +499,25 @@ mod gates {
                 return false;
             }
         }
-        if !cache.contains("uses: actions/cache@v4")
-            || !cache.contains(
-                "          path: |\n            ~/.cargo/registry\n            ~/.cargo/git\n            target\n",
+        if !save.contains(
+            "        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'\n",
+        ) {
+            return false;
+        }
+        if !restore.contains("uses: actions/cache/restore@v4\n")
+            || !restore.contains(cache_path)
+            || !restore.contains(
+                "key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-rust-1.100.1-${{ github.sha }}\n",
             )
-            || !cache.contains(
-                "key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-rust-1.100.1\n",
+            || !restore.contains(
+                "restore-keys: |\n            ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-rust-1.100.1\n            ${{ runner.os }}-cargo-\n",
             )
+        {
+            return false;
+        }
+        if !save.contains("uses: actions/cache/save@v4\n")
+            || !save.contains(cache_path)
+            || !save.contains("key: ${{ steps.cache.outputs.cache-primary-key }}\n")
         {
             return false;
         }
@@ -521,13 +537,20 @@ mod gates {
         let position = |name: &str| checks.find(&format!("      - name: {name}\n"));
         match (
             position("Install Rust toolchain"),
-            position("Cargo build cache"),
+            position("Restore Cargo build cache"),
             position("Log the runner's hardware"),
             position("Lint"),
+            position("Test"),
+            position("Save Cargo build cache"),
         ) {
-            (Some(toolchain), Some(cache), Some(hardware), Some(lint)) => {
-                toolchain < cache && cache < hardware && hardware < lint
-            }
+            (
+                Some(toolchain),
+                Some(restore),
+                Some(hardware),
+                Some(lint),
+                Some(test),
+                Some(save),
+            ) => toolchain < restore && restore < hardware && hardware < lint && test < save,
             _ => false,
         }
     }
@@ -541,11 +564,19 @@ mod gates {
         );
         for (from, to) in [
             (
-                "        if: runner.os == 'Windows'\n        uses: actions/cache@v4\n",
-                "        uses: actions/cache@v4\n",
+                "        if: runner.os == 'Windows'\n        uses: actions/cache/restore@v4\n",
+                "        uses: actions/cache/restore@v4\n",
+            ),
+            (
+                "uses: actions/cache/restore@v4",
+                "uses: actions/cache/restore@v3",
             ),
             ("            target\n", ""),
-            ("-rust-1.100.1\n", "\n"),
+            ("-${{ github.sha }}\n", "\n"),
+            (
+                "github.event_name == 'push' && github.ref == 'refs/heads/main' && ",
+                "",
+            ),
             ("        shell: pwsh\n        timeout-minutes: 2\n", ""),
             ("          exit 0\n", ""),
         ] {
