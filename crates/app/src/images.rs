@@ -1247,6 +1247,17 @@ mod tests {
         }
     }
 
+    /// Waits until no fetch is running. A picture is pending before its thread starts and until
+    /// its result is recorded, so every request is counted when this returns.
+    fn wait_for_fetches(ctx: &Context) {
+        let state = state(ctx).expect("the pictures are set up");
+        let end = Instant::now() + Duration::from_secs(10);
+        while !state.lock().expect("the state").pending.is_empty() {
+            assert!(Instant::now() < end, "a fetch did not end in 10 seconds");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn a_failed_picture_is_not_fetched_again() {
         let dir = tempdir().expect("a temporary folder");
@@ -1259,8 +1270,7 @@ mod tests {
             frame(&ctx, |ui| {
                 show(ui, Picture::Type(34), 16.0);
             });
-            // Let the fetch thread record its failure before the next frame asks again.
-            std::thread::sleep(Duration::from_millis(20));
+            wait_for_fetches(&ctx);
         }
         assert_eq!(fetch.0.load(Ordering::SeqCst), 1);
     }
@@ -1293,9 +1303,9 @@ mod tests {
         let images_fetch: Arc<dyn Fetch> = images_fetch;
         init(&ctx, dir.path(), images_fetch);
         assert!(!ready(&ctx, login));
-        // Let the fetch thread record its failure before the second call asks again.
-        std::thread::sleep(Duration::from_millis(20));
+        wait_for_fetches(&ctx);
         assert!(!ready(&ctx, login));
+        wait_for_fetches(&ctx);
         assert_eq!(fetch.0.load(Ordering::SeqCst), 1);
     }
 
@@ -1327,7 +1337,7 @@ mod tests {
                     .size();
             });
             assert_eq!(size, vec2(270.0, 45.0));
-            std::thread::sleep(Duration::from_millis(20));
+            wait_for_fetches(&ctx);
         }
         assert_eq!(fetch.0.load(Ordering::SeqCst), 1);
     }
