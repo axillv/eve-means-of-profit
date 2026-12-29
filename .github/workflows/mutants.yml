@@ -70,9 +70,9 @@ jobs:
         run: |
           set -uo pipefail
           git diff "$SINCE"..HEAD -- crates > "$RUNNER_TEMP/since.diff" || exit 1
+          code=0
           cargo mutants --in-diff "$RUNNER_TEMP/since.diff" --package "$CRATE" --shard "$PART" \
-            --test-workspace=false --jobs 1 --minimum-test-timeout 60 --output "$RUNNER_TEMP/out"
-          code=$?
+            --test-workspace=false --jobs 1 --minimum-test-timeout 60 --output "$RUNNER_TEMP/out" || code=$?
           {
             echo "### $CRATE, part $PART"
             for list in missed timeout; do
