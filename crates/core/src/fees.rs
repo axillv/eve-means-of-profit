@@ -725,6 +725,18 @@ mod tests {
     }
 
     #[test]
+    fn relist_fee_allows_zero_values() {
+        assert_eq!(
+            super::relist_fee(Money::ZERO, Money::ZERO, BrokerFee::Npc(ppm(10_000)), 5),
+            Ok(isk("100.00"))
+        );
+        assert_eq!(
+            super::relist_fee(isk("50.00"), Money::ZERO, BrokerFee::Npc(ppm(10_000)), 5),
+            Ok(isk("100.00"))
+        );
+    }
+
+    #[test]
     fn structure_relist_fee_adds_scc_to_the_broker_rate() {
         let fee = BrokerFee::Structure {
             owner: ppm(10_000),

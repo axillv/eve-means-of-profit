@@ -502,6 +502,115 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_sells_nothing_does_not_pay_more() {
+        let sell = [order("6.00", 100)];
+        let buy = [order("5.00", 100)];
+        let run = input(&sell, &buy);
+        let row = row(100, "5.00", "3,140,000.00");
+        let mut data = empty(&run, &row);
+        let empty_style = RouteRow {
+            units: 0,
+            run_profit: Money::parse_isk("3,200,000.00").expect("a profit"),
+            ..row
+        };
+        data.sell_now = Some(&empty_style);
+        assert!(
+            warnings(&data).is_empty(),
+            "a run that sells nothing does not pay more"
+        );
+    }
+
+    #[test]
+    fn a_run_resting_on_a_source_order_names_it() {
+        let sell = [order("100.00", 1_000)];
+        let buy = [order("2,000.00", 500)];
+        let run = input(&sell, &buy);
+        let row = route(&run).expect("a route");
+        assert_eq!(row.units, 500);
+        let data = empty(&run, &row);
+        let found = warnings(&data);
+        assert_eq!(found.len(), 1);
+        let Warning::RestsOnOrder {
+            side,
+            units,
+            price,
+            other_profit,
+            profit,
+        } = found[0].clone()
+        else {
+            panic!("the run rests on one order");
+        };
+        assert_eq!(side, OrderSide::Sell);
+        assert_eq!(units, 1_000);
+        assert_eq!(price, isk("100.00"));
+        assert_eq!(other_profit, Money::ZERO);
+        assert_eq!(profit, row.run_profit);
+    }
+
+    #[test]
+    fn an_order_at_another_price_does_not_cover_a_line() {
+        let sell = [order("100.00", 1_000), order("1,800.00", 500)];
+        let buy = [order("2,000.00", 500)];
+        let run = input(&sell, &buy);
+        let row = route(&run).expect("a route");
+        assert_eq!(row.units, 500);
+        let data = empty(&run, &row);
+        let found = warnings(&data);
+        assert_eq!(found.len(), 1);
+        let Warning::RestsOnOrder {
+            side, units, price, ..
+        } = found[0].clone()
+        else {
+            panic!("the run rests on one order");
+        };
+        assert_eq!(side, OrderSide::Sell);
+        assert_eq!(units, 1_000);
+        assert_eq!(price, isk("100.00"));
+    }
+
+    #[test]
+    fn an_equal_second_order_does_not_replace_the_first() {
+        let sell = [order("100.00", 1_000), order("100.00", 1_000)];
+        let buy = [order("2,000.00", 1_000), order("1,000.00", 1_000)];
+        let run = input(&sell, &buy);
+        let row = route(&run).expect("a route");
+        assert_eq!(row.units, 2_000);
+        let data = empty(&run, &row);
+        let found = warnings(&data);
+        assert_eq!(found.len(), 1);
+        let Warning::RestsOnOrder {
+            side, units, price, ..
+        } = found[0].clone()
+        else {
+            panic!("the run rests on one order");
+        };
+        assert_eq!(side, OrderSide::Buy);
+        assert_eq!(units, 1_000);
+        assert_eq!(price, isk("2,000.00"));
+    }
+
+    #[test]
+    fn a_later_larger_order_replaces_an_earlier_smaller_one() {
+        let sell = [order("100.00", 1_000), order("100.00", 1_000)];
+        let buy = [order("2,000.00", 500), order("1,900.00", 1_500)];
+        let run = input(&sell, &buy);
+        let row = route(&run).expect("a route");
+        assert_eq!(row.units, 2_000);
+        let data = empty(&run, &row);
+        let found = warnings(&data);
+        assert_eq!(found.len(), 1);
+        let Warning::RestsOnOrder {
+            side, units, price, ..
+        } = found[0].clone()
+        else {
+            panic!("the run rests on one order");
+        };
+        assert_eq!(side, OrderSide::Buy);
+        assert_eq!(units, 1_500);
+        assert_eq!(price, isk("1,900.00"));
+    }
+
+    #[test]
     fn another_style_that_makes_more_is_told() {
         let sell = [order("6.00", 100)];
         let buy = [order("5.00", 100)];
