@@ -1,5 +1,14 @@
 //! The widget kit: the round-14 look's buttons and tags. Pages use it instead of styling egui
 //! widgets themselves, so amber keeps meaning "act here" everywhere.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
@@ -551,7 +560,10 @@ fn text_galley(ui: &Ui, text: &str, color: Color32, font: FontId, strong: bool) 
 
 /// Paints `galley` in the middle of `rect`.
 fn paint_centered(ui: &Ui, rect: Rect, galley: Arc<Galley>, color: Color32) {
-    let pos = rect.center() - galley.size() / 2.0;
+    let pos = pos2(
+        rect.center().x - galley.size().x / 2.0,
+        rect.center().y - galley.size().y / 2.0,
+    );
     ui.painter().galley(pos, galley, color);
 }
 
