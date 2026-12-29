@@ -528,4 +528,20 @@ mod tests {
         let days = vec![day(20_484, -3_000, 1), day(20_485, -2_000, 1)];
         assert_eq!(summarise(&days).expect("stat").middle, m(-2_500));
     }
+
+    #[test]
+    fn middle_over_takes_the_median_of_the_window_ending_at_the_newest_day() {
+        assert_eq!(middle_over(&[], 30), None);
+
+        let days = vec![
+            day(20_483, 999_000, 1),
+            day(20_484, 100_000, 1),
+            day(20_485, 200_000, 1),
+            day(20_486, 400_000, 1),
+            day(20_487, 300_000, 1),
+        ];
+        assert_eq!(middle_over(&days, 4), Some(m(250_000)));
+        assert_eq!(middle_over(&days, 1), Some(m(300_000)));
+        assert_eq!(middle_over(&days, 2), Some(m(350_000)));
+    }
 }

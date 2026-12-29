@@ -135,3 +135,30 @@ fn money(text: &str) -> Option<Money> {
     let money = Money::parse_decimal_rounded(text).ok()?;
     (money >= Money::ZERO).then_some(money)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use bzip2::Compression;
+    use bzip2::write::BzEncoder;
+
+    use super::bunzip2;
+
+    fn bzip(data: &[u8]) -> Vec<u8> {
+        let mut encoder = BzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn a_file_of_exactly_the_decoded_cap_is_read() {
+        // 32 MiB, written out so a changed cap does not change the test's own size.
+        let length = 33_554_432;
+        let text = vec![b'a'; length];
+
+        let decoded = bunzip2(&bzip(&text)).expect("a file at the cap");
+
+        assert_eq!(decoded.len(), length);
+    }
+}
