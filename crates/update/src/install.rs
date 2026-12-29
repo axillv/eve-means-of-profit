@@ -710,6 +710,44 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_mac_target_built_for_another_system_is_not_a_release() {
+        let app = App::new();
+        let bundle = app.dir.path().join("EVE.app");
+        assert_eq!(
+            install(&app.new_program, &Target::MacApp(bundle), None),
+            Err(UpdateError::NotARelease)
+        );
+        assert_eq!(fs::read(&app.program).unwrap(), b"old");
+    }
+
+    #[test]
+    fn a_leftover_old_path_that_cannot_be_removed_stops_the_windows_replacement() {
+        let app = App::new();
+        let folder = app.dir.path().join("apps");
+        let old_program = folder.join(".eve.AppImage.old");
+        fs::create_dir(&old_program).unwrap();
+
+        let result = replace_windows_program(&app.new_program, &app.program);
+
+        match result {
+            Err(UpdateError::Io(text)) => {
+                assert!(
+                    text.contains(".eve.AppImage.old"),
+                    "{text:?} should name the old path"
+                );
+            }
+            Err(UpdateError::ReadOnlyFolder(read_only)) => {
+                assert_eq!(read_only, folder);
+            }
+            other => panic!("expected an error naming the old path, got {other:?}"),
+        }
+        assert_eq!(fs::read(&app.program).unwrap(), b"old");
+        assert!(!folder.join(".eve.AppImage.new").exists());
+        assert!(old_program.exists());
+    }
+
     #[test]
     fn the_windows_replacement_leaves_the_exact_new_bytes_and_the_old_program_aside() {
         let app = App::new();
