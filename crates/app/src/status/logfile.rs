@@ -3,6 +3,15 @@
 //!
 //! A log must never stop the app: a failed write is dropped, and with no log installed (tests, or
 //! before start-up) [`write`] does nothing.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -116,15 +125,16 @@ pub fn utc(now: i64) -> String {
     if !(0..=LAST_SECOND).contains(&now) {
         return now.to_string();
     }
-    let Some((year, month, day)) = civil_from_days(now / SECONDS_PER_DAY) else {
+    // `now` is in `0..=LAST_SECOND`, so Euclidean rounding matches plain division.
+    let Some((year, month, day)) = civil_from_days(now.div_euclid(SECONDS_PER_DAY)) else {
         return now.to_string();
     };
-    let seconds = now % SECONDS_PER_DAY;
+    let seconds = now.rem_euclid(SECONDS_PER_DAY);
     format!(
         "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
-        seconds / 3_600,
-        seconds % 3_600 / 60,
-        seconds % 60
+        seconds.div_euclid(3_600),
+        seconds.rem_euclid(3_600).div_euclid(60),
+        seconds.rem_euclid(60)
     )
 }
 
@@ -142,7 +152,8 @@ pub fn redact(text: &str) -> String {
             index = end;
         } else {
             out.push(*byte);
-            index += 1;
+            // `bytes.get(index)` matched, so `index` is below the length.
+            index = index.saturating_add(1);
         }
     }
     String::from_utf8_lossy(&out).into_owned()
@@ -252,7 +263,7 @@ fn token_end(bytes: &[u8], start: usize) -> Option<usize> {
     if !bytes.get(start..)?.starts_with(b"eyJ") {
         return None;
     }
-    let mut index = start + 3;
+    let mut index = start.checked_add(3)?;
     index = token_run(bytes, index)?;
     index = expect_byte(bytes, index, b'.')?;
     index = token_run(bytes, index)?;
@@ -261,7 +272,11 @@ fn token_end(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 fn expect_byte(bytes: &[u8], index: usize, wanted: u8) -> Option<usize> {
-    (bytes.get(index).copied() == Some(wanted)).then_some(index + 1)
+    if bytes.get(index).copied() == Some(wanted) {
+        index.checked_add(1)
+    } else {
+        None
+    }
 }
 
 /// The end of one or more token characters, or `None` when there are none.
@@ -274,7 +289,8 @@ fn token_run(bytes: &[u8], mut index: usize) -> Option<usize> {
 /// The end of zero or more token characters.
 fn token_run_or_end(bytes: &[u8], mut index: usize) -> usize {
     while bytes.get(index).is_some_and(|byte| is_token_byte(*byte)) {
-        index += 1;
+        // `bytes.get(index)` matched, so `index` is below the length.
+        index = index.saturating_add(1);
     }
     index
 }
@@ -293,24 +309,25 @@ fn secret_value(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     }
     let rest = bytes.get(start..)?;
     let key = SECRET_KEYS.iter().find(|key| rest.starts_with(key))?;
-    let mut index = start + key.len();
+    let mut index = start.checked_add(key.len())?;
     if bytes.get(index).copied() == Some(b'=') {
-        index += 1;
-    } else if bytes.get(index).copied() == Some(b'"') && bytes.get(index + 1).copied() == Some(b':')
+        index = index.checked_add(1)?;
+    } else if bytes.get(index).copied() == Some(b'"')
+        && index.checked_add(1).and_then(|at| bytes.get(at).copied()) == Some(b':')
     {
-        index += 2;
+        index = index.checked_add(2)?;
     } else {
         return None;
     }
     while bytes.get(index).copied() == Some(b' ') {
-        index += 1;
+        index = index.checked_add(1)?;
     }
     if bytes.get(index).copied() == Some(b'"') {
-        index += 1;
+        index = index.checked_add(1)?;
     }
     let value = index;
     while bytes.get(index).is_some_and(|byte| !is_stop_byte(*byte)) {
-        index += 1;
+        index = index.checked_add(1)?;
     }
     Some((value, index))
 }
@@ -333,13 +350,13 @@ fn bearer_value(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     if !bytes.get(start..)?.starts_with(b"Bearer ") {
         return None;
     }
-    let value = start + 7;
+    let value = start.checked_add(7)?;
     let mut end = value;
     while bytes
         .get(end)
         .is_some_and(|byte| !byte.is_ascii_whitespace())
     {
-        end += 1;
+        end = end.checked_add(1)?;
     }
     (end > value).then_some((value, end))
 }
