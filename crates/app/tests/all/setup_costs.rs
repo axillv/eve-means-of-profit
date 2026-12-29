@@ -4,29 +4,43 @@
 #[cfg(test)]
 mod tests {
 
+    use std::collections::BTreeMap;
     use std::fs;
     use std::io::Write;
     use std::ops::ControlFlow;
     use std::path::{Path, PathBuf};
+    use std::thread;
+    use std::time::Duration;
 
     use egui::accesskit::Role;
     use egui::{Key, Modifiers, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
     use eve_means_of_profit::rail::Page;
-    use eve_means_of_profit::session::NoEve;
+    use eve_means_of_profit::session::{EveAccess, NoEve, PendingLogin};
     use eve_means_of_profit::{App, AppConfig};
     use mop_core::fees::Standing;
     use mop_core::industry::TypeId;
     use mop_core::money::Rate;
+    use mop_esi::character_data::{CharacterData, Kind, Refreshed};
+    use mop_esi::characters::{Character, Login};
+    use mop_esi::error::EsiError;
+    use mop_esi::places::{NamingReport, StructureNames};
     use mop_sde::{Fetch, FetchError, Security, import};
-    use mop_store::{FeeSettings, Store};
+    use mop_store::{CharacterStanding, FeeSettings, StandingKind, Store};
+    use rusqlite::Connection;
     use tempfile::TempDir;
 
     const NOW: i64 = 1_000_000;
     const FIXTURE: &str = "../sde/tests/fixtures/sde-3607705";
     /// The Raitaru, an engineering complex, and the four rigs that fit it for manufacturing.
     const RAITARU: TypeId = 35_825;
+    const KESSA: u64 = 90_000_011;
+    const TAMO: u64 = 90_000_012;
+    const AMARR_STATION: i64 = 60_008_494;
+    const AMARR_FULL: &str = "Amarr VIII (FromOris) - Emperor Family Academy";
+    const JITA_FULL: &str = "Jita IV - Moon 4 - Caldari Navy Assembly Plant";
+    const LEVEL_LABELS: [&str; 6] = ["0", "1", "2", "3", "4", "5"];
 
     /// The network is never used: the game data is installed and checked the same day.
     struct NoNetwork;
@@ -43,6 +57,80 @@ mod tests {
             _progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
         ) -> Result<u64, FetchError> {
             Err(FetchError::Network("no network in tests".to_owned()))
+        }
+    }
+
+    fn login_character(id: u64, name: &str) -> Character {
+        Character {
+            id,
+            name: name.to_owned(),
+            scopes: std::collections::BTreeSet::new(),
+            added_at: NOW,
+            login: Login::Ok,
+        }
+    }
+
+    /// A login with the characters given. The panel's reads are not started in these tests; the
+    /// characters' values are seeded in the store with fresh read times, so the start-up refresh
+    /// skips them.
+    #[derive(Clone)]
+    struct FakeEve {
+        characters: Vec<Character>,
+    }
+
+    impl FakeEve {
+        fn new(characters: Vec<Character>) -> Self {
+            Self { characters }
+        }
+    }
+
+    impl EveAccess for FakeEve {
+        fn characters(&self) -> Vec<Character> {
+            self.characters.clone()
+        }
+
+        fn begin_login(&mut self) -> Result<PendingLogin, String> {
+            Err("Logins are not started in these tests.".to_owned())
+        }
+
+        fn finish_login(&mut self, _code: &str) -> Result<Character, EsiError> {
+            Err(EsiError::Cancelled)
+        }
+
+        fn refresh_all(
+            &mut self,
+            _data: &mut CharacterData,
+            _now: i64,
+        ) -> Vec<(Kind, Result<Refreshed, EsiError>)> {
+            Vec::new()
+        }
+
+        fn name_structures(
+            &mut self,
+            _names: &mut StructureNames,
+            _ids: &[i64],
+            _now: i64,
+        ) -> Result<NamingReport, EsiError> {
+            Ok(NamingReport {
+                asked: 0,
+                failed: Vec::new(),
+            })
+        }
+
+        fn save_character(&mut self, _data: &CharacterData) -> Result<(), EsiError> {
+            Ok(())
+        }
+
+        fn remove(&mut self, character_id: u64) -> Result<(), EsiError> {
+            Err(EsiError::UnknownCharacter(character_id))
+        }
+
+        fn keychain_warning(&self) -> Option<String> {
+            None
+        }
+
+        fn jeve_folder(&self) -> Option<PathBuf> {
+            None
         }
     }
 
@@ -86,29 +174,74 @@ mod tests {
                 .unwrap()
                 .store
         }
+
+        /// Adds Amarr VIII, owned by the Emperor Family and the Amarr Empire, to the game data.
+        fn add_amarr_station(&self) {
+            let db = Connection::open(self.data.join("sde.sqlite")).expect("the game data opens");
+            db.execute(
+                "INSERT INTO stations (id, name, system_id, owner_id, faction_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    AMARR_STATION,
+                    AMARR_FULL,
+                    30_002_187_i64,
+                    1_000_061_i64,
+                    500_003_i64
+                ],
+            )
+            .expect("the station is added");
+        }
     }
 
     /// The window the checks run in: tall, so that a drop-down's list fits below its box. The
     /// pictures are taken at the size the owner asked for, see [`start_at`].
     fn start(folders: &Folders) -> Harness<'static, App> {
-        start_at(folders, vec2(1280.0, 1400.0))
+        start_with(folders, vec2(1280.0, 1400.0), Box::new(NoEve))
     }
 
-    fn start_at(folders: &Folders, size: egui::Vec2) -> Harness<'static, App> {
+    fn start_with_eve(folders: &Folders, eve: Box<dyn EveAccess>) -> Harness<'static, App> {
+        start_with(folders, vec2(1280.0, 1400.0), eve)
+    }
+
+    fn start_with(
+        folders: &Folders,
+        size: egui::Vec2,
+        eve: Box<dyn EveAccess>,
+    ) -> Harness<'static, App> {
         let config = AppConfig {
             data_dir: folders.data.clone(),
             cache_dir: folders.cache.clone(),
             fetch: Box::new(NoNetwork),
             clock: Box::new(|| NOW),
-            eve: Box::new(NoEve),
+            eve,
             market: Box::new(crate::offline::Offline),
         };
         let mut harness = crate::ui::start_app(size, config);
         crate::ui::wait_for_app(&mut harness);
+        wait_for_session(&mut harness);
         harness.run_steps(2);
         click(&mut harness, Page::Setup.label());
         assert!(shown(&harness, "Prices"), "the section list shows");
         harness
+    }
+
+    /// Waits for the start-up session read and the automatic refresh it starts, so a test's own
+    /// edits never race it.
+    fn wait_for_session(harness: &mut Harness<'_, App>) {
+        for _ in 0..500 {
+            harness.step();
+            if harness.state_mut().shared_mut().session.loaded() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            harness.state_mut().shared_mut().session.loaded(),
+            "the start-up read did not arrive"
+        );
+        crate::ui::wait_for_worker(harness.state_mut().shared_mut());
+        harness.run_steps(3);
+        harness.state_mut().shared_mut().notices.clear();
     }
 
     /// Whether some node shows `text`.
@@ -244,6 +377,28 @@ mod tests {
             .to_owned()
     }
 
+    /// The marked choice on the row of the first node labelled `anchor`, when it is one of
+    /// `labels`.
+    fn marked_on_row(harness: &Harness<'_, App>, anchor: &str, labels: &[&str]) -> Option<String> {
+        let anchor = harness.query_all_by_label(anchor).next()?;
+        let row = anchor.rect().center().y;
+        let right = anchor.rect().right();
+        let mut best: Option<(f32, &str)> = None;
+        for label in labels {
+            for node in harness.query_all_by_label(label) {
+                let rect = node.rect();
+                if (rect.center().y - row).abs() <= 3.0
+                    && rect.center().x > right
+                    && node.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+                    && best.is_none_or(|(x, _)| rect.center().x < x)
+                {
+                    best = Some((rect.center().x, label));
+                }
+            }
+        }
+        best.map(|(_, label)| label.to_owned())
+    }
+
     /// Whether the first node with this label is disabled.
     fn disabled(harness: &Harness<'_, App>, label: &str) -> bool {
         harness
@@ -280,6 +435,59 @@ mod tests {
 
     fn standing(hundredths: i16) -> Standing {
         Standing::from_hundredths(hundredths).unwrap()
+    }
+
+    /// Seeds one character's skills and standings with read times at `at`.
+    fn seed_character(
+        store: &mut Store,
+        id: u64,
+        name: &str,
+        skills: &[(TypeId, u8)],
+        standings: &[(StandingKind, u32, i16)],
+        at: i64,
+    ) {
+        let levels: BTreeMap<TypeId, u8> = skills.iter().copied().collect();
+        store.save_character_skills(id, name, &levels, at).unwrap();
+        let entries: Vec<CharacterStanding> = standings
+            .iter()
+            .map(|&(from, from_id, hundredths)| CharacterStanding {
+                from,
+                from_id,
+                standing: standing(hundredths),
+            })
+            .collect();
+        store
+            .save_character_standings(id, name, &entries, at)
+            .unwrap();
+    }
+
+    /// Kessa Dorn's fee skills and standings at Jita 4-4 and Amarr VIII.
+    fn seed_kessa(store: &mut Store, at: i64) {
+        seed_character(
+            store,
+            KESSA,
+            "Kessa Dorn",
+            &[(16_622, 5), (3_446, 5)],
+            &[
+                (StandingKind::Faction, 500_001, 523),
+                (StandingKind::NpcCorp, 1_000_035, 610),
+                (StandingKind::Faction, 500_003, 200),
+                (StandingKind::NpcCorp, 1_000_061, 0),
+            ],
+            at,
+        );
+    }
+
+    /// Tamo Rhul's fee skills and empty standings.
+    fn seed_tamo(store: &mut Store, at: i64) {
+        seed_character(
+            store,
+            TAMO,
+            "Tamo Rhul",
+            &[(16_622, 0), (3_446, 0)],
+            &[],
+            at,
+        );
     }
 
     #[test]
@@ -598,15 +806,367 @@ mod tests {
     #[test]
     fn the_fees_picture_is_taken_for_the_owner() {
         let folders = Folders::new();
-        let mut harness = start_at(&folders, vec2(1280.0, 720.0));
+        seed_kessa(&mut folders.store(), NOW - 240);
+        let eve = FakeEve::new(vec![
+            login_character(KESSA, "Kessa Dorn"),
+            login_character(TAMO, "Tamo Rhul"),
+        ]);
+        let mut harness = start_with(&folders, vec2(1280.0, 720.0), Box::new(eve));
         crate::ui::hide_database_size(&harness);
         open_section(&mut harness, "Fees and skills");
-        crate::ui::click_on_row(&mut harness, "Accounting", "4");
-        crate::ui::click_on_row(&mut harness, "Broker Relations", "5");
-        replace_text(&mut harness, "Caldari State", "5.23");
-        replace_text(&mut harness, "Caldari Navy", "-1.25");
-        harness.run_steps(2);
-        harness.key_press(Key::Escape);
+        assert!(shown(
+            &harness,
+            "Kessa Dorn: Accounting V, Broker Relations V, Caldari State 5.23, Caldari Navy 6.10"
+        ));
+        assert!(shown(&harness, "Read 4 min ago"));
         crate::ui::snapshot(&mut harness, "settings-fees");
+    }
+
+    #[test]
+    fn a_character_without_stored_values_shows_the_typed_fallback_until_edited() {
+        let folders = Folders::new();
+        {
+            let mut store = folders.store();
+            let empty: BTreeMap<TypeId, u8> = BTreeMap::new();
+            store
+                .save_character_skills(KESSA, "Kessa Dorn", &empty, NOW)
+                .unwrap();
+            let no_standings: Vec<CharacterStanding> = Vec::new();
+            store
+                .save_character_standings(KESSA, "Kessa Dorn", &no_standings, NOW)
+                .unwrap();
+            store
+                .save_fee_settings(&FeeSettings {
+                    accounting: 4,
+                    broker_relations: 4,
+                    faction_standing: standing(523),
+                    corporation_standing: standing(610),
+                    broker_override: None,
+                })
+                .unwrap();
+        }
+        let eve = FakeEve::new(vec![login_character(KESSA, "Kessa Dorn")]);
+        let mut harness = start_with_eve(&folders, Box::new(eve));
+        open_section(&mut harness, "Fees and skills");
+        assert!(shown(&harness, "Character Kessa Dorn"));
+        assert!(!disabled(&harness, "Read skills"));
+        assert_eq!(field_text(&harness, "Caldari State"), "5.23");
+        assert_eq!(field_text(&harness, "Caldari Navy"), "6.10");
+        assert!(shown(
+            &harness,
+            "Typed: Accounting IV, Broker Relations IV, Caldari State 5.23, Caldari Navy 6.10"
+        ));
+
+        crate::ui::click_on_row(&mut harness, "Accounting", "3");
+        assert!(shown(
+            &harness,
+            "Kessa Dorn: Accounting III, Broker Relations IV, Caldari State 5.23, Caldari Navy 6.10"
+        ));
+        let mut store = folders.store();
+        assert_eq!(
+            store.character_skills(KESSA).unwrap(),
+            BTreeMap::from([(16_622, 3), (3_446, 4)])
+        );
+        assert_eq!(
+            store.character_standings(KESSA).unwrap(),
+            vec![
+                CharacterStanding {
+                    from: StandingKind::NpcCorp,
+                    from_id: 1_000_035,
+                    standing: standing(610),
+                },
+                CharacterStanding {
+                    from: StandingKind::Faction,
+                    from_id: 500_001,
+                    standing: standing(523),
+                },
+            ]
+        );
+        assert_eq!(
+            store.fee_settings().unwrap(),
+            FeeSettings {
+                accounting: 4,
+                broker_relations: 4,
+                faction_standing: standing(523),
+                corporation_standing: standing(610),
+                broker_override: None,
+            },
+            "editing the character leaves the Typed fallback row as it was"
+        );
+    }
+
+    /// Opens the Station search field, searches for `query` and picks the result named `name`.
+    fn choose_station(harness: &mut Harness<'_, App>, query: &str, name: &str) {
+        let at = button_rect(harness, "Station").center();
+        press_at(harness, at);
+        type_into(harness, "Search Station", query);
+        let at = harness
+            .query_all_by_label(name)
+            .last()
+            .unwrap_or_else(|| panic!("no station result named {name}"))
+            .rect()
+            .center();
+        press_at(harness, at);
+    }
+
+    #[test]
+    fn characters_show_their_own_fees_and_the_receipt_names_them() {
+        let folders = Folders::new();
+        {
+            let mut store = folders.store();
+            seed_kessa(&mut store, NOW);
+            seed_tamo(&mut store, NOW);
+        }
+        let eve = FakeEve::new(vec![
+            login_character(KESSA, "Kessa Dorn"),
+            login_character(TAMO, "Tamo Rhul"),
+        ]);
+        let mut harness = start_with_eve(&folders, Box::new(eve));
+        open_section(&mut harness, "Fees and skills");
+
+        assert!(shown(&harness, "Character Kessa Dorn"));
+        assert_eq!(
+            marked_on_row(&harness, "Accounting", &LEVEL_LABELS).as_deref(),
+            Some("5")
+        );
+        assert_eq!(
+            marked_on_row(&harness, "Broker Relations", &LEVEL_LABELS).as_deref(),
+            Some("5")
+        );
+        assert_eq!(field_text(&harness, "Caldari State"), "5.23");
+        assert_eq!(field_text(&harness, "Caldari Navy"), "6.10");
+        assert!(crate::ui::on_row(
+            &harness,
+            "Sales tax",
+            &["3.375%", "33.75M on 1B ISK"]
+        ));
+        assert!(crate::ui::on_row(
+            &harness,
+            "Broker fee",
+            &["1.2211%", "12.21M on 1B ISK", "from skills"]
+        ));
+        assert!(shown(
+            &harness,
+            "Kessa Dorn: Accounting V, Broker Relations V, Caldari State 5.23, Caldari Navy 6.10"
+        ));
+        assert!(shown(&harness, "Read just now"));
+
+        crate::ui::pick(&mut harness, "Character", "Tamo Rhul");
+        assert!(shown(&harness, "Character Tamo Rhul"));
+        assert_eq!(
+            marked_on_row(&harness, "Accounting", &LEVEL_LABELS).as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            marked_on_row(&harness, "Broker Relations", &LEVEL_LABELS).as_deref(),
+            Some("0")
+        );
+        assert_eq!(field_text(&harness, "Caldari State"), "0.00");
+        assert_eq!(field_text(&harness, "Caldari Navy"), "0.00");
+        assert!(crate::ui::on_row(
+            &harness,
+            "Sales tax",
+            &["7.50%", "75.00M on 1B ISK"]
+        ));
+        assert!(crate::ui::on_row(
+            &harness,
+            "Broker fee",
+            &["3.00%", "30.00M on 1B ISK", "from skills"]
+        ));
+        assert!(shown(
+            &harness,
+            "Tamo Rhul: Accounting 0, Broker Relations 0, Caldari State 0.00, Caldari Navy 0.00"
+        ));
+    }
+
+    #[test]
+    fn typed_fields_edit_the_old_fallback_and_disable_read() {
+        let folders = Folders::new();
+        {
+            let mut store = folders.store();
+            seed_kessa(&mut store, NOW);
+            store
+                .save_fee_settings(&FeeSettings {
+                    accounting: 4,
+                    broker_relations: 4,
+                    faction_standing: standing(523),
+                    corporation_standing: standing(610),
+                    broker_override: None,
+                })
+                .unwrap();
+        }
+        let eve = FakeEve::new(vec![login_character(KESSA, "Kessa Dorn")]);
+        let mut harness = start_with_eve(&folders, Box::new(eve));
+        open_section(&mut harness, "Fees and skills");
+        crate::ui::pick(&mut harness, "Character", "Typed");
+        assert!(shown(&harness, "Character Typed"));
+        assert!(disabled(&harness, "Read skills"));
+        assert_eq!(
+            marked_on_row(&harness, "Accounting", &LEVEL_LABELS).as_deref(),
+            Some("4")
+        );
+        assert_eq!(field_text(&harness, "Caldari State"), "5.23");
+        assert_eq!(field_text(&harness, "Caldari Navy"), "6.10");
+        assert!(shown(
+            &harness,
+            "Typed: Accounting IV, Broker Relations IV, Caldari State 5.23, Caldari Navy 6.10"
+        ));
+
+        crate::ui::click_on_row(&mut harness, "Accounting", "2");
+        replace_text(&mut harness, "Caldari Navy", "1.00");
+        assert!(shown(
+            &harness,
+            "Typed: Accounting II, Broker Relations IV, Caldari State 5.23, Caldari Navy 1.00"
+        ));
+        let mut store = folders.store();
+        assert_eq!(
+            store.fee_settings().unwrap(),
+            FeeSettings {
+                accounting: 2,
+                broker_relations: 4,
+                faction_standing: standing(523),
+                corporation_standing: standing(100),
+                broker_override: None,
+            }
+        );
+        assert_eq!(
+            store.character_skills(KESSA).unwrap(),
+            BTreeMap::from([(16_622, 5), (3_446, 5)]),
+            "Typed edits leave the character's own skills alone"
+        );
+        assert_eq!(
+            store.character_standings(KESSA).unwrap(),
+            vec![
+                CharacterStanding {
+                    from: StandingKind::NpcCorp,
+                    from_id: 1_000_035,
+                    standing: standing(610),
+                },
+                CharacterStanding {
+                    from: StandingKind::NpcCorp,
+                    from_id: 1_000_061,
+                    standing: standing(0),
+                },
+                CharacterStanding {
+                    from: StandingKind::Faction,
+                    from_id: 500_001,
+                    standing: standing(523),
+                },
+                CharacterStanding {
+                    from: StandingKind::Faction,
+                    from_id: 500_003,
+                    standing: standing(200),
+                },
+            ],
+            "Typed edits leave the character's own standings alone"
+        );
+    }
+
+    #[test]
+    fn amarr_station_preview_uses_the_station_owner_standings() {
+        let folders = Folders::new();
+        folders.add_amarr_station();
+        seed_kessa(&mut folders.store(), NOW);
+        let eve = FakeEve::new(vec![login_character(KESSA, "Kessa Dorn")]);
+        let mut harness = start_with_eve(&folders, Box::new(eve));
+        open_section(&mut harness, "Fees and skills");
+        assert!(shown(&harness, "Fees at Jita 4-4"));
+        let before = folders.store().character_standings(KESSA).unwrap();
+
+        choose_station(&mut harness, "amarr", AMARR_FULL);
+        assert!(shown(&harness, "Fees at Amarr VIII"));
+        assert_eq!(field_text(&harness, "Amarr Empire"), "2.00");
+        assert_eq!(field_text(&harness, "Emperor Family"), "0.00");
+        assert!(shown(
+            &harness,
+            "Kessa Dorn: Accounting V, Broker Relations V, Amarr Empire 2.00, Emperor Family 0.00"
+        ));
+        assert!(crate::ui::on_row(
+            &harness,
+            "Sales tax",
+            &["3.375%", "33.75M on 1B ISK"]
+        ));
+        assert!(crate::ui::on_row(
+            &harness,
+            "Broker fee",
+            &["1.44%", "14.40M on 1B ISK", "from skills"]
+        ));
+        assert_eq!(
+            folders.store().character_standings(KESSA).unwrap(),
+            before,
+            "changing the station saves nothing by itself"
+        );
+
+        choose_station(&mut harness, "jita", JITA_FULL);
+        assert!(shown(&harness, "Fees at Jita 4-4"));
+        assert_eq!(field_text(&harness, "Caldari State"), "5.23");
+        assert_eq!(field_text(&harness, "Caldari Navy"), "6.10");
+        assert!(crate::ui::on_row(
+            &harness,
+            "Broker fee",
+            &["1.2211%", "12.21M on 1B ISK", "from skills"]
+        ));
+    }
+
+    #[test]
+    fn switching_station_saves_nothing_until_a_field_is_edited() {
+        let folders = Folders::new();
+        folders.add_amarr_station();
+        seed_character(
+            &mut folders.store(),
+            KESSA,
+            "Kessa Dorn",
+            &[(16_622, 5), (3_446, 5)],
+            &[
+                (StandingKind::Faction, 500_001, 523),
+                (StandingKind::NpcCorp, 1_000_035, 610),
+            ],
+            NOW,
+        );
+        let eve = FakeEve::new(vec![login_character(KESSA, "Kessa Dorn")]);
+        let mut harness = start_with_eve(&folders, Box::new(eve));
+        open_section(&mut harness, "Fees and skills");
+        choose_station(&mut harness, "amarr", AMARR_FULL);
+        assert_eq!(field_text(&harness, "Amarr Empire"), "0.00");
+        assert_eq!(field_text(&harness, "Emperor Family"), "0.00");
+        assert!(crate::ui::on_row(
+            &harness,
+            "Broker fee",
+            &["1.50%", "15.00M on 1B ISK", "from skills"]
+        ));
+        assert_eq!(
+            folders.store().character_standings(KESSA).unwrap().len(),
+            2,
+            "switching station writes no standings"
+        );
+
+        replace_text(&mut harness, "Amarr Empire", "2.00");
+        assert!(crate::ui::on_row(
+            &harness,
+            "Broker fee",
+            &["1.44%", "14.40M on 1B ISK", "from skills"]
+        ));
+        let standings = folders.store().character_standings(KESSA).unwrap();
+        assert_eq!(standings.len(), 4);
+        assert!(standings.iter().any(|entry| {
+            entry.from == StandingKind::Faction
+                && entry.from_id == 500_003
+                && entry.standing == standing(200)
+        }));
+        assert!(standings.iter().any(|entry| {
+            entry.from == StandingKind::NpcCorp
+                && entry.from_id == 1_000_061
+                && entry.standing == standing(0)
+        }));
+        assert!(standings.iter().any(|entry| {
+            entry.from == StandingKind::Faction
+                && entry.from_id == 500_001
+                && entry.standing == standing(523)
+        }));
+        assert!(standings.iter().any(|entry| {
+            entry.from == StandingKind::NpcCorp
+                && entry.from_id == 1_000_035
+                && entry.standing == standing(610)
+        }));
     }
 }

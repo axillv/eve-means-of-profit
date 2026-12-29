@@ -1,5 +1,5 @@
-//! The Invention skills panel: the skill levels of the character who invents, and how many
-//! attempts to buy. Every T2 plan reads both.
+//! The Invention skills panel: the skill levels of the character who invents, the default inventor
+//! and how many attempts to buy. Every T2 plan reads all three.
 // Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
 #![cfg_attr(
     not(test),
@@ -16,12 +16,11 @@ use egui::{Align, Layout, Ui, vec2};
 use mop_core::industry::TypeId;
 use mop_core::invention::AttemptRule;
 use mop_core::money::Rate;
-use mop_esi::skills::CharacterSkills;
 use mop_sde::invention::InventionSkill;
+use mop_store::DefaultInventor;
 
-use super::parts::{after_field, from_right, level_choices, mute};
+use super::parts::{self, after_field, from_right, level_choices, mute};
 use crate::Shared;
-use crate::build::SKILLS_FROM;
 use crate::kit::cards::{THIN_LABEL, dialog_form_card};
 use crate::kit::controls;
 use crate::status::Notice;
@@ -60,12 +59,20 @@ enum SkillList {
 pub(super) struct Panel {
     /// The panel has tried to read the store. A failed read is not tried again each frame.
     tried: bool,
+    /// The first load has picked the default character.
+    started: bool,
     rule: AttemptRule,
-    /// The skill levels that were saved, by T2 product id.
-    skills: BTreeMap<TypeId, u8>,
+    /// The old `invention.skill.*` settings: the Typed fallback and what Typed edits.
+    typed_skills: BTreeMap<TypeId, u8>,
+    /// The chosen character's own stored skill rows, when it has any.
+    own_skills: Option<BTreeMap<TypeId, u8>>,
+    /// The app-wide default inventor.
+    default_inventor: DefaultInventor,
+    /// The last known read names, for a default inventor who is not logged in.
+    stored_names: BTreeMap<u64, String>,
     /// The invention skills from the game data, read once when the section opens.
     game: Option<SkillList>,
-    /// The character the read dropdown shows.
+    /// The chosen character; `None` shows and edits the Typed fallback.
     character: Option<u64>,
     /// The read in flight, if one is.
     reading: Option<super::Reading>,
@@ -83,8 +90,12 @@ impl Default for Panel {
     fn default() -> Self {
         Self {
             tried: false,
+            started: false,
             rule: AttemptRule::Expected,
-            skills: BTreeMap::new(),
+            typed_skills: BTreeMap::new(),
+            own_skills: None,
+            default_inventor: DefaultInventor::BestSkilled,
+            stored_names: BTreeMap::new(),
             game: None,
             character: None,
             reading: None,
@@ -99,76 +110,55 @@ pub(super) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     if let Some(answer) = super::take_read(&mut panel.reading, cx) {
         apply_read(panel, cx, answer);
     }
+    let before = panel.character;
     draw(panel, ui, cx);
+    if panel.character != before {
+        reload_character(panel, cx);
+    }
 }
 
-/// Saves the skills of a good read and says so. A failed save shows one notice and says nothing
-/// of a successful read.
+/// Saves the skills of a good read under the character read and says so. A failed save shows one
+/// notice and says nothing of a successful read.
 fn apply_read(panel: &mut Panel, cx: &mut Shared, answer: super::ReadAnswer) {
     let super::ReadAnswer {
+        character,
         name,
         skills,
         standings: _,
     } = answer;
-    if save_read(panel, cx, &skills) {
-        remember_reader(cx, Some(&name));
-        cx.notices
-            .push(Notice::info(format!("Read invention skills from {name}.")));
+    let now = (cx.clock)();
+    match cx
+        .store
+        .save_character_skills(character, &name, &skills.levels, now)
+    {
+        Ok(()) => {
+            if panel.character == Some(character) {
+                reload_character(panel, cx);
+            }
+            cx.notices
+                .push(Notice::info(format!("Read invention skills from {name}.")));
+        }
+        Err(error) => cx.notices.push(Notice::error(format!(
+            "Could not save the invention skills: {error}"
+        ))),
     }
 }
 
-/// Saves every invention skill of a character read for another page, and says so.
+/// Saves every skill of a character read for another page, and says so.
 pub(super) fn save_answer(cx: &mut Shared, answer: &super::ReadAnswer) {
-    let mut panel = Panel {
-        game: Some(skill_list(cx)),
-        ..Panel::default()
-    };
-    if save_read(&mut panel, cx, &answer.skills) {
-        remember_reader(cx, Some(&answer.name));
-        cx.notices.push(Notice::info(format!(
+    let now = (cx.clock)();
+    match cx
+        .store
+        .save_character_skills(answer.character, &answer.name, &answer.skills.levels, now)
+    {
+        Ok(()) => cx.notices.push(Notice::info(format!(
             "Read invention skills from {}.",
             answer.name
-        )));
-    }
-}
-
-/// Keeps whose skills the saved levels are, or forgets it once a level was set by hand.
-fn remember_reader(cx: &mut Shared, name: Option<&str>) {
-    let saved = match name {
-        Some(name) => cx.store.set_setting(SKILLS_FROM, name),
-        None => cx.store.clear_setting(SKILLS_FROM),
-    };
-    if let Err(error) = saved {
-        cx.notices.push(Notice::error(format!(
+        ))),
+        Err(error) => cx.notices.push(Notice::error(format!(
             "Could not save the invention skills: {error}"
-        )));
+        ))),
     }
-}
-
-/// Sets every invention skill the panel lists to the character's level, 0 when it was not sent,
-/// and saves it. One save error stops the rest. Returns whether every skill was saved.
-fn save_read(panel: &mut Panel, cx: &mut Shared, read: &CharacterSkills) -> bool {
-    let listed: Vec<TypeId> = match &panel.game {
-        Some(SkillList::Ready(list)) => list.iter().map(|skill| skill.type_id).collect(),
-        Some(SkillList::Failed(error)) => {
-            cx.notices.push(Notice::error(format!(
-                "Could not save the invention skills: {error}"
-            )));
-            return false;
-        }
-        Some(SkillList::NoData) | None => return false,
-    };
-    for type_id in listed {
-        let level = read.levels.get(&type_id).copied().unwrap_or(0);
-        if let Err(error) = cx.store.set_invention_skill(type_id, level) {
-            cx.notices.push(Notice::error(format!(
-                "Could not save the invention skills: {error}"
-            )));
-            return false;
-        }
-        panel.skills.insert(type_id, level);
-    }
-    true
 }
 
 /// Reads the store and the skill list from the game data once. A failed read shows a notice
@@ -176,7 +166,7 @@ fn save_read(panel: &mut Panel, cx: &mut Shared, read: &CharacterSkills) -> bool
 fn load(panel: &mut Panel, cx: &mut Shared) {
     panel.tried = true;
     match cx.store.invention_skills() {
-        Ok(skills) => panel.skills = skills,
+        Ok(skills) => panel.typed_skills = skills,
         Err(error) => cx.notices.push(Notice::error(format!(
             "Could not load the invention skills: {error}"
         ))),
@@ -187,7 +177,50 @@ fn load(panel: &mut Panel, cx: &mut Shared) {
             "Could not load the invention skills: {error}"
         ))),
     }
+    match cx.store.default_inventor() {
+        Ok(inventor) => panel.default_inventor = inventor,
+        Err(error) => cx.notices.push(Notice::error(format!(
+            "Could not load the invention skills: {error}"
+        ))),
+    }
+    match cx.store.character_reads() {
+        Ok(reads) => {
+            panel.stored_names = reads
+                .into_iter()
+                .map(|(id, read)| (id, read.name))
+                .collect();
+        }
+        Err(error) => cx.notices.push(Notice::error(format!(
+            "Could not load the invention skills: {error}"
+        ))),
+    }
+    if !panel.started {
+        panel.started = true;
+        panel.character = cx
+            .session
+            .characters()
+            .first()
+            .map(|character| character.id);
+    }
     panel.game = Some(skill_list(cx));
+    reload_character(panel, cx);
+}
+
+/// Loads the chosen character's own skill rows. No own rows means the Typed fallback shows.
+fn reload_character(panel: &mut Panel, cx: &mut Shared) {
+    panel.own_skills = match panel.character {
+        Some(id) => match cx.store.character_skills(id) {
+            Ok(skills) if !skills.is_empty() => Some(skills),
+            Ok(_) => None,
+            Err(error) => {
+                cx.notices.push(Notice::error(format!(
+                    "Could not load the invention skills: {error}"
+                )));
+                None
+            }
+        },
+        None => None,
+    };
 }
 
 /// The invention skills of the game data.
@@ -201,20 +234,59 @@ fn skill_list(cx: &Shared) -> SkillList {
     }
 }
 
+fn character_name(cx: &Shared, id: u64, stored_names: &BTreeMap<u64, String>) -> String {
+    if let Some(name) = stored_names.get(&id)
+        && !name.trim().is_empty()
+    {
+        return name.clone();
+    }
+    cx.session
+        .characters()
+        .iter()
+        .find(|character| character.id == id)
+        .map_or_else(
+            || format!("Character {id}"),
+            |character| character.name.clone(),
+        )
+}
+
+/// The Default Inventor choices: Best skilled and every logged-in character, plus a stored
+/// character who is not logged in when that character is the current choice.
+fn inventor_options(
+    cx: &Shared,
+    current: DefaultInventor,
+    stored_names: &BTreeMap<u64, String>,
+) -> Vec<(DefaultInventor, String)> {
+    let mut options = vec![(DefaultInventor::BestSkilled, "Best skilled".to_owned())];
+    let characters = cx.session.characters();
+    for character in characters {
+        options.push((
+            DefaultInventor::Character(character.id),
+            character.name.clone(),
+        ));
+    }
+    if let DefaultInventor::Character(id) = current
+        && !characters.iter().any(|character| character.id == id)
+    {
+        let name = stored_names
+            .get(&id)
+            .filter(|name| !name.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("Character {id}"));
+        options.push((
+            DefaultInventor::Character(id),
+            format!("{name} (not logged in)"),
+        ));
+    }
+    options
+}
+
 fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     let style = cx.style;
-    let Panel {
-        rule,
-        skills,
-        game,
-        character,
-        reading,
-        ..
-    } = panel;
-    let Some(game) = game.as_ref() else {
+    let Some(game) = panel.game.clone() else {
         return;
     };
-    let list = match game {
+    let list = match &game {
         SkillList::Ready(list) => list,
         SkillList::NoData => {
             no_data_card(ui, &style, NO_DATA, false);
@@ -225,37 +297,69 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
             return;
         }
     };
-
     let mut picked_rule: Option<AttemptRule> = None;
+    let mut picked_inventor: Option<DefaultInventor> = None;
     let mut picked_skill: Option<(TypeId, u8)> = None;
-    let current_rule = *rule;
-    dialog_form_card(ui, &style, "Invention skills", |rows| {
-        super::read_row(rows, character, reading, cx, super::Needs::Skills);
-        rows.narrow("Attempts", |ui| {
-            picked_rule = attempts_choices(ui, &style, current_rule);
+    {
+        let Panel {
+            rule,
+            typed_skills,
+            own_skills,
+            default_inventor,
+            stored_names,
+            character,
+            reading,
+            ..
+        } = panel;
+        let current_rule = *rule;
+        dialog_form_card(ui, &style, "Invention skills", |rows| {
+            super::read_row(rows, character, reading, cx, super::Needs::Skills);
+            rows.narrow("Default Inventor", |ui| {
+                let width = ui.available_width();
+                let options = inventor_options(cx, *default_inventor, stored_names);
+                picked_inventor = parts::dropdown(
+                    ui,
+                    &style,
+                    "Default Inventor",
+                    width,
+                    Some(*default_inventor),
+                    "Best skilled",
+                    &options,
+                );
+            });
+            rows.narrow("Attempts", |ui| {
+                picked_rule = attempts_choices(ui, &style, current_rule);
+            });
         });
-    });
-    ui.add_space(space::M);
+        ui.add_space(space::M);
+        let levels: &BTreeMap<TypeId, u8> = match own_skills.as_ref() {
+            Some(own) => own,
+            None => &*typed_skills,
+        };
+        draw_skill_cards(ui, &style, list, levels, &mut picked_skill);
+    }
+    apply_saves(panel, cx, list, picked_rule, picked_inventor, picked_skill);
+}
 
+/// Draws the Science and Encryption cards in a row when they fit, else stacked.
+fn draw_skill_cards(
+    ui: &mut Ui,
+    style: &Style,
+    list: &[InventionSkill],
+    levels: &BTreeMap<TypeId, u8>,
+    picked: &mut Option<(TypeId, u8)>,
+) {
     let (science, encryption) = groups(list);
-    let levels: &BTreeMap<TypeId, u8> = skills;
     let available = ui.available_width();
-    let science_min = needed_card_width(ui, &style, &science).ceil();
-    let encryption_min = needed_card_width(ui, &style, &encryption).ceil();
+    let science_min = needed_card_width(ui, style, &science).ceil();
+    let encryption_min = needed_card_width(ui, style, &encryption).ceil();
     let gap = space::M;
     let half = ((available - gap) / 2.0).floor();
     let fits = available >= STACK_WIDTH && science_min + encryption_min + gap <= available;
     if !fits {
-        skill_card(ui, &style, "Science", &science, levels, &mut picked_skill);
+        skill_card(ui, style, "Science", &science, levels, picked);
         ui.add_space(space::M);
-        skill_card(
-            ui,
-            &style,
-            "Encryption",
-            &encryption,
-            levels,
-            &mut picked_skill,
-        );
+        skill_card(ui, style, "Encryption", &encryption, levels, picked);
     } else {
         let (science_width, encryption_width) = if half >= science_min.max(encryption_min) {
             (half, half)
@@ -274,28 +378,78 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
                     |ui| {
                         ui.set_min_width(card_width);
                         ui.set_max_width(card_width);
-                        skill_card(ui, &style, title, group, levels, &mut picked_skill);
+                        skill_card(ui, style, title, group, levels, picked);
                     },
                 );
             }
         });
     }
+}
 
+/// Saves the rule, default inventor or skill level the player picked this frame.
+fn apply_saves(
+    panel: &mut Panel,
+    cx: &mut Shared,
+    list: &[InventionSkill],
+    picked_rule: Option<AttemptRule>,
+    picked_inventor: Option<DefaultInventor>,
+    picked_skill: Option<(TypeId, u8)>,
+) {
     if let Some(new_rule) = picked_rule
-        && new_rule != *rule
+        && new_rule != panel.rule
     {
         match cx.store.set_attempt_rule(new_rule) {
-            Ok(()) => *rule = new_rule,
+            Ok(()) => panel.rule = new_rule,
             Err(error) => cx.notices.push(Notice::error(format!(
                 "Could not save the invention skills: {error}"
             ))),
         }
     }
-    if let Some((type_id, level)) = picked_skill {
+    if let Some(new_inventor) = picked_inventor
+        && new_inventor != panel.default_inventor
+    {
+        match cx.store.set_default_inventor(new_inventor) {
+            Ok(()) => panel.default_inventor = new_inventor,
+            Err(error) => cx.notices.push(Notice::error(format!(
+                "Could not save the invention skills: {error}"
+            ))),
+        }
+    }
+    let Some((type_id, level)) = picked_skill else {
+        return;
+    };
+    if let Some(id) = panel.character {
+        let name = character_name(cx, id, &panel.stored_names);
+        let mut skills = match panel.own_skills.as_ref() {
+            Some(own) => own.clone(),
+            None => {
+                let mut fallback = BTreeMap::new();
+                for skill in list {
+                    fallback.insert(
+                        skill.type_id,
+                        panel.typed_skills.get(&skill.type_id).copied().unwrap_or(0),
+                    );
+                }
+                fallback
+            }
+        };
+        for skill in list {
+            skills.entry(skill.type_id).or_insert(0);
+        }
+        skills.insert(type_id, level);
+        match cx
+            .store
+            .save_character_typed(id, &name, Some(&skills), None)
+        {
+            Ok(()) => panel.own_skills = Some(skills),
+            Err(error) => cx.notices.push(Notice::error(format!(
+                "Could not save the invention skills: {error}"
+            ))),
+        }
+    } else {
         match cx.store.set_invention_skill(type_id, level) {
             Ok(()) => {
-                skills.insert(type_id, level);
-                remember_reader(cx, None);
+                panel.typed_skills.insert(type_id, level);
             }
             Err(error) => cx.notices.push(Notice::error(format!(
                 "Could not save the invention skills: {error}"
