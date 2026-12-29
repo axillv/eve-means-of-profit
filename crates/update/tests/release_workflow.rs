@@ -718,6 +718,21 @@ mod gates {
     }
 
     #[test]
+    fn windows_tests_keep_their_files_on_the_faster_disk() {
+        let checks = job(CHECKS, "checks").expect("there is no checks job");
+        let name = "Keep temporary files on the faster disk on Windows";
+        let moved = step(&checks, name).expect("the temporary folder is not moved");
+        assert!(moved.contains("if: runner.os == 'Windows'\n"));
+        assert!(moved.contains(
+            r#"printf 'TEMP=%s\nTMP=%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV""#
+        ));
+        let (before, _) = checks
+            .split_once("- name: Test\n")
+            .expect("there is no test step");
+        assert!(before.contains(name), "the tests run before the move");
+    }
+
+    #[test]
     fn a_weakened_check_is_caught() {
         for (from, to, gap) in [
             (

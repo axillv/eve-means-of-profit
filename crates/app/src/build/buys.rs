@@ -14,6 +14,7 @@ use super::actions::{Action, Change};
 use super::buy_list;
 use super::data::{BuyRow, Shown, count_text};
 use super::page::{Look, shorten};
+use super::parts::{NEED_MEANING, header_meanings};
 use crate::kit::ButtonKind;
 use crate::kit::cards::table_card;
 use crate::kit::controls;
@@ -211,6 +212,8 @@ fn table_and_footer(
             },
         );
     }
+    let meanings = [("need", NEED_MEANING)];
+    header_meanings(ui, &style, table_id, &columns, &meanings);
     if clicked.is_none()
         && let Some(key) = table_clicked
         && let Some(row) = by_key.get(&key)
@@ -340,6 +343,8 @@ fn draw_cell(
             if response.clicked() {
                 *clicked = Some(row.type_id);
             }
+            let response =
+                response.on_hover_ui(|ui| notes::explanation(ui, &style, NEED_MEANING, None));
             attach_price_menu(&response, look, row, price, asked);
             true
         }

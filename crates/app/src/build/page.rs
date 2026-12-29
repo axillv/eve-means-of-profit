@@ -13,6 +13,7 @@ use crate::characters;
 use crate::kit::cards::object_card;
 use crate::kit::fmt::{self, Separators};
 use crate::kit::frame::{self, Header, Pair, ValueTone};
+use crate::kit::notes;
 use crate::kit::numbers;
 use crate::kit::tabs::view_tabs;
 use crate::setup::{self, Reading};
@@ -111,11 +112,11 @@ pub fn show(page: &mut BuildPage, stockpiles: &mut StockpilesPage, ui: &mut Ui, 
     frame::page(ui, |ui| {
         header(ui, &look, cx, &mut asked);
         if cx.sde.is_none() {
-            crate::kit::notes::empty(ui, &look.style, "Loading game data.", None);
+            notes::empty(ui, &look.style, "Loading game data.", None);
             return;
         }
         if page.data.failed {
-            crate::kit::notes::empty(ui, &look.style, "Plans failed to load.", None);
+            notes::empty(ui, &look.style, "Plans failed to load.", None);
             return;
         }
         if page.data.plans.is_empty() || page.controls.new_plan {
@@ -209,7 +210,7 @@ fn plan(
     ui.add_space(space::M);
     if let Some(error) = &shown.error {
         let sentence = format!("Could not work out the plan: {error}");
-        crate::kit::notes::empty(ui, &look.style, &sentence, None);
+        notes::empty(ui, &look.style, &sentence, None);
         return;
     }
     // The cards take what the setup card leaves of the window, wherever the page is scrolled to.
@@ -444,6 +445,9 @@ pub(crate) fn shorten(lines: &[String]) -> Vec<String> {
     shown
 }
 
+/// What the Stage chip says.
+pub(super) const STAGE_MEANING: &str = "How far along the plan is, from Planned to Sold. Updates by itself and never goes back. Click to set it by hand.";
+
 /// The Stage chip: the stage the game shows, or the one the player picked.
 fn stage_chip(ui: &mut Ui, look: &Look, shown: &Shown, open: &mut Open, asked: &mut Vec<Action>) {
     use mop_store::plans::PlanStage;
@@ -480,11 +484,12 @@ fn stage_chip(ui: &mut Ui, look: &Look, shown: &Shown, open: &mut Open, asked: &
         },
     );
     if !open.is(Which::Stage) {
-        response.on_hover_text(if shown.stage_override.is_some() {
+        let now = if shown.stage_override.is_some() {
             "Set by you. Automatic follows the game again."
         } else {
             "Follows your stock, jobs and orders."
-        });
+        };
+        response.on_hover_ui(|ui| notes::explanation(ui, &look.style, STAGE_MEANING, Some(now)));
     }
     if let Some(stage) = picked.flatten() {
         open.close();

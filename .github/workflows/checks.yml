@@ -124,6 +124,13 @@ jobs:
           }
           exit 0
 
+      # The tests create many small databases in the temporary folder. The runner's work disk
+      # writes them about three times as fast as its system disk.
+      - name: Keep temporary files on the faster disk on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: printf 'TEMP=%s\nTMP=%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       - name: Install Linux system packages
         id: deps
         if: runner.os == 'Linux'

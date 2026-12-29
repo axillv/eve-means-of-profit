@@ -1,5 +1,14 @@
 //! What the Contracts page shows, worked out from the kept contracts: one line per contract as its
 //! character sees it, the counts of the filter and the sums. No drawing and no reading.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::collections::BTreeMap;
 
@@ -616,10 +625,15 @@ fn side_of(items: &[Item], asked: bool) -> Side {
     let Some(first) = of_side.next() else {
         return Side::default();
     };
-    let kinds = 1 + of_side.count();
+    // Counts items held in memory, far from the top of usize.
+    let kinds = 1_usize.saturating_add(of_side.count());
     let note = SideNote {
         units: (first.units > 1).then_some(first.units),
-        more: if kinds > 1 { Some(kinds - 1) } else { None },
+        more: if kinds > 1 {
+            Some(kinds.saturating_sub(1))
+        } else {
+            None
+        },
     };
     Side {
         item: Some(SideItem {
@@ -732,7 +746,12 @@ fn size(amount: Money) -> Result<Money, OutOfRange> {
 /// `12d 4h`, `22h`, `45m`; the largest two units from a day up.
 pub fn left_text(seconds: i64) -> String {
     let seconds = seconds.max(0);
-    let (days, hours, minutes) = (seconds / DAY, seconds % DAY / 3_600, seconds % 3_600 / 60);
+    // Clamped to zero above, so the value is never negative.
+    let (days, hours, minutes) = (
+        seconds.div_euclid(DAY),
+        seconds.rem_euclid(DAY).div_euclid(3_600),
+        seconds.rem_euclid(3_600).div_euclid(60),
+    );
     if days > 0 {
         format!("{days}d {hours}h")
     } else if hours > 0 {

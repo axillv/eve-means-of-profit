@@ -123,8 +123,10 @@ impl Store {
     /// Stores jEve's records. Each one is skipped when the same character at the same time was
     /// imported before, or when it is at or after that character's first record seen by the app.
     /// Records at hidden points count for both, so importing again brings no hidden point back.
-    /// Any other kind of record refuses the whole list, and nothing is written.
+    /// Any other kind of record, or a part below zero other than Contracts, refuses the whole
+    /// list, and nothing is written.
     pub fn import_records(&mut self, records: &[Record]) -> Result<ImportReport> {
+        check_import(records)?;
         let tx = self.conn.transaction()?;
         let mut report = ImportReport {
             added: 0,
@@ -132,11 +134,7 @@ impl Store {
             after_app_data: 0,
         };
         for record in records {
-            let Snapshot::Imported(parts) = &record.snapshot else {
-                return Err(StoreError::BadData(
-                    "only imported records go through import_records".to_owned(),
-                ));
-            };
+            let parts = import_parts_of(record)?;
             let (character_id, character_name) = key_columns(&record.character)?;
             let imported_at: i64 = tx.query_row(
                 "SELECT count(*) FROM net_worth_records \
@@ -620,6 +618,45 @@ fn write_items(tx: &Transaction<'_>, items: &BTreeMap<TypeId, u64>) -> Result<i6
         stmt.execute(params![set, i64::from(*type_id), to_stored_u64(*units)?])?;
     }
     Ok(set)
+}
+
+/// The parts of an imported record, or `BadData` for any other snapshot.
+fn import_parts_of(record: &Record) -> Result<&BTreeMap<Part, Money>> {
+    match &record.snapshot {
+        Snapshot::Imported(parts) => Ok(parts),
+        Snapshot::Seen(_) | Snapshot::Removed => Err(StoreError::BadData(
+            "only imported records go through import_records".to_owned(),
+        )),
+    }
+}
+
+/// Refuses an import of any non-imported record or any part below zero other than Contracts.
+fn check_import(records: &[Record]) -> Result<()> {
+    for record in records {
+        for (part, amount) in import_parts_of(record)? {
+            if *part != Part::Contracts && amount.ten_thousandths() < 0 {
+                return Err(StoreError::BadData(format!(
+                    "the {} amount cannot be below zero",
+                    part_name(*part)
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The display name of a part in an import error.
+fn part_name(part: Part) -> &'static str {
+    match part {
+        Part::Wallet => "Wallet",
+        Part::Assets => "Assets",
+        Part::SellOrders => "Sell orders",
+        Part::BuyEscrow => "Buy escrow",
+        Part::IndustryJobs => "Jobs",
+        Part::ContractCollateral => "Collateral",
+        Part::Contracts => "Contracts",
+        Part::Implants => "Implants",
+    }
 }
 
 /// The (type, units) pairs of a set.

@@ -186,3 +186,27 @@ fn record(entry: &Entry<'_>, character: CharacterKey) -> Result<Record, JeveErro
         snapshot: Snapshot::Imported(values),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_negative_contract_value_reads_exactly() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("tracker.json");
+        let text = r#"{"1":[{"date":1000,"assets":0.0,"escrows":0.0,"escrowstocover":0.0,"sellorders":0.0,"walletbalance":0.0,"manufacturing":0.0,"contractcollateral":0.0,"contractvalue":-150000000.0}]}"#;
+        std::fs::write(&path, text).expect("write tracker");
+
+        let records = read_tracker(&path).expect("read").expect("the file exists");
+
+        assert_eq!(records.len(), 1);
+        let Snapshot::Imported(parts) = &records[0].snapshot else {
+            panic!("expected imported values");
+        };
+        assert_eq!(
+            parts.get(&Part::Contracts),
+            Some(&Money::from_ten_thousandths(-1_500_000_000_000))
+        );
+    }
+}
