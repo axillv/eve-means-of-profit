@@ -41,6 +41,16 @@ const TAG_PAD: f32 = 7.0;
 /// The corner radius of a tag, in points, as `kit::marks` draws it.
 const TAG_RADIUS: u8 = 9;
 
+/// What Need counts, in both tables.
+pub(super) const NEED_MEANING: &str =
+    "How many items the plan takes in total, including any already owned.";
+/// What the Make column says.
+const MAKE_MEANING: &str =
+    "Whether to build this part or buy it. Right-click to switch, if it can be built.";
+/// What the Reason column says.
+const REASON_MEANING: &str =
+    "Why it says Build or Buy. The cheaper one wins, job fees included, unless it was set by hand.";
+
 /// What the Parts card draws with.
 #[derive(Clone, Copy)]
 struct Ctx<'a> {
@@ -69,7 +79,7 @@ struct Receipt {
 }
 
 impl Receipt {
-    fn show(self, ui: &mut Ui, style: &Style) {
+    fn show(self, ui: &mut Ui, style: &Style, meaning: &str) {
         let lines: Vec<DetailLine<'_>> = self
             .lines
             .iter()
@@ -86,9 +96,10 @@ impl Receipt {
             tone: self.total_tone,
             indent: false,
         };
-        notes::detailed_receipt(
+        notes::explained_receipt(
             ui,
             style,
+            meaning,
             &DetailReceipt {
                 title: self.title.as_str(),
                 subtitle: Some(self.subtitle),
@@ -225,6 +236,12 @@ fn table_and_footer(
             },
         );
     }
+    let meanings = [
+        ("make", MAKE_MEANING),
+        ("reason", REASON_MEANING),
+        ("need", NEED_MEANING),
+    ];
+    header_meanings(ui, &style, table_id, &columns, &meanings);
     if clicked.is_none()
         && let Some(key) = table_clicked
         && let Some(row) = by_key.get(&key)
@@ -238,6 +255,27 @@ fn table_and_footer(
     if clicks.two_rows != two_rows {
         ui.data_mut(|data| data.insert_temp(two_rows_id, clicks.two_rows));
         ui.ctx().request_repaint();
+    }
+}
+
+/// Says what a column means while the pointer rests on its header. The table draws its own headers,
+/// so each one's response is read back by the id the table gave it. Both Build tables fill every
+/// column, so a column's position in `columns` is its header position. Replace this when the shared
+/// column descriptions move the hover into the table.
+pub(super) fn header_meanings(
+    ui: &Ui,
+    style: &Style,
+    table: Id,
+    columns: &[Column],
+    meanings: &[(&str, &str)],
+) {
+    for (position, column) in columns.iter().enumerate() {
+        let Some((_, meaning)) = meanings.iter().find(|(id, _)| *id == column.id) else {
+            continue;
+        };
+        if let Some(response) = ui.ctx().read_response(table.with(("head", position))) {
+            response.on_hover_ui(|ui| notes::explanation(ui, style, meaning, None));
+        }
     }
 }
 
@@ -350,11 +388,7 @@ fn draw_cell(
             if response.clicked() {
                 *clicked = Some(row.type_id);
             }
-            let response = if has_make_receipt(row) {
-                response.on_hover_ui(|ui| make_receipt(row, ctx.shown, look).show(ui, &style))
-            } else {
-                response
-            };
+            let response = response.on_hover_ui(|ui| make_hover(ui, ctx, row, MAKE_MEANING));
             cell_menu(&response, ctx, row, asked);
             true
         }
@@ -369,11 +403,7 @@ fn draw_cell(
             if response.clicked() {
                 *clicked = Some(row.type_id);
             }
-            let response = if has_make_receipt(row) {
-                response.on_hover_ui(|ui| make_receipt(row, ctx.shown, look).show(ui, &style))
-            } else {
-                response
-            };
+            let response = response.on_hover_ui(|ui| make_hover(ui, ctx, row, REASON_MEANING));
             cell_menu(&response, ctx, row, asked);
             true
         }
@@ -383,7 +413,8 @@ fn draw_cell(
             if response.clicked() {
                 *clicked = Some(row.type_id);
             }
-            let response = response.on_hover_ui(|ui| need_receipt(row, look).show(ui, &style));
+            let response =
+                response.on_hover_ui(|ui| need_receipt(row, look).show(ui, &style, NEED_MEANING));
             cell_menu(&response, ctx, row, asked);
             true
         }
@@ -425,9 +456,19 @@ fn build_tag(ui: &mut Ui, style: &Style) -> Response {
     response
 }
 
-/// Whether a row has the Make hover: a part with a recipe and something known about its ways.
+/// Whether a row has the Make receipt: a part with a recipe and something known about its ways.
 fn has_make_receipt(row: &PartRow) -> bool {
     !row.product && (row.ways.build.is_some() || row.ways.buy.is_some() || row.ways.note.is_some())
+}
+
+/// The hover of a Make or Reason cell: what the column means, then the two ways when they are known.
+fn make_hover(ui: &mut Ui, ctx: &Ctx<'_>, row: &PartRow, meaning: &str) {
+    let style = ctx.look.style;
+    if has_make_receipt(row) {
+        make_receipt(row, ctx.shown, ctx.look).show(ui, &style, meaning);
+    } else {
+        notes::explanation(ui, &style, meaning, None);
+    }
 }
 
 /// The right-click menu of a row, attached to a cell response.
@@ -835,6 +876,23 @@ fn figure_hover(figure: &Figure) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_meaning_is_short_and_does_not_repeat_its_label() {
+        for (label, meaning) in [
+            ("need", NEED_MEANING),
+            ("stage", crate::build::page::STAGE_MEANING),
+            ("make", MAKE_MEANING),
+            ("reason", REASON_MEANING),
+        ] {
+            let words: Vec<String> = meaning
+                .split_whitespace()
+                .map(|word| word.trim_matches(['.', ',']).to_lowercase())
+                .collect();
+            assert!(words.len() <= 25, "{label}: {} words", words.len());
+            assert!(!words.iter().any(|word| word == label), "{label}");
+        }
+    }
 
     #[test]
     fn the_reason_words_read_as_they_are_shown() {

@@ -352,7 +352,7 @@ pub fn build(input: &Input<'_>) -> Result<Option<Model>, ModelError> {
 
     let segments = segments(&days);
     let total = days.last().map_or(Money::ZERO, |day| day.total);
-    let axis = axis_for(total_max(&days));
+    let axis = axis_for(stack_max(&days)?);
     let day_ticks = day_ticks_of(&days);
     let incomplete = incomplete_names(last_point, input);
     let unpriced = last_unpriced(last_point, input, &shown_bands)?;
@@ -594,12 +594,21 @@ fn segments(days: &[Day]) -> Vec<Range<usize>> {
     segments
 }
 
-/// The highest day total, or zero.
-fn total_max(days: &[Day]) -> Money {
-    days.iter()
-        .map(|day| day.total)
-        .max()
-        .unwrap_or(Money::ZERO)
+/// The highest stack top over the days, or zero: each day's sum of the parts above zero.
+fn stack_max(days: &[Day]) -> Result<Money, ModelError> {
+    let mut highest = Money::ZERO;
+    for day in days {
+        let mut top = Money::ZERO;
+        for value in &day.values {
+            if value.amount > Money::ZERO {
+                top = top.checked_add(value.amount).ok_or(ModelError::Overflow)?;
+            }
+        }
+        if top > highest {
+            highest = top;
+        }
+    }
+    Ok(highest)
 }
 
 /// Axis ticks from zero in steps of 1, 2 or 5 times a power of ten ISK.
@@ -2115,6 +2124,45 @@ mod tests {
         .expect("model")
         .expect("points");
         assert_eq!(edge.over_range.expect("over range").label, "12 days");
+    }
+
+    #[test]
+    fn a_part_below_zero_leaves_the_stack_top_and_total_exact() {
+        let at = BASE;
+        let points = vec![point(
+            at,
+            vec![(
+                kessa(),
+                member(
+                    at,
+                    &[
+                        (Part::Assets, "4,450,000,000.00"),
+                        (Part::Wallet, "1,200,000,000.00"),
+                        (Part::Contracts, "-150,000,000.00"),
+                    ],
+                    false,
+                    &[],
+                ),
+            )],
+            &[],
+            None,
+            copy_source(),
+        )];
+        let model = build_default(&points, None, &Pick::All, &all_bands(), BASE, None)
+            .expect("model")
+            .expect("points");
+        let day = model.days.first().expect("a day");
+        assert_eq!(day.total, isk("5,500,000,000.00"));
+        let stack_top = isk("4,450,000,000.00")
+            .checked_add(isk("1,200,000,000.00"))
+            .expect("a test sum");
+        assert_eq!(stack_top, isk("5,650,000,000.00"));
+        assert_eq!(model.axis, axis_for(stack_top));
+        let top = model.axis.last().copied().expect("an axis tick");
+        assert!(
+            top >= stack_top,
+            "the axis top {top:?} covers {stack_top:?}"
+        );
     }
 
     #[test]
