@@ -542,6 +542,16 @@ mod tests {
     }
 
     #[test]
+    fn a_names_path_that_cannot_be_read_is_bad_and_not_missing() {
+        let dir = tempfile::tempdir().expect("dir");
+        fs::create_dir(dir.path().join("names.json")).expect("directory in the way");
+        assert!(matches!(
+            load_names(dir.path()),
+            Err(EsiError::BadFile { .. })
+        ));
+    }
+
+    #[test]
     fn a_file_that_cannot_be_saved_reports_the_error_and_returns_the_names_learned() {
         let dir = tempfile::tempdir().expect("dir");
         fs::create_dir(dir.path().join("names.json.tmp")).expect("obstacle");
