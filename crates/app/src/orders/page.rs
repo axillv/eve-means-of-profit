@@ -22,6 +22,7 @@ use egui::{
 use mop_core::fees::relist_fee as compute_relist_fee;
 use mop_core::industry::TypeId;
 use mop_core::money::Money;
+use mop_esi::places::FIRST_STRUCTURE_ID;
 use mop_sde::RouteKind;
 use mop_sde::Sde;
 use mop_sde::map::StarMap;
@@ -41,7 +42,7 @@ use crate::kit::marks;
 use crate::kit::notes;
 use crate::kit::numbers;
 use crate::kit::one_of::one_of;
-use crate::markets::books::{buy_broker, sell_broker};
+use crate::markets::books::{broker_percent, buy_broker, sell_broker};
 use crate::markets::{freight, short_station};
 use crate::orders::books::{self, Loaded, Request, Wanted};
 use crate::orders::compare::{self, Compared, Order as CmpOrder, Standing};
@@ -1034,10 +1035,52 @@ fn broker_hub(hubs: &[Hub], sell: bool, station: i64) -> Option<&Hub> {
     })
 }
 
+/// The fee profile of an order's character at its station. An NPC station uses the station's
+/// owner corporation and faction; a structure keeps the structure's broker fee and the typed
+/// broker fields, with only Accounting taken from the character.
+fn resolved_fees(
+    cx: &mut Shared,
+    cache: &mut BTreeMap<(u64, i64), FeeSettings>,
+    typed: &FeeSettings,
+    character_id: u64,
+    location_id: i64,
+) -> FeeSettings {
+    if let Some(settings) = cache.get(&(character_id, location_id)) {
+        return *settings;
+    }
+    let structure = location_id >= FIRST_STRUCTURE_ID;
+    let (owner, faction) = if structure {
+        (0, None)
+    } else {
+        cx.sde
+            .as_ref()
+            .and_then(|sde| sde.station(location_id).ok().flatten())
+            .map_or((0, None), |station| (station.owner_id, station.faction_id))
+    };
+    let settings = match cx.store.fees_for_character(character_id, owner, faction) {
+        Ok(resolved) if structure => FeeSettings {
+            accounting: resolved.settings.accounting,
+            broker_relations: typed.broker_relations,
+            faction_standing: typed.faction_standing,
+            corporation_standing: typed.corporation_standing,
+            broker_override: typed.broker_override,
+        },
+        Ok(resolved) => resolved.settings,
+        Err(error) => {
+            cx.notices
+                .push(Notice::error(format!("Could not read the fees: {error}")));
+            *typed
+        }
+    };
+    cache.insert((character_id, location_id), settings);
+    settings
+}
+
 fn build_lines(page: &mut OrdersPage, cx: &mut Shared, now: i64) -> Vec<Line> {
     let facts = &mut page.facts;
     let (hubs, fees, relist_levels) = (&page.hubs, &page.fees, &page.relist_levels);
     let (books, star) = (page.books.as_ref(), page.star.as_ref());
+    let mut fee_cache = BTreeMap::new();
     let placed = placed_orders(cx);
     let own: BTreeSet<u64> = placed
         .iter()
@@ -1089,11 +1132,13 @@ fn build_lines(page: &mut OrdersPage, cx: &mut Shared, now: i64) -> Vec<Line> {
             }
         };
         let hub = broker_hub(hubs, sell, order.location_id);
+        let order_fees = resolved_fees(cx, &mut fee_cache, fees, character_id, order.location_id);
         let broker = if sell {
-            sell_broker(hub, order.location_id, fees)
+            sell_broker(hub, order.location_id, &order_fees)
         } else {
-            buy_broker(hub, order.location_id, fees)
+            buy_broker(hub, order.location_id, &order_fees)
         };
+        let broker_rate = broker_percent(broker);
         // A fee out of range shows as a dash.
         let relist_fee = compared
             .first_place
@@ -1127,6 +1172,7 @@ fn build_lines(page: &mut OrdersPage, cx: &mut Shared, now: i64) -> Vec<Line> {
             expires: order.expires,
             escrow: order.escrow,
             compared,
+            broker_rate: Some(broker_rate),
             relist_fee,
             near_system,
             region_name,

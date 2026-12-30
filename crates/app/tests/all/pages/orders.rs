@@ -700,6 +700,8 @@ fn assert_receipts(harness: &mut Harness<'_, App>) {
             "140",
             "First place",
             "1,078,000.00",
+            "Broker fee",
+            "1.00%",
             "Relist fee",
             "47,432.00",
             "Undercut by",
@@ -776,6 +778,8 @@ fn orders_undercut_picture_shows_the_hobgoblin_receipt() {
         &[
             "First place",
             "1,078,000.00",
+            "Broker fee",
+            "1.00%",
             "Relist fee",
             "47,432.00",
             "Undercut by",
