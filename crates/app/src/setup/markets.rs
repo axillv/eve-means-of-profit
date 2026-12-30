@@ -238,6 +238,7 @@ mod tests {
             rail_icons_only: false,
             refresh_while_open: false,
             data_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
             notices: Vec::new(),
             clock: Box::new(|| NOW),
             session: Session::new(Box::new(NoEve)),
@@ -347,12 +348,17 @@ mod tests {
     }
 
     #[test]
-    fn the_app_group_lists_display_then_markets_and_a_request_opens_it() {
+    fn the_app_group_lists_display_markets_data_and_logs_and_a_request_opens_markets() {
         assert_eq!(
             SECTIONS[2],
             (
                 "App",
-                &[SetupPanel::Display, SetupPanel::Markets, SetupPanel::About][..]
+                &[
+                    SetupPanel::Display,
+                    SetupPanel::Markets,
+                    SetupPanel::DataLogs,
+                    SetupPanel::About
+                ][..]
             )
         );
         assert_eq!(SetupPanel::Markets.title(), "Markets");

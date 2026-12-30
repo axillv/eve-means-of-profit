@@ -256,6 +256,39 @@ impl Sde {
         Ok(book)
     }
 
+    /// Every SKIN item type's icon material, by type id.
+    pub fn skin_materials(&self) -> Result<BTreeMap<TypeId, u32>, SdeError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT type_id, material_id FROM skin_materials")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, TypeId>(0)?, row.get::<_, u32>(1)?))
+        })?;
+        let mut materials = BTreeMap::new();
+        for row in rows {
+            let (type_id, material_id) = row?;
+            materials.insert(type_id, material_id);
+        }
+        Ok(materials)
+    }
+
+    /// Every imported type's category, by type id.
+    pub fn type_categories(&self) -> Result<BTreeMap<TypeId, u32>, SdeError> {
+        let mut statement = self.conn.prepare(
+            "SELECT t.type_id, g.category_id
+             FROM types t JOIN groups g ON g.group_id = t.group_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, TypeId>(0)?, row.get::<_, u32>(1)?))
+        })?;
+        let mut categories = BTreeMap::new();
+        for row in rows {
+            let (type_id, category_id) = row?;
+            categories.insert(type_id, category_id);
+        }
+        Ok(categories)
+    }
+
     /// Every imported recipe as `(product, blueprint)`, by product, one row each.
     pub fn product_blueprints(&self) -> Result<Vec<(TypeId, TypeId)>, SdeError> {
         let mut statement = self

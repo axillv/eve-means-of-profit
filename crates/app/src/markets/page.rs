@@ -1504,6 +1504,7 @@ mod tests {
             rail_icons_only: false,
             refresh_while_open: false,
             data_dir: env.data.clone(),
+            config_dir: env.data.clone(),
             notices: Vec::new(),
             clock: Box::new(|| NOW),
             session: Session::new(Box::new(NoEve)),

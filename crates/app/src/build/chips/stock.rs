@@ -1,6 +1,10 @@
 //! The Stock chip and its popover: where the plan takes its stock from.
 
-use egui::{Rect, RichText, Ui, WidgetInfo, WidgetType, pos2, vec2};
+use std::collections::BTreeSet;
+
+use egui::{
+    CursorIcon, Label, Rect, Response, RichText, Sense, Ui, WidgetInfo, WidgetType, pos2, vec2,
+};
 use mop_core::stock::{CharacterId, LocationId, Places, StockScope};
 use mop_store::reservations::PlanStock;
 
@@ -12,7 +16,7 @@ use crate::build::popover::{self, Chip, Open, Which};
 use crate::build::stock::StockChoice;
 use crate::kit::character_filter;
 use crate::kit::controls;
-use crate::theme::{height, space, text, width};
+use crate::theme::{Style, height, space, text, width};
 
 /// The one point frame of the choice row, in points.
 const BORDER: f32 = 1.0;
@@ -47,18 +51,30 @@ fn all_characters_scope(characters: impl IntoIterator<Item = CharacterId>) -> St
     }
 }
 
-/// The scope after one character's tick changes, or `None` when the last one is ticked.
-fn toggle_character(scope: &StockScope, id: CharacterId) -> Option<StockScope> {
+/// The scope after one character's tick changes.
+fn toggle_character(scope: &StockScope, id: CharacterId) -> StockScope {
     let mut next = scope.clone();
-    if next.characters.contains(&id) {
-        if next.characters.len() <= 1 {
-            return None;
-        }
-        next.characters.remove(&id);
-    } else {
+    if !next.characters.remove(&id) {
         next.characters.insert(id);
     }
-    Some(next)
+    next
+}
+
+/// The scope with every character in `characters` ticked.
+fn all_characters(
+    scope: &StockScope,
+    characters: impl IntoIterator<Item = CharacterId>,
+) -> StockScope {
+    let mut next = scope.clone();
+    next.characters = characters.into_iter().collect();
+    next
+}
+
+/// The scope with no character ticked.
+fn clear_characters(scope: &StockScope) -> StockScope {
+    let mut next = scope.clone();
+    next.characters.clear();
+    next
 }
 
 /// The scope after the All places tick changes, or `None` when it is already all places.
@@ -73,9 +89,20 @@ fn toggle_all_places(scope: &StockScope) -> Option<StockScope> {
     }
 }
 
-/// The scope after one place's tick changes: a tick while all places switches to only that place,
-/// and the last place cannot be unticked.
-fn toggle_place(scope: &StockScope, id: LocationId) -> Option<StockScope> {
+/// The scope with every place ticked.
+fn all_places(scope: &StockScope) -> Option<StockScope> {
+    toggle_all_places(scope)
+}
+
+/// The scope with no place ticked.
+fn clear_places(scope: &StockScope) -> StockScope {
+    let mut next = scope.clone();
+    next.places = Places::Only(BTreeSet::new());
+    next
+}
+
+/// The scope after one place's tick changes: a tick while all places switches to only that place.
+fn toggle_place(scope: &StockScope, id: LocationId) -> StockScope {
     let mut next = scope.clone();
     match &scope.places {
         Places::All => {
@@ -83,18 +110,56 @@ fn toggle_place(scope: &StockScope, id: LocationId) -> Option<StockScope> {
         }
         Places::Only(places) => {
             let mut ticked = places.clone();
-            if ticked.contains(&id) {
-                if ticked.len() <= 1 {
-                    return None;
-                }
-                ticked.remove(&id);
-            } else {
+            if !ticked.remove(&id) {
                 ticked.insert(id);
             }
             next.places = Places::Only(ticked);
         }
     }
-    Some(next)
+    next
+}
+
+/// A grey popover heading with `All` and `Clear` links at its right.
+fn heading_links(ui: &mut Ui, style: &Style, words: &str) -> (bool, bool) {
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height::COMPACT), Sense::hover());
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(space::S, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = space::M;
+    row.label(
+        RichText::new(words)
+            .font(text::SMALL.font())
+            .color(style.mute),
+    );
+    let mut all = false;
+    let mut clear = false;
+    row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = space::M;
+        if heading_link(ui, style, "Clear").clicked() {
+            clear = true;
+        }
+        if heading_link(ui, style, "All").clicked() {
+            all = true;
+        }
+    });
+    (all, clear)
+}
+
+fn heading_link(ui: &mut Ui, style: &Style, words: &str) -> Response {
+    ui.add(
+        Label::new(
+            RichText::new(words)
+                .font(text::SMALL.font())
+                .color(style.accent)
+                .underline(),
+        )
+        .selectable(false)
+        .sense(Sense::click()),
+    )
+    .on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// The Stock chip and, while open, its scopes and pasted stock.
@@ -198,51 +263,46 @@ fn characters_ui(ui: &mut Ui, look: &Look, stock: &StockChoice, asked: &mut Vec<
     let PlanStock::Characters(scope) = &stock.saved else {
         return;
     };
-    popover::heading(ui, style, "Characters");
-    let only_one = scope.characters.len() <= 1;
-    for (id, name, ticked) in &stock.characters {
-        let disabled = *ticked && only_one;
-        let clicked = if disabled {
-            ui.add_enabled_ui(false, |ui| {
-                character_filter::row(ui, style, name, None, *ticked)
-            })
-            .inner
-        } else {
-            character_filter::row(ui, style, name, None, *ticked)
-        };
-        if clicked
-            && !disabled
-            && let Some(next) = toggle_character(scope, *id)
-        {
+    let propose = |next: StockScope, asked: &mut Vec<Action>| {
+        if next != *scope {
             asked.push(Action::Plan(Change::Stock(PlanStock::Characters(next))));
         }
+    };
+    let (all, clear) = heading_links(ui, style, "Characters");
+    if all {
+        propose(
+            all_characters(scope, stock.characters.iter().map(|(id, _, _)| *id)),
+            asked,
+        );
     }
-    popover::heading(ui, style, "Places");
+    if clear {
+        propose(clear_characters(scope), asked);
+    }
+    for (id, name, ticked) in &stock.characters {
+        if character_filter::row(ui, style, name, None, *ticked) {
+            propose(toggle_character(scope, *id), asked);
+        }
+    }
+    let (all, clear) = heading_links(ui, style, "Places");
+    if all && let Some(next) = all_places(scope) {
+        propose(next, asked);
+    }
+    if clear {
+        propose(clear_places(scope), asked);
+    }
     let all_ticked = matches!(scope.places, Places::All);
     if character_filter::row(ui, style, "All places", None, all_ticked)
         && let Some(next) = toggle_all_places(scope)
     {
-        asked.push(Action::Plan(Change::Stock(PlanStock::Characters(next))));
+        propose(next, asked);
     }
     for (id, name, _) in &stock.places {
         let ticked = match &scope.places {
             Places::All => false,
             Places::Only(ticked) => ticked.contains(id),
         };
-        let last = ticked && matches!(&scope.places, Places::Only(ticked) if ticked.len() <= 1);
-        let clicked = if last {
-            ui.add_enabled_ui(false, |ui| {
-                character_filter::row(ui, style, name, None, ticked)
-            })
-            .inner
-        } else {
-            character_filter::row(ui, style, name, None, ticked)
-        };
-        if clicked
-            && !last
-            && let Some(next) = toggle_place(scope, *id)
-        {
-            asked.push(Action::Plan(Change::Stock(PlanStock::Characters(next))));
+        if character_filter::row(ui, style, name, None, ticked) {
+            propose(toggle_place(scope, *id), asked);
         }
     }
     popover::separator(ui, style);
@@ -381,6 +441,17 @@ mod tests {
         assert_eq!(value(&three), ("3 places".to_owned(), false));
 
         assert_eq!(
+            value(&stock(PlanStock::Characters(scope(&[], Places::All)), "")),
+            ("None".to_owned(), false)
+        );
+        assert_eq!(
+            value(&stock(
+                PlanStock::Characters(scope(&[MAIN], Places::Only(BTreeSet::new()))),
+                ""
+            )),
+            ("None".to_owned(), false)
+        );
+        assert_eq!(
             value(&stock(PlanStock::Pasted, "")),
             ("None".to_owned(), false)
         );
@@ -403,17 +474,36 @@ mod tests {
     }
 
     #[test]
-    fn a_character_tick_toggles_and_the_last_one_cannot_be_unticked() {
+    fn a_character_tick_toggles_and_the_last_one_can_be_unticked() {
         let both = scope(&[MAIN, ALT], Places::All);
-        assert_eq!(
-            toggle_character(&both, MAIN),
-            Some(scope(&[ALT], Places::All))
-        );
+        assert_eq!(toggle_character(&both, MAIN), scope(&[ALT], Places::All));
         let one = scope(&[MAIN], Places::All);
-        assert_eq!(toggle_character(&one, MAIN), None);
+        assert_eq!(toggle_character(&one, MAIN), scope(&[], Places::All));
         assert_eq!(
             toggle_character(&one, ALT),
-            Some(scope(&[MAIN, ALT], Places::All))
+            scope(&[MAIN, ALT], Places::All)
+        );
+    }
+
+    #[test]
+    fn all_and_clear_set_every_character_or_place() {
+        let only = scope(&[MAIN], Places::Only([P1].into()));
+        assert_eq!(
+            all_characters(&only, [MAIN, ALT]),
+            scope(&[MAIN, ALT], Places::Only([P1].into()))
+        );
+        assert_eq!(
+            clear_characters(&only),
+            scope(&[], Places::Only([P1].into()))
+        );
+        assert_eq!(
+            all_places(&scope(&[MAIN], Places::Only([P2].into()))),
+            Some(scope(&[MAIN], Places::All))
+        );
+        assert_eq!(all_places(&scope(&[MAIN], Places::All)), None);
+        assert_eq!(
+            clear_places(&scope(&[MAIN], Places::All)),
+            scope(&[MAIN], Places::Only(BTreeSet::new()))
         );
     }
 
@@ -426,24 +516,27 @@ mod tests {
     }
 
     #[test]
-    fn a_place_tick_switches_from_all_to_only_that_place_and_keeps_the_last() {
+    fn a_place_tick_switches_from_all_and_can_untick_the_last() {
         let all = scope(&[MAIN], Places::All);
         assert_eq!(
             toggle_place(&all, P1),
-            Some(scope(&[MAIN], Places::Only([P1].into())))
+            scope(&[MAIN], Places::Only([P1].into()))
         );
 
         let one = scope(&[MAIN], Places::Only([P1].into()));
-        assert_eq!(toggle_place(&one, P1), None);
+        assert_eq!(
+            toggle_place(&one, P1),
+            scope(&[MAIN], Places::Only(BTreeSet::new()))
+        );
         assert_eq!(
             toggle_place(&one, P2),
-            Some(scope(&[MAIN], Places::Only([P1, P2].into())))
+            scope(&[MAIN], Places::Only([P1, P2].into()))
         );
 
         let both = scope(&[MAIN], Places::Only([P1, P2].into()));
         assert_eq!(
             toggle_place(&both, P1),
-            Some(scope(&[MAIN], Places::Only([P2].into())))
+            scope(&[MAIN], Places::Only([P2].into()))
         );
     }
 }
