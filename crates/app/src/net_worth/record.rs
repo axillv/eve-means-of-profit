@@ -39,6 +39,12 @@ pub fn tick(shared: &mut Shared, seen: &mut BTreeMap<u64, u64>, started: &mut bo
     shared.notices.extend(pending);
     let first = !*started;
     *started = true;
+    // Without game data nothing can be valued, and blueprints would be counted as items. Nothing
+    // is said and `seen` is left as it was, so the change is recorded once the data loads. Where
+    // the data cannot be had, the download or the open already told the player.
+    let Some(sde) = shared.sde.as_ref() else {
+        return;
+    };
     let ids: Vec<u64> = shared.session.characters().iter().map(|c| c.id).collect();
     let mut changed = Vec::new();
     let mut revisions = Vec::new();
@@ -54,14 +60,6 @@ pub fn tick(shared: &mut Shared, seen: &mut BTreeMap<u64, u64>, started: &mut bo
         return;
     }
     let now = (shared.clock)();
-    // Without game data nothing can be valued: no record is written, and blueprints are never
-    // counted as items. `seen` is left as it was, so the change is recorded once the data loads.
-    let Some(sde) = shared.sde.as_ref() else {
-        shared.notices.push(Notice::error(
-            "Could not record net worth: no game data is loaded",
-        ));
-        return;
-    };
     // A failed SDE read is an error, not an empty recipe book: nothing is recorded from it, and
     // `seen` is left as it was.
     let recipes = match sde.recipe_book() {

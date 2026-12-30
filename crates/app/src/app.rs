@@ -29,6 +29,8 @@ pub mod selection;
 pub mod session;
 pub mod settings_window;
 pub mod setup;
+#[cfg(test)]
+mod start_tests;
 pub mod status;
 pub mod stockpiles;
 pub mod table;
@@ -401,9 +403,12 @@ fn window_geometry(ctx: &Context, mac: bool) -> Option<WindowGeometry> {
     })
 }
 
-/// The page the last run closed on, or Markets when it has no entry on the rail.
-fn saved_page(store: &Store) -> Result<Page, mop_store::StoreError> {
-    Ok(Page::at_start(store.setting("page")?.as_deref()))
+/// The page the last run closed on, or Markets when it has no entry on the rail, and whether an
+/// earlier run saved one. A page is only saved while the pages show, so a saved one means the
+/// player got past the first start.
+fn saved_page(store: &Store) -> Result<(Page, bool), mop_store::StoreError> {
+    let saved = store.setting("page")?;
+    Ok((Page::at_start(saved.as_deref()), saved.is_some()))
 }
 
 /// When the keep-refreshing setting's first refresh falls due, `None` when the setting is off or
@@ -1217,6 +1222,8 @@ pub struct App {
     window_restore: Option<WindowGeometry>,
     /// The page the next start opens on, as last saved.
     page_saved: Page,
+    /// Whether an earlier run had saved a page, read before this run could write one.
+    saved_a_page_before: bool,
     /// Where clearing the update note stands.
     clear_update_note: NoteClear,
     /// Holds the update lock while the note is still there for this start to clear.
@@ -1328,7 +1335,7 @@ impl App {
             .transpose()?
             .map(|build| build.number);
         let style = start_style(ctx, settings.interface_size.percent());
-        let page = saved_page(&store)?;
+        let (page, saved_a_page_before) = saved_page(&store)?;
         setup::number_style::start(ctx, &store)?;
         let (events_tx, events) = mpsc::channel();
         let config_dir = directories::ProjectDirs::from("", "", "eve-means-of-profit")
@@ -1373,6 +1380,7 @@ impl App {
             events_tx,
             page,
             page_saved: page,
+            saved_a_page_before,
             what_to_build_page: WhatToBuildPage::default(),
             build_page: BuildPage::default(),
             assets_page: AssetsPage::default(),
@@ -1821,10 +1829,19 @@ impl App {
         self.ctx.request_repaint();
     }
 
+    /// Whether the player got past the first start before: an earlier run saved a page, or a
+    /// character is logged in. The saved characters may still be loading, so the page counts too.
+    fn returning(&self) -> bool {
+        self.saved_a_page_before || !self.shared.session.characters().is_empty()
+    }
+
     fn first_run_screen(&mut self, ui: &mut Ui) {
         let style = self.shared.style;
+        let returning = self.returning();
         let reply = egui::CentralPanel::default()
-            .show(ui, |ui| first_run::show(ui, &style, &self.startup))
+            .show(ui, |ui| {
+                first_run::show(ui, &style, &self.startup, returning)
+            })
             .inner;
         match reply {
             Some(Reply::Cancel) => self.cancel.store(true, Ordering::Relaxed),
@@ -2099,7 +2116,13 @@ impl App {
                                     "Game data updated to build {build}."
                                 )));
                             } else {
-                                self.startup = Startup::Welcome;
+                                // A player who played before needs no welcome: a new version
+                                // that reads other game data downloads it again.
+                                self.startup = if self.returning() {
+                                    Startup::Ready
+                                } else {
+                                    Startup::Welcome
+                                };
                             }
                         }
                         Err(error) if update => {

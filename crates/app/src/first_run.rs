@@ -47,8 +47,13 @@ pub enum Reply {
 const WAITING_HINT: &str =
     "When the game data is ready, try without logging in or import from jEve.";
 
-/// Draws the screen for a start-up that is not ready yet, and reports a button press.
-pub fn show(ui: &mut Ui, style: &Style, startup: &Startup) -> Option<Reply> {
+/// The line in its place for a player who played before and whose game data is downloaded again.
+const RETURNING_HINT: &str =
+    "This version needs new game data. Your characters and settings are kept.";
+
+/// Draws the screen for a start-up that is not ready yet, and reports a button press. `returning`
+/// is whether the player got past the first start before.
+pub fn show(ui: &mut Ui, style: &Style, startup: &Startup, returning: bool) -> Option<Reply> {
     let mut reply = None;
     ui.vertical_centered(|ui| {
         ui.add_space(ui.available_height() / 3.0);
@@ -107,7 +112,12 @@ pub fn show(ui: &mut Ui, style: &Style, startup: &Startup) -> Option<Reply> {
             Startup::Checking | Startup::Downloading { .. } | Startup::Importing { .. }
         ) {
             ui.add_space(6.0);
-            ui.label(muted(style, WAITING_HINT));
+            let hint = if returning {
+                RETURNING_HINT
+            } else {
+                WAITING_HINT
+            };
+            ui.label(muted(style, hint));
         }
     });
     reply
