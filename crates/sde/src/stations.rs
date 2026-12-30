@@ -504,6 +504,28 @@ impl Sde {
             .optional()?)
     }
 
+    /// Every faction id stored in the game data, in id order.
+    pub fn faction_ids(&self) -> Result<Vec<u32>, SdeError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT faction_id FROM factions ORDER BY faction_id")?;
+        let ids = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<u32>>>()?;
+        Ok(ids)
+    }
+
+    /// Every NPC corporation id stored in the game data, in id order.
+    pub fn npc_corporation_ids(&self) -> Result<Vec<u32>, SdeError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT corporation_id FROM npc_corporations ORDER BY corporation_id")?;
+        let ids = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<u32>>>()?;
+        Ok(ids)
+    }
+
     /// The English names of the stations with these ids. An id that is not a station is left out.
     pub fn station_names(&self, ids: &[i64]) -> Result<BTreeMap<i64, String>, SdeError> {
         let mut statement = self

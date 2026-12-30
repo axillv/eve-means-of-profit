@@ -57,6 +57,7 @@ pub(super) fn run(
     mut names: StructureNames,
     data_dir: &Path,
     now: i64,
+    retry_skills: bool,
     send: &dyn Fn(Msg),
 ) {
     let mut store = match Store::open(&data_dir.join(crate::USER_DB), now) {
@@ -68,6 +69,16 @@ pub(super) fn run(
             None
         }
     };
+    if retry_skills && let Some(store) = store.as_mut() {
+        for target in &targets {
+            if let Err(error) = store.clear_character_skills_attempt(target.id) {
+                send(Msg::Notice(Notice::error(format!(
+                    "Could not read {}: {error}",
+                    target.name
+                ))));
+            }
+        }
+    }
     let mut all = Tally::default();
     for target in targets {
         let (outcome, tally) = {
@@ -1259,6 +1270,7 @@ mod tests {
             StructureNames::new(),
             dir.path(),
             1_000,
+            false,
             &|msg| seen.borrow_mut().push(msg),
         );
         let mut store = Store::open(&dir.path().join(crate::USER_DB), 1_000)
@@ -1313,6 +1325,7 @@ mod tests {
             StructureNames::new(),
             dir.path(),
             1_000,
+            false,
             &|msg| seen.borrow_mut().push(msg),
         );
         let notices = seen
@@ -1391,6 +1404,7 @@ mod tests {
             StructureNames::new(),
             dir.path(),
             1_000,
+            false,
             &|msg| seen.borrow_mut().push(msg),
         );
         let done = seen.borrow().iter().find_map(|msg| {
@@ -1445,6 +1459,7 @@ mod tests {
             StructureNames::new(),
             dir.path(),
             1_000,
+            false,
             &|msg| seen.borrow_mut().push(msg),
         );
         let done = seen.borrow().iter().find_map(|msg| {

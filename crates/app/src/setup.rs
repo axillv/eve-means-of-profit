@@ -27,6 +27,7 @@ use egui::{
 
 use std::collections::BTreeMap;
 
+use mop_core::fees::Standing;
 use mop_core::industry::TypeId;
 use mop_esi::error::EsiError;
 use mop_esi::skills::{CharacterSkills, NpcStanding};
@@ -51,29 +52,73 @@ pub(super) const BROKER_RELATIONS: TypeId = 3_446;
 const CALDARI_STATE: u32 = 500_001;
 const CALDARI_NAVY: u32 = 1_000_035;
 
-/// The Typed fallback standings copied to a character with no values of its own yet.
-pub(super) fn legacy_standings(cx: &mut Shared) -> Result<Vec<CharacterStanding>, String> {
+/// The Typed fallback standings copied to a character with no values of its own yet: its faction
+/// and corporation values for the Caldari fallback and for every faction and NPC corporation in
+/// the game data, so a station outside Jita keeps the same numbers as the Typed fallback.
+pub(super) fn typed_standings(cx: &mut Shared) -> Result<Vec<CharacterStanding>, String> {
     let typed = cx.store.fee_settings().map_err(|error| error.to_string())?;
-    Ok(vec![
-        CharacterStanding {
-            from: StandingKind::Faction,
-            from_id: CALDARI_STATE,
-            standing: typed.faction_standing,
-        },
-        CharacterStanding {
-            from: StandingKind::NpcCorp,
-            from_id: CALDARI_NAVY,
-            standing: typed.corporation_standing,
-        },
-    ])
+    let mut standings = Vec::new();
+    put_standing(
+        &mut standings,
+        StandingKind::Faction,
+        CALDARI_STATE,
+        typed.faction_standing,
+    );
+    put_standing(
+        &mut standings,
+        StandingKind::NpcCorp,
+        CALDARI_NAVY,
+        typed.corporation_standing,
+    );
+    if let Some(sde) = cx.sde.as_ref() {
+        if let Ok(ids) = sde.faction_ids() {
+            for id in ids {
+                put_standing(
+                    &mut standings,
+                    StandingKind::Faction,
+                    id,
+                    typed.faction_standing,
+                );
+            }
+        }
+        if let Ok(ids) = sde.npc_corporation_ids() {
+            for id in ids {
+                put_standing(
+                    &mut standings,
+                    StandingKind::NpcCorp,
+                    id,
+                    typed.corporation_standing,
+                );
+            }
+        }
+    }
+    Ok(standings)
+}
+
+fn put_standing(
+    standings: &mut Vec<CharacterStanding>,
+    from: StandingKind,
+    from_id: u32,
+    standing: Standing,
+) {
+    if let Some(entry) = standings
+        .iter_mut()
+        .find(|entry| entry.from == from && entry.from_id == from_id)
+    {
+        entry.standing = standing;
+    } else {
+        standings.push(CharacterStanding {
+            from,
+            from_id,
+            standing,
+        });
+    }
 }
 
 /// The full profile shown at the moment a character gets its first own value: Typed fee skills,
-/// standings and invention levels, plus the station standings shown on Fees when a station is
-/// known. The caller then applies the one field the player changed.
+/// standings and invention levels. The caller then applies the one field the player changed.
 pub(super) fn initial_character_profile(
     cx: &mut Shared,
-    station: Option<(u32, Option<u32>)>,
 ) -> Result<(BTreeMap<TypeId, u8>, Vec<CharacterStanding>), String> {
     let typed = cx.store.fee_settings().map_err(|error| error.to_string())?;
     let mut skills = cx
@@ -89,36 +134,7 @@ pub(super) fn initial_character_profile(
     }
     skills.insert(ACCOUNTING, typed.accounting);
     skills.insert(BROKER_RELATIONS, typed.broker_relations);
-    let mut standings = legacy_standings(cx)?;
-    if let Some((corporation_id, faction_id)) = station {
-        for (from, from_id, standing) in [
-            (
-                StandingKind::Faction,
-                faction_id,
-                Some(typed.faction_standing),
-            ),
-            (
-                StandingKind::NpcCorp,
-                (corporation_id != 0).then_some(corporation_id),
-                Some(typed.corporation_standing),
-            ),
-        ] {
-            let Some(from_id) = from_id else { continue };
-            let Some(standing) = standing else { continue };
-            if let Some(entry) = standings
-                .iter_mut()
-                .find(|entry| entry.from == from && entry.from_id == from_id)
-            {
-                entry.standing = standing;
-            } else {
-                standings.push(CharacterStanding {
-                    from,
-                    from_id,
-                    standing,
-                });
-            }
-        }
-    }
+    let standings = typed_standings(cx)?;
     Ok((skills, standings))
 }
 

@@ -4195,7 +4195,7 @@ mod tests {
             "1B ISK",
             "Sales tax 3.375%",
             "33.75M",
-            "Kessa Dorn: Accounting V, Broker Relations 0\nNamed seller",
+            "Kessa Dorn: Accounting V\nStructure broker fee typed\nNamed seller",
         ] {
             assert!(
                 tips.iter().any(|tip| tip == wanted),
@@ -4221,9 +4221,14 @@ mod tests {
         assert!(harness.query_by_label("3.375%").is_some());
         let tips = hover_tip(&mut harness, "Sales tax");
         assert!(
-            tips.iter()
-                .any(|tip| tip == "Kessa Dorn: Accounting V, Broker Relations 0\nBest skilled"),
+            tips.iter().any(|tip| {
+                tip == "Kessa Dorn: Accounting V\nStructure broker fee typed\nBest skilled"
+            }),
             "the best-skilled structure receipt shows Kessa: {tips:?}"
+        );
+        assert!(
+            !tips.iter().any(|tip| tip.contains("Broker Relations")),
+            "the structure receipt must not state a false Broker Relations skill: {tips:?}"
         );
         assert!(
             !tips.iter().any(|tip| tip.contains("Tamo")),

@@ -506,7 +506,7 @@ pub fn refresh_all(cx: &mut Shared, ctx: &Context, explicit: bool) {
             .iter()
             .map(|character| character.id)
             .collect();
-        start_refresh(&mut inner, cx, ctx, &ids, explicit);
+        start_refresh(&mut inner, cx, ctx, &ids, explicit, explicit);
     }
     if explicit {
         jeve::read_again(&mut inner, cx, ctx);
@@ -718,11 +718,11 @@ fn act(inner: &mut Inner, cx: &mut Shared, ctx: &Context, click: list::Click) {
                 .iter()
                 .map(|character| character.id)
                 .collect();
-            start_refresh(inner, cx, ctx, &ids, true);
+            start_refresh(inner, cx, ctx, &ids, true, true);
         }
         list::Click::Refresh(id) => {
             crate::table::resort_all(ctx);
-            start_refresh(inner, cx, ctx, &[id], true);
+            start_refresh(inner, cx, ctx, &[id], true, true);
         }
         list::Click::Remove(id) => {
             let name = name_of(cx, id);
@@ -815,8 +815,16 @@ fn run_login(
 }
 
 /// `pressed` is set when the player pressed a refresh button: only then may a keychain they
-/// refused before ask them once more.
-fn start_refresh(inner: &mut Inner, cx: &mut Shared, ctx: &Context, ids: &[u64], pressed: bool) {
+/// refused before ask them once more. `retry_skills` clears a recorded skills read try on a new
+/// login or a pressed refresh.
+fn start_refresh(
+    inner: &mut Inner,
+    cx: &mut Shared,
+    ctx: &Context,
+    ids: &[u64],
+    pressed: bool,
+    retry_skills: bool,
+) {
     let mut targets: Vec<refresh::Target> = cx
         .session
         .characters()
@@ -848,7 +856,7 @@ fn start_refresh(inner: &mut Inner, cx: &mut Shared, ctx: &Context, ids: &[u64],
     let ctx = ctx.clone();
     queue(inner, cx, move || {
         let run = || {
-            refresh::run(&eve, targets, names, &data_dir, now, &|msg| {
+            refresh::run(&eve, targets, names, &data_dir, now, retry_skills, &|msg| {
                 send(&tx, &ctx, msg);
             });
         };
@@ -901,7 +909,7 @@ fn apply(inner: &mut Inner, cx: &mut Shared, ctx: &Context, msg: Msg) {
             inner.waiting = None;
             let id = character.id;
             cx.session.put_character(character);
-            start_refresh(inner, cx, ctx, &[id], false);
+            start_refresh(inner, cx, ctx, &[id], false, true);
         }
         Msg::Refreshed(outcome) => apply_outcome(cx, *outcome),
         Msg::RefreshDone(notice) => {

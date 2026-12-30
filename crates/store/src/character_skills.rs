@@ -530,6 +530,18 @@ impl Store {
         Ok(())
     }
 
+    /// Clears a recorded read try so a new login or a pressed refresh reads skills again.
+    pub fn clear_character_skills_attempt(&mut self, character_id: u64) -> Result<()> {
+        let key = character_key(character_id)?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE character_skill_reads SET attempt_at = NULL WHERE character_id = ?1",
+            params![key],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// True when the character has no skills or standings read yet, or either last read is a day
     /// old or more at `now`, and no attempt was made in the last day.
     pub fn skills_standings_due(&mut self, character_id: u64, now: i64) -> Result<bool> {

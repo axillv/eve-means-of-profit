@@ -773,7 +773,7 @@ mod tests {
         assert_eq!(skills.get(&3_446), Some(&5));
         assert_eq!(skills.get(&MECHANICAL_ENGINEERING), Some(&1));
         let standings = store.character_standings(KESSA).unwrap();
-        assert_eq!(standings.len(), 2);
+        assert_eq!(standings.len(), 10);
         assert!(standings.iter().any(|entry| {
             entry.from == StandingKind::Faction
                 && entry.from_id == 500_001

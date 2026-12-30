@@ -234,6 +234,17 @@ fn a_background_skills_read_tells_the_pages_the_store_changed() {
 }
 
 #[test]
+fn a_pressed_refresh_retries_a_skills_read_after_a_failure() {
+    let env = env();
+    let eve = FakeEve::new(&env, all_not_yet);
+    eve.skills_fail.store(true, Ordering::Relaxed);
+    let mut harness = open(&env, &eve);
+    eve.skills_fail.store(false, Ordering::Relaxed);
+    press_update(&mut harness);
+    assert_eq!(eve.log(|log| log.skills_reads.clone()), vec![ALT, MAIN]);
+}
+
+#[test]
 fn refresh_all_with_nothing_due_replaces_nothing_and_says_when() {
     let env = env();
     let eve = FakeEve::new(&env, all_not_yet);

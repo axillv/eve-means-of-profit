@@ -3149,6 +3149,7 @@ mod tests {
                 name: "Kessa Dorn".to_owned(),
             },
             named: false,
+            structure: false,
             corporation: Some("Emperor Family".to_owned()),
             faction: Some("Amarr Empire".to_owned()),
         };

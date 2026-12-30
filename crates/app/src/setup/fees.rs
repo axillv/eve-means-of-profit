@@ -65,9 +65,9 @@ impl Owner {
         Self {
             station_name: JITA_STATION_NAME.to_owned(),
             corporation_id: CALDARI_NAVY,
-            corporation_name: corporation_label(CALDARI_NAVY),
+            corporation_name: "Caldari Navy".to_owned(),
             faction_id: Some(CALDARI_STATE),
-            faction_name: faction_label(CALDARI_STATE),
+            faction_name: "Caldari State".to_owned(),
         }
     }
 
@@ -118,6 +118,10 @@ impl Default for Owner {
 
 /// What the section keeps between frames: the text of each field, the chosen character and
 /// station, and what the store holds for them.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one question of the panel, set on its own"
+)]
 #[derive(Debug, Default)]
 pub(super) struct Panel {
     /// The section has tried to read the store. A failed read is not tried again each frame.
@@ -147,6 +151,8 @@ pub(super) struct Panel {
     read_age: Option<i64>,
     /// The first load has picked the default character.
     started: bool,
+    /// A text field had focus in the last frame, so a background reload must leave it alone.
+    editing: bool,
     /// The store revision the fields were last loaded at.
     store_revision: u64,
     /// The read in flight, if one is.
@@ -168,7 +174,11 @@ pub(super) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     if let Some(answer) = super::take_read(&mut panel.reading, cx) {
         apply_read(panel, cx, answer);
     }
-    if panel.loaded && panel.reading.is_none() && panel.store_revision != cx.store.revision() {
+    if panel.loaded
+        && panel.reading.is_none()
+        && !panel.editing
+        && panel.store_revision != cx.store.revision()
+    {
         reload(panel, cx);
     }
     let before = (panel.character, panel.station);
@@ -364,6 +374,7 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
             .unwrap_or(panel.saved.corporation_standing),
     );
     let age = panel.read_age.map(|at| read_age_text((cx.clock)(), at));
+    let mut editing = false;
     dialog_form_card(ui, &style, "Seller", |rows| {
         super::read_row(
             rows,
@@ -380,7 +391,7 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
             "Broker Relations",
             &mut panel.broker_relations,
         );
-        number_row(
+        let faction_field = number_row(
             rows,
             &style,
             &faction_label,
@@ -388,7 +399,7 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
             "standing",
             faction.as_ref().err().map(String::as_str),
         );
-        number_row(
+        let corporation_field = number_row(
             rows,
             &style,
             &corporation_label,
@@ -396,13 +407,16 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
             "standing",
             corporation.as_ref().err().map(String::as_str),
         );
+        editing = editing
+            || faction_field.is_some_and(|response| response.has_focus())
+            || corporation_field.is_some_and(|response| response.has_focus());
     });
     ui.add_space(space::M);
     let title = format!("Fees at {}", panel.owner.station_name);
     dialog_form_card(ui, &style, &title, |rows| {
         station_row(rows, &style, panel, cx);
         results(rows, &style, panel, &faction, &corporation, &overridden);
-        number_row(
+        let override_field = number_row(
             rows,
             &style,
             "Own broker fee",
@@ -410,7 +424,9 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
             "% instead of skills",
             overridden.as_ref().err().map(String::as_str),
         );
+        editing = editing || override_field.is_some_and(|response| response.has_focus());
     });
+    panel.editing = editing;
 }
 
 /// The station picker row: a search over the game data's NPC stations.
@@ -576,10 +592,7 @@ fn save_character_fields(
                 .map_err(|error| error.to_string())?,
         )
     } else {
-        super::initial_character_profile(
-            cx,
-            Some((panel.owner.corporation_id, panel.owner.faction_id)),
-        )?
+        super::initial_character_profile(cx)?
     };
     if !has_values || settings.accounting != panel.saved.accounting {
         skills.insert(super::ACCOUNTING, settings.accounting);
@@ -817,8 +830,8 @@ mod tests {
     use mop_core::money::Rate;
 
     use super::{
-        Separators, amount_on_billion, fee_text, percent_text, receipt_line, roman_level,
-        standing_text,
+        DEFAULT_STATION, Owner, Separators, amount_on_billion, fee_text, percent_text,
+        receipt_line, roman_level, standing_text,
     };
 
     fn standing(hundredths: i16) -> Standing {
@@ -899,6 +912,16 @@ mod tests {
         assert_eq!(roman_level(1), "I");
         assert_eq!(roman_level(4), "IV");
         assert_eq!(roman_level(5), "V");
+    }
+
+    #[test]
+    fn without_game_data_the_default_station_shows_its_owner_and_faction_names() {
+        let owner = Owner::for_station(None, DEFAULT_STATION);
+        assert_eq!(owner.station_name, "Jita 4-4");
+        assert_eq!(owner.faction_name, "Caldari State");
+        assert_eq!(owner.corporation_name, "Caldari Navy");
+        assert_eq!(owner.faction_id, Some(500_001));
+        assert_eq!(owner.corporation_id, 1_000_035);
     }
 
     #[test]

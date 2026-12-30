@@ -232,6 +232,8 @@ pub struct StationFees {
     pub source: FeeSource,
     /// Whether the hub names this character or chose it as Best skilled.
     pub named: bool,
+    /// Whether the destination is a player structure, whose broker fee is typed.
+    pub structure: bool,
     pub corporation: Option<String>,
     pub faction: Option<String>,
 }
@@ -249,6 +251,7 @@ impl StationFees {
             settings,
             source: FeeSource::Typed,
             named: false,
+            structure: false,
             corporation: None,
             faction: None,
         }
@@ -274,11 +277,15 @@ impl StationFees {
     }
 
     fn skills_text(&self) -> String {
-        format!(
-            "Accounting {}, Broker Relations {}",
-            level_text(self.settings.accounting),
-            level_text(self.settings.broker_relations)
-        )
+        if self.structure {
+            format!("Accounting {}", level_text(self.settings.accounting))
+        } else {
+            format!(
+                "Accounting {}, Broker Relations {}",
+                level_text(self.settings.accounting),
+                level_text(self.settings.broker_relations)
+            )
+        }
     }
 
     fn character_name(&self) -> Option<&str> {
@@ -309,9 +316,15 @@ impl StationFees {
     }
 
     /// The source area of a profit receipt: the skill line when a character was used, then the
-    /// source label.
+    /// source label. A structure names only the Accounting skill and says its broker fee is typed.
     pub fn receipt_source(&self) -> String {
         match self.skill_line() {
+            Some(line) if self.structure => {
+                format!(
+                    "{line}\nStructure broker fee typed\n{}",
+                    self.source_label()
+                )
+            }
             Some(line) => format!("{line}\n{}", self.source_label()),
             None => self.source_label().to_owned(),
         }
@@ -328,7 +341,9 @@ impl StationFees {
                 };
                 text.push('\n');
                 text.push_str(&self.skills_text());
-                if let Some(standings) = self.standings_text() {
+                if self.structure {
+                    text.push_str("\nStructure broker fee typed");
+                } else if let Some(standings) = self.standings_text() {
                     text.push('\n');
                     text.push_str(&standings);
                 }
@@ -377,6 +392,7 @@ pub fn station_fees(
         settings: resolved.settings,
         source: resolved.source,
         named: seller.is_some(),
+        structure: false,
         corporation,
         faction,
     })
@@ -450,6 +466,7 @@ fn structure_fees(
             settings: legacy,
             source: FeeSource::Typed,
             named: seller.is_some(),
+            structure: true,
             corporation: None,
             faction: None,
         });
@@ -465,6 +482,7 @@ fn structure_fees(
         },
         source: FeeSource::Character { id, name },
         named: seller.is_some(),
+        structure: true,
         corporation: None,
         faction: None,
     })
@@ -1216,6 +1234,7 @@ mod tests {
                 name: "Kessa Dorn".to_owned(),
             },
             named: false,
+            structure: false,
             corporation: Some("Caldari Navy".to_owned()),
             faction: Some("Caldari State".to_owned()),
         };
@@ -1240,6 +1259,22 @@ mod tests {
         assert_eq!(
             named.hub_skills_text(),
             "Skills: Kessa Dorn\nAccounting V, Broker Relations V\nCaldari State 5.23, Caldari Navy 6.10"
+        );
+
+        let structure = StationFees {
+            settings,
+            source: FeeSource::Character {
+                id: 90_000_011,
+                name: "Kessa Dorn".to_owned(),
+            },
+            named: true,
+            structure: true,
+            corporation: None,
+            faction: None,
+        };
+        assert_eq!(
+            structure.receipt_source(),
+            "Kessa Dorn: Accounting V\nStructure broker fee typed\nNamed seller"
         );
 
         let typed = StationFees::from_settings(FeeSettings::default());

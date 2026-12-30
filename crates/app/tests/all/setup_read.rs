@@ -755,7 +755,7 @@ mod tests {
     }
 
     #[test]
-    fn an_invention_read_of_an_unread_character_keeps_the_typed_fee_standings() {
+    fn an_invention_read_keeps_a_fully_read_characters_empty_standings() {
         let env = Env::new();
         {
             let mut store = env.store();
@@ -768,9 +768,9 @@ mod tests {
                     broker_override: None,
                 })
                 .unwrap();
-            // Fresh empty reads stop the start-up refresh: the character still has no own values.
+            let skills: BTreeMap<u32, u8> = [(3_446, 5), (16_622, 5)].into_iter().collect();
             store
-                .save_character_skills(ANA, "Ana Tester", &BTreeMap::new(), NOW)
+                .save_character_skills(ANA, "Ana Tester", &skills, NOW)
                 .unwrap();
             store
                 .save_character_standings(ANA, "Ana Tester", &[], NOW)
@@ -778,6 +778,13 @@ mod tests {
         }
         let (eve, _refuse) = FakeEve::new(vec![ana()]);
         let mut harness = start(&env, eve);
+        open_section(&mut harness, "Fees and skills");
+        assert!(crate::ui::on_row(
+            &harness,
+            "Broker fee",
+            &["1.50%", "15.00M on 1B ISK"]
+        ));
+
         open_section(&mut harness, "Invention skills");
         click(&mut harness, "Read skills");
         wait_for_notice(
@@ -790,19 +797,17 @@ mod tests {
         let mut store = env.store();
         assert_eq!(
             store.character_standings(ANA).unwrap(),
-            vec![
-                CharacterStanding {
-                    from: StandingKind::NpcCorp,
-                    from_id: 1_000_035,
-                    standing: standing(610),
-                },
-                CharacterStanding {
-                    from: StandingKind::Faction,
-                    from_id: 500_001,
-                    standing: standing(523),
-                },
-            ],
-            "the Typed fee standings stand in until a full read"
+            Vec::new(),
+            "a read with no standings must stay empty"
+        );
+        assert_eq!(store.character_skills(ANA).unwrap(), ana_skills().levels);
+        assert_eq!(
+            store
+                .character_read(ANA)
+                .unwrap()
+                .expect("record")
+                .standings_at,
+            Some(NOW)
         );
         open_section(&mut harness, "Fees and skills");
         assert!(crate::ui::on_row(
@@ -813,7 +818,7 @@ mod tests {
         assert!(crate::ui::on_row(
             &harness,
             "Broker fee",
-            &["1.2211%", "12.21M on 1B ISK"]
+            &["1.50%", "15.00M on 1B ISK"]
         ));
     }
 

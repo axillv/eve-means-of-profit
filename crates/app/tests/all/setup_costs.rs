@@ -26,6 +26,7 @@ mod tests {
     use mop_esi::characters::{Character, Login};
     use mop_esi::error::EsiError;
     use mop_esi::places::{NamingReport, StructureNames};
+    use mop_esi::skills::{CharacterSkills, NpcStanding};
     use mop_sde::{Fetch, FetchError, Security, import};
     use mop_store::{CharacterStanding, FeeSettings, StandingKind, Store};
     use rusqlite::Connection;
@@ -76,11 +77,20 @@ mod tests {
     #[derive(Clone)]
     struct FakeEve {
         characters: Vec<Character>,
+        skills: BTreeMap<TypeId, u8>,
     }
 
     impl FakeEve {
         fn new(characters: Vec<Character>) -> Self {
-            Self { characters }
+            Self {
+                characters,
+                skills: BTreeMap::new(),
+            }
+        }
+
+        fn with_skills(mut self, skills: BTreeMap<TypeId, u8>) -> Self {
+            self.skills = skills;
+            self
         }
     }
 
@@ -103,6 +113,20 @@ mod tests {
             _now: i64,
         ) -> Vec<(Kind, Result<Refreshed, EsiError>)> {
             Vec::new()
+        }
+
+        fn read_skills_and_standings(
+            &mut self,
+            _character_id: u64,
+            _now: i64,
+        ) -> Result<(CharacterSkills, Vec<NpcStanding>), EsiError> {
+            Ok((
+                CharacterSkills {
+                    levels: self.skills.clone(),
+                    total_sp: 1_000_000,
+                },
+                Vec::new(),
+            ))
         }
 
         fn name_structures(
@@ -828,6 +852,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one full profile check: skills and every Typed standing copied on the first edit"
+    )]
     fn a_character_without_stored_values_shows_the_typed_fallback_until_edited() {
         let folders = Folders::new();
         {
@@ -891,8 +919,48 @@ mod tests {
                     standing: standing(610),
                 },
                 CharacterStanding {
+                    from: StandingKind::NpcCorp,
+                    from_id: 1_000_049,
+                    standing: standing(610),
+                },
+                CharacterStanding {
+                    from: StandingKind::NpcCorp,
+                    from_id: 1_000_057,
+                    standing: standing(610),
+                },
+                CharacterStanding {
+                    from: StandingKind::NpcCorp,
+                    from_id: 1_000_061,
+                    standing: standing(610),
+                },
+                CharacterStanding {
+                    from: StandingKind::NpcCorp,
+                    from_id: 1_000_120,
+                    standing: standing(610),
+                },
+                CharacterStanding {
                     from: StandingKind::Faction,
                     from_id: 500_001,
+                    standing: standing(523),
+                },
+                CharacterStanding {
+                    from: StandingKind::Faction,
+                    from_id: 500_002,
+                    standing: standing(523),
+                },
+                CharacterStanding {
+                    from: StandingKind::Faction,
+                    from_id: 500_003,
+                    standing: standing(523),
+                },
+                CharacterStanding {
+                    from: StandingKind::Faction,
+                    from_id: 500_004,
+                    standing: standing(523),
+                },
+                CharacterStanding {
+                    from: StandingKind::Faction,
+                    from_id: 500_006,
                     standing: standing(523),
                 },
             ]
@@ -1348,5 +1416,104 @@ mod tests {
                 == "Where the rates are worked out. Changing it updates only the preview."),
             "{tip:?}"
         );
+    }
+
+    fn seed_unread_amarr_setup(folders: &Folders) {
+        folders.add_amarr_station();
+        let mut store = folders.store();
+        store
+            .save_fee_settings(&FeeSettings {
+                accounting: 5,
+                broker_relations: 5,
+                faction_standing: standing(523),
+                corporation_standing: standing(610),
+                broker_override: None,
+            })
+            .unwrap();
+        // A try made today stops the start-up refresh, so the character stays unread.
+        store
+            .note_character_skills_attempt(KESSA, "Kessa Dorn", NOW)
+            .unwrap();
+    }
+
+    fn assert_amarr_typed_fee_after_other_page(folders: &Folders, harness: &mut Harness<'_, App>) {
+        open_section(harness, "Fees and skills");
+        choose_station(harness, "amarr", AMARR_FULL);
+        assert_eq!(field_text(harness, "Amarr Empire"), "5.23");
+        assert_eq!(field_text(harness, "Emperor Family"), "6.10");
+        assert!(crate::ui::on_row(
+            harness,
+            "Sales tax",
+            &["3.375%", "33.75M on 1B ISK"]
+        ));
+        assert!(crate::ui::on_row(
+            harness,
+            "Broker fee",
+            &["1.2211%", "12.21M on 1B ISK"]
+        ));
+        let mut store = folders.store();
+        let standings = store.character_standings(KESSA).unwrap();
+        assert!(standings.iter().any(|entry| {
+            entry.from == StandingKind::Faction
+                && entry.from_id == 500_003
+                && entry.standing == standing(523)
+        }));
+        assert!(standings.iter().any(|entry| {
+            entry.from == StandingKind::NpcCorp
+                && entry.from_id == 1_000_061
+                && entry.standing == standing(610)
+        }));
+    }
+
+    #[test]
+    fn an_invention_edit_copies_all_typed_standings_so_amarr_keeps_its_fee() {
+        let folders = Folders::new();
+        seed_unread_amarr_setup(&folders);
+        let eve = FakeEve::new(vec![login_character(KESSA, "Kessa Dorn")]);
+        let mut harness = start_with_eve(&folders, Box::new(eve));
+        open_section(&mut harness, "Invention skills");
+        crate::ui::click_on_row(&mut harness, "Mechanical Engineering", "1");
+        assert_amarr_typed_fee_after_other_page(&folders, &mut harness);
+    }
+
+    #[test]
+    fn an_invention_read_copies_all_typed_standings_so_amarr_keeps_its_fee() {
+        let folders = Folders::new();
+        seed_unread_amarr_setup(&folders);
+        let eve = FakeEve::new(vec![login_character(KESSA, "Kessa Dorn")])
+            .with_skills(BTreeMap::from([(3_446, 5), (16_622, 5)]));
+        let mut harness = start_with_eve(&folders, Box::new(eve));
+        open_section(&mut harness, "Invention skills");
+        click(&mut harness, "Read skills");
+        let mut done = false;
+        for _ in 0..500 {
+            harness.step();
+            if harness
+                .state_mut()
+                .shared_mut()
+                .notices
+                .iter()
+                .any(|notice| notice.text == "Read invention skills from Kessa Dorn.")
+            {
+                done = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done, "the invention read did not finish");
+        assert_amarr_typed_fee_after_other_page(&folders, &mut harness);
+    }
+
+    #[test]
+    fn a_background_save_keeps_a_half_typed_fees_field() {
+        let folders = Folders::new();
+        let mut harness = start(&folders);
+        open_section(&mut harness, "Fees and skills");
+        assert_eq!(field_text(&harness, "Caldari State"), "0.00");
+        replace_text(&mut harness, "Caldari State", "-");
+        assert_eq!(field_text(&harness, "Caldari State"), "-");
+        harness.state_mut().shared_mut().store.note_outside_saves();
+        harness.run_steps(2);
+        assert_eq!(field_text(&harness, "Caldari State"), "-");
     }
 }

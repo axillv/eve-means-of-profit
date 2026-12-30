@@ -144,25 +144,39 @@ fn apply_read(panel: &mut Panel, cx: &mut Shared, answer: super::ReadAnswer) {
     }
 }
 
-/// Saves invention skills read for a character. A character with no standings yet keeps the Typed
-/// fallback standings, so its fees do not drop to zero until a full read.
+/// Saves invention skills read for a character. Until the character's standings have been read,
+/// missing standings keep the Typed fallback values, so its fees do not drop to zero at any station.
 fn save_read_skills(
     cx: &mut Shared,
     character: u64,
     name: &str,
     levels: &BTreeMap<TypeId, u8>,
 ) -> Result<(), String> {
-    let has_standings = !cx
+    let read = cx
         .store
-        .character_standings(character)
-        .map_err(|error| format!("Could not save the invention skills: {error}"))?
-        .is_empty();
-    if !has_standings {
-        let standings = super::legacy_standings(cx)
+        .character_read(character)
+        .map_err(|error| format!("Could not save the invention skills: {error}"))?;
+    if read.and_then(|read| read.standings_at).is_none() {
+        let mut standings = cx
+            .store
+            .character_standings(character)
             .map_err(|error| format!("Could not save the invention skills: {error}"))?;
-        cx.store
-            .save_character_typed(character, name, None, Some(&standings))
+        let typed = super::typed_standings(cx)
             .map_err(|error| format!("Could not save the invention skills: {error}"))?;
+        let before = standings.len();
+        for entry in typed {
+            if !standings
+                .iter()
+                .any(|held| held.from == entry.from && held.from_id == entry.from_id)
+            {
+                standings.push(entry);
+            }
+        }
+        if standings.len() != before {
+            cx.store
+                .save_character_typed(character, name, None, Some(&standings))
+                .map_err(|error| format!("Could not save the invention skills: {error}"))?;
+        }
     }
     let now = (cx.clock)();
     cx.store
@@ -473,7 +487,7 @@ fn apply_saves(
                 }
             }
         } else {
-            match super::initial_character_profile(cx, None) {
+            match super::initial_character_profile(cx) {
                 Ok((skills, standings)) => (skills, Some(standings)),
                 Err(error) => {
                     cx.notices.push(Notice::error(format!(
