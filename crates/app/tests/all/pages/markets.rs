@@ -1040,6 +1040,80 @@ fn freight_menu_picture_lists_every_choice() {
     crate::ui::picture(&mut harness, "markets-freight-menu");
 }
 
+/// Joins Jita to Amarr with a high-sec gate chain of `jumps` jumps through made-up systems.
+fn lay_high_sec_gates(env: &Env, jumps: u32) {
+    let db = Connection::open(env.data.join("sde.sqlite")).expect("the game data opens");
+    let between = (1..jumps).map(|step| 30_900_000 + step);
+    let chain: Vec<u32> = std::iter::once(JITA_SYSTEM)
+        .chain(between.clone())
+        .chain([AMARR_SYSTEM])
+        .collect();
+    for system in between {
+        db.execute(
+            "INSERT INTO systems (system_id, name, name_lower, region_id, security_millionths)
+             VALUES (?1, ?2, ?2, ?3, 1000000)",
+            params![system, format!("step {system}"), FORGE],
+        )
+        .expect("a system on the way");
+    }
+    for (at, next) in chain.iter().zip(chain.iter().skip(1)) {
+        for (from, to) in [(at, next), (next, at)] {
+            db.execute(
+                "INSERT INTO stargates (from_system, to_system) VALUES (?1, ?2)",
+                params![from, to],
+            )
+            .expect("a gate");
+        }
+    }
+}
+
+#[test]
+fn a_preset_in_the_freight_menu_adds_its_service_and_picks_it() {
+    let (env, mut harness) = freight_harness();
+    lay_high_sec_gates(&env, 42);
+    crate::ui::click(&mut harness, "Freight Alliance courier");
+    harness.run_steps(2);
+    assert!(shown(&harness, "Presets"));
+    crate::ui::click(&mut harness, "PushX 1.5M/warp");
+    harness.run_steps(3);
+    assert!(
+        shown(&harness, "Freight PushX"),
+        "the chip names the preset"
+    );
+    let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+        .expect("the store opens")
+        .store;
+    let route = store.routes().expect("the routes")[0].id;
+    let added = store
+        .services(route)
+        .expect("the services")
+        .into_iter()
+        .find(|service| service.name == "PushX")
+        .expect("the preset is saved");
+    assert_eq!(added.route_kind, RouteKind::HighSecOnly);
+    assert_eq!(
+        added.card.per_jump,
+        Some(Money::parse_isk("1,500,000.00").expect("a rate"))
+    );
+    let hub = store.hubs().expect("the hubs").pop().expect("the hub");
+    assert_eq!(hub.service, Some(added.id));
+    drop(store);
+    crate::ui::click(&mut harness, "Markets");
+    harness.run_steps(3);
+    crate::ui::picture(&mut harness, "markets-freight-preset");
+
+    // The same preset again: the route has that name already, so nothing is added.
+    crate::ui::click(&mut harness, "Freight PushX");
+    harness.run_steps(2);
+    crate::ui::click(&mut harness, "PushX 1.5M/warp");
+    harness.run_steps(3);
+    let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+        .expect("the store opens")
+        .store;
+    assert_eq!(store.services(route).expect("the services").len(), 2);
+    assert!(shown(&harness, "the name \"PushX\" is already used"));
+}
+
 #[test]
 fn hub_settings_picture_shows_the_service_and_its_cost() {
     let (_env, mut harness) = freight_harness();

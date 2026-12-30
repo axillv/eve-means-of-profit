@@ -9,6 +9,7 @@ use mop_core::money::Money;
 use mop_store::hubs::Hauling;
 
 use crate::Shared;
+use crate::freight_presets::{PRESETS, Preset};
 use crate::kit::controls::{self, ChipState, chip};
 use crate::kit::fmt::{self, Separators};
 use crate::kit::numbers;
@@ -53,6 +54,8 @@ pub struct Menu {
     quotes: QuotesCache,
     fields: OwnFields,
     save: SavePrompt,
+    /// Why the last preset click added no service.
+    preset_error: Option<String>,
 }
 
 impl Default for Menu {
@@ -64,6 +67,7 @@ impl Default for Menu {
             quotes: QuotesCache::default(),
             fields: OwnFields::default(),
             save: SavePrompt::default(),
+            preset_error: None,
         }
     }
 }
@@ -182,6 +186,7 @@ enum RowChoice {
 #[derive(Debug, Default)]
 struct BodyResult {
     row: Option<RowChoice>,
+    preset: Option<&'static Preset>,
     fields_changed: bool,
     save_service: bool,
     edit_services: bool,
@@ -197,6 +202,7 @@ impl Menu {
     fn begin(&mut self, view: &View<'_>) {
         self.fields.reset(view.choice.own_rates.clone());
         self.save.close();
+        self.preset_error = None;
     }
 
     /// Refreshes the route's services and the menu's amounts only when something they depend on
@@ -358,11 +364,26 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, menu: &mut Menu, view: &View<'_>) -> O
             popup_body(ui, &style, menu, view, sep, &mut result);
         });
     menu.popup = shown.response.rect;
-    let mut change = None;
     if result.edit_services {
         hub_settings::open_freight_services(ui.ctx());
         close = true;
     }
+    let change = changed_choice(cx, menu, view, &result);
+    if close {
+        menu.open = false;
+        menu.save.close();
+    }
+    change
+}
+
+/// The choice the menu asks for this frame, after saving or adding the service it names.
+fn changed_choice(
+    cx: &mut Shared,
+    menu: &mut Menu,
+    view: &View<'_>,
+    result: &BodyResult,
+) -> Option<Choice> {
+    let mut change = None;
     if result.save_service {
         let saved = freight::save_service(
             &mut cx.store,
@@ -387,7 +408,28 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, menu: &mut Menu, view: &View<'_>) -> O
             }
             Err(error) => menu.save.error = Some(error),
         }
+    } else if let Some(preset) = result.preset {
+        let added = freight::add_preset(
+            &mut cx.store,
+            cx.sde.as_ref(),
+            &cx.session,
+            view.from_station,
+            view.to_station,
+            preset,
+        );
+        match added {
+            Ok(id) => {
+                menu.preset_error = None;
+                change = Some(choice_for(
+                    RowChoice::Service(id),
+                    view,
+                    menu.fields.card.clone(),
+                ));
+            }
+            Err(error) => menu.preset_error = Some(error),
+        }
     } else if let Some(row) = result.row {
+        menu.preset_error = None;
         let candidate = choice_for(row, view, menu.fields.card.clone());
         if candidate != *view.choice {
             change = Some(candidate);
@@ -401,10 +443,6 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, menu: &mut Menu, view: &View<'_>) -> O
         if candidate != *view.choice {
             change = Some(candidate);
         }
-    }
-    if close {
-        menu.open = false;
-        menu.save.close();
     }
     change
 }
@@ -523,7 +561,7 @@ fn popup_body(
         }
         ui.add_space(space::XS);
         separator(ui, style);
-        ui.add_space(space::XS);
+        preset_rows(ui, style, menu.preset_error.as_deref(), result);
         links_row(ui, style, menu, result);
         if menu.save.open {
             save_prompt(ui, style, menu, result);
@@ -531,7 +569,54 @@ fn popup_body(
     });
 }
 
+/// The presets under their heading, each adding its service to this route when clicked.
+fn preset_rows(ui: &mut Ui, style: &Style, error: Option<&str>, result: &mut BodyResult) {
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height::COMPACT), Sense::hover());
+    let mut row = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(space::S, 0.0)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    row.label(
+        RichText::new("Presets")
+            .font(text::SMALL.font())
+            .color(style.mute),
+    );
+    for preset in &PRESETS {
+        let (response, clicked) = menu_row_response(ui, style, preset.name, preset.price, false);
+        response.on_hover_text(preset.tip);
+        if clicked {
+            result.preset = Some(preset);
+        }
+    }
+    if let Some(error) = error {
+        ui.add(
+            Label::new(
+                RichText::new(error)
+                    .font(text::SMALL.font())
+                    .color(style.neg),
+            )
+            .wrap(),
+        );
+    }
+    ui.add_space(space::XS);
+    separator(ui, style);
+    ui.add_space(space::XS);
+}
+
 fn menu_row(ui: &mut Ui, style: &Style, name: &str, amount: &str, chosen: bool) -> bool {
+    menu_row_response(ui, style, name, amount, chosen).1
+}
+
+/// Draws one row of the menu. Returns its response, for a tooltip, and whether it was clicked.
+fn menu_row_response(
+    ui: &mut Ui,
+    style: &Style,
+    name: &str,
+    amount: &str,
+    chosen: bool,
+) -> (Response, bool) {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), height::CONTROL), Sense::click());
     if chosen {
@@ -573,7 +658,8 @@ fn menu_row(ui: &mut Ui, style: &Style, name: &str, amount: &str, chosen: bool) 
     };
     response
         .widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label.clone()));
-    response.clicked()
+    let clicked = response.clicked();
+    (response, clicked)
 }
 
 fn part(ui: &Ui, row: Id, salt: &str, pos: egui::Pos2, size: egui::Vec2, label: &str) {
