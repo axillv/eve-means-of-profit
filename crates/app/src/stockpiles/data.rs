@@ -36,7 +36,7 @@ use crate::Shared;
 use crate::build::prices::Held as PricesHeld;
 use crate::build::state::{plan_input, push_error, refresh_claims};
 use crate::claims;
-use crate::markets::freight::{Freight, service_freight_for};
+use crate::markets::freight::{Freight, route_freight};
 use crate::session::Session;
 
 /// One group of stockpiles in the list.
@@ -1260,24 +1260,22 @@ fn freight_cost(
     match &ctx.extras.freight_service {
         Err(reason) => FreightCost::Unknown(reason.clone()),
         Ok(None) => FreightCost::NotCounted,
-        Ok(Some((route, service))) => {
-            match service_freight_for(ctx.sde, route.from_system, route.to_system, service) {
-                Freight::Card { card, jumps, .. } => {
-                    let cargo = buy.cargo();
-                    if incomplete && cargo.is_empty() {
-                        return FreightCost::Unknown("No item with a price".to_owned());
-                    }
-                    match quote(&card, jumps, &cargo, Packing::TopUp) {
-                        Ok(quote) if incomplete => FreightCost::Partial(quote.total),
-                        Ok(quote) => FreightCost::Known(quote.total),
-                        Err(error) => FreightCost::Unknown(format!("Freight: {error}")),
-                    }
+        Ok(Some((route, service))) => match route_freight(ctx.sde, route, service) {
+            Freight::Card { card, jumps, .. } => {
+                let cargo = buy.cargo();
+                if incomplete && cargo.is_empty() {
+                    return FreightCost::Unknown("No item with a price".to_owned());
                 }
-                Freight::Unknown(reason) => FreightCost::Unknown(reason),
-                Freight::NotCounted => FreightCost::NotCounted,
-                Freight::Myself => FreightCost::Known(Money::ZERO),
+                match quote(&card, jumps, &cargo, Packing::TopUp) {
+                    Ok(quote) if incomplete => FreightCost::Partial(quote.total),
+                    Ok(quote) => FreightCost::Known(quote.total),
+                    Err(error) => FreightCost::Unknown(format!("Freight: {error}")),
+                }
             }
-        }
+            Freight::Unknown(reason) => FreightCost::Unknown(reason),
+            Freight::NotCounted => FreightCost::NotCounted,
+            Freight::Myself => FreightCost::Known(Money::ZERO),
+        },
     }
 }
 

@@ -4,6 +4,7 @@ use mop_core::freight::RateCard;
 use mop_core::money::Rate;
 use mop_core::volume::Volume;
 use mop_sde::RouteKind;
+use mop_store::RouteEnd;
 use mop_store::hubs::Hauling;
 
 /// The rect of the button whose accessible name is `name`, or starts with `name` and a space.
@@ -89,7 +90,7 @@ fn route(folders: &Folders, from: u32, to: u32) -> i64 {
         .routes()
         .unwrap()
         .into_iter()
-        .find(|route| route.from_system == from && route.to_system == to)
+        .find(|route| route.from == RouteEnd::System(from) && route.to == RouteEnd::System(to))
     {
         return route.id;
     }
@@ -387,7 +388,7 @@ fn changing_a_route_keeps_the_service_id_and_removes_an_empty_route() {
     let routes = store.routes().unwrap();
     assert_eq!(routes.len(), 1, "the old empty route is deleted");
     let moved_route = routes[0].id;
-    assert_eq!(routes[0].to_system, 30_000_205);
+    assert_eq!(routes[0].to, RouteEnd::System(30_000_205));
     let services = store.services(moved_route).unwrap();
     assert_eq!(services.len(), 1);
     assert_eq!(services[0].id, id, "the service keeps its id");
@@ -436,7 +437,7 @@ fn another_destination_for_a_hubs_service_is_saved_as_a_new_one() {
         .routes()
         .unwrap()
         .into_iter()
-        .find(|route| route.to_system == 30_000_205)
+        .find(|route| route.to == RouteEnd::System(30_000_205))
         .expect("the new route");
     let added = store.services(obe.id).unwrap();
     assert_eq!(added.len(), 1);

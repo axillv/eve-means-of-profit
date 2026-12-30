@@ -3,14 +3,16 @@
 
 use mop_core::freight::RateCard;
 use mop_esi::places::FIRST_STRUCTURE_ID;
-use mop_sde::{RouteKind, Sde};
-use mop_store::ServiceRow;
-use mop_store::Store;
+use mop_sde::{RouteKind, Sde, SdeError};
 use mop_store::hubs::Hauling;
+use mop_store::{RouteEnd, RoutePlace, RouteRow, ServiceRow, Store, StoreError, matching_routes};
 
 use crate::session::Session;
 
 use super::data::{PageData, PageHub};
+
+/// Why a service that charges per jump cannot be quoted on a route with a region end.
+pub const SET_JUMPS: &str = "Set Jumps for this service.";
 
 /// How a hub or unsaved pair counts freight.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -217,8 +219,8 @@ pub fn own_rates_at(
     }
 }
 
-/// A service on the route between the two stations, or `None` when its id is missing or on
-/// another route.
+/// A service on a route that carries between the two stations, or `None` when its id is missing or
+/// on another route.
 fn resolve_service(
     store: &mut Store,
     sde: Option<&Sde>,
@@ -249,7 +251,8 @@ fn resolve_service(
     }
 }
 
-/// Reads the service and its route, then looks up its jumps only when it charges per jump.
+/// Finds the service on the routes that match, then looks up the jumps between the two stations'
+/// systems only when it charges per jump.
 fn service_freight(
     store: &mut Store,
     sde: Option<&Sde>,
@@ -259,33 +262,24 @@ fn service_freight(
     service_id: i64,
 ) -> Result<Option<Freight>, String> {
     let (from_system, to_system) = station_systems(sde, session, from_station, to_station)?;
-    let routes = store
-        .routes()
-        .map_err(|error| format!("Could not read the freight routes: {error}"))?;
-    let Some(route) = routes
-        .into_iter()
-        .find(|route| route.from_system == from_system && route.to_system == to_system)
-    else {
-        return Ok(None);
-    };
-    let services = store
-        .services(route.id)
-        .map_err(|error| format!("Could not read the freight services: {error}"))?;
-    let Some(service) = services
-        .into_iter()
-        .find(|service| service.id == service_id)
-    else {
-        return Ok(None);
-    };
-    Ok(Some(service_freight_for(
-        sde,
-        route.from_system,
-        route.to_system,
-        &service,
-    )))
+    for route in routes_between(store, sde, from_system, to_system)? {
+        let service = services_of(store, route.id)?
+            .into_iter()
+            .find(|service| service.id == service_id);
+        if let Some(service) = service {
+            return Ok(Some(service_freight_for(
+                sde,
+                from_system,
+                to_system,
+                &service,
+            )));
+        }
+    }
+    Ok(None)
 }
 
-/// A saved service's freight on its route, or why it cannot be worked out.
+/// A saved service's freight for a cargo that goes between these two systems, or why it cannot be
+/// worked out.
 pub fn service_freight_for(
     sde: Option<&Sde>,
     from_system: u32,
@@ -309,6 +303,32 @@ pub fn service_freight_for(
     } else {
         0
     };
+    service_card(service, jumps)
+}
+
+/// A service's freight for a caller that has its route and no stations. A route with a region end
+/// names no pair of systems, so its jumps are only the service's own count.
+pub fn route_freight(sde: Option<&Sde>, route: &RouteRow, service: &ServiceRow) -> Freight {
+    if let (RouteEnd::System(from), RouteEnd::System(to)) = (route.from, route.to) {
+        return service_freight_for(sde, from, to, service);
+    }
+    match region_jumps(service) {
+        Ok(jumps) => service_card(service, jumps),
+        Err(reason) => Freight::Unknown(reason),
+    }
+}
+
+/// The jumps a service on a route with a region end charges for: its own count, or none for a card
+/// without a jump price.
+pub fn region_jumps(service: &ServiceRow) -> Result<u32, String> {
+    match (service.card.per_jump, service.jumps_override) {
+        (None, _) => Ok(0),
+        (Some(_), Some(jumps)) => Ok(jumps),
+        (Some(_), None) => Err(SET_JUMPS.to_owned()),
+    }
+}
+
+fn service_card(service: &ServiceRow, jumps: u32) -> Freight {
     Freight::Card {
         name: service.name.clone(),
         card: service.card.clone(),
@@ -316,35 +336,90 @@ pub fn service_freight_for(
     }
 }
 
-/// The services saved for a route between two systems, with the freight each would charge.
+/// One service that can carry between two places.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteService {
+    pub service: ServiceRow,
+    pub freight: Freight,
+    /// The service's name, followed by its route when another listed service has the same name.
+    pub name: String,
+}
+
+/// The services of every route that carries between two systems, the most specific route's first,
+/// with the freight each would charge.
 pub fn route_services(
     store: &mut Store,
     sde: Option<&Sde>,
     from_system: Option<u32>,
     to_system: Option<u32>,
-) -> Result<Vec<(ServiceRow, Freight)>, String> {
+) -> Result<Vec<RouteService>, String> {
     let (Some(from_system), Some(to_system)) = (from_system, to_system) else {
         return Ok(Vec::new());
     };
-    let routes = store
-        .routes()
-        .map_err(|error| format!("Could not read the freight routes: {error}"))?;
-    let Some(route) = routes
-        .into_iter()
-        .find(|route| route.from_system == from_system && route.to_system == to_system)
-    else {
-        return Ok(Vec::new());
-    };
-    let services = store
-        .services(route.id)
-        .map_err(|error| format!("Could not read the freight services: {error}"))?;
-    Ok(services
-        .into_iter()
-        .map(|service| {
-            let freight = service_freight_for(sde, route.from_system, route.to_system, &service);
-            (service, freight)
+    let mut found = Vec::new();
+    for route in routes_between(store, sde, from_system, to_system)? {
+        for service in services_of(store, route.id)? {
+            found.push((route.clone(), service));
+        }
+    }
+    Ok(found
+        .iter()
+        .map(|(route, service)| {
+            let key = service.name.to_lowercase();
+            let shared = found
+                .iter()
+                .filter(|(_, other)| other.name.to_lowercase() == key)
+                .nth(1)
+                .is_some();
+            let name = if shared {
+                let label = route_label(route, " → ", |end| end_label(sde, end));
+                format!("{} ({label})", service.name)
+            } else {
+                service.name.clone()
+            };
+            RouteService {
+                freight: service_freight_for(sde, from_system, to_system, service),
+                service: service.clone(),
+                name,
+            }
         })
         .collect())
+}
+
+/// A route's two ends as `name` calls them, with `join` between. A route inside one region reads
+/// as that region alone.
+pub fn route_label(
+    route: &RouteRow,
+    join: &str,
+    mut name: impl FnMut(RouteEnd) -> String,
+) -> String {
+    if matches!(route.from, RouteEnd::Region(_)) && route.from == route.to {
+        name(route.from)
+    } else {
+        format!("{}{join}{}", name(route.from), name(route.to))
+    }
+}
+
+/// A route end's name in the game data, or `None` when the data has no such place.
+pub fn end_name(sde: &Sde, end: RouteEnd) -> Result<Option<String>, SdeError> {
+    match end {
+        RouteEnd::System(id) => Ok(sde.system(id)?.map(|system| system.name)),
+        RouteEnd::Region(id) => sde.region_name(id),
+    }
+}
+
+/// What a route end reads as when it has no name: `system <id>` or `region <id>`.
+pub fn unnamed_end(end: RouteEnd) -> String {
+    match end {
+        RouteEnd::System(id) => format!("system {id}"),
+        RouteEnd::Region(id) => format!("region {id}"),
+    }
+}
+
+/// A route end's name, or what it reads as without one.
+pub fn end_label(sde: Option<&Sde>, end: RouteEnd) -> String {
+    sde.and_then(|sde| end_name(sde, end).ok().flatten())
+        .unwrap_or_else(|| unnamed_end(end))
 }
 
 /// Saves a service for the route between two places, adding the route when it does not exist.
@@ -361,27 +436,75 @@ pub fn save_service(
     if name.is_empty() {
         return Err("Give the service a name.".to_owned());
     }
+    let (from_system, to_system) = known_systems(sde, session, from_station, to_station)?;
+    let failed = |error: StoreError| format!("Could not save the service: {error}");
+    let route_id = system_route(store, from_system, to_system).map_err(failed)?;
+    store
+        .add_service(route_id, name, card, RouteKind::Shortest, None)
+        .map_err(failed)
+}
+
+/// The systems a service saved between two places would join.
+fn known_systems(
+    sde: Option<&Sde>,
+    session: &Session,
+    from_station: i64,
+    to_station: i64,
+) -> Result<(u32, u32), String> {
     let (Some(from_system), Some(to_system)) = (
         place_system(from_station, sde, session),
         place_system(to_station, sde, session),
     ) else {
         return Err("From and To must both be in a known system.".to_owned());
     };
+    Ok((from_system, to_system))
+}
+
+/// The route from one system to the other, added when it does not exist.
+fn system_route(store: &mut Store, from_system: u32, to_system: u32) -> Result<i64, StoreError> {
+    let from = RouteEnd::System(from_system);
+    let to = RouteEnd::System(to_system);
+    let route = store
+        .routes()?
+        .into_iter()
+        .find(|route| route.from == from && route.to == to);
+    match route {
+        Some(route) => Ok(route.id),
+        None => store.add_route(from_system, to_system),
+    }
+}
+
+/// The routes that carry from one system to the other, most specific first. Without the game data
+/// no system's region is known, so only system ends match.
+fn routes_between(
+    store: &mut Store,
+    sde: Option<&Sde>,
+    from_system: u32,
+    to_system: u32,
+) -> Result<Vec<RouteRow>, String> {
     let routes = store
         .routes()
-        .map_err(|error| format!("Could not save the service: {error}"))?;
-    let route_id = match routes
-        .into_iter()
-        .find(|route| route.from_system == from_system && route.to_system == to_system)
-    {
-        Some(route) => route.id,
-        None => store
-            .add_route(from_system, to_system)
-            .map_err(|error| format!("Could not save the service: {error}"))?,
+        .map_err(|error| format!("Could not read the freight routes: {error}"))?;
+    let from = route_place(sde, from_system)?;
+    let to = route_place(sde, to_system)?;
+    Ok(matching_routes(&routes, from, to))
+}
+
+fn route_place(sde: Option<&Sde>, system: u32) -> Result<RoutePlace, String> {
+    let region = match sde {
+        None => None,
+        Some(sde) => sde
+            .system(system)
+            .map_err(|error| format!("Could not read system {system}: {error}"))?
+            .map(|solar| solar.region_id),
     };
+    Ok(RoutePlace { system, region })
+}
+
+fn services_of(store: &mut Store, route_id: i64) -> Result<Vec<ServiceRow>, String> {
     store
-        .add_service(route_id, name, card, RouteKind::Shortest, None)
-        .map_err(|error| format!("Could not save the service: {error}"))
+        .services(route_id)
+        .map_err(|error| format!("Could not read the freight services: {error}"))
 }
 
 /// The jumps of a route of `kind` between two systems.
@@ -434,8 +557,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use mop_core::freight::RateCard;
+    use mop_core::freight::{CargoLine, Packing, RateCard, quote};
     use mop_core::money::{Money, Rate};
+    use mop_core::volume::Volume;
     use mop_esi::places::{StructureEntry, StructureNames};
     use mop_store::hubs::{Hauling, Hub};
 
@@ -1032,5 +1156,175 @@ mod tests {
             ),
             Freight::Unknown(_)
         ));
+    }
+
+    const FORGE: u32 = 10_000_002;
+
+    fn forge_route(store: &mut Store) -> i64 {
+        store
+            .add_route_between(RouteEnd::Region(FORGE), RouteEnd::Region(FORGE))
+            .expect("route")
+    }
+
+    fn add(store: &mut Store, route: i64, name: &str, card: &RateCard) -> i64 {
+        store
+            .add_service(route, name, card, RouteKind::HighSecOnly, None)
+            .expect("service")
+    }
+
+    #[test]
+    fn a_flat_service_on_a_region_quotes_between_any_two_of_its_systems() {
+        let (dir, sde) = stations();
+        let mut store = store(&dir);
+        let route = forge_route(&mut store);
+        let card = RateCard {
+            per_contract: Some(isk("5,000,000.00")),
+            ..RateCard::default()
+        };
+        let service = add(&mut store, route, "Region haul", &card);
+        let outcome = resolve(
+            &mut store,
+            Some(&sde),
+            &no_session(),
+            JITA,
+            PERIMETER,
+            &service_choice(service),
+        );
+        let Freight::Card { card, jumps, .. } = outcome.freight else {
+            panic!("expected a card, got {:?}", outcome.freight);
+        };
+        let cargo = [CargoLine {
+            type_id: 34,
+            units: 1,
+            unit_volume: Volume::parse_decimal("100").expect("a volume"),
+            unit_value: isk("1,000.00"),
+        }];
+        let total = quote(&card, jumps, &cargo, Packing::TopUp)
+            .expect("a quote")
+            .total;
+        assert_eq!(total, isk("5,000,000.00"));
+    }
+
+    #[test]
+    fn a_region_service_counts_the_jumps_between_the_actual_systems() {
+        let (dir, sde) = stations();
+        let mut store = store(&dir);
+        let route = forge_route(&mut store);
+        let card = RateCard {
+            per_jump: Some(isk("100,000.00")),
+            ..RateCard::default()
+        };
+        let service = add(&mut store, route, "Region haul", &card);
+        // Jita to Kiainti is 12 jumps high sec only.
+        let outcome = resolve(
+            &mut store,
+            Some(&sde),
+            &no_session(),
+            JITA,
+            KIAINTI,
+            &service_choice(service),
+        );
+        assert_eq!(outcome.freight.jumps(), 12);
+    }
+
+    #[test]
+    fn services_of_every_matching_route_are_listed_the_narrowest_first() {
+        let (dir, sde) = stations();
+        let mut store = store(&dir);
+        let region = forge_route(&mut store);
+        let pair = store.add_route(JITA_SYSTEM, KIAINTI_SYSTEM).expect("route");
+        let card = RateCard {
+            per_m3: Some(isk("100.00")),
+            ..RateCard::default()
+        };
+        let wide_shared = add(&mut store, region, "Courier", &card);
+        let wide_own = add(&mut store, region, "Alliance", &card);
+        let narrow_shared = add(&mut store, pair, "courier", &card);
+        let listed: Vec<(i64, String)> = route_services(
+            &mut store,
+            Some(&sde),
+            Some(JITA_SYSTEM),
+            Some(KIAINTI_SYSTEM),
+        )
+        .expect("services")
+        .into_iter()
+        .map(|found| (found.service.id, found.name))
+        .collect();
+        assert_eq!(
+            listed,
+            [
+                (narrow_shared, "courier (Jita → Kiainti)".to_owned()),
+                (wide_own, "Alliance".to_owned()),
+                (wide_shared, "Courier (The Forge)".to_owned()),
+            ]
+        );
+        // Without the game data no region is known, so only the system route matches.
+        let unplaced = route_services(&mut store, None, Some(JITA_SYSTEM), Some(KIAINTI_SYSTEM))
+            .expect("services");
+        assert_eq!(unplaced.len(), 1);
+        assert_eq!(unplaced[0].name, "courier");
+    }
+
+    #[test]
+    fn route_labels_name_systems_and_regions() {
+        let (_dir, sde) = stations();
+        let label = |from, to, join| {
+            let route = RouteRow { id: 1, from, to };
+            route_label(&route, join, |end| end_label(Some(&sde), end))
+        };
+        let jita = RouteEnd::System(JITA_SYSTEM);
+        let kiainti = RouteEnd::System(KIAINTI_SYSTEM);
+        let forge = RouteEnd::Region(FORGE);
+        assert_eq!(label(jita, kiainti, " → "), "Jita → Kiainti");
+        assert_eq!(label(jita, kiainti, " to "), "Jita to Kiainti");
+        assert_eq!(label(forge, forge, " to "), "The Forge");
+        assert_eq!(label(jita, forge, " → "), "Jita → The Forge");
+        assert_eq!(
+            label(RouteEnd::System(1), RouteEnd::Region(2), " → "),
+            "system 1 → region 2"
+        );
+    }
+
+    #[test]
+    fn a_route_alone_quotes_a_region_service_only_with_its_own_jumps() {
+        let (dir, sde) = stations();
+        let mut store = store(&dir);
+        let route = forge_route(&mut store);
+        let flat = RateCard {
+            per_contract: Some(isk("5,000,000.00")),
+            ..RateCard::default()
+        };
+        let per_jump = RateCard {
+            per_jump: Some(isk("100,000.00")),
+            ..RateCard::default()
+        };
+        add(&mut store, route, "Flat", &flat);
+        add(&mut store, route, "No count", &per_jump);
+        store
+            .add_service(route, "Set", &per_jump, RouteKind::HighSecOnly, Some(7))
+            .expect("service");
+        let row = store.routes().expect("routes")[0].clone();
+        let quoted: Vec<Freight> = store
+            .services(route)
+            .expect("services")
+            .iter()
+            .map(|service| route_freight(Some(&sde), &row, service))
+            .collect();
+        assert_eq!(
+            quoted,
+            [
+                Freight::Card {
+                    name: "Flat".to_owned(),
+                    card: flat,
+                    jumps: 0,
+                },
+                Freight::Unknown("Set Jumps for this service.".to_owned()),
+                Freight::Card {
+                    name: "Set".to_owned(),
+                    card: per_jump,
+                    jumps: 7,
+                },
+            ]
+        );
     }
 }

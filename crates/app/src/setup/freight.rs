@@ -10,7 +10,7 @@ use mop_core::money::{Money, Rate};
 use mop_core::volume::Volume;
 use mop_sde::{RouteKind, Sde, StarMap};
 use mop_store::hubs::Hauling;
-use mop_store::{Density, RouteRow, ServiceRow, StoreError};
+use mop_store::{Density, RouteEnd, RouteRow, ServiceRow, StoreError};
 
 use super::fields;
 pub(crate) use super::fields::{isk as parse_isk, m3 as parse_m3, percent as parse_percent};
@@ -22,6 +22,7 @@ use crate::kit::controls::{choices, text_input};
 use crate::kit::fmt::{self, Separators};
 use crate::kit::numbers;
 use crate::kit::{ButtonKind, add_button, add_enabled_button};
+use crate::markets::freight::{end_label, route_label};
 use crate::status::Notice;
 use crate::table::Table;
 use crate::table::model::{Cell, Column, ColumnKind, Row, SortKey};
@@ -80,7 +81,13 @@ struct ServiceEntry {
 
 impl ServiceEntry {
     fn route_label(&self) -> String {
-        format!("{} → {}", self.from_name, self.to_name)
+        route_label(&self.route, " → ", |end| {
+            if end == self.route.from {
+                self.from_name.clone()
+            } else {
+                self.to_name.clone()
+            }
+        })
     }
 }
 
@@ -164,9 +171,9 @@ impl ServiceForm {
         Self {
             editing: Some(service.id),
             name: service.name.clone(),
-            from: Some(entry.route.from_system),
+            from: system_of(entry.route.from),
             from_name: entry.from_name.clone(),
-            to: Some(entry.route.to_system),
+            to: system_of(entry.route.to),
             to_name: entry.to_name.clone(),
             from_search: Search::default(),
             to_search: Search::default(),
@@ -237,10 +244,14 @@ fn read_data(cx: &mut Shared) -> Result<Data, String> {
     let routes = cx.store.routes().map_err(|error| store_text(&error))?;
     let hubs = cx.store.hubs().map_err(|error| store_text(&error))?;
     let mut names: BTreeMap<u32, String> = BTreeMap::new();
+    let mut name = |end| match end {
+        RouteEnd::System(id) => cached_system_name(sde, id, &mut names),
+        RouteEnd::Region(_) => end_label(Some(sde), end),
+    };
     let mut services = Vec::new();
     for route in &routes {
-        let from_name = cached_system_name(sde, route.from_system, &mut names);
-        let to_name = cached_system_name(sde, route.to_system, &mut names);
+        let from_name = name(route.from);
+        let to_name = name(route.to);
         let on_route = cx
             .store
             .services(route.id)
@@ -279,6 +290,14 @@ fn read_data(cx: &mut Shared) -> Result<Data, String> {
         map,
         used_by,
     })
+}
+
+/// The system at a route's end. The form picks systems only, so a region end has none.
+fn system_of(end: RouteEnd) -> Option<u32> {
+    match end {
+        RouteEnd::System(id) => Some(id),
+        RouteEnd::Region(_) => None,
+    }
 }
 
 fn cached_system_name(sde: &Sde, id: u32, names: &mut BTreeMap<u32, String>) -> String {
@@ -641,8 +660,7 @@ fn kept_route<'a>(data: &'a Data, form: &ServiceForm) -> Option<&'a ServiceEntry
     let id = form.editing?;
     let entry = data.services.iter().find(|entry| entry.service.id == id)?;
     let hauled = data.used_by.get(&id).is_some_and(|hubs| !hubs.is_empty());
-    let moved =
-        form.from != Some(entry.route.from_system) || form.to != Some(entry.route.to_system);
+    let moved = form.from != system_of(entry.route.from) || form.to != system_of(entry.route.to);
     (hauled && moved).then_some(entry)
 }
 
@@ -848,7 +866,7 @@ fn find_or_add_route(
     if let Some(id) = panel.data.as_ref().and_then(|data| {
         data.routes
             .iter()
-            .find(|route| route.from_system == from && route.to_system == to)
+            .find(|route| route.from == RouteEnd::System(from) && route.to == RouteEnd::System(to))
             .map(|route| route.id)
     }) {
         return Ok((id, false));

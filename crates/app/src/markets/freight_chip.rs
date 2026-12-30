@@ -219,10 +219,10 @@ impl Menu {
             ) {
                 Ok(list) => list
                     .into_iter()
-                    .map(|(service, freight)| MenuService {
-                        id: service.id,
-                        name: service.name,
-                        freight,
+                    .map(|found| MenuService {
+                        id: found.service.id,
+                        name: found.name,
+                        freight: found.freight,
                     })
                     .collect::<Vec<_>>(),
                 Err(error) => {
