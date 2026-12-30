@@ -358,9 +358,46 @@ fn entry_button(
     }
 }
 
+/// The height the top groups take with the space between them, including the space after the
+/// last entry.
+fn top_height(style: &Style) -> f32 {
+    let mut height = 0.0;
+    for group in groups() {
+        for _ in *group {
+            height += style.sizes.rail_row + ENTRY_SPACE;
+        }
+    }
+    for _ in 1..groups().len() {
+        height += 2.0 * GROUP_SPACE + 1.0 + ENTRY_SPACE;
+    }
+    height
+}
+
+/// The height the bottom pages take with the space between them.
+fn bottom_height(style: &Style) -> f32 {
+    let mut height = 0.0;
+    for index in 0..bottom().len() {
+        if index > 0 {
+            height += ENTRY_SPACE;
+        }
+        height += style.sizes.rail_row;
+    }
+    height
+}
+
 /// Draws one entry per rail page in [`groups`] order with a line between groups, then the pages
-/// in [`bottom`] anchored to the panel's bottom. Returns the page clicked, if any.
+/// in [`bottom`]. When everything fits the layout is the rail's own; otherwise the entries sit in
+/// a vertical scroll area that keeps the rail within its room. Returns the page clicked, if any.
 fn entries(ui: &mut Ui, style: &Style, page: Page, metrics: Metrics) -> Option<Page> {
+    if top_height(style) + bottom_height(style) <= ui.available_height() {
+        fitted_entries(ui, style, page, metrics)
+    } else {
+        scroll_entries(ui, style, page, metrics)
+    }
+}
+
+/// Draws the entries with the bottom pages anchored to the panel's bottom.
+fn fitted_entries(ui: &mut Ui, style: &Style, page: Page, metrics: Metrics) -> Option<Page> {
     let mut clicked = None;
     for (index, group) in groups().iter().enumerate() {
         if index > 0 {
@@ -403,6 +440,66 @@ fn entries(ui: &mut Ui, style: &Style, page: Page, metrics: Metrics) -> Option<P
             }
         }
     });
+    clicked
+}
+
+/// Draws the entries in a vertical scroll area, with every page reachable by wheel or scroll bar.
+fn scroll_entries(ui: &mut Ui, style: &Style, page: Page, metrics: Metrics) -> Option<Page> {
+    let mut clicked = None;
+    let bottom_block = bottom_height(style);
+    // A thin bar shows when the entries are taller than the room and takes no width.
+    let mut scroll = ui.spacing().scroll;
+    scroll.floating_allocated_width = 0.0;
+    scroll.dormant_handle_opacity = 1.0;
+    scroll.active_handle_opacity = 1.0;
+    scroll.dormant_background_opacity = 0.0;
+    ui.spacing_mut().scroll = scroll;
+    egui::ScrollArea::vertical()
+        .id_salt("rail scroll")
+        .auto_shrink([true, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = ENTRY_SPACE;
+            ui.set_min_width(metrics.content_width);
+            ui.set_max_width(metrics.content_width);
+            for (index, group) in groups().iter().enumerate() {
+                if index > 0 {
+                    divider(ui, style);
+                }
+                for &entry in *group {
+                    let response = entry_button(
+                        ui,
+                        style,
+                        metrics,
+                        entry.icon(),
+                        entry.label(),
+                        entry.title(),
+                        page == entry,
+                    );
+                    if response.clicked() {
+                        clicked = Some(entry);
+                    }
+                }
+            }
+            let bottom_top = ui.max_rect().bottom() - bottom_block;
+            let room = bottom_top - ui.cursor().top();
+            if room > 0.0 {
+                ui.add_space(room);
+            }
+            for &entry in bottom() {
+                let response = entry_button(
+                    ui,
+                    style,
+                    metrics,
+                    entry.icon(),
+                    entry.label(),
+                    entry.title(),
+                    page == entry,
+                );
+                if response.clicked() {
+                    clicked = Some(entry);
+                }
+            }
+        });
     clicked
 }
 

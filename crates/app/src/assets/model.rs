@@ -689,9 +689,132 @@ pub(super) fn search_places(entries: &[PlaceRow], query: &str) -> Vec<usize> {
         .collect()
 }
 
-/// The rows that show: a folded row hides its children. All, regions and systems are open without
-/// an entry in `folds`; everything deeper is folded.
-pub(super) fn visible(entries: &[PlaceRow], folds: &BTreeMap<Spot, bool>) -> Vec<usize> {
+/// The saved fold state of the Places tree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Folds {
+    /// The rows the player opened or closed, `true` when folded.
+    entries: BTreeMap<Spot, bool>,
+    /// Whether a row with no saved state, other than All places, starts open.
+    open_unseen: bool,
+}
+
+impl Folds {
+    /// Whether `spot` is folded: its saved state, or the default for a row with none. All places
+    /// starts open; every other row starts folded unless Expand all left unseen rows open.
+    pub(super) fn folded(&self, spot: &Spot) -> bool {
+        self.entries
+            .get(spot)
+            .copied()
+            .unwrap_or(!matches!(spot, Spot::All) && !self.open_unseen)
+    }
+
+    /// Saves the fold state of one row.
+    pub(super) fn set(&mut self, spot: Spot, folded: bool) {
+        self.entries.insert(spot, folded);
+    }
+
+    /// Flips the fold state of one row.
+    pub(super) fn toggle(&mut self, spot: &Spot) {
+        let folded = !self.folded(spot);
+        self.set(spot.clone(), folded);
+    }
+
+    /// Opens every row, including rows that appear later.
+    pub(super) fn expand_all(&mut self) {
+        self.entries.clear();
+        self.open_unseen = true;
+    }
+
+    /// Folds every row except All places; rows that appear later follow the default.
+    pub(super) fn collapse_all(&mut self) {
+        self.entries.clear();
+        self.open_unseen = false;
+    }
+
+    /// The setting's text: the unseen default and every saved fold, as JSON.
+    pub(super) fn to_text(&self) -> String {
+        let folds: Vec<serde_json::Value> = self
+            .entries
+            .iter()
+            .map(|(spot, &folded)| {
+                serde_json::json!({
+                    "spot": spot_to_json(spot),
+                    "folded": folded,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "open_unseen": self.open_unseen,
+            "folds": folds,
+        })
+        .to_string()
+    }
+
+    /// Reads [`Folds::to_text`]; malformed text gives the default folds.
+    pub(super) fn from_text(text: &str) -> Self {
+        let Some(root) = serde_json::from_str::<serde_json::Value>(text).ok() else {
+            return Self::default();
+        };
+        let Some(open_unseen) = root.get("open_unseen").and_then(serde_json::Value::as_bool) else {
+            return Self::default();
+        };
+        let Some(list) = root.get("folds").and_then(serde_json::Value::as_array) else {
+            return Self::default();
+        };
+        let mut entries = BTreeMap::new();
+        for item in list {
+            let Some(spot) = item.get("spot").and_then(spot_from_json) else {
+                return Self::default();
+            };
+            let Some(folded) = item.get("folded").and_then(serde_json::Value::as_bool) else {
+                return Self::default();
+            };
+            entries.insert(spot, folded);
+        }
+        Self {
+            entries,
+            open_unseen,
+        }
+    }
+}
+
+fn spot_to_json(spot: &Spot) -> serde_json::Value {
+    match spot {
+        Spot::All => serde_json::json!(["all"]),
+        Spot::Region(id) => serde_json::json!(["region", id]),
+        Spot::System(id) => serde_json::json!(["system", id]),
+        Spot::Place(id) => serde_json::json!(["place", id]),
+        Spot::Loose(place, label) => serde_json::json!(["loose", place, label]),
+        Spot::Container(id) => serde_json::json!(["container", id]),
+    }
+}
+
+fn spot_from_json(value: &serde_json::Value) -> Option<Spot> {
+    let parts = value.as_array()?;
+    let kind = parts.first()?.as_str()?;
+    let id_u32 = |part: &serde_json::Value| {
+        if part.is_null() {
+            Some(None)
+        } else {
+            Some(Some(u32::try_from(part.as_u64()?).ok()?))
+        }
+    };
+    match kind {
+        "all" if parts.len() == 1 => Some(Spot::All),
+        "region" if parts.len() == 2 => Some(Spot::Region(id_u32(parts.get(1)?)?)),
+        "system" if parts.len() == 2 => Some(Spot::System(id_u32(parts.get(1)?)?)),
+        "place" if parts.len() == 2 => Some(Spot::Place(parts.get(1)?.as_i64()?)),
+        "loose" if parts.len() == 3 => Some(Spot::Loose(
+            parts.get(1)?.as_i64()?,
+            parts.get(2)?.as_str()?.to_owned(),
+        )),
+        "container" if parts.len() == 2 => Some(Spot::Container(parts.get(1)?.as_i64()?)),
+        _ => None,
+    }
+}
+
+/// The rows that show: a folded row hides its children.
+pub(super) fn visible(entries: &[PlaceRow], folds: &Folds) -> Vec<usize> {
     let mut shown = Vec::new();
     let mut hiding: Option<u32> = None;
     for (index, entry) in entries.iter().enumerate() {
@@ -700,19 +823,11 @@ pub(super) fn visible(entries: &[PlaceRow], folds: &BTreeMap<Spot, bool>) -> Vec
         }
         hiding = None;
         shown.push(index);
-        let folded = folds
-            .get(&entry.spot)
-            .copied()
-            .unwrap_or_else(|| folded_by_default(&entry.spot));
-        if folded {
+        if folds.folded(&entry.spot) {
             hiding = Some(entry.depth);
         }
     }
     shown
-}
-
-fn folded_by_default(spot: &Spot) -> bool {
-    !matches!(spot, Spot::All | Spot::Region(_) | Spot::System(_))
 }
 
 /// How the table groups its stacks.
@@ -2184,69 +2299,86 @@ mod tests {
     }
 
     #[test]
-    fn fold_defaults_open_the_top_three_levels_and_fold_the_rest() {
+    fn default_rows_show_all_places_and_the_regions_only() {
         let built = places_of(&facts());
-        let folds = BTreeMap::new();
+        let folds = Folds::default();
         let shown = visible(&built.entries, &folds);
         assert_eq!(
             labels(&built, &shown),
-            vec![
-                "All places",
-                "The Forge",
-                "Jita",
-                "Jita 4-4",
-                "Home Fort",
-                "Unknown region",
-                "Unknown system",
-                "Refused",
-            ]
+            vec!["All places", "The Forge", "Unknown region"]
+        );
+    }
+
+    #[test]
+    fn expand_all_opens_every_row_and_collapse_all_leaves_the_regions_showing() {
+        let built = places_of(&facts());
+        let mut folds = Folds::default();
+
+        folds.expand_all();
+        let shown = visible(&built.entries, &folds);
+        assert_eq!(shown, (0..built.entries.len()).collect::<Vec<_>>());
+        assert!(
+            !folds.folded(&Spot::Region(Some(99_999_999))),
+            "a later place is open"
         );
 
-        let opened = BTreeMap::from([(Spot::Place(JITA), false)]);
-        let shown = visible(&built.entries, &opened);
+        folds.collapse_all();
+        let shown = visible(&built.entries, &folds);
         assert_eq!(
             labels(&built, &shown),
-            vec![
-                "All places",
-                "The Forge",
-                "Jita",
-                "Jita 4-4",
-                "Hangar",
-                "Rifter",
-                "Main Box",
-                "Home Fort",
-                "Unknown region",
-                "Unknown system",
-                "Refused",
-            ]
+            vec!["All places", "The Forge", "Unknown region"]
+        );
+        assert!(
+            folds.folded(&Spot::Region(Some(99_999_999))),
+            "a later place is folded"
+        );
+        assert!(!folds.folded(&Spot::All), "All places stays open");
+
+        folds.set(Spot::Region(Some(FORGE_ID)), false);
+        let shown = visible(&built.entries, &folds);
+        assert_eq!(
+            labels(&built, &shown),
+            vec!["All places", "The Forge", "Jita", "Unknown region"]
         );
 
-        let folded = BTreeMap::from([(Spot::System(Some(JITA_SYSTEM_ID)), true)]);
-        let shown = visible(&built.entries, &folded);
+        folds.set(Spot::System(Some(JITA_SYSTEM_ID)), true);
+        let shown = visible(&built.entries, &folds);
         assert_eq!(
             labels(&built, &shown),
-            vec![
-                "All places",
-                "The Forge",
-                "Jita",
-                "Unknown region",
-                "Unknown system",
-                "Refused",
-            ]
+            vec!["All places", "The Forge", "Jita", "Unknown region"]
         );
+    }
 
-        let folded_region = BTreeMap::from([(Spot::Region(Some(FORGE_ID)), true)]);
-        let shown = visible(&built.entries, &folded_region);
-        assert_eq!(
-            labels(&built, &shown),
-            vec![
-                "All places",
-                "The Forge",
-                "Unknown region",
-                "Unknown system",
-                "Refused"
-            ]
-        );
+    #[test]
+    fn folds_save_and_load_every_kind_of_row() {
+        let spots = [
+            (Spot::All, true),
+            (Spot::Region(None), true),
+            (Spot::Region(Some(FORGE_ID)), false),
+            (Spot::System(None), false),
+            (Spot::System(Some(JITA_SYSTEM_ID)), true),
+            (Spot::Place(JITA), false),
+            (Spot::Loose(HOME_FORT, "Hangar".to_owned()), true),
+            (Spot::Container(9_003), false),
+        ];
+        for open_unseen in [false, true] {
+            let mut folds = Folds {
+                entries: BTreeMap::new(),
+                open_unseen,
+            };
+            for (spot, folded) in &spots {
+                folds.set(spot.clone(), *folded);
+            }
+            assert_eq!(Folds::from_text(&folds.to_text()), folds);
+        }
+        for rubbish in [
+            "",
+            "no",
+            "{\"open_unseen\":true}",
+            "{\"open_unseen\":true,\"folds\":[{}]}",
+        ] {
+            assert_eq!(Folds::from_text(rubbish), Folds::default(), "{rubbish:?}");
+        }
     }
 
     #[test]

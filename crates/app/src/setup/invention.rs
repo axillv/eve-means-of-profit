@@ -19,10 +19,10 @@ use mop_core::money::Rate;
 use mop_esi::skills::CharacterSkills;
 use mop_sde::invention::InventionSkill;
 
-use super::parts::{after_field, from_right, level_choices, mute};
+use super::parts::{after_field, from_right, level_choices, mute, value};
 use crate::Shared;
 use crate::build::SKILLS_FROM;
-use crate::kit::cards::{THIN_LABEL, dialog_form_card};
+use crate::kit::cards::{FormRows, THIN_LABEL, dialog_form_card};
 use crate::kit::controls;
 use crate::status::Notice;
 use crate::theme::{Style, space, text};
@@ -33,6 +33,8 @@ const NO_DATA: &str = "No game data";
 const RULE_WORDS: &str = "chance of enough copies";
 /// The hover on the attempts choices, in one sentence.
 const RULE_HOVER: &str = "Average buys enough attempts for the copies on average, and 90% buys enough that 9 times in 10 you get every copy.";
+/// The hover on the row that says every character uses the read invention skills.
+const USED_FOR_HOVER: &str = "Skills per character come in a later version.";
 /// The labels of the skill levels.
 const LEVEL_LABELS: [&str; 6] = ["0", "1", "2", "3", "4", "5"];
 /// The width of a dividing line between two level cells, in points.
@@ -231,6 +233,7 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     let current_rule = *rule;
     dialog_form_card(ui, &style, "Invention skills", |rows| {
         super::read_row(rows, character, reading, cx, super::Needs::Skills);
+        used_for_row(rows, &style);
         rows.narrow("Attempts", |ui| {
             picked_rule = attempts_choices(ui, &style, current_rule);
         });
@@ -314,6 +317,18 @@ fn no_data_card(ui: &mut Ui, style: &Style, words: &str, error: bool) {
                 mute(ui, style, words);
             }
         });
+    });
+}
+
+/// The row that says the invention skills read here are used for every character, with a note on
+/// hover over the whole row.
+fn used_for_row(rows: &mut FormRows<'_>, style: &Style) {
+    rows.narrow("Used for", |ui| {
+        value(ui, style, "Every character").on_hover_text(USED_FOR_HOVER);
+        let row = ui.max_rect();
+        let _row = ui
+            .interact(row, ui.id().with("used for"), egui::Sense::hover())
+            .on_hover_text(USED_FOR_HOVER);
     });
 }
 

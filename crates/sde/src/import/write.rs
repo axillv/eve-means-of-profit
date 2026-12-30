@@ -3,6 +3,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use mop_core::industry::TypeId;
 use mop_core::volume::Volume;
 use rusqlite::{Connection, Transaction, params};
 
@@ -165,6 +166,7 @@ fn write_rows(tx: &Transaction<'_>, download: &Download) -> Result<(), SdeError>
         }
     }
     write_inventions(tx, &download.inventions)?;
+    write_skin_materials(tx, &download.skin_materials)?;
     write_facilities(tx, &download.facilities)?;
     write_attributes(tx, download)?;
     write_map(tx, &download.map)?;
@@ -216,6 +218,18 @@ fn write_inventions(
                 skill.level
             ])?;
         }
+    }
+    Ok(())
+}
+
+fn write_skin_materials(
+    tx: &Transaction<'_>,
+    skin_materials: &[(TypeId, u32)],
+) -> Result<(), SdeError> {
+    let mut rows =
+        tx.prepare("INSERT INTO skin_materials (type_id, material_id) VALUES (?1, ?2)")?;
+    for &(type_id, material_id) in skin_materials {
+        rows.execute(params![type_id, material_id])?;
     }
     Ok(())
 }
