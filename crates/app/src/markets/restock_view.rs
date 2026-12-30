@@ -484,7 +484,7 @@ fn no_price_tag() -> Tag {
     Tag {
         word: "No price",
         tone: Tone::Warn,
-        hover: "No sell order or 30-day history at this hub, so the margin was not tested."
+        hover: "No sell order here and fewer than 5 days with trades in 30, so the margin was not tested."
             .to_owned(),
     }
 }
@@ -1362,7 +1362,7 @@ pub fn show(
                         }
                         "price" => price_cell(ui, &style, data, line),
                         // Hover only: the table still draws the cell.
-                        "buy" => {
+                        "buy" | "qty" => {
                             if let Some(median) = &line.median
                                 && refused_by_margin(&line.row)
                             {
@@ -1519,7 +1519,7 @@ mod tests {
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
 
-    use egui::{Rect, Vec2, vec2};
+    use egui::{Rect, Vec2, pos2, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
     use mop_core::money::Rate;
@@ -2865,6 +2865,35 @@ mod tests {
             let footer = footer::totals(&[shown], Separators::CommaDot, &built.freight);
             assert_eq!(footer.profit, if list { "40.9M" } else { "28.9M" });
         }
+    }
+
+    #[test]
+    fn a_refused_buy_order_names_the_median_on_hover() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut item = an_item(34, 20);
+        item.margin_units = Some(0);
+        let mut bench = saved_bench(
+            &dir,
+            vec![item],
+            BTreeMap::from([(34, "Tritanium".to_owned())]),
+        );
+        if let Some(hub) = bench.data.hub.as_mut() {
+            hub.buy_style = BuyStyle::BuyOrder;
+        }
+        bench.stands.insert(34, Stand::Median(isk("1,000,000.00")));
+        let mut harness = restock_harness(vec2(1076.0, 400.0), bench);
+        harness.get_by_label("Buy orders 1").click();
+        harness.run_steps(2);
+        // The cell is painted, so it is found by its column and its row.
+        let column = harness.get_by_label("Qty").rect().center().x;
+        let row = harness.get_by_label("Tritanium").rect().center().y;
+        harness.hover_at(pos2(column, row));
+        harness.run_steps(40);
+        assert!(
+            harness
+                .query_by_label_contains("The Forge 30d median")
+                .is_some()
+        );
     }
 
     #[test]
