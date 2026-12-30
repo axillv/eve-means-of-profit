@@ -1475,6 +1475,7 @@ dependencies = [
  "egui_kittest",
  "flate2",
  "image",
+ "minisign",
  "mop-core",
  "mop-esi",
  "mop-jeve",
@@ -1489,6 +1490,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "sys-locale",
+ "tar",
  "tempfile",
  "ureq",
  "winresource",
@@ -1569,6 +1571,16 @@ name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+
+[[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -2625,11 +2637,13 @@ dependencies = [
 name = "mop-update"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "minisign",
  "minisign-verify",
  "mop-sde",
  "rustix 1.1.7",
  "serde_json",
+ "tar",
  "tempfile",
 ]
 
@@ -4430,6 +4444,16 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
 dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
  "libc",
 ]
 

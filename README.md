@@ -75,11 +75,23 @@ Downloads are on the [releases page](https://github.com/axillv/eve-means-of-prof
 
 ### Linux (x86_64)
 
-The app is built on Ubuntu 22.04. An older system may not run it.
+The app is built on Ubuntu 22.04. An older system may not run it. From version 0.2.0 there are two downloads, and both update themselves.
+
+#### Plain program (recommended)
+
+1. Download `eve-means-of-profit-<version>-linux-x86_64.tar.gz`.
+2. Move it to a folder of your own, so that the app can update itself, and unpack it there: `tar -xzf eve-means-of-profit-<version>-linux-x86_64.tar.gz`.
+3. Open the unpacked folder and run `./eve-means-of-profit`.
+
+An update replaces the program inside that folder, so the folder keeps the version number you first downloaded.
+
+#### AppImage (one file)
 
 1. Download `eve-means-of-profit-<version>-linux-x86_64.AppImage`.
 2. Put it in a folder of your own, so that it can update itself.
 3. Make it executable with `chmod +x`, then run it.
+
+AppImageLauncher 2.x cannot start this AppImage. If you have it, use the plain program.
 
 ### macOS (Apple Silicon only)
 
