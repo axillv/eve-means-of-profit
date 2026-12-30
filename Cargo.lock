@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "eve-means-of-profit"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bzip2",
  "directories",
@@ -2551,7 +2551,7 @@ dependencies = [
 
 [[package]]
 name = "mop-core"
-version = "0.1.0"
+version = "0.1.2"
 
 [[package]]
 name = "mop-esi"

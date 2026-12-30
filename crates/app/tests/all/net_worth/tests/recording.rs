@@ -354,11 +354,7 @@ fn without_game_data_nothing_is_recorded_and_blueprints_are_not_counted() {
     harness.run();
     assert_eq!(stored_records(&dir), 0);
     assert!(copies(&dir).is_empty());
-    assert!(
-        errors(&mut harness)
-            .iter()
-            .any(|text| text == "Could not record net worth: no game data is loaded")
-    );
+    assert!(errors(&mut harness).is_empty());
 }
 
 #[test]
@@ -374,11 +370,7 @@ fn a_change_that_arrives_without_game_data_is_recorded_once_the_data_loads() {
         .replace(main_data());
     harness.run();
     assert_eq!(stored_records(&dir), 0);
-    assert!(
-        errors(&mut harness)
-            .iter()
-            .any(|text| text == "Could not record net worth: no game data is loaded")
-    );
+    assert!(errors(&mut harness).is_empty());
     harness.state_mut().shared_mut().sde = Some(
         Sde::open(&dir.path().join("data").join("sde.sqlite")).expect("the game data opens"),
     );
