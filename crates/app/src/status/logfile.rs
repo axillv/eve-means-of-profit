@@ -1,5 +1,6 @@
 //! The log file in the data folder: one file per start, the last few starts kept, and every
-//! notice the app shows written into it. Login tokens never reach the file.
+//! notice the app shows written into it. Login tokens never reach the file, and the user's home
+//! folder is written as `~`.
 //!
 //! A log must never stop the app: a failed write is dropped, and with no log installed (tests, or
 //! before start-up) [`write`] does nothing.
@@ -16,7 +17,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How many start files are kept; the oldest is deleted when another start opens a log.
@@ -138,8 +139,17 @@ pub fn utc(now: i64) -> String {
     )
 }
 
-/// `text` with tokens, secret values and bearer values replaced by `[hidden]`.
+/// `text` with tokens, secret values and bearer values replaced by `[hidden]`, and the user's
+/// home folder by `~`.
 pub fn redact(text: &str) -> String {
+    let text = hide_secrets(text);
+    match home() {
+        Some(home) => hide_home(&text, home),
+        None => text,
+    }
+}
+
+fn hide_secrets(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -157,6 +167,66 @@ pub fn redact(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The user's home folder, asked for once.
+fn home() -> Option<&'static str> {
+    static HOME: OnceLock<Option<String>> = OnceLock::new();
+    HOME.get_or_init(|| std::env::home_dir().map(|home| home.to_string_lossy().into_owned()))
+        .as_deref()
+}
+
+/// `text` with the folder `home` written as `~`, also where the path has `/` for `\` or its `\`
+/// doubled, as in the `Debug` form of a path. A Windows path is matched in any letter case. A root
+/// is left alone: it names nobody.
+fn hide_home(text: &str, home: &str) -> String {
+    let home = home.trim_end_matches(['/', '\\']);
+    let windows = home.as_bytes().get(1) == Some(&b':');
+    if home.is_empty() || (windows && home.len() == 2) {
+        return text.to_owned();
+    }
+    let forms = [
+        home.to_owned(),
+        home.replace('\\', "/"),
+        home.replace('\\', "\\\\"),
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        if let Some(after) = forms
+            .iter()
+            .find_map(|path| after_path(rest, path, windows))
+        {
+            out.push('~');
+            rest = after;
+        } else {
+            out.push(first);
+            rest = rest.get(first.len_utf8()..).unwrap_or_default();
+        }
+    }
+    out
+}
+
+/// What follows `path` when `text` starts with it and the path's last name ends there, so that
+/// `/Users/al` is not found in `/Users/alice`.
+fn after_path<'a>(text: &'a str, path: &str, any_case: bool) -> Option<&'a str> {
+    let (head, after) = text.split_at_checked(path.len())?;
+    let same = if any_case {
+        head.eq_ignore_ascii_case(path)
+    } else {
+        head == path
+    };
+    if !same {
+        return None;
+    }
+    let mut next = after.chars();
+    let name_goes_on = match next.next() {
+        // A dot can also end a sentence.
+        Some('.') => next.next().is_some_and(char::is_alphanumeric),
+        Some(other) => other.is_alphanumeric() || other == '_' || other == '-',
+        None => false,
+    };
+    (!name_goes_on).then_some(after)
 }
 
 /// The time of the day and the civil date for a count of days since 1970, or `None` on overflow.
@@ -367,7 +437,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{KEEP, Log, MAX_BYTES, kept_text, redact, utc, write};
+    use super::{KEEP, Log, MAX_BYTES, hide_home, kept_text, redact, utc, write};
 
     const START: i64 = 1_765_450_923;
 
@@ -461,6 +531,57 @@ mod tests {
             redact("error_code=403 barcode=5"),
             "error_code=403 barcode=5"
         );
+    }
+
+    #[test]
+    fn redact_writes_the_home_folder_of_this_computer_as_a_tilde() {
+        let home = std::env::home_dir().expect("a home folder");
+        let path = home.join("eve").join("user.sqlite");
+        let line = redact(&format!("cannot open {}", path.display()));
+        assert!(line.starts_with("cannot open ~"), "{line}");
+        assert!(!line.contains(&*home.to_string_lossy()), "{line}");
+    }
+
+    #[test]
+    fn hide_home_finds_the_path_as_written_with_slashes_and_in_debug_form() {
+        let home = r"C:\Users\Al";
+        assert_eq!(
+            hide_home(r"open C:\Users\Al\eve.db failed", home),
+            r"open ~\eve.db failed"
+        );
+        assert_eq!(hide_home("open C:/Users/Al/eve.db", home), "open ~/eve.db");
+        assert_eq!(
+            hide_home(&format!("{:?}", r"C:\Users\Al\eve.db"), home),
+            r#""~\\eve.db""#
+        );
+        assert_eq!(hide_home(r"c:\users\AL and C:\USERS\al.", home), "~ and ~.");
+        assert_eq!(
+            hide_home("/home/al: /home/al/x, \"/home/al\"", "/home/al/"),
+            "~: ~/x, \"~\""
+        );
+    }
+
+    #[test]
+    fn hide_home_matches_whole_names_only_and_leaves_a_root_alone() {
+        for other in [
+            "/Users/alice/x",
+            "/Users/al-2",
+            "/Users/al_old",
+            "/Users/al.bak",
+            "/users/al",
+        ] {
+            assert_eq!(hide_home(other, "/Users/al"), other);
+        }
+        assert_eq!(
+            hide_home(r"C:\Users\Alice", r"C:\Users\Al"),
+            r"C:\Users\Alice"
+        );
+        for root in ["", "/", r"\", "C:", r"C:\"] {
+            assert_eq!(
+                hide_home(r"C:\data and /var/x", root),
+                r"C:\data and /var/x"
+            );
+        }
     }
 
     #[test]

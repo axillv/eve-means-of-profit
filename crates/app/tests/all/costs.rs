@@ -46,6 +46,7 @@ mod tests {
         "what,weightedaverage,maxval,minval,stddev,median,volume,numorders,fivepercent,orderSet";
     const HOBGOBLIN_II: u32 = 2456;
     const RAM_ROBOTICS: u32 = 11_481;
+    const MEXALLON: u32 = 36;
 
     fn fixture() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE)
@@ -83,8 +84,11 @@ mod tests {
         (38, "800.00"),
     ];
 
-    /// The fake of Fuzzwork's summary file of The Forge.
-    struct FakeForge;
+    /// The fake of Fuzzwork's summary file of The Forge, with `more` prices of a test's own, each
+    /// in place of the usual one of its type.
+    struct FakeForge {
+        more: Vec<(u32, &'static str)>,
+    }
 
     impl BytesHttp for FakeForge {
         fn get_bytes(
@@ -93,7 +97,10 @@ mod tests {
             _if_none_match: Option<&str>,
         ) -> Result<BytesResponse, MarketError> {
             let mut text = format!("{HEADER}\n");
-            for (type_id, price) in SELL_PRICES {
+            let usual = SELL_PRICES
+                .into_iter()
+                .filter(|(type_id, _)| self.more.iter().all(|(other, _)| other != type_id));
+            for (type_id, price) in usual.chain(self.more.iter().copied()) {
                 text.push_str(&format!(
                     "10000002|{type_id}|false,{price},{price},{price},0.0,{price},1000000,30,{price},175414\n"
                 ));
@@ -190,6 +197,9 @@ mod tests {
         industry: Option<IndustryData>,
         /// The parts the plan builds.
         build: std::collections::BTreeSet<u32>,
+        /// What the plan makes, and how many.
+        product: u32,
+        quantity: u64,
     }
 
     impl Setup {
@@ -202,6 +212,8 @@ mod tests {
                 saved_facility: true,
                 industry: Some(industry(&[], NOW + 3_600)),
                 build: std::collections::BTreeSet::new(),
+                product: HOBGOBLIN_II,
+                quantity: 10,
             }
         }
     }
@@ -236,8 +248,8 @@ mod tests {
                 &PlanRecord {
                     id: 0,
                     name: "Costs".to_owned(),
-                    product: HOBGOBLIN_II,
-                    quantity: 10,
+                    product: setup.product,
+                    quantity: setup.quantity,
                     build: setup.build.clone(),
                     me: BTreeMap::new(),
                     manufacturing: setup.saved_facility.then_some(facility),
@@ -391,13 +403,23 @@ mod tests {
     /// The app on the Build page before what the page asked for is read, for a test that holds
     /// that read back.
     fn start_unread(env: &Env, eve: Box<dyn EveAccess>, size: egui::Vec2) -> Harness<'static, App> {
+        start_priced(env, eve, size, Vec::new())
+    }
+
+    /// As [`start_unread`], with the market holding `more` prices of the test's own.
+    fn start_priced(
+        env: &Env,
+        eve: Box<dyn EveAccess>,
+        size: egui::Vec2,
+        more: Vec<(u32, &'static str)>,
+    ) -> Harness<'static, App> {
         let config = AppConfig {
             data_dir: env.data.clone(),
             cache_dir: env.cache.clone(),
             fetch: Box::new(NoNetwork),
             clock: Box::new(|| NOW),
             eve,
-            market: Box::new(FakeForge),
+            market: Box::new(FakeForge { more }),
         };
         let mut harness = crate::ui::start_app(size, config);
         crate::ui::no_images(&mut harness);
@@ -498,7 +520,7 @@ mod tests {
         assert_eq!(footer_value(&harness, "Invention").as_deref(), Some("–"));
         assert_eq!(
             build_ui::row(&harness, Card::Parts, "Hobgoblin II"),
-            ["Hobgoblin II", "Build", "Product", "10"]
+            ["Hobgoblin II", "Build", "Not on market", "10"]
         );
         has_all(
             &build_ui::hover(&mut harness, Card::Parts, "Hobgoblin II", "Need"),
@@ -512,7 +534,7 @@ mod tests {
         has_all(
             &make,
             &[
-                "Whether to build this part or buy it. Right-click to switch, if it can be built.",
+                "Whether to build this part or buy it. Click to switch, if it can be built. Right-click for the menu.",
                 "Materials/unit",
                 "3,886.00",
                 "Job cost/unit",
@@ -526,14 +548,14 @@ mod tests {
         );
         meaning_above(
             harness,
-            "Whether to build this part or buy it. Right-click to switch, if it can be built.",
+            "Whether to build this part or buy it. Click to switch, if it can be built. Right-click for the menu.",
             "Materials/unit",
         );
         let reason = build_ui::hover(harness, Card::Parts, "Hobgoblin I", "Reason");
         has_all(
             &reason,
             &[
-                "Why it says Build or Buy. The cheaper one wins, job fees included, unless it was set by hand.",
+                "The cheaper one wins, job fees and spare units included, unless it was set by hand.",
                 "Materials/unit",
                 "3,886.00",
                 "Job cost/unit",
@@ -547,7 +569,7 @@ mod tests {
         );
         meaning_above(
             harness,
-            "Why it says Build or Buy. The cheaper one wins, job fees included, unless it was set by hand.",
+            "The cheaper one wins, job fees and spare units included, unless it was set by hand.",
             "Materials/unit",
         );
         harness.remove_cursor();
@@ -582,12 +604,12 @@ mod tests {
         has_all(
             &make,
             &[
-                "Whether to build this part or buy it. Right-click to switch, if it can be built.",
+                "Whether to build this part or buy it. Click to switch, if it can be built. Right-click for the menu.",
                 "Build",
                 "Forge sell 5%",
                 "4,270.70",
                 "27,500.00",
-                "Right-click",
+                "Click",
                 "Build instead",
                 "Build saves/unit",
                 "23,229.30",
@@ -595,8 +617,8 @@ mod tests {
         );
         meaning_above(
             &harness,
-            "Whether to build this part or buy it. Right-click to switch, if it can be built.",
-            "Build",
+            "Whether to build this part or buy it. Click to switch, if it can be built. Right-click for the menu.",
+            "Materials/unit",
         );
         build_ui::click(&mut harness, "Reset choices");
         harness.run_steps(4);
@@ -629,6 +651,216 @@ mod tests {
             .expect("the plan reads")
             .expect("the plan exists");
         assert!(record.build.contains(&2454), "{:?}", record.build);
+    }
+
+    #[test]
+    fn a_left_click_on_the_make_cell_switches_the_part_and_a_second_click_sets_it_back() {
+        let env = make_env(&Setup::standard());
+        let mut harness = start(&env);
+        open_with(&mut harness, II_COST);
+        build_ui::click_cell(&mut harness, Card::Parts, "Hobgoblin I", "Make");
+        assert_eq!(
+            build_ui::row(&harness, Card::Parts, "Hobgoblin I"),
+            ["Hobgoblin I", "Build", "84% cheaper", "10"]
+        );
+        wait_for(&mut harness, "the job cost of the built part", |harness| {
+            job_cost(harness).as_deref() == Some("129,434")
+        });
+        let id = harness.state().build_plan().expect("a plan on screen");
+        let record = harness
+            .state_mut()
+            .shared_mut()
+            .store
+            .plan(id)
+            .expect("the plan reads")
+            .expect("the plan exists");
+        assert!(record.build.contains(&2454), "{:?}", record.build);
+        // The click switches the part and opens no item panel.
+        assert_eq!(harness.state_mut().shared_mut().selection.item, None);
+        // The Make hover names the switch and what building saves.
+        let make = build_ui::hover(&mut harness, Card::Parts, "Hobgoblin I", "Make");
+        has_all(
+            &make,
+            &["Click", "Buy instead", "Build saves", "232,293.00"],
+        );
+        build_ui::click_cell(&mut harness, Card::Parts, "Hobgoblin I", "Make");
+        assert_eq!(
+            build_ui::row(&harness, Card::Parts, "Hobgoblin I"),
+            ["Hobgoblin I", "Buy", "Set by you", "10"]
+        );
+    }
+
+    #[test]
+    fn a_left_click_on_the_product_make_cell_switches_nothing() {
+        let env = make_env(&Setup::standard());
+        let mut harness = start(&env);
+        open_with(&mut harness, II_COST);
+        let id = harness.state().build_plan().expect("a plan on screen");
+        let saved = |harness: &mut Harness<'_, App>| {
+            harness
+                .state_mut()
+                .shared_mut()
+                .store
+                .plan(id)
+                .expect("the plan reads")
+                .expect("the plan exists")
+                .build
+        };
+        let before = saved(&mut harness);
+        build_ui::click_cell(&mut harness, Card::Parts, "Hobgoblin II", "Make");
+        assert_eq!(saved(&mut harness), before);
+        // The cell keeps what a click on a row does: the item panel opens.
+        assert_eq!(harness.state_mut().shared_mut().selection.item, Some(2456));
+    }
+
+    /// The Build page of `env` in a 1280x720 window, with `more` market prices, once the rows of
+    /// the plan's product show.
+    fn pictured(env: &Env, more: Vec<(u32, &'static str)>, product: &str) -> Harness<'static, App> {
+        let mut harness = start_priced(env, Box::new(NoEve), vec2(1280.0, 720.0), more);
+        crate::ui::wait_for_app(&mut harness);
+        harness.run();
+        wait_for(&mut harness, "the plan rows", |harness| {
+            build_ui::has_row(harness, Card::Parts, product)
+        });
+        harness.run_steps(6);
+        harness
+    }
+
+    /// The lines of the hover of the plan's Cost in the setup card. The hover is on the amount,
+    /// right of the topmost `Cost` on the page.
+    fn cost_hover(harness: &mut Harness<'_, App>) -> Vec<String> {
+        harness.remove_cursor();
+        harness.run_steps(3);
+        let label = harness
+            .query_all_by_label("Cost")
+            .map(|node| node.rect())
+            .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+            .expect("the plan's Cost");
+        let at = label.right_center() + vec2(16.0, 0.0);
+        crate::ui::hover_at(harness, at)
+            .iter()
+            .flat_map(|text| text.lines().map(str::to_owned))
+            .collect()
+    }
+
+    /// The market with the two datacores Hobgoblin II's invention takes, so its cost counts,
+    /// and Hobgoblin II itself at `price`.
+    fn priced_drone(price: &'static str) -> Vec<(u32, &'static str)> {
+        vec![
+            (20_418, "100000.00"),
+            (20_419, "90000.00"),
+            (HOBGOBLIN_II, price),
+        ]
+    }
+
+    /// Industry data with an invention cost index in Jita too, so that every part of an
+    /// invention's cost counts.
+    fn with_invention_index() -> IndustryData {
+        let mut data = industry(&[], NOW + 3_600);
+        let systems = data.systems.as_mut().map(|systems| &mut systems.data);
+        if let Some(indices) = systems.and_then(|systems| systems.get_mut(&JITA)) {
+            indices.invention = Some(Rate::from_ppm(50_000));
+        }
+        data
+    }
+
+    fn invention_env() -> Env {
+        make_env(&Setup {
+            industry: Some(with_invention_index()),
+            ..Setup::standard()
+        })
+    }
+
+    #[test]
+    fn a_product_whose_invention_cannot_be_counted_is_not_compared() {
+        let env = make_env(&Setup::standard());
+        let price = vec![(HOBGOBLIN_II, "762300.00")];
+        let mut harness = pictured(&env, price, "Hobgoblin I");
+        assert_eq!(
+            build_ui::row(&harness, Card::Parts, "Hobgoblin II"),
+            ["Hobgoblin II", "Build", "No invention", "10"]
+        );
+        let make = build_ui::hover(&mut harness, Card::Parts, "Hobgoblin II", "Make");
+        has_all(&make, &["Forge sell 5%", "762,300.00", "Always Build"]);
+        for absent in ["Build/unit", "Build saves", "Buying saves"] {
+            assert!(!make.iter().any(|line| line == absent), "{make:?}");
+        }
+    }
+
+    #[test]
+    fn the_pictures_of_choosing_build_or_buy_are_taken() {
+        // Each window holds what its pictures found; all are reported together at the end.
+        let mut results = egui_kittest::SnapshotResults::new();
+        let env = invention_env();
+        let mut harness = pictured(&env, priced_drone("762300.00"), "Hobgoblin I");
+        let make = build_ui::hover(&mut harness, Card::Parts, "Hobgoblin I", "Make");
+        has_all(
+            &make,
+            &["Click", "Build instead", "Build saves", "232,293.00"],
+        );
+        crate::ui::picture(&mut harness, "build-choose-a");
+        build_ui::click_cell(&mut harness, Card::Parts, "Hobgoblin I", "Make");
+        wait_for(&mut harness, "the job cost of the built part", |harness| {
+            job_cost(harness).as_deref() == Some("129,434")
+        });
+        crate::ui::snapshot(&mut harness, "build-choose-b");
+
+        results.extend(harness.take_snapshot_results());
+        let env = invention_env();
+        let mut harness = pictured(&env, priced_drone("762300.00"), "Hobgoblin I");
+        build_ui::hover(&mut harness, Card::Parts, "Hobgoblin II", "Make");
+        crate::ui::picture(&mut harness, "build-choose-c");
+
+        results.extend(harness.take_snapshot_results());
+        let env = invention_env();
+        let mut harness = pictured(&env, priced_drone("100000.00"), "Hobgoblin I");
+        let make = build_ui::hover(&mut harness, Card::Parts, "Hobgoblin II", "Make");
+        // The lines add up: 111,468.60 + 12,558.70 + 57,075.60 is the build cost of one.
+        has_all(
+            &make,
+            &[
+                "111,468.60",
+                "12,558.70",
+                "Invention/unit",
+                "57,075.60",
+                "181,102.90",
+                "Plan product",
+                "Always Build",
+                "Buying saves",
+            ],
+        );
+        crate::ui::picture(&mut harness, "build-choose-c2");
+
+        results.extend(harness.take_snapshot_results());
+
+        // 150 R.A.M.- Robotics take two runs of 100, so 50 are spare.
+        let mut data = industry(&[], NOW + 3_600);
+        if let Some(prices) = data.prices.as_mut() {
+            let price = MarketPrice {
+                adjusted: Some(isk(90)),
+                average: None,
+            };
+            prices.data.insert(MEXALLON, price);
+        }
+        let env = make_env(&Setup {
+            industry: Some(data),
+            product: RAM_ROBOTICS,
+            quantity: 150,
+            ..Setup::standard()
+        });
+        let prices = vec![(MEXALLON, "90.00"), (RAM_ROBOTICS, "900.00")];
+        let mut harness = pictured(&env, prices, "R.A.M.- Robotics");
+        let make = build_ui::hover(&mut harness, Card::Parts, "R.A.M.- Robotics", "Make");
+        has_all(&make, &["Spare", "50", "Spare value", "45,000.00"]);
+        crate::ui::picture(&mut harness, "build-choose-d");
+        let cost = cost_hover(&mut harness);
+        assert!(
+            cost.iter()
+                .any(|line| line.contains("Leftover \u{2212}45,000.00")),
+            "{cost:?}"
+        );
+        crate::ui::picture(&mut harness, "build-choose-e");
+        results.extend(harness.take_snapshot_results());
     }
 
     #[test]

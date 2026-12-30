@@ -1,19 +1,38 @@
 //! Item icons and character portraits from CCP's image server, kept under the data folder after
 //! the first use. A picture shows once it is on disk; until then a blank square takes its place.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use egui::{
-    ColorImage, Context, Image, Response, Sense, TextureHandle, TextureOptions, Ui, Vec2,
-    WidgetInfo, WidgetType, vec2,
+    ColorImage, Context, Image, Response, Sense, StrokeKind, TextureHandle, TextureOptions, Ui,
+    Vec2, WidgetInfo, WidgetType, vec2,
 };
+use flate2::read::GzDecoder;
+use mop_sde::{Sde, SdeError};
 
-/// The most bytes an answer may carry: an icon is a few KiB.
+/// The most bytes an icon answer may carry: an icon is a few KiB.
 const MAX_BYTES: u64 = 1024 * 1024;
+/// The most bytes a SKIN client index answer may carry.
+const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
+/// The current client build.
+const BUILD_URL: &str = "https://binaries.eveonline.com/eveclient_TQ.json";
+/// The client build's file list; the build number and `.txt` follow.
+const PLATFORM_BASE: &str = "https://binaries.eveonline.com/eveonline_";
+/// Where the client's resource indexes are served.
+const BINARIES_BASE: &str = "https://binaries.eveonline.com/";
+/// Where the client's resource files are served.
+const RESOURCES_BASE: &str = "https://resources.eveonline.com/";
+/// The client file list line that names the full resource index.
+const RESFILEINDEX_NAME: &str = "app:/resfileindex.txt";
+/// The client game files of the SKIN material icons.
+const SKIN_ICON_PREFIX: &str = "res:/ui/texture/classes/skins/icons/";
+/// The game's grey SKIN icon, shown when a SKIN has no material icon.
+const SKIN_GREY_ICON: &str = "res:/ui/texture/icons/skin-icon-16.png";
 /// The side of a portrait in pixels, one of the sizes the image server offers. The server's own
 /// choice is 1024, which looks grainy shrunk into a table row. The size is part of the kept file's
 /// name, so a portrait kept at another size is fetched again.
@@ -26,10 +45,70 @@ const LOGIN_URL_WHITE: &str =
 const LOGIN_URL_BLACK: &str =
     "https://web.ccpgamescdn.com/eveonlineassets/developers/eve-sso-login-black-large.png";
 
+/// The icon choice of one item type, from its inventory category and SKIN material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeIcon {
+    /// A blueprint or reaction formula.
+    Blueprint,
+    /// An ancient relic.
+    Relic,
+    /// A SKIN, with the icon material id when the game data maps one.
+    Skin(Option<u32>),
+}
+
+/// The icon kinds of the imported item types, set once when the game data is opened or updated.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TypeIcons {
+    kinds: HashMap<u32, TypeIcon>,
+}
+
+impl TypeIcons {
+    /// Reads the icon kinds of the item types in the game data.
+    pub fn from_sde(sde: &Sde) -> Result<Self, SdeError> {
+        let materials = sde.skin_materials()?;
+        let categories = sde.type_categories()?;
+        let mut kinds = HashMap::new();
+        for (type_id, category_id) in categories {
+            let icon = match category_id {
+                9 | 24 => Some(TypeIcon::Blueprint),
+                34 => Some(TypeIcon::Relic),
+                91 => Some(TypeIcon::Skin(materials.get(&type_id).copied())),
+                _ => None,
+            };
+            if let Some(icon) = icon {
+                kinds.insert(type_id, icon);
+            }
+        }
+        Ok(Self { kinds })
+    }
+
+    /// Sets one type's icon kind.
+    pub fn set(&mut self, type_id: u32, icon: TypeIcon) {
+        self.kinds.insert(type_id, icon);
+    }
+
+    /// The picture of an item type, from its icon kind.
+    pub fn picture(&self, type_id: u32) -> Picture {
+        match self.kinds.get(&type_id) {
+            Some(TypeIcon::Blueprint) => Picture::Blueprint(type_id),
+            Some(TypeIcon::Relic) => Picture::Relic(type_id),
+            Some(TypeIcon::Skin(Some(material))) => Picture::Skin(*material),
+            Some(TypeIcon::Skin(None)) => Picture::SkinGrey,
+            None => Picture::Type(type_id),
+        }
+    }
+}
+
 /// A picture on the image server: an item type's icon, a character's portrait, or CCP's login button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Picture {
     Type(u32),
+    Blueprint(u32),
+    Relic(u32),
+    /// A SKIN's material icon, named by the material id.
+    Skin(u32),
+    /// The grey SKIN icon, shown when a SKIN has no material icon.
+    SkinGrey,
     Character(u64),
     /// CCP's "LOG IN with EVE Online" button, white for the dark theme and black for a light one.
     Login {
@@ -38,15 +117,19 @@ pub enum Picture {
 }
 
 impl Picture {
-    /// The image server address of the picture.
-    pub fn url(self) -> String {
+    /// The fixed image server address of the picture. SKIN icons have none: their address is read
+    /// from the game client's resource index when they are fetched.
+    pub fn url(self) -> Option<String> {
         match self {
-            Self::Type(id) => format!("https://images.evetech.net/types/{id}/icon"),
-            Self::Character(id) => {
-                format!("https://images.evetech.net/characters/{id}/portrait?size={PORTRAIT_SIZE}")
-            }
-            Self::Login { dark: true } => LOGIN_URL_WHITE.to_owned(),
-            Self::Login { dark: false } => LOGIN_URL_BLACK.to_owned(),
+            Self::Type(id) => Some(format!("https://images.evetech.net/types/{id}/icon")),
+            Self::Blueprint(id) => Some(format!("https://images.evetech.net/types/{id}/bp")),
+            Self::Relic(id) => Some(format!("https://images.evetech.net/types/{id}/relic")),
+            Self::Character(id) => Some(format!(
+                "https://images.evetech.net/characters/{id}/portrait?size={PORTRAIT_SIZE}"
+            )),
+            Self::Login { dark: true } => Some(LOGIN_URL_WHITE.to_owned()),
+            Self::Login { dark: false } => Some(LOGIN_URL_BLACK.to_owned()),
+            Self::Skin(_) | Self::SkinGrey => None,
         }
     }
 
@@ -55,6 +138,10 @@ impl Picture {
     pub fn file_name(self) -> String {
         match self {
             Self::Type(id) => format!("types-{id}-icon.png"),
+            Self::Blueprint(id) => format!("types-{id}-bp.png"),
+            Self::Relic(id) => format!("types-{id}-relic.png"),
+            Self::Skin(material) => format!("skins-{material}.png"),
+            Self::SkinGrey => "skins-grey.png".to_owned(),
             Self::Character(id) => format!("characters-{id}-portrait-{PORTRAIT_SIZE}.png"),
             Self::Login { dark: true } => "login-white-large.png".to_owned(),
             Self::Login { dark: false } => "login-black-large.png".to_owned(),
@@ -65,7 +152,12 @@ impl Picture {
     pub fn alt_text(self) -> Option<&'static str> {
         match self {
             Self::Login { .. } => Some("LOG IN with EVE Online"),
-            Self::Type(_) | Self::Character(_) => None,
+            Self::Type(_)
+            | Self::Blueprint(_)
+            | Self::Relic(_)
+            | Self::Skin(_)
+            | Self::SkinGrey
+            | Self::Character(_) => None,
         }
     }
 }
@@ -129,14 +221,66 @@ struct State {
     pending: HashSet<Picture>,
     failed: HashSet<Picture>,
     fetch: Arc<dyn Fetch>,
+    index: Arc<Mutex<IndexCache>>,
+}
+
+/// The client resource index's SKIN icon paths, by resource path.
+#[derive(Debug, Clone, Default)]
+struct SkinIndex {
+    paths: BTreeMap<String, String>,
+}
+
+/// The SKIN index cached for this run. A failed index fetch is remembered, so the pictures that
+/// need it fail once and are not fetched again.
+#[derive(Default)]
+struct IndexCache {
+    index: Option<Arc<SkinIndex>>,
+    failed: bool,
 }
 
 fn key() -> egui::Id {
     egui::Id::new("images")
 }
 
+fn types_key() -> egui::Id {
+    egui::Id::new("image types")
+}
+
 fn state(ctx: &Context) -> Option<Arc<Mutex<State>>> {
     ctx.data(|data| data.get_temp::<Arc<Mutex<State>>>(key()))
+}
+
+/// Sets the item icon kinds read from the game data. Kept apart from [`init`], so a test that
+/// replaces the image folder and fetch keeps the game data's icon kinds.
+pub fn set_types(ctx: &Context, types: TypeIcons) {
+    ctx.data_mut(|data| {
+        data.insert_temp(types_key(), Arc::new(types));
+    });
+}
+
+/// The item icon kinds set by [`set_types`], if any.
+fn types(ctx: &Context) -> Option<Arc<TypeIcons>> {
+    ctx.data(|data| data.get_temp::<Arc<TypeIcons>>(types_key()))
+}
+
+/// The picture actually drawn for `picture`: an item type resolves through the game data's icon
+/// kinds; every other picture is its own.
+fn resolve(ctx: &Context, picture: Picture) -> Picture {
+    if let Picture::Type(id) = picture {
+        types(ctx).map_or(picture, |types| types.picture(id))
+    } else {
+        picture
+    }
+}
+
+/// The picture drawn after a failure this run: a SKIN material icon that failed uses the grey
+/// SKIN icon, which is kept under its own name so a later run can fetch the material icon again.
+fn fallback_picture(state: &State, picture: Picture) -> Picture {
+    if matches!(picture, Picture::Skin(_)) && state.failed.contains(&picture) {
+        Picture::SkinGrey
+    } else {
+        picture
+    }
 }
 
 /// Sets where pictures are kept and how they are fetched, and makes the folder when it can.
@@ -153,6 +297,7 @@ pub fn init(ctx: &Context, dir: impl Into<PathBuf>, fetch: Arc<dyn Fetch>) {
                 pending: HashSet::new(),
                 failed: HashSet::new(),
                 fetch,
+                index: Arc::new(Mutex::new(IndexCache::default())),
             })),
         );
     });
@@ -160,11 +305,18 @@ pub fn init(ctx: &Context, dir: impl Into<PathBuf>, fetch: Arc<dyn Fetch>) {
 
 /// Whether the texture of `picture` is loaded in this `ctx`.
 pub fn is_loaded(ctx: &Context, picture: Picture) -> bool {
+    let picture = resolve(ctx, picture);
     state(ctx).is_some_and(|state| {
-        state
-            .lock()
-            .is_ok_and(|state| state.textures.contains_key(&picture))
+        state.lock().is_ok_and(|state| {
+            let picture = fallback_picture(&state, picture);
+            state.textures.contains_key(&picture)
+        })
     })
+}
+
+/// Whether a picture fetch is still running in this `ctx`.
+pub fn is_fetching(ctx: &Context) -> bool {
+    state(ctx).is_some_and(|state| state.lock().is_ok_and(|state| !state.pending.is_empty()))
 }
 
 /// Draws `picture` at `size` by `size`: the loaded texture, else the kept file, else a blank square
@@ -175,10 +327,14 @@ pub fn show(ui: &mut Ui, picture: Picture, size: f32) -> Response {
 
 /// Draws `picture` at exactly `size` with `sense`, like `show`.
 pub fn show_at(ui: &mut Ui, picture: Picture, size: Vec2, sense: Sense) -> Response {
-    let label = picture.alt_text();
+    let picture = resolve(ui.ctx(), picture);
     let Some(state) = state(ui.ctx()) else {
-        return blank(ui, size, sense, label);
+        return placeholder(ui, size, sense, picture.alt_text());
     };
+    let picture = state
+        .lock()
+        .map_or(picture, |state| fallback_picture(&state, picture));
+    let label = picture.alt_text();
     if let Some(texture) = state
         .lock()
         .ok()
@@ -191,7 +347,7 @@ pub fn show_at(ui: &mut Ui, picture: Picture, size: Vec2, sense: Sense) -> Respo
         .ok()
         .map(|state| state.dir.join(picture.file_name()))
     else {
-        return blank(ui, size, sense, label);
+        return placeholder(ui, size, sense, label);
     };
     if let Some(image) = cached(&path) {
         let texture = ui
@@ -202,17 +358,23 @@ pub fn show_at(ui: &mut Ui, picture: Picture, size: Vec2, sense: Sense) -> Respo
         }
         return draw_texture(ui, &texture, size, sense, label);
     }
-    start_fetch(ui.ctx(), &state, picture, path);
-    blank(ui, size, sense, label)
+    match start_fetch(ui.ctx(), &state, picture, path) {
+        FetchStart::Failed => placeholder(ui, size, sense, label),
+        FetchStart::Started | FetchStart::Pending => blank(ui, size, sense, label),
+    }
 }
 
 /// Whether `picture` can be drawn now: its texture is loaded, or its file is kept in the folder
 /// `init` was given. When neither, starts the same one-time fetch `show_at` starts (not again while
 /// pending or after it failed) and returns false.
 pub fn ready(ctx: &Context, picture: Picture) -> bool {
+    let picture = resolve(ctx, picture);
     let Some(state) = state(ctx) else {
         return false;
     };
+    let picture = state
+        .lock()
+        .map_or(picture, |state| fallback_picture(&state, picture));
     if state
         .lock()
         .is_ok_and(|state| state.textures.contains_key(&picture))
@@ -233,23 +395,45 @@ pub fn ready(ctx: &Context, picture: Picture) -> bool {
     false
 }
 
+/// How starting a fetch for a picture ended.
+enum FetchStart {
+    /// A thread was started for the picture.
+    Started,
+    /// A thread is already fetching the picture.
+    Pending,
+    /// The picture failed this run, or no fetch could be started.
+    Failed,
+}
+
 /// Starts the one thread that fetches `picture` and keeps it at `path`, unless it is already
 /// pending or failed this run. Draws nothing.
-fn start_fetch(ctx: &Context, state: &Arc<Mutex<State>>, picture: Picture, path: PathBuf) {
-    let fetch = {
+fn start_fetch(
+    ctx: &Context,
+    state: &Arc<Mutex<State>>,
+    picture: Picture,
+    path: PathBuf,
+) -> FetchStart {
+    let (fetch, dir, index) = {
         let Ok(mut state) = state.lock() else {
-            return;
+            return FetchStart::Failed;
         };
-        if state.pending.contains(&picture) || state.failed.contains(&picture) {
-            return;
+        if state.failed.contains(&picture) {
+            return FetchStart::Failed;
+        }
+        if state.pending.contains(&picture) {
+            return FetchStart::Pending;
         }
         state.pending.insert(picture);
-        Arc::clone(&state.fetch)
+        (
+            Arc::clone(&state.fetch),
+            state.dir.clone(),
+            Arc::clone(&state.index),
+        )
     };
     let ctx = ctx.clone();
     let thread_state = Arc::clone(state);
     std::thread::spawn(move || {
-        let result = fetch.get(&picture.url());
+        let result = fetch_picture(picture, &dir, fetch.as_ref(), &index);
         if let Ok(mut state) = thread_state.lock() {
             state.pending.remove(&picture);
             match &result {
@@ -265,6 +449,278 @@ fn start_fetch(ctx: &Context, state: &Arc<Mutex<State>>, picture: Picture, path:
         }
         ctx.request_repaint();
     });
+    FetchStart::Started
+}
+
+/// The body of one picture: a fixed image server address, or a SKIN icon from the client's
+/// resource index.
+fn fetch_picture(
+    picture: Picture,
+    dir: &Path,
+    fetch: &dyn Fetch,
+    index: &Arc<Mutex<IndexCache>>,
+) -> Result<Vec<u8>, String> {
+    if matches!(picture, Picture::Skin(_) | Picture::SkinGrey) {
+        return fetch_skin(picture, dir, fetch, index);
+    }
+    let url = picture
+        .url()
+        .ok_or_else(|| "the picture has no fixed address".to_owned())?;
+    fetch.get(&url)
+}
+
+/// Fetches a SKIN material icon or the grey SKIN icon through the client resource index. A
+/// material icon that has no line, or cannot be fetched or read, fails; the display then uses the
+/// grey SKIN icon, kept under its own name so a later run can fetch the material icon again.
+fn fetch_skin(
+    picture: Picture,
+    dir: &Path,
+    fetch: &dyn Fetch,
+    cache: &Arc<Mutex<IndexCache>>,
+) -> Result<Vec<u8>, String> {
+    let index = load_index(cache, dir, fetch)?;
+    let res_path = match picture {
+        Picture::Skin(material) => format!("{SKIN_ICON_PREFIX}{material}.png"),
+        Picture::SkinGrey => SKIN_GREY_ICON.to_owned(),
+        Picture::Type(_)
+        | Picture::Blueprint(_)
+        | Picture::Relic(_)
+        | Picture::Character(_)
+        | Picture::Login { .. } => return Err("not a SKIN picture".to_owned()),
+    };
+    fetch_resource_icon(&index, &res_path, fetch)
+}
+
+/// The SKIN icon index for this run, fetched from the client server when no saved index for the
+/// current build is there. A failure is remembered for the run.
+fn load_index(
+    cache: &Arc<Mutex<IndexCache>>,
+    dir: &Path,
+    fetch: &dyn Fetch,
+) -> Result<Arc<SkinIndex>, String> {
+    let mut cache = cache.lock().map_err(|error| error.to_string())?;
+    if let Some(index) = &cache.index {
+        return Ok(Arc::clone(index));
+    }
+    if cache.failed {
+        return Err("the SKIN icon index failed earlier".to_owned());
+    }
+    match read_or_fetch_index(dir, fetch) {
+        Ok(index) => {
+            let index = Arc::new(index);
+            cache.index = Some(Arc::clone(&index));
+            Ok(index)
+        }
+        Err(error) => {
+            cache.failed = true;
+            Err(error)
+        }
+    }
+}
+
+/// The saved SKIN icon index, or a fresh one from the client servers. The index is fetched again
+/// only when the saved one is for another build.
+fn read_or_fetch_index(dir: &Path, fetch: &dyn Fetch) -> Result<SkinIndex, String> {
+    let mut current = None;
+    if let Some((saved_build, saved)) = read_saved_index(dir) {
+        match fetch_build(fetch) {
+            Ok(build) => {
+                if build == saved_build {
+                    return Ok(saved);
+                }
+                current = Some(build);
+            }
+            Err(_) => return Ok(saved),
+        }
+    }
+    let build = match current {
+        Some(build) => build,
+        None => fetch_build(fetch)?,
+    };
+    let platform_url = format!("{PLATFORM_BASE}{build}.txt");
+    let platform = fetch.get_limited(&platform_url, MAX_INDEX_BYTES)?;
+    let platform_text = String::from_utf8(platform).map_err(|error| error.to_string())?;
+    let res_path = resfileindex_path(&platform_text)
+        .ok_or_else(|| "the client file list has no resfileindex.txt line".to_owned())?;
+    let index_url = format!("{BINARIES_BASE}{res_path}");
+    let compressed = fetch.get_limited(&index_url, MAX_INDEX_BYTES)?;
+    let unpacked = gunzip_if_needed(compressed)?;
+    let text = String::from_utf8(unpacked).map_err(|error| error.to_string())?;
+    let index = parse_resfile_index(&text);
+    save_index(dir, build, &index)?;
+    Ok(index)
+}
+
+/// The current build number from the client's build file.
+fn fetch_build(fetch: &dyn Fetch) -> Result<u64, String> {
+    let body = fetch.get_limited(BUILD_URL, MAX_INDEX_BYTES)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|error| error.to_string())?;
+    let field = value.get("build");
+    let build = if let Some(serde_json::Value::String(text)) = field {
+        text.parse::<u64>().ok()
+    } else if let Some(serde_json::Value::Number(number)) = field {
+        number.as_u64()
+    } else {
+        None
+    };
+    build.ok_or_else(|| "the client build file has no build number".to_owned())
+}
+
+/// The resource index path named by the client file list.
+fn resfileindex_path(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let mut fields = line.split(',');
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        if name.trim() != RESFILEINDEX_NAME {
+            continue;
+        }
+        let Some(path) = fields.next() else {
+            continue;
+        };
+        let path = path.trim();
+        if !path.is_empty() {
+            return Some(path.to_owned());
+        }
+    }
+    None
+}
+
+/// The SKIN icon lines of the client resource index, by resource path.
+fn parse_resfile_index(text: &str) -> SkinIndex {
+    let mut paths = BTreeMap::new();
+    for line in text.lines() {
+        let mut fields = line.split(',');
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        let name = name.trim();
+        if !is_skin_index_name(name) {
+            continue;
+        }
+        let Some(cdn_path) = fields.next() else {
+            continue;
+        };
+        let cdn_path = cdn_path.trim();
+        if !cdn_path.is_empty() {
+            paths.insert(name.to_owned(), cdn_path.to_owned());
+        }
+    }
+    SkinIndex { paths }
+}
+
+/// Whether a resource index line names a SKIN material icon or the grey SKIN icon.
+fn is_skin_index_name(name: &str) -> bool {
+    name == SKIN_GREY_ICON
+        || (name.starts_with(SKIN_ICON_PREFIX)
+            && name.len() > SKIN_ICON_PREFIX.len()
+            && name.ends_with(".png"))
+}
+
+/// Reads the saved SKIN icon index with the newest build number, if there is one.
+fn read_saved_index(dir: &Path) -> Option<(u64, SkinIndex)> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut newest: Option<(u64, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("skins-index-") else {
+            continue;
+        };
+        let Some(build_text) = rest.strip_suffix(".txt") else {
+            continue;
+        };
+        let Ok(build) = build_text.parse::<u64>() else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|(best, _)| build > *best) {
+            newest = Some((build, entry.path()));
+        }
+    }
+    let (build, path) = newest?;
+    let text = fs::read_to_string(&path).ok()?;
+    let mut paths = BTreeMap::new();
+    for line in text.lines() {
+        if let Some((name, cdn_path)) = line.split_once(',') {
+            paths.insert(name.to_owned(), cdn_path.to_owned());
+        }
+    }
+    if paths.is_empty() {
+        return None;
+    }
+    Some((build, SkinIndex { paths }))
+}
+
+/// Saves the SKIN icon index with the build number and removes older saved indexes.
+fn save_index(dir: &Path, build: u64, index: &SkinIndex) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    let name = format!("skins-index-{build}.txt");
+    let path = dir.join(&name);
+    let mut text = String::new();
+    for (res_path, cdn_path) in &index.paths {
+        text.push_str(res_path);
+        text.push(',');
+        text.push_str(cdn_path);
+        text.push('\n');
+    }
+    let temporary = temporary(&path);
+    fs::write(&temporary, text).map_err(|error| error.to_string())?;
+    if fs::rename(&temporary, &path).is_err() {
+        remove(&temporary);
+        return Err("could not save the SKIN icon index".to_owned());
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let entry_name = entry.file_name();
+            let Some(entry_name) = entry_name.to_str() else {
+                continue;
+            };
+            if entry_name.starts_with("skins-index-")
+                && entry_name.ends_with(".txt")
+                && entry_name != name
+            {
+                remove(&entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fetches one resource file named by the index, unpacks it when gzip-wrapped, and checks that it
+/// is an image.
+fn fetch_resource_icon(
+    index: &SkinIndex,
+    res_path: &str,
+    fetch: &dyn Fetch,
+) -> Result<Vec<u8>, String> {
+    let cdn_path = index
+        .paths
+        .get(res_path)
+        .ok_or_else(|| format!("the client index has no line for {res_path}"))?;
+    let url = format!("{RESOURCES_BASE}{cdn_path}");
+    let bytes = fetch.get(&url)?;
+    let bytes = gunzip_if_needed(bytes)?;
+    if image::load_from_memory(&bytes).is_err() {
+        return Err(format!("{res_path} is not an image"));
+    }
+    Ok(bytes)
+}
+
+/// Unpacks gzip-wrapped bytes; plain bytes are returned unchanged.
+fn gunzip_if_needed(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    if !bytes.starts_with(&[0x1f, 0x8b]) {
+        return Ok(bytes);
+    }
+    let mut decoder = GzDecoder::new(bytes.as_slice());
+    let mut unpacked = Vec::new();
+    decoder
+        .read_to_end(&mut unpacked)
+        .map_err(|error| error.to_string())?;
+    Ok(unpacked)
 }
 
 /// Draws a loaded texture at exactly `size`.
@@ -282,7 +738,7 @@ fn draw_texture(
     ui.add(image)
 }
 
-/// Allocates the blank rectangle that holds a picture's place until it loads.
+/// Allocates the blank rectangle that holds a picture's place while its fetch runs.
 fn blank(ui: &mut Ui, size: Vec2, sense: Sense, label: Option<&'static str>) -> Response {
     let (rect, response) = ui.allocate_exact_size(size, sense);
     ui.painter()
@@ -293,10 +749,41 @@ fn blank(ui: &mut Ui, size: Vec2, sense: Sense, label: Option<&'static str>) -> 
     response
 }
 
+/// Allocates and draws the plain placeholder of a picture that has none and is not being fetched:
+/// a faint square with an edge and a small mark in the middle.
+fn placeholder(ui: &mut Ui, size: Vec2, sense: Sense, label: Option<&'static str>) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let faint = ui.visuals().faint_bg_color;
+    let edge = ui.visuals().widgets.noninteractive.bg_stroke;
+    let mark = ui.visuals().weak_text_color();
+    let enabled = ui.is_enabled();
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, faint);
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        egui::CornerRadius::ZERO,
+        edge,
+        StrokeKind::Inside,
+    );
+    let side = rect.width().min(rect.height());
+    let centre = egui::Rect::from_center_size(rect.center(), vec2(side * 0.2, side * 0.2));
+    painter.rect_filled(centre, egui::CornerRadius::same(1), mark);
+    if let Some(label) = label {
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
+    }
+    response
+}
+
 /// The network side of the pictures, behind a trait so the cache can be tested without a server.
 pub trait Fetch: Send + Sync {
     /// The body of a GET, or why it could not be read.
     fn get(&self, url: &str) -> Result<Vec<u8>, String>;
+
+    /// The body of a GET up to `limit` bytes, or why it could not be read. The client resource
+    /// index is larger than an icon; a fake that only serves small bodies keeps this default.
+    fn get_limited(&self, url: &str, _limit: u64) -> Result<Vec<u8>, String> {
+        self.get(url)
+    }
 }
 
 /// The real client, over HTTPS through `ureq`.
@@ -315,6 +802,25 @@ impl Ureq {
             agent: ureq::Agent::new_with_config(config),
         }
     }
+
+    /// The body of a GET, accepting up to `limit` bytes.
+    fn body(&self, url: &str, limit: u64) -> Result<Vec<u8>, String> {
+        let mut response = self
+            .agent
+            .get(url)
+            .call()
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("the server answered {status}"));
+        }
+        response
+            .body_mut()
+            .with_config()
+            .limit(limit)
+            .read_to_vec()
+            .map_err(|error| error.to_string())
+    }
 }
 
 impl Default for Ureq {
@@ -325,21 +831,11 @@ impl Default for Ureq {
 
 impl Fetch for Ureq {
     fn get(&self, url: &str) -> Result<Vec<u8>, String> {
-        let mut response = self
-            .agent
-            .get(url)
-            .call()
-            .map_err(|error| error.to_string())?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!("the image server answered {status}"));
-        }
-        response
-            .body_mut()
-            .with_config()
-            .limit(MAX_BYTES)
-            .read_to_vec()
-            .map_err(|error| error.to_string())
+        self.body(url, MAX_BYTES)
+    }
+
+    fn get_limited(&self, url: &str, limit: u64) -> Result<Vec<u8>, String> {
+        self.body(url, limit)
     }
 }
 
@@ -354,14 +850,37 @@ mod tests {
 
     use super::*;
 
-    /// A 16 by 16 picture that is red everywhere.
-    fn red_png() -> Vec<u8> {
-        let image = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255]));
+    /// A solid-colour 16 by 16 picture as PNG.
+    fn solid_png(rgba: [u8; 4]) -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(16, 16, image::Rgba(rgba));
         let mut bytes = Vec::new();
         image::DynamicImage::ImageRgba8(image)
             .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
             .expect("the test picture encodes");
         bytes
+    }
+
+    /// A 16 by 16 picture that is red everywhere.
+    fn red_png() -> Vec<u8> {
+        solid_png([255, 0, 0, 255])
+    }
+
+    /// A 16 by 16 picture that is blue everywhere.
+    fn blue_png() -> Vec<u8> {
+        solid_png([0, 0, 255, 255])
+    }
+
+    /// A 16 by 16 picture that is grey everywhere.
+    fn grey_png() -> Vec<u8> {
+        solid_png([128, 128, 128, 255])
+    }
+
+    /// Gzip-wrapped bytes, as the client resource server serves files.
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).expect("gzip writes");
+        encoder.finish().expect("gzip finishes")
     }
 
     /// A 16 by 16 red picture as JPEG, the format the image server answers portraits in.
@@ -430,8 +949,8 @@ mod tests {
     #[test]
     fn a_type_picture_has_the_icon_address_and_name() {
         assert_eq!(
-            Picture::Type(34).url(),
-            "https://images.evetech.net/types/34/icon"
+            Picture::Type(34).url().as_deref(),
+            Some("https://images.evetech.net/types/34/icon")
         );
         assert_eq!(
             cache_path("/d/images", Picture::Type(34)),
@@ -444,11 +963,11 @@ mod tests {
         let base = "https://web.ccpgamescdn.com/eveonlineassets/developers/";
         assert_eq!(
             Picture::Login { dark: true }.url(),
-            format!("{base}eve-sso-login-white-large.png")
+            Some(format!("{base}eve-sso-login-white-large.png"))
         );
         assert_eq!(
             Picture::Login { dark: false }.url(),
-            format!("{base}eve-sso-login-black-large.png")
+            Some(format!("{base}eve-sso-login-black-large.png"))
         );
         assert_eq!(
             cache_path("/d/images", Picture::Login { dark: true }),
@@ -477,8 +996,50 @@ mod tests {
         );
         assert_eq!(
             Picture::Character(90_000_001).url(),
-            "https://images.evetech.net/characters/90000001/portrait?size=128"
+            Some("https://images.evetech.net/characters/90000001/portrait?size=128".to_owned())
         );
+    }
+
+    /// The icon kinds read from the imported game data fixture.
+    fn fixture_icons() -> TypeIcons {
+        let dir = tempdir().expect("a temporary folder");
+        let db = dir.path().join("sde.db");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../sde/tests/fixtures/sde-3607705");
+        mop_sde::import(&fixture, &db).expect("the fixture imports");
+        let sde = Sde::open(&db).expect("the fixture opens");
+        TypeIcons::from_sde(&sde).expect("the icons read")
+    }
+
+    #[test]
+    fn item_pictures_follow_the_type_category() {
+        let icons = fixture_icons();
+        assert_eq!(icons.picture(34), Picture::Type(34));
+        assert_eq!(
+            icons.picture(34).url().as_deref(),
+            Some("https://images.evetech.net/types/34/icon")
+        );
+        assert_eq!(icons.picture(683), Picture::Blueprint(683));
+        assert_eq!(
+            icons.picture(683).url().as_deref(),
+            Some("https://images.evetech.net/types/683/bp")
+        );
+        assert_eq!(icons.picture(99_901), Picture::Blueprint(99_901));
+        assert_eq!(
+            icons.picture(99_901).url().as_deref(),
+            Some("https://images.evetech.net/types/99901/bp")
+        );
+        assert_eq!(icons.picture(99_902), Picture::Relic(99_902));
+        assert_eq!(
+            icons.picture(99_902).url().as_deref(),
+            Some("https://images.evetech.net/types/99902/relic")
+        );
+        assert_eq!(icons.picture(78_784), Picture::Skin(2555));
+        assert_eq!(icons.picture(55_309), Picture::Skin(2515));
+        assert_eq!(Picture::Blueprint(683).file_name(), "types-683-bp.png");
+        assert_eq!(Picture::Relic(99_902).file_name(), "types-99902-relic.png");
+        assert_eq!(Picture::Skin(2555).file_name(), "skins-2555.png");
+        assert_eq!(Picture::SkinGrey.file_name(), "skins-grey.png");
     }
 
     #[test]
@@ -556,10 +1117,108 @@ mod tests {
 
     /// Draws one frame with a central panel, and drops the textures the test does not upload.
     fn frame(ctx: &Context, mut draw: impl FnMut(&mut Ui)) {
+        frame_output(ctx, &mut draw);
+    }
+
+    /// Draws one frame with a central panel and returns its shapes.
+    fn frame_output(ctx: &Context, mut draw: impl FnMut(&mut Ui)) -> egui::FullOutput {
         let mut output = ctx.run_ui(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| draw(ui));
         });
         output.textures_delta.clear();
+        output
+    }
+
+    /// The shapes painted strictly inside `rect`: a drawn placeholder has them and the loading
+    /// blank does not.
+    fn marks_inside(output: &egui::FullOutput, rect: egui::Rect) -> usize {
+        output
+            .shapes
+            .iter()
+            .filter(|clipped| {
+                if let egui::Shape::Rect(shape) = &clipped.shape {
+                    rect.contains_rect(shape.rect) && shape.rect != rect
+                } else {
+                    false
+                }
+            })
+            .count()
+    }
+
+    /// A fetch that waits until the test releases it, and then fails.
+    #[derive(Default)]
+    struct Gate {
+        released: Mutex<bool>,
+        changed: std::sync::Condvar,
+    }
+
+    impl Gate {
+        fn release(&self) {
+            if let Ok(mut released) = self.released.lock() {
+                *released = true;
+                self.changed.notify_all();
+            }
+        }
+    }
+
+    struct Held(Arc<Gate>);
+
+    impl Fetch for Held {
+        fn get(&self, _url: &str) -> Result<Vec<u8>, String> {
+            let mut released = self.0.released.lock().map_err(|error| error.to_string())?;
+            while !*released {
+                released = self
+                    .0
+                    .changed
+                    .wait(released)
+                    .map_err(|error| error.to_string())?;
+            }
+            Err("offline".to_owned())
+        }
+    }
+
+    #[test]
+    fn a_failed_picture_draws_the_placeholder_not_the_loading_blank() {
+        let dir = tempdir().expect("a temporary folder");
+        let ctx = Context::default();
+        let gate = Arc::new(Gate::default());
+        init(&ctx, dir.path(), Arc::new(Held(Arc::clone(&gate))));
+        let mut rect = egui::Rect::NOTHING;
+        let output = frame_output(&ctx, |ui| {
+            rect = show(ui, Picture::Type(34), 16.0).rect;
+        });
+        assert_eq!(
+            rect.size(),
+            vec2(16.0, 16.0),
+            "the loading blank keeps the picture's size"
+        );
+        assert_eq!(marks_inside(&output, rect), 0, "no marks while loading");
+
+        gate.release();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let failed = state(&ctx).is_some_and(|state| {
+                state
+                    .lock()
+                    .is_ok_and(|state| state.failed.contains(&Picture::Type(34)))
+            });
+            if failed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the failed fetch is recorded in time"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let output = frame_output(&ctx, |ui| {
+            rect = show(ui, Picture::Type(34), 16.0).rect;
+        });
+        assert_eq!(rect.size(), vec2(16.0, 16.0));
+        assert!(
+            marks_inside(&output, rect) > 0,
+            "a failed picture draws the placeholder"
+        );
     }
 
     #[test]
@@ -681,5 +1340,233 @@ mod tests {
             wait_for_fetches(&ctx);
         }
         assert_eq!(fetch.0.load(Ordering::SeqCst), 1);
+    }
+
+    const BUILD_URL_TEST: &str = "https://binaries.eveonline.com/eveclient_TQ.json";
+    const PLATFORM_URL: &str = "https://binaries.eveonline.com/eveonline_3857798.txt";
+    const RESFILE_INDEX_URL: &str = "https://binaries.eveonline.com/1d/1d34143a37d4b739_test";
+    const ICON_2555_URL: &str = "https://resources.eveonline.com/e1/e1e464c2b1af4998_test";
+    const ICON_2515_URL: &str = "https://resources.eveonline.com/a7/a7a588e2802690ec_test";
+    const GREY_ICON_URL: &str = "https://resources.eveonline.com/ff/ff00000000000000_grey";
+
+    /// A fake network that answers the client build, file list, resource index and SKIN icons.
+    struct FakeNet {
+        answers: HashMap<String, Vec<u8>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl FakeNet {
+        fn new(answers: HashMap<String, Vec<u8>>) -> Self {
+            Self {
+                answers,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .map(|calls| calls.clone())
+                .unwrap_or_default()
+        }
+
+        fn count(&self, url: &str) -> usize {
+            self.calls().iter().filter(|called| *called == url).count()
+        }
+    }
+
+    impl Fetch for FakeNet {
+        fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+            if let Ok(mut calls) = self.calls.lock() {
+                calls.push(url.to_owned());
+            }
+            self.answers
+                .get(url)
+                .cloned()
+                .ok_or_else(|| format!("no answer for {url}"))
+        }
+    }
+
+    /// The network answers for the full SKIN fetch chain, serving `2555.png` red, `2515.png`
+    /// blue and the grey SKIN icon grey. `index_extra` lines are added to the resource index.
+    fn skin_net(index_extra: &str) -> FakeNet {
+        let index = format!(
+            "res:/ui/texture/classes/skins/icons/2555.png,e1/e1e464c2b1af4998_test,088e,3471,3544\n\
+             res:/ui/texture/classes/skins/icons/2515.png,a7/a7a588e2802690ec_test,2f2d,4053,4126\n\
+             res:/ui/texture/icons/skin-icon-16.png,ff/ff00000000000000_grey,00,200,220\n\
+             res:/ui/texture/classes/other.png,00/other,00,1,2\n{index_extra}"
+        );
+        let platform = "app:/eveclient.exe,00/client,00,1,2\n\
+                        app:/resfileindex.txt,1d/1d34143a37d4b739_test,11,100,120\n";
+        let mut answers = HashMap::new();
+        answers.insert(
+            BUILD_URL_TEST.to_owned(),
+            br#"{"build": "3857798", "platform": "Windows"}"#.to_vec(),
+        );
+        answers.insert(PLATFORM_URL.to_owned(), platform.as_bytes().to_vec());
+        answers.insert(RESFILE_INDEX_URL.to_owned(), gzip(index.as_bytes()));
+        answers.insert(ICON_2555_URL.to_owned(), gzip(&red_png()));
+        answers.insert(ICON_2515_URL.to_owned(), gzip(&blue_png()));
+        answers.insert(GREY_ICON_URL.to_owned(), gzip(&grey_png()));
+        FakeNet::new(answers)
+    }
+
+    fn skin_icons() -> TypeIcons {
+        let mut icons = TypeIcons::default();
+        icons.set(78_784, TypeIcon::Skin(Some(2555)));
+        icons.set(55_309, TypeIcon::Skin(Some(2515)));
+        icons
+    }
+
+    /// Runs frames until `pictures` are loaded, failing after five seconds.
+    fn wait_for_loaded(ctx: &Context, pictures: &[u32]) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            frame(ctx, |ui| {
+                for &type_id in pictures {
+                    show(ui, Picture::Type(type_id), 16.0);
+                }
+            });
+            if pictures
+                .iter()
+                .all(|&type_id| is_loaded(ctx, Picture::Type(type_id)))
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the pictures load in time");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn skin_icons_fetch_the_index_once_and_keep_both_icons() {
+        let dir = tempdir().expect("a temporary folder");
+        let ctx = Context::default();
+        let net = Arc::new(skin_net(""));
+        let fetch: Arc<dyn Fetch> = Arc::clone(&net) as Arc<dyn Fetch>;
+        init(&ctx, dir.path(), fetch);
+        set_types(&ctx, skin_icons());
+
+        wait_for_loaded(&ctx, &[78_784, 55_309]);
+        assert_eq!(net.count(BUILD_URL_TEST), 1);
+        assert_eq!(net.count(PLATFORM_URL), 1);
+        assert_eq!(net.count(RESFILE_INDEX_URL), 1);
+        assert_eq!(net.count(ICON_2555_URL), 1);
+        assert_eq!(net.count(ICON_2515_URL), 1);
+        assert_eq!(net.calls().len(), 5);
+        assert!(dir.path().join("skins-index-3857798.txt").is_file());
+        let saved = fs::read_to_string(dir.path().join("skins-index-3857798.txt"))
+            .expect("the saved index");
+        assert!(saved.contains("2555.png"));
+        assert!(saved.contains("skin-icon-16.png"));
+        assert!(!saved.contains("other.png"));
+
+        let red = cached(&cache_path(dir.path(), Picture::Skin(2555))).expect("the 2555 icon");
+        assert_eq!(red.pixels[0].to_array(), [255, 0, 0, 255]);
+        let blue = cached(&cache_path(dir.path(), Picture::Skin(2515))).expect("the 2515 icon");
+        assert_eq!(blue.pixels[0].to_array(), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn a_second_run_uses_the_kept_skin_icons_and_fetches_nothing() {
+        let dir = tempdir().expect("a temporary folder");
+        let ctx = Context::default();
+        let net = Arc::new(skin_net(""));
+        let fetch: Arc<dyn Fetch> = Arc::clone(&net) as Arc<dyn Fetch>;
+        init(&ctx, dir.path(), fetch);
+        set_types(&ctx, skin_icons());
+        wait_for_loaded(&ctx, &[78_784, 55_309]);
+
+        let second = Context::default();
+        let again = Arc::new(skin_net(""));
+        let fetch: Arc<dyn Fetch> = Arc::clone(&again) as Arc<dyn Fetch>;
+        init(&second, dir.path(), fetch);
+        set_types(&second, skin_icons());
+        wait_for_loaded(&second, &[78_784, 55_309]);
+        assert!(again.calls().is_empty());
+    }
+
+    #[test]
+    fn a_skin_without_a_mapping_uses_the_grey_skin_icon() {
+        let dir = tempdir().expect("a temporary folder");
+        let ctx = Context::default();
+        let net = Arc::new(skin_net(""));
+        let fetch: Arc<dyn Fetch> = Arc::clone(&net) as Arc<dyn Fetch>;
+        init(&ctx, dir.path(), fetch);
+        let mut icons = TypeIcons::default();
+        icons.set(1000, TypeIcon::Skin(None));
+        set_types(&ctx, icons);
+
+        wait_for_loaded(&ctx, &[1000]);
+        assert_eq!(net.count(GREY_ICON_URL), 1);
+        assert_eq!(net.count(ICON_2555_URL), 0);
+        let grey = cached(&cache_path(dir.path(), Picture::SkinGrey)).expect("the grey icon");
+        assert_eq!(grey.pixels[0].to_array(), [128, 128, 128, 255]);
+    }
+
+    #[test]
+    fn a_skin_material_missing_from_the_index_uses_the_grey_skin_icon() {
+        let dir = tempdir().expect("a temporary folder");
+        let ctx = Context::default();
+        let net = Arc::new(skin_net(""));
+        let fetch: Arc<dyn Fetch> = Arc::clone(&net) as Arc<dyn Fetch>;
+        init(&ctx, dir.path(), fetch);
+        let mut icons = TypeIcons::default();
+        icons.set(78_784, TypeIcon::Skin(Some(7777)));
+        set_types(&ctx, icons);
+
+        wait_for_loaded(&ctx, &[78_784]);
+        assert_eq!(net.count(GREY_ICON_URL), 1);
+        assert!(
+            !dir.path().join("skins-7777.png").exists(),
+            "the grey fallback is not kept as the material icon"
+        );
+        let grey = cached(&cache_path(dir.path(), Picture::SkinGrey)).expect("the grey icon");
+        assert_eq!(grey.pixels[0].to_array(), [128, 128, 128, 255]);
+        assert!(is_loaded(&ctx, Picture::Type(78_784)));
+    }
+
+    #[test]
+    fn a_failed_index_fetch_draws_a_placeholder_and_is_not_retried() {
+        let dir = tempdir().expect("a temporary folder");
+        let ctx = Context::default();
+        let fetch = Arc::new(Counting(AtomicUsize::new(0)));
+        let images_fetch: Arc<dyn Fetch> = Arc::clone(&fetch) as Arc<dyn Fetch>;
+        init(&ctx, dir.path(), images_fetch);
+        set_types(&ctx, skin_icons());
+        let mut rect = egui::Rect::NOTHING;
+        let mut output = None;
+        for _ in 0..3 {
+            output = Some(frame_output(&ctx, |ui| {
+                rect = show(ui, Picture::Type(78_784), 16.0).rect;
+            }));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(fetch.0.load(Ordering::SeqCst), 1);
+        let output = output.expect("a frame was drawn");
+        assert!(
+            marks_inside(&output, rect) > 0,
+            "the failed SKIN draws the placeholder"
+        );
+    }
+
+    #[test]
+    fn an_older_saved_index_is_fetched_again() {
+        let dir = tempdir().expect("a temporary folder");
+        fs::write(
+            dir.path().join("skins-index-1.txt"),
+            "res:/ui/texture/icons/skin-icon-16.png,old/path\n",
+        )
+        .expect("the old index");
+        let ctx = Context::default();
+        let net = Arc::new(skin_net(""));
+        let fetch: Arc<dyn Fetch> = Arc::clone(&net) as Arc<dyn Fetch>;
+        init(&ctx, dir.path(), fetch);
+        set_types(&ctx, skin_icons());
+
+        wait_for_loaded(&ctx, &[78_784]);
+        assert_eq!(net.count(RESFILE_INDEX_URL), 1);
+        assert!(dir.path().join("skins-index-3857798.txt").is_file());
+        assert!(!dir.path().join("skins-index-1.txt").exists());
     }
 }

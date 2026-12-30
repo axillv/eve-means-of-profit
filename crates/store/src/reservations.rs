@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mop_core::stock::{CharacterId, Places, StockScope};
+use mop_core::stock::{CharacterId, LocationId, Places, StockScope};
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use crate::error::{Result, StoreError};
@@ -11,6 +11,9 @@ use crate::migrate::Store;
 use crate::{bad_code, missing_reference};
 
 const TABLE: &str = "plans";
+/// Location ids in EVE are positive, so 0 in `plan_stock_places` marks a scope with no place
+/// ticked; an empty table means all places.
+const NO_PLACE: LocationId = 0;
 
 /// Where a plan's stock comes from: only the pasted list, or the characters and places of a scope.
 ///
@@ -48,7 +51,8 @@ fn read_characters(tx: &Transaction<'_>, plan_id: i64) -> Result<BTreeSet<Charac
     Ok(rows.into_iter().collect())
 }
 
-/// The places a plan takes stock from: all of them when no place is listed.
+/// The places a plan takes stock from: all of them when no place is listed, none when the
+/// `NO_PLACE` marker is the only row.
 fn read_places(tx: &Transaction<'_>, plan_id: i64) -> Result<Places> {
     let mut stmt = tx.prepare("SELECT location_id FROM plan_stock_places WHERE plan_id = ?1")?;
     let rows = stmt
@@ -56,6 +60,9 @@ fn read_places(tx: &Transaction<'_>, plan_id: i64) -> Result<Places> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if rows.is_empty() {
         return Ok(Places::All);
+    }
+    if rows.as_slice() == [NO_PLACE] {
+        return Ok(Places::Only(BTreeSet::new()));
     }
     Ok(Places::Only(rows.into_iter().collect()))
 }
@@ -88,6 +95,12 @@ fn write_scope(
         )?;
     }
     if let Places::Only(listed) = places {
+        if listed.is_empty() {
+            tx.execute(
+                "INSERT INTO plan_stock_places (plan_id, location_id) VALUES (?1, ?2)",
+                params![plan_id, NO_PLACE],
+            )?;
+        }
         for location_id in listed {
             tx.execute(
                 "INSERT INTO plan_stock_places (plan_id, location_id) VALUES (?1, ?2)",
@@ -135,9 +148,9 @@ impl Store {
         Ok(stock)
     }
 
-    /// Replaces the stock source of a plan and its scope rows: characters need at least one of
-    /// their kind, chosen places at least one place. Pasted stock also turns Reserve off.
-    /// Nothing is written when a check fails or the plan is unknown.
+    /// Replaces the stock source of a plan and its scope rows. An empty character set or place
+    /// set counts no stock. Pasted stock also turns Reserve off. Nothing is written when the plan
+    /// is unknown.
     pub fn set_plan_stock(&mut self, id: i64, stock: &PlanStock) -> Result<()> {
         let tx = self.conn.transaction()?;
         let exists = source_of(&tx, id)?;
@@ -153,14 +166,6 @@ impl Store {
                 clear_scope(&tx, id)?;
             }
             PlanStock::Characters(scope) => {
-                if scope.characters.is_empty() {
-                    return Err(invalid("pick at least one character"));
-                }
-                if let Places::Only(places) = &scope.places
-                    && places.is_empty()
-                {
-                    return Err(invalid("pick at least one place, or all places"));
-                }
                 tx.execute(
                     "UPDATE plans SET stock_source = 1 WHERE id = ?1",
                     params![id],

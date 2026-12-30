@@ -102,6 +102,12 @@ jobs:
         shell: pwsh
         run: ./.github/start-check.ps1 target/debug/eve-means-of-profit.exe
 
+      - name: Check that a panic at start shows a box (Windows)
+        id: panic_windows
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.build.outcome == 'success' }}
+        shell: pwsh
+        run: ./.github/start-check.ps1 target/debug/eve-means-of-profit.exe -PanicAtStart
+
       - name: Upload start check
         if: ${{ !cancelled() && (steps.start_unix.outcome == 'success' || steps.start_unix.outcome == 'failure' || steps.start_windows.outcome == 'success' || steps.start_windows.outcome == 'failure') }}
         uses: actions/upload-artifact@v7
