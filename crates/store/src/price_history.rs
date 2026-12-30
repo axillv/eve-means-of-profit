@@ -445,8 +445,9 @@ fn prepare_prune(
 impl Store {
     /// Runs `work` inside one write transaction that starts at once, and commits it when `work`
     /// returns `Ok`. A failure in `work` or in the commit rolls the transaction back. Methods that
-    /// open a transaction of their own cannot be used inside; the settings and forgetting a
-    /// region's history do not open one.
+    /// open a transaction of their own cannot be used inside. Those that open none or only a
+    /// savepoint can: the settings, forgetting a region's history, saving an order book, a day
+    /// history or a hub read, and reading a hub and its sales.
     pub fn in_one_save<T, E>(
         &mut self,
         work: impl FnOnce(&mut Store) -> std::result::Result<T, E>,
@@ -779,15 +780,16 @@ impl Store {
         Ok(())
     }
 
-    /// Saves the newest 30 of an item's ESI sales days in one region, all in one transaction. A day
-    /// already stored is replaced; every older day stays. An empty list writes nothing.
+    /// Saves the newest 30 of an item's ESI sales days in one region, all or nothing. A day
+    /// already stored is replaced; every older day stays. An empty list writes nothing. Can run
+    /// inside [`Store::in_one_save`].
     pub fn save_day_history(
         &mut self,
         type_id: TypeId,
         region: u32,
         days: &[HistoryDay],
     ) -> Result<u64> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let keep = usize::try_from(HISTORY_DAYS)
             .ok()
             .ok_or(StoreError::TooLarge)?;
@@ -1384,6 +1386,7 @@ mod tests {
     use mop_esi::error::EsiError;
     use mop_esi::http::{Http, HttpRequest, HttpResponse};
     use mop_esi::layer::Layer;
+    use mop_market::book::{Order, Range};
     use mop_market::history::History;
 
     use super::*;
@@ -2465,6 +2468,70 @@ mod tests {
         assert_eq!(
             store.setting("test.in_one_save").expect("read").as_deref(),
             Some("kept")
+        );
+    }
+
+    #[test]
+    fn book_and_day_history_saves_work_inside_one_save_and_roll_back_with_it() {
+        let (_dir, _path, mut store) = open_temp();
+        let order = Order {
+            order_id: 1,
+            type_id: TRITANIUM,
+            location_id: 60_003_760,
+            system_id: 30_000_142,
+            is_buy: false,
+            price: isk(5),
+            volume_remain: 1_000,
+            range: Range::Station,
+        };
+        let day = HistoryDay {
+            day: 20_000,
+            average: isk(5),
+            highest: isk(5),
+            lowest: isk(5),
+            volume: 700,
+            orders: 1,
+        };
+        let refused = HistoryDay {
+            volume: u64::MAX,
+            ..day
+        };
+
+        let outcome = store
+            .in_one_save(|store| -> std::result::Result<(), StoreError> {
+                store.save_order_book(FORGE_REGION, TRITANIUM, T1, std::slice::from_ref(&order))?;
+                store.save_day_history(TRITANIUM, FORGE_REGION, std::slice::from_ref(&day))?;
+                store.save_day_history(PAU, FORGE_REGION, &[refused])?;
+                Ok(())
+            })
+            .expect("the transaction started");
+        assert!(matches!(outcome, Err(StoreError::TooLarge)), "{outcome:?}");
+        assert_eq!(
+            store.order_book(FORGE_REGION, TRITANIUM).expect("read"),
+            None
+        );
+        assert_eq!(
+            store.day_history(TRITANIUM, FORGE_REGION).expect("read"),
+            Vec::new()
+        );
+
+        let outcome = store
+            .in_one_save(|store| -> std::result::Result<(), StoreError> {
+                store.save_order_book(FORGE_REGION, TRITANIUM, T1, std::slice::from_ref(&order))?;
+                store.save_day_history(TRITANIUM, FORGE_REGION, std::slice::from_ref(&day))?;
+                Ok(())
+            })
+            .expect("commits");
+        assert!(outcome.is_ok(), "{outcome:?}");
+        let book = store
+            .order_book(FORGE_REGION, TRITANIUM)
+            .expect("read")
+            .expect("the book");
+        assert_eq!(book.fetched_at, T1);
+        assert_eq!(book.orders, vec![order]);
+        assert_eq!(
+            store.day_history(TRITANIUM, FORGE_REGION).expect("read"),
+            vec![day]
         );
     }
 
