@@ -59,7 +59,7 @@ use mop_sde::{
 };
 use mop_store::{Density, InterfaceSize, Settings, Store};
 use mop_update::github::{self, Check};
-use mop_update::install::{Target, install, remove_replaced};
+use mop_update::install::{Target, install, kept_fits, remove_replaced};
 use mop_update::release::{Platform, Release};
 use mop_update::{UpdateError, Version, flow, pending, verify};
 
@@ -572,6 +572,13 @@ fn before_window_waiting(
             let Some(note) = note else {
                 return (ordinary(&target), None);
             };
+            // The kept program may be the other Linux download, an AppImage beside a plain
+            // program. It must not overwrite this copy, so the note is not about this one.
+            if let (Ok(running_copy), Some(name)) = (&target, note.program.file_name())
+                && !kept_fits(&folder.join(flow::PREVIOUS_DIR), name, running_copy)
+            {
+                return stale_start(data_dir, &folder, &target, Some(&note));
+            }
             match roll_back(data_dir, &folder, target, &note) {
                 Ok(start) => (BeforeWindow::Exit { start }, lock),
                 Err(RollBackError::BeforeGoingBack(error) | RollBackError::BroughtBack(error)) => {
@@ -6275,6 +6282,36 @@ mod tests {
                 "{point:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_plain_copy_never_rolls_back_to_a_kept_appimage() {
+        let (_dir, data, appimage) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        let plain = data.join("apps/eve-means-of-profit");
+        fs::write(&plain, b"plain").expect("the plain program");
+        // The AppImage updated itself, the new version never got its window up, and now the
+        // player runs a plain copy of the same version.
+        pending::write(&update, &note(&appimage, pending::Stage::Starting, false))
+            .expect("the note is written");
+
+        let (before, update_lock) = before_window(
+            &data,
+            update_version("0.2.0"),
+            Ok(Target::LinuxProgram(plain.clone())),
+        );
+
+        assert_eq!(
+            before,
+            BeforeWindow::Run {
+                notices: Vec::new(),
+                first_start: false,
+            }
+        );
+        assert!(update_lock.is_none());
+        assert_eq!(fs::read(&plain).expect("the plain program"), b"plain");
+        assert_eq!(fs::read(&appimage).expect("the AppImage"), b"new");
+        assert_eq!(pending::read(&update), Ok(None));
     }
 
     #[test]

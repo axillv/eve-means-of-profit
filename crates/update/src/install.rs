@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 use crate::UpdateError;
 use crate::release::Platform;
 
+/// The file in the keep folder that names the kept program when it is a plain Linux program. Its
+/// content is the kept program's file name.
+const KEPT_PLAIN: &str = "kept-plain";
+
 /// The system the app is running on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum System {
@@ -197,7 +201,8 @@ fn has_translocation_component(bundle: &Path) -> bool {
 /// `keep_old_in` when it is given.
 ///
 /// The first failure wins. A failed replacement of an AppImage or a plain Linux program removes its
-/// `.new` file and leaves the running program as it was.
+/// `.new` file and leaves the running program as it was. On Linux the keep folder also records which
+/// kind was kept, for [`kept_fits`].
 pub fn install(
     new_program: &Path,
     target: &Target,
@@ -208,11 +213,63 @@ pub fn install(
             keep_if_given(target.program(), keep_old_in)?;
             replace_running(new_program, target.program())
         }
-        Target::AppImage(program) | Target::LinuxProgram(program) => {
-            keep_if_given(program, keep_old_in)?;
+        Target::AppImage(program) => {
+            if let Some(dir) = keep_old_in {
+                keep_linux(program, dir)?;
+                unmark_plain(dir)?;
+            }
+            replace_by_rename(new_program, program)
+        }
+        Target::LinuxProgram(program) => {
+            if let Some(dir) = keep_old_in {
+                keep_linux(program, dir)?;
+                mark_plain(dir, file_name(program)?)?;
+            }
             replace_by_rename(new_program, program)
         }
         Target::MacApp(bundle) => install_mac(new_program, bundle, keep_old_in),
+    }
+}
+
+/// Whether the copy called `kept_name` in `keep_dir` is of the same kind as `target`, so that a
+/// rollback never puts an AppImage in place of a plain program or the reverse. A copy without the
+/// plain mark counts as an AppImage, as older versions kept only those on Linux.
+pub fn kept_fits(keep_dir: &Path, kept_name: &OsStr, target: &Target) -> bool {
+    let marked_plain = || {
+        fs::read(keep_dir.join(KEPT_PLAIN)).is_ok_and(|held| held == kept_name.as_encoded_bytes())
+    };
+    match target {
+        Target::LinuxProgram(_) => marked_plain(),
+        Target::AppImage(_) => !marked_plain(),
+        Target::Windows(_) | Target::MacApp(_) => true,
+    }
+}
+
+/// [`keep_old`] for the Linux kinds. A program that has the mark's own name is refused, since the
+/// mark would overwrite or remove its kept copy.
+fn keep_linux(program: &Path, dir: &Path) -> Result<(), UpdateError> {
+    if file_name(program)? == OsStr::new(KEPT_PLAIN) {
+        return Err(UpdateError::Io(format!(
+            "{}: rename the program, the app uses this name itself",
+            program.display()
+        )));
+    }
+    keep_old(program, dir)
+}
+
+/// Records in `dir` that the kept copy called `name` is a plain Linux program.
+fn mark_plain(dir: &Path, name: &OsStr) -> Result<(), UpdateError> {
+    let mark = dir.join(KEPT_PLAIN);
+    fs::write(&mark, name.as_encoded_bytes()).map_err(|error| io_error(&mark, &error))
+}
+
+/// Removes the plain mark in `dir`; there not being one is fine.
+fn unmark_plain(dir: &Path) -> Result<(), UpdateError> {
+    let mark = dir.join(KEPT_PLAIN);
+    match fs::remove_file(&mark) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(&mark, &error)),
     }
 }
 
@@ -654,6 +711,7 @@ fn mac_error(path: &Path, folder: &Path, error: &io::Error) -> UpdateError {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     #[cfg(unix)]
     use std::ffi::OsString;
     use std::fs;
@@ -663,8 +721,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        System, Target, copy_and_sync, install, remove_replaced, replace_windows_program,
-        replace_windows_program_with,
+        System, Target, copy_and_sync, install, kept_fits, remove_replaced,
+        replace_windows_program, replace_windows_program_with,
     };
     use crate::UpdateError;
     use crate::release::Platform;
@@ -814,6 +872,156 @@ mod tests {
         );
         assert_eq!(fs::read(&app.program).unwrap(), b"old");
         assert!(!app.new_file().exists());
+    }
+
+    const PLAIN_NAME: &str = "eve-means-of-profit";
+    const APPIMAGE_NAME: &str = "eve.AppImage";
+
+    fn fits(keep: &Path, name: &str, target: &Target) -> bool {
+        kept_fits(keep, OsStr::new(name), target)
+    }
+
+    #[test]
+    fn a_kept_plain_program_fits_only_a_plain_program() {
+        let app = App::plain();
+        let keep = app.keep();
+        install(&app.new_program, &app.plain_target(), Some(&keep)).unwrap();
+
+        assert_eq!(
+            fs::read(keep.join("kept-plain")).unwrap(),
+            b"eve-means-of-profit"
+        );
+        assert!(fits(&keep, PLAIN_NAME, &app.plain_target()));
+        assert!(!fits(&keep, PLAIN_NAME, &app.target()));
+
+        let kept = keep.join(PLAIN_NAME);
+        assert_eq!(install(&kept, &app.plain_target(), None), Ok(()));
+        assert_eq!(fs::read(&app.program).unwrap(), b"old");
+        assert!(fits(&keep, PLAIN_NAME, &app.plain_target()));
+    }
+
+    #[test]
+    fn a_kept_appimage_fits_only_an_appimage() {
+        let app = App::new();
+        let keep = app.keep();
+        install(&app.new_program, &app.target(), Some(&keep)).unwrap();
+
+        assert!(!keep.join("kept-plain").exists());
+        assert!(fits(&keep, APPIMAGE_NAME, &app.target()));
+        assert!(!fits(&keep, APPIMAGE_NAME, &app.plain_target()));
+
+        let kept = keep.join(APPIMAGE_NAME);
+        assert_eq!(install(&kept, &app.target(), None), Ok(()));
+        assert_eq!(fs::read(&app.program).unwrap(), b"old");
+    }
+
+    #[test]
+    fn keeping_an_appimage_after_a_plain_program_removes_the_mark() {
+        let plain = App::plain();
+        let appimage = App::new();
+        let keep = plain.keep();
+        install(&plain.new_program, &plain.plain_target(), Some(&keep)).unwrap();
+        install(&appimage.new_program, &appimage.target(), Some(&keep)).unwrap();
+
+        assert!(!keep.join("kept-plain").exists());
+        assert!(fits(&keep, APPIMAGE_NAME, &appimage.target()));
+        assert!(!fits(&keep, APPIMAGE_NAME, &plain.plain_target()));
+        assert!(!fits(&keep, PLAIN_NAME, &plain.plain_target()));
+    }
+
+    #[test]
+    fn keeping_a_plain_program_after_an_appimage_marks_only_its_name() {
+        let appimage = App::new();
+        let plain = App::plain();
+        let keep = appimage.keep();
+        install(&appimage.new_program, &appimage.target(), Some(&keep)).unwrap();
+        install(&plain.new_program, &plain.plain_target(), Some(&keep)).unwrap();
+
+        assert!(fits(&keep, PLAIN_NAME, &plain.plain_target()));
+        assert!(!fits(&keep, PLAIN_NAME, &appimage.target()));
+        // The mark names another file, so it says nothing about the AppImage's copy.
+        assert!(fits(&keep, APPIMAGE_NAME, &appimage.target()));
+        assert!(!fits(&keep, APPIMAGE_NAME, &plain.plain_target()));
+    }
+
+    #[test]
+    fn a_missing_or_stale_mark_counts_as_an_appimage() {
+        let app = App::new();
+        let keep = app.keep();
+        assert!(fits(&keep, APPIMAGE_NAME, &app.target()));
+        assert!(!fits(&keep, APPIMAGE_NAME, &app.plain_target()));
+
+        fs::create_dir_all(&keep).unwrap();
+        for held in [
+            "other",
+            "eve.AppImage.old",
+            "eve.AppImag",
+            "eve.AppImage\n",
+            "",
+        ] {
+            fs::write(keep.join("kept-plain"), held).unwrap();
+            assert!(fits(&keep, APPIMAGE_NAME, &app.target()), "{held:?}");
+            assert!(!fits(&keep, APPIMAGE_NAME, &app.plain_target()), "{held:?}");
+        }
+    }
+
+    #[test]
+    fn windows_and_mac_copies_always_fit() {
+        let app = App::new();
+        let keep = app.keep();
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(keep.join("kept-plain"), "eve.exe").unwrap();
+        for target in [
+            Target::Windows(PathBuf::from("eve.exe")),
+            Target::MacApp(PathBuf::from("EVE.app")),
+        ] {
+            assert!(fits(&keep, "eve.exe", &target), "{target:?}");
+            assert!(fits(&keep, "EVE.app", &target), "{target:?}");
+        }
+    }
+
+    #[test]
+    fn a_mark_that_cannot_be_written_or_removed_stops_before_the_program() {
+        for (app, plain) in [(App::plain(), true), (App::new(), false)] {
+            let keep = app.keep();
+            let mark = keep.join("kept-plain");
+            fs::create_dir_all(&mark).unwrap();
+            let target = if plain {
+                app.plain_target()
+            } else {
+                app.target()
+            };
+
+            let error = install(&app.new_program, &target, Some(&keep)).unwrap_err();
+
+            let UpdateError::Io(text) = error else {
+                panic!("expected Io, got {error:?}");
+            };
+            assert!(
+                text.starts_with(&mark.display().to_string()),
+                "{text:?} should name {mark:?}"
+            );
+            assert_eq!(fs::read(&app.program).unwrap(), b"old");
+            let folder = app.program.parent().unwrap();
+            assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_program_named_like_the_mark_is_refused() {
+        let app = App::new();
+        let program = app.program.with_file_name("kept-plain");
+        fs::rename(&app.program, &program).unwrap();
+        let keep = app.keep();
+        for target in [
+            Target::LinuxProgram(program.clone()),
+            Target::AppImage(program.clone()),
+        ] {
+            let result = install(&app.new_program, &target, Some(&keep));
+            assert!(matches!(result, Err(UpdateError::Io(_))), "{result:?}");
+            assert_eq!(fs::read(&program).unwrap(), b"old");
+            assert!(!keep.exists());
+        }
     }
 
     #[test]
