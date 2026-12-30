@@ -219,20 +219,32 @@ struct Eval {
     unpriced: Vec<TypeId>,
 }
 
-/// What one material costs at the amount its parent needs; `None` names the types that block it.
-struct Side {
-    total: Option<Money>,
-    unpriced: Vec<TypeId>,
+/// A type of the chain under a part, on the side it is costed at.
+struct Node<'a> {
+    type_id: TypeId,
+    /// How it is built; `None` when it is bought.
+    built: Option<(&'a Recipe, Modifier)>,
+    /// What blocks it when it is bought and has no price.
+    blocked: Vec<TypeId>,
 }
 
-impl Side {
-    fn buy(type_id: TypeId, total: Option<Money>) -> Side {
-        let unpriced = if total.is_none() {
-            vec![type_id]
-        } else {
-            Vec::new()
+/// The sum of costs; no amount once any of them is unknown, with the types that block it.
+struct Sum {
+    total: Option<Money>,
+    unpriced: BTreeSet<TypeId>,
+}
+
+impl Sum {
+    fn add(&mut self, cost: Option<Money>, blocked: &[TypeId]) -> Result<(), MakeOrBuyError> {
+        let Some(cost) = cost else {
+            self.total = None;
+            self.unpriced.extend(blocked);
+            return Ok(());
         };
-        Side { total, unpriced }
+        if let Some(total) = self.total {
+            self.total = Some(total.checked_add(cost).ok_or(MakeOrBuyError::Overflow)?);
+        }
+        Ok(())
     }
 }
 
@@ -316,14 +328,7 @@ impl<'i, 'a> Solver<'i, 'a> {
         let buy_total = buy_total?;
         let mut build = build?;
         let spare = spare_of(recipe, quantity)?;
-        let spare_value = match self.input.spare_price.get(&type_id) {
-            Some(price) if spare > 0 => Some(
-                price
-                    .checked_mul_qty(spare)
-                    .ok_or(MakeOrBuyError::Overflow)?,
-            ),
-            _ => None,
-        };
+        let spare_value = self.spare_value_of(type_id, spare)?;
         if let Ok(total) = build.total {
             let total = total
                 .checked_add(self.extra_at(type_id, quantity)?)
@@ -376,28 +381,21 @@ impl<'i, 'a> Solver<'i, 'a> {
         let runs = quantity.div_ceil(recipe.output_per_run);
         let jobs = split_jobs(runs, recipe.max_runs_per_job).map_err(MakeOrBuyError::Industry)?;
         let mut looped = false;
-        let mut known = Some(Money::ZERO);
-        let mut unpriced = BTreeSet::new();
-        for &(material, base) in &recipe.materials {
-            let units = split_quantity(base, jobs, modifier).map_err(MakeOrBuyError::Industry)?;
+        for &(material, _) in &recipe.materials {
             looped |= path.contains(&material);
             self.edges.insert((type_id, material));
-            // What this part's jobs take in the plan as it is.
-            let taken = match self.jobs.get(&type_id) {
-                Some(&jobs) => {
-                    split_quantity(base, jobs, modifier).map_err(MakeOrBuyError::Industry)?
-                }
-                None => 0,
-            };
-            let side = self.side_at(material, units, taken, path)?;
-            known = match (known, side.total) {
-                (Some(sum), Some(cost)) => {
-                    Some(sum.checked_add(cost).ok_or(MakeOrBuyError::Overflow)?)
-                }
-                _ => None,
-            };
-            unpriced.extend(side.unpriced);
         }
+        let mut chain = Vec::new();
+        self.walk(
+            recipe,
+            modifier,
+            jobs,
+            path,
+            &mut BTreeSet::new(),
+            &mut chain,
+        )?;
+        // Every type now comes before the types it is built from.
+        chain.reverse();
 
         let setup = match recipe.activity {
             Activity::Manufacturing => input.manufacturing.as_ref(),
@@ -414,12 +412,16 @@ impl<'i, 'a> Solver<'i, 'a> {
             .map_err(MakeOrBuyError::JobCost)?;
         let total = if looped {
             Err(Reason::Loop)
-        } else if let Some(materials) = known {
-            Ok(materials
-                .checked_add(step.cost.total)
-                .ok_or(MakeOrBuyError::Overflow)?)
         } else {
-            Err(Reason::MaterialsUnpriced(unpriced.into_iter().collect()))
+            let materials = self.materials_added(type_id, (recipe, modifier), jobs, &chain)?;
+            match materials.total {
+                Some(cost) => Ok(cost
+                    .checked_add(step.cost.total)
+                    .ok_or(MakeOrBuyError::Overflow)?),
+                None => Err(Reason::MaterialsUnpriced(
+                    materials.unpriced.into_iter().collect(),
+                )),
+            }
         };
         Ok(Build {
             total,
@@ -440,127 +442,213 @@ impl<'i, 'a> Solver<'i, 'a> {
             .ok_or(MakeOrBuyError::Overflow)
     }
 
-    /// What `quantity` units of a material add to the plan's cost when its parent needs them.
-    /// The rest of the plan may need the material too: stock is used up first, and what is left is
-    /// made in the same whole runs, so only the difference the parent makes is counted. `taken` is
-    /// what the parent takes of it in the plan as it is.
-    fn side_at(
+    /// Adds the types under a part's `recipe` to `chain`, each once and after everything it is
+    /// built from, and takes the decision of each that can be built.
+    fn walk(
         &mut self,
-        material: TypeId,
-        quantity: u64,
-        taken: u64,
-        path: &mut Vec<TypeId>,
-    ) -> Result<Side, MakeOrBuyError> {
-        let input = self.input;
-        // Cannot saturate below the truth: the plan's demand holds what the parent takes.
-        let others = self
-            .demand
-            .get(&material)
-            .copied()
-            .unwrap_or(0)
-            .saturating_sub(taken);
-        let all = others
-            .checked_add(quantity)
-            .ok_or(MakeOrBuyError::Overflow)?;
-        let held_stock = input.stock.get(&material).copied().unwrap_or(0);
-        // Cannot saturate: `all` is at least `others`, so it takes no less from the stock, and
-        // each take is at most what is asked for.
-        let from_stock = held_stock.min(all).saturating_sub(held_stock.min(others));
-        let already = others.saturating_sub(held_stock.min(others));
-        let make = all.saturating_sub(held_stock.min(all));
-        let stocked = match input.unit_price.get(&material) {
-            _ if from_stock == 0 => Some(Money::ZERO),
-            Some(unit) => Some(
-                unit.checked_mul_qty(from_stock)
-                    .ok_or(MakeOrBuyError::Overflow)?,
-            ),
-            None => None,
-        };
-        let new = quantity.saturating_sub(from_stock);
-        let rest = self.made_at(material, quantity, already, make, new, path)?;
-        let total = match (stocked, rest.total) {
-            (Some(stocked), Some(cost)) => {
-                Some(stocked.checked_add(cost).ok_or(MakeOrBuyError::Overflow)?)
-            }
-            _ => None,
-        };
-        let mut unpriced = rest.unpriced;
-        if stocked.is_none() {
-            unpriced.push(material);
-        }
-        Ok(Side { total, unpriced })
-    }
-
-    /// The cost of the `new` units of a material that are not in stock, on the side it is held at,
-    /// else on the side its own decision chose: buying them, or what making `make` units costs
-    /// over making `already`.
-    fn made_at(
-        &mut self,
-        material: TypeId,
-        quantity: u64,
-        already: u64,
-        make: u64,
-        new: u64,
-        path: &mut Vec<TypeId>,
-    ) -> Result<Side, MakeOrBuyError> {
-        let input = self.input;
-        let recipe = match recipe_of(input.recipes, material) {
-            // A part that needs itself can only be bought.
-            Some(recipe) if !path.contains(&material) => recipe,
-            _ => {
-                let total = self.buy_at(material, new)?;
-                return Ok(Side::buy(material, total));
-            }
-        };
-        // Taken even when the stock covers it all, so that the part has its decision.
-        let eval = self.choice_of(material, quantity, recipe, path)?;
-        if new == 0 {
-            return Ok(Side {
-                total: Some(Money::ZERO),
-                unpriced: Vec::new(),
-            });
-        }
-        let here = self.eval_at(&eval, material, make, recipe, path)?;
-        let held = input.held.get(&material).copied();
-        let build = match held {
-            // A part held as built that cannot be costed is bought.
-            Some(build) => build && here.decision.build_total.is_some(),
-            None => eval.decision.choice == Choice::Build,
-        };
-        let total = if !build {
-            self.buy_at(material, new)?
-        } else if already == 0 {
-            here.decision.build_total
-        } else {
-            let before = self.eval_at(&eval, material, already, recipe, path)?;
-            match (here.decision.build_total, before.decision.build_total) {
-                (Some(after), Some(before)) => {
-                    Some(after.checked_sub(before).ok_or(MakeOrBuyError::Overflow)?)
-                }
-                _ => None,
-            }
-        };
-        let unpriced = match (total, held) {
-            (Some(_), _) => Vec::new(),
-            (None, Some(false)) => vec![material],
-            (None, _) => here.unpriced,
-        };
-        Ok(Side { total, unpriced })
-    }
-
-    /// The part at `quantity` units: `eval` when it was taken at that many.
-    fn eval_at(
-        &mut self,
-        eval: &Eval,
-        type_id: TypeId,
-        quantity: u64,
         recipe: &Recipe,
+        modifier: Modifier,
+        jobs: JobSplit,
         path: &mut Vec<TypeId>,
-    ) -> Result<Eval, MakeOrBuyError> {
-        if eval.decision.quantity == quantity {
-            Ok(eval.clone())
-        } else {
-            self.evaluate(type_id, quantity, recipe, path)
+        seen: &mut BTreeSet<TypeId>,
+        chain: &mut Vec<Node<'a>>,
+    ) -> Result<(), MakeOrBuyError> {
+        let input = self.input;
+        for &(material, base) in &recipe.materials {
+            if path.contains(&material) || seen.contains(&material) {
+                continue;
+            }
+            seen.insert(material);
+            let mut node = Node {
+                type_id: material,
+                built: None,
+                blocked: vec![material],
+            };
+            if let Some(below) = recipe_of(input.recipes, material) {
+                let units =
+                    split_quantity(base, jobs, modifier).map_err(MakeOrBuyError::Industry)?;
+                let eval = self.choice_of(material, units, below, path)?;
+                let held = input.held.get(&material).copied();
+                let build = match held {
+                    // A part held as built that cannot be costed is bought.
+                    Some(build) => build && eval.decision.build_total.is_some(),
+                    None => eval.decision.choice == Choice::Build,
+                };
+                // A part that needs one above it can only be bought.
+                let looped = below.materials.iter().any(|(next, _)| path.contains(next));
+                if held != Some(false) {
+                    node.blocked = eval.unpriced;
+                }
+                if let Some(&own) = input.modifiers.get(&material)
+                    && build
+                    && !looped
+                {
+                    node.built = Some((below, own));
+                    let runs = units.div_ceil(below.output_per_run);
+                    let next = split_jobs(runs, below.max_runs_per_job)
+                        .map_err(MakeOrBuyError::Industry)?;
+                    path.push(material);
+                    let walked = self.walk(below, own, next, path, seen, chain);
+                    path.pop();
+                    walked?;
+                }
+            }
+            chain.push(node);
+        }
+        Ok(())
+    }
+
+    /// What a part's materials add to the plan's cost when it is built in `jobs`. The rest of the
+    /// plan, and several parts below this one, may need the same types. So each type of the chain
+    /// is costed once, as the difference between the plan's demand for it without the part and
+    /// with it.
+    fn materials_added(
+        &self,
+        type_id: TypeId,
+        (recipe, modifier): (&Recipe, Modifier),
+        jobs: JobSplit,
+        chain: &[Node<'a>],
+    ) -> Result<Sum, MakeOrBuyError> {
+        let planned: BTreeMap<TypeId, u64> = chain
+            .iter()
+            .map(|node| {
+                let units = self.demand.get(&node.type_id).copied().unwrap_or(0);
+                (node.type_id, units)
+            })
+            .collect();
+        let mut without = planned.clone();
+        let mut with = planned;
+        let own = self.jobs.get(&type_id).copied();
+        swap_jobs(&mut without, recipe, modifier, own, None)?;
+        swap_jobs(&mut with, recipe, modifier, own, Some(jobs))?;
+
+        let mut sum = Sum {
+            total: Some(Money::ZERO),
+            unpriced: BTreeSet::new(),
+        };
+        for node in chain {
+            let before = without.get(&node.type_id).copied().unwrap_or(0);
+            let after = with.get(&node.type_id).copied().unwrap_or(0);
+            // The demand for this type is final here: what needs it came earlier.
+            let planned = self.jobs.get(&node.type_id).copied();
+            let below = recipe_of(self.input.recipes, node.type_id);
+            let own_modifier = self.input.modifiers.get(&node.type_id).copied();
+            if let (Some(below), Some(own_modifier)) = (below, own_modifier) {
+                for (demand, units) in [(&mut without, before), (&mut with, after)] {
+                    let jobs = match node.built {
+                        Some(_) => Some(self.jobs_for(node.type_id, below, units)?),
+                        None => None,
+                    };
+                    swap_jobs(demand, below, own_modifier, planned, jobs)?;
+                }
+            }
+            if before != after {
+                self.add_change(node, before, after, &mut sum)?;
+            }
+        }
+        Ok(sum)
+    }
+
+    /// The jobs that make what the stock does not cover of `units`.
+    fn jobs_for(
+        &self,
+        type_id: TypeId,
+        recipe: &Recipe,
+        units: u64,
+    ) -> Result<JobSplit, MakeOrBuyError> {
+        let (_, make) = self.split_stock(type_id, units);
+        let runs = make.div_ceil(recipe.output_per_run);
+        split_jobs(runs, recipe.max_runs_per_job).map_err(MakeOrBuyError::Industry)
+    }
+
+    /// The units of a demand that the stock covers, and the rest.
+    fn split_stock(&self, type_id: TypeId, units: u64) -> (u64, u64) {
+        let held = self.input.stock.get(&type_id).copied().unwrap_or(0);
+        let taken = held.min(units);
+        // Cannot saturate: `taken` is at most `units`.
+        (taken, units.saturating_sub(taken))
+    }
+
+    /// Adds what it costs that the demand for a type goes from `before` to `after` units.
+    fn add_change(
+        &self,
+        node: &Node<'a>,
+        before: u64,
+        after: u64,
+        sum: &mut Sum,
+    ) -> Result<(), MakeOrBuyError> {
+        let (stock_before, rest_before) = self.split_stock(node.type_id, before);
+        let (stock_after, rest_after) = self.split_stock(node.type_id, after);
+        // Neither can saturate: more demand takes no less from the stock and leaves no less.
+        let stocked = stock_after.saturating_sub(stock_before);
+        if stocked > 0 {
+            let cost = match self.input.unit_price.get(&node.type_id) {
+                Some(unit) => Some(
+                    unit.checked_mul_qty(stocked)
+                        .ok_or(MakeOrBuyError::Overflow)?,
+                ),
+                None => None,
+            };
+            sum.add(cost, &[node.type_id])?;
+        }
+        if rest_after == rest_before {
+            return Ok(());
+        }
+        let cost = match node.built {
+            None => self.buy_at(node.type_id, rest_after.saturating_sub(rest_before))?,
+            Some((recipe, _)) => {
+                let after = self.making(node.type_id, recipe, rest_after)?;
+                let before = self.making(node.type_id, recipe, rest_before)?;
+                match (after, before) {
+                    (Some(after), Some(before)) => {
+                        Some(after.checked_sub(before).ok_or(MakeOrBuyError::Overflow)?)
+                    }
+                    _ => None,
+                }
+            }
+        };
+        sum.add(cost, &node.blocked)
+    }
+
+    /// What making `quantity` units of a built type costs beside its materials: the job and any
+    /// further cost, less the value of the spare units. `None` without a facility.
+    fn making(
+        &self,
+        type_id: TypeId,
+        recipe: &Recipe,
+        quantity: u64,
+    ) -> Result<Option<Money>, MakeOrBuyError> {
+        if quantity == 0 {
+            return Ok(Some(Money::ZERO));
+        }
+        let setup = match recipe.activity {
+            Activity::Manufacturing => self.input.manufacturing.as_ref(),
+            Activity::Reaction => self.input.reaction.as_ref(),
+        };
+        let Some(setup) = setup else {
+            return Ok(None);
+        };
+        let runs = quantity.div_ceil(recipe.output_per_run);
+        let jobs = split_jobs(runs, recipe.max_runs_per_job).map_err(MakeOrBuyError::Industry)?;
+        let step = step_cost(&recipe.materials, &jobs, self.input.adjusted, setup)
+            .map_err(MakeOrBuyError::JobCost)?;
+        let credit = self.spare_value_of(type_id, spare_of(recipe, quantity)?)?;
+        step.cost
+            .total
+            .checked_add(self.extra_at(type_id, quantity)?)
+            .and_then(|sum| sum.checked_sub(credit.unwrap_or(Money::ZERO)))
+            .map(Some)
+            .ok_or(MakeOrBuyError::Overflow)
+    }
+
+    /// What spare units are worth on the market; `None` without any or without a price.
+    fn spare_value_of(&self, type_id: TypeId, spare: u64) -> Result<Option<Money>, MakeOrBuyError> {
+        match self.input.spare_price.get(&type_id) {
+            Some(price) if spare > 0 => price
+                .checked_mul_qty(spare)
+                .map(Some)
+                .ok_or(MakeOrBuyError::Overflow),
+            _ => Ok(None),
         }
     }
 
@@ -601,6 +689,32 @@ impl<'i, 'a> Solver<'i, 'a> {
             .ok_or(MakeOrBuyError::Overflow)?;
         Ok(Some(total))
     }
+}
+
+/// Changes the demand for each material of `recipe` that is counted in `demand`: what the plan's
+/// jobs of the part take comes off, and what `jobs` take is added.
+fn swap_jobs(
+    demand: &mut BTreeMap<TypeId, u64>,
+    recipe: &Recipe,
+    modifier: Modifier,
+    planned: Option<JobSplit>,
+    jobs: Option<JobSplit>,
+) -> Result<(), MakeOrBuyError> {
+    let take = |base, jobs: Option<JobSplit>| match jobs {
+        Some(jobs) => split_quantity(base, jobs, modifier).map_err(MakeOrBuyError::Industry),
+        None => Ok(0),
+    };
+    for &(material, base) in &recipe.materials {
+        let Some(units) = demand.get_mut(&material) else {
+            continue;
+        };
+        // The plan's demand holds what the plan's jobs take, so it cannot go below zero.
+        *units = units
+            .checked_sub(take(base, planned)?)
+            .and_then(|left| left.checked_add(take(base, jobs).ok()?))
+            .ok_or(MakeOrBuyError::Overflow)?;
+    }
+    Ok(())
 }
 
 /// The units that whole runs make over `quantity`.
@@ -1072,6 +1186,59 @@ mod tests {
         assert_eq!(result[&A].build_total, Some(isk("20000")));
         assert_eq!(result[&C].quantity, 200);
         assert_eq!(result[&C].build_total, Some(isk("-80000")));
+    }
+
+    #[test]
+    fn a_material_two_parts_of_one_product_share_is_counted_once() {
+        // A and B each take 100 C per unit. C is made 10,000 at a time from 90,000 M at 10.
+        const C: TypeId = 600;
+        let mut world = World::standard();
+        world.freight = None;
+        world.adjusted.clear();
+        world
+            .recipes
+            .insert(PRODUCT, recipe(1, 100, &[(A, 1), (B, 1)]));
+        world.recipes.insert(A, recipe(1, 100, &[(C, 100)]));
+        world.recipes.insert(B, recipe(1, 100, &[(C, 100)]));
+        world.recipes.insert(C, recipe(10_000, 100, &[(M, 90_000)]));
+        world.modifiers.insert(B, Modifier::one());
+        world.modifiers.insert(C, Modifier::one());
+        world.unit_price = BTreeMap::from([
+            (A, isk("1000")),
+            (B, isk("1000")),
+            (C, isk("100")),
+            (M, isk("10")),
+        ]);
+        world.spare_price = BTreeMap::from([(C, isk("100"))]);
+        for part in [A, B, C] {
+            world.build.insert(part);
+            world.held.insert(part, true);
+        }
+        let result = world.decided();
+        // One run of C for both: 900,000 of M, less 9,600 spare at 100.
+        assert_eq!(result[&PRODUCT].build_total, Some(isk("-60000")));
+        // Without A the run is still made for B, and 200 more C are spare.
+        assert_eq!(result[&A].build_total, Some(isk("20000")));
+
+        // The same while A, B and C are bought: each takes its cheaper side, and the run is one.
+        world.build.clear();
+        world.held.clear();
+        let result = world.decided();
+        assert_eq!(result[&PRODUCT].build_total, Some(isk("-60000")));
+    }
+
+    #[test]
+    fn stock_two_levels_of_a_product_share_is_used_once() {
+        let mut world = World::standard();
+        world.adjusted.clear();
+        world
+            .recipes
+            .insert(PRODUCT, recipe(1, 100, &[(A, 1), (M, 100)]));
+        world.build.insert(A);
+        world.held.insert(A, true);
+        world.stock.insert(M, 100);
+        // The product takes 200 M and A's run 100: 100 from stock at 9, 200 delivered at 10.09.
+        assert_eq!(world.decided()[&PRODUCT].build_total, Some(isk("2918")));
     }
 
     #[test]
