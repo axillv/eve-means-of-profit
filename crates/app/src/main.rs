@@ -1,13 +1,15 @@
 use std::env;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use eve_means_of_profit::data_folder::lock::{self, Lock};
 use eve_means_of_profit::data_folder::{self, GateAction, GateRequest};
 use eve_means_of_profit::session::{EveAccess, LiveEve, close_logins};
 use eve_means_of_profit::settings_window::VERSION;
@@ -24,6 +26,11 @@ use mop_update::install::Target;
 const LOGIN_CLOSE_WAIT: Duration =
     Duration::from_secs(mop_esi::http::TIMEOUT.as_secs().saturating_add(5));
 const NO_HOME: &str = "no home folder to keep the data in";
+
+/// The lock that keeps this the only running copy, held until the process ends.
+static INSTANCE_LOCK: OnceLock<File> = OnceLock::new();
+/// The lock on the data folder in use, held until the process ends.
+static DATA_FOLDER_LOCK: OnceLock<File> = OnceLock::new();
 
 /// The login shared with the worker, sent once the app has opened it.
 type LoginHandle = Arc<Mutex<Box<dyn EveAccess>>>;
@@ -138,17 +145,49 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let default_data_dir = dirs.data_dir().to_path_buf();
     let config_dir = dirs.config_dir().to_path_buf();
-    let (data_dir, notices) = match data_folder::prepare_start(&config_dir, &default_data_dir) {
+    // Before anything is read or written: a second start must not touch a move in progress.
+    let mut early_notices = Vec::new();
+    match lock::lock_instance(&config_dir) {
+        Lock::Held(file) => {
+            INSTANCE_LOCK.get_or_init(|| file);
+        }
+        Lock::Busy => {
+            show_info(lock::ALREADY_OPEN_TEXT);
+            return Ok(());
+        }
+        Lock::Unavailable(error) => {
+            early_notices.extend(data_folder::skip_move(&config_dir, &error));
+        }
+    }
+    let (data_dir, start_notices) = match data_folder::prepare_start(&config_dir, &default_data_dir)
+    {
         data_folder::Start::Open { data_dir, notices } => (data_dir, notices),
         data_folder::Start::Gate {
             folder,
             state,
             notices,
-        } => match show_folder_gate(&config_dir, &folder, state) {
+        } => match show_folder_gate(&config_dir, &default_data_dir, &folder, state) {
             Some(folder) => (folder, notices),
             None => return Ok(()),
         },
+        data_folder::Start::Stop { text } => {
+            show_info(&text);
+            return Ok(());
+        }
     };
+    match lock::lock_data_folder(&data_dir) {
+        Lock::Held(file) => {
+            DATA_FOLDER_LOCK.get_or_init(|| file);
+        }
+        Lock::Busy => {
+            show_info(lock::ALREADY_OPEN_TEXT);
+            return Ok(());
+        }
+        // A drive without locks: the lock on the settings folder still holds.
+        Lock::Unavailable(_) => {}
+    }
+    let mut notices = early_notices;
+    notices.extend(start_notices);
     if let Ok((log, _)) = logfile::Log::open(&data_dir, system_clock()) {
         logfile::install(log);
     }
@@ -228,6 +267,7 @@ fn run(
         market: Box::new(mop_market::http::UreqHttp::new()),
     };
     let (login_out, login_in) = mpsc::channel();
+    let (opened_data, opened_config) = (data_dir.to_path_buf(), config_dir.to_path_buf());
     let end = Arc::new(EndSteps::new(data_dir, config_dir, login_in, closing));
     let end_in_app = Arc::clone(&end);
     let icon = window_icon()?;
@@ -252,6 +292,13 @@ fn run(
                 }
             };
             app.shared_mut().notices.extend(notices);
+            // The database in the data folder is open, so the copy a move left can go.
+            if let Some(notice) =
+                data_folder::remove_old_copy(&opened_config, &opened_data, app.started_fresh())
+            {
+                logfile::write("notice", &notice.text);
+                app.shared_mut().notices.push(notice);
+            }
             login_out.send(app.shared_mut().session.eve())?;
             use_computer_style(app.shared_mut(), &cc.egui_ctx);
             if first_start {
@@ -287,7 +334,7 @@ fn run(
     Ok(())
 }
 
-/// The small start-up window shown while the chosen data folder is missing or read-only.
+/// The small start-up window shown while the chosen data folder cannot be opened.
 struct FolderGateApp {
     gate: data_folder::Gate,
     style: Style,
@@ -324,7 +371,7 @@ impl eframe::App for FolderGateApp {
         match data_folder::gate_view(ui, &self.style, &self.gate) {
             GateRequest::None => {}
             GateRequest::TryAgain => {
-                let action = self.gate.try_again(&mut data_folder::check_folder);
+                let action = self.gate.try_again();
                 self.apply(ui, action);
             }
             GateRequest::ChooseFolder => {
@@ -343,6 +390,7 @@ impl eframe::App for FolderGateApp {
 /// Runs the gate window and returns the folder to open, or `None` when the player quit.
 fn show_folder_gate(
     config_dir: &Path,
+    default_data_dir: &Path,
     folder: &Path,
     state: data_folder::FolderState,
 ) -> Option<PathBuf> {
@@ -361,7 +409,12 @@ fn show_folder_gate(
         viewport,
         ..Default::default()
     };
-    let gate = data_folder::Gate::new(config_dir.to_path_buf(), folder.to_path_buf(), state);
+    let gate = data_folder::Gate::new(
+        config_dir.to_path_buf(),
+        default_data_dir.to_path_buf(),
+        folder.to_path_buf(),
+        state,
+    );
     let result = eframe::run_native(
         "EVE Means of Profit",
         options,

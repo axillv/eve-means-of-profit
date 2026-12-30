@@ -1209,6 +1209,8 @@ pub struct App {
     quitting: bool,
     /// Whether a close that really ends the app was seen.
     close_handled: bool,
+    /// Whether the start set an earlier test build's database aside and made a new one.
+    started_fresh: bool,
     /// Hides the app instead of closing it; returns false when hiding is not possible.
     hide: Option<Box<dyn Fn() -> bool>>,
     /// Steps run once when the system ends the app without a close the app handled.
@@ -1292,6 +1294,7 @@ impl App {
         let now = (config.clock)();
         let opened = Store::open(&config.data_dir.join(USER_DB), now)?;
         let notices = fresh_start_notice(opened.started_fresh.as_ref());
+        let started_fresh = opened.started_fresh.is_some();
         let mut store = opened.store;
         let recorder = Arc::new(history::Recorder::open(
             &config.data_dir.join(USER_DB),
@@ -1372,6 +1375,7 @@ impl App {
             update_lock: None,
             quitting: false,
             close_handled: false,
+            started_fresh,
             hide: None,
             end_steps: None,
         };
@@ -1389,6 +1393,11 @@ impl App {
         } else if update_due(last_sde_check, now) {
             self.spawn_check(false);
         }
+    }
+
+    /// Whether this start made a new database in place of one it set aside.
+    pub fn started_fresh(&self) -> bool {
+        self.started_fresh
     }
 
     /// The state the pages and windows share, for code that drives the app from outside.

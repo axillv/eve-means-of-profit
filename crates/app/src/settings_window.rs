@@ -88,10 +88,12 @@ pub(crate) struct Panel {
     folder_dialog: Option<FolderDialog>,
 }
 
-/// The Change data folder window's state: the chosen folder and an action error.
+/// The Change data folder window's state: the chosen folder, what was found there when it was
+/// chosen, and an action error.
 #[derive(Debug, Default)]
 struct FolderDialog {
     chosen: Option<PathBuf>,
+    ready: Readiness,
     error: Option<String>,
 }
 
@@ -291,8 +293,9 @@ fn data_rows(panel: &mut Panel, rows: &mut FormRows<'_>, cx: &mut Shared) {
 }
 
 /// How the chosen folder will be used once it is validated.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Readiness {
+    #[default]
     None,
     Refused(String),
     Move,
@@ -390,7 +393,7 @@ fn show_folder_dialog(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     }
     let current = cx.data_dir.clone();
     let chosen = dialog.chosen.clone();
-    let ready = readiness(&current, chosen.as_deref());
+    let ready = dialog.ready.clone();
     let error = dialog.error.clone().or_else(|| match &ready {
         Readiness::Refused(text) => Some(text.clone()),
         Readiness::None | Readiness::Move | Readiness::UseExisting => None,
@@ -449,6 +452,7 @@ fn show_folder_dialog(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
             if let Some(path) = pick_folder(ui.ctx())
                 && let Some(dialog) = panel.folder_dialog.as_mut()
             {
+                dialog.ready = readiness(&current, Some(&path));
                 dialog.chosen = Some(path);
                 dialog.error = None;
             }
@@ -458,10 +462,12 @@ fn show_folder_dialog(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
             if let Some(dialog) = panel.folder_dialog.as_mut() {
                 match folder {
                     Some(path) => {
+                        dialog.ready = readiness(&current, Some(&path));
                         dialog.chosen = Some(path);
                         dialog.error = None;
                     }
                     None => {
+                        dialog.ready = Readiness::None;
                         dialog.chosen = None;
                         dialog.error = Some(NEXT_TO_APP_FAILED.to_owned());
                     }
@@ -487,6 +493,16 @@ fn confirm_folder_change(
     let Some(chosen) = chosen else {
         return;
     };
+    // The folder may have changed since it was chosen. The window then shows what is there now,
+    // and nothing is written until the player confirms that.
+    let now = readiness(current, Some(chosen));
+    if now != *ready {
+        if let Some(dialog) = panel.folder_dialog.as_mut() {
+            dialog.ready = now;
+            dialog.error = None;
+        }
+        return;
+    }
     let change = match ready {
         Readiness::Move => FolderChange::Move {
             from: current.to_path_buf(),
@@ -1245,6 +1261,31 @@ mod tests {
         assert!(disabled(&harness, "Move and restart"));
         assert_eq!(entries(&tree.config), Vec::<String>::new());
         assert!(!data_folder::has_pending(&tree.config));
+    }
+
+    #[test]
+    fn a_chosen_folder_is_checked_again_only_when_the_change_is_confirmed() {
+        let tree = DialogTree::new();
+        let chosen = tree.sibling("new-data");
+        fs::create_dir_all(&chosen).expect("the chosen folder");
+        let mut harness = tree.harness();
+        open_change(&mut harness);
+        choose(&mut harness, Some(chosen.clone()));
+
+        fs::write(chosen.join("keep.txt"), b"keep").expect("a file arrives");
+        harness.run_steps(4);
+        assert!(
+            !shown(&harness, data_folder::EMPTY_FOLDER_NOTICE),
+            "the folder is not read on every frame"
+        );
+
+        harness.get_by_label("Move and restart").click();
+        harness.run_steps(2);
+
+        assert!(shown(&harness, data_folder::EMPTY_FOLDER_NOTICE));
+        assert!(disabled(&harness, "Move and restart"));
+        assert!(!data_folder::has_pending(&tree.config));
+        assert!(!restart_asked(&harness));
     }
 
     #[test]
