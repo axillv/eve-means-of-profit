@@ -240,7 +240,7 @@ public static extern uint GetWindowThreadProcessId(IntPtr window, out uint proce
         Write-Host "No line for the start step '$($steps[$next])' after the steps before it"
         $failed = $true
       }
-      if (@($lines | Where-Object { $_.Contains(' graphics ') }).Count -eq 0) {
+      if (@($lines | Where-Object { $_ -match '^\S+ \S+ graphics ' }).Count -eq 0) {
         Write-Host 'No graphics line in the app log'
         $failed = $true
       }
