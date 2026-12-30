@@ -7,6 +7,7 @@ use mop_sde::{RouteKind, Sde, SdeError};
 use mop_store::hubs::Hauling;
 use mop_store::{RouteEnd, RoutePlace, RouteRow, ServiceRow, Store, StoreError, matching_routes};
 
+use crate::freight_presets::Preset;
 use crate::session::Session;
 
 use super::data::{PageData, PageHub};
@@ -444,6 +445,30 @@ pub fn save_service(
         .map_err(failed)
 }
 
+/// Adds a preset's service to the route between the systems of two places, adding the route when
+/// it does not exist. A route that already has a service of that name is left as it is.
+pub fn add_preset(
+    store: &mut Store,
+    sde: Option<&Sde>,
+    session: &Session,
+    from_station: i64,
+    to_station: i64,
+    preset: &Preset,
+) -> Result<i64, String> {
+    let (from_system, to_system) = known_systems(sde, session, from_station, to_station)?;
+    let failed = |error: StoreError| format!("Could not save the service: {error}");
+    let route_id = system_route(store, from_system, to_system).map_err(failed)?;
+    store
+        .add_service(route_id, preset.name, &preset.card, preset.route_kind, None)
+        .map_err(|error| {
+            if matches!(error, StoreError::NameTaken(_)) {
+                error.to_string()
+            } else {
+                failed(error)
+            }
+        })
+}
+
 /// The systems a service saved between two places would join.
 fn known_systems(
     sde: Option<&Sde>,
@@ -557,6 +582,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::freight_presets::PRESETS;
     use mop_core::freight::{CargoLine, Packing, RateCard, quote};
     use mop_core::money::{Money, Rate};
     use mop_core::volume::Volume;
@@ -1326,5 +1352,34 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_preset_is_added_once_to_the_route_between_the_two_systems() {
+        let (dir, sde) = stations();
+        let mut store = store(&dir);
+        forge_route(&mut store);
+        let [courier, _] = &PRESETS;
+        let session = no_session();
+        let id = add_preset(&mut store, Some(&sde), &session, JITA, KIAINTI, courier)
+            .expect("the preset is added");
+        let error = add_preset(&mut store, Some(&sde), &session, JITA, KIAINTI, courier)
+            .expect_err("the name is taken");
+        assert_eq!(error, StoreError::NameTaken("PushX".to_owned()).to_string());
+        let pair = store
+            .routes()
+            .expect("routes")
+            .into_iter()
+            .find(|route| {
+                route.from == RouteEnd::System(JITA_SYSTEM)
+                    && route.to == RouteEnd::System(KIAINTI_SYSTEM)
+            })
+            .expect("the route between the systems");
+        let services = store.services(pair.id).expect("services");
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].id, id);
+        assert_eq!(services[0].card, courier.card);
+        assert_eq!(services[0].route_kind, RouteKind::HighSecOnly);
+        assert_eq!(services[0].jumps_override, None);
     }
 }
