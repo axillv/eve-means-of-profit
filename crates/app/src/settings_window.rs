@@ -1,20 +1,22 @@
-//! The Display and About sections of the Settings page: the interface size, the height of table
-//! rows, the rail's look, how numbers are written, the checks for a new version, the data folder
-//! with its backup and log, and what the app is.
+//! The Display, Data and logs and About sections of the Settings page: the interface size, the
+//! height of table rows, the rail's look, how numbers are written, the checks for a new version,
+//! the data folder with its backup, log and change-folder window, and what the app is.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use egui::{Align, Color32, Label, Layout, RichText, Ui};
+use egui::{Align, Color32, Context, Id, Key, Label, Layout, Modifiers, RichText, Ui};
 use mop_core::money::Money;
 use mop_store::{Density, InterfaceSize, Store};
 
 use crate::Shared;
-use crate::kit::cards::{FormRows, dialog_form_card, note};
+use crate::data_folder::{self, DestinationCheck, FolderChange};
+use crate::kit::cards::{FormRows, dialog_form_card, dialog_width, form_rows, note};
 use crate::kit::controls::choices;
 use crate::kit::fmt::{self, Separators};
 use crate::kit::numbers::{self, NumberStyle};
+use crate::kit::{ButtonKind, add_button, add_enabled_button};
 use crate::request_new_version_check;
 use crate::setup::{number_style, parts};
 use crate::status::Notice;
@@ -47,17 +49,58 @@ pub const NOT_ENDORSED: &str = "EVE Means of Profit is not made or endorsed by F
 /// The width of the label column on the About card, in points: its labels are the longest.
 const ABOUT_LABEL: f32 = 150.0;
 
-/// What the Display section keeps between frames.
+/// The width of the Change data folder window, in points.
+const FOLDER_DIALOG_WIDTH: f32 = 660.0;
+/// The label column of the Change data folder rows, in points.
+const FOLDER_LABEL: f32 = 120.0;
+/// The muted text in the New folder row while no folder is chosen.
+const NO_FOLDER_CHOSEN: &str = "No folder chosen";
+/// The error in the Change data folder window when the app's own folder cannot be found.
+const NEXT_TO_APP_FAILED: &str = "Could not find the app's folder.";
+/// The error when the chosen folder cannot be written to or created.
+const UNWRITABLE_NOTICE: &str = "Could not write to that folder. Choose another folder.";
+/// What a move does to the data folder.
+const MOVES_ALL: &str = "Everything in the data folder";
+/// What using an existing data folder does to it.
+const MOVES_NONE: &str = "Nothing is moved";
+/// The footer note for a move.
+const RESTART_AFTER_MOVE: &str = "The app restarts after the move";
+/// The footer note for using an existing data folder.
+const RESTART_AND_USE: &str = "The app restarts and uses that folder";
+
+/// Put in the egui context's temporary memory to answer the folder picker in a test instead of
+/// opening the native picker. The first read removes it; `None` stands for cancelling the picker.
+#[derive(Debug, Clone, Default)]
+pub struct StubPickFolder(pub Option<PathBuf>);
+
+/// Put in the egui context's temporary memory by the Change data folder tests to answer the
+/// `Next to the app` button. The first read removes it; `None` stands for no folder found.
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+struct StubNextToApp(Option<PathBuf>);
+
+/// What the Display and Data and logs sections keep between frames.
 #[derive(Debug, Default)]
 pub(crate) struct Panel {
     /// Whether the app checks for a new version at start, once it has been read.
     check_at_start: Option<bool>,
+    /// The Change data folder window while it is open.
+    folder_dialog: Option<FolderDialog>,
+}
+
+/// The Change data folder window's state: the chosen folder and an action error.
+#[derive(Debug, Default)]
+struct FolderDialog {
+    chosen: Option<PathBuf>,
+    error: Option<String>,
 }
 
 impl Panel {
-    /// Reads the saved choices again the next time the section draws.
+    /// Reads the saved choices again the next time the section draws and closes the Change data
+    /// folder window.
     pub(crate) fn refresh(&mut self) {
         self.check_at_start = None;
+        self.folder_dialog = None;
     }
 }
 
@@ -69,8 +112,18 @@ pub(crate) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     dialog_form_card(ui, &style, "Numbers", |rows| number_rows(rows, cx));
     ui.add_space(space::M);
     dialog_form_card(ui, &style, "Updates", |rows| update_rows(panel, rows, cx));
-    ui.add_space(space::M);
-    dialog_form_card(ui, &style, "Data and logs", |rows| data_rows(rows, cx));
+}
+
+/// Draws the Data and logs section: the data folder with its backup and log, and the Change data
+/// folder window while it is open.
+pub(crate) fn show_data_logs(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
+    let style = cx.style;
+    dialog_form_card(ui, &style, "Data and logs", |rows| {
+        data_rows(panel, rows, cx);
+    });
+    if panel.folder_dialog.is_some() {
+        show_folder_dialog(panel, ui, cx);
+    }
 }
 
 /// One row of choices. Returns the choice the player picked, when it is not the current one.
@@ -173,11 +226,16 @@ fn update_rows(panel: &mut Panel, rows: &mut FormRows<'_>, cx: &mut Shared) {
 }
 
 /// The data folder, the backup and the log, each with its buttons at the right.
-fn data_rows(rows: &mut FormRows<'_>, cx: &mut Shared) {
+fn data_rows(panel: &mut Panel, rows: &mut FormRows<'_>, cx: &mut Shared) {
     let style = cx.style;
     let data_dir = cx.data_dir.clone();
     rows.narrow("Data folder", |ui| {
         parts::from_right(ui, |ui| {
+            if parts::small(ui, &style, "Change folder") {
+                panel
+                    .folder_dialog
+                    .get_or_insert_with(FolderDialog::default);
+            }
             if parts::small(ui, &style, "Open folder")
                 && let Err(error) = open_data_folder(&data_dir)
             {
@@ -230,6 +288,251 @@ fn data_rows(rows: &mut FormRows<'_>, cx: &mut Shared) {
             cut_text(ui, "Holds no logins", style.mute);
         });
     });
+}
+
+/// How the chosen folder will be used once it is validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Readiness {
+    None,
+    Refused(String),
+    Move,
+    UseExisting,
+}
+
+/// Validates `chosen` against `current` and checks the app could write there without creating it.
+fn readiness(current: &Path, chosen: Option<&Path>) -> Readiness {
+    let Some(chosen) = chosen else {
+        return Readiness::None;
+    };
+    let destination = match data_folder::check_destination(current, chosen) {
+        DestinationCheck::Refused(text) => return Readiness::Refused(text),
+        DestinationCheck::Move => Readiness::Move,
+        DestinationCheck::UseExisting => Readiness::UseExisting,
+    };
+    if data_folder::check_destination_writable(chosen).is_err() {
+        return Readiness::Refused(UNWRITABLE_NOTICE.to_owned());
+    }
+    destination
+}
+
+/// What the player pressed in the Change data folder window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialogAction {
+    None,
+    ChooseFolder,
+    NextToApp,
+    Cancel,
+    Confirm,
+}
+
+/// Draws the body rows of the Change data folder window and records a row button press.
+fn draw_folder_dialog_body(
+    ui: &mut Ui,
+    style: &Style,
+    current: &Path,
+    chosen: Option<&Path>,
+    ready: &Readiness,
+    error: Option<&str>,
+    body_action: &mut DialogAction,
+) {
+    let moves = match ready {
+        Readiness::UseExisting => MOVES_NONE,
+        Readiness::None | Readiness::Move | Readiness::Refused(_) => MOVES_ALL,
+    };
+    form_rows(ui, style, |rows| {
+        rows.at("Current folder", FOLDER_LABEL, |ui| {
+            let folder = crate::shown_path_or(ui, || shown_folder(current));
+            cut_text(ui, &folder, style.mute);
+        });
+        rows.at("New folder", FOLDER_LABEL, |ui| {
+            parts::from_right(ui, |ui| {
+                if parts::small(ui, style, "Next to the app") {
+                    *body_action = DialogAction::NextToApp;
+                }
+                if parts::small(ui, style, "Choose folder…") {
+                    *body_action = DialogAction::ChooseFolder;
+                }
+                match chosen {
+                    Some(path) => cut_text(ui, &path.display().to_string(), style.text),
+                    None => cut_text(ui, NO_FOLDER_CHOSEN, style.mute),
+                }
+            });
+        });
+        rows.at("Moves", FOLDER_LABEL, |ui| {
+            parts::mute(ui, style, moves);
+        });
+    });
+    if let Some(error) = error {
+        ui.add_space(space::S);
+        ui.horizontal(|ui| {
+            ui.add_space(space::L);
+            ui.add(
+                Label::new(
+                    RichText::new(error)
+                        .font(text::BODY.font())
+                        .color(style.neg),
+                )
+                .wrap(),
+            );
+        });
+    }
+}
+
+/// Draws the Change data folder window and applies the button the player pressed.
+fn show_folder_dialog(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
+    let style = cx.style;
+    let Some(dialog) = panel.folder_dialog.as_ref() else {
+        return;
+    };
+    if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+        panel.folder_dialog = None;
+        return;
+    }
+    let current = cx.data_dir.clone();
+    let chosen = dialog.chosen.clone();
+    let ready = readiness(&current, chosen.as_deref());
+    let error = dialog.error.clone().or_else(|| match &ready {
+        Readiness::Refused(text) => Some(text.clone()),
+        Readiness::None | Readiness::Move | Readiness::UseExisting => None,
+    });
+    let restart = match &ready {
+        Readiness::UseExisting => RESTART_AND_USE,
+        Readiness::None | Readiness::Move | Readiness::Refused(_) => RESTART_AFTER_MOVE,
+    };
+    let (primary, can_confirm) = match &ready {
+        Readiness::UseExisting => ("Use this folder", true),
+        Readiness::Move => ("Move and restart", true),
+        Readiness::None | Readiness::Refused(_) => ("Move and restart", false),
+    };
+    let mut body_action = DialogAction::None;
+    let mut footer_action = DialogAction::None;
+    let close = dialog_width(
+        ui.ctx(),
+        &style,
+        Id::new("change data folder"),
+        "Change data folder",
+        FOLDER_DIALOG_WIDTH,
+        |ui| {
+            draw_folder_dialog_body(
+                ui,
+                &style,
+                &current,
+                chosen.as_deref(),
+                &ready,
+                error.as_deref(),
+                &mut body_action,
+            );
+        },
+        |ui| {
+            parts::mute(ui, &style, restart);
+        },
+        |ui| {
+            if add_enabled_button(ui, &style, can_confirm, primary, ButtonKind::Primary).clicked() {
+                footer_action = DialogAction::Confirm;
+            }
+            if add_button(ui, &style, "Cancel", ButtonKind::Plain).clicked() {
+                footer_action = DialogAction::Cancel;
+            }
+        },
+    );
+    let action = if body_action == DialogAction::None {
+        footer_action
+    } else {
+        body_action
+    };
+    if close || action == DialogAction::Cancel {
+        panel.folder_dialog = None;
+        return;
+    }
+    match action {
+        DialogAction::ChooseFolder => {
+            if let Some(path) = pick_folder(ui.ctx())
+                && let Some(dialog) = panel.folder_dialog.as_mut()
+            {
+                dialog.chosen = Some(path);
+                dialog.error = None;
+            }
+        }
+        DialogAction::NextToApp => {
+            let folder = next_to_app_folder(ui.ctx());
+            if let Some(dialog) = panel.folder_dialog.as_mut() {
+                match folder {
+                    Some(path) => {
+                        dialog.chosen = Some(path);
+                        dialog.error = None;
+                    }
+                    None => {
+                        dialog.chosen = None;
+                        dialog.error = Some(NEXT_TO_APP_FAILED.to_owned());
+                    }
+                }
+            }
+        }
+        DialogAction::Confirm => {
+            confirm_folder_change(panel, &current, chosen.as_deref(), &ready, ui.ctx(), cx);
+        }
+        DialogAction::Cancel | DialogAction::None => {}
+    }
+}
+
+/// Writes the pending folder change and asks the app to restart, or shows the write error.
+fn confirm_folder_change(
+    panel: &mut Panel,
+    current: &Path,
+    chosen: Option<&Path>,
+    ready: &Readiness,
+    ctx: &Context,
+    cx: &mut Shared,
+) {
+    let Some(chosen) = chosen else {
+        return;
+    };
+    let change = match ready {
+        Readiness::Move => FolderChange::Move {
+            from: current.to_path_buf(),
+            to: chosen.to_path_buf(),
+        },
+        Readiness::UseExisting => FolderChange::Use {
+            to: chosen.to_path_buf(),
+        },
+        Readiness::None | Readiness::Refused(_) => return,
+    };
+    match data_folder::write_change(&cx.config_dir, &change) {
+        Ok(()) => {
+            panel.folder_dialog = None;
+            crate::request_folder_restart(ctx);
+        }
+        Err(error) => {
+            let text = format!("Could not save the folder change: {error}");
+            cx.notices.push(Notice::error(text.clone()));
+            if let Some(dialog) = panel.folder_dialog.as_mut() {
+                dialog.error = Some(text);
+            }
+        }
+    }
+}
+
+/// Asks for a folder with the native picker, or with [`StubPickFolder`] in a test.
+fn pick_folder(ctx: &Context) -> Option<PathBuf> {
+    if let Some(stub) = ctx.data_mut(|data| data.remove_temp::<StubPickFolder>(Id::NULL)) {
+        return stub.0;
+    }
+    rfd::FileDialog::new().pick_folder()
+}
+
+/// The folder beside the app, or with [`StubNextToApp`] in a unit test.
+#[cfg(not(test))]
+fn next_to_app_folder(_ctx: &Context) -> Option<PathBuf> {
+    data_folder::next_to_app()
+}
+
+/// The folder beside the app, or with [`StubNextToApp`] in a unit test.
+#[cfg(test)]
+fn next_to_app_folder(ctx: &Context) -> Option<PathBuf> {
+    if let Some(stub) = ctx.data_mut(|data| data.remove_temp::<StubNextToApp>(Id::NULL)) {
+        return stub.0;
+    }
+    data_folder::next_to_app()
 }
 
 /// A text at the left of what a row has left beside its buttons, cut with an ellipsis when it does
@@ -385,14 +688,15 @@ fn save_backup_to(store: &Store, to: &Path) -> Notice {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::io::Write;
     use std::ops::ControlFlow;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
     use egui::vec2;
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use mop_esi::industry::IndustryData;
     use mop_market::error::MarketError;
     use mop_market::fuzzwork::{BytesHttp, BytesResponse};
@@ -401,12 +705,14 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        MARKEE_CODES, MARKEE_URL, NOT_ENDORSED, REFERRAL_URL, TRADEMARK_NOTICE, backup_name,
-        copy_log_notice, save_backup_to, save_log_to, show, show_about, under_home,
+        MARKEE_CODES, MARKEE_URL, NEXT_TO_APP_FAILED, NOT_ENDORSED, REFERRAL_URL, StubNextToApp,
+        StubPickFolder, TRADEMARK_NOTICE, backup_name, copy_log_notice, save_backup_to,
+        save_log_to, show, show_about, show_data_logs, under_home,
     };
     use crate::Shared;
     use crate::build::prices::Prices;
     use crate::claims::ClaimsState;
+    use crate::data_folder::{self, DestinationCheck, FolderChange};
     use crate::kit::fmt::Separators;
     use crate::kit::numbers::{self, Compact, NumberStyle};
     use crate::selection::Selection;
@@ -451,9 +757,14 @@ mod tests {
 
     /// An empty user store with everything a panel reads around it. The clock is fixed at [`NOW`].
     fn shared(dir: &TempDir) -> Shared {
+        shared_with(dir.path(), dir.path())
+    }
+
+    /// A [`Shared`] whose data and config folders are the given paths.
+    fn shared_with(data_dir: &Path, config_dir: &Path) -> Shared {
         Shared {
             sde: None,
-            store: Store::open(&dir.path().join("user.sqlite"), NOW)
+            store: Store::open(&data_dir.join("user.sqlite"), NOW)
                 .expect("the store opens")
                 .store,
             worker: Worker::spawn(egui::Context::default(), Box::new(NoFetch)),
@@ -464,8 +775,8 @@ mod tests {
             density: Density::Normal,
             rail_icons_only: false,
             refresh_while_open: false,
-            data_dir: dir.path().to_path_buf(),
-            config_dir: dir.path().to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+            config_dir: config_dir.to_path_buf(),
             notices: Vec::new(),
             clock: Box::new(|| NOW),
             session: Session::new(Box::new(NoEve)),
@@ -494,6 +805,112 @@ mod tests {
                 },
                 shared,
             )
+    }
+
+    /// A harness over the Data and logs section with separate data and config folders.
+    fn data_panel_in(data_dir: &Path, config_dir: &Path) -> Harness<'static, Shared> {
+        let shared = shared_with(data_dir, config_dir);
+        let style = shared.style;
+        let mut panel = super::Panel::default();
+        let mut ready = false;
+        Harness::builder()
+            .with_size(vec2(900.0, 700.0))
+            .build_ui_state(
+                move |ui, shared: &mut Shared| {
+                    style.apply(ui.ctx());
+                    // egui takes the theme's fonts one frame after they are set.
+                    if !std::mem::replace(&mut ready, true) {
+                        return;
+                    }
+                    show_data_logs(&mut panel, ui, shared);
+                },
+                shared,
+            )
+    }
+
+    /// A temporary data folder and config folder for the Change data folder tests.
+    struct DialogTree {
+        dir: TempDir,
+        data: PathBuf,
+        config: PathBuf,
+    }
+
+    impl DialogTree {
+        fn new() -> Self {
+            let dir = TempDir::new().expect("a temporary directory");
+            let data = dir.path().join("data");
+            let config = dir.path().join("config");
+            fs::create_dir_all(&data).expect("the data folder");
+            fs::create_dir_all(&config).expect("the config folder");
+            Self { dir, data, config }
+        }
+
+        fn sibling(&self, name: &str) -> PathBuf {
+            self.dir.path().join(name)
+        }
+
+        fn harness(&self) -> Harness<'static, Shared> {
+            data_panel_in(&self.data, &self.config)
+        }
+    }
+
+    fn open_change(harness: &mut Harness<'static, Shared>) {
+        harness.run_steps(2);
+        harness.get_by_label("Change folder").click();
+        harness.run_steps(2);
+    }
+
+    fn choose(harness: &mut Harness<'static, Shared>, folder: Option<PathBuf>) {
+        harness.ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::NULL, StubPickFolder(folder));
+        });
+        harness.get_by_label("Choose folder…").click();
+        harness.run_steps(4);
+    }
+
+    fn next_to_app(harness: &mut Harness<'static, Shared>, folder: Option<PathBuf>) {
+        harness.ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::NULL, StubNextToApp(folder));
+        });
+        harness.get_by_label("Next to the app").click();
+        harness.run_steps(4);
+    }
+
+    fn shown(harness: &Harness<'_, Shared>, text: &str) -> bool {
+        harness.query_all_by_label(text).next().is_some()
+    }
+
+    fn disabled(harness: &Harness<'_, Shared>, label: &str) -> bool {
+        harness
+            .query_all_by_label(label)
+            .next()
+            .unwrap_or_else(|| panic!("no node labelled {label}"))
+            .accesskit_node()
+            .is_disabled()
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let Ok(read) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = read
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn restart_asked(harness: &Harness<'_, Shared>) -> bool {
+        harness
+            .ctx
+            .data(|data| data.get_temp::<bool>(crate::folder_restart_id()))
+            .unwrap_or(false)
     }
 
     #[test]
@@ -586,15 +1003,15 @@ mod tests {
     fn the_log_is_written_out() {
         let dir = TempDir::new().expect("a temporary directory");
         let folder = dir.path().join("logs");
-        std::fs::create_dir_all(&folder).expect("the logs folder");
-        std::fs::write(folder.join("start-100.log"), "hello").expect("the log");
+        fs::create_dir_all(&folder).expect("the logs folder");
+        fs::write(folder.join("start-100.log"), "hello").expect("the log");
         let to = dir.path().join("log.txt");
 
         let notice = save_log_to(dir.path(), &to);
 
         assert_eq!(notice.level, Level::Notice);
         assert_eq!(notice.text, format!("Saved the log to {}.", to.display()));
-        let text = std::fs::read_to_string(&to).expect("the saved log");
+        let text = fs::read_to_string(&to).expect("the saved log");
         assert!(text.contains("=== start-100.log ==="), "{text}");
         assert!(text.contains("hello"), "{text}");
     }
@@ -624,11 +1041,12 @@ mod tests {
     #[test]
     fn the_panel_offers_the_data_buttons_and_an_empty_log_says_so() {
         let dir = TempDir::new().expect("a temporary directory");
-        let mut harness = panel(&dir);
+        let mut harness = data_panel_in(dir.path(), dir.path());
         harness.run_steps(2);
         for label in [
             "Copy path",
             "Open folder",
+            "Change folder",
             "Save backup",
             "Copy log",
             "Save log file",
@@ -745,5 +1163,236 @@ mod tests {
             .click();
         harness.run_steps(1);
         assert_eq!(copied_text(&harness).as_deref(), Some("TYRON"));
+    }
+
+    #[test]
+    fn change_folder_opens_the_dialog_with_its_rows_and_buttons() {
+        let tree = DialogTree::new();
+        let mut harness = tree.harness();
+        open_change(&mut harness);
+
+        for label in [
+            "Change data folder",
+            "Current folder",
+            "New folder",
+            "Moves",
+            "Choose folder…",
+            "Next to the app",
+            "Cancel",
+            "Move and restart",
+            "No folder chosen",
+            "The app restarts after the move",
+            "Everything in the data folder",
+        ] {
+            assert!(shown(&harness, label), "{label} is missing");
+        }
+        assert!(shown(&harness, &tree.data.display().to_string()));
+        assert!(
+            disabled(&harness, "Move and restart"),
+            "no folder chosen means no primary action"
+        );
+        assert_eq!(entries(&tree.config), Vec::<String>::new());
+    }
+
+    #[test]
+    fn choose_folder_sets_the_path_and_cancelling_the_picker_keeps_it() {
+        let tree = DialogTree::new();
+        let chosen = tree.sibling("new-data");
+        let mut harness = tree.harness();
+        open_change(&mut harness);
+
+        choose(&mut harness, Some(chosen.clone()));
+        assert!(shown(&harness, &chosen.display().to_string()));
+        assert!(!disabled(&harness, "Move and restart"));
+        assert!(!chosen.exists(), "validating a new folder creates nothing");
+        assert_eq!(entries(&tree.config), Vec::<String>::new());
+
+        choose(&mut harness, None);
+        assert!(shown(&harness, &chosen.display().to_string()));
+        assert!(!disabled(&harness, "Move and restart"));
+        assert_eq!(entries(&tree.config), Vec::<String>::new());
+    }
+
+    #[test]
+    fn next_to_the_app_sets_its_folder_or_reports_that_it_is_missing() {
+        let tree = DialogTree::new();
+        let folder = tree.sibling("portable-data");
+        let mut harness = tree.harness();
+        open_change(&mut harness);
+
+        next_to_app(&mut harness, None);
+        assert!(shown(&harness, NEXT_TO_APP_FAILED));
+        assert!(disabled(&harness, "Move and restart"));
+
+        next_to_app(&mut harness, Some(folder.clone()));
+        assert!(
+            !shown(&harness, NEXT_TO_APP_FAILED),
+            "the error line clears"
+        );
+        assert!(shown(&harness, &folder.display().to_string()));
+        assert!(!disabled(&harness, "Move and restart"));
+        assert!(!folder.exists(), "validating a new folder creates nothing");
+    }
+
+    #[test]
+    fn the_same_folder_is_refused_and_nothing_is_written() {
+        let tree = DialogTree::new();
+        let mut harness = tree.harness();
+        open_change(&mut harness);
+
+        choose(&mut harness, Some(tree.data.clone()));
+        assert!(shown(&harness, data_folder::SAME_FOLDER_NOTICE));
+        assert!(disabled(&harness, "Move and restart"));
+        assert_eq!(entries(&tree.config), Vec::<String>::new());
+        assert!(!data_folder::has_pending(&tree.config));
+    }
+
+    #[test]
+    fn a_non_empty_folder_without_app_data_is_refused() {
+        let tree = DialogTree::new();
+        let folder = tree.sibling("other");
+        fs::create_dir_all(&folder).expect("the other folder");
+        fs::write(folder.join("keep.txt"), b"keep").expect("the other file");
+        let mut harness = tree.harness();
+        open_change(&mut harness);
+
+        choose(&mut harness, Some(folder.clone()));
+        assert!(shown(&harness, data_folder::EMPTY_FOLDER_NOTICE));
+        assert!(disabled(&harness, "Move and restart"));
+        assert_eq!(fs::read(folder.join("keep.txt")).expect("kept"), b"keep");
+        assert_eq!(entries(&tree.config), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_existing_app_data_folder_uses_it_and_writes_use() {
+        let tree = DialogTree::new();
+        let folder = tree.sibling("existing-data");
+        fs::create_dir_all(&folder).expect("the existing folder");
+        fs::write(folder.join("user.sqlite"), b"user").expect("the database");
+        let mut harness = tree.harness();
+        open_change(&mut harness);
+
+        choose(&mut harness, Some(folder.clone()));
+        assert!(shown(&harness, "Use this folder"));
+        assert!(!disabled(&harness, "Use this folder"));
+        assert!(!shown(&harness, "Move and restart"));
+        assert!(shown(&harness, "The app restarts and uses that folder"));
+        assert!(shown(&harness, "Nothing is moved"));
+        assert_eq!(entries(&tree.config), Vec::<String>::new());
+        assert_eq!(entries(&folder), vec!["user.sqlite".to_owned()]);
+
+        harness.get_by_label("Use this folder").click();
+        harness.run_steps(2);
+
+        assert!(!shown(&harness, "Use this folder"), "dialog closes");
+        assert_eq!(
+            data_folder::read_change(&tree.config).expect("the pending change reads"),
+            Some(FolderChange::Use { to: folder.clone() })
+        );
+        assert_eq!(
+            entries(&tree.config),
+            vec!["data-folder-pending.json".to_owned()]
+        );
+        assert!(restart_asked(&harness), "the app is asked to restart");
+        assert!(!data_folder::pointer_path(&tree.config).exists());
+        assert_eq!(entries(&folder), vec!["user.sqlite".to_owned()]);
+    }
+
+    #[test]
+    fn an_empty_destination_writes_a_move_and_asks_to_restart() {
+        let tree = DialogTree::new();
+        let chosen = tree.sibling("new-data");
+        let mut harness = tree.harness();
+        open_change(&mut harness);
+
+        choose(&mut harness, Some(chosen.clone()));
+        assert_eq!(
+            data_folder::check_destination(&tree.data, &chosen),
+            DestinationCheck::Move
+        );
+        assert!(shown(&harness, "Move and restart"));
+        assert!(!disabled(&harness, "Move and restart"));
+        assert!(shown(&harness, "The app restarts after the move"));
+        assert!(shown(&harness, "Everything in the data folder"));
+        assert!(!chosen.exists(), "validation creates nothing");
+        assert_eq!(entries(&tree.config), Vec::<String>::new());
+
+        harness.get_by_label("Move and restart").click();
+        harness.run_steps(2);
+
+        assert!(!shown(&harness, "Change data folder"), "dialog closes");
+        assert_eq!(
+            data_folder::read_change(&tree.config).expect("the pending change reads"),
+            Some(FolderChange::Move {
+                from: tree.data.clone(),
+                to: chosen.clone(),
+            })
+        );
+        assert_eq!(
+            entries(&tree.config),
+            vec!["data-folder-pending.json".to_owned()]
+        );
+        assert!(!chosen.exists(), "the dialog does not move or create files");
+        assert!(restart_asked(&harness), "the app is asked to restart");
+        assert!(!data_folder::pointer_path(&tree.config).exists());
+    }
+
+    #[test]
+    fn cancel_and_close_leave_the_window_with_nothing_written() {
+        let tree = DialogTree::new();
+        let chosen = tree.sibling("new-data");
+        let mut harness = tree.harness();
+
+        open_change(&mut harness);
+        choose(&mut harness, Some(chosen.clone()));
+        harness.get_by_label("Cancel").click();
+        harness.run_steps(2);
+        assert!(!shown(&harness, "Change data folder"));
+        assert_eq!(entries(&tree.config), Vec::<String>::new());
+        assert!(!data_folder::has_pending(&tree.config));
+        assert!(!restart_asked(&harness));
+        assert!(!chosen.exists());
+
+        open_change(&mut harness);
+        choose(&mut harness, Some(chosen.clone()));
+        harness.get_by_label("Close").click();
+        harness.run_steps(2);
+        assert!(!shown(&harness, "Change data folder"));
+        assert_eq!(entries(&tree.config), Vec::<String>::new());
+        assert!(!data_folder::has_pending(&tree.config));
+        assert!(!restart_asked(&harness));
+        assert!(!chosen.exists());
+    }
+
+    #[test]
+    fn a_write_failure_shows_a_notice_and_keeps_the_window_open() {
+        let tree = DialogTree::new();
+        let blocked = tree.sibling("config-file");
+        fs::write(&blocked, b"not a folder").expect("the blocking file");
+        let chosen = tree.sibling("new-data");
+        let mut harness = data_panel_in(&tree.data, &blocked);
+        open_change(&mut harness);
+        choose(&mut harness, Some(chosen.clone()));
+
+        harness.get_by_label("Move and restart").click();
+        harness.run_steps(2);
+
+        assert!(shown(&harness, "Change data folder"));
+        assert!(
+            harness.state().notices.iter().any(|notice| {
+                notice.level == Level::Error
+                    && notice
+                        .text
+                        .starts_with("Could not save the folder change: ")
+            }),
+            "{:?}",
+            harness.state().notices
+        );
+        assert!(!restart_asked(&harness));
+        assert!(!chosen.exists());
+        assert_eq!(
+            fs::read(&blocked).expect("the blocking file is untouched"),
+            b"not a folder"
+        );
     }
 }

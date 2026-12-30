@@ -69,6 +69,7 @@ struct Folders {
     _dir: TempDir,
     data: PathBuf,
     cache: PathBuf,
+    config: PathBuf,
 }
 
 impl Folders {
@@ -76,12 +77,15 @@ impl Folders {
         let dir = TempDir::new().unwrap();
         let data = dir.path().join("data");
         let cache = dir.path().join("cache");
+        let config = dir.path().join("config");
         fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&config).unwrap();
         import(&fixture(), &data.join("sde.sqlite")).unwrap();
         let folders = Self {
             _dir: dir,
             data,
             cache,
+            config,
         };
         // The daily check is not due: the store says it ran today.
         let mut store = folders.store();
@@ -315,6 +319,7 @@ fn every_section_opens_its_body() {
         ("Structures", "No structures yet."),
         ("Display", "Interface size"),
         ("Markets", "Flag limits"),
+        ("Data and logs", "Data folder"),
         ("About", "EVE sign-up"),
     ];
     for (section, body) in sections {
@@ -334,7 +339,7 @@ fn the_title_and_the_section_list_stay_while_a_section_scrolls() {
     open_section(&mut harness, "Display");
     let at = harness.get_by_label("Interface size").rect();
     let list = harness.get_by_label("Market data").rect();
-    reveal_nth(&mut harness, "Save log file", 0);
+    reveal_nth(&mut harness, "Check now", 0);
     harness.run_steps(20);
     assert!(
         harness.get_by_label("Interface size").rect().top() < at.top(),

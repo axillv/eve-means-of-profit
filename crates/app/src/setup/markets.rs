@@ -348,12 +348,17 @@ mod tests {
     }
 
     #[test]
-    fn the_app_group_lists_display_then_markets_and_a_request_opens_it() {
+    fn the_app_group_lists_display_markets_data_and_logs_and_a_request_opens_markets() {
         assert_eq!(
             SECTIONS[2],
             (
                 "App",
-                &[SetupPanel::Display, SetupPanel::Markets, SetupPanel::About][..]
+                &[
+                    SetupPanel::Display,
+                    SetupPanel::Markets,
+                    SetupPanel::DataLogs,
+                    SetupPanel::About
+                ][..]
             )
         );
         assert_eq!(SetupPanel::Markets.title(), "Markets");
