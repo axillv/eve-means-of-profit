@@ -13,6 +13,7 @@ use rusqlite::{OptionalExtension, Row, Transaction, params};
 use crate::error::{Result, StoreError};
 use crate::migrate::Store;
 use crate::plans::SellMode;
+use crate::settings::{bad_value, clear_setting_in, read_setting, write_setting};
 use crate::trade_routes::{DEFAULT_FROM_STATION, DEFAULT_TO_STATION};
 use crate::{bad_code, clean_name, ensure_free, from_stored, id_names, missing_reference};
 
@@ -21,6 +22,13 @@ const STOCK: &str = "hub_stock_items";
 const HIDDEN: &str = "hub_hidden";
 const ITEM_STYLES: &str = "hub_item_styles";
 const ITEM_SELLS: &str = "hub_item_sells";
+
+/// The margin of a hub that never saved one.
+const DEFAULT_MARGIN: Rate = Rate::from_ppm(0);
+/// The largest margin that can be saved: all of the sale price.
+const MAX_MARGIN_PPM: u32 = 1_000_000;
+/// The saved text of a hub that sets no margin limit.
+const NO_MARGIN: &str = "none";
 
 /// How a hub buys its stock: from sell orders, or by placing buy orders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -376,6 +384,23 @@ fn ensure_hub(tx: &Transaction<'_>, hub: i64) -> Result<()> {
     Ok(())
 }
 
+/// The name a hub's margin is saved under among the settings.
+fn margin_key(hub: i64) -> String {
+    format!("markets.margin.{hub}")
+}
+
+/// The margin a saved text names: `none`, or parts per million up to the whole price.
+fn margin_from_stored(key: &str, text: &str) -> Result<Option<Rate>> {
+    if text == NO_MARGIN {
+        return Ok(None);
+    }
+    text.parse::<u32>()
+        .ok()
+        .filter(|ppm| *ppm <= MAX_MARGIN_PPM)
+        .map(|ppm| Some(Rate::from_ppm(ppm)))
+        .ok_or_else(|| bad_value(key, text))
+}
+
 fn read_hub_types(tx: &Transaction<'_>, hub: i64, table: &str) -> Result<Vec<TypeId>> {
     let sql = format!("SELECT type_id FROM {table} WHERE hub = ?1 ORDER BY type_id");
     let mut stmt = tx.prepare(&sql)?;
@@ -546,6 +571,35 @@ impl Store {
         if changed == 0 {
             return Err(StoreError::NotFound);
         }
+        // A later hub can take this id, and must not take its margin.
+        clear_setting_in(&tx, &margin_key(id))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The least share of the sale price a unit must earn at this hub, or `None` for no limit.
+    /// A hub that never saved one takes 0%.
+    pub fn hub_margin(&mut self, hub: i64) -> Result<Option<Rate>> {
+        let tx = self.read_tx()?;
+        ensure_hub(&tx, hub)?;
+        let key = margin_key(hub);
+        let margin = match read_setting(&tx, &key)? {
+            Some(text) => margin_from_stored(&key, &text)?,
+            None => Some(DEFAULT_MARGIN),
+        };
+        tx.commit()?;
+        Ok(margin)
+    }
+
+    /// Saves a hub's margin; `None` sets no limit.
+    pub fn set_hub_margin(&mut self, hub: i64, margin: Option<Rate>) -> Result<()> {
+        if margin.is_some_and(|rate| rate.ppm() > MAX_MARGIN_PPM) {
+            return Err(StoreError::TooLarge);
+        }
+        let text = margin.map_or_else(|| NO_MARGIN.to_owned(), |rate| rate.ppm().to_string());
+        let tx = self.conn.transaction()?;
+        ensure_hub(&tx, hub)?;
+        write_setting(&tx, &margin_key(hub), &text)?;
         tx.commit()?;
         Ok(())
     }
@@ -1463,5 +1517,88 @@ mod tests {
         assert!(what.contains("hub_item_sells"), "{what}");
         assert!(what.contains("sell_style"), "{what}");
         assert!(what.contains('5'), "{what}");
+    }
+
+    #[test]
+    fn a_hub_starts_at_zero_margin_and_keeps_what_is_saved_across_a_reopen() {
+        let (_dir, path, mut store) = open_temp();
+        let first = store.add_hub("Amarr").expect("add");
+        let second = store.add_hub("Dodixie").expect("add");
+        assert_eq!(
+            store.hub_margin(first).expect("read"),
+            Some(Rate::from_ppm(0))
+        );
+        store.set_hub_margin(first, None).expect("none");
+        assert_eq!(store.hub_margin(first).expect("read"), None);
+        assert_eq!(
+            store.hub_margin(second).expect("read"),
+            Some(Rate::from_ppm(0))
+        );
+        store
+            .set_hub_margin(second, Some(Rate::from_ppm(50_000)))
+            .expect("five percent");
+        drop(store);
+        let mut store = Store::open(&path, NOW).expect("reopen").store;
+        assert_eq!(store.hub_margin(first).expect("read"), None);
+        assert_eq!(
+            store.hub_margin(second).expect("read"),
+            Some(Rate::from_ppm(50_000))
+        );
+    }
+
+    #[test]
+    fn a_new_hub_with_a_reused_id_starts_at_zero_margin() {
+        let (_dir, _path, mut store) = open_temp();
+        let kept = store.add_hub("Amarr").expect("add");
+        store
+            .set_hub_margin(kept, Some(Rate::from_ppm(100_000)))
+            .expect("ten percent");
+        let gone = store.add_hub("Dodixie").expect("add");
+        store
+            .set_hub_margin(gone, Some(Rate::from_ppm(300_000)))
+            .expect("thirty percent");
+        store.delete_hub(gone).expect("delete");
+        let next = store.add_hub("Rens").expect("add");
+        assert_eq!(next, gone);
+        assert_eq!(
+            store.hub_margin(next).expect("read"),
+            Some(Rate::from_ppm(0))
+        );
+        assert_eq!(
+            store.hub_margin(kept).expect("read"),
+            Some(Rate::from_ppm(100_000))
+        );
+    }
+
+    #[test]
+    fn a_margin_needs_a_hub_and_a_stored_value_that_is_valid() {
+        let (_dir, _path, mut store) = open_temp();
+        let hub = store.add_hub("Amarr").expect("add");
+        assert!(matches!(
+            store.hub_margin(hub + 1),
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            store.set_hub_margin(hub + 1, None),
+            Err(StoreError::NotFound)
+        ));
+        assert!(matches!(
+            store.set_hub_margin(hub, Some(Rate::from_ppm(1_000_001))),
+            Err(StoreError::TooLarge)
+        ));
+        for text in ["", "-1", "5%", "1000001"] {
+            store
+                .conn
+                .execute(
+                    "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?1, ?2)",
+                    params![format!("markets.margin.{hub}"), text],
+                )
+                .expect("break the margin");
+            let err = store.hub_margin(hub).expect_err("bad margin");
+            let StoreError::BadData(what) = err else {
+                panic!("expected BadData, got {err:?}");
+            };
+            assert!(what.contains("markets.margin."), "{what}");
+        }
     }
 }
