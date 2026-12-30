@@ -27,7 +27,8 @@ const DATABASE_COPIES: [&str; 5] = ["", ".tmp", ".tmp.tmp", ".new", ".old-test"]
 const DATABASE_SIDECARS: [&str; 4] = ["", "-journal", "-wal", "-shm"];
 
 /// The databases whose presence makes a folder count as app data. The last one is the live
-/// database; the other two hold it while an update goes back.
+/// database; the other two hold it while an update goes back, and count only beside the update's
+/// note: they stay in a folder long after that.
 const DATA_MARKS: [&str; 3] = [
     "update/previous/user.sqlite",
     "update/replaced/user.sqlite",
@@ -35,8 +36,9 @@ const DATA_MARKS: [&str; 3] = [
 ];
 
 /// Names that do not make a destination folder count as used, compared without case.
-const IGNORABLE: [&str; 10] = [
+const IGNORABLE: [&str; 11] = [
     ".DS_Store",
+    ".directory",
     "desktop.ini",
     "Thumbs.db",
     "System Volume Information",
@@ -47,6 +49,9 @@ const IGNORABLE: [&str; 10] = [
     "lost+found",
     super::lock::FOLDER_LOCK_FILE,
 ];
+
+/// The starts of other such names: macOS's side files and a Linux drive's own trash.
+const IGNORABLE_STARTS: [&str; 2] = ["._", ".Trash-"];
 
 /// The files the app keeps in the config folder, which on macOS is the default data folder.
 const CONFIG_FILES: [&str; 4] = [
@@ -278,10 +283,18 @@ fn is_picture(name: &str) -> bool {
 /// Whether `folder` holds the player's data: a database with something in it, where the app
 /// keeps it or where an update going back holds it.
 pub(super) fn has_app_data(folder: &Path) -> bool {
-    DATA_MARKS.iter().any(|mark| {
-        fs::metadata(folder.join(mark))
-            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
-    })
+    let going_back = exists(
+        &folder
+            .join("update")
+            .join(mop_update::pending::PENDING_FILE),
+    );
+    DATA_MARKS
+        .iter()
+        .filter(|mark| going_back || **mark == USER_DB)
+        .any(|mark| {
+            fs::metadata(folder.join(mark))
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+        })
 }
 
 /// Whether a marker file is there.
@@ -294,6 +307,12 @@ fn is_ignorable(name: &OsStr) -> bool {
         return false;
     };
     if name.starts_with(PROBE_PREFIX) {
+        return true;
+    }
+    if IGNORABLE_STARTS.iter().any(|start| {
+        name.get(..start.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(start))
+    }) {
         return true;
     }
     if IGNORABLE
@@ -779,10 +798,13 @@ mod tests {
         assert!(!has_app_data(dir.path()));
         fs::write(dir.path().join("user.sqlite"), b"").expect("empty");
         assert!(!has_app_data(dir.path()), "an empty file is no data");
-        put(dir.path(), "update/replaced/user.sqlite");
-        assert!(has_app_data(dir.path()), "an update going back holds it");
-        fs::remove_file(dir.path().join("update/replaced/user.sqlite")).expect("removed");
-        put(dir.path(), "update/previous/user.sqlite");
-        assert!(has_app_data(dir.path()));
+        for kept in ["update/replaced/user.sqlite", "update/previous/user.sqlite"] {
+            put(dir.path(), kept);
+            assert!(!has_app_data(dir.path()), "{kept} stays after an update");
+            put(dir.path(), "update/pending.txt");
+            assert!(has_app_data(dir.path()), "{kept}: an update going back");
+            fs::remove_file(dir.path().join("update/pending.txt")).expect("removed");
+            fs::remove_file(dir.path().join(kept)).expect("removed");
+        }
     }
 }

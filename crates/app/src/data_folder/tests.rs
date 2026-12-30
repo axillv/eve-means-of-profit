@@ -256,15 +256,12 @@ fn everything_copied_is_synced_before_the_pointer_changes() {
     let tree = Tree::new();
     tree.populate();
     tree.pend_move(&tree.new);
+    // What is synced while the pointer still names the old folder.
     let synced = RefCell::new(Vec::new());
     let mut sync = |path: &Path| {
-        assert_eq!(
-            read_pointer(&tree.config),
-            Pointer::Folder(tree.old.clone()),
-            "{} is synced after the switch",
-            path.display()
-        );
-        synced.borrow_mut().push(path.to_path_buf());
+        if read_pointer(&tree.config) == Pointer::Folder(tree.old.clone()) {
+            synced.borrow_mut().push(path.to_path_buf());
+        }
         files::sync(path)
     };
     let mut copy = |from: &Path, to: &Path| fs::copy(from, to);
@@ -1050,8 +1047,18 @@ fn a_read_only_folder_is_read_only() {
     assert_eq!(message, read_only_message(&tree.new));
     assert_eq!(again, GateAction::None);
     assert_eq!(chosen, GateAction::None);
-    assert_eq!(other.folder(), tree.new.as_path());
-    assert_eq!(other.state(), FolderState::ReadOnly);
+    assert_eq!(other.folder(), tree.old.as_path());
+    assert_eq!(other.state(), FolderState::Missing);
+    assert_eq!(
+        other.error(),
+        Some(
+            format!(
+                "{} cannot be written to. Choose another folder.",
+                picked.display()
+            )
+            .as_str()
+        )
+    );
 }
 
 #[cfg(unix)]
@@ -1110,19 +1117,34 @@ fn an_unfinished_copy_cannot_be_chosen() {
 }
 
 #[test]
-fn a_file_picked_as_a_folder_is_shown_as_missing_and_nothing_is_written() {
+fn a_rejected_pick_is_explained_and_try_again_still_checks_the_configured_folder() {
     let tree = Tree::new();
+    write_pointer(&tree.config, &tree.new).expect("pointer");
     let picked = tree.dir.path().join("picked-file");
     fs::write(&picked, b"not a folder").expect("file");
-    let mut start_box = tree.gate(&tree.old, FolderState::Missing);
+    let mut start_box = tree.gate(&tree.new, FolderState::Missing);
 
     let action = start_box.choose_folder(&mut || Some(picked.clone()));
 
     assert_eq!(action, GateAction::None);
-    assert_eq!(start_box.folder(), picked.as_path());
-    assert_eq!(start_box.message(), missing_message(&picked));
+    assert_eq!(start_box.folder(), tree.new.as_path());
+    assert_eq!(start_box.message(), missing_message(&tree.new));
+    assert_eq!(
+        start_box.error(),
+        Some(
+            format!(
+                "{} is not a folder that can be opened. Choose another folder.",
+                picked.display()
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(tree.pointer(), Pointer::Folder(tree.new.clone()));
+
+    // The drive is plugged in.
+    put(&tree.new, "user.sqlite", b"data");
+    assert_eq!(start_box.try_again(), GateAction::Open(tree.new));
     assert_eq!(start_box.error(), None);
-    assert_eq!(tree.pointer(), Pointer::Absent);
 }
 
 #[test]
@@ -1483,6 +1505,389 @@ fn a_permission_error_checking_the_folder_is_reported_as_read_only() {
             state
         );
     }
+}
+
+#[test]
+fn a_kept_copy_without_the_updates_note_is_not_the_players_data() {
+    let tree = Tree::new();
+    put(
+        &tree.new,
+        "update/previous/user.sqlite",
+        b"from before an update",
+    );
+    put(&tree.new, "update/replaced/user.sqlite", b"from a rollback");
+    put(&tree.new, "esi/characters.json", b"saved");
+    write_pointer(&tree.config, &tree.new).expect("pointer");
+
+    assert_eq!(tree.start(), gate(&tree.new, FolderState::NoData));
+    let mut start_box = tree.gate(&tree.new, FolderState::NoData);
+    assert_eq!(start_box.try_again(), GateAction::None);
+    assert_eq!(
+        check_destination(&tree.old, &tree.new),
+        DestinationCheck::Refused(EMPTY_FOLDER_NOTICE.to_owned())
+    );
+
+    // A rollback stopped between setting the database aside and putting the kept one back.
+    put(&tree.new, "update/pending.txt", b"note");
+    assert_eq!(
+        tree.start(),
+        Start::Open {
+            data_dir: tree.new,
+            notices: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn kept_copies_without_a_note_go_with_the_old_copy() {
+    let tree = Tree::new();
+    tree.populate();
+    fs::remove_file(tree.old.join("update/pending.txt")).expect("no note");
+    tree.pend_move(&tree.new);
+    assert_eq!(tree.start(), moved(&tree.new));
+
+    assert_eq!(remove_old_copy(&tree.config, &tree.new, false), None);
+
+    assert_eq!(files_in(&tree.old), of(&OTHER_FILES));
+    assert!(!old_copy_path(&tree.config).exists());
+}
+
+#[test]
+fn a_folder_that_is_used_again_is_no_longer_marked_as_moved_away() {
+    for way in ["start", "try again", "pending switch", "choose"] {
+        let tree = moved_tree();
+        assert!(tree.old.join(MOVED_MARKER).exists());
+        // Another computer, with its own settings folder, opens the folder that was moved from.
+        let other = tree.dir.path().join("other-config");
+        fs::create_dir_all(&other).expect("config");
+        let opened = Start::Open {
+            data_dir: tree.old.clone(),
+            notices: Vec::new(),
+        };
+        let mut start_box = Gate::new(
+            other.clone(),
+            tree.default.clone(),
+            tree.old.clone(),
+            FolderState::Missing,
+        );
+        match way {
+            "start" => {
+                write_pointer(&other, &tree.old).expect("pointer");
+                assert_eq!(prepare_start(&other, &tree.default), opened);
+            }
+            "try again" => {
+                write_pointer(&other, &tree.old).expect("pointer");
+                assert_eq!(start_box.try_again(), GateAction::Open(tree.old.clone()));
+            }
+            "pending switch" => {
+                let change = FolderChange::Use {
+                    to: tree.old.clone(),
+                };
+                write_change(&other, &change).expect("pending");
+                assert!(matches!(
+                    prepare_start(&other, &tree.default),
+                    Start::Open { .. }
+                ));
+            }
+            _ => assert_eq!(
+                start_box.choose_folder(&mut || Some(tree.old.clone())),
+                GateAction::Open(tree.old.clone())
+            ),
+        }
+        assert!(!tree.old.join(MOVED_MARKER).exists(), "{way}");
+        put(&tree.old, "user.sqlite", b"saved on the other computer");
+
+        assert_eq!(remove_old_copy(&tree.config, &tree.new, false), None);
+
+        assert_eq!(
+            fs::read(tree.old.join("user.sqlite")).expect("kept"),
+            b"saved on the other computer",
+            "{way}"
+        );
+    }
+}
+
+#[test]
+fn a_removed_copy_marker_is_synced() {
+    let tree = Tree::new();
+    put(&tree.new, "user.sqlite", b"data");
+    put(&tree.new, MOVING_MARKER, b"1");
+    write_pointer(&tree.config, &tree.new).expect("pointer");
+    let mut synced_without_marker = false;
+    let mut copy = |from: &Path, to: &Path| fs::copy(from, to);
+
+    let start = start_with(
+        &tree,
+        &tree.default,
+        &mut copy,
+        &mut |path| {
+            synced_without_marker |= path == tree.new && !tree.new.join(MOVING_MARKER).exists();
+            files::sync(path)
+        },
+        &mut |_| {},
+    );
+
+    assert!(matches!(start, Start::Open { .. }));
+    assert!(synced_without_marker);
+
+    // And after a move, which removes the marker last.
+    let tree = Tree::new();
+    tree.populate();
+    tree.pend_move(&tree.new);
+    let mut synced_after_switch = false;
+    let start = start_with(
+        &tree,
+        &tree.default,
+        &mut copy,
+        &mut |path| {
+            synced_after_switch |= path == tree.new
+                && read_pointer(&tree.config) == Pointer::Folder(tree.new.clone())
+                && !tree.new.join(MOVING_MARKER).exists();
+            files::sync(path)
+        },
+        &mut |_| {},
+    );
+    assert_eq!(start, moved(&tree.new));
+    assert!(synced_after_switch);
+}
+
+#[test]
+fn a_sync_that_fails_fails_the_move_and_keeps_the_old_folder() {
+    for failing in ["user.sqlite", "esi", ""] {
+        let tree = Tree::new();
+        tree.populate();
+        let before = files_in(&tree.old);
+        tree.pend_move(&tree.new);
+        let target = if failing.is_empty() {
+            tree.new.clone()
+        } else {
+            tree.new.join(failing)
+        };
+        let mut copy = |from: &Path, to: &Path| fs::copy(from, to);
+
+        let start = start_with(
+            &tree,
+            &tree.default,
+            &mut copy,
+            &mut |path| {
+                if path == target {
+                    return Err(io::Error::other("the disk did not confirm"));
+                }
+                files::sync(path)
+            },
+            &mut |_| {},
+        );
+
+        let notice = move_failed_notice(&tree.new, &tree.old, "the disk did not confirm");
+        assert_eq!(
+            start,
+            Start::Open {
+                data_dir: tree.old.clone(),
+                notices: vec![Notice::error(notice)],
+            },
+            "{failing}"
+        );
+        assert_eq!(files_in(&tree.old), before, "{failing}");
+        assert_eq!(tree.pointer(), Pointer::Folder(tree.old.clone()));
+        assert!(!tree.new.exists(), "{failing}: the copy is taken back");
+        assert!(!old_copy_path(&tree.config).exists());
+        assert!(!tree.old.join(MOVED_MARKER).exists());
+    }
+}
+
+#[test]
+fn names_a_system_leaves_do_not_fill_a_folder() {
+    let tree = Tree::new();
+    fs::create_dir_all(&tree.old).expect("old");
+    for name in [
+        "._.Trashes",
+        "._user.sqlite",
+        ".Trash-1000/files/x",
+        ".trash-0/x",
+        ".directory",
+        "logs/._start-1.log",
+    ] {
+        put(&tree.new, name, b"x");
+    }
+    assert_eq!(
+        check_destination(&tree.old, &tree.new),
+        DestinationCheck::Move
+    );
+    // A half written copy of ours beside them is still known as ours.
+    put(&tree.new, MOVING_MARKER, b"1");
+    put(&tree.new, "user.sqlite", b"half");
+    assert_eq!(
+        check_destination(&tree.old, &tree.new),
+        DestinationCheck::Move
+    );
+    put(&tree.new, "Trash-notes.txt", b"x");
+    assert_eq!(
+        check_destination(&tree.old, &tree.new),
+        DestinationCheck::Refused(EMPTY_FOLDER_NOTICE.to_owned())
+    );
+}
+
+#[test]
+fn the_start_box_for_data_that_would_not_open_changes_the_folder_or_keeps_it() {
+    let tree = Tree::new();
+    put(&tree.new, "user.sqlite", b"made by a newer version");
+    write_pointer(&tree.config, &tree.new).expect("pointer");
+    assert!(is_chosen_folder(&tree.config, &tree.default, &tree.new));
+    assert!(!is_chosen_folder(&tree.config, &tree.default, &tree.old));
+    assert!(
+        !is_chosen_folder(&tree.config, &tree.new, &tree.new),
+        "the default folder"
+    );
+    let failed = || {
+        Gate::open_failed(
+            tree.config.clone(),
+            tree.default.clone(),
+            tree.new.clone(),
+            "Made by a newer version. Update the app.".to_owned(),
+        )
+    };
+    let mut start_box = failed();
+    assert_eq!(
+        start_box.message(),
+        format!(
+            "The app could not open the data in {}: Made by a newer version. Update the app. Choose another folder, or try again.",
+            tree.new.display()
+        )
+    );
+    assert_eq!(
+        open_failed_message(&tree.new, "disk full"),
+        format!(
+            "The app could not open the data in {}: disk full. Choose another folder, or try again.",
+            tree.new.display()
+        )
+    );
+
+    assert_eq!(start_box.try_again(), GateAction::Open(tree.new.clone()));
+    assert_eq!(tree.pointer(), Pointer::Folder(tree.new.clone()));
+
+    // A pick that cannot be taken keeps this box as it was.
+    let file = tree.dir.path().join("file");
+    fs::write(&file, b"x").expect("file");
+    let mut start_box = failed();
+    assert_eq!(
+        start_box.choose_folder(&mut || Some(file.clone())),
+        GateAction::None
+    );
+    assert_eq!(start_box.state(), FolderState::OpenFailed);
+    assert!(start_box.error().is_some());
+
+    put(&tree.old, "user.sqlite", b"data");
+    assert_eq!(
+        start_box.choose_folder(&mut || Some(tree.old.clone())),
+        GateAction::Open(tree.old.clone())
+    );
+    assert_eq!(tree.pointer(), Pointer::Folder(tree.old.clone()));
+
+    let mut harness = gate_harness(failed());
+    harness.run_steps(2);
+    assert!(harness.query_by_label(&failed().message()).is_some());
+    assert!(
+        harness.query_by_label(NO_FILES_CHANGED).is_none(),
+        "a failed open may have written to the folder"
+    );
+}
+
+/// A start whose start box must not be shown.
+fn begin(tree: &Tree) -> Begin {
+    start::begin_waiting(
+        &tree.config,
+        &tree.default,
+        &mut |folder, state| panic!("start box for {}: {state:?}", folder.display()),
+        &mut |_| {},
+    )
+}
+
+fn already_open(begin: &Begin) -> bool {
+    matches!(begin, Begin::Stop { text } if text == lock::ALREADY_OPEN_TEXT)
+}
+
+#[test]
+fn a_second_start_touches_nothing_while_the_first_one_runs() {
+    let tree = Tree::new();
+    tree.populate();
+    tree.pend_move(&tree.new);
+    let first = lock::lock_instance(&tree.config);
+    assert!(matches!(first, Lock::Held(_)));
+
+    let second = begin(&tree);
+
+    assert!(already_open(&second), "{second:?}");
+    assert!(!tree.new.exists(), "the pending move is not applied");
+    assert_eq!(tree.pointer(), Pointer::Folder(tree.old.clone()));
+    assert!(read_change(&tree.config).expect("read").is_some());
+}
+
+#[test]
+fn a_start_holds_both_locks_from_before_the_move_until_the_app_ends() {
+    let tree = Tree::new();
+    tree.populate();
+    tree.pend_move(&tree.new);
+    let instance = tree.config.join(lock::INSTANCE_LOCK_FILE);
+    let folder = tree.new.join(FOLDER_LOCK_FILE);
+
+    let started = begin(&tree);
+
+    let Begin::Open {
+        data_dir,
+        notices,
+        locks,
+    } = started
+    else {
+        panic!("{started:?}");
+    };
+    assert_eq!(data_dir, tree.new);
+    assert_eq!(notices, vec![Notice::info(moved_notice(&tree.new))]);
+    assert!(matches!(lock::try_lock(&instance), Lock::Busy));
+    assert!(
+        matches!(lock::try_lock(&folder), Lock::Busy),
+        "the folder moved to is locked, so it was chosen first"
+    );
+    let second = begin(&tree);
+    assert!(already_open(&second), "{second:?}");
+    drop(locks);
+    assert!(matches!(lock::try_lock(&instance), Lock::Held(_)));
+    assert!(matches!(lock::try_lock(&folder), Lock::Held(_)));
+}
+
+#[test]
+fn a_data_folder_another_copy_has_open_is_not_opened() {
+    let tree = Tree::new();
+    tree.populate();
+    let other = lock::lock_data_folder(&tree.old);
+    assert!(matches!(other, Lock::Held(_)));
+
+    let start = begin(&tree);
+
+    assert!(already_open(&start), "{start:?}");
+}
+
+#[test]
+fn the_start_box_is_shown_while_no_other_copy_can_start() {
+    let tree = Tree::new();
+    write_pointer(&tree.config, &tree.new).expect("pointer");
+    let instance = tree.config.join(lock::INSTANCE_LOCK_FILE);
+    let mut shown = 0_u32;
+
+    let quit = start::begin_waiting(
+        &tree.config,
+        &tree.default,
+        &mut |folder, state| {
+            shown += 1;
+            assert_eq!(folder, tree.new);
+            assert_eq!(state, FolderState::Missing);
+            assert!(matches!(lock::try_lock(&instance), Lock::Busy));
+            None
+        },
+        &mut |_| {},
+    );
+
+    assert!(matches!(quit, Begin::Quit), "{quit:?}");
+    assert_eq!(shown, 1);
 }
 
 struct GateUi {

@@ -13,12 +13,15 @@ use eve_means_of_profit::theme::Style;
 /// The start box for `folder` in `state`, drawn once the theme's fonts are in.
 fn start_box(folder: &str, state: FolderState) -> Harness<'static> {
     // A settings folder path ending in a slash shows the same on every system.
-    let gate = Gate::new(
+    draw(Gate::new(
         PathBuf::from("/home/pilot/.config/eve-means-of-profit/"),
         PathBuf::from("/home/pilot/.local/share/eve-means-of-profit"),
         PathBuf::from(folder),
         state,
-    );
+    ))
+}
+
+fn draw(gate: Gate) -> Harness<'static> {
     let style = Style::eve_dense();
     let mut ready = false;
     let mut harness = Harness::builder()
@@ -47,4 +50,16 @@ fn the_start_box_for_a_folder_without_app_data() {
 fn the_start_box_for_an_unreadable_pointer() {
     let mut harness = start_box("/home/pilot/eve", FolderState::Unreadable);
     crate::ui::snapshot(&mut harness, "folder-gate-unreadable");
+}
+
+#[test]
+fn the_start_box_for_data_that_would_not_open() {
+    let mut harness = draw(Gate::open_failed(
+        PathBuf::from("/home/pilot/.config/eve-means-of-profit/"),
+        PathBuf::from("/home/pilot/.local/share/eve-means-of-profit"),
+        PathBuf::from(r"E:\EVE"),
+        "Made by a newer version. Update the app.".to_owned(),
+    ));
+    assert!(harness.query_by_label("No files were changed.").is_none());
+    crate::ui::snapshot(&mut harness, "folder-gate-open-failed");
 }

@@ -28,11 +28,13 @@ use crate::theme::{Style, space, text};
 
 mod files;
 pub mod lock;
+mod start;
 #[cfg(test)]
 mod tests;
 
 use files::{MOVED_MARKER, MOVING_MARKER, PROBE_PREFIX};
 use lock::{FOLDER_LOCK_FILE, Lock};
+pub use start::{Begin, StartLocks, begin_start};
 
 /// The file in the OS config folder that names the chosen data folder, as plain UTF-8 text.
 pub const POINTER_FILE: &str = "data-folder.txt";
@@ -89,6 +91,8 @@ pub enum FolderState {
     Unreadable,
     /// The folder holds a copy that was never finished.
     Unfinished,
+    /// The app could not open the data in the folder.
+    OpenFailed,
 }
 
 /// What the app must do with the folder the player chose, before any restart.
@@ -196,6 +200,30 @@ pub fn unreadable_message(pointer: &Path) -> String {
     )
 }
 
+/// The text shown when the app could not open the data in the chosen folder.
+pub fn open_failed_message(folder: &Path, reason: &str) -> String {
+    let reason = reason.trim_end();
+    let stop = if reason.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
+    format!(
+        "The app could not open the data in {}: {reason}{stop} Choose another folder, or try again.",
+        folder.display()
+    )
+}
+
+/// The error line of the start box when the picked folder cannot be taken.
+pub fn rejected_pick_message(folder: &Path, state: FolderState) -> String {
+    let why = if state == FolderState::ReadOnly {
+        "cannot be written to"
+    } else {
+        "is not a folder that can be opened"
+    };
+    format!("{} {why}. Choose another folder.", folder.display())
+}
+
 /// The notice after a successful move to `to`.
 pub fn moved_notice(to: &Path) -> String {
     format!("{MOVED_PREFIX}{}.", to.display())
@@ -251,6 +279,19 @@ pub fn pending_path(config_dir: &Path) -> PathBuf {
 /// The old-copy record path inside `config_dir`.
 pub fn old_copy_path(config_dir: &Path) -> PathBuf {
     config_dir.join(OLD_COPY_FILE)
+}
+
+/// Removes the markers of a copy or a move from a folder the app is about to use, and syncs the
+/// folder so that a removed marker stays removed.
+fn clear_markers(folder: &Path, sync: &mut dyn FnMut(&Path) -> io::Result<()>) {
+    let mut removed = false;
+    for marker in [MOVING_MARKER, MOVED_MARKER] {
+        removed |= fs::remove_file(folder.join(marker)).is_ok();
+    }
+    if removed {
+        // The folder is in use either way; a failed sync must not stop it from opening.
+        drop(sync(folder));
+    }
 }
 
 /// Writes `path` whole or not at all: a temporary file beside it, synced, then renamed over it.
@@ -642,7 +683,7 @@ fn prepare_start_with(folders: Folders<'_>, hooks: &mut Hooks<'_>) -> Start {
         }
     };
     match pending {
-        None => normal_open(folders, notices),
+        None => normal_open(folders, notices, hooks.sync),
         Some(Pending {
             change: FolderChange::Move { from, to },
             started,
@@ -650,7 +691,7 @@ fn prepare_start_with(folders: Folders<'_>, hooks: &mut Hooks<'_>) -> Start {
         Some(Pending {
             change: FolderChange::Use { to },
             ..
-        }) => apply_use(folders, &to, notices),
+        }) => apply_use(folders, &to, notices, hooks.sync),
     }
 }
 
@@ -668,7 +709,11 @@ pub fn skip_move(config_dir: &Path, reason: &io::Error) -> Option<Notice> {
 }
 
 /// Opens the folder the pointer names, or says why it cannot be opened.
-fn normal_open(folders: Folders<'_>, notices: Vec<Notice>) -> Start {
+fn normal_open(
+    folders: Folders<'_>,
+    notices: Vec<Notice>,
+    sync: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Start {
     let chosen = match read_pointer(folders.config) {
         Pointer::Unreadable => {
             return Start::Gate {
@@ -691,8 +736,9 @@ fn normal_open(folders: Folders<'_>, notices: Vec<Notice>) -> Start {
             notices,
         };
     }
-    // The pointer names this folder, so a copy marker left in it is out of date.
-    drop(fs::remove_file(chosen.join(MOVING_MARKER)));
+    // The pointer names this folder, so a marker left in it is out of date. A "moved away" marker
+    // would let another computer's start delete what is saved here from now on.
+    clear_markers(&chosen, sync);
     Start::Open {
         data_dir: chosen,
         notices,
@@ -750,17 +796,26 @@ fn set_pointer(folders: Folders<'_>, to: &Path) -> io::Result<()> {
 
 /// Points the app at a folder the player picked that is used as it is. No old copy is removed
 /// after this.
-fn switch_to(folders: Folders<'_>, to: &Path) -> io::Result<()> {
+fn switch_to(
+    folders: Folders<'_>,
+    to: &Path,
+    sync: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     set_pointer(folders, to)?;
     // The pointer is switched, so nothing here may fail the switch. A start drops a record that
     // does not name the folder in use.
     drop(clear_old_copy(folders.config));
-    drop(fs::remove_file(to.join(MOVED_MARKER)));
+    clear_markers(to, sync);
     Ok(())
 }
 
 /// Switches the pointer to an existing app-data folder without moving or touching the old one.
-fn apply_use(folders: Folders<'_>, to: &Path, mut notices: Vec<Notice>) -> Start {
+fn apply_use(
+    folders: Folders<'_>,
+    to: &Path,
+    mut notices: Vec<Notice>,
+    sync: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Start {
     let state = existing_state(to);
     if state != FolderState::Ready {
         return Start::Gate {
@@ -769,10 +824,10 @@ fn apply_use(folders: Folders<'_>, to: &Path, mut notices: Vec<Notice>) -> Start
             notices,
         };
     }
-    if let Err(error) = switch_to(folders, to) {
+    if let Err(error) = switch_to(folders, to, sync) {
         notices.push(Notice::error(use_failed_notice(to, &error.to_string())));
         clear_change_notice(folders.config, &mut notices);
-        return normal_open(folders, notices);
+        return normal_open(folders, notices, sync);
     }
     notices.push(Notice::info(using_notice(to)));
     clear_change_notice(folders.config, &mut notices);
@@ -794,23 +849,23 @@ fn apply_move(
 ) -> Start {
     let chosen = match read_pointer(folders.config) {
         // The start box clears the change once a folder is chosen.
-        Pointer::Unreadable => return normal_open(folders, notices),
+        Pointer::Unreadable => return normal_open(folders, notices, hooks.sync),
         Pointer::Absent => folders.default.to_path_buf(),
         Pointer::Folder(folder) => folder,
     };
     if paths_equal(&chosen, to) {
         clear_change_notice(folders.config, &mut notices);
-        return normal_open(folders, notices);
+        return normal_open(folders, notices, hooks.sync);
     }
     if started || !paths_equal(&chosen, from) {
         notices.push(Notice::error(INTERRUPTED_NOTICE));
         clear_change_notice(folders.config, &mut notices);
-        return normal_open(folders, notices);
+        return normal_open(folders, notices, hooks.sync);
     }
     if !files::has_app_data(from) {
         notices.push(Notice::error(nothing_to_move_notice(from)));
         clear_change_notice(folders.config, &mut notices);
-        return normal_open(folders, notices);
+        return normal_open(folders, notices, hooks.sync);
     }
     // Kept until the move is over, so no other window can use the data while it is copied.
     let _source_lock = match lock::wait_for_folder(from) {
@@ -839,7 +894,7 @@ fn apply_move(
     };
     clear_change_notice(folders.config, &mut notices);
     (hooks.step)("change cleared");
-    drop(fs::remove_file(data_dir.join(MOVING_MARKER)));
+    clear_markers(data_dir, hooks.sync);
     Start::Open {
         data_dir: data_dir.to_path_buf(),
         notices,
@@ -1196,6 +1251,15 @@ fn existing_ancestor(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Whether the pointer names `folder` and it is not the default folder: a folder the player chose.
+pub fn is_chosen_folder(config_dir: &Path, default_data_dir: &Path, folder: &Path) -> bool {
+    matches!(
+        read_pointer(config_dir),
+        Pointer::Folder(pointed)
+            if paths_equal(&pointed, folder) && !paths_equal(&pointed, default_data_dir)
+    )
+}
+
 fn paths_equal(a: &Path, b: &Path) -> bool {
     resolve_path(a) == resolve_path(b)
 }
@@ -1238,6 +1302,8 @@ pub struct Gate {
     default_data_dir: PathBuf,
     folder: PathBuf,
     state: FolderState,
+    /// Why the app could not open the data, in the state [`FolderState::OpenFailed`].
+    reason: String,
     error: Option<String>,
 }
 
@@ -1254,7 +1320,27 @@ impl Gate {
             default_data_dir,
             folder,
             state,
+            reason: String::new(),
             error: None,
+        }
+    }
+
+    /// A gate window for a chosen `folder` whose data the app could not open, for `reason`. A
+    /// choice made here takes effect when the program is started again.
+    pub fn open_failed(
+        config_dir: PathBuf,
+        default_data_dir: PathBuf,
+        folder: PathBuf,
+        reason: String,
+    ) -> Self {
+        Self {
+            reason,
+            ..Self::new(
+                config_dir,
+                default_data_dir,
+                folder,
+                FolderState::OpenFailed,
+            )
         }
     }
 
@@ -1281,6 +1367,7 @@ impl Gate {
             FolderState::NoData => no_data_message(&self.folder),
             FolderState::Unreadable => unreadable_message(&pointer_path(&self.config_dir)),
             FolderState::Unfinished => UNFINISHED_COPY_NOTICE.to_owned(),
+            FolderState::OpenFailed => open_failed_message(&self.folder, &self.reason),
             FolderState::Ready => String::new(),
         }
     }
@@ -1296,6 +1383,10 @@ impl Gate {
     /// could not be read from the pointer is read from the pointer again first.
     pub fn try_again(&mut self) -> GateAction {
         self.error = None;
+        // Only a new program can try the open again, with the same folder.
+        if self.state == FolderState::OpenFailed {
+            return GateAction::Open(self.folder.clone());
+        }
         if self.state == FolderState::Unreadable {
             match read_pointer(&self.config_dir) {
                 Pointer::Unreadable => return GateAction::None,
@@ -1320,11 +1411,12 @@ impl Gate {
         let saved = if pointed {
             clear_change(&self.config_dir)
         } else {
-            switch_to(self.folders(), &self.folder).and_then(|()| clear_change(&self.config_dir))
+            switch_to(self.folders(), &self.folder, &mut files::sync)
+                .and_then(|()| clear_change(&self.config_dir))
         };
         match saved {
             Ok(()) => {
-                drop(fs::remove_file(self.folder.join(MOVING_MARKER)));
+                clear_markers(&self.folder, &mut files::sync);
                 GateAction::Open(self.folder.clone())
             }
             Err(error) => {
@@ -1341,18 +1433,17 @@ impl Gate {
             return GateAction::None;
         };
         let state = check_folder(&folder);
+        // The configured folder stays the one "Try again" checks.
         if state != FolderState::Ready {
-            self.folder = folder;
-            self.state = state;
-            self.error = None;
+            self.error = Some(rejected_pick_message(&folder, state));
             return GateAction::None;
         }
         if files::exists(&folder.join(MOVING_MARKER)) {
             self.error = Some(UNFINISHED_COPY_NOTICE.to_owned());
             return GateAction::None;
         }
-        let saved =
-            switch_to(self.folders(), &folder).and_then(|()| clear_change(&self.config_dir));
+        let saved = switch_to(self.folders(), &folder, &mut files::sync)
+            .and_then(|()| clear_change(&self.config_dir));
         match saved {
             Ok(()) => {
                 self.error = None;
@@ -1438,15 +1529,18 @@ pub fn gate_view(ui: &mut Ui, style: &Style, gate: &Gate) -> GateRequest {
                 )
                 .wrap(),
             );
-            ui.add_space(space::S);
-            ui.add(
-                Label::new(
-                    RichText::new(NO_FILES_CHANGED)
-                        .font(text::BODY.font())
-                        .color(style.mute),
-                )
-                .selectable(false),
-            );
+            // A failed open may have written to the folder, so the line would not be true.
+            if gate.state() != FolderState::OpenFailed {
+                ui.add_space(space::S);
+                ui.add(
+                    Label::new(
+                        RichText::new(NO_FILES_CHANGED)
+                            .font(text::BODY.font())
+                            .color(style.mute),
+                    )
+                    .selectable(false),
+                );
+            }
             if let Some(error) = gate.error() {
                 ui.add_space(space::XS);
                 ui.add(

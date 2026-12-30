@@ -1142,6 +1142,22 @@ fn update_io(path: &Path, error: &std::io::Error) -> UpdateError {
     UpdateError::Io(format!("{}: {error}", path.display()))
 }
 
+/// Opens the app on `config.data_dir`, and only once its database is open there removes the old
+/// copy that a move left behind. When the app had to start a new database, the old copy is kept.
+pub fn open_app(
+    ctx: &Context,
+    config: AppConfig,
+    config_dir: &Path,
+) -> Result<App, Box<dyn Error + Send + Sync>> {
+    let data_dir = config.data_dir.clone();
+    let mut app = App::new(ctx, config)?;
+    if let Some(notice) = data_folder::remove_old_copy(config_dir, &data_dir, app.started_fresh) {
+        status::logfile::write("notice", &notice.text);
+        app.shared.notices.push(notice);
+    }
+    Ok(app)
+}
+
 /// Starts the image loader on the data folder's `images` folder.
 fn start_images(ctx: &Context, data_dir: &Path) {
     images::init(ctx, data_dir.join("images"), Arc::new(images::Ureq::new()));
@@ -1393,11 +1409,6 @@ impl App {
         } else if update_due(last_sde_check, now) {
             self.spawn_check(false);
         }
-    }
-
-    /// Whether this start made a new database in place of one it set aside.
-    pub fn started_fresh(&self) -> bool {
-        self.started_fresh
     }
 
     /// The state the pages and windows share, for code that drives the app from outside.
@@ -3552,6 +3563,100 @@ mod tests {
         set_window_geometry(&data, "nonsense");
         let app = App::new(&Context::default(), config(data, cache)).expect("the app starts");
         assert_eq!(app.window_restore, None);
+    }
+
+    /// A finished move from `old` to `new` of a real database, its old copy not removed yet.
+    fn moved_folders(dir: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
+        let config = dir.path().join("config");
+        let old = dir.path().join("old");
+        let new = dir.path().join("new");
+        fs::create_dir_all(&old).expect("the old folder");
+        drop(Store::open(&old.join("user.sqlite"), NOW).expect("a database"));
+        data_folder::write_pointer(&config, &old).expect("pointer");
+        let change = data_folder::FolderChange::Move {
+            from: old.clone(),
+            to: new.clone(),
+        };
+        data_folder::write_change(&config, &change).expect("pending");
+        let start = data_folder::prepare_start(&config, &dir.path().join("default"));
+        assert!(
+            matches!(&start, data_folder::Start::Open { data_dir, .. } if *data_dir == new),
+            "{start:?}"
+        );
+        (config, old, new)
+    }
+
+    fn change_database(database: &Path, sql: &str) {
+        let connection = Connection::open(database).expect("opens");
+        connection.execute_batch(sql).expect("changes");
+    }
+
+    #[test]
+    fn the_old_copy_is_removed_once_the_app_has_opened_the_new_folder() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (config_dir, old, new) = moved_folders(&dir);
+
+        let app = open_app(
+            &Context::default(),
+            config(new, dir.path().join("cache")),
+            &config_dir,
+        )
+        .expect("the app starts");
+
+        assert!(!old.join("user.sqlite").exists());
+        assert!(!data_folder::old_copy_path(&config_dir).exists());
+        drop(app);
+    }
+
+    #[test]
+    fn the_old_copy_stays_when_the_app_cannot_open_the_new_folder() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (config_dir, old, new) = moved_folders(&dir);
+        // The database's marker with a layout step far above this program's.
+        change_database(
+            &new.join("user.sqlite"),
+            &format!("PRAGMA application_id = {}", 0x4D4F_5000 + 200),
+        );
+
+        let result = open_app(
+            &Context::default(),
+            config(new, dir.path().join("cache")),
+            &config_dir,
+        );
+
+        let Err(error) = result else {
+            panic!("a newer database is refused");
+        };
+        assert_eq!(
+            error.to_string(),
+            "Made by a newer version. Update the app."
+        );
+        assert!(old.join("user.sqlite").exists());
+        assert!(data_folder::old_copy_path(&config_dir).exists());
+    }
+
+    #[test]
+    fn the_old_copy_stays_when_the_app_had_to_start_a_new_database() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (config_dir, old, new) = moved_folders(&dir);
+        let database = new.join("user.sqlite");
+        fs::remove_file(&database).expect("removed");
+        change_database(&database, "CREATE TABLE other (id INTEGER)");
+
+        let app = open_app(
+            &Context::default(),
+            config(new, dir.path().join("cache")),
+            &config_dir,
+        )
+        .expect("the app starts");
+
+        assert!(old.join("user.sqlite").exists());
+        let kept = data_folder::old_data_notice(&old);
+        assert!(
+            app.shared.notices.iter().any(|notice| notice.text == kept),
+            "{:?}",
+            app.shared.notices
+        );
     }
 
     /// A viewport at `(100, 50)` of `1280x800`, closing when `close` is true.

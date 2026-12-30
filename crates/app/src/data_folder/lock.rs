@@ -59,7 +59,7 @@ pub fn lock_instance(config_dir: &Path) -> Lock {
     lock_instance_waiting(config_dir, &mut std::thread::sleep)
 }
 
-fn lock_instance_waiting(config_dir: &Path, sleep: &mut dyn FnMut(Duration)) -> Lock {
+pub(super) fn lock_instance_waiting(config_dir: &Path, sleep: &mut dyn FnMut(Duration)) -> Lock {
     if let Err(error) = fs::create_dir_all(config_dir) {
         return Lock::Unavailable(error);
     }
