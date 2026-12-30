@@ -38,6 +38,7 @@ pub mod theme;
 pub mod today;
 pub mod wallet;
 pub mod what_to_build;
+mod whats_new;
 pub mod worker;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -102,6 +103,10 @@ const SWAP_WAIT: Duration = Duration::from_secs(10);
 /// The message shown when another copy still holds the update lock.
 const UPDATE_STILL_FINISHING: &str =
     "EVE Means of Profit is still finishing an update. Wait for its window.";
+/// Seconds between the version checks of an app left open.
+const VERSION_CHECK_SECS: i64 = 6 * 3_600;
+/// The saved setting that holds the last version whose `What's new` window was opened.
+const WHATS_NEW_OPENED: &str = "whats_new_opened";
 /// Seconds before a kind of industry data is fetched again after a fetch.
 const INDUSTRY_RETRY_SECS: i64 = 60;
 /// Seconds before a kind of industry data is fetched again after a failed fetch.
@@ -1184,6 +1189,8 @@ pub struct App {
     installed: Option<u64>,
     /// The GitHub version check: whether one runs and whether it must answer a player's request.
     version_check: VersionCheck,
+    /// When an app left open checks for a new version again; `None` until the start asks.
+    version_check_at: Option<i64>,
     /// The newest release found, kept for the update window.
     new_release: Option<Release>,
     /// Progress of a background update: bytes done and the total when known.
@@ -1260,6 +1267,9 @@ struct VersionCheck {
     running: bool,
     /// Set by a player's request while a check runs, so that check answers as a manual one.
     answer: bool,
+    /// Whether the running check is one an app left open makes by itself: its news shows on the
+    /// bottom line alone.
+    repeat: bool,
 }
 
 /// A release update running on the worker: the version being installed and the bytes so far.
@@ -1277,13 +1287,8 @@ struct Versions {
     update: Option<VersionUpdate>,
     /// Whether the newest release's `What's new` window is open.
     whats_new_open: bool,
-}
-
-/// What the player chose in the `What's new` window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WhatsNewReply {
-    Update,
-    Later,
+    /// The version whose window opens by itself once the pages show.
+    whats_new_due: Option<Version>,
 }
 
 /// When one kind of industry data may be fetched again, and whether a request is running.
@@ -1375,6 +1380,7 @@ impl App {
             update: None,
             versions: Versions::default(),
             version_check: VersionCheck::default(),
+            version_check_at: None,
             new_release: None,
             recorder,
             events,
@@ -1615,7 +1621,7 @@ impl App {
         );
         match clicked {
             Some(Action::Update { build }) => self.start_update(build),
-            Some(Action::WhatsNew) => self.versions.whats_new_open = true,
+            Some(Action::WhatsNew) => self.open_whats_new(),
             Some(Action::RestartForUpdate) => self.restart_for_update(),
             Some(Action::RefreshAll) => {
                 characters::refresh_all(&mut self.shared, &self.ctx, true);
@@ -1690,6 +1696,7 @@ impl App {
     /// Draws the newest release's `What's new` window while it is open, and takes the answer.
     /// `Later` closes the window but keeps the release for a check or the next start to announce.
     fn whats_new(&mut self, ui: &mut Ui) {
+        self.open_whats_new_when_due();
         if !self.versions.whats_new_open {
             return;
         }
@@ -1697,13 +1704,48 @@ impl App {
             self.versions.whats_new_open = false;
             return;
         };
-        match whats_new_window(ui.ctx(), &release) {
-            Some(WhatsNewReply::Update) => {
+        match whats_new::show(ui.ctx(), &self.shared.style, &release) {
+            Some(whats_new::Reply::Update) => {
                 self.versions.whats_new_open = false;
                 self.start_version_update(release);
             }
-            Some(WhatsNewReply::Later) => self.versions.whats_new_open = false,
+            Some(whats_new::Reply::Later) => self.versions.whats_new_open = false,
             None => {}
+        }
+    }
+
+    /// Opens the window of a newly found version, once for that version and never over the
+    /// first-run screens.
+    fn open_whats_new_when_due(&mut self) {
+        let Some(version) = self.versions.whats_new_due else {
+            return;
+        };
+        let found = self.new_release.as_ref().map(|release| release.version);
+        if !matches!(self.startup, Startup::Ready) || found != Some(version) {
+            return;
+        }
+        self.versions.whats_new_due = None;
+        match self.shared.store.setting(WHATS_NEW_OPENED) {
+            Ok(opened) if opened == Some(version.to_string()) => {}
+            Ok(_) => self.open_whats_new(),
+            Err(error) => self.shared.notices.push(Notice::error(format!(
+                "Could not read the settings: {error}"
+            ))),
+        }
+    }
+
+    /// Opens the newest release's `What's new` window and saves that this version's was shown.
+    fn open_whats_new(&mut self) {
+        let Some(release) = &self.new_release else {
+            return;
+        };
+        let version = release.version.to_string();
+        self.versions.whats_new_open = true;
+        self.versions.whats_new_due = None;
+        if let Err(error) = self.shared.store.set_setting(WHATS_NEW_OPENED, &version) {
+            self.shared.notices.push(Notice::error(format!(
+                "Could not save the settings: {error}"
+            )));
         }
     }
 
@@ -1938,6 +1980,7 @@ impl App {
         // The keep-refreshing setting's own tick: one quiet refresh each time its gap runs out.
         self.refresh_when_due();
         self.refresh_industry_when_due();
+        self.check_version_when_due();
         net_worth::record::tick(
             &mut self.shared,
             &mut self.net_worth_seen,
@@ -2431,17 +2474,45 @@ impl App {
         }
     }
 
-    /// Asks at start unless the saved `new_version_check` setting is `"0"`. A failed read counts
-    /// as on: a player who never chose sees the news, and one who turned it off does not.
+    /// Asks at start unless the saved `new_version_check` setting is `"0"`, and starts the clock
+    /// for the checks of an app left open.
     pub fn check_for_new_version_at_start(&mut self) {
-        let on = self
-            .shared
+        // A sum past the end of time leaves no later check.
+        self.version_check_at = (self.shared.clock)().checked_add(VERSION_CHECK_SECS);
+        if self.start_check_on() {
+            self.check_for_new_version(false);
+        }
+    }
+
+    /// Whether the player leaves the start check on. A failed read counts as on: a player who
+    /// never chose sees the news, and one who turned it off does not.
+    fn start_check_on(&mut self) -> bool {
+        self.shared
             .store
             .setting("new_version_check")
             .map(|value| value.as_deref() != Some("0"))
-            .unwrap_or(true);
-        if on {
+            .unwrap_or(true)
+    }
+
+    /// Checks again each time six hours have passed, while the start check is on.
+    fn check_version_when_due(&mut self) {
+        let Some(at) = self.version_check_at else {
+            return;
+        };
+        let now = (self.shared.clock)();
+        // A clock set far back makes the check due at once.
+        let left = at
+            .checked_sub(now)
+            .filter(|left| (1..=VERSION_CHECK_SECS).contains(left));
+        if let Some(left) = left {
+            let seconds = u64::try_from(left).unwrap_or(1);
+            self.ctx.request_repaint_after(Duration::from_secs(seconds));
+            return;
+        }
+        self.version_check_at = now.checked_add(VERSION_CHECK_SECS);
+        if !self.version_check.running && self.start_check_on() {
             self.check_for_new_version(false);
+            self.version_check.repeat = self.version_check.running;
         }
     }
 
@@ -2458,6 +2529,7 @@ impl App {
     /// only of news it has not already shown, and never of a version that failed to start here.
     fn new_version(&mut self, manual: bool, result: Result<Check, UpdateError>) {
         let manual = manual || self.version_check.answer;
+        let repeat = self.version_check.repeat && !manual;
         self.version_check = VersionCheck::default();
         match result {
             Ok(Check::Newer(release)) => {
@@ -2479,6 +2551,9 @@ impl App {
                     self.shared
                         .notices
                         .push(Notice::info(text).with_action(Action::WhatsNew));
+                }
+                if !repeat && !failed {
+                    self.versions.whats_new_due = Some(release.version);
                 }
                 self.new_release = Some(release);
             }
@@ -2637,42 +2712,6 @@ fn notify(tx: &Sender<Event>, ctx: &Context, event: Event) {
     // The receiver is gone only when the app is closing, and then nobody needs the event.
     drop(tx.send(event));
     ctx.request_repaint();
-}
-
-/// Draws the newest release's `What's new` window. Returns the player's choice; closing the
-/// window with its own button counts as `Later`.
-fn whats_new_window(ctx: &Context, release: &Release) -> Option<WhatsNewReply> {
-    let mut open = true;
-    let mut reply = None;
-    egui::Window::new(format!("What's new in {}", release.version))
-        .id(egui::Id::new("whats new window"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(true)
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(320.0)
-                .show(ui, |ui| {
-                    let notes = release.notes.trim();
-                    if notes.is_empty() {
-                        ui.label("No notes for this release.");
-                    } else {
-                        ui.label(notes);
-                    }
-                });
-            ui.horizontal(|ui| {
-                if ui
-                    .button(format!("Update to {}", release.version))
-                    .clicked()
-                {
-                    reply = Some(WhatsNewReply::Update);
-                }
-                if ui.button("Later").clicked() {
-                    reply = Some(WhatsNewReply::Later);
-                }
-            });
-        });
-    reply.or((!open).then_some(WhatsNewReply::Later))
 }
 
 /// The release update's work: find this system's target and key, then download, check and
@@ -3281,45 +3320,6 @@ mod tests {
             run_frame(ctx, app);
             std::thread::sleep(Duration::from_millis(1));
         }
-    }
-
-    /// A harness drawing the `What's new` window alone.
-    fn whats_new_harness(notes: &str) -> egui_kittest::Harness<'static, Option<WhatsNewReply>> {
-        let release = release(notes);
-        egui_kittest::Harness::builder()
-            .with_size(vec2(600.0, 400.0))
-            .build_ui_state(
-                move |ui, reply: &mut Option<WhatsNewReply>| {
-                    if let Some(next) = whats_new_window(ui.ctx(), &release) {
-                        *reply = Some(next);
-                    }
-                },
-                None,
-            )
-    }
-
-    #[test]
-    fn the_whats_new_window_shows_the_notes_and_its_buttons() {
-        let mut harness = whats_new_harness("Faster Today page.");
-        harness.run_steps(2);
-        assert!(
-            harness.query_by_label("What's new in 0.2.0").is_some(),
-            "the window carries the release's title"
-        );
-        assert!(harness.query_by_label("Faster Today page.").is_some());
-        assert!(harness.query_by_label("Update to 0.2.0").is_some());
-        assert!(harness.query_by_label("Later").is_some());
-
-        harness.get_by_label("Later").click();
-        harness.run_steps(2);
-        assert_eq!(*harness.state(), Some(WhatsNewReply::Later));
-
-        let mut empty = whats_new_harness("");
-        empty.run_steps(2);
-        assert!(
-            empty.query_by_label("No notes for this release.").is_some(),
-            "an empty release says so"
-        );
     }
 
     #[test]
@@ -6909,5 +6909,275 @@ mod tests {
         assert!(update_lock.is_none());
         assert!(!old_file.exists());
         assert_eq!(pending::read(&update), Ok(None));
+    }
+
+    /// When the window opens by itself, and the checks of an app left open.
+    mod whats_new_opening {
+        use std::io::Write;
+        use std::ops::ControlFlow;
+        use std::path::Path;
+        use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex, PoisonError};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use egui::vec2;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use mop_market::error::MarketError;
+        use mop_market::fuzzwork::{BytesHttp, BytesResponse};
+        use mop_sde::{Fetch, FetchError};
+        use mop_update::{Version, github, pending};
+        use tempfile::TempDir;
+
+        use crate::first_run::Startup;
+        use crate::session::NoEve;
+        use crate::status::Action;
+        use crate::{App, AppConfig, VERSION_CHECK_SECS, WHATS_NEW_OPENED, update_folder};
+
+        const NOW: i64 = 1_000_000;
+        const SAME: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+        const NEWER: &str = "v9.0.0";
+
+        /// A GitHub whose newest release is `tag`; it counts the version checks it was asked.
+        #[derive(Clone)]
+        struct Github {
+            tag: Arc<Mutex<&'static str>>,
+            asked: Arc<AtomicUsize>,
+        }
+
+        impl Fetch for Github {
+            fn get_text(&self, url: &str) -> Result<String, FetchError> {
+                if url != github::LATEST_URL {
+                    return Err(FetchError::Http { status: 503 });
+                }
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                let tag = *self.tag.lock().unwrap_or_else(PoisonError::into_inner);
+                Ok(format!(
+                    r#"{{"tag_name":"{tag}","body":"Faster Today page.","assets":[]}}"#
+                ))
+            }
+
+            fn download(
+                &self,
+                _url: &str,
+                _dest: &mut dyn Write,
+                _progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
+            ) -> Result<u64, FetchError> {
+                Err(FetchError::Http { status: 503 })
+            }
+        }
+
+        struct NoPrices;
+
+        impl BytesHttp for NoPrices {
+            fn get_bytes(
+                &self,
+                _url: &str,
+                _if_none_match: Option<&str>,
+            ) -> Result<BytesResponse, MarketError> {
+                Err(MarketError::Network("not in these tests".to_owned()))
+            }
+        }
+
+        /// An app on the pages, on a folder that outlives it, with a clock the test turns.
+        struct Run {
+            harness: Harness<'static, App>,
+            github: Github,
+            clock: Arc<AtomicI64>,
+        }
+
+        impl Run {
+            fn start(dir: &Path, tag: &'static str) -> Self {
+                let github = Github {
+                    tag: Arc::new(Mutex::new(tag)),
+                    asked: Arc::default(),
+                };
+                let clock = Arc::new(AtomicI64::new(NOW));
+                let turned = Arc::clone(&clock);
+                let config = AppConfig {
+                    data_dir: dir.join("data"),
+                    cache_dir: dir.join("cache"),
+                    fetch: Box::new(github.clone()),
+                    clock: Box::new(move || turned.load(Ordering::SeqCst)),
+                    eve: Box::new(NoEve),
+                    market: Box::new(NoPrices),
+                };
+                let mut harness = Harness::builder()
+                    .with_size(vec2(1280.0, 720.0))
+                    .build_eframe(move |cc| {
+                        App::new(&cc.egui_ctx, config).expect("the app starts")
+                    });
+                // There is no game data, so the first run fails; these tests are about the pages.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !matches!(harness.state().startup, Startup::Failed(_)) {
+                    assert!(Instant::now() < deadline, "the start ends");
+                    harness.run_steps(1);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                harness.state_mut().startup = Startup::Ready;
+                harness.state_mut().shared.notices.clear();
+                Self {
+                    harness,
+                    github,
+                    clock,
+                }
+            }
+
+            /// Runs frames until no version check runs, then a few more.
+            fn settle(&mut self) {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                self.harness.run_steps(1);
+                while self.harness.state().version_check.running {
+                    assert!(Instant::now() < deadline, "the check answers");
+                    self.harness.run_steps(1);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                self.harness.run_steps(3);
+            }
+
+            fn check_at_start(&mut self) {
+                self.harness.state_mut().check_for_new_version_at_start();
+                self.settle();
+            }
+
+            fn pass(&mut self, seconds: i64) {
+                self.clock.fetch_add(seconds, Ordering::SeqCst);
+                self.settle();
+            }
+
+            fn asked(&self) -> usize {
+                self.github.asked.load(Ordering::SeqCst)
+            }
+
+            fn open(&self) -> bool {
+                self.harness.query_by_label("Later").is_some()
+            }
+
+            /// The new-version messages on the bottom line, and how often each was said.
+            fn news(&self) -> Vec<u32> {
+                self.harness
+                    .state()
+                    .shared
+                    .notices
+                    .iter()
+                    .filter(|notice| notice.action == Some(Action::WhatsNew))
+                    .map(crate::status::Notice::times)
+                    .collect()
+            }
+
+            fn opened_setting(&self) -> Option<String> {
+                self.harness
+                    .state()
+                    .shared
+                    .store
+                    .setting(WHATS_NEW_OPENED)
+                    .expect("the setting reads")
+            }
+        }
+
+        #[test]
+        fn the_window_opens_by_itself_once_and_not_again_at_the_next_start() {
+            let dir = TempDir::new().expect("a temp folder");
+            let mut first = Run::start(dir.path(), NEWER);
+            first.check_at_start();
+            assert!(first.open());
+            assert_eq!(first.news(), [1]);
+            assert_eq!(first.opened_setting().as_deref(), Some("9.0.0"));
+            first.harness.get_by_label("Later").click();
+            first.harness.run_steps(3);
+            assert!(!first.open());
+            // The player's own check answers and leaves the window closed.
+            first.harness.state_mut().check_for_new_version(true);
+            first.settle();
+            assert!(!first.open());
+            drop(first);
+
+            let mut second = Run::start(dir.path(), NEWER);
+            second.check_at_start();
+            assert!(!second.open());
+            assert_eq!(second.news(), [1], "the bottom line says it at every start");
+        }
+
+        #[test]
+        fn the_window_waits_for_the_pages() {
+            let dir = TempDir::new().expect("a temp folder");
+            let mut run = Run::start(dir.path(), NEWER);
+            run.harness.state_mut().startup = Startup::Downloading {
+                build: 1,
+                done: 0,
+                total: None,
+            };
+            run.check_at_start();
+            assert!(!run.open());
+            assert_eq!(run.opened_setting(), None);
+            run.harness.state_mut().startup = Startup::Ready;
+            run.harness.run_steps(3);
+            assert!(run.open());
+        }
+
+        #[test]
+        fn a_version_that_failed_to_start_never_opens_by_itself() {
+            let dir = TempDir::new().expect("a temp folder");
+            let mut run = Run::start(dir.path(), NEWER);
+            let failed = Version::parse("9.0.0").expect("the version parses");
+            pending::write_failed(&update_folder(&run.harness.state().shared.data_dir), failed)
+                .expect("the note is written");
+            run.check_at_start();
+            assert!(!run.open());
+            // It is not announced by itself either, as before.
+            assert_eq!(run.news(), Vec::<u32>::new());
+            // The player's own check names it and still leaves the window closed.
+            run.harness.state_mut().check_for_new_version(true);
+            run.settle();
+            assert_eq!(run.news(), [1]);
+            assert!(!run.open());
+        }
+
+        #[test]
+        fn an_app_left_open_checks_every_six_hours_and_only_tells_the_bottom_line() {
+            let dir = TempDir::new().expect("a temp folder");
+            let mut run = Run::start(dir.path(), SAME);
+            run.check_at_start();
+            assert_eq!(run.asked(), 1);
+            run.pass(VERSION_CHECK_SECS - 1);
+            assert_eq!(run.asked(), 1);
+            run.pass(1);
+            assert_eq!(run.asked(), 2);
+            assert_eq!(run.news(), Vec::<u32>::new());
+
+            *run.github.tag.lock().expect("the tag") = NEWER;
+            run.pass(VERSION_CHECK_SECS);
+            assert_eq!(run.asked(), 3);
+            assert_eq!(run.news(), [1]);
+            assert!(!run.open());
+            run.pass(VERSION_CHECK_SECS);
+            assert_eq!(run.asked(), 4);
+            assert_eq!(run.news(), [1], "the same version is not said again");
+            assert!(!run.open());
+            assert_eq!(run.opened_setting(), None);
+            drop(run);
+
+            let mut next = Run::start(dir.path(), NEWER);
+            next.check_at_start();
+            assert!(next.open(), "the window opens at the next start");
+        }
+
+        #[test]
+        fn an_app_left_open_does_not_check_while_the_start_check_is_off() {
+            let dir = TempDir::new().expect("a temp folder");
+            let mut run = Run::start(dir.path(), NEWER);
+            run.harness
+                .state_mut()
+                .shared
+                .store
+                .set_setting("new_version_check", "0")
+                .expect("the setting saves");
+            run.check_at_start();
+            run.pass(VERSION_CHECK_SECS);
+            run.pass(VERSION_CHECK_SECS);
+            assert_eq!(run.asked(), 0);
+            assert!(!run.open());
+        }
     }
 }
