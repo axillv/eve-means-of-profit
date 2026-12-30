@@ -13,7 +13,6 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{Align, Id, Label, Layout, Rect, RichText, Ui, UiBuilder, vec2};
-use mop_core::decimal::div_round;
 use mop_core::fees::BrokerFee;
 use mop_core::freight::unit_charge;
 use mop_core::industry::TypeId;
@@ -957,28 +956,14 @@ fn table_rows(
         .collect()
 }
 
-/// What `to_buy` units would earn before shared freight, from the way the row is marked: nothing
-/// for no units, and `None` when the way has no price. Buy orders that take fewer units than are
-/// bought give the rest the same profit a unit; when they take none, the best one's profit counts.
+/// What the units to buy earn before shared freight, from the way the row is marked: nothing
+/// for no units, and `None` when the way has no price. Only the units the buyers take count, as
+/// in Explore; a row whose buy orders take none adds nothing.
 fn before_freight(to_buy: u64, side: Option<&Side>) -> Option<Money> {
     if to_buy == 0 {
         return Some(Money::ZERO);
     }
-    let side = side?;
-    let units = side.units?;
-    if units == to_buy {
-        return side.before_freight;
-    }
-    if units == 0 {
-        let freight = side.freight.unwrap_or(Money::ZERO);
-        return side
-            .profit_unit?
-            .checked_add(freight)?
-            .checked_mul_qty(to_buy);
-    }
-    let all = i128::from(side.before_freight?.ten_thousandths()).checked_mul(i128::from(to_buy))?;
-    let share = div_round(all, i128::from(units))?;
-    i64::try_from(share).ok().map(Money::from_ten_thousandths)
+    side.and_then(|side| side.before_freight)
 }
 
 fn shown_row(line: &Line, data: &PageData, inputs: &Inputs<'_>, buy_orders: bool) -> footer::Shown {
@@ -2080,7 +2065,7 @@ mod tests {
     }
 
     #[test]
-    fn the_footer_counts_every_unit_to_buy_at_the_rows_profit() {
+    fn the_footer_counts_only_the_units_the_buy_orders_take() {
         let side = |units: u64, before: &str| Side {
             units: Some(units),
             before_freight: Some(isk(before)),
@@ -2093,17 +2078,16 @@ mod tests {
             before_freight(10, Some(&side(10, "1,000.00"))),
             Some(isk("1,000.00"))
         );
-        // Buy orders take 3 of 10 units for 100.00: 100 * 10 / 3 = 333.3333...
+        // Buy orders take 3 of 10 units for 100.00: only those 3 units count, as in Explore.
         assert_eq!(
             before_freight(10, Some(&side(3, "100.00"))),
-            Some(tt_money(3_333_333))
+            Some(isk("100.00"))
         );
-        // -100 * 2 / 3 = -66.6666..., rounded away from zero.
         assert_eq!(
             before_freight(2, Some(&side(3, "-100.00"))),
-            Some(tt_money(-666_667))
+            Some(isk("-100.00"))
         );
-        // No buy order earns: the best one's -5.00 a unit after 2.00 freight is -3.00 before.
+        // No buy order earns: the row adds nothing.
         let losing = Side {
             units: Some(0),
             profit_unit: Some(isk("-5.00")),
@@ -2111,13 +2095,13 @@ mod tests {
             before_freight: Some(Money::ZERO),
             ..Side::default()
         };
-        assert_eq!(before_freight(4, Some(&losing)), Some(isk("-12.00")));
-        let uncounted = Side {
-            freight: None,
-            ..losing
+        assert_eq!(before_freight(4, Some(&losing)), Some(Money::ZERO));
+        // A row with no buyer at all has no profit to count.
+        let missing = Side {
+            before_freight: None,
+            ..Side::default()
         };
-        assert_eq!(before_freight(4, Some(&uncounted)), Some(isk("-20.00")));
-        assert_eq!(before_freight(u64::MAX, Some(&side(3, "100.00"))), None);
+        assert_eq!(before_freight(4, Some(&missing)), None);
     }
 
     #[test]

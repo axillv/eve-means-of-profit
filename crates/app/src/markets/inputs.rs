@@ -311,18 +311,18 @@ fn margin_units(test: &MarginTest<'_>) -> Option<u64> {
     };
     let mut units = 0_u64;
     for order in orders {
-        // An order whose unit the freight card cannot carry is not judged, so it passes.
-        let passes = sell_ways::freight_unit(
+        // An order the freight card cannot carry is judged before freight, as unknown freight is.
+        let freight = sell_ways::freight_unit(
             test.freight,
             test.book.type_id,
             test.book.unit_volume,
             order.price,
         )
-        .is_none_or(|freight| {
+        .unwrap_or(Money::ZERO);
+        let passes =
             sell_ways::unit_profits(test.book, order.price, freight, test.tax, test.sell_fee)
                 .profit(test.mode)
-                .is_some_and(earns)
-        });
+                .is_some_and(earns);
         if !passes {
             break;
         }
@@ -1269,13 +1269,25 @@ mod tests {
         let unknown = Freight::Unknown("no route".to_owned());
         assert_eq!(margin_units_of(&data, &unknown), Some(20));
 
-        // A contract limit of 850,000 cannot carry the dearer units, so those orders pass.
+        // A contract limit of 850,000 cannot carry the dearer units, so their orders are judged
+        // before freight: the 920,000 order earns 5,000 (0.5%), under 2% (20,000), and fails.
         let limited = own_card(RateCard {
             max_collateral: Some(isk("850,000.00")),
             ..RateCard::default()
         });
+        let data = margin_data(&asks, 20_000);
+        assert_eq!(margin_units_of(&data, &limited), Some(20));
+        // At 0% the 920,000 order earns 5,000 and passes. A 5,000,000 ask loses 4,075,000 a
+        // unit before freight (925,000 - 5,000,000), so the limit cannot carry it past the test.
+        let dear = [
+            ("800,000.00", 10),
+            ("900,000.00", 10),
+            ("920,000.00", 10),
+            ("5,000,000.00", 10),
+        ];
+        let data = margin_data(&dear, 0);
         assert_eq!(margin_units_of(&data, &limited), Some(30));
-        // It cannot carry even the cheapest: the profit is unknown and nothing is tested.
+        // It cannot carry even the cheapest: the first unit's profit is unknown and nothing is tested.
         let none = own_card(RateCard {
             max_collateral: Some(isk("1.00")),
             ..RateCard::default()

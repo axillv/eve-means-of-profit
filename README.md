@@ -39,7 +39,7 @@ A hub is a route you trade on: the station you buy from, the station you sell at
 
 Press Update to read the prices, order books and sales for the route on screen.
 
-- **Restock** lists the items on the hub's stock list: how many you have listed, how many sell a day, how many days that lasts, and how many to buy. The Margin chip, set for each hub, gives no quantity to items that earn less than that share of the sell price after fees and freight. The Profit under the list is what the units to buy would earn.
+- **Restock** lists the items on the hub's stock list: how many you have listed, how many sell a day, how many days that lasts, and how many to buy. The Margin chip, set for each hub, gives no quantity to items that earn less than that share of the sell price after fees and freight. The Profit under the list is what the units to buy earn after fees and freight, counting only the units buyers take.
 - **Explore** lists other items that sell at the destination, with the profit of each. Right-click an item and pick + Stock list to add it to Restock.
 
 Both show two profits per unit (Restock's Buy orders list shows what a buy order saves instead): Sell now, into the buy orders already there, and List, with your own sell order. You can set a budget and a cargo size. Copy multibuy copies the list for EVE's multibuy window.
