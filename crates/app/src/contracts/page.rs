@@ -201,8 +201,12 @@ pub struct ContractsPage {
 }
 
 impl ContractsPage {
-    /// New game data can know a station the old one did not, so the places are looked up again.
+    /// New game data can know stations and gates the old one did not, so the names, the star
+    /// map and the routes are worked out again.
     pub fn game_data_changed(&mut self) {
+        self.read_key = None;
+        self.star = Stars::NotAsked;
+        self.routes = Routes::default();
         self.place_systems = PlaceSystems::default();
         self.model_key = None;
     }
@@ -1677,7 +1681,7 @@ fn cut(ui: &mut Ui, shown: &str, full: &str, color: egui::Color32) {
 mod tests {
     use std::cell::Cell;
 
-    use super::{ContractsPage, PlaceSystems};
+    use super::{ContractsPage, PlaceSystems, Stars};
 
     #[test]
     fn a_place_system_is_looked_up_once_while_the_structures_and_data_stay_the_same() {
@@ -1720,5 +1724,17 @@ mod tests {
         page.game_data_changed();
         page.place_systems.prepare(1, true);
         assert_eq!(page.place_systems.get(2, || Some(100)), Some(100));
+    }
+
+    #[test]
+    fn new_game_data_reads_the_names_and_the_star_map_again() {
+        let mut page = ContractsPage {
+            read_key: Some(Vec::new()),
+            star: Stars::Failed,
+            ..ContractsPage::default()
+        };
+        page.game_data_changed();
+        assert!(page.read_key.is_none());
+        assert!(matches!(page.star, Stars::NotAsked));
     }
 }
