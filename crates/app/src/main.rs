@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::env;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -5,7 +7,8 @@ use std::panic;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eve_means_of_profit::session::{EveAccess, LiveEve, close_logins};
@@ -22,6 +25,10 @@ use mop_update::install::Target;
 const LOGIN_CLOSE_WAIT: Duration =
     Duration::from_secs(mop_esi::http::TIMEOUT.as_secs().saturating_add(5));
 const NO_HOME: &str = "no home folder to keep the data in";
+/// Set once the window has drawn its first frame. A panic before that shows the failure box.
+static WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
+/// The log file this start opened, for the failure box. Empty while no log is open.
+static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 /// The login shared with the worker, sent once the app has opened it.
 type LoginHandle = Arc<Mutex<Box<dyn EveAccess>>>;
@@ -73,23 +80,20 @@ impl EndSteps {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    install_panic_hook();
     let Some(dirs) = directories::ProjectDirs::from("", "", "eve-means-of-profit") else {
         show_failure(&format!("The app could not start: {NO_HOME}"));
         return Err(NO_HOME.into());
     };
     let data_dir = dirs.data_dir().to_path_buf();
-    if let Ok((log, _)) = logfile::Log::open(&data_dir, system_clock()) {
+    if let Ok((log, path)) = logfile::Log::open(&data_dir, system_clock()) {
         logfile::install(log);
+        LOG_PATH.get_or_init(|| path);
     }
     logfile::write(
         "start",
         &start_line(VERSION, env::consts::OS, env::consts::ARCH),
     );
-    let previous_hook = panic::take_hook();
-    panic::set_hook(Box::new(move |info| {
-        logfile::write("panic", &info.to_string());
-        previous_hook(info);
-    }));
     let mut kept_list = None;
     if let Err(error) = run(&data_dir, dirs.cache_dir(), &mut kept_list) {
         let text = failure_text(&*error, kept_list.as_deref());
@@ -98,6 +102,28 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(error);
     }
     Ok(())
+}
+
+/// Writes each panic into the log. Windows shows no console, so there a panic that ends the app
+/// before its window has drawn also gets the failure box.
+fn install_panic_hook() {
+    let previous_hook = panic::take_hook();
+    let main_thread = thread::current().id();
+    panic::set_hook(Box::new(move |info| {
+        logfile::write("panic", &info.to_string());
+        previous_hook(info);
+        // A panic on another thread does not end the app.
+        if cfg!(windows)
+            && thread::current().id() == main_thread
+            && !WINDOW_OPEN.load(Ordering::SeqCst)
+        {
+            let text = panic_text(info.payload_as_str(), LOG_PATH.get().map(PathBuf::as_path));
+            // A new thread: the box runs a message loop, which must not re-enter the window's code.
+            if thread::spawn(move || show_failure(&text)).join().is_err() {
+                logfile::write("error", "the failure box could not be shown");
+            }
+        }
+    }));
 }
 
 fn run(
@@ -154,6 +180,16 @@ fn run(
         "EVE Means of Profit",
         options,
         Box::new(move |cc| {
+            panic_on_purpose();
+            cc.egui_ctx.on_begin_pass(
+                "window open",
+                Arc::new(|ui: &mut egui::Ui| {
+                    // The second frame begins after the first one was drawn and the window shown.
+                    if ui.ctx().cumulative_frame_nr() > 0 {
+                        WINDOW_OPEN.store(true, Ordering::SeqCst);
+                    }
+                }),
+            );
             let mut app = match App::new(&cc.egui_ctx, config) {
                 Ok(app) => app,
                 Err(error) => {
@@ -250,6 +286,35 @@ fn show_info(text: &str) {
         .show();
 }
 
+/// The text of the failure box shown when the app panics before its window has drawn.
+fn panic_text(reason: Option<&str>, log: Option<&Path>) -> String {
+    let mut text = format!(
+        "The app could not start: {}",
+        reason.unwrap_or("unknown reason")
+    );
+    if let Some(log) = log {
+        text = format!("{text}\n\nLog file: {}", log.display());
+    }
+    text
+}
+
+/// Panics at start when the environment variable `EVE_PANIC_AT_START` is set. The Windows start
+/// check uses it to test the failure box. Release builds do not have it.
+#[cfg(debug_assertions)]
+#[expect(
+    clippy::panic,
+    reason = "the Windows start check asks for this panic on purpose"
+)]
+fn panic_on_purpose() {
+    if env::var_os("EVE_PANIC_AT_START").is_some() {
+        panic!("panic on purpose");
+    }
+}
+
+/// Release builds have no test panic at start.
+#[cfg(not(debug_assertions))]
+fn panic_on_purpose() {}
+
 /// Starts `program` with this program's own arguments, without waiting for it. On macOS a
 /// `.app` bundle is opened instead, and a failed open is reported.
 fn start_program(program: &Path) -> Result<(), Box<dyn Error>> {
@@ -311,7 +376,25 @@ mod tests {
     use mop_esi::secrets::{FileStore, Secrets};
     use tempfile::TempDir;
 
-    use super::{LOGIN_CLOSE_WAIT, failure_text, start_command, start_line, window_icon};
+    use super::{
+        LOGIN_CLOSE_WAIT, failure_text, panic_text, start_command, start_line, window_icon,
+    };
+
+    #[test]
+    fn panic_text_gives_reason_and_log_file() {
+        assert_eq!(
+            panic_text(Some("bad file"), Some(Path::new("/tmp/start.log"))),
+            "The app could not start: bad file\n\nLog file: /tmp/start.log"
+        );
+    }
+
+    #[test]
+    fn panic_text_without_reason_or_log_file() {
+        assert_eq!(
+            panic_text(None, None),
+            "The app could not start: unknown reason"
+        );
+    }
 
     struct NoHttp;
 
