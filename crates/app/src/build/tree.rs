@@ -152,9 +152,10 @@ fn walk<'a>(
     }
 }
 
-/// The build set with the app's choice taken on every drawn row, or `None` when every drawn row
+/// The build set with the app's choice taken on every one of `rows`, or `None` when every row
 /// with a `Build`/`Buy` decision already sits on that side. Rows without a decision, and `Unknown`
-/// decisions, leave the set alone.
+/// decisions, leave the set alone. A product has a decision but is always built, so `rows` must
+/// leave the products out.
 pub(crate) fn app_choices(
     build: &BTreeSet<TypeId>,
     decisions: &BTreeMap<TypeId, Decision>,
@@ -218,11 +219,11 @@ pub(crate) fn against(decision: &Decision) -> Why {
         Choice::Build => (decision.buy_total, decision.build_total),
         Choice::Buy | Choice::Unknown => (decision.build_total, decision.buy_total),
     };
-    match paid
-        .zip(other)
-        .and_then(|(paid, other)| dearer(paid, other))
-    {
-        Some(percent) => Why::Dearer(percent),
+    match paid.zip(other) {
+        // There is no percentage over a cost of zero or below, which spare units can give.
+        Some((paid, other)) => {
+            dearer(paid, other).map_or_else(|| Why::Word("Dearer".to_owned()), Why::Dearer)
+        }
         // One of the two has no price, so there is nothing to compare.
         None => Why::Word("No price".to_owned()),
     }
@@ -463,6 +464,8 @@ mod tests {
             quantity: 1,
             buy_total: None,
             build_total: None,
+            spare: 0,
+            spare_value: None,
             reason: Reason::NoMarketPrice,
             job_cost_incomplete: Vec::new(),
         };
@@ -494,6 +497,8 @@ mod tests {
             quantity: 1,
             buy_total: Some(Money::from_ten_thousandths(2_750_000_000)),
             build_total: Some(Money::from_ten_thousandths(427_070_000)),
+            spare: 0,
+            spare_value: None,
             reason: Reason::Cheaper,
             job_cost_incomplete: Vec::new(),
         }
@@ -506,6 +511,8 @@ mod tests {
             quantity: 1,
             buy_total: Some(Money::from_ten_thousandths(10_000_000)),
             build_total: Some(Money::from_ten_thousandths(20_000_000)),
+            spare: 0,
+            spare_value: None,
             reason: Reason::Cheaper,
             job_cost_incomplete: Vec::new(),
         }
@@ -579,5 +586,11 @@ mod tests {
             ..build_decision()
         };
         assert_eq!(against(&unpriced), Why::Word("No price".to_owned()));
+        // Spare units can take a build cost below zero.
+        let below_zero = Decision {
+            build_total: Some(Money::from_ten_thousandths(-10_000)),
+            ..build_decision()
+        };
+        assert_eq!(against(&below_zero), Why::Word("Dearer".to_owned()));
     }
 }

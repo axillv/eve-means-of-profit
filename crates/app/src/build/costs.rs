@@ -11,11 +11,13 @@ use mop_core::make_or_buy::{Decision, MakeOrBuyInput, make_or_buy};
 use mop_core::money::Money;
 use mop_core::plan::{Plan, PlanProduct};
 use mop_core::volume::Volume;
+use mop_market::book::PriceRule;
 use mop_sde::invention::{InventionActivity, InventionProduct, split_skills};
 use mop_sde::{Facility, Sde, Security};
 use mop_store::{FacilityRow, InventionChoice, PlanRecord};
 
 use super::buy_list;
+use super::data::is_product;
 use super::invention::{
     InventionInput, InventionLine, Numbers, fee_per_attempt, invention_numbers, skills_for,
 };
@@ -167,8 +169,10 @@ struct Part {
 pub(crate) struct Costs {
     /// The job cost of each built step, or the message that says why it has none.
     pub(crate) jobs: BTreeMap<TypeId, Result<StepCost, String>>,
-    /// The decision of each part that has a recipe.
+    /// The decision of each product and part that has a recipe.
     pub(crate) decisions: BTreeMap<TypeId, Decision>,
+    /// The invention cost of each product the plan builds and invents, which its build total holds.
+    pub(crate) extra: BTreeMap<TypeId, Money>,
     /// The set-up message of each part whose activity cannot be costed.
     pub(crate) messages: BTreeMap<TypeId, String>,
     /// The invention numbers of each built T2 part.
@@ -613,14 +617,91 @@ fn system_name(sde: Option<&Sde>, system: u32) -> String {
         .map_or_else(|| system.to_string(), |found| found.name)
 }
 
+/// Which parts are costed at their saved side inside the build cost of what needs them. A part that
+/// is not held is costed on its cheaper side.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Holding<'a> {
+    /// Every part of the plan, and every part the player switched.
+    Plan,
+    /// The plan's parts that are among these, and every part the player switched.
+    Parts(&'a BTreeSet<TypeId>),
+    /// No part.
+    Nothing,
+}
+
+/// The side each held part is at: `true` is build.
+fn held_sides(loaded: &Loaded, plan: &Plan, holding: Holding<'_>) -> BTreeMap<TypeId, bool> {
+    let only = match holding {
+        Holding::Plan => None,
+        Holding::Parts(parts) => Some(parts),
+        Holding::Nothing => return BTreeMap::new(),
+    };
+    let mut held: BTreeMap<TypeId, bool> = plan
+        .steps
+        .iter()
+        .map(|step| (step.type_id, true))
+        .chain(plan.buy.iter().map(|line| (line.type_id, false)))
+        .filter(|(type_id, _)| only.is_none_or(|parts| parts.contains(type_id)))
+        .collect();
+    for &type_id in &loaded.by_you {
+        held.entry(type_id)
+            .or_insert_with(|| loaded.record.build.contains(&type_id));
+    }
+    held
+}
+
+/// The market price per unit of each type at the plan's price rule, without typed prices or
+/// freight: what a unit of it is worth. A type without one gets no entry.
+pub(crate) fn market_prices(
+    sources: &Sources,
+    rule: PriceRule,
+    types: impl IntoIterator<Item = TypeId>,
+) -> BTreeMap<TypeId, Money> {
+    types
+        .into_iter()
+        .filter_map(|type_id| {
+            let live = prices::live(&sources.held, type_id, rule)?;
+            Some((type_id, live.per_unit))
+        })
+        .collect()
+}
+
+/// The cost of the invention attempts of each product the plan builds and invents.
+fn invention_costs(
+    inventions: &Inventions,
+    products: &[PlanProduct],
+) -> Result<BTreeMap<TypeId, Money>, String> {
+    let mut costs = BTreeMap::new();
+    for (&type_id, shown) in &inventions.parts {
+        let InventionShown::Counted { numbers, .. } = shown else {
+            continue;
+        };
+        if !is_product(products, type_id) {
+            continue;
+        }
+        let cost = numbers
+            .attempt_cost
+            .checked_mul_qty(numbers.need.attempts)
+            .ok_or("the invention cost does not fit the supported range")?;
+        costs.insert(type_id, cost);
+    }
+    Ok(costs)
+}
+
 /// Works out the costs and decisions of a plan. Nothing is requested here: the industry data and
 /// the prices are read from what is held.
-pub(crate) fn compute(loaded: &Loaded, sources: &Sources, plan: &Plan, cx: &mut Shared) -> Costs {
+pub(crate) fn compute(
+    loaded: &Loaded,
+    sources: &Sources,
+    plan: &Plan,
+    holding: Holding<'_>,
+    cx: &mut Shared,
+) -> Costs {
     let mut costs = Costs {
         pending: cx.industry.systems.is_none() || cx.industry.prices.is_none(),
         ..Costs::default()
     };
-    match compute_inner(loaded, sources, plan, cx, &mut costs) {
+    match compute_inner(loaded, sources, plan, holding, cx, &mut costs) {
         Ok(()) => costs,
         Err(error) => Costs {
             error: Some(error),
@@ -634,6 +715,7 @@ fn compute_inner(
     loaded: &Loaded,
     sources: &Sources,
     plan: &Plan,
+    holding: Holding<'_>,
     cx: &mut Shared,
     costs: &mut Costs,
 ) -> Result<(), String> {
@@ -702,6 +784,9 @@ fn compute_inner(
         |type_id| planned_quantity(plan, type_id),
         |type_id| loaded.typed.get(&type_id).copied(),
     );
+    let held = held_sides(loaded, plan, holding);
+    let spare_price = market_prices(sources, record.price_rule, types.iter().copied());
+    costs.extra = invention_costs(&costs.inventions, &loaded.products)?;
     let input = MakeOrBuyInput {
         plan,
         recipes,
@@ -712,6 +797,9 @@ fn compute_inner(
         adjusted: &sources.adjusted,
         manufacturing: manufacturing.clone().ok(),
         reaction: reaction.clone().ok(),
+        held: &held,
+        spare_price: &spare_price,
+        extra: &costs.extra,
     };
     let decisions = make_or_buy(&input).map_err(|error| error.to_string())?;
     for (type_id, decision) in decisions {
