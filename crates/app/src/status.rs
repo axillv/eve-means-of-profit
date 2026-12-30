@@ -21,6 +21,7 @@
     )
 )]
 
+pub mod library_log;
 pub mod logfile;
 
 mod card;

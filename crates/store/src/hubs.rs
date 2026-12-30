@@ -432,7 +432,7 @@ impl Store {
 
     /// The hub with this id, or not found when it is missing.
     pub fn hub(&mut self, id: i64) -> Result<Hub> {
-        let tx = self.read_tx()?;
+        let tx = self.conn.savepoint()?;
         let raw = tx
             .query_row(
                 &format!("SELECT {HUB_COLUMNS} FROM hubs WHERE id = ?1"),
