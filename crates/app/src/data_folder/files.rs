@@ -82,6 +82,9 @@ pub(super) struct Entry {
     pub(super) path: PathBuf,
     /// Whether it is part of a kept program, whose own links are copied as they are.
     in_program: bool,
+    /// A `._` file inside a kept program. A drive without macOS file attributes makes these
+    /// itself, so they are removed with the old copy but never copied or compared.
+    system_made: bool,
 }
 
 /// The app's folders and files found in one data folder.
@@ -122,6 +125,7 @@ fn list_dir(
                 listing.files.push(Entry {
                     path,
                     in_program: false,
+                    system_made: false,
                 });
             }
         } else if kind == AppDir::Previous && is_kept_program(&name, program) {
@@ -132,12 +136,14 @@ fn list_dir(
                 listing.files.push(Entry {
                     path,
                     in_program: false,
+                    system_made: false,
                 });
             }
         } else if !file_type.is_dir() && is_app_file(kind, &name) {
             listing.files.push(Entry {
                 path,
                 in_program: false,
+                system_made: false,
             });
         }
     }
@@ -147,7 +153,8 @@ fn list_dir(
 /// Everything under a kept program that is a folder.
 fn list_tree(root: &Path, rel: &Path, listing: &mut Listing) -> io::Result<()> {
     for entry in sorted_entries(&root.join(rel))? {
-        let path = rel.join(entry.file_name());
+        let name = entry.file_name();
+        let path = rel.join(&name);
         if entry.file_type()?.is_dir() {
             listing.dirs.push(path.clone());
             list_tree(root, &path, listing)?;
@@ -155,6 +162,7 @@ fn list_tree(root: &Path, rel: &Path, listing: &mut Listing) -> io::Result<()> {
             listing.files.push(Entry {
                 path,
                 in_program: true,
+                system_made: name.as_encoded_bytes().starts_with(b"._"),
             });
         }
     }
@@ -408,7 +416,7 @@ pub(super) fn copy(
             Err(error) => return Err(error),
         }
     }
-    for entry in &listing.files {
+    for entry in listing.files.iter().filter(|entry| !entry.system_made) {
         before_each();
         let source = from.join(&entry.path);
         let target = to.join(&entry.path);
@@ -500,9 +508,9 @@ fn unsupported_entry(path: &Path) -> io::Error {
     )
 }
 
-/// Checks that every listed file of `from` is in `to` with the same kind, bytes and link target.
+/// Checks that every copied file of `from` is in `to` with the same kind, bytes and link target.
 pub(super) fn verify(from: &Path, to: &Path, listing: &Listing) -> io::Result<()> {
-    for entry in &listing.files {
+    for entry in listing.files.iter().filter(|entry| !entry.system_made) {
         let source = from.join(&entry.path);
         let target = to.join(&entry.path);
         let kind = fs::symlink_metadata(&source)?;

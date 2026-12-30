@@ -655,6 +655,44 @@ fn a_file_that_appears_in_the_destination_is_never_written_over() {
 }
 
 #[test]
+fn a_kept_programs_system_files_are_not_copied_but_go_with_the_old_copy() {
+    const BUNDLE: &str = "update/previous/EVE Means of Profit.app";
+    let tree = Tree::new();
+    tree.populate();
+    let info = format!("{BUNDLE}/Contents/Info.plist");
+    let side = format!("{BUNDLE}/Contents/._Info.plist");
+    put(&tree.old, &info, b"info");
+    put(&tree.old, &side, b"old side file");
+    tree.pend_move(&tree.new);
+    let new = tree.new.clone();
+    let mut first = true;
+
+    let start = start_copying(&tree, &mut |from, to| {
+        if first {
+            first = false;
+            put(&new, &side, b"the drive's own");
+        }
+        fs::copy(from, to)
+    });
+
+    assert_eq!(start, moved(&tree.new));
+    assert_eq!(fs::read(tree.new.join(&info)).expect("copied"), b"info");
+    assert_eq!(
+        fs::read(tree.new.join(&side)).expect("left alone"),
+        b"the drive's own"
+    );
+    // The system takes such a file away with its main file, before the app gets to it.
+    let notice = remove_with(&tree, &tree.new, &mut |path| {
+        if path.ends_with("._Info.plist") {
+            fs::remove_file(path)?;
+        }
+        files::remove_entry(path)
+    });
+    assert_eq!(notice, None);
+    assert!(!tree.old.join(BUNDLE).exists());
+}
+
+#[test]
 fn a_copy_that_differs_fails_the_move() {
     let tree = Tree::new();
     tree.populate();
