@@ -92,9 +92,10 @@ fn write_order(
 }
 
 impl Store {
-    /// Replaces the region's book for the item with this fetch, all in one transaction: the earlier
-    /// book and its orders go, then the head and one row per order are written. An empty slice
-    /// leaves a book with no orders. A row the store will refuse leaves the earlier book untouched.
+    /// Replaces the region's book for the item with this fetch, all or nothing: the earlier book
+    /// and its orders go, then the head and one row per order are written. An empty slice leaves a
+    /// book with no orders. A row the store will refuse leaves the earlier book untouched. Can run
+    /// inside [`Store::in_one_save`].
     pub fn save_order_book(
         &mut self,
         region: u32,
@@ -102,7 +103,7 @@ impl Store {
         fetched_at: i64,
         orders: &[Order],
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         tx.execute(
             "DELETE FROM order_book_orders WHERE region = ?1 AND type_id = ?2",
             params![i64::from(region), i64::from(type_id)],
@@ -177,6 +178,8 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    use mop_market::history::HistoryDay;
 
     use super::*;
 
@@ -370,6 +373,45 @@ mod tests {
             .expect("the earlier book");
         assert_eq!(book.fetched_at, 1_000);
         assert_eq!(book.orders, vec![good]);
+        assert_eq!(stored_order_rows(&store), 1);
+    }
+
+    /// Holds the file's write lock from a second connection for 200 ms.
+    fn write_elsewhere(path: &std::path::Path) -> std::thread::JoinHandle<()> {
+        let other = rusqlite::Connection::open(path).expect("second connection");
+        other
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("the other write starts");
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            other.execute_batch("COMMIT").expect("the other write ends");
+        })
+    }
+
+    #[test]
+    fn a_save_on_its_own_waits_for_another_connections_write() {
+        let (_dir, path, mut store) = open_temp();
+        let day = HistoryDay {
+            day: 20_000,
+            average: Money::from_ten_thousandths(PRICE),
+            highest: Money::from_ten_thousandths(PRICE),
+            lowest: Money::from_ten_thousandths(PRICE),
+            volume: 700,
+            orders: 1,
+        };
+
+        let other = write_elsewhere(&path);
+        store
+            .save_order_book(FORGE, TRITANIUM, 1_000, &[amarr_order(1)])
+            .expect("the book save waits");
+        other.join().expect("the other writer");
+        let other = write_elsewhere(&path);
+        let written = store
+            .save_day_history(TRITANIUM, FORGE, &[day])
+            .expect("the history save waits");
+        other.join().expect("the other writer");
+
+        assert_eq!(written, 1);
         assert_eq!(stored_order_rows(&store), 1);
     }
 
