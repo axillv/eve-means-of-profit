@@ -606,6 +606,42 @@ fn the_pushx_preset_opens_a_new_service_and_saves_its_rates() {
 }
 
 #[test]
+fn editing_a_saved_preset_service_leaves_the_preset_unchanged() {
+    let folders = Folders::new();
+    let mut harness = start(&folders);
+    open_section(&mut harness, "Freight services");
+    ui::click(&mut harness, "PushX");
+    choose_system(&mut harness, "From", "Search From", "jita", "Jita");
+    choose_system(&mut harness, "To", "Search To", "kiainti", "Kiainti");
+    ui::click(&mut harness, "Save");
+    harness.run_steps(3);
+
+    replace_into(&mut harness, "Name", "My PushX");
+    replace_into(&mut harness, "Jump rate", "2,000,000");
+    ui::click(&mut harness, "Save");
+    harness.run_steps(3);
+
+    let mut store = folders.store();
+    let routes = store.routes().unwrap();
+    let services = store.services(routes[0].id).unwrap();
+    assert_eq!(services.len(), 1);
+    assert_eq!(services[0].name, "My PushX");
+    assert_eq!(
+        services[0].card.per_jump,
+        Some(Money::parse_isk("2,000,000.00").expect("a rate"))
+    );
+    assert_eq!(PRESETS[0].name, "PushX");
+    assert_eq!(
+        PRESETS[0].card.per_jump,
+        Some(Money::parse_isk("1,500,000.00").expect("a rate"))
+    );
+    assert_eq!(
+        PRESETS[0].card.per_contract,
+        Some(Money::parse_isk("1,500,000.00").expect("a rate"))
+    );
+}
+
+#[test]
 fn a_region_route_is_labelled_and_removed_with_its_service() {
     let folders = Folders::new();
     let mut harness = start(&folders);
@@ -698,4 +734,5 @@ fn a_search_that_finds_many_systems_still_lists_regions() {
         })
         .count();
     assert!(regions > 0, "a region is offered beside the systems");
+    assert!(regions <= 3, "at most three regions are listed");
 }

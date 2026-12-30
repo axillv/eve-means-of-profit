@@ -2121,6 +2121,98 @@ mod tests {
     }
 
     #[test]
+    fn a_region_route_quotes_a_flat_service_and_asks_jumps_for_a_jump_card() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir, Box::new(Forge));
+        {
+            let market = Arc::clone(&cx.market);
+            market.refresh(&cx.worker, NOW, true);
+        }
+        for _ in 0..500 {
+            if cx.market.held().published_at.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            cx.market.held().published_at.is_some(),
+            "the price file arrived"
+        );
+
+        let forge = mop_store::RouteEnd::Region(10_000_002);
+        let route = cx
+            .store
+            .add_route_between(forge, forge)
+            .expect("the route is made");
+        let flat = RateCard {
+            per_contract: Some(isk("5,000,000.00")),
+            ..RateCard::default()
+        };
+        let flat_service = cx
+            .store
+            .add_service(route, "Forge Local", &flat, RouteKind::Shortest, None)
+            .expect("the flat service is made");
+        let jump = RateCard {
+            per_jump: Some(isk("1,000,000.00")),
+            ..RateCard::default()
+        };
+        let jump_service = cx
+            .store
+            .add_service(route, "Warp courier", &jump, RouteKind::Shortest, None)
+            .expect("the jump service is made");
+        let counted_service = cx
+            .store
+            .add_service(
+                route,
+                "Counted courier",
+                &jump,
+                RouteKind::Shortest,
+                Some(5),
+            )
+            .expect("the counted service is made");
+        let mut stockpile = stockpile_basics(
+            "Kit",
+            vec![target(TRITANIUM, 10, false, None)],
+            vec![assets_filter()],
+        );
+        stockpile.freight = Some(flat_service);
+        let id = save_stockpile(&mut cx, stockpile);
+
+        let mut data = PageData::default();
+        data.ensure(&mut cx);
+        let contents = data.contents.as_ref().expect("the contents are loaded");
+        assert_eq!(
+            contents.footer.freight,
+            FreightCost::Known(isk("5,000,000.00"))
+        );
+
+        let mut saved = cx
+            .store
+            .stockpile(id)
+            .expect("the stockpile reads")
+            .expect("the stockpile is there");
+        saved.freight = Some(jump_service);
+        cx.store.save_stockpile(&saved).expect("the jump service");
+        data.ensure(&mut cx);
+        let contents = data.contents.as_ref().expect("the contents are loaded");
+        assert_eq!(
+            contents.footer.freight,
+            FreightCost::Unknown(crate::markets::freight::SET_JUMPS.to_owned())
+        );
+
+        saved.freight = Some(counted_service);
+        cx.store
+            .save_stockpile(&saved)
+            .expect("the counted service");
+        data.ensure(&mut cx);
+        let contents = data.contents.as_ref().expect("the contents are loaded");
+        assert_eq!(
+            contents.footer.freight,
+            FreightCost::Known(isk("5,000,000.00"))
+        );
+    }
+
+    #[test]
     fn a_typed_part_beside_an_unread_hub_is_shown_and_keeps_all_it_holds() {
         let dir = TempDir::new().expect("a temp folder");
         let mut cx = shared(&dir, Box::new(NoHttp));

@@ -18,8 +18,8 @@ pub struct Preset {
 }
 
 // Published rates at pushx.net/rates.php, read 29 Dec 2026. The carrier charges per warp, one more
-// than the jumps, which `per_jump` with `per_contract` gives. Above 1.5B ISK collateral or 30
-// warps its rates change.
+// than the jumps, which `per_jump` with `per_contract` gives. Above 1.5B ISK collateral its rates
+// change, and the freighter's rate changes from 31 warps.
 pub const PRESETS: [Preset; 2] = [
     Preset {
         name: "PushX",
@@ -34,7 +34,7 @@ pub const PRESETS: [Preset; 2] = [
         },
         route_kind: RouteKind::HighSecOnly,
         price: "1.5M/warp",
-        tip: "Up to 62,500 m³ in high sec. Check the carrier above 1.5B collateral or 30 warps.",
+        tip: "Up to 62,500 m³ in high sec. Rates from pushx.net, 29 Dec 2026. Check above 1.5B collateral.",
     },
     Preset {
         name: "PushX Freighter",
@@ -49,7 +49,7 @@ pub const PRESETS: [Preset; 2] = [
         },
         route_kind: RouteKind::HighSecOnly,
         price: "2.25M/warp",
-        tip: "Bulk loads up to 950,000 m³ in high sec. Check the carrier above 1.5B collateral or 30 warps.",
+        tip: "Bulk loads up to 950,000 m³ in high sec. Rates from pushx.net, 29 Dec 2026. Check above 1.5B collateral or 30 warps.",
     },
 ];
 
@@ -137,6 +137,8 @@ mod tests {
                 preset.tip
             );
             assert!(!preset.tip.contains(preset.name), "{}", preset.tip);
+            assert!(preset.tip.contains("pushx.net"), "{}", preset.tip);
+            assert!(preset.tip.contains("29 Dec 2026"), "{}", preset.tip);
         }
     }
 }

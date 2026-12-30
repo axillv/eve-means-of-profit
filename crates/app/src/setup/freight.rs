@@ -1253,3 +1253,37 @@ fn service_row(entry: &ServiceEntry, sep: Separators) -> Row {
         ],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use mop_sde::{Sde, import};
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn the_search_lists_at_most_ten_places_and_keeps_the_regions() {
+        let dir = tempdir().expect("a temp folder");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../sde/tests/fixtures/sde-3607705");
+        let db = dir.path().join("sde.sqlite");
+        import(&source, &db).expect("the fixture imports");
+        let sde = Sde::open(&db).expect("the fixture opens");
+
+        let places = search_ends(Some(&sde), "e").expect("the places");
+
+        assert!(
+            places.len() <= SEARCH_LIMIT,
+            "{} places listed",
+            places.len()
+        );
+        assert!(
+            places
+                .iter()
+                .any(|(end, _)| matches!(end, RouteEnd::Region(_))),
+            "a region keeps its place beside the systems"
+        );
+    }
+}

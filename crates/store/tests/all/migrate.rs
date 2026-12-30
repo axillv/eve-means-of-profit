@@ -2,8 +2,10 @@
 mod tests {
     use std::collections::BTreeMap;
 
+    use mop_core::freight::{CargoLine, Packing, quote};
     use mop_core::money::Money;
     use mop_core::net_worth::{CharacterKey, Part, Record, Snapshot};
+    use mop_core::volume::Volume;
     use mop_store::hubs::Hauling;
     use mop_store::{RouteEnd, RouteRow, Store, StoreError, copy_database};
     use rusqlite::types::{FromSql, Value};
@@ -2045,12 +2047,31 @@ ALTER TABLE net_worth_imported_new RENAME TO net_worth_imported;
             snapshot(path, "SELECT * FROM services ORDER BY id"),
             snapshot(path, "SELECT * FROM hubs ORDER BY id"),
             snapshot(path, "SELECT * FROM plans ORDER BY id"),
+            snapshot(path, "SELECT * FROM stockpiles ORDER BY id"),
+            snapshot(
+                path,
+                "SELECT stockpile, type, units, ignore_multiplier, follows, build \
+                 FROM stockpile_targets ORDER BY stockpile, type",
+            ),
+            snapshot(path, "SELECT parent, child, count FROM stockpile_includes"),
+            snapshot(
+                path,
+                "SELECT stockpile, position, place_kind, place_id, assets, sell_orders, \
+                        buy_orders, jobs \
+                 FROM stockpile_filters ORDER BY id",
+            ),
+            snapshot(
+                path,
+                "SELECT filter, character FROM stockpile_filter_characters ORDER BY filter, \
+                        character",
+            ),
+            snapshot(path, "SELECT * FROM stockpile_plans ORDER BY plan"),
         ]
     }
 
     /// A file from the previous layout, whose routes joined two systems only, upgrades in place:
-    /// its routes, services, hubs and plans stay as they were, and a route reads as system to
-    /// system.
+    /// its routes, services, hubs, plans and stockpiles stay as they were, a route reads as system
+    /// to system, and its services still quote the same amounts.
     #[test]
     fn a_file_from_the_previous_layout_reads_its_routes_as_system_to_system() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2071,9 +2092,11 @@ ALTER TABLE net_worth_imported_new RENAME TO net_worth_imported;
                 "INSERT INTO services (id, route_id, name, per_jump, route_kind, jumps_override) \
                  VALUES (9, 1, 'Second', 15000000000, 1, 42);
                  UPDATE hubs SET hauling = 1, service = 8 WHERE id = 5;
-                 UPDATE plans SET route = 1, service = 9 WHERE id = 7;",
+                 UPDATE plans SET route = 1, service = 9 WHERE id = 7;
+                 UPDATE stockpiles SET freight = 9 WHERE id = 3;
+                 INSERT INTO stockpile_plans (plan, stockpile) VALUES (7, 3);",
             )
-            .expect("a hub and a plan on the route");
+            .expect("a hub, a plan and a stockpile on the route");
             conn.pragma_update(None, "application_id", 1_297_043_463)
                 .expect("mark the previous layout");
         }
@@ -2098,6 +2121,38 @@ ALTER TABLE net_worth_imported_new RENAME TO net_worth_imported;
         assert_eq!((hub.hauling, hub.service), (Hauling::Service, Some(8)));
         let plan = store.plan(7).expect("plan").expect("the plan is there");
         assert_eq!((plan.route, plan.service), (Some(1), Some(9)));
+        let stockpile = store
+            .stockpile(3)
+            .expect("stockpile")
+            .expect("the stockpile is there");
+        assert_eq!(stockpile.freight, Some(9));
+        assert_eq!(
+            store.stockpile_plans().expect("stockpile plans"),
+            BTreeMap::from([(7, 3)])
+        );
+        let service = store
+            .services(1)
+            .expect("services")
+            .into_iter()
+            .find(|service| service.id == 9)
+            .expect("the second service");
+        let cargo = [CargoLine {
+            type_id: 34,
+            units: 1,
+            unit_volume: Volume::parse_decimal("100").expect("a volume"),
+            unit_value: Money::parse_isk("1,000,000.00").expect("a value"),
+        }];
+        let charged = quote(
+            &service.card,
+            service.jumps_override.expect("the jumps count"),
+            &cargo,
+            Packing::TopUp,
+        )
+        .expect("a quote");
+        assert_eq!(
+            charged.total,
+            Money::parse_isk("63,000,000.00").expect("an amount")
+        );
         assert!(matches!(
             store.add_route(30_000_142, 30_002_187),
             Err(StoreError::RouteExists)
