@@ -339,7 +339,7 @@ pub(crate) fn picture<S>(harness: &mut Harness<'_, S>, name: &str) {
 /// Runs frames until no picture fetch is running for two frames in a row, so a failed picture
 /// shows its placeholder, a loaded one its texture, and a fallback fetch started by a failure is
 /// awaited too.
-fn settle_images<S>(harness: &mut Harness<'_, S>) {
+pub(crate) fn settle_images<S>(harness: &mut Harness<'_, S>) {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut clean_frames = 0;
     while clean_frames < 2 && Instant::now() < deadline {
