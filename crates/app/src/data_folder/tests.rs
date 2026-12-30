@@ -1507,7 +1507,6 @@ fn next_to_app_follows_each_platforms_rule() {
     assert_eq!(
         next_to_app_path(
             AppPlatform::Windows,
-            None,
             Path::new("C:/Games/EVE/eve.exe"),
             Some(Path::new("C:/Games/EVE/eve.exe")),
         ),
@@ -1516,7 +1515,6 @@ fn next_to_app_follows_each_platforms_rule() {
     assert_eq!(
         next_to_app_path(
             AppPlatform::Linux,
-            Some(Path::new("/home/pilot/Apps/eve.AppImage")),
             Path::new("/tmp/.mount/usr/bin/eve"),
             Some(Path::new("/home/pilot/Apps/eve.AppImage")),
         ),
@@ -1525,7 +1523,6 @@ fn next_to_app_follows_each_platforms_rule() {
     assert_eq!(
         next_to_app_path(
             AppPlatform::Linux,
-            None,
             Path::new("/home/pilot/EVE/eve-means-of-profit"),
             None,
         ),
@@ -1534,7 +1531,6 @@ fn next_to_app_follows_each_platforms_rule() {
     assert_eq!(
         next_to_app_path(
             AppPlatform::Mac,
-            None,
             Path::new("/Applications/EVE Means of Profit.app/Contents/MacOS/eve"),
             Some(Path::new("/Applications/EVE Means of Profit.app")),
         ),
