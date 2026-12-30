@@ -2956,7 +2956,11 @@ mod tests {
     }
 
     const NEWER: &str = r#"{"tag_name":"v0.2.0","body":null,"assets":[]}"#;
-    const SAME: &str = r#"{"tag_name":"v0.1.0","body":null,"assets":[]}"#;
+    const SAME: &str = concat!(
+        r#"{"tag_name":"v"#,
+        env!("CARGO_PKG_VERSION"),
+        r#"","body":null,"assets":[]}"#
+    );
 
     #[test]
     fn a_newer_release_is_announced_once_and_a_manual_check_answers_again() {
@@ -2964,7 +2968,7 @@ mod tests {
         let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
         let (ctx, mut app) = app_with_fake(&dir, &fake);
         let notice =
-            Notice::info("Version 0.2.0 is out (you have 0.1.0).").with_action(Action::WhatsNew);
+            Notice::info("Version 0.2.0 is out (you have 0.1.1).").with_action(Action::WhatsNew);
 
         app.check_for_new_version(false);
         run_until_answered(&ctx, &mut app);
@@ -3006,7 +3010,7 @@ mod tests {
         run_until_answered(&ctx, &mut app);
         assert_eq!(
             app.shared.notices,
-            vec![Notice::info("You have the newest version, 0.1.0.")]
+            vec![Notice::info("You have the newest version, 0.1.1.")]
         );
 
         let auto_dir = TempDir::new().expect("a temp folder");
@@ -3037,7 +3041,7 @@ mod tests {
         run_until_answered(&ctx, &mut app);
         assert_eq!(
             app.shared.notices,
-            vec![Notice::info("You have the newest version, 0.1.0.")]
+            vec![Notice::info("You have the newest version, 0.1.1.")]
         );
         assert_eq!(fake.version_asks(), 1, "one check, one fetch");
     }
@@ -3104,7 +3108,7 @@ mod tests {
         assert_eq!(
             app.shared.notices,
             vec![
-                Notice::info("Version 0.2.0 is out (you have 0.1.0).")
+                Notice::info("Version 0.2.0 is out (you have 0.1.1).")
                     .with_action(Action::WhatsNew)
             ]
         );
@@ -3137,7 +3141,7 @@ mod tests {
         assert_eq!(
             app.shared.notices,
             vec![
-                Notice::info("Version 0.2.0 is out (you have 0.1.0). It did not start last time.")
+                Notice::info("Version 0.2.0 is out (you have 0.1.1). It did not start last time.")
                     .with_action(Action::WhatsNew)
             ]
         );
@@ -3160,7 +3164,7 @@ mod tests {
         assert_eq!(
             app.shared.notices,
             vec![
-                Notice::info("Version 0.2.0 is out (you have 0.1.0).")
+                Notice::info("Version 0.2.0 is out (you have 0.1.1).")
                     .with_action(Action::WhatsNew)
             ]
         );

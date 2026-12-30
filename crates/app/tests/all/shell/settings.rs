@@ -273,7 +273,7 @@ fn the_about_section_shows_the_app_version() {
     until(&mut harness, "the about section", |h| shown(h, "Version"));
 
     assert!(
-        shown(&harness, "0.1.0"),
+        shown(&harness, eve_means_of_profit::settings_window::VERSION),
         "the running app's version is shown"
     );
     assert!(
