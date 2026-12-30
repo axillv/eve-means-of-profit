@@ -981,6 +981,7 @@ fn orders_columns_edge_drag_picture_widens_location() {
         width.is_some_and(|width| width > 960),
         "Location was widened: {width:?}"
     );
+    crate::ui::settle_images(&mut harness);
     harness.snapshot("orders-columns-edge-drag");
 }
 
@@ -995,6 +996,7 @@ fn orders_columns_heading_drag_picture_moves_character() {
     press_at(&mut harness, start);
     move_pointer_at(&mut harness, egui::pos2(side.min.x, start.y));
     harness.run_steps(2);
+    crate::ui::settle_images(&mut harness);
     harness.snapshot("orders-columns-heading-drag");
     harness.event(egui::Event::PointerButton {
         pos: egui::pos2(side.min.x, start.y),

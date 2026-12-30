@@ -154,5 +154,6 @@ fn the_item_panel_matches_its_snapshot() {
         .click();
     harness.run();
     select(&mut harness, PAU);
+    crate::ui::settle_images(&mut harness);
     harness.snapshot("item-pau");
 }
