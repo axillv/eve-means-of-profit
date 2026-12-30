@@ -1285,8 +1285,8 @@ struct VersionUpdate {
 struct Versions {
     /// The release update running on the worker, once the player chose to install it.
     update: Option<VersionUpdate>,
-    /// Whether the newest release's `What's new` window is open.
-    whats_new_open: bool,
+    /// The release whose `What's new` window is open. A later check leaves it as it is.
+    whats_new: Option<Release>,
     /// The version whose window opens by itself once the pages show.
     whats_new_due: Option<Version>,
 }
@@ -1693,23 +1693,19 @@ impl App {
         });
     }
 
-    /// Draws the newest release's `What's new` window while it is open, and takes the answer.
+    /// Draws the `What's new` window while it is open, and takes the answer.
     /// `Later` closes the window but keeps the release for a check or the next start to announce.
     fn whats_new(&mut self, ui: &mut Ui) {
         self.open_whats_new_when_due();
-        if !self.versions.whats_new_open {
-            return;
-        }
-        let Some(release) = self.new_release.clone() else {
-            self.versions.whats_new_open = false;
+        let Some(release) = self.versions.whats_new.clone() else {
             return;
         };
         match whats_new::show(ui.ctx(), &self.shared.style, &release) {
             Some(whats_new::Reply::Update) => {
-                self.versions.whats_new_open = false;
+                self.versions.whats_new = None;
                 self.start_version_update(release);
             }
-            Some(whats_new::Reply::Later) => self.versions.whats_new_open = false,
+            Some(whats_new::Reply::Later) => self.versions.whats_new = None,
             None => {}
         }
     }
@@ -1740,7 +1736,7 @@ impl App {
             return;
         };
         let version = release.version.to_string();
-        self.versions.whats_new_open = true;
+        self.versions.whats_new = Some(release.clone());
         self.versions.whats_new_due = None;
         if let Err(error) = self.shared.store.set_setting(WHATS_NEW_OPENED, &version) {
             self.shared.notices.push(Notice::error(format!(
@@ -3075,13 +3071,20 @@ mod tests {
         r#"","body":null,"assets":[]}"#
     );
 
+    /// The name sent to EVE's servers takes its version from the core crate.
+    #[test]
+    fn eve_servers_are_told_this_apps_version() {
+        let told = concat!("eve-means-of-profit/", env!("CARGO_PKG_VERSION"), " ");
+        assert!(mop_core::user_agent::USER_AGENT.starts_with(told));
+    }
+
     #[test]
     fn a_newer_release_is_announced_once_and_a_manual_check_answers_again() {
         let dir = TempDir::new().expect("a temp folder");
         let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
         let (ctx, mut app) = app_with_fake(&dir, &fake);
         let notice =
-            Notice::info("Version 0.2.0 is out (you have 0.1.1).").with_action(Action::WhatsNew);
+            Notice::info("Version 0.2.0 is out (you have 0.1.2).").with_action(Action::WhatsNew);
 
         app.check_for_new_version(false);
         run_until_answered(&ctx, &mut app);
@@ -3123,7 +3126,7 @@ mod tests {
         run_until_answered(&ctx, &mut app);
         assert_eq!(
             app.shared.notices,
-            vec![Notice::info("You have the newest version, 0.1.1.")]
+            vec![Notice::info("You have the newest version, 0.1.2.")]
         );
 
         let auto_dir = TempDir::new().expect("a temp folder");
@@ -3154,7 +3157,7 @@ mod tests {
         run_until_answered(&ctx, &mut app);
         assert_eq!(
             app.shared.notices,
-            vec![Notice::info("You have the newest version, 0.1.1.")]
+            vec![Notice::info("You have the newest version, 0.1.2.")]
         );
         assert_eq!(fake.version_asks(), 1, "one check, one fetch");
     }
@@ -3221,7 +3224,7 @@ mod tests {
         assert_eq!(
             app.shared.notices,
             vec![
-                Notice::info("Version 0.2.0 is out (you have 0.1.1).")
+                Notice::info("Version 0.2.0 is out (you have 0.1.2).")
                     .with_action(Action::WhatsNew)
             ]
         );
@@ -3274,7 +3277,7 @@ mod tests {
         assert_eq!(
             app.shared.notices,
             vec![
-                Notice::info("Version 0.2.0 is out (you have 0.1.1). It did not start last time.")
+                Notice::info("Version 0.2.0 is out (you have 0.1.2). It did not start last time.")
                     .with_action(Action::WhatsNew)
             ]
         );
@@ -3297,7 +3300,7 @@ mod tests {
         assert_eq!(
             app.shared.notices,
             vec![
-                Notice::info("Version 0.2.0 is out (you have 0.1.1).")
+                Notice::info("Version 0.2.0 is out (you have 0.1.2).")
                     .with_action(Action::WhatsNew)
             ]
         );
@@ -7097,6 +7100,21 @@ mod tests {
             second.check_at_start();
             assert!(!second.open());
             assert_eq!(second.news(), [1], "the bottom line says it at every start");
+        }
+
+        #[test]
+        fn a_later_check_leaves_the_open_window_as_it_is() {
+            let dir = TempDir::new().expect("a temp folder");
+            let mut run = Run::start(dir.path(), NEWER);
+            run.check_at_start();
+            *run.github
+                .tag
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = "v9.1.0";
+            run.pass(VERSION_CHECK_SECS);
+            assert_eq!(run.news(), [1, 1], "the bottom line names the newer one");
+            assert!(run.harness.query_by_label("Update to 9.0.0").is_some());
+            assert!(run.harness.query_by_label("Update to 9.1.0").is_none());
         }
 
         #[test]

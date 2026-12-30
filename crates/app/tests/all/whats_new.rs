@@ -29,8 +29,10 @@ mod tests {
 
     impl Fetch for Github {
         fn get_text(&self, _url: &str) -> Result<String, FetchError> {
-            Ok(serde_json::json!({"tag_name": "v0.9.0", "body": RELEASE_TEXT, "assets": []})
-                .to_string())
+            Ok(
+                serde_json::json!({"tag_name": "v0.9.0", "body": RELEASE_TEXT, "assets": []})
+                    .to_string(),
+            )
         }
 
         fn download(

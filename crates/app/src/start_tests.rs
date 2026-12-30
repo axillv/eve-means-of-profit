@@ -323,6 +323,20 @@ fn a_player_known_only_by_a_login_gets_no_welcome() {
 }
 
 #[test]
+fn a_saved_page_alone_is_enough_for_no_welcome() {
+    let dir = TempDir::new().expect("a temp folder");
+    save_page(&dir, Page::Jobs);
+    let (download_open, download) = Gate::new();
+    let mut harness = start(&dir, Box::new(NoEve), download);
+    run_until(&mut harness, "the download starts", downloading);
+    assert!(harness.query_by_label(RETURNING_HINT).is_some());
+    drop(download_open);
+    run_until(&mut harness, "the import ends", ready_or_welcome);
+    assert_eq!(harness.state().startup, Startup::Ready);
+    assert_eq!(harness.state().page, Page::Jobs);
+}
+
+#[test]
 fn a_new_player_gets_the_welcome() {
     let dir = TempDir::new().expect("a temp folder");
     let (download_open, download) = Gate::new();
