@@ -6,6 +6,7 @@ mod build_ui;
 mod buy_list;
 mod characters;
 mod costs;
+mod folder_gate;
 mod history;
 mod invention;
 mod item_panel;

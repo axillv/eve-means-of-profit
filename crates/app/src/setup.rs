@@ -230,6 +230,7 @@ pub enum SetupPanel {
     Structures,
     Display,
     Markets,
+    DataLogs,
     About,
 }
 
@@ -246,6 +247,7 @@ impl SetupPanel {
             Self::Structures => "Structures",
             Self::Display => "Display",
             Self::Markets => "Markets",
+            Self::DataLogs => "Data and logs",
             Self::About => "About",
         }
     }
@@ -273,7 +275,12 @@ pub const SECTIONS: &[(&str, &[SetupPanel])] = &[
     ),
     (
         "App",
-        &[SetupPanel::Display, SetupPanel::Markets, SetupPanel::About],
+        &[
+            SetupPanel::Display,
+            SetupPanel::Markets,
+            SetupPanel::DataLogs,
+            SetupPanel::About,
+        ],
     ),
 ];
 
@@ -658,6 +665,7 @@ fn show(page: &mut SetupPage, panel: SetupPanel, ui: &mut Ui, cx: &mut Shared) {
         SetupPanel::Invention => invention::show(&mut page.invention, ui, cx),
         SetupPanel::Markets => markets::show(&mut page.markets, ui, cx),
         SetupPanel::Display => settings_window::show(&mut page.display, ui, cx),
+        SetupPanel::DataLogs => settings_window::show_data_logs(&mut page.display, ui, cx),
         SetupPanel::About => settings_window::show_about(ui, &cx.style),
     }
 }
@@ -742,6 +750,7 @@ mod tests {
             rail_icons_only: false,
             refresh_while_open: false,
             data_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
             notices: Vec::new(),
             clock: Box::new(|| NOW),
             session: Session::new(Box::new(NoEve)),
@@ -865,7 +874,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sections_are_the_eleven_the_page_lists_in_order() {
+    fn the_sections_are_the_twelve_the_page_lists_in_order() {
         let listed: Vec<(&str, Vec<&str>)> = SECTIONS
             .iter()
             .map(|(heading, panels)| {
@@ -892,7 +901,7 @@ mod tests {
                         "Structures",
                     ]
                 ),
-                ("App", vec!["Display", "Markets", "About"]),
+                ("App", vec!["Display", "Markets", "Data and logs", "About"]),
             ]
         );
     }

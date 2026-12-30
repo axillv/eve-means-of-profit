@@ -902,6 +902,66 @@ mod tests {
         }
     }
 
+    /// The product's Make hover, the side build or buy compares with the market, when `character`
+    /// invents and has trained `levels`.
+    fn make_hover_invented_by(
+        character: u64,
+        name: &str,
+        levels: &[(u32, u8)],
+        chance: &str,
+    ) -> Vec<String> {
+        // Ten copies, so the chance changes the attempts and with them the cost per unit.
+        let env = make_env(&Setup {
+            quantity: 100,
+            ..two_items_setup()
+        });
+        {
+            let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+                .expect("the store opens")
+                .store;
+            seed_skills(&mut store, character, name, levels);
+            let id = store.plans().expect("the plans")[0].id;
+            store
+                .set_plan_inventor(id, HOBGOBLIN_II, Some(PlanInventor::Character(character)))
+                .expect("the inventor saves");
+        }
+        let mut harness = start_with_characters(&env, vec![login_character(character, name)]);
+        open(&mut harness, chance);
+        build_ui::hover(&mut harness, Card::Parts, "Hobgoblin II", "Make")
+    }
+
+    #[test]
+    fn build_or_buy_counts_the_invention_at_the_inventors_own_skills() {
+        // An attempt costs 93,839.00 ISK. At skills 4/4/4 the chance is 46.47% and 100 units take
+        // 22 attempts: 2,064,458.00 ISK, so 20,644.58 a unit on top of 111,468.60 materials and
+        // 9,415.20 job cost.
+        let trained = make_hover_invented_by(TAMO, "Tamo Rhul", &SKILLS_444, "46.47%");
+        has_all(
+            &trained,
+            &[
+                "Invention/unit",
+                "20,644.58",
+                "Build/unit",
+                "141,528.38",
+                "Attempts",
+                "22",
+            ],
+        );
+        // At skills 0/0/0 the chance is 34.00% and the same 100 units take 30 attempts.
+        let untrained = make_hover_invented_by(KESSA, "Kessa Dorn", &SKILLS_000, "34.00%");
+        has_all(
+            &untrained,
+            &[
+                "Invention/unit",
+                "28,151.70",
+                "Build/unit",
+                "149,035.50",
+                "Attempts",
+                "30",
+            ],
+        );
+    }
+
     /// Waits for the plan's rows and for the Skills chip to have a value other than empty.
     fn wait_for_skills(harness: &mut Harness<'_, App>, value: &str) {
         wait_for(harness, "the Skills chip", |harness| {

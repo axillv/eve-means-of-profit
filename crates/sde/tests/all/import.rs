@@ -68,9 +68,10 @@ mod tests {
         ImportReport {
             build_number: 3_607_705,
             release_date: "2026-10-12T11:08:38Z".to_owned(),
-            types: 91,
-            groups: 29,
-            categories: 10,
+            types: 96,
+            groups: 32,
+            categories: 13,
+            skin_materials: 2,
             recipes: 12,
             material_rows: 54,
             structures: 5,
@@ -290,15 +291,66 @@ mod tests {
     }
 
     #[test]
-    fn open_refuses_a_version_6_database() {
+    fn open_refuses_a_version_7_database() {
         let dir = TempDir::new().unwrap();
         let db = dir.path().join("sde.db");
         import(&fixture(), &db).unwrap();
         let conn = Connection::open(&db).unwrap();
-        conn.pragma_update(None, "user_version", 6).unwrap();
+        conn.pragma_update(None, "user_version", 7).unwrap();
         drop(conn);
         let error = expect_error_open(&db);
         assert!(matches!(error, SdeError::NotImported));
+    }
+
+    #[test]
+    fn a_skin_type_maps_to_its_icon_material() {
+        let (_dir, sde) = imported();
+        let materials = sde.skin_materials().unwrap();
+        assert_eq!(materials.get(&78784), Some(&2555));
+        assert_eq!(materials.get(&55309), Some(&2515));
+        assert_eq!(materials.get(&34), None);
+        assert_eq!(materials.len(), 2);
+    }
+
+    #[test]
+    fn a_skin_license_without_a_skin_row_is_skipped() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("sde.db");
+        let source = fixture_copy(&dir);
+        let file = source.join("skinLicenses.jsonl");
+        let content = fs::read_to_string(&file).unwrap();
+        fs::write(
+            &file,
+            format!("{content}{{\"_key\": 99999, \"skinID\": 99999}}\n"),
+        )
+        .unwrap();
+        import(&source, &db).unwrap();
+        let materials = Sde::open(&db).unwrap().skin_materials().unwrap();
+        assert_eq!(materials.get(&78784), Some(&2555));
+        assert_eq!(materials.get(&99999), None);
+        assert_eq!(materials.len(), 2);
+    }
+
+    #[test]
+    fn type_categories_include_skins_blueprints_relics_and_reaction_formulas() {
+        let (_dir, sde) = imported();
+        let categories = sde.type_categories().unwrap();
+        assert_eq!(categories.get(&34), Some(&4));
+        assert_eq!(categories.get(&683), Some(&9));
+        assert_eq!(categories.get(&99901), Some(&24));
+        assert_eq!(categories.get(&99902), Some(&34));
+        assert_eq!(categories.get(&78784), Some(&91));
+    }
+
+    #[test]
+    fn importing_game_data_leaves_the_players_database_alone() {
+        let dir = TempDir::new().unwrap();
+        let user = dir.path().join("user.sqlite");
+        let content = b"not the game data";
+        fs::write(&user, content).unwrap();
+        import(&fixture(), &dir.path().join("sde.sqlite")).unwrap();
+        assert_eq!(fs::read(&user).unwrap(), content);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     fn check_search_ranks_whole_names_then_prefixes_then_words(sde: &Sde) {

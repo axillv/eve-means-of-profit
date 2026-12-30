@@ -35,6 +35,8 @@ const SDE_FILE: &str = "_sde.jsonl";
 const CATEGORIES_FILE: &str = "categories.jsonl";
 const GROUPS_FILE: &str = "groups.jsonl";
 const TYPES_FILE: &str = "types.jsonl";
+const SKIN_LICENSES_FILE: &str = "skinLicenses.jsonl";
+const SKINS_FILE: &str = "skins.jsonl";
 const BLUEPRINTS_FILE: &str = "blueprints.jsonl";
 const TYPE_DOGMA_FILE: &str = "typeDogma.jsonl";
 const MODIFIER_SOURCES_FILE: &str = "industryModifierSources.jsonl";
@@ -77,6 +79,8 @@ pub struct ImportReport {
     pub types: usize,
     pub groups: usize,
     pub categories: usize,
+    /// SKIN item type ids that have a skin material icon.
+    pub skin_materials: usize,
     pub recipes: usize,
     pub material_rows: usize,
     pub structures: usize,
@@ -145,6 +149,7 @@ fn check_parts(report: &ImportReport) -> Result<(), SdeError> {
         (report.types, "items"),
         (report.groups, "groups"),
         (report.categories, "categories"),
+        (report.skin_materials, "skin materials"),
         (report.recipes, "recipes"),
         (report.material_rows, "recipe materials"),
         (report.structures, "structures"),
@@ -286,6 +291,8 @@ struct Download {
     categories: Vec<CategoryRow>,
     groups: Vec<GroupRow>,
     types: Vec<TypeRow>,
+    /// SKIN item type ids and their skin material icon id.
+    skin_materials: Vec<(TypeId, u32)>,
     recipes: Vec<RecipeRow>,
     skipped_unpublished: usize,
     duplicates: usize,
@@ -306,6 +313,7 @@ impl Download {
         let categories = read_rows(source, CATEGORIES_FILE, CategoryRow::from_record)?;
         let groups = read_rows(source, GROUPS_FILE, GroupRow::from_record)?;
         let types = read_types(source, &groups)?;
+        let skin_materials = read_skin_materials(source)?;
         let (decryptors, job_costs) = read_attributes(source, &types)?;
         let blueprints: Vec<(usize, BlueprintRecord)> = parse_file(source, BLUEPRINTS_FILE)?;
         let inventions = read_inventions(&types, &blueprints)?;
@@ -324,6 +332,7 @@ impl Download {
             categories,
             groups,
             types,
+            skin_materials,
             skipped_unpublished: recipes.skipped_unpublished,
             duplicates: recipes.duplicates,
             recipes: recipes.by_product.into_values().collect(),
@@ -345,6 +354,7 @@ impl Download {
             types: self.types.len(),
             groups: self.groups.len(),
             categories: self.categories.len(),
+            skin_materials: self.skin_materials.len(),
             recipes: self.recipes.len(),
             material_rows: self
                 .recipes
@@ -436,6 +446,26 @@ struct TypeRecord {
     packaged_volume: Option<Number>,
     #[serde(rename = "portionSize")]
     portion_size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct SkinLicenseRecord {
+    #[serde(rename = "_key")]
+    key: Option<TypeId>,
+    #[serde(rename = "licenseTypeID")]
+    license_type_id: Option<TypeId>,
+    #[serde(rename = "skinID")]
+    skin_id: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct SkinRecord {
+    #[serde(rename = "_key")]
+    key: Option<u32>,
+    #[serde(rename = "skinID")]
+    skin_id: Option<u32>,
+    #[serde(rename = "skinMaterialID")]
+    material_id: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -805,6 +835,41 @@ fn read_types(source: &mut Source, groups: &[GroupRow]) -> Result<Vec<TypeRow>, 
         .collect()
 }
 
+/// The SKIN icon material of each SKIN item type, by type id. A license whose skin is not listed
+/// is skipped, as are duplicate entries for the same type; the last material listed wins.
+fn read_skin_materials(source: &mut Source) -> Result<Vec<(TypeId, u32)>, SdeError> {
+    let mut material_by_skin: BTreeMap<u32, u32> = BTreeMap::new();
+    for (line, record) in parse_file::<SkinRecord>(source, SKINS_FILE)? {
+        let skin_id = record
+            .skin_id
+            .or(record.key)
+            .ok_or_else(|| SdeError::MissingField {
+                file: SKINS_FILE.to_owned(),
+                line,
+                field: "skinID".to_owned(),
+            })?;
+        let material_id = required(record.material_id, SKINS_FILE, line, "skinMaterialID")?;
+        material_by_skin.insert(skin_id, material_id);
+    }
+    let mut material_by_type: BTreeMap<TypeId, u32> = BTreeMap::new();
+    for (line, record) in parse_file::<SkinLicenseRecord>(source, SKIN_LICENSES_FILE)? {
+        let type_id =
+            record
+                .license_type_id
+                .or(record.key)
+                .ok_or_else(|| SdeError::MissingField {
+                    file: SKIN_LICENSES_FILE.to_owned(),
+                    line,
+                    field: "_key".to_owned(),
+                })?;
+        let skin_id = required(record.skin_id, SKIN_LICENSES_FILE, line, "skinID")?;
+        if let Some(&material_id) = material_by_skin.get(&skin_id) {
+            material_by_type.insert(type_id, material_id);
+        }
+    }
+    Ok(material_by_type.into_iter().collect())
+}
+
 fn read_rows<R: DeserializeOwned, T>(
     source: &mut Source,
     file: &str,
@@ -982,10 +1047,11 @@ mod tests {
     #[test]
     fn each_empty_part_is_named() {
         let report = fixture_report();
-        let emptied: [EmptiedPart; 13] = [
+        let emptied: [EmptiedPart; 14] = [
             ("items", |report| report.types = 0),
             ("groups", |report| report.groups = 0),
             ("categories", |report| report.categories = 0),
+            ("skin materials", |report| report.skin_materials = 0),
             ("recipes", |report| report.recipes = 0),
             ("recipe materials", |report| report.material_rows = 0),
             ("structures", |report| report.structures = 0),
