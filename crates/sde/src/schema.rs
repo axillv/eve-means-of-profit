@@ -5,7 +5,7 @@
 use mop_core::industry::Activity;
 
 /// Written to `PRAGMA user_version`. A database with any other value is not read.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// The text stored for an activity in `recipes.activity`.
 pub(crate) fn activity_name(activity: Activity) -> &'static str {
@@ -56,6 +56,10 @@ pub(crate) const CREATE_TABLES: &str = "
         portion_size INTEGER NOT NULL
     );
     CREATE INDEX types_name_lower ON types (name_lower);
+    CREATE TABLE skin_materials (
+        type_id INTEGER PRIMARY KEY,
+        material_id INTEGER NOT NULL
+    );
     CREATE TABLE recipes (
         product_id INTEGER PRIMARY KEY,
         blueprint_id INTEGER NOT NULL,

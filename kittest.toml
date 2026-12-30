@@ -1,4 +1,8 @@
-# Graphics cards draw letter edges slightly differently: between Linux and a Mac no measured pixel
-# differed by 2.0 or more. A changed digit differs by far more, so it still fails.
+# Graphics cards draw letter edges slightly differently: between Linux and a Mac most measured
+# pixels differed by less than 2.0. One letter edge in the Assets page at 175% differed by less
+# than 3.0. A changed digit differs by far more, so it still fails.
 threshold = 2.0
 max_failed_pixels = 0
+
+[linux]
+threshold = 3.0

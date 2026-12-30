@@ -488,13 +488,24 @@ mod tests {
         })
     }
 
+    /// Opens the regions and systems that show the places: the old top three levels.
+    fn open_places(harness: &mut Harness<'_, App>) {
+        open_row(harness, "The Forge");
+        open_row(harness, "Jita");
+        open_row(harness, "Unknown region");
+        open_row(harness, "Unknown system");
+    }
+
     /// Opens the station under Jita so its container row shows.
     fn open_all(harness: &mut Harness<'_, App>) {
+        open_places(harness);
         open_row(harness, JITA_4_4_SHORT);
     }
 
-    /// The region and the system start open, so the station already shows.
-    fn open_jita(_harness: &mut Harness<'_, App>) {}
+    /// Opens the regions and systems so the places show.
+    fn open_jita(harness: &mut Harness<'_, App>) {
+        open_places(harness);
+    }
 
     /// Right-clicks the Places row that shows `label` and opens its menu.
     fn right_click(harness: &mut Harness<'_, App>, label: &str) {
@@ -953,27 +964,19 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_starts_with_its_top_three_levels_open_and_the_arrows_toggle_a_level() {
+    fn the_tree_starts_with_the_regions_and_the_arrows_toggle_a_level() {
         let env = env();
         let jeve = jeve_profile();
         let forge = CountingForge::all_rows();
         let (mut harness, _) = start(&env, &jeve, Vec::new(), forge);
         harness.run();
 
-        for label in [
-            "All places",
-            "The Forge",
-            "Jita",
-            JITA_4_4_SHORT,
-            "Home Fort",
-            "Unknown region",
-        ] {
+        for label in ["All places", "The Forge", "Unknown region"] {
             assert!(shown_in_places(&harness, label), "{label} shows at the top");
         }
-        assert!(
-            !shown_in_places(&harness, "Rifter"),
-            "a place starts folded"
-        );
+        for label in ["Jita", JITA_4_4_SHORT, "Home Fort", "Rifter"] {
+            assert!(!shown_in_places(&harness, label), "{label} starts folded");
+        }
         assert!(top(&harness, "All places") < top(&harness, "The Forge"));
         assert!(top(&harness, "The Forge") < top(&harness, "Unknown region"));
         assert_eq!(
@@ -984,23 +987,28 @@ mod tests {
             Some("619,240")
         );
 
-        // A click 7 points left of the label lands on The Forge's fold arrow and folds it.
+        // A click 7 points left of the label lands on The Forge's fold arrow and opens it.
         let forge = place_rect(&harness, "The Forge");
         click_at(&mut harness, pos2(forge.min.x - 7.0, forge.center().y));
         harness.run();
-        assert!(
-            !shown_in_places(&harness, "Jita"),
-            "the region folds its system"
-        );
-        open_row(&mut harness, "The Forge");
         assert!(shown_in_places(&harness, "Jita"), "the region opens");
-
-        open_row(&mut harness, "Jita");
         assert!(
             !shown_in_places(&harness, JITA_4_4_SHORT),
-            "the system folds its places"
+            "the system starts folded"
         );
+        open_row(&mut harness, "The Forge");
+        assert!(!shown_in_places(&harness, "Jita"), "the region folds");
+
+        open_row(&mut harness, "The Forge");
         open_row(&mut harness, "Jita");
+        assert!(
+            shown_in_places(&harness, JITA_4_4_SHORT),
+            "the system opens its places"
+        );
+        assert!(
+            !shown_in_places(&harness, "Rifter"),
+            "the station starts folded"
+        );
         open_row(&mut harness, JITA_4_4_SHORT);
         assert!(shown_in_places(&harness, "Rifter"), "the station opens");
         assert_eq!(
@@ -1023,8 +1031,13 @@ mod tests {
         let forge = CountingForge::all_rows();
         let (mut harness, _) = start(&env, &jeve, Vec::new(), forge);
         harness.run();
-        open_row(&mut harness, "The Forge");
         assert!(!shown_in_places(&harness, "Jita"), "the region is folded");
+        open_row(&mut harness, "The Forge");
+        assert!(shown_in_places(&harness, "Jita"), "the region opens");
+        assert!(
+            !shown_in_places(&harness, JITA_4_4_SHORT),
+            "the system is folded"
+        );
 
         harness
             .get_by_role_and_label(egui::accesskit::Role::TextInput, "Search places")
@@ -1047,12 +1060,12 @@ mod tests {
         harness.key_press(Key::Backspace);
         harness.run();
         assert!(
-            !shown_in_places(&harness, "Jita"),
-            "clearing folds the region again"
+            shown_in_places(&harness, "Jita"),
+            "clearing keeps the region open"
         );
         assert!(
             !shown_in_places(&harness, JITA_4_4_SHORT),
-            "clearing folds the system again"
+            "clearing keeps the system folded"
         );
 
         harness.event(Event::Text("zzz".to_owned()));
