@@ -14,7 +14,7 @@ use mop_core::stock::resolve;
 use mop_esi::character_data::CharacterData;
 use mop_sde::{Facility, Sde, Security};
 use mop_store::reservations::PlanStock;
-use mop_store::{FacilityRow, InventionChoice, PlanRecord, Store};
+use mop_store::{FacilityRow, InventionChoice, PlanInventor, PlanRecord, Store};
 
 use super::prices::Manual;
 use super::sources::Sources;
@@ -35,6 +35,8 @@ pub(crate) struct Loaded {
     pub(crate) stock: PlanStock,
     /// The invention choices that differ from the default, by T2 part.
     pub(crate) invention: BTreeMap<TypeId, InventionChoice>,
+    /// The per-item inventor rows of the plan; an absent part follows the app default.
+    pub(crate) plan_inventors: BTreeMap<TypeId, PlanInventor>,
     /// The ME of the invented copy of each part whose choice names a decryptor.
     pub(crate) copy_mes: BTreeMap<TypeId, u8>,
     /// The prices typed for this plan.
@@ -71,6 +73,7 @@ fn read_plan(id: i64, cx: &mut Shared) -> mop_store::Result<Option<Loaded>> {
     let products = cx.store.plan_products(id)?;
     let stock = cx.store.plan_stock(id)?;
     let invention = cx.store.plan_invention(id)?;
+    let plan_inventors = cx.store.plan_inventors(id)?;
     let typed = cx
         .store
         .manual_prices(id)?
@@ -93,6 +96,7 @@ fn read_plan(id: i64, cx: &mut Shared) -> mop_store::Result<Option<Loaded>> {
         products,
         stock,
         invention,
+        plan_inventors,
         copy_mes,
         typed,
         made: BTreeMap::new(),
