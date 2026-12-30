@@ -623,6 +623,10 @@ fn sync_dir(path: &Path) -> io::Result<()> {
 
 /// Folders cannot be synced on Windows.
 #[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as on systems that sync folders"
+)]
 fn sync_dir(_path: &Path) -> io::Result<()> {
     Ok(())
 }
