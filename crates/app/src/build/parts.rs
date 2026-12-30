@@ -607,6 +607,9 @@ fn make_receipt(row: &PartRow, shown: &Shown, look: Look) -> Receipt {
     if let Some(job) = ways.job {
         push_line(&mut lines, "Job cost/unit", fmt::isk(job, sep));
     }
+    if let Some(invention) = ways.invention {
+        push_line(&mut lines, "Invention/unit", fmt::isk(invention, sep));
+    }
     append_spare(&mut lines, ways.spare, ways.spare_value, sep);
     if let Some(build) = ways.build {
         let label = if row.product { "Build/unit" } else { "Build" };

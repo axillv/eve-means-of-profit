@@ -117,6 +117,8 @@ pub(crate) enum Why {
 pub(crate) struct Ways {
     pub(crate) materials: Option<Money>,
     pub(crate) job: Option<Money>,
+    /// The invention cost inside `build`, per unit; only a product's build cost holds one.
+    pub(crate) invention: Option<Money>,
     pub(crate) build: Option<Money>,
     pub(crate) buy: Option<Money>,
     /// The cost of building the decision's quantity, less the value of the spare units.
@@ -995,7 +997,14 @@ fn why(
             .costs
             .decisions
             .get(&line.type_id)
-            .map_or(Why::Product, compared);
+            .map_or(Why::Product, |decision| {
+                let both = decision.build_total.is_some() && decision.buy_total.is_some();
+                if both && invention_uncounted(line.type_id, worked) {
+                    Why::Word("No invention".to_owned())
+                } else {
+                    compared(decision)
+                }
+            });
         return (why, false);
     }
     if line.recipe.is_none() {
@@ -1030,6 +1039,14 @@ fn why(
         return (why, true);
     }
     (tree::reason(decision), false)
+}
+
+/// Whether a type is invented and what that costs could not be counted.
+fn invention_uncounted(type_id: TypeId, worked: &Worked) -> bool {
+    matches!(
+        worked.costs.inventions.parts.get(&type_id),
+        Some(InventionShown::Unavailable(_))
+    )
 }
 
 /// How building a product compares with buying it.
@@ -1080,12 +1097,19 @@ fn ways(line: &Line<'_>, worked: &Worked) -> Ways {
                 .checked_sub(extra)?
                 .checked_add(spare_value)
         });
+    // A product's build total without its invention cost is not what building it costs.
+    let build_total = decision
+        .build_total
+        .filter(|_| !(line.depth == 0 && invention_uncounted(line.type_id, worked)));
     Ways {
         materials: materials_total.and_then(per_unit),
         job: decision.job_total.and_then(per_unit),
-        build: decision.build_total.and_then(per_unit),
+        invention: build_total
+            .and(worked.costs.extra.get(&line.type_id).copied())
+            .and_then(per_unit),
+        build: build_total.and_then(per_unit),
         buy: decision.buy_total.and_then(per_unit),
-        build_total: decision.build_total,
+        build_total,
         buy_total: decision.buy_total,
         spare: decision.spare,
         spare_value: decision.spare_value,
