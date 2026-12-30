@@ -17,6 +17,7 @@ pub(crate) use super::fields::{isk as parse_isk, m3 as parse_m3, percent as pars
 use super::parts::{self, Search};
 use super::store_text;
 use crate::Shared;
+use crate::freight_presets::{PRESETS, Preset};
 use crate::kit::cards::{FormRows, dialog_footer, form_rows, table_card};
 use crate::kit::controls::{choices, text_input};
 use crate::kit::fmt::{self, Separators};
@@ -96,9 +97,9 @@ impl ServiceEntry {
 struct ServiceForm {
     editing: Option<i64>,
     name: String,
-    from: Option<u32>,
+    from: Option<RouteEnd>,
     from_name: String,
-    to: Option<u32>,
+    to: Option<RouteEnd>,
     to_name: String,
     from_search: Search,
     to_search: Search,
@@ -124,6 +125,7 @@ struct ServiceValues {
 /// What a button or a form asked for in this frame.
 enum Action {
     NewService,
+    NewFromPreset(usize),
     SelectService(i64),
     Delete,
     Cancel,
@@ -171,9 +173,9 @@ impl ServiceForm {
         Self {
             editing: Some(service.id),
             name: service.name.clone(),
-            from: system_of(entry.route.from),
+            from: Some(entry.route.from),
             from_name: entry.from_name.clone(),
-            to: system_of(entry.route.to),
+            to: Some(entry.route.to),
             to_name: entry.to_name.clone(),
             from_search: Search::default(),
             to_search: Search::default(),
@@ -196,6 +198,64 @@ impl ServiceForm {
             max_collateral: money_field(card.max_collateral, sep),
         }
     }
+}
+
+impl ServiceForm {
+    /// A new service with a preset's name, rates, limits and route kind. Its ends stay empty.
+    fn from_preset(preset: &Preset, sep: Separators) -> Self {
+        let card = &preset.card;
+        Self {
+            name: preset.name.to_owned(),
+            route_kind: preset.route_kind,
+            per_m3: card.per_m3.map_or_else(String::new, |amount| {
+                fmt::field(&two_decimals(&amount.to_plain()), sep)
+            }),
+            per_jump: money_field(card.per_jump, sep),
+            per_contract: money_field(card.per_contract, sep),
+            collateral: card.collateral.map_or_else(String::new, |rate| {
+                fmt::field(&rate.to_percent_string(), sep)
+            }),
+            minimum: money_field(card.minimum, sep),
+            max_m3: card
+                .max_m3
+                .map_or_else(String::new, |volume| fmt::field(&volume.to_plain(), sep)),
+            max_collateral: money_field(card.max_collateral, sep),
+            ..Self::new()
+        }
+    }
+}
+
+/// The Presets card: one small button per preset, with its tip on hover. Returns the index of the
+/// preset clicked this frame.
+fn presets_card(ui: &mut Ui, style: &Style) -> Option<usize> {
+    let mut picked = None;
+    table_card(
+        ui,
+        style,
+        |ui| {
+            ui.label(
+                RichText::new("Presets")
+                    .font(text::TITLE.font())
+                    .color(style.text),
+            );
+        },
+        |_| {},
+        |ui| {
+            ui.add_space(space::M);
+            ui.horizontal(|ui| {
+                ui.add_space(space::L);
+                for (index, preset) in PRESETS.iter().enumerate() {
+                    let response = add_button(ui, style, preset.name, ButtonKind::Plain)
+                        .on_hover_text(preset.tip);
+                    if response.clicked() {
+                        picked = Some(index);
+                    }
+                }
+            });
+            ui.add_space(space::M);
+        },
+    );
+    picked
 }
 
 /// An exact decimal with at least two decimals, as a rate is written: `300` is `300.00`.
@@ -293,13 +353,6 @@ fn read_data(cx: &mut Shared) -> Result<Data, String> {
 }
 
 /// The system at a route's end. The form picks systems only, so a region end has none.
-fn system_of(end: RouteEnd) -> Option<u32> {
-    match end {
-        RouteEnd::System(id) => Some(id),
-        RouteEnd::Region(_) => None,
-    }
-}
-
 fn cached_system_name(sde: &Sde, id: u32, names: &mut BTreeMap<u32, String>) -> String {
     if let Some(name) = names.get(&id) {
         return name.clone();
@@ -392,6 +445,11 @@ fn draw_loaded(
         action = Some(Action::SelectService(id));
     }
 
+    ui.add_space(space::M);
+    // Own id scope: the card's right-side width must not share a slot with the table above.
+    if let Some(index) = ui.push_id("presets", |ui| presets_card(ui, style)).inner {
+        action = Some(Action::NewFromPreset(index));
+    }
     ui.add_space(space::M);
     let editor_action = match (panel.form.as_mut(), panel.error.as_deref()) {
         (Some(form), error) => editor_card(form, error, data, sde, ui, style, sep),
@@ -526,10 +584,10 @@ fn left_rows(
         text_input(ui, style, &mut form.name, "Name", width, Align::Min);
     });
     let from_shown = form.from.map_or("", |_| form.from_name.as_str()).to_owned();
-    let mut picked_from = None;
+    let mut picked_from: Option<(RouteEnd, String)> = None;
     rows.narrow("From", |ui| {
         let width = ui.available_width();
-        let mut find = |query: &str| search_system_names(sde, query);
+        let mut find = |query: &str| search_end_keys(sde, query);
         picked_from = parts::search_dropdown(
             ui,
             style,
@@ -538,7 +596,8 @@ fn left_rows(
             &from_shown,
             &mut form.from_search,
             &mut find,
-        );
+        )
+        .map(|(key, name)| (end_from_key(key), name));
     });
     if let Some((id, name)) = picked_from {
         if form.from != Some(id) {
@@ -549,10 +608,10 @@ fn left_rows(
         form.from_name = name;
     }
     let to_shown = form.to.map_or("", |_| form.to_name.as_str()).to_owned();
-    let mut picked_to = None;
+    let mut picked_to: Option<(RouteEnd, String)> = None;
     rows.narrow("To", |ui| {
         let width = ui.available_width();
-        let mut find = |query: &str| search_system_names(sde, query);
+        let mut find = |query: &str| search_end_keys(sde, query);
         picked_to = parts::search_dropdown(
             ui,
             style,
@@ -561,7 +620,8 @@ fn left_rows(
             &to_shown,
             &mut form.to_search,
             &mut find,
-        );
+        )
+        .map(|(key, name)| (end_from_key(key), name));
     });
     if let Some((id, name)) = picked_to {
         if form.to != Some(id) {
@@ -660,7 +720,7 @@ fn kept_route<'a>(data: &'a Data, form: &ServiceForm) -> Option<&'a ServiceEntry
     let id = form.editing?;
     let entry = data.services.iter().find(|entry| entry.service.id == id)?;
     let hauled = data.used_by.get(&id).is_some_and(|hubs| !hubs.is_empty());
-    let moved = form.from != system_of(entry.route.from) || form.to != system_of(entry.route.to);
+    let moved = form.from != Some(entry.route.from) || form.to != Some(entry.route.to);
     (hauled && moved).then_some(entry)
 }
 
@@ -792,6 +852,13 @@ fn apply(panel: &mut Panel, cx: &mut Shared, action: Action) {
             panel.selected = None;
             panel.error = None;
         }
+        Action::NewFromPreset(index) => {
+            if let Some(preset) = PRESETS.get(index) {
+                panel.form = Some(ServiceForm::from_preset(preset, panel.sep));
+                panel.selected = None;
+                panel.error = None;
+            }
+        }
         Action::SelectService(id) => {
             if panel
                 .form
@@ -860,19 +927,19 @@ fn delete_service(panel: &mut Panel, cx: &mut Shared) {
 fn find_or_add_route(
     panel: &Panel,
     cx: &mut Shared,
-    from: u32,
-    to: u32,
+    from: RouteEnd,
+    to: RouteEnd,
 ) -> Result<(i64, bool), String> {
     if let Some(id) = panel.data.as_ref().and_then(|data| {
         data.routes
             .iter()
-            .find(|route| route.from == RouteEnd::System(from) && route.to == RouteEnd::System(to))
+            .find(|route| route.from == from && route.to == to)
             .map(|route| route.id)
     }) {
         return Ok((id, false));
     }
     cx.store
-        .add_route(from, to)
+        .add_route_between(from, to)
         .map(|id| (id, true))
         .map_err(|error| store_text(&error))
 }
@@ -1009,9 +1076,17 @@ fn cleanup_route(cx: &mut Shared, route_id: i64) {
     }
 }
 
-fn jumps_hint(map: &StarMap, from: Option<u32>, to: Option<u32>, kind: RouteKind) -> String {
+fn jumps_hint(
+    map: &StarMap,
+    from: Option<RouteEnd>,
+    to: Option<RouteEnd>,
+    kind: RouteKind,
+) -> String {
     let (Some(from), Some(to)) = (from, to) else {
         return "no route".to_owned();
+    };
+    let (RouteEnd::System(from), RouteEnd::System(to)) = (from, to) else {
+        return "depends on systems".to_owned();
     };
     match map.jumps(from, to, kind) {
         Ok(Some(jumps)) => format!("from map: {jumps}"),
@@ -1020,9 +1095,39 @@ fn jumps_hint(map: &StarMap, from: Option<u32>, to: Option<u32>, kind: RouteKind
     }
 }
 
-fn search_system_names(sde: Option<&Sde>, query: &str) -> Result<Vec<(u32, String)>, String> {
+/// The top id bit marks a region. The search dropdown only carries `u32` ids, and no system id
+/// reaches this bit (the largest system id is far below 2^31), so keys never collide.
+const REGION_KEY_BIT: u32 = 1 << 31;
+
+/// The dropdown key for a route end: the id, with the region bit set for a region.
+fn end_key(end: RouteEnd) -> u32 {
+    match end {
+        RouteEnd::System(id) => id,
+        RouteEnd::Region(id) => id | REGION_KEY_BIT,
+    }
+}
+
+/// The route end for a dropdown key made by `end_key`.
+fn end_from_key(key: u32) -> RouteEnd {
+    if key & REGION_KEY_BIT != 0 {
+        RouteEnd::Region(key & !REGION_KEY_BIT)
+    } else {
+        RouteEnd::System(key)
+    }
+}
+
+/// The search results as dropdown keys, for `parts::search_dropdown`.
+fn search_end_keys(sde: Option<&Sde>, query: &str) -> Result<Vec<(u32, String)>, String> {
+    Ok(search_ends(sde, query)?
+        .into_iter()
+        .map(|(end, name)| (end_key(end), name))
+        .collect())
+}
+
+/// Systems first, then regions. A region reads "The Forge (region)" so it is told from a system.
+fn search_ends(sde: Option<&Sde>, query: &str) -> Result<Vec<(RouteEnd, String)>, String> {
     let Some(sde) = sde else {
-        return Err("Load the game data to search the systems.".to_owned());
+        return Err("Load the game data to search the systems and regions.".to_owned());
     };
     let ids = sde
         .search_systems(query, SEARCH_LIMIT)
@@ -1034,8 +1139,17 @@ fn search_system_names(sde: Option<&Sde>, query: &str) -> Result<Vec<(u32, Strin
             Ok(None) => format!("system {id}"),
             Err(error) => return Err(error.to_string()),
         };
-        found.push((id, name));
+        found.push((RouteEnd::System(id), name));
     }
+    let regions = sde
+        .search_regions(query, SEARCH_LIMIT)
+        .map_err(|error| error.to_string())?;
+    found.extend(
+        regions
+            .into_iter()
+            .map(|(id, name)| (RouteEnd::Region(id), format!("{name} (region)"))),
+    );
+    found.truncate(SEARCH_LIMIT);
     Ok(found)
 }
 
