@@ -9,6 +9,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use mop_update::pending::Stage;
+
 use super::{PENDING_FILE, POINTER_FILE, resolve_path};
 
 /// The player's own database.
@@ -27,8 +29,8 @@ const DATABASE_COPIES: [&str; 5] = ["", ".tmp", ".tmp.tmp", ".new", ".old-test"]
 const DATABASE_SIDECARS: [&str; 4] = ["", "-journal", "-wal", "-shm"];
 
 /// The databases whose presence makes a folder count as app data. The last one is the live
-/// database; the other two hold it while an update goes back, and count only beside the update's
-/// note: they stay in a folder long after that.
+/// database; the other two hold it while an update goes back, and count only while the update's
+/// note says so: they stay in a folder long after that.
 const DATA_MARKS: [&str; 3] = [
     "update/previous/user.sqlite",
     "update/replaced/user.sqlite",
@@ -283,10 +285,10 @@ fn is_picture(name: &str) -> bool {
 /// Whether `folder` holds the player's data: a database with something in it, where the app
 /// keeps it or where an update going back holds it.
 pub(super) fn has_app_data(folder: &Path) -> bool {
-    let going_back = exists(
-        &folder
-            .join("update")
-            .join(mop_update::pending::PENDING_FILE),
+    // A note that cannot be read does not count.
+    let going_back = matches!(
+        mop_update::pending::read(&folder.join("update")),
+        Ok(Some(note)) if note.stage == Stage::GoingBack
     );
     DATA_MARKS
         .iter()
@@ -657,8 +659,10 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    use mop_update::pending::Stage;
     use tempfile::TempDir;
 
+    use super::super::tests::put_note;
     use super::{has_app_data, list};
 
     fn put(root: &Path, rel: &str) {
@@ -801,7 +805,13 @@ mod tests {
         for kept in ["update/replaced/user.sqlite", "update/previous/user.sqlite"] {
             put(dir.path(), kept);
             assert!(!has_app_data(dir.path()), "{kept} stays after an update");
+            for stage in [Stage::Installed, Stage::Starting, Stage::RolledBack] {
+                put_note(dir.path(), stage);
+                assert!(!has_app_data(dir.path()), "{kept}: {stage:?}");
+            }
             put(dir.path(), "update/pending.txt");
+            assert!(!has_app_data(dir.path()), "{kept}: an unreadable note");
+            put_note(dir.path(), Stage::GoingBack);
             assert!(has_app_data(dir.path()), "{kept}: an update going back");
             fs::remove_file(dir.path().join("update/pending.txt")).expect("removed");
             fs::remove_file(dir.path().join(kept)).expect("removed");

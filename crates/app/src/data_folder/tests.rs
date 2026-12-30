@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use egui::vec2;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use mop_update::Version;
+use mop_update::pending::{self, Stage};
 use tempfile::TempDir;
 
 use super::lock::{self, Lock};
@@ -103,6 +105,18 @@ fn put(root: &Path, rel: &str, bytes: &[u8]) {
     let path = root.join(rel);
     fs::create_dir_all(path.parent().expect("a parent")).expect("folders");
     fs::write(path, bytes).expect("file");
+}
+
+/// The note of an update at `stage`, in `folder`.
+pub(super) fn put_note(folder: &Path, stage: Stage) {
+    let note = pending::Pending {
+        from: Version::parse("0.1.0").expect("a version"),
+        to: Version::parse("0.2.0").expect("a version"),
+        program: folder.join("eve.AppImage"),
+        stage,
+        restart: false,
+    };
+    pending::write(&folder.join("update"), &note).expect("the note");
 }
 
 /// Every file under `root` with its bytes, without the lock and the markers.
@@ -1527,8 +1541,12 @@ fn a_kept_copy_without_the_updates_note_is_not_the_players_data() {
         DestinationCheck::Refused(EMPTY_FOLDER_NOTICE.to_owned())
     );
 
+    // An installed update that has not started yet leaves the box up.
+    put_note(&tree.new, Stage::Installed);
+    assert_eq!(tree.start(), gate(&tree.new, FolderState::NoData));
+
     // A rollback stopped between setting the database aside and putting the kept one back.
-    put(&tree.new, "update/pending.txt", b"note");
+    put_note(&tree.new, Stage::GoingBack);
     assert_eq!(
         tree.start(),
         Start::Open {

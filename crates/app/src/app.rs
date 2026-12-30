@@ -5022,6 +5022,30 @@ mod tests {
         newest_journal: Vec<u8>,
     }
 
+    #[test]
+    fn a_start_passes_a_folder_whose_update_is_going_back_and_the_database_returns() {
+        for point in ROLL_BACK_POINTS {
+            let state = build_roll_back_state(point);
+            let settings = TempDir::new().expect("a temp folder");
+            let config_dir = settings.path().join("config");
+            data_folder::write_pointer(&config_dir, &state.data).expect("pointer");
+
+            let start = data_folder::prepare_start(&config_dir, &settings.path().join("default"));
+
+            assert!(
+                matches!(&start, data_folder::Start::Open { data_dir, .. } if *data_dir == state.data),
+                "{start:?}"
+            );
+            let (before, _update_lock) = before_window(
+                &state.data,
+                update_version("0.2.0"),
+                Ok(Target::AppImage(state.program.clone())),
+            );
+            assert!(matches!(before, BeforeWindow::Exit { .. }));
+            assert!(state.data.join(USER_DB).is_file());
+        }
+    }
+
     /// Builds by hand the files a roll-back leaves at `point`.
     fn build_roll_back_state(point: RollBackPoint) -> RollBackState {
         let (dir, data, program) = update_folder_with_a_kept_program();
