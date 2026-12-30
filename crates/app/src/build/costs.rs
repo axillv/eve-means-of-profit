@@ -631,10 +631,15 @@ pub(crate) enum Holding<'a> {
 
 /// The side each held part is at: `true` is build.
 fn held_sides(loaded: &Loaded, plan: &Plan, holding: Holding<'_>) -> BTreeMap<TypeId, bool> {
+    // A product is always built, also where it is a material of another.
+    let products = loaded
+        .products
+        .iter()
+        .map(|product| (product.type_id, true));
     let only = match holding {
         Holding::Plan => None,
         Holding::Parts(parts) => Some(parts),
-        Holding::Nothing => return BTreeMap::new(),
+        Holding::Nothing => return products.collect(),
     };
     let mut held: BTreeMap<TypeId, bool> = plan
         .steps
@@ -647,7 +652,30 @@ fn held_sides(loaded: &Loaded, plan: &Plan, holding: Holding<'_>) -> BTreeMap<Ty
         held.entry(type_id)
             .or_insert_with(|| loaded.record.build.contains(&type_id));
     }
+    held.extend(products);
     held
+}
+
+/// The units of each type a plan can take instead of buying or building them: what it takes from
+/// the stock, and what the stock has left. A product is never taken from the stock, only from what
+/// its jobs made.
+fn stock_units(plan: &Plan, products: &[PlanProduct]) -> Result<BTreeMap<TypeId, u64>, String> {
+    let mut units: BTreeMap<TypeId, u64> = plan
+        .steps
+        .iter()
+        .map(|step| (step.type_id, step.from_stock))
+        .chain(plan.buy.iter().map(|line| (line.type_id, line.from_stock)))
+        .collect();
+    for &(type_id, unused) in &plan.unused_stock {
+        if is_product(products, type_id) {
+            continue;
+        }
+        let held = units.entry(type_id).or_insert(0);
+        *held = held
+            .checked_add(unused)
+            .ok_or("the stock does not fit the supported range")?;
+    }
+    Ok(units)
 }
 
 /// The market price per unit of each type at the plan's price rule, without typed prices or
@@ -787,6 +815,7 @@ fn compute_inner(
     let held = held_sides(loaded, plan, holding);
     let spare_price = market_prices(sources, record.price_rule, types.iter().copied());
     costs.extra = invention_costs(&costs.inventions, &loaded.products)?;
+    let stock = stock_units(plan, &loaded.products)?;
     let input = MakeOrBuyInput {
         plan,
         recipes,
@@ -800,6 +829,7 @@ fn compute_inner(
         held: &held,
         spare_price: &spare_price,
         extra: &costs.extra,
+        stock: &stock,
     };
     let decisions = make_or_buy(&input).map_err(|error| error.to_string())?;
     for (type_id, decision) in decisions {
@@ -830,12 +860,14 @@ fn planned_quantity(plan: &Plan, type_id: TypeId) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use mop_core::freight::Packing;
     use mop_core::industry::{JobSplit, Recipe};
     use mop_core::invention::InventedCopy;
     use mop_core::money::Rate;
-    use mop_core::plan::Step;
+    use mop_core::plan::{BuyLine, Step};
     use mop_sde::invention::SkillRequirement;
     use mop_sde::{Sde, import};
+    use mop_store::PlanStock;
     use std::path::Path;
     use tempfile::TempDir;
 
@@ -960,6 +992,81 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].type_id, HOBGOBLIN_II);
         assert_eq!(lines[0].materials, vec![(20418, 1), (20419, 1)]);
+    }
+
+    /// A plan of two products, where the Hobgoblin I is also a material of the Hobgoblin II.
+    fn two_drones() -> Loaded {
+        Loaded {
+            id: 1,
+            record: PlanRecord {
+                id: 1,
+                name: "Drones".to_owned(),
+                product: HOBGOBLIN_II,
+                quantity: 10,
+                build: BTreeSet::new(),
+                me: BTreeMap::new(),
+                manufacturing: None,
+                reactions: None,
+                price_rule: PriceRule::default(),
+                route: None,
+                service: None,
+                packing: Packing::default(),
+                pasted_stock: String::new(),
+                created_at: 0,
+                updated_at: 0,
+            },
+            products: vec![
+                PlanProduct {
+                    type_id: HOBGOBLIN_II,
+                    quantity: 10,
+                },
+                PlanProduct {
+                    type_id: HOBGOBLIN_I,
+                    quantity: 5,
+                },
+            ],
+            stock: PlanStock::Pasted,
+            invention: BTreeMap::new(),
+            copy_mes: BTreeMap::new(),
+            typed: BTreeMap::new(),
+            made: BTreeMap::new(),
+            by_you: BTreeSet::new(),
+        }
+    }
+
+    fn bought_line(type_id: TypeId, from_stock: u64) -> BuyLine {
+        BuyLine {
+            type_id,
+            depth: 1,
+            needed: from_stock,
+            from_stock,
+            to_buy: 0,
+        }
+    }
+
+    #[test]
+    fn a_product_is_held_as_built_whatever_else_is_held() {
+        let plan = Plan {
+            steps: Vec::new(),
+            buy: Vec::new(),
+            unused_stock: Vec::new(),
+        };
+        let held = held_sides(&two_drones(), &plan, Holding::Nothing);
+        assert_eq!(
+            held,
+            BTreeMap::from([(HOBGOBLIN_I, true), (HOBGOBLIN_II, true)])
+        );
+    }
+
+    #[test]
+    fn stock_units_are_what_is_taken_and_left_without_products() {
+        let plan = Plan {
+            steps: Vec::new(),
+            buy: vec![bought_line(34, 40), bought_line(35, 0)],
+            unused_stock: vec![(34, 2), (36, 7), (HOBGOBLIN_I, 3)],
+        };
+        let units = stock_units(&plan, &two_drones().products);
+        assert_eq!(units, Ok(BTreeMap::from([(34, 42), (35, 0), (36, 7)])));
     }
 
     fn recipe(made_by_invention: bool) -> Recipe {

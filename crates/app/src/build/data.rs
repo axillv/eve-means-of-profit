@@ -1041,11 +1041,17 @@ fn why(
     (tree::reason(decision), false)
 }
 
-/// Whether a type is invented and what that costs could not be counted.
+/// Whether a type is invented and some of what that costs could not be counted.
 fn invention_uncounted(type_id: TypeId, worked: &Worked) -> bool {
     matches!(
         worked.costs.inventions.parts.get(&type_id),
-        Some(InventionShown::Unavailable(_))
+        Some(
+            InventionShown::Unavailable(_)
+                | InventionShown::Counted {
+                    fee_note: Some(_),
+                    ..
+                }
+        )
     )
 }
 

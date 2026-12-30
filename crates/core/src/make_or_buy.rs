@@ -18,7 +18,8 @@ use std::fmt;
 
 use crate::freight::RateCard;
 use crate::industry::{
-    Activity, IndustryError, Modifier, Recipe, RecipeBook, TypeId, split_jobs, split_quantity,
+    Activity, IndustryError, JobSplit, Modifier, Recipe, RecipeBook, TypeId, split_jobs,
+    split_quantity,
 };
 use crate::job_cost::{CostSetup, JobCostError, step_cost};
 use crate::money::Money;
@@ -48,6 +49,9 @@ pub struct MakeOrBuyInput<'a> {
     /// A further build cost of a part at its plan quantity, scaled when the part is costed at
     /// another quantity. A part the plan has no quantity for gets none.
     pub extra: &'a BTreeMap<TypeId, Money>,
+    /// The units of each type the plan can take instead of buying or building them. A material
+    /// taken from them costs its unit price, without hauling.
+    pub stock: &'a BTreeMap<TypeId, u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,12 +173,7 @@ pub fn make_or_buy(input: &MakeOrBuyInput) -> Result<BTreeMap<TypeId, Decision>,
     }
     let mut shown: BTreeSet<TypeId> = candidates.iter().map(|(type_id, _, _)| *type_id).collect();
 
-    let mut solver = Solver {
-        input,
-        plan_qty,
-        decided: BTreeMap::new(),
-        edges: BTreeSet::new(),
-    };
+    let mut solver = Solver::new(input, plan_qty);
     for (type_id, quantity, recipe) in candidates {
         solver.choice_of(type_id, quantity, recipe, &mut Vec::new())?;
     }
@@ -251,9 +250,41 @@ struct Solver<'i, 'a> {
     decided: BTreeMap<TypeId, Eval>,
     /// Which part each decided part's build needs: (parent, material).
     edges: BTreeSet<(TypeId, TypeId)>,
+    /// How many units of each type the plan takes in all.
+    demand: BTreeMap<TypeId, u64>,
+    /// The jobs of each part the plan builds.
+    jobs: BTreeMap<TypeId, JobSplit>,
 }
 
-impl Solver<'_, '_> {
+impl<'i, 'a> Solver<'i, 'a> {
+    fn new(input: &'i MakeOrBuyInput<'a>, plan_qty: BTreeMap<TypeId, u64>) -> Self {
+        let steps = &input.plan.steps;
+        let demand = steps
+            .iter()
+            .map(|step| (step.type_id, step.needed))
+            .chain(
+                input
+                    .plan
+                    .buy
+                    .iter()
+                    .map(|line| (line.type_id, line.needed)),
+            )
+            .collect();
+        let jobs = steps
+            .iter()
+            .filter(|step| step.to_build > 0)
+            .map(|step| (step.type_id, step.jobs))
+            .collect();
+        Self {
+            input,
+            plan_qty,
+            decided: BTreeMap::new(),
+            edges: BTreeSet::new(),
+            demand,
+            jobs,
+        }
+    }
+
     /// The decision for a part, taken once: at its plan quantity, else at the first quantity met.
     fn choice_of(
         &mut self,
@@ -351,7 +382,14 @@ impl Solver<'_, '_> {
             let units = split_quantity(base, jobs, modifier).map_err(MakeOrBuyError::Industry)?;
             looped |= path.contains(&material);
             self.edges.insert((type_id, material));
-            let side = self.side_at(material, units, path)?;
+            // What this part's jobs take in the plan as it is.
+            let taken = match self.jobs.get(&type_id) {
+                Some(&jobs) => {
+                    split_quantity(base, jobs, modifier).map_err(MakeOrBuyError::Industry)?
+                }
+                None => 0,
+            };
+            let side = self.side_at(material, units, taken, path)?;
             known = match (known, side.total) {
                 (Some(sum), Some(cost)) => {
                     Some(sum.checked_add(cost).ok_or(MakeOrBuyError::Overflow)?)
@@ -402,12 +440,67 @@ impl Solver<'_, '_> {
             .ok_or(MakeOrBuyError::Overflow)
     }
 
-    /// The cost of a material at the amount its parent needs, on the side it is held at, else on
-    /// the side its own decision chose.
+    /// What `quantity` units of a material add to the plan's cost when its parent needs them.
+    /// The rest of the plan may need the material too: stock is used up first, and what is left is
+    /// made in the same whole runs, so only the difference the parent makes is counted. `taken` is
+    /// what the parent takes of it in the plan as it is.
     fn side_at(
         &mut self,
         material: TypeId,
         quantity: u64,
+        taken: u64,
+        path: &mut Vec<TypeId>,
+    ) -> Result<Side, MakeOrBuyError> {
+        let input = self.input;
+        // Cannot saturate below the truth: the plan's demand holds what the parent takes.
+        let others = self
+            .demand
+            .get(&material)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(taken);
+        let all = others
+            .checked_add(quantity)
+            .ok_or(MakeOrBuyError::Overflow)?;
+        let held_stock = input.stock.get(&material).copied().unwrap_or(0);
+        // Cannot saturate: `all` is at least `others`, so it takes no less from the stock, and
+        // each take is at most what is asked for.
+        let from_stock = held_stock.min(all).saturating_sub(held_stock.min(others));
+        let already = others.saturating_sub(held_stock.min(others));
+        let make = all.saturating_sub(held_stock.min(all));
+        let stocked = match input.unit_price.get(&material) {
+            _ if from_stock == 0 => Some(Money::ZERO),
+            Some(unit) => Some(
+                unit.checked_mul_qty(from_stock)
+                    .ok_or(MakeOrBuyError::Overflow)?,
+            ),
+            None => None,
+        };
+        let new = quantity.saturating_sub(from_stock);
+        let rest = self.made_at(material, quantity, already, make, new, path)?;
+        let total = match (stocked, rest.total) {
+            (Some(stocked), Some(cost)) => {
+                Some(stocked.checked_add(cost).ok_or(MakeOrBuyError::Overflow)?)
+            }
+            _ => None,
+        };
+        let mut unpriced = rest.unpriced;
+        if stocked.is_none() {
+            unpriced.push(material);
+        }
+        Ok(Side { total, unpriced })
+    }
+
+    /// The cost of the `new` units of a material that are not in stock, on the side it is held at,
+    /// else on the side its own decision chose: buying them, or what making `make` units costs
+    /// over making `already`.
+    fn made_at(
+        &mut self,
+        material: TypeId,
+        quantity: u64,
+        already: u64,
+        make: u64,
+        new: u64,
         path: &mut Vec<TypeId>,
     ) -> Result<Side, MakeOrBuyError> {
         let input = self.input;
@@ -415,34 +508,60 @@ impl Solver<'_, '_> {
             // A part that needs itself can only be bought.
             Some(recipe) if !path.contains(&material) => recipe,
             _ => {
-                let total = self.buy_at(material, quantity)?;
+                let total = self.buy_at(material, new)?;
                 return Ok(Side::buy(material, total));
             }
         };
+        // Taken even when the stock covers it all, so that the part has its decision.
         let eval = self.choice_of(material, quantity, recipe, path)?;
-        let other = if eval.decision.quantity == quantity {
-            None
-        } else {
-            Some(self.evaluate(material, quantity, recipe, path)?)
-        };
-        let here = other.as_ref().unwrap_or(&eval);
+        if new == 0 {
+            return Ok(Side {
+                total: Some(Money::ZERO),
+                unpriced: Vec::new(),
+            });
+        }
+        let here = self.eval_at(&eval, material, make, recipe, path)?;
         let held = input.held.get(&material).copied();
         let build = match held {
             // A part held as built that cannot be costed is bought.
             Some(build) => build && here.decision.build_total.is_some(),
             None => eval.decision.choice == Choice::Build,
         };
-        let total = if build {
+        let total = if !build {
+            self.buy_at(material, new)?
+        } else if already == 0 {
             here.decision.build_total
         } else {
-            here.decision.buy_total
+            let before = self.eval_at(&eval, material, already, recipe, path)?;
+            match (here.decision.build_total, before.decision.build_total) {
+                (Some(after), Some(before)) => {
+                    Some(after.checked_sub(before).ok_or(MakeOrBuyError::Overflow)?)
+                }
+                _ => None,
+            }
         };
         let unpriced = match (total, held) {
             (Some(_), _) => Vec::new(),
             (None, Some(false)) => vec![material],
-            (None, _) => here.unpriced.clone(),
+            (None, _) => here.unpriced,
         };
         Ok(Side { total, unpriced })
+    }
+
+    /// The part at `quantity` units: `eval` when it was taken at that many.
+    fn eval_at(
+        &mut self,
+        eval: &Eval,
+        type_id: TypeId,
+        quantity: u64,
+        recipe: &Recipe,
+        path: &mut Vec<TypeId>,
+    ) -> Result<Eval, MakeOrBuyError> {
+        if eval.decision.quantity == quantity {
+            Ok(eval.clone())
+        } else {
+            self.evaluate(type_id, quantity, recipe, path)
+        }
     }
 
     /// The buy price of `quantity` units; `None` without a unit price.
@@ -550,6 +669,23 @@ mod tests {
     const M: TypeId = 400;
     const N: TypeId = 500;
 
+    /// What the plan has from its stock or can still take from it.
+    fn available(plan: &Plan) -> BTreeMap<TypeId, u64> {
+        let mut units: BTreeMap<TypeId, u64> = plan
+            .steps
+            .iter()
+            .map(|step| (step.type_id, step.from_stock))
+            .chain(plan.buy.iter().map(|line| (line.type_id, line.from_stock)))
+            .collect();
+        for &(type_id, unused) in &plan.unused_stock {
+            if type_id != PRODUCT {
+                let held = units.entry(type_id).or_insert(0);
+                *held = held.checked_add(unused).expect("the stock fits");
+            }
+        }
+        units
+    }
+
     fn isk(text: &str) -> Money {
         Money::parse_isk(text).expect("a valid amount")
     }
@@ -642,6 +778,7 @@ mod tests {
 
         fn decide(&self) -> Result<BTreeMap<TypeId, super::Decision>, MakeOrBuyError> {
             let chain = self.chain();
+            let stock = available(&chain);
             make_or_buy(&MakeOrBuyInput {
                 plan: &chain,
                 recipes: &self.recipes,
@@ -655,6 +792,7 @@ mod tests {
                 held: &self.held,
                 spare_price: &self.spare_price,
                 extra: &self.extra,
+                stock: &stock,
             })
         }
 
@@ -904,9 +1042,43 @@ mod tests {
     }
 
     #[test]
+    fn stock_covering_part_of_a_need_is_valued_at_the_price_without_hauling() {
+        let mut world = World::standard();
+        world.stock.insert(M, 50);
+        let result = world.decided();
+        // 50 × 9 from stock, 150 × 10.09 bought and delivered, and the job's 148.
+        assert_eq!(result[&A].build_total, Some(isk("2111.50")));
+    }
+
+    #[test]
+    fn a_material_shared_with_the_rest_of_the_plan_costs_only_what_the_parent_adds() {
+        // C is made 10,000 at a time from 90,000 M at 10, and sells at 100 spare.
+        const C: TypeId = 600;
+        let mut world = World::standard();
+        world.freight = None;
+        world.adjusted.clear();
+        world
+            .recipes
+            .insert(PRODUCT, recipe(1, 100, &[(A, 1), (C, 100)]));
+        world.recipes.insert(A, recipe(1, 100, &[(C, 100)]));
+        world.recipes.insert(C, recipe(10_000, 100, &[(M, 90_000)]));
+        world.modifiers.insert(C, Modifier::one());
+        world.unit_price = BTreeMap::from([(A, isk("1000")), (C, isk("100")), (M, isk("10"))]);
+        world.spare_price = BTreeMap::from([(C, isk("100"))]);
+        world.build.insert(C);
+        world.held.insert(C, true);
+        let result = world.decided();
+        // The 200 the product takes already pay the run; A's 200 more only leave 200 fewer spare.
+        assert_eq!(result[&A].build_total, Some(isk("20000")));
+        assert_eq!(result[&C].quantity, 200);
+        assert_eq!(result[&C].build_total, Some(isk("-80000")));
+    }
+
+    #[test]
     fn a_bought_parts_hauling_and_collateral_are_charged_per_unit() {
         let world = World::standard();
         let chain = world.chain();
+        let stock = available(&chain);
         let input = MakeOrBuyInput {
             plan: &chain,
             recipes: &world.recipes,
@@ -920,13 +1092,9 @@ mod tests {
             held: &world.held,
             spare_price: &world.spare_price,
             extra: &world.extra,
+            stock: &stock,
         };
-        let solver = super::Solver {
-            input: &input,
-            plan_qty: BTreeMap::new(),
-            decided: BTreeMap::new(),
-            edges: BTreeSet::new(),
-        };
+        let solver = super::Solver::new(&input, BTreeMap::new());
         // B: 50 + 100 × 0.1 m³ + 1% of 50, per unit, for 10 units.
         assert_eq!(solver.buy_at(B, 10), Ok(Some(isk("605"))));
     }
@@ -947,7 +1115,8 @@ mod tests {
         let result = world.decided();
         assert_eq!(result[&M].quantity, 200);
         assert_eq!(result[&M].build_total, Some(isk("841")));
-        assert_eq!(result[&A].build_total, Some(isk("989")));
+        // The 200 M come from the stock, at 9 each without hauling, and A's job costs 148.
+        assert_eq!(result[&A].build_total, Some(isk("1948")));
     }
 
     #[test]
@@ -1030,6 +1199,7 @@ mod tests {
             held: &world.held,
             spare_price: &world.spare_price,
             extra: &world.extra,
+            stock: &available(&chain),
         })
         .expect("the comparison fits");
         assert!(!result.contains_key(&PRODUCT));
@@ -1140,14 +1310,16 @@ mod tests {
         world.extra.clear();
         world.recipes.insert(M, recipe(300, 1000, &[(N, 600)]));
         world.spare_price.insert(M, isk("1"));
+        world.build.insert(M);
         world.held.insert(M, true);
         let result = world.decided();
         assert_eq!(result[&M].spare, 298);
         assert_eq!(result[&M].spare_value, Some(isk("298")));
         // 600 × N delivered at 2.01 is 1,206 and the job 56: less 298 at 2 units.
         assert_eq!(result[&M].build_total, Some(isk("964")));
-        // At A's 200 units less 100, and A's own job is 148.
-        assert_eq!(result[&A].build_total, Some(isk("1310")));
+        // The run is paid for P's 2 units already: A's 200 more only leave 200 fewer spare, and
+        // A's own job is 148.
+        assert_eq!(result[&A].build_total, Some(isk("348")));
     }
 
     #[test]

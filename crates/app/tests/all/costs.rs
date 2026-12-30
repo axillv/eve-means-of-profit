@@ -753,6 +753,24 @@ mod tests {
         ]
     }
 
+    /// Industry data with an invention cost index in Jita too, so that every part of an
+    /// invention's cost counts.
+    fn with_invention_index() -> IndustryData {
+        let mut data = industry(&[], NOW + 3_600);
+        let systems = data.systems.as_mut().map(|systems| &mut systems.data);
+        if let Some(indices) = systems.and_then(|systems| systems.get_mut(&JITA)) {
+            indices.invention = Some(Rate::from_ppm(50_000));
+        }
+        data
+    }
+
+    fn invention_env() -> Env {
+        make_env(&Setup {
+            industry: Some(with_invention_index()),
+            ..Setup::standard()
+        })
+    }
+
     #[test]
     fn a_product_whose_invention_cannot_be_counted_is_not_compared() {
         let env = make_env(&Setup::standard());
@@ -773,7 +791,7 @@ mod tests {
     fn the_pictures_of_choosing_build_or_buy_are_taken() {
         // Each window holds what its pictures found; all are reported together at the end.
         let mut results = egui_kittest::SnapshotResults::new();
-        let env = make_env(&Setup::standard());
+        let env = invention_env();
         let mut harness = pictured(&env, priced_drone("762300.00"), "Hobgoblin I");
         let make = build_ui::hover(&mut harness, Card::Parts, "Hobgoblin I", "Make");
         has_all(
@@ -788,24 +806,24 @@ mod tests {
         crate::ui::snapshot(&mut harness, "build-choose-b");
 
         results.extend(harness.take_snapshot_results());
-        let env = make_env(&Setup::standard());
+        let env = invention_env();
         let mut harness = pictured(&env, priced_drone("762300.00"), "Hobgoblin I");
         build_ui::hover(&mut harness, Card::Parts, "Hobgoblin II", "Make");
         crate::ui::picture(&mut harness, "build-choose-c");
 
         results.extend(harness.take_snapshot_results());
-        let env = make_env(&Setup::standard());
+        let env = invention_env();
         let mut harness = pictured(&env, priced_drone("100000.00"), "Hobgoblin I");
         let make = build_ui::hover(&mut harness, Card::Parts, "Hobgoblin II", "Make");
-        // The lines add up: 111,468.60 + 12,558.70 + 57,000.00 is the build cost of one.
+        // The lines add up: 111,468.60 + 12,558.70 + 57,075.60 is the build cost of one.
         has_all(
             &make,
             &[
                 "111,468.60",
                 "12,558.70",
                 "Invention/unit",
-                "57,000.00",
-                "181,027.30",
+                "57,075.60",
+                "181,102.90",
                 "Plan product",
                 "Always Build",
                 "Buying saves",
