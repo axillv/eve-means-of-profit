@@ -780,6 +780,7 @@ fn contracts_fit_a_zoomed_screen() {
     // differs by far more.
     harness.remove_cursor();
     harness.run();
+    crate::ui::settle_images(&mut harness);
     harness.snapshot_options(
         "contracts-zoomed",
         &egui_kittest::SnapshotOptions::default().threshold(3.0),

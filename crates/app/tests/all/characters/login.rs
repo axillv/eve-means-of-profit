@@ -88,6 +88,9 @@ fn the_login_button_opens_the_browser_and_adds_the_character_that_logs_in() {
     until(&mut harness, "the waiting text", |h| {
         shown(h, "Waiting for the EVE login in the browser.")
     });
+    until(&mut harness, "the browser to open", |_| {
+        !eve.log(|log| log.opened.clone()).is_empty()
+    });
     assert_eq!(
         eve.log(|log| log.opened.clone()),
         vec!["https://login.example/start".to_owned()]

@@ -135,7 +135,9 @@ The data folder is at:
 - Linux: `~/.local/share/eve-means-of-profit`
 - macOS: `~/Library/Application Support/eve-means-of-profit`
 
-Your own data is in `user.sqlite`. In Settings, under Display and updates, Save backup… saves a copy of it, and Open data folder opens the folder.
+Your own data is in `user.sqlite`. Settings > Data and logs has `Save backup`, `Copy path`, `Open folder` and `Change folder`. `Save backup` saves a copy of `user.sqlite`. `Change folder` moves the data to the folder you choose: the database, game data, icons, saved character data and logs. Only files the app made are moved; anything else stays where it is. The app restarts, moves the data and removes the old copy once it has opened the new folder. `Next to the app` picks a folder beside the program, for a portable copy. If you choose a folder that already holds app data, the app uses it and moves nothing. The download cache stays in the system cache folder.
+
+If the chosen folder is missing, read-only or without `user.sqlite` at start, the app shows a message box and changes nothing. If it cannot open the data there, for example data made by a newer version, you can choose another folder. Only one copy of the app runs at a time.
 
 Your EVE logins are kept in your system's password store (the keychain). If there is none, the app says so and keeps them in a plain file, `esi/tokens.json`, in the data folder. Anyone who can read that file can read your characters' data.
 

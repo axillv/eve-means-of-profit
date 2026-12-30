@@ -3,6 +3,7 @@
 use std::env;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,11 +12,13 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use eve_means_of_profit::data_folder::{self, Begin, Gate, GateAction, GateRequest};
 use eve_means_of_profit::session::{EveAccess, LiveEve, close_logins};
 use eve_means_of_profit::settings_window::VERSION;
 use eve_means_of_profit::setup::number_style::use_computer_style;
-use eve_means_of_profit::status::{Notice, library_log, logfile};
-use eve_means_of_profit::{App, AppConfig, BeforeWindow, after_window, before_window};
+use eve_means_of_profit::status::{Level, Notice, library_log, logfile};
+use eve_means_of_profit::theme::Style;
+use eve_means_of_profit::{AppConfig, BeforeWindow, after_window, before_window, open_app};
 use mop_sde::HttpFetch;
 use mop_update::Version;
 use mop_update::install::Target;
@@ -39,22 +42,29 @@ type LoginInbox = mpsc::Receiver<LoginHandle>;
 /// window loop.
 struct EndSteps {
     data_dir: PathBuf,
+    config_dir: PathBuf,
     login_in: Mutex<LoginInbox>,
     closing: Arc<AtomicBool>,
     ran: AtomicBool,
 }
 
 impl EndSteps {
-    fn new(data_dir: &Path, login_in: LoginInbox, closing: Arc<AtomicBool>) -> Self {
+    fn new(
+        data_dir: &Path,
+        config_dir: &Path,
+        login_in: LoginInbox,
+        closing: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             data_dir: data_dir.to_path_buf(),
+            config_dir: config_dir.to_path_buf(),
             login_in: Mutex::new(login_in),
             closing,
             ran: AtomicBool::new(false),
         }
     }
 
-    /// Marks the steps done, then closes the logins and starts the updated program.
+    /// Marks the steps done, then closes the logins and starts the program asked for next.
     fn run(&self) -> Result<(), Box<dyn Error>> {
         self.ran.store(true, Ordering::SeqCst);
         // macOS takes a closed window off the screen when the app is next idle. The steps below can
@@ -68,14 +78,112 @@ impl EndSteps {
             }
         }
         drop(inbox);
-        if let Some(start) = after_window(&self.data_dir) {
-            start_program(&start)?;
-        }
+        finish_restart(
+            &self.data_dir,
+            &self.config_dir,
+            Target::running(),
+            running_program(env::var_os("APPIMAGE"), env::current_exe()),
+            &mut start_program,
+        )?;
         Ok(())
     }
 
     fn has_run(&self) -> bool {
         self.ran.load(Ordering::SeqCst)
+    }
+}
+
+/// Starts the program the closed window asks for: a pending data-folder change wins over an update
+/// restart. The update restart flag is consumed too, so the next start does not restart again. If
+/// the folder restart's target is missing, an update restart still happens. The log is closed
+/// before the spawn so the next process can use `logs/` on every system, and reopened if the spawn
+/// fails so the error can be logged.
+type SpawnHook<'a> = &'a mut dyn FnMut(&Path) -> Result<(), Box<dyn Error>>;
+
+/// The program this process runs, for a restart when there is no updatable target, such as on a
+/// Mac outside the Applications folder.
+fn running_program(appimage: Option<OsString>, exe: io::Result<PathBuf>) -> Option<PathBuf> {
+    match appimage {
+        Some(path) if !path.is_empty() => Some(PathBuf::from(path)),
+        _ => exe.ok(),
+    }
+}
+
+fn finish_restart(
+    data_dir: &Path,
+    config_dir: &Path,
+    target: Result<Target, mop_update::UpdateError>,
+    running: Option<PathBuf>,
+    spawn: SpawnHook<'_>,
+) -> Result<bool, Box<dyn Error>> {
+    let program = if data_folder::has_pending(config_dir) {
+        match target {
+            Ok(target) => {
+                let program = target.program().to_path_buf();
+                // The folder restart wins, but the update note's restart flag is consumed too.
+                let _consumed_update_restart = after_window(data_dir);
+                program
+            }
+            // With no program to start, the next start applies the change.
+            Err(_) => match after_window(data_dir).or(running) {
+                Some(program) => program,
+                None => return Ok(false),
+            },
+        }
+    } else {
+        match after_window(data_dir) {
+            Some(program) => program,
+            None => return Ok(false),
+        }
+    };
+    logfile::close();
+    if let Err(error) = spawn(&program) {
+        reopen_log(data_dir);
+        return Err(error);
+    }
+    Ok(true)
+}
+
+/// When the app could not open the data in a folder the player chose, shows the start box and,
+/// once a choice is made there, starts the program again. `None` when the failed folder is not a
+/// chosen one, so the failure is shown as it is.
+fn recover_from_open_failure(
+    config_dir: &Path,
+    default_data_dir: &Path,
+    data_dir: &Path,
+    reason: &str,
+    program: Option<PathBuf>,
+    start_box: &mut dyn FnMut(Gate) -> Option<PathBuf>,
+    spawn: SpawnHook<'_>,
+) -> Option<Result<(), Box<dyn Error>>> {
+    if !data_folder::is_chosen_folder(config_dir, default_data_dir, data_dir) {
+        return None;
+    }
+    let gate = Gate::open_failed(
+        config_dir.to_path_buf(),
+        default_data_dir.to_path_buf(),
+        data_dir.to_path_buf(),
+        reason.to_owned(),
+    );
+    if start_box(gate).is_none() {
+        return Some(Ok(()));
+    }
+    // With no program to start, the player starts the app again and the choice holds.
+    let Some(program) = program else {
+        return Some(Ok(()));
+    };
+    logfile::close();
+    let started = spawn(&program);
+    if started.is_err() {
+        reopen_log(data_dir);
+    }
+    Some(started)
+}
+
+/// Reopens the global log after a failed spawn so the start error is still written.
+fn reopen_log(data_dir: &Path) {
+    if let Ok((log, _path)) = logfile::Log::open(data_dir, system_clock()) {
+        logfile::install(log);
     }
 }
 
@@ -85,11 +193,40 @@ fn main() -> Result<(), Box<dyn Error>> {
         show_failure(&format!("The app could not start: {NO_HOME}"));
         return Err(NO_HOME.into());
     };
-    let data_dir = dirs.data_dir().to_path_buf();
+    let default_data_dir = dirs.data_dir().to_path_buf();
+    let config_dir = dirs.config_dir().to_path_buf();
+    let begin = data_folder::begin_start(&config_dir, &default_data_dir, &mut |folder, state| {
+        show_folder_gate(Gate::new(
+            config_dir.clone(),
+            default_data_dir.clone(),
+            folder.to_path_buf(),
+            state,
+        ))
+    });
+    // The locks are kept until the process ends.
+    let (data_dir, notices, _locks) = match begin {
+        Begin::Open {
+            data_dir,
+            notices,
+            locks,
+        } => (data_dir, notices, locks),
+        Begin::Stop { text } => {
+            show_info(&text);
+            return Ok(());
+        }
+        Begin::Quit => return Ok(()),
+    };
     if let Ok((log, path)) = logfile::Log::open(&data_dir, system_clock()) {
         logfile::install(log);
         library_log::listen();
         LOG_PATH.get_or_init(|| path);
+    }
+    for notice in &notices {
+        let level = match notice.level {
+            Level::Error => "error",
+            Level::Notice => "notice",
+        };
+        logfile::write(level, &notice.text);
     }
     logfile::write(
         "start",
@@ -98,9 +235,45 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(windows)]
     log_windows_version();
     let mut kept_list = None;
-    if let Err(error) = run(&data_dir, dirs.cache_dir(), &mut kept_list) {
+    let mut open_failure = None;
+    if let Err(error) = run(
+        &data_dir,
+        &config_dir,
+        dirs.cache_dir(),
+        notices,
+        &mut kept_list,
+        &mut open_failure,
+    ) {
         let text = failure_text(&*error, kept_list.as_deref());
         logfile::write("error", &text);
+        if let Some(reason) = open_failure {
+            let program = match Target::running() {
+                Ok(target) => Some(target.program().to_path_buf()),
+                Err(_) => running_program(env::var_os("APPIMAGE"), env::current_exe()),
+            };
+            let recovered = recover_from_open_failure(
+                &config_dir,
+                &default_data_dir,
+                &data_dir,
+                &reason,
+                program,
+                &mut |gate| {
+                    if let Some(note) = &kept_list {
+                        show_info(note);
+                    }
+                    show_folder_gate(gate)
+                },
+                &mut start_program,
+            );
+            match recovered {
+                Some(Ok(())) => return Ok(()),
+                Some(Err(start_error)) => {
+                    show_failure(&format!("The app could not start: {start_error}"));
+                    return Err(start_error);
+                }
+                None => {}
+            }
+        }
         show_failure(&text);
         return Err(error);
     }
@@ -131,17 +304,24 @@ fn install_panic_hook() {
 
 fn run(
     data_dir: &Path,
+    config_dir: &Path,
     cache_dir: &Path,
+    startup_notices: Vec<Notice>,
     kept_list: &mut Option<String>,
+    open_failure: &mut Option<String>,
 ) -> Result<(), Box<dyn Error>> {
     logfile::write("step", "checking the data folder for an update");
     let (before, update_lock) =
         before_window(data_dir, Version::parse(VERSION)?, Target::running());
     let (mut notices, first_start) = match before {
         BeforeWindow::Run {
-            notices,
+            notices: window_notices,
             first_start,
-        } => (notices, first_start),
+        } => {
+            let mut all = startup_notices;
+            all.extend(window_notices);
+            (all, first_start)
+        }
         BeforeWindow::Exit { start } => {
             drop(update_lock);
             start_program(&start)?;
@@ -169,18 +349,10 @@ fn run(
         market: Box::new(mop_market::http::UreqHttp::new()),
     };
     let (login_out, login_in) = mpsc::channel();
-    let end = Arc::new(EndSteps::new(data_dir, login_in, closing));
+    let opened_config = config_dir.to_path_buf();
+    let end = Arc::new(EndSteps::new(data_dir, config_dir, login_in, closing));
     let end_in_app = Arc::clone(&end);
-    let icon = window_icon()?;
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("EVE Means of Profit")
-            .with_icon(icon)
-            .with_app_id("eve-means-of-profit")
-            .with_min_inner_size([1024.0, 640.0])
-            .with_inner_size([1280.0, 800.0]),
-        ..Default::default()
-    };
+    let options = window_options()?;
     logfile::write("step", "starting the window and graphics");
     eframe::run_native(
         "EVE Means of Profit",
@@ -190,9 +362,10 @@ fn run(
             logfile::write("step", "creating the app");
             panic_on_purpose();
             watch_first_frame(&cc.egui_ctx);
-            let mut app = match App::new(&cc.egui_ctx, config) {
+            let mut app = match open_app(&cc.egui_ctx, config, &opened_config) {
                 Ok(app) => app,
                 Err(error) => {
+                    *open_failure = Some(error.to_string());
                     drop(update_lock);
                     return Err(error);
                 }
@@ -232,6 +405,110 @@ fn run(
         end.run()?;
     }
     Ok(())
+}
+
+/// The main window: its title, icon and sizes.
+fn window_options() -> Result<eframe::NativeOptions, image::ImageError> {
+    Ok(eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("EVE Means of Profit")
+            .with_icon(window_icon()?)
+            .with_app_id("eve-means-of-profit")
+            .with_min_inner_size([1024.0, 640.0])
+            .with_inner_size([1280.0, 800.0]),
+        ..Default::default()
+    })
+}
+
+/// The small start-up window shown while the chosen data folder cannot be opened.
+struct FolderGateApp {
+    gate: Gate,
+    style: Style,
+    outcome: Arc<Mutex<Option<PathBuf>>>,
+    done: bool,
+}
+
+impl FolderGateApp {
+    fn finish(&mut self, ui: &egui::Ui, folder: Option<PathBuf>) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        if let Some(folder) = folder {
+            *self.outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(folder);
+        }
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn apply(&mut self, ui: &egui::Ui, action: GateAction) {
+        match action {
+            GateAction::None => {}
+            GateAction::Open(folder) => self.finish(ui, Some(folder)),
+            GateAction::Quit => self.finish(ui, None),
+        }
+    }
+}
+
+impl eframe::App for FolderGateApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.done {
+            return;
+        }
+        match data_folder::gate_view(ui, &self.style, &self.gate) {
+            GateRequest::None => {}
+            GateRequest::TryAgain => {
+                let action = self.gate.try_again();
+                self.apply(ui, action);
+            }
+            GateRequest::ChooseFolder => {
+                let mut pick = || rfd::FileDialog::new().pick_folder();
+                let action = self.gate.choose_folder(&mut pick);
+                self.apply(ui, action);
+            }
+            GateRequest::Quit => {
+                let action = Gate::quit();
+                self.apply(ui, action);
+            }
+        }
+    }
+}
+
+/// Runs the gate window and returns the folder to open, or `None` when the player quit.
+fn show_folder_gate(gate: Gate) -> Option<PathBuf> {
+    let outcome: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let outcome_in_app = Arc::clone(&outcome);
+    let style = Style::eve_dense();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("EVE Means of Profit")
+        .with_app_id("eve-means-of-profit")
+        .with_inner_size([620.0, 260.0])
+        .with_resizable(false);
+    if let Ok(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "EVE Means of Profit",
+        options,
+        Box::new(move |cc| {
+            style.apply(&cc.egui_ctx);
+            Ok(Box::new(FolderGateApp {
+                gate,
+                style,
+                outcome: outcome_in_app,
+                done: false,
+            }))
+        }),
+    );
+    if let Err(error) = result {
+        show_failure(&format!("The app could not start: {error}"));
+        return None;
+    }
+    let held = outcome.lock().unwrap_or_else(PoisonError::into_inner);
+    held.clone()
 }
 
 /// Writes into the log which graphics card and system draw the window.
@@ -439,26 +716,337 @@ mod tests {
     use std::ffi::OsString;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
     use std::time::Duration;
 
+    use eve_means_of_profit::data_folder::{self, FolderChange};
     use eve_means_of_profit::session::eve::kept_list_text;
+    use eve_means_of_profit::status::logfile;
     use mop_esi::auth::Auth;
     use mop_esi::characters::ListProblem;
     use mop_esi::error::EsiError;
     use mop_esi::http::{Http, HttpRequest, HttpResponse};
     use mop_esi::secrets::{FileStore, Secrets};
+    use mop_update::Version;
+    use mop_update::install::Target;
+    use mop_update::pending::{self, Pending, Stage};
     use tempfile::TempDir;
 
     use super::{
-        LOGIN_CLOSE_WAIT, failure_text, graphics_line, panic_text, start_command, start_line,
-        window_icon,
+        LOGIN_CLOSE_WAIT, failure_text, finish_restart, graphics_line, panic_text,
+        recover_from_open_failure, running_program, start_command, start_line, window_icon,
     };
+
+    static LOG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn restart_note(program: &Path, restart: bool) -> Pending {
+        Pending {
+            from: Version::parse("0.1.0").expect("the version parses"),
+            to: Version::parse("0.2.0").expect("the version parses"),
+            program: program.to_path_buf(),
+            stage: Stage::Installed,
+            restart,
+        }
+    }
+
+    #[test]
+    fn a_pending_folder_change_spawns_the_running_program_and_consumes_an_update_restart() {
+        let _guard = LOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = TempDir::new().expect("temp dir");
+        let data = dir.path().join("data");
+        let config = dir.path().join("config");
+        let update = data.join("update");
+        fs::create_dir_all(&update).expect("update folder");
+        pending::write(&update, &restart_note(Path::new("/opt/old.AppImage"), true))
+            .expect("update note");
+        data_folder::write_change(
+            &config,
+            &FolderChange::Move {
+                from: data.clone(),
+                to: dir.path().join("new-data"),
+            },
+        )
+        .expect("folder change");
+
+        let mut spawned: Vec<PathBuf> = Vec::new();
+        let mut spawn = |program: &Path| -> Result<(), Box<dyn std::error::Error>> {
+            spawned.push(program.to_path_buf());
+            Ok(())
+        };
+        let ran = finish_restart(
+            &data,
+            &config,
+            Ok(Target::AppImage(PathBuf::from("/opt/eve.AppImage"))),
+            None,
+            &mut spawn,
+        )
+        .expect("restarts");
+
+        assert!(ran);
+        assert_eq!(spawned, vec![PathBuf::from("/opt/eve.AppImage")]);
+        let left = pending::read(&update)
+            .expect("read update note")
+            .expect("note left");
+        assert!(!left.restart, "the update restart flag is consumed");
+    }
+
+    #[test]
+    fn an_update_restart_spawns_the_note_program_when_no_folder_change_is_pending() {
+        let _guard = LOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = TempDir::new().expect("temp dir");
+        let data = dir.path().join("data");
+        let config = dir.path().join("config");
+        let update = data.join("update");
+        fs::create_dir_all(&update).expect("update folder");
+        pending::write(&update, &restart_note(Path::new("/opt/old.AppImage"), true))
+            .expect("update note");
+        let mut spawned: Vec<PathBuf> = Vec::new();
+        let mut spawn = |program: &Path| -> Result<(), Box<dyn std::error::Error>> {
+            spawned.push(program.to_path_buf());
+            Ok(())
+        };
+
+        let ran = finish_restart(
+            &data,
+            &config,
+            Ok(Target::AppImage(PathBuf::from("/opt/eve.AppImage"))),
+            None,
+            &mut spawn,
+        )
+        .expect("restarts");
+
+        assert!(ran);
+        assert_eq!(spawned, vec![PathBuf::from("/opt/old.AppImage")]);
+    }
+
+    #[test]
+    fn no_restart_flag_spawns_nothing_and_a_missing_target_restarts_the_running_program() {
+        let _guard = LOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = TempDir::new().expect("temp dir");
+        let data = dir.path().join("data");
+        let config = dir.path().join("config");
+        let mut spawned: Vec<PathBuf> = Vec::new();
+        let mut spawn = |program: &Path| -> Result<(), Box<dyn std::error::Error>> {
+            spawned.push(program.to_path_buf());
+            Ok(())
+        };
+        let ran = finish_restart(
+            &data,
+            &config,
+            Ok(Target::Windows(PathBuf::from("C:/EVE/eve.exe"))),
+            None,
+            &mut spawn,
+        )
+        .expect("nothing to do");
+        assert!(!ran);
+
+        data_folder::write_change(
+            &config,
+            &FolderChange::Move {
+                from: data.clone(),
+                to: dir.path().join("new-data"),
+            },
+        )
+        .expect("folder change");
+        for running in [None, Some(PathBuf::from("/tmp/translocated/eve"))] {
+            let restarts = running.is_some();
+            let ran = finish_restart(
+                &data,
+                &config,
+                Err(mop_update::UpdateError::MoveToApplications),
+                running,
+                &mut spawn,
+            )
+            .expect("closing never ends in an error");
+            assert_eq!(ran, restarts);
+        }
+        assert_eq!(spawned, vec![PathBuf::from("/tmp/translocated/eve")]);
+        assert!(data_folder::has_pending(&config));
+    }
+
+    #[test]
+    fn the_running_program_is_the_appimage_when_there_is_one() {
+        let exe = || Ok(PathBuf::from("/opt/eve"));
+        assert_eq!(
+            running_program(Some(OsString::from("/home/pilot/eve.AppImage")), exe()),
+            Some(PathBuf::from("/home/pilot/eve.AppImage"))
+        );
+        assert_eq!(
+            running_program(Some(OsString::new()), exe()),
+            Some(PathBuf::from("/opt/eve"))
+        );
+        assert_eq!(
+            running_program(None, exe()),
+            Some(PathBuf::from("/opt/eve"))
+        );
+        assert_eq!(
+            running_program(None, Err(std::io::Error::other("unknown"))),
+            None
+        );
+    }
 
     #[test]
     fn panic_text_gives_reason_and_log_file() {
         assert_eq!(
             panic_text(Some("bad file"), Some(Path::new("/tmp/start.log"))),
             "The app could not start: bad file\n\nLog file: /tmp/start.log"
+        );
+    }
+
+    #[test]
+    fn a_chosen_folder_that_cannot_be_opened_shows_the_start_box_and_restarts() {
+        let _guard = LOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = TempDir::new().expect("temp dir");
+        let config = dir.path().join("config");
+        let default = dir.path().join("default");
+        let chosen = dir.path().join("stick");
+        data_folder::write_pointer(&config, &chosen).expect("pointer");
+        let program = PathBuf::from("/opt/eve.AppImage");
+
+        for quit in [false, true] {
+            let mut spawned: Vec<PathBuf> = Vec::new();
+            let mut boxes = Vec::new();
+            let recovered = recover_from_open_failure(
+                &config,
+                &default,
+                &chosen,
+                "Made by a newer version. Update the app.",
+                Some(program.clone()),
+                &mut |gate| {
+                    boxes.push((gate.state(), gate.message()));
+                    (!quit).then(|| gate.folder().to_path_buf())
+                },
+                &mut |program| {
+                    spawned.push(program.to_path_buf());
+                    Ok(())
+                },
+            );
+
+            assert!(matches!(recovered, Some(Ok(()))), "quit {quit}");
+            assert_eq!(
+                boxes,
+                vec![(
+                    data_folder::FolderState::OpenFailed,
+                    data_folder::open_failed_message(
+                        &chosen,
+                        "Made by a newer version. Update the app."
+                    )
+                )]
+            );
+            let expected = if quit { vec![] } else { vec![program.clone()] };
+            assert_eq!(spawned, expected, "quit {quit}");
+        }
+
+        // The default folder, or one the pointer does not name, fails as before.
+        for folder in [&default, &dir.path().join("elsewhere")] {
+            let recovered = recover_from_open_failure(
+                &config,
+                &default,
+                folder,
+                "damaged",
+                Some(program.clone()),
+                &mut |_| panic!("no start box"),
+                &mut |_| panic!("no restart"),
+            );
+            assert!(recovered.is_none());
+        }
+    }
+
+    #[test]
+    fn a_missing_folder_target_still_runs_the_update_restart() {
+        let _guard = LOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = TempDir::new().expect("temp dir");
+        let data = dir.path().join("data");
+        let config = dir.path().join("config");
+        let update = data.join("update");
+        fs::create_dir_all(&update).expect("update folder");
+        pending::write(&update, &restart_note(Path::new("/opt/old.AppImage"), true))
+            .expect("update note");
+        data_folder::write_change(
+            &config,
+            &FolderChange::Move {
+                from: data.clone(),
+                to: dir.path().join("new-data"),
+            },
+        )
+        .expect("folder change");
+        let mut spawned: Vec<PathBuf> = Vec::new();
+        let mut spawn = |program: &Path| -> Result<(), Box<dyn std::error::Error>> {
+            spawned.push(program.to_path_buf());
+            Ok(())
+        };
+
+        let ran = finish_restart(
+            &data,
+            &config,
+            Err(mop_update::UpdateError::NotARelease),
+            None,
+            &mut spawn,
+        )
+        .expect("the update restart still happens");
+
+        assert!(ran);
+        assert_eq!(spawned, vec![PathBuf::from("/opt/old.AppImage")]);
+        let left = pending::read(&update)
+            .expect("read update note")
+            .expect("note left");
+        assert!(!left.restart, "the update restart flag is consumed");
+        assert!(
+            data_folder::has_pending(&config),
+            "the folder change waits for the next start"
+        );
+    }
+
+    #[test]
+    fn a_failed_spawn_reopens_the_log_for_the_start_error() {
+        let _guard = LOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = TempDir::new().expect("temp dir");
+        let data = dir.path().join("data");
+        let config = dir.path().join("config");
+        fs::create_dir_all(&data).expect("data folder");
+        data_folder::write_change(
+            &config,
+            &FolderChange::Move {
+                from: data.clone(),
+                to: dir.path().join("new-data"),
+            },
+        )
+        .expect("folder change");
+        let (log, _path) = logfile::Log::open(&data, 1_765_450_923).expect("open log");
+        logfile::install(log);
+        let mut spawn = |_program: &Path| -> Result<(), Box<dyn std::error::Error>> {
+            Err(Box::new(std::io::Error::other("spawn failed")))
+        };
+
+        let result = finish_restart(
+            &data,
+            &config,
+            Ok(Target::Windows(PathBuf::from("C:/EVE/eve.exe"))),
+            None,
+            &mut spawn,
+        );
+
+        let Err(error) = result else {
+            panic!("the spawn should fail");
+        };
+        logfile::write("error", &format!("Could not restart: {error}"));
+        logfile::close();
+        let text = logfile::kept_text(&data).expect("kept log");
+        assert!(
+            text.contains("Could not restart: spawn failed"),
+            "log text: {text}"
         );
     }
 
@@ -586,9 +1174,12 @@ mod tests {
     fn each_step_line_is_written_before_the_call_it_names() {
         let source = include_str!("main.rs");
         let code = source.split("#[cfg(test)]").next().expect("the program");
+        // The start box opens a window of its own, so the order is read in `run` alone.
+        let (_, from_run) = code.split_once("\nfn run(").expect("run");
+        let (run, _) = from_run.split_once("\n}\n").expect("the end of run");
         let at = |part: &str| {
-            assert_eq!(code.matches(part).count(), 1, "{part}");
-            code.find(part).expect("found once")
+            assert_eq!(run.matches(part).count(), 1, "{part}");
+            run.find(part).expect("found once")
         };
         let order = [
             at(r#""step", "checking the data folder for an update""#),
@@ -603,7 +1194,11 @@ mod tests {
             at("Ok(Box::new(app))"),
         ];
         assert!(order.is_sorted(), "{order:?}");
-        assert!(at("WINDOW_OPEN.swap(true") < at(r#""step", "first frame drawn""#));
+        let anywhere = |part: &str| {
+            assert_eq!(code.matches(part).count(), 1, "{part}");
+            code.find(part).expect("found once")
+        };
+        assert!(anywhere("WINDOW_OPEN.swap(true") < anywhere(r#""step", "first frame drawn""#));
     }
 
     #[test]
