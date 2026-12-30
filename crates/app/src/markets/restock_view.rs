@@ -12,12 +12,13 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use egui::{Align, Id, Label, Layout, RichText, Ui, UiBuilder, vec2};
+use egui::{Align, Id, Label, Layout, Rect, RichText, Ui, UiBuilder, vec2};
+use mop_core::decimal::div_round;
 use mop_core::fees::BrokerFee;
 use mop_core::freight::unit_charge;
 use mop_core::industry::TypeId;
 use mop_core::market_flags::{self, Limits, Quote};
-use mop_core::money::Money;
+use mop_core::money::{Money, Rate};
 use mop_core::restock::{
     CapReason, DaysLeft, RestockItem, RestockRow, RestockSettings, SalesRate, Sold, chosen_sold,
     restock,
@@ -36,13 +37,14 @@ use super::hover::{
     self, BrokerLine, FreightPart, HoverData, ProfitInput, ProfitReceipt, Restock as HoverRestock,
 };
 use super::inputs::StockValue;
-use super::sell_ways::{self, Comparison, RowWays, WayMap, Ways};
+use super::sell_ways::{self, Comparison, RowWays, Side, WayMap, Ways};
 use crate::Shared;
 use crate::kit::cards::table_card;
 use crate::kit::controls::{self, ChipState};
 use crate::kit::fmt::{self, Separators};
 use crate::kit::marks::{self, State};
 use crate::kit::numbers;
+use crate::kit::one_of::one_of;
 use crate::orders::rows::grouped;
 use crate::status::Notice;
 use crate::table::Table;
@@ -56,6 +58,44 @@ pub const MIN_ORDER_DAYS: u64 = 3;
 
 /// The position of the Days left column.
 const DAYS_COLUMN: usize = 4;
+
+/// The Margin chip's choices.
+const MARGINS: [(Option<Rate>, &str); 7] = [
+    (None, "None"),
+    (Some(Rate::from_ppm(0)), "0%"),
+    (Some(Rate::from_ppm(50_000)), "5%"),
+    (Some(Rate::from_ppm(100_000)), "10%"),
+    (Some(Rate::from_ppm(150_000)), "15%"),
+    (Some(Rate::from_ppm(200_000)), "20%"),
+    (Some(Rate::from_ppm(300_000)), "30%"),
+];
+/// The word a quantity the margin refused is led by.
+const MARGIN_WORD: &str = "Margin";
+const MARGIN_HOVER: &str =
+    "Items earning less than this share of the sell price, after fees and freight, get no To buy.";
+
+/// The Margin chip's list, kept between frames.
+#[derive(Debug, Clone, Copy, Default)]
+struct MarginMenu {
+    open: bool,
+    rect: Option<Rect>,
+}
+
+fn margin_menu_id() -> Id {
+    Id::new("markets restock margin")
+}
+
+/// The word of one of the chip's choices, or the percentage of a margin that is not one of them.
+fn margin_text(margin: Option<Rate>) -> String {
+    if let Some((_, word)) = MARGINS.iter().find(|(choice, _)| *choice == margin) {
+        return (*word).to_owned();
+    }
+    let ppm = margin.map_or(0, Rate::ppm);
+    let fraction = format!("{:04}", ppm.rem_euclid(10_000));
+    let fraction = fraction.trim_end_matches('0');
+    let point = if fraction.is_empty() { "" } else { "." };
+    format!("{}{point}{fraction}%", ppm.div_euclid(10_000))
+}
 
 /// What the caller passes in: worked out once when the page data loads, never per frame.
 #[derive(Debug, Clone, Copy)]
@@ -757,6 +797,11 @@ fn status_cell(data: &PageData, type_id: TypeId) -> Cell {
     }
 }
 
+/// Whether the margin left the row with nothing to buy.
+fn refused_by_margin(row: &RestockRow) -> bool {
+    row.to_buy == 0 && row.cap == Some(CapReason::Margin)
+}
+
 fn restock_cells(
     line: &Line,
     data: &PageData,
@@ -770,9 +815,18 @@ fn restock_cells(
     let mut buy = quantity_cell(row.to_buy);
     if matches!(
         row.cap,
-        Some(CapReason::Listed | CapReason::PerItem | CapReason::Budget | CapReason::Cargo)
+        Some(
+            CapReason::Listed
+                | CapReason::Margin
+                | CapReason::PerItem
+                | CapReason::Budget
+                | CapReason::Cargo
+        )
     ) {
         buy.lead = Some("Capped".to_owned());
+    }
+    if refused_by_margin(row) {
+        buy.lead = Some(MARGIN_WORD.to_owned());
     }
     if filter == Filter::All {
         buy.note = row_order_hint(data, hub, inputs.fees, row);
@@ -861,9 +915,17 @@ fn buy_order_cells(line: &Line, data: &PageData) -> Vec<Cell> {
     let total = order
         .and_then(|order| order.checked_mul_qty(row.to_buy))
         .map_or_else(missing_cell, Cell::money);
+    let quantity = if refused_by_margin(row) {
+        Cell {
+            lead: Some(MARGIN_WORD.to_owned()),
+            ..quantity_cell(row.to_buy)
+        }
+    } else {
+        Cell::int(i128::from(row.to_buy), grouped(row.to_buy))
+    };
     vec![
         Cell::text(line.name.clone()),
-        Cell::int(i128::from(row.to_buy), grouped(row.to_buy)),
+        quantity,
         order.map_or_else(missing_cell, Cell::money),
         ask.map_or_else(missing_cell, Cell::money),
         saves,
@@ -895,6 +957,30 @@ fn table_rows(
         .collect()
 }
 
+/// What `to_buy` units would earn before shared freight, from the way the row is marked: nothing
+/// for no units, and `None` when the way has no price. Buy orders that take fewer units than are
+/// bought give the rest the same profit a unit; when they take none, the best one's profit counts.
+fn before_freight(to_buy: u64, side: Option<&Side>) -> Option<Money> {
+    if to_buy == 0 {
+        return Some(Money::ZERO);
+    }
+    let side = side?;
+    let units = side.units?;
+    if units == to_buy {
+        return side.before_freight;
+    }
+    if units == 0 {
+        let freight = side.freight.unwrap_or(Money::ZERO);
+        return side
+            .profit_unit?
+            .checked_add(freight)?
+            .checked_mul_qty(to_buy);
+    }
+    let all = i128::from(side.before_freight?.ten_thousandths()).checked_mul(i128::from(to_buy))?;
+    let share = div_round(all, i128::from(units))?;
+    i64::try_from(share).ok().map(Money::from_ten_thousandths)
+}
+
 fn shown_row(line: &Line, data: &PageData, inputs: &Inputs<'_>, buy_orders: bool) -> footer::Shown {
     let order_price = order_price(data, line.row.type_id);
     let total = order_price.and_then(|order| order.checked_mul_qty(line.row.to_buy));
@@ -913,7 +999,7 @@ fn shown_row(line: &Line, data: &PageData, inputs: &Inputs<'_>, buy_orders: bool
         .as_ref()
         .map(|comparison| comparison.side(line.row_ways.chosen));
     let profit = chosen.and_then(|side| side.profit).unwrap_or(Money::ZERO);
-    let profit_before_freight = chosen.and_then(|side| side.before_freight);
+    let profit_before_freight = before_freight(line.row.to_buy, chosen);
     let unit_value = if line.style == BuyStyle::SellOrders && line.row.to_buy > 0 {
         line.row
             .cost
@@ -932,6 +1018,7 @@ fn shown_row(line: &Line, data: &PageData, inputs: &Inputs<'_>, buy_orders: bool
         cost,
         profit,
         profit_before_freight,
+        no_sale_price: line.row.to_buy > 0 && profit_before_freight.is_none(),
         order_price,
         placed: placed(data, line.row.type_id),
     }
@@ -1185,6 +1272,11 @@ pub fn show(
     };
     let stock = format!("{} days", hub.stock_days);
     let max = format!("{}/item", fmt::short(hub.max_per_item, sep));
+    let margin = data.margin;
+    let mut menu = ui
+        .data(|data| data.get_temp::<MarginMenu>(margin_menu_id()))
+        .unwrap_or_default();
+    let mut pending_margin = None;
     table_card(
         ui,
         &style,
@@ -1195,6 +1287,18 @@ pub fn show(
             }
             controls::compact_chip(ui, &style, "Stock", &stock, ChipState::Plain);
             controls::compact_chip(ui, &style, "Max", &max, ChipState::Plain);
+            pending_margin = one_of(
+                ui,
+                &style,
+                margin_menu_id(),
+                "Margin",
+                &margin_text(margin),
+                &MARGINS,
+                &mut menu.open,
+                &mut menu.rect,
+                true,
+                Some(MARGIN_HOVER),
+            );
             if inputs.left_out > 0 {
                 ui.add(Label::new(
                     RichText::new(format!("{} items have no price yet", inputs.left_out))
@@ -1317,16 +1421,27 @@ pub fn show(
                     cx,
                     &shown,
                     inputs.character_id,
-                    false,
+                    true,
                     inputs.freight,
                 );
             } else {
-                footer::multibuy_footer(ui, cx, &shown, false, inputs.freight);
+                footer::multibuy_footer(ui, cx, &shown, true, inputs.freight);
             }
             drawn_shown = shown;
             drawn_buy_orders = buy_orders;
         },
     );
+    ui.data_mut(|data| data.insert_temp(margin_menu_id(), menu));
+    if let Some(next) = pending_margin
+        && next != margin
+    {
+        match cx.store.set_hub_margin(hub.id, next) {
+            Ok(()) => data.invalidate(),
+            Err(error) => cx
+                .notices
+                .push(Notice::error(format!("Could not save the margin: {error}"))),
+        }
+    }
     if rate_clicked {
         let next = match hub.rate_mode {
             RateMode::Region => RateMode::Yours,
@@ -1844,6 +1959,168 @@ mod tests {
     }
 
     #[test]
+    fn the_margin_chip_saves_the_hubs_margin_and_says_when_it_cannot() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let bench = saved_bench(
+            &dir,
+            vec![an_item(34, 20)],
+            BTreeMap::from([(34, "Tritanium".to_owned())]),
+        );
+        let hub = bench.data.hub.as_ref().expect("a hub").id;
+        let mut harness = restock_harness(vec2(1092.0, 500.0), bench);
+        let pick = |harness: &mut Harness<'_, Bench>, chip: &str, option: &str| {
+            harness.get_by_label(chip).click();
+            harness.run_steps(2);
+            harness.get_by_label(option).click();
+            harness.run_steps(2);
+            let state = harness.state_mut();
+            let mut notices = Vec::new();
+            state
+                .data
+                .ensure(&mut state.cx.store, &[], 10_000_043, NOW, &mut notices);
+            harness.run_steps(2);
+        };
+        pick(&mut harness, "Margin 0%", "5%");
+        assert_eq!(
+            harness.state_mut().cx.store.hub_margin(hub).expect("saved"),
+            Some(Rate::from_ppm(50_000))
+        );
+        pick(&mut harness, "Margin 5%", "None");
+        assert_eq!(
+            harness.state_mut().cx.store.hub_margin(hub).expect("saved"),
+            None
+        );
+        assert!(harness.query_by_label("Margin None").is_some());
+
+        harness
+            .state_mut()
+            .cx
+            .store
+            .delete_hub(hub)
+            .expect("delete");
+        harness.get_by_label("Margin None").click();
+        harness.run_steps(2);
+        harness.get_by_label("10%").click();
+        harness.run_steps(2);
+        let said: Vec<&str> = harness
+            .state()
+            .cx
+            .notices
+            .iter()
+            .map(|notice| notice.text.as_str())
+            .collect();
+        assert_eq!(said, ["Could not save the margin: not found"]);
+    }
+
+    #[test]
+    fn a_margin_that_is_not_a_choice_is_written_as_its_percentage() {
+        assert_eq!(margin_text(None), "None");
+        assert_eq!(margin_text(Some(Rate::from_ppm(0))), "0%");
+        assert_eq!(margin_text(Some(Rate::from_ppm(300_000))), "30%");
+        assert_eq!(margin_text(Some(Rate::from_ppm(25_000))), "2.5%");
+        assert_eq!(margin_text(Some(Rate::from_ppm(70_000))), "7%");
+    }
+
+    #[test]
+    fn a_refused_row_says_margin_and_a_partly_refused_one_says_capped() {
+        let data = PageData::default();
+        let hub = Hub::default();
+        let inputs = Inputs {
+            items: &[],
+            names: &BTreeMap::new(),
+            region_name: "",
+            fees: &FeeSettings::default(),
+            character_id: None,
+            unknown_profit: &BTreeSet::new(),
+            left_out: 0,
+            freight: &Freight::NotCounted,
+            values: &BTreeMap::new(),
+            ways: &WayMap::new(),
+        };
+        let mut line = a_line(34, BuyStyle::SellOrders, false);
+        line.row.cap = Some(CapReason::Margin);
+        for (to_buy, lead, text) in [(0, "Margin", fmt::MISSING), (5, "Capped", "5")] {
+            line.row.to_buy = to_buy;
+            let cells = restock_cells(
+                &line,
+                &data,
+                &hub,
+                &inputs,
+                Filter::All,
+                Separators::CommaDot,
+            );
+            assert_eq!(cells[5].lead.as_deref(), Some(lead));
+            assert_eq!(cells[5].text, text);
+        }
+        line.row.to_buy = 0;
+        let cells = buy_order_cells(&line, &data);
+        assert_eq!(cells[1].lead.as_deref(), Some("Margin"));
+        assert_eq!(cells[1].text, fmt::MISSING);
+        line.row.cap = None;
+        let cells = buy_order_cells(&line, &data);
+        assert_eq!(
+            (cells[1].lead.as_deref(), cells[1].text.as_str()),
+            (None, "0")
+        );
+        assert_eq!(cap_label(Some(CapReason::Margin), "Jita"), "Margin");
+
+        // Units to buy with no card have no profit to count; no units add nothing.
+        line.row.to_buy = 4;
+        let shown = shown_row(&line, &data, &inputs, false);
+        assert_eq!(
+            (shown.profit_before_freight, shown.no_sale_price),
+            (None, true)
+        );
+        line.row.to_buy = 0;
+        let shown = shown_row(&line, &data, &inputs, false);
+        assert_eq!(
+            (shown.profit_before_freight, shown.no_sale_price),
+            (Some(Money::ZERO), false)
+        );
+    }
+
+    #[test]
+    fn the_footer_counts_every_unit_to_buy_at_the_rows_profit() {
+        let side = |units: u64, before: &str| Side {
+            units: Some(units),
+            before_freight: Some(isk(before)),
+            ..Side::default()
+        };
+        assert_eq!(before_freight(0, None), Some(Money::ZERO));
+        assert_eq!(before_freight(5, None), None);
+        assert_eq!(before_freight(5, Some(&Side::default())), None);
+        assert_eq!(
+            before_freight(10, Some(&side(10, "1,000.00"))),
+            Some(isk("1,000.00"))
+        );
+        // Buy orders take 3 of 10 units for 100.00: 100 * 10 / 3 = 333.3333...
+        assert_eq!(
+            before_freight(10, Some(&side(3, "100.00"))),
+            Some(tt_money(3_333_333))
+        );
+        // -100 * 2 / 3 = -66.6666..., rounded away from zero.
+        assert_eq!(
+            before_freight(2, Some(&side(3, "-100.00"))),
+            Some(tt_money(-666_667))
+        );
+        // No buy order earns: the best one's -5.00 a unit after 2.00 freight is -3.00 before.
+        let losing = Side {
+            units: Some(0),
+            profit_unit: Some(isk("-5.00")),
+            freight: Some(isk("2.00")),
+            before_freight: Some(Money::ZERO),
+            ..Side::default()
+        };
+        assert_eq!(before_freight(4, Some(&losing)), Some(isk("-12.00")));
+        let uncounted = Side {
+            freight: None,
+            ..losing
+        };
+        assert_eq!(before_freight(4, Some(&uncounted)), Some(isk("-20.00")));
+        assert_eq!(before_freight(u64::MAX, Some(&side(3, "100.00"))), None);
+    }
+
+    #[test]
     fn rate_chip_saves_yours_and_show_draws_item_and_capped() {
         let dir = TempDir::new().expect("a temporary directory");
         let mut cx = shared(&dir);
@@ -1952,6 +2229,7 @@ mod tests {
             "Rate Region",
             "Stock 7 days",
             "Max 200M/item",
+            "Margin 0%",
             "All 1",
             "Buy now 1",
             "Buy orders 0",
@@ -2024,12 +2302,12 @@ mod tests {
     }
 
     #[test]
-    fn restock_footer_has_no_profit_and_left_out_text_shows_only_when_positive() {
+    fn restock_footer_shows_profit_and_left_out_text_shows_only_when_positive() {
         let dir = TempDir::new().expect("a temporary directory");
         let items = vec![an_item(34, 20)];
         let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
         let harness = restock_harness(vec2(1092.0, 400.0), saved_bench(&dir, items, names));
-        assert!(harness.query_by_label("Profit").is_none());
+        assert!(harness.query_by_label("Profit").is_some());
         assert!(harness.query_by_label("Items").is_some());
         assert!(harness.query_by_label("Volume").is_some());
         assert!(harness.query_by_label("Freight").is_some());
@@ -2083,7 +2361,7 @@ mod tests {
         let harness = restock_harness(vec2(1092.0, 400.0), bench);
         assert!(harness.query_by_label("Freight").is_some());
         assert!(harness.query_by_label("5,000").is_some());
-        assert!(harness.query_by_label("Profit").is_none());
+        assert!(harness.query_by_label("Profit").is_some());
     }
 
     #[test]
@@ -2545,6 +2823,9 @@ mod tests {
                 shown.profit_before_freight,
                 comparison.side(line.row_ways.chosen).before_freight
             );
+            // The footer takes the shared freight, 1,482,300, off the profit before freight.
+            let footer = footer::totals(&[shown], Separators::CommaDot, &built.freight);
+            assert_eq!(footer.profit, if list { "40.9M" } else { "28.9M" });
         }
     }
 

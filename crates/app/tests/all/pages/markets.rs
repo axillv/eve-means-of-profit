@@ -423,6 +423,25 @@ impl EsiFake {
             histories: Arc::new(histories),
         }
     }
+
+    /// Replaces one item's buy and sell order at Amarr.
+    fn set_hub_prices(&mut self, type_id: u32, bid: &str, ask: &str) {
+        let base = u64::from(JITA_SYSTEM) + u64::from(type_id) * 10;
+        let orders = [(3, true, bid, 10_000_000), (4, false, ask, 500_000)].map(
+            |(offset, is_buy, price, units)| {
+                esi_order(
+                    base + offset,
+                    type_id,
+                    AMARR,
+                    AMARR_SYSTEM,
+                    is_buy,
+                    price,
+                    units,
+                )
+            },
+        );
+        Arc::make_mut(&mut self.orders).insert((DOMAIN, type_id), json_list(&orders));
+    }
 }
 
 fn market_key(url: &str) -> (u32, u32) {
@@ -617,10 +636,13 @@ fn market_harness() -> (Env, Harness<'static, App>) {
 }
 
 fn market_harness_on(env: &Env) -> Harness<'static, App> {
+    market_harness_with(env, EsiFake::new())
+}
+
+fn market_harness_with(env: &Env, esi: EsiFake) -> Harness<'static, App> {
     let mut harness = markets_harness(env);
     loaded(&mut harness);
     rail(&mut harness, "Markets");
-    let esi = EsiFake::new();
     hub_update::set_clients(
         &harness.ctx,
         Arc::new(Feed::new(&summary_text())),
@@ -652,6 +674,45 @@ fn restock_picture_shows_sold_out_and_capped_rows() {
     assert!(shown(&harness, ITEMS[0].name));
     assert!(shown(&harness, ITEMS[6].name));
     crate::ui::snapshot(&mut harness, "markets-restock");
+}
+
+/// Isogen and Zydrine sell at Amarr for less than they cost at Jita, so the hub's 0% margin buys
+/// neither. Isogen is near the top of the table and Zydrine at its foot.
+#[test]
+fn margin_pictures_show_refused_items_and_the_choices() {
+    let env = seeded_env();
+    let mut esi = EsiFake::new();
+    esi.set_hub_prices(37, "130.00", "141.00");
+    esi.set_hub_prices(39, "2000.00", "2100.00");
+    let mut harness = market_harness_with(&env, esi);
+    crate::ui::click(&mut harness, "Margin 0%");
+    harness.run_steps(3);
+    for choice in ["None", "0%", "5%", "10%", "15%", "20%", "30%"] {
+        assert!(shown(&harness, choice), "the list offers {choice}");
+    }
+    harness.remove_cursor();
+    harness.run_steps(2);
+    crate::ui::snapshot(&mut harness, "markets-restock-margin");
+
+    harness.set_size(vec2(840.0, 509.0));
+    harness.run_steps(4);
+    for label in ["Margin 0%", "30%", "Copy multibuy"] {
+        let rect = harness.get_by_label(label).rect();
+        assert!(
+            rect.right() <= 840.0 && rect.bottom() <= 509.0,
+            "{label} {rect:?}"
+        );
+    }
+    crate::ui::hide_database_size(&harness);
+    harness.run_steps(1);
+    let zoomed = egui_kittest::SnapshotOptions::default().threshold(3.0);
+    harness.snapshot_options("markets-restock-margin-zoomed", &zoomed);
+
+    // The open list covers the quantities at this size, so the refused one is seen with it shut.
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    assert!(!shown(&harness, "30%"), "the list is shut");
+    harness.snapshot_options("markets-restock-margin-zoomed-shut", &zoomed);
 }
 
 /// Hovers the first label on screen that reads `text` and returns every tip line shown.

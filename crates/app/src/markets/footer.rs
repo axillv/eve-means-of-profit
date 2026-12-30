@@ -37,8 +37,11 @@ pub struct Shown {
     pub unit_value: Money,
     pub cost: Money,
     pub profit: Money,
-    /// The row's profit before any freight is charged, or `None` when it overflows.
+    /// The row's profit before any freight is charged, or `None` when it is not known.
     pub profit_before_freight: Option<Money>,
+    /// Whether the row has units to buy and no sell price to work their profit out from, said
+    /// on hovering the footer's Profit.
+    pub no_sale_price: bool,
     pub order_price: Option<Money>,
     pub placed: bool,
 }
@@ -55,6 +58,8 @@ pub struct Totals {
     pub freight_hover: Option<String>,
     pub profit: String,
     pub profit_tone: ValueTone,
+    /// How many rows to buy have no sell price, shown on hover over Profit.
+    pub profit_hover: Option<String>,
 }
 
 /// The footer's Freight pair: the value, its tone and what it takes from the rows' profit.
@@ -88,6 +93,8 @@ struct Quoted {
 
 /// The index of the Freight pair in the footer: Items, Volume, Cost, Freight.
 const FREIGHT_PAIR: usize = 3;
+/// The index of the Profit pair, after Freight.
+const PROFIT_PAIR: usize = 4;
 
 /// The cargo lines of the shown rows that have units, for a shared freight quote.
 fn cargo_lines(shown: &[Shown]) -> Vec<CargoLine> {
@@ -250,7 +257,31 @@ fn totals_of(
         freight_hover: line.hover,
         profit,
         profit_tone,
+        profit_hover: unpriced_text(shown),
     }
+}
+
+/// How many rows to buy have no sell price, or `None` when every one has.
+fn unpriced_text(shown: &[Shown]) -> Option<String> {
+    match shown.iter().filter(|row| row.no_sale_price).count() {
+        0 => None,
+        1 => Some("1 item to buy has no sell price".to_owned()),
+        count => Some(format!("{count} items to buy have no sell price")),
+    }
+}
+
+/// The footer's one hover: why Freight is a dash, else why Profit is, when Profit is shown.
+fn footer_hover(totals: &Totals, show_profit: bool) -> Option<(usize, &str)> {
+    let freight = totals
+        .freight_hover
+        .as_deref()
+        .map(|reason| (FREIGHT_PAIR, reason));
+    let profit = totals
+        .profit_hover
+        .as_deref()
+        .filter(|_| show_profit)
+        .map(|reason| (PROFIT_PAIR, reason));
+    freight.or(profit)
 }
 
 /// The multibuy text: one line per row with units to move, `name<TAB>units`, no trailing newline.
@@ -333,10 +364,7 @@ pub fn multibuy_footer(
     let sep = numbers::style(ui.ctx()).separators;
     let totals = totals_cached(ui, shown, sep, freight);
     let pairs = footer_pairs(&totals, show_profit);
-    let hover = totals
-        .freight_hover
-        .as_deref()
-        .map(|reason| (FREIGHT_PAIR, reason));
+    let hover = footer_hover(&totals, show_profit);
     let text = multibuy_text(shown);
     let action = (!text.is_empty()).then_some("Copy multibuy");
     if frame::footer_with_hover(ui, &cx.style, &pairs, action, hover) {
@@ -360,10 +388,7 @@ pub fn buy_orders_footer(
     let sep = numbers::style(ui.ctx()).separators;
     let totals = totals_cached(ui, shown, sep, freight);
     let pairs = footer_pairs(&totals, show_profit);
-    let hover = totals
-        .freight_hover
-        .as_deref()
-        .map(|reason| (FREIGHT_PAIR, reason));
+    let hover = footer_hover(&totals, show_profit);
     let next = character_id.zip(next_not_placed(shown));
     let action = next.map(|_| "Open next in game");
     if frame::footer_with_hover(ui, &cx.style, &pairs, action, hover)
@@ -441,8 +466,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        Freight, Shown, Totals, copy_price_text, multibuy_footer, multibuy_text, next_not_placed,
-        open_next_on_worker, totals,
+        FREIGHT_PAIR, Freight, PROFIT_PAIR, Shown, Totals, copy_price_text, footer_hover,
+        multibuy_footer, multibuy_text, next_not_placed, open_next_on_worker, totals,
     };
     use crate::Shared;
     use crate::build::prices::Prices;
@@ -544,6 +569,7 @@ mod tests {
             cost,
             profit,
             profit_before_freight: Some(profit),
+            no_sale_price: false,
             order_price,
             placed,
         }
@@ -602,8 +628,43 @@ mod tests {
                 freight_hover: None,
                 profit: "12,000".to_owned(),
                 profit_tone: ValueTone::Good,
+                profit_hover: None,
             }
         );
+    }
+
+    #[test]
+    fn a_row_without_a_sell_price_dashes_profit_and_the_hover_says_how_many() {
+        let mut unpriced = a();
+        unpriced.profit_before_freight = None;
+        unpriced.no_sale_price = true;
+        let one = totals(
+            &[unpriced.clone(), b()],
+            Separators::CommaDot,
+            &Freight::NotCounted,
+        );
+        assert_eq!(one.profit, crate::kit::fmt::MISSING);
+        let said = "1 item to buy has no sell price";
+        assert_eq!(footer_hover(&one, true), Some((PROFIT_PAIR, said)));
+        assert_eq!(footer_hover(&one, false), None);
+
+        let two = totals(
+            &[unpriced.clone(), unpriced.clone()],
+            Separators::CommaDot,
+            &Freight::NotCounted,
+        );
+        assert_eq!(
+            two.profit_hover.as_deref(),
+            Some("2 items to buy have no sell price")
+        );
+
+        // Freight's own reason is the one shown when freight is a dash too.
+        let unknown = Freight::Unknown("no route".to_owned());
+        let both = totals(&[unpriced], Separators::CommaDot, &unknown);
+        assert_eq!(footer_hover(&both, true), Some((FREIGHT_PAIR, "no route")));
+
+        let priced = totals(&[a(), b()], Separators::CommaDot, &Freight::NotCounted);
+        assert_eq!(footer_hover(&priced, true), None);
     }
 
     #[test]
@@ -643,6 +704,7 @@ mod tests {
             cost: money("7,623,000.00"),
             profit: money("1,535,770.00"),
             profit_before_freight: Some(money("1,627,000.00")),
+            no_sale_price: false,
             order_price: None,
             placed: false,
         };
