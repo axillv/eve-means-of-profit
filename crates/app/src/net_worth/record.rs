@@ -675,6 +675,7 @@ mod tests {
             density: Density::Normal,
             rail_icons_only: false,
             refresh_while_open: false,
+            config_dir: root.clone(),
             data_dir: root,
             notices: Vec::new(),
             clock,

@@ -9,10 +9,9 @@ const HOBGOBLIN_II: u32 = 2_456;
 const RIFTER: u32 = 587;
 
 const NEED: &str = "How many items the plan takes in total, including any already owned.";
-const MAKE: &str =
-    "Whether to build this part or buy it. Right-click to switch, if it can be built.";
+const MAKE: &str = "Whether to build this part or buy it. Click to switch, if it can be built. Right-click for the menu.";
 const REASON: &str =
-    "Why it says Build or Buy. The cheaper one wins, job fees included, unless it was set by hand.";
+    "The cheaper one wins, job fees and spare units included, unless it was set by hand.";
 const STAGE: &str = "How far along the plan is, from Planned to Sold. Updates by itself and never goes back. Click to set it by hand.";
 
 /// Checks the hover shows each of `wanted` as a line.

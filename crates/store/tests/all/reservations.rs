@@ -135,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_stock_scope_is_set_checked_and_read_back() {
+    fn a_plan_stock_scope_is_set_and_read_back_including_empty_scopes() {
         let (_dir, path, mut store) = store_with_plans();
 
         let wanted = scope(&[MAIN, ALT], only(&[JITA_4_4, STRUCTURE]));
@@ -163,39 +163,48 @@ mod tests {
             0
         );
 
-        let kept = store.plan_stock(1).expect("read");
-        let errors = [
-            (scope(&[], Places::All), "pick at least one character"),
-            (scope(&[], only(&[JITA_4_4])), "pick at least one character"),
-            (
-                scope(&[MAIN], only(&[])),
-                "pick at least one place, or all places",
-            ),
-        ];
-        for (bad, reason) in errors {
-            let Err(StoreError::InvalidPlanStock(message)) =
-                store.set_plan_stock(1, &PlanStock::Characters(bad))
-            else {
-                panic!("expected InvalidPlanStock");
-            };
-            assert_eq!(message, reason);
-        }
-        assert_eq!(store.plan_stock(1).expect("unchanged"), kept);
+        store
+            .set_plan_stock(1, &PlanStock::Characters(scope(&[], Places::All)))
+            .expect("no characters");
+        assert_eq!(
+            store.plan_stock(1).expect("read"),
+            PlanStock::Characters(scope(&[], Places::All))
+        );
         assert_eq!(
             count_of(
                 &path,
                 "SELECT count(*) FROM plan_stock_characters WHERE plan_id = ?1",
                 1
             ),
-            1
+            0
+        );
+
+        store
+            .set_plan_stock(1, &PlanStock::Characters(scope(&[MAIN], only(&[]))))
+            .expect("no places");
+        assert_eq!(
+            store.plan_stock(1).expect("read"),
+            PlanStock::Characters(scope(&[MAIN], only(&[])))
+        );
+
+        store
+            .set_plan_stock(1, &PlanStock::Characters(scope(&[], only(&[]))))
+            .expect("no characters and no places");
+        assert_eq!(
+            store.plan_stock(1).expect("read"),
+            PlanStock::Characters(scope(&[], only(&[])))
+        );
+
+        store
+            .set_plan_stock(3, &PlanStock::Characters(scope(&[ALT], only(&[]))))
+            .expect("no places on another plan");
+        assert_eq!(
+            store.plan_stock(3).expect("read"),
+            PlanStock::Characters(scope(&[ALT], only(&[])))
         );
         assert_eq!(
-            count_of(
-                &path,
-                "SELECT count(*) FROM plan_stock_places WHERE plan_id = ?1",
-                1
-            ),
-            0
+            store.plan_stock(1).expect("unchanged"),
+            PlanStock::Characters(scope(&[], only(&[])))
         );
     }
 

@@ -45,11 +45,15 @@ const TAG_RADIUS: u8 = 9;
 pub(super) const NEED_MEANING: &str =
     "How many items the plan takes in total, including any already owned.";
 /// What the Make column says.
-const MAKE_MEANING: &str =
-    "Whether to build this part or buy it. Right-click to switch, if it can be built.";
+const MAKE_MEANING: &str = "Whether to build this part or buy it. Click to switch, if it can be built. Right-click for the menu.";
 /// What the Reason column says.
 const REASON_MEANING: &str =
-    "Why it says Build or Buy. The cheaper one wins, job fees included, unless it was set by hand.";
+    "The cheaper one wins, job fees and spare units included, unless it was set by hand.";
+/// What the Make and Reason hovers say about the product row.
+const PRODUCT_MEANING: &str =
+    "Build cost against the market price of this plan's product. The product always builds.";
+/// The same, when whole runs leave spare units.
+const PRODUCT_SPARE_MEANING: &str = "Build cost against the market price of this plan's product. Spare units from whole runs are counted.";
 
 /// What the Parts card draws with.
 #[derive(Clone, Copy)]
@@ -385,8 +389,17 @@ fn draw_cell(
             }
             let response = ui.interact(ui.max_rect(), cell_id, Sense::click());
             if response.clicked() {
-                *clicked = Some(row.type_id);
+                if row.can_switch {
+                    asked.push(Action::Plan(Change::Make(row.type_id, !row.built)));
+                } else {
+                    *clicked = Some(row.type_id);
+                }
             }
+            let response = if row.can_switch {
+                response.on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                response
+            };
             let response = response.on_hover_ui(|ui| make_hover(ui, ctx, row, MAKE_MEANING));
             cell_menu(&response, ctx, row, asked);
             true
@@ -457,12 +470,18 @@ fn build_tag(ui: &mut Ui, style: &Style) -> Response {
 
 /// Whether a row has the Make receipt: a part with a recipe and something known about its ways.
 fn has_make_receipt(row: &PartRow) -> bool {
-    !row.product && (row.ways.build.is_some() || row.ways.buy.is_some() || row.ways.note.is_some())
+    row.ways.build.is_some() || row.ways.buy.is_some() || row.ways.note.is_some()
 }
 
 /// The hover of a Make or Reason cell: what the column means, then the two ways when they are known.
+/// The product row says what its build cost is set against instead.
 fn make_hover(ui: &mut Ui, ctx: &Ctx<'_>, row: &PartRow, meaning: &str) {
     let style = ctx.look.style;
+    let meaning = match (row.product, row.ways.spare > 0) {
+        (false, _) => meaning,
+        (true, false) => PRODUCT_MEANING,
+        (true, true) => PRODUCT_SPARE_MEANING,
+    };
     if has_make_receipt(row) {
         make_receipt(row, ctx.shown, ctx.look).show(ui, &style, meaning);
     } else {
@@ -588,8 +607,13 @@ fn make_receipt(row: &PartRow, shown: &Shown, look: Look) -> Receipt {
     if let Some(job) = ways.job {
         push_line(&mut lines, "Job cost/unit", fmt::isk(job, sep));
     }
+    if let Some(invention) = ways.invention {
+        push_line(&mut lines, "Invention/unit", fmt::isk(invention, sep));
+    }
+    append_spare(&mut lines, ways.spare, ways.spare_value, sep);
     if let Some(build) = ways.build {
-        push_line(&mut lines, "Build", fmt::isk(build, sep));
+        let label = if row.product { "Build/unit" } else { "Build" };
+        push_line(&mut lines, label, fmt::isk(build, sep));
     }
     if let Some(buy) = ways.buy {
         push_line(
@@ -597,6 +621,15 @@ fn make_receipt(row: &PartRow, shown: &Shown, look: Look) -> Receipt {
             super::rule_name(shown.price_rule),
             fmt::isk(buy, sep),
         );
+    }
+    if let (Some(build), Some(buy)) = (ways.build, ways.buy) {
+        let (builds, value) = saving(build, buy, sep);
+        let label = if builds {
+            "Build saves/unit"
+        } else {
+            "Buying saves/unit"
+        };
+        push_toned(&mut lines, label, value, NoteTone::Good, false);
     }
     if let Some(note) = &ways.note {
         push_toned(
@@ -621,7 +654,15 @@ fn make_receipt(row: &PartRow, shown: &Shown, look: Look) -> Receipt {
         } else {
             "Build instead"
         };
-        push_toned(&mut lines, "Right-click", switch, NoteTone::Mute, true);
+        push_toned(&mut lines, "Click", switch, NoteTone::Mute, true);
+    } else if row.product {
+        push_toned(
+            &mut lines,
+            "Plan product",
+            "Always Build",
+            NoteTone::Mute,
+            true,
+        );
     }
     append_invention(&mut lines, row, look);
     let (total_label, total_value, total_tone) = make_total(row, sep);
@@ -638,18 +679,24 @@ fn make_receipt(row: &PartRow, shown: &Shown, look: Look) -> Receipt {
 
 /// The Make hover's total: the saving of the cheaper way, or the one known price.
 fn make_total(row: &PartRow, sep: Separators) -> (String, String, NoteTone) {
+    if let (Some(build), Some(buy)) = (row.ways.build_total, row.ways.buy_total) {
+        let (builds, value) = saving(build, buy, sep);
+        let label = if builds {
+            "Build saves"
+        } else {
+            "Buying saves"
+        };
+        return (label.to_owned(), value, NoteTone::Good);
+    }
     match (row.ways.build, row.ways.buy) {
-        (Some(build), Some(buy)) if build <= buy => {
-            let value = buy
-                .checked_sub(build)
-                .map_or_else(|| fmt::MISSING.to_owned(), |diff| fmt::isk(diff, sep));
-            ("Build saves/unit".to_owned(), value, NoteTone::Good)
-        }
         (Some(build), Some(buy)) => {
-            let value = build
-                .checked_sub(buy)
-                .map_or_else(|| fmt::MISSING.to_owned(), |diff| fmt::isk(diff, sep));
-            ("Buying saves/unit".to_owned(), value, NoteTone::Good)
+            let (builds, value) = saving(build, buy, sep);
+            let label = if builds {
+                "Build saves/unit"
+            } else {
+                "Buying saves/unit"
+            };
+            (label.to_owned(), value, NoteTone::Good)
         }
         (Some(build), None) => (
             "Build/unit".to_owned(),
@@ -661,6 +708,35 @@ fn make_total(row: &PartRow, sep: Separators) -> (String, String, NoteTone) {
             format!("{}/unit", make_word(row.built)),
             fmt::MISSING.to_owned(),
             NoteTone::Plain,
+        ),
+    }
+}
+
+/// The cheaper way and its saving: true when building is the cheaper one.
+/// The saving is the gap between the two, or the missing-value text when the gap does not fit.
+fn saving(build: Money, buy: Money, sep: Separators) -> (bool, String) {
+    let builds = build <= buy;
+    let (dearer, cheaper) = if builds { (buy, build) } else { (build, buy) };
+    let value = dearer
+        .checked_sub(cheaper)
+        .map_or_else(|| fmt::MISSING.to_owned(), |diff| fmt::isk(diff, sep));
+    (builds, value)
+}
+
+/// The spare units of a row, with their value, or a stale line when no price is known.
+fn append_spare(lines: &mut Vec<HoverLine>, spare: u64, value: Option<Money>, sep: Separators) {
+    if spare == 0 {
+        return;
+    }
+    push_line(lines, "Spare", count_text(spare));
+    match value {
+        Some(value) => push_line(lines, "Spare value", fmt::isk(value, sep)),
+        None => push_toned(
+            lines,
+            "Spare: no price",
+            String::new(),
+            NoteTone::Stale,
+            false,
         ),
     }
 }
@@ -706,9 +782,7 @@ fn need_receipt(row: &PartRow, look: Look) -> Receipt {
             }
         }
     }
-    if row.spare > 0 {
-        push_line(&mut lines, "Spare", count_text(row.spare));
-    }
+    append_spare(&mut lines, row.spare, row.spare_value, look.sep);
     if let Some(cost) = &row.job_cost {
         append_job_cost(&mut lines, cost, look.sep);
     }

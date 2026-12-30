@@ -10,6 +10,7 @@ pub mod card_page;
 pub mod characters;
 pub mod claims;
 pub mod contracts;
+pub mod data_folder;
 pub mod dock;
 pub mod empty;
 pub mod first_run;
@@ -201,6 +202,8 @@ pub struct Shared {
     pub refresh_while_open: bool,
     /// The data folder, shown on the Settings page.
     pub data_dir: PathBuf,
+    /// The OS config folder that holds the data-folder pointer and any pending folder change.
+    pub config_dir: PathBuf,
     pub notices: Vec<Notice>,
     pub clock: Clock,
     /// The characters and their saved data, jEve's profile, and the structure names.
@@ -259,6 +262,17 @@ pub fn request_new_version_check(ctx: &Context) {
 /// The egui temp flag a player's version-check request leaves for the next frame.
 fn new_version_check_id() -> egui::Id {
     egui::Id::new("new version check asked")
+}
+
+/// Asks the next frame to close the window and start the app again, so the next start applies the
+/// pending data-folder change written with [`data_folder::write_change`], then closes the window.
+pub fn request_folder_restart(ctx: &Context) {
+    ctx.data_mut(|data| data.insert_temp(folder_restart_id(), true));
+}
+
+/// The egui temp flag a folder-change restart leaves for the next frame.
+fn folder_restart_id() -> egui::Id {
+    egui::Id::new("folder restart asked")
 }
 
 /// Whether the rail shows icons alone: when the player asked for it, or when the window is
@@ -1135,6 +1149,22 @@ fn update_io(path: &Path, error: &std::io::Error) -> UpdateError {
     UpdateError::Io(format!("{}: {error}", path.display()))
 }
 
+/// Opens the app on `config.data_dir`, and only once its database is open there removes the old
+/// copy that a move left behind. When the app had to start a new database, the old copy is kept.
+pub fn open_app(
+    ctx: &Context,
+    config: AppConfig,
+    config_dir: &Path,
+) -> Result<App, Box<dyn Error + Send + Sync>> {
+    let data_dir = config.data_dir.clone();
+    let mut app = App::new(ctx, config)?;
+    if let Some(notice) = data_folder::remove_old_copy(config_dir, &data_dir, app.started_fresh) {
+        status::logfile::write("notice", &notice.text);
+        app.shared.notices.push(notice);
+    }
+    Ok(app)
+}
+
 /// Starts the image loader on the data folder's `images` folder.
 fn start_images(ctx: &Context, data_dir: &Path) {
     images::init(ctx, data_dir.join("images"), Arc::new(images::Ureq::new()));
@@ -1202,6 +1232,8 @@ pub struct App {
     quitting: bool,
     /// Whether a close that really ends the app was seen.
     close_handled: bool,
+    /// Whether the start set an earlier test build's database aside and made a new one.
+    started_fresh: bool,
     /// Hides the app instead of closing it; returns false when hiding is not possible.
     hide: Option<Box<dyn Fn() -> bool>>,
     /// Steps run once when the system ends the app without a close the app handled.
@@ -1285,6 +1317,7 @@ impl App {
         let now = (config.clock)();
         let opened = Store::open(&config.data_dir.join(USER_DB), now)?;
         let notices = fresh_start_notice(opened.started_fresh.as_ref());
+        let started_fresh = opened.started_fresh.is_some();
         let mut store = opened.store;
         let recorder = Arc::new(history::Recorder::open(
             &config.data_dir.join(USER_DB),
@@ -1293,6 +1326,9 @@ impl App {
         let (settings, keep_refreshing, window_restore) = saved_start(&mut store)?;
         let sde_path = config.data_dir.join(SDE_DB);
         let sde = open_sde(&sde_path)?;
+        if let Some(sde) = &sde {
+            images::set_types(ctx, images::TypeIcons::from_sde(sde)?);
+        }
         let installed = sde
             .as_ref()
             .map(Sde::build)
@@ -1302,6 +1338,9 @@ impl App {
         let page = saved_page(&store)?;
         setup::number_style::start(ctx, &store)?;
         let (events_tx, events) = mpsc::channel();
+        let config_dir = directories::ProjectDirs::from("", "", "eve-means-of-profit")
+            .map(|dirs| dirs.config_dir().to_path_buf())
+            .unwrap_or_else(|| config.data_dir.clone());
         let mut app = Self {
             ctx: ctx.clone(),
             shared: Shared {
@@ -1318,6 +1357,7 @@ impl App {
                 rail_icons_only: settings.rail_icons_only,
                 refresh_while_open: keep_refreshing,
                 data_dir: config.data_dir,
+                config_dir,
                 notices,
                 clock: config.clock,
                 session: Session::new(config.eve),
@@ -1361,6 +1401,7 @@ impl App {
             update_lock: None,
             quitting: false,
             close_handled: false,
+            started_fresh,
             hide: None,
             end_steps: None,
         };
@@ -1540,6 +1581,14 @@ impl App {
             .unwrap_or(false);
         if asked {
             self.check_for_new_version(true);
+        }
+        let folder_restart = self
+            .ctx
+            .data_mut(|data| data.remove_temp::<bool>(folder_restart_id()))
+            .unwrap_or(false);
+        if folder_restart {
+            self.quitting = true;
+            self.ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Comma)) {
             self.go_to(Page::Setup);
@@ -2042,7 +2091,14 @@ impl App {
                 match placed {
                     Ok(()) => match Sde::open(&self.sde_path) {
                         Ok(sde) => {
+                            let types = images::TypeIcons::from_sde(&sde);
                             self.shared.sde = Some(sde);
+                            match types {
+                                Ok(types) => images::set_types(&self.ctx, types),
+                                Err(error) => self.shared.notices.push(Notice::error(format!(
+                                    "Could not read the game data: {error}"
+                                ))),
+                            }
                             self.installed = Some(build);
                             self.assets_page.game_data_changed();
                             if update {
@@ -2754,6 +2810,7 @@ mod tests {
             rail_icons_only: false,
             refresh_while_open: false,
             data_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
             notices: Vec::new(),
             clock: Box::new(|| NOW),
             session: Session::new(Box::new(NoEve)),
@@ -2967,7 +3024,11 @@ mod tests {
     }
 
     const NEWER: &str = r#"{"tag_name":"v0.2.0","body":null,"assets":[]}"#;
-    const SAME: &str = r#"{"tag_name":"v0.1.0","body":null,"assets":[]}"#;
+    const SAME: &str = concat!(
+        r#"{"tag_name":"v"#,
+        env!("CARGO_PKG_VERSION"),
+        r#"","body":null,"assets":[]}"#
+    );
 
     #[test]
     fn a_newer_release_is_announced_once_and_a_manual_check_answers_again() {
@@ -2975,7 +3036,7 @@ mod tests {
         let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
         let (ctx, mut app) = app_with_fake(&dir, &fake);
         let notice =
-            Notice::info("Version 0.2.0 is out (you have 0.1.0).").with_action(Action::WhatsNew);
+            Notice::info("Version 0.2.0 is out (you have 0.1.1).").with_action(Action::WhatsNew);
 
         app.check_for_new_version(false);
         run_until_answered(&ctx, &mut app);
@@ -3017,7 +3078,7 @@ mod tests {
         run_until_answered(&ctx, &mut app);
         assert_eq!(
             app.shared.notices,
-            vec![Notice::info("You have the newest version, 0.1.0.")]
+            vec![Notice::info("You have the newest version, 0.1.1.")]
         );
 
         let auto_dir = TempDir::new().expect("a temp folder");
@@ -3048,7 +3109,7 @@ mod tests {
         run_until_answered(&ctx, &mut app);
         assert_eq!(
             app.shared.notices,
-            vec![Notice::info("You have the newest version, 0.1.0.")]
+            vec![Notice::info("You have the newest version, 0.1.1.")]
         );
         assert_eq!(fake.version_asks(), 1, "one check, one fetch");
     }
@@ -3115,13 +3176,33 @@ mod tests {
         assert_eq!(
             app.shared.notices,
             vec![
-                Notice::info("Version 0.2.0 is out (you have 0.1.0).")
+                Notice::info("Version 0.2.0 is out (you have 0.1.1).")
                     .with_action(Action::WhatsNew)
             ]
         );
         assert_eq!(fake.version_asks(), 1);
         assert!(
             ctx.data(|data| data.get_temp::<bool>(new_version_check_id()))
+                .is_none(),
+            "the flag is used once"
+        );
+    }
+
+    #[test]
+    fn a_folder_restart_request_closes_the_window_and_really_quits() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(SAME));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+
+        request_folder_restart(&ctx);
+        let output = run_frame_output(&ctx, &mut app);
+        let closes = asked_to_close(&output);
+        output.drop_without_applying_deltas();
+
+        assert!(closes, "the window is asked to close");
+        assert!(app.quitting, "the close goes through even with a hide");
+        assert!(
+            ctx.data(|data| data.get_temp::<bool>(folder_restart_id()))
                 .is_none(),
             "the flag is used once"
         );
@@ -3148,7 +3229,7 @@ mod tests {
         assert_eq!(
             app.shared.notices,
             vec![
-                Notice::info("Version 0.2.0 is out (you have 0.1.0). It did not start last time.")
+                Notice::info("Version 0.2.0 is out (you have 0.1.1). It did not start last time.")
                     .with_action(Action::WhatsNew)
             ]
         );
@@ -3171,7 +3252,7 @@ mod tests {
         assert_eq!(
             app.shared.notices,
             vec![
-                Notice::info("Version 0.2.0 is out (you have 0.1.0).")
+                Notice::info("Version 0.2.0 is out (you have 0.1.1).")
                     .with_action(Action::WhatsNew)
             ]
         );
@@ -3630,6 +3711,100 @@ mod tests {
         set_window_geometry(&data, "nonsense");
         let app = App::new(&Context::default(), config(data, cache)).expect("the app starts");
         assert_eq!(app.window_restore, None);
+    }
+
+    /// A finished move from `old` to `new` of a real database, its old copy not removed yet.
+    fn moved_folders(dir: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
+        let config = dir.path().join("config");
+        let old = dir.path().join("old");
+        let new = dir.path().join("new");
+        fs::create_dir_all(&old).expect("the old folder");
+        drop(Store::open(&old.join("user.sqlite"), NOW).expect("a database"));
+        data_folder::write_pointer(&config, &old).expect("pointer");
+        let change = data_folder::FolderChange::Move {
+            from: old.clone(),
+            to: new.clone(),
+        };
+        data_folder::write_change(&config, &change).expect("pending");
+        let start = data_folder::prepare_start(&config, &dir.path().join("default"));
+        assert!(
+            matches!(&start, data_folder::Start::Open { data_dir, .. } if *data_dir == new),
+            "{start:?}"
+        );
+        (config, old, new)
+    }
+
+    fn change_database(database: &Path, sql: &str) {
+        let connection = Connection::open(database).expect("opens");
+        connection.execute_batch(sql).expect("changes");
+    }
+
+    #[test]
+    fn the_old_copy_is_removed_once_the_app_has_opened_the_new_folder() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (config_dir, old, new) = moved_folders(&dir);
+
+        let app = open_app(
+            &Context::default(),
+            config(new, dir.path().join("cache")),
+            &config_dir,
+        )
+        .expect("the app starts");
+
+        assert!(!old.join("user.sqlite").exists());
+        assert!(!data_folder::old_copy_path(&config_dir).exists());
+        drop(app);
+    }
+
+    #[test]
+    fn the_old_copy_stays_when_the_app_cannot_open_the_new_folder() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (config_dir, old, new) = moved_folders(&dir);
+        // The database's marker with a layout step far above this program's.
+        change_database(
+            &new.join("user.sqlite"),
+            &format!("PRAGMA application_id = {}", 0x4D4F_5000 + 200),
+        );
+
+        let result = open_app(
+            &Context::default(),
+            config(new, dir.path().join("cache")),
+            &config_dir,
+        );
+
+        let Err(error) = result else {
+            panic!("a newer database is refused");
+        };
+        assert_eq!(
+            error.to_string(),
+            "Made by a newer version. Update the app."
+        );
+        assert!(old.join("user.sqlite").exists());
+        assert!(data_folder::old_copy_path(&config_dir).exists());
+    }
+
+    #[test]
+    fn the_old_copy_stays_when_the_app_had_to_start_a_new_database() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (config_dir, old, new) = moved_folders(&dir);
+        let database = new.join("user.sqlite");
+        fs::remove_file(&database).expect("removed");
+        change_database(&database, "CREATE TABLE other (id INTEGER)");
+
+        let app = open_app(
+            &Context::default(),
+            config(new, dir.path().join("cache")),
+            &config_dir,
+        )
+        .expect("the app starts");
+
+        assert!(old.join("user.sqlite").exists());
+        let kept = data_folder::old_data_notice(&old);
+        assert!(
+            app.shared.notices.iter().any(|notice| notice.text == kept),
+            "{:?}",
+            app.shared.notices
+        );
     }
 
     /// A viewport at `(100, 50)` of `1280x800`, closing when `close` is true.
@@ -4993,6 +5168,30 @@ mod tests {
         update: PathBuf,
         newest_db: Vec<u8>,
         newest_journal: Vec<u8>,
+    }
+
+    #[test]
+    fn a_start_passes_a_folder_whose_update_is_going_back_and_the_database_returns() {
+        for point in ROLL_BACK_POINTS {
+            let state = build_roll_back_state(point);
+            let settings = TempDir::new().expect("a temp folder");
+            let config_dir = settings.path().join("config");
+            data_folder::write_pointer(&config_dir, &state.data).expect("pointer");
+
+            let start = data_folder::prepare_start(&config_dir, &settings.path().join("default"));
+
+            assert!(
+                matches!(&start, data_folder::Start::Open { data_dir, .. } if *data_dir == state.data),
+                "{start:?}"
+            );
+            let (before, _update_lock) = before_window(
+                &state.data,
+                update_version("0.2.0"),
+                Ok(Target::AppImage(state.program.clone())),
+            );
+            assert!(matches!(before, BeforeWindow::Exit { .. }));
+            assert!(state.data.join(USER_DB).is_file());
+        }
     }
 
     /// Builds by hand the files a roll-back leaves at `point`.

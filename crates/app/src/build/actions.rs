@@ -22,7 +22,7 @@ use mop_store::plans::PlanStage;
 use mop_store::reservations::PlanStock;
 use mop_store::{InventionChoice, PlanRecord, StoreError};
 
-use super::data::{Game, first_record, settle};
+use super::data::{Game, first_record, plan_types, settle, settle_entered};
 use super::sources::Sources;
 use super::state::{self, load, report};
 use super::stock::sentence;
@@ -150,18 +150,26 @@ pub(crate) fn change(id: i64, change: Change, game: &Game, cx: &mut Shared) {
             };
         }),
         Change::Pasted(text) => record(id, cx, |record| record.pasted_stock = text),
-        Change::Make(type_id, build) => record(id, cx, |record| {
-            if build {
-                record.build.insert(type_id);
-            } else {
-                record.build.remove(&type_id);
-            }
-        })
-        .and_then(|()| {
-            let mut switched = state::switched(&cx.store, id)?;
-            switched.insert(type_id);
-            state::save_switched(&mut cx.store, id, &switched)
-        }),
+        Change::Make(type_id, build) => {
+            // Only building a part brings others into the plan.
+            let before = build.then(|| parts_of(id, game, cx)).flatten();
+            record(id, cx, |record| {
+                if build {
+                    record.build.insert(type_id);
+                } else {
+                    record.build.remove(&type_id);
+                }
+            })
+            .and_then(|()| {
+                let mut switched = state::switched(&cx.store, id)?;
+                switched.insert(type_id);
+                state::save_switched(&mut cx.store, id, &switched)
+            })
+            .and_then(|()| match before {
+                Some(before) => take_cheaper_entered(id, &before, game, cx),
+                None => Ok(()),
+            })
+        }
         Change::Me(type_id, me) => record(id, cx, |record| {
             record.me.insert(type_id, me);
         }),
@@ -311,6 +319,32 @@ fn take_cheaper(id: i64, game: &Game, cx: &mut Shared) -> mop_store::Result<()> 
         return Ok(());
     };
     let build = settle(&loaded, &sources, cx);
+    if build == loaded.record.build {
+        return Ok(());
+    }
+    record(id, cx, |record| record.build = build)
+}
+
+/// Every type a plan builds or buys as it is saved; `None` when it cannot be worked out.
+fn parts_of(id: i64, game: &Game, cx: &mut Shared) -> Option<BTreeSet<TypeId>> {
+    let sources = Sources::read(cx, game);
+    let loaded = load(id, &game.recipes, cx)?;
+    let plan = state::plan_loaded(&loaded, &sources, cx).ok()?;
+    Some(plan_types(&plan))
+}
+
+/// Takes the cheaper side of every part that came into a plan since it held the parts `before`.
+fn take_cheaper_entered(
+    id: i64,
+    before: &BTreeSet<TypeId>,
+    game: &Game,
+    cx: &mut Shared,
+) -> mop_store::Result<()> {
+    let sources = Sources::read(cx, game);
+    let Some(loaded) = load(id, &game.recipes, cx) else {
+        return Ok(());
+    };
+    let build = settle_entered(&loaded, before, &sources, cx);
     if build == loaded.record.build {
         return Ok(());
     }

@@ -396,10 +396,11 @@ fn an_edit_is_saved_at_once(restarted: &mut Harness<'_, App>) {
 }
 
 const NEED: &str = "How many items the plan takes in total, including any already owned.";
-const MAKE: &str =
-    "Whether to build this part or buy it. Right-click to switch, if it can be built.";
+const MAKE: &str = "Whether to build this part or buy it. Click to switch, if it can be built. Right-click for the menu.";
 const REASON: &str =
-    "Why it says Build or Buy. The cheaper one wins, job fees included, unless it was set by hand.";
+    "The cheaper one wins, job fees and spare units included, unless it was set by hand.";
+const PRODUCT: &str =
+    "Build cost against the market price of this plan's product. The product always builds.";
 const STAGE: &str = "How far along the plan is, from Planned to Sold. Updates by itself and never goes back. Click to set it by hand.";
 
 #[test]
@@ -425,11 +426,24 @@ fn need_make_and_reason_say_what_they_mean_before_their_numbers() {
         "{need:?}"
     );
 
-    // A product and a mineral have nothing to compare, so only the meaning shows.
-    for name in ["Hobgoblin II", "Tritanium"] {
-        assert_eq!(hover(&mut harness, Card::Parts, name, "Make"), [MAKE]);
-        assert_eq!(hover(&mut harness, Card::Parts, name, "Reason"), [REASON]);
-    }
+    // A mineral has nothing to compare, so only the meaning shows. A product compares its build
+    // cost with its market price, so its lines carry the product meaning.
+    assert_eq!(
+        hover(&mut harness, Card::Parts, "Tritanium", "Make"),
+        [MAKE]
+    );
+    assert_eq!(
+        hover(&mut harness, Card::Parts, "Tritanium", "Reason"),
+        [REASON]
+    );
+    assert_eq!(
+        hover(&mut harness, Card::Parts, "Hobgoblin II", "Make"),
+        [PRODUCT]
+    );
+    assert_eq!(
+        hover(&mut harness, Card::Parts, "Hobgoblin II", "Reason"),
+        [PRODUCT]
+    );
     assert_eq!(hover(&mut harness, Card::Buy, "Tritanium", "Need"), [NEED]);
 }
 

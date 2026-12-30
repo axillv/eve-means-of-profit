@@ -13,6 +13,15 @@ pub(super) fn open_display(harness: &mut Harness<'_, App>) {
     settle(harness);
 }
 
+/// Opens the Data and logs section from the Settings page.
+fn open_data_logs(harness: &mut Harness<'_, App>) {
+    harness.get_by_label("Data and logs").click_accesskit();
+    until(harness, "the data and logs section", |h| {
+        shown(h, "Change folder")
+    });
+    settle(harness);
+}
+
 /// Scrolls the Display panel with the pointer held at `at`, by `delta` points down (negative)
 /// or up (positive). The controls at the bottom of the panel need it.
 pub(super) fn scroll_display(harness: &mut Harness<'_, App>, at: Pos2, delta: f32) {
@@ -240,9 +249,7 @@ fn the_settings_page_saves_150_percent_and_copies_the_data_folder_path() {
     );
     assert_eq!(saved_size(&folders), InterfaceSize::P150);
 
-    // The Display panel is scrollable and Copy path sits at its bottom.
-    let at = harness.get_by_label("Interface size").rect().center();
-    scroll_display(&mut harness, at, -400.0);
+    open_data_logs(&mut harness);
     let home = std::env::home_dir().expect("the home folder");
     let real = folders.data.strip_prefix(&home).map_or_else(
         |_outside| folders.data.display().to_string(),
@@ -273,7 +280,7 @@ fn the_about_section_shows_the_app_version() {
     until(&mut harness, "the about section", |h| shown(h, "Version"));
 
     assert!(
-        shown(&harness, "0.1.0"),
+        shown(&harness, eve_means_of_profit::settings_window::VERSION),
         "the running app's version is shown"
     );
     assert!(
@@ -344,7 +351,7 @@ fn a_rail_choice_is_saved_at_once_and_resizes_a_rail_entry() {
         "the icons-only rail entry is at most 48 px wide"
     );
 
-    let at = harness.get_by_label("Copy path").rect().center();
+    let at = harness.get_by_label("Check now").rect().center();
     scroll_display(&mut harness, at, 250.0);
     harness.get_by_label("Labels").click_accesskit();
     settle(&mut harness);
