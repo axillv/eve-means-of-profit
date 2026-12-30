@@ -35,13 +35,13 @@ use super::freight::Freight;
 use super::hover::{
     self, BrokerLine, FreightPart, HoverData, ProfitInput, ProfitReceipt, Restock as HoverRestock,
 };
-use super::inputs::StockValue;
+use super::inputs::{Stand, StockValue};
 use super::sell_ways::{self, Comparison, RowWays, Side, WayMap, Ways};
 use crate::Shared;
 use crate::kit::cards::table_card;
 use crate::kit::controls::{self, ChipState};
 use crate::kit::fmt::{self, Separators};
-use crate::kit::marks::{self, State};
+use crate::kit::marks::{self, State, Tone};
 use crate::kit::numbers;
 use crate::kit::one_of::one_of;
 use crate::orders::rows::grouped;
@@ -70,8 +70,7 @@ const MARGINS: [(Option<Rate>, &str); 7] = [
 ];
 /// The word a quantity the margin refused is led by.
 const MARGIN_WORD: &str = "Margin";
-const MARGIN_HOVER: &str =
-    "Items earning less than this share of the sell price, after fees and freight, get no To buy.";
+const MARGIN_HOVER: &str = "Items earning less than this share of the sell price after fees and freight get no To buy. Missing prices: hub listing, else 30-day median.";
 
 /// The Margin chip's list, kept between frames.
 #[derive(Debug, Clone, Copy, Default)]
@@ -109,6 +108,7 @@ pub struct Inputs<'a> {
     pub freight: &'a Freight,
     pub values: &'a BTreeMap<TypeId, StockValue>,
     pub ways: &'a WayMap,
+    pub stands: &'a BTreeMap<TypeId, Stand>,
 }
 
 /// The rows drawn, in drawn order, for the footer, and whether the Buy orders list is showing.
@@ -165,6 +165,8 @@ struct Line {
     comparison: Option<Comparison>,
     /// The source station's short name for the row's cap reason.
     source_name: String,
+    /// The hub median the margin was tested on, as its hover.
+    median: Option<String>,
 }
 
 fn filter_id() -> Id {
@@ -446,22 +448,45 @@ fn lines_from_named(
             )
         });
         let comparison = sale.map(|sale| sale.comparison);
+        let mut tags = tags_for(data, hub, inputs.fees, type_id);
+        let mut median = None;
+        match inputs.stands.get(&type_id) {
+            Some(Stand::Median(price)) => median = Some(median_hover(inputs.region_name, *price)),
+            Some(Stand::NoPrice) => tags.push(no_price_tag()),
+            None => {}
+        }
         lines.push(Line {
             row: *row,
             item,
             name,
-            tags: tags_for(data, hub, inputs.fees, type_id),
+            tags,
             style,
             profit,
             profit_source,
             row_ways,
             comparison,
             source_name: source_name.to_owned(),
+            median,
         });
     }
     let rate = settings_for(hub).rate;
     lines.sort_by(|left, right| compare_lines(left, right, rate));
     lines
+}
+
+/// The hover naming the median the margin was tested on.
+fn median_hover(region_name: &str, price: Money) -> String {
+    format!("{region_name} 30d median {}", price.format_isk())
+}
+
+/// The tag of a row bought without a margin test.
+fn no_price_tag() -> Tag {
+    Tag {
+        word: "No price",
+        tone: Tone::Warn,
+        hover: "No sell order or 30-day history at this hub, so the margin was not tested."
+            .to_owned(),
+    }
 }
 
 /// The small source and age line of a Restock row's profit receipt.
@@ -1128,13 +1153,16 @@ fn price_cell(ui: &mut Ui, style: &Style, data: &PageData, line: &Line) -> bool 
         .color(style.text);
     let response = ui.add(Label::new(label).selectable(false));
     let medians = price_lines(data, line.row.type_id);
-    if line.profit.is_some() || medians.is_some() {
+    if line.profit.is_some() || medians.is_some() || line.median.is_some() {
         response.on_hover_ui(|ui| {
             if let Some(receipt) = &line.profit {
                 hover::show_profit(ui, style, &line.name, receipt, &line.profit_source);
             }
             if let Some(medians) = &medians {
                 ui.label(medians);
+            }
+            if let Some(median) = &line.median {
+                ui.label(median);
             }
         });
     }
@@ -1333,6 +1361,17 @@ pub fn show(
                             true
                         }
                         "price" => price_cell(ui, &style, data, line),
+                        // Hover only: the table still draws the cell.
+                        "buy" => {
+                            if let Some(median) = &line.median
+                                && refused_by_margin(&line.row)
+                            {
+                                let id = ui.id().with("median");
+                                ui.interact(ui.max_rect(), id, egui::Sense::hover())
+                                    .on_hover_text(median);
+                            }
+                            false
+                        }
                         "sell_now" | "list" => {
                             let mode = if column == "sell_now" {
                                 SellMode::BuyOrders
@@ -1568,6 +1607,7 @@ mod tests {
             },
             comparison: None,
             source_name: "Jita".to_owned(),
+            median: None,
         }
     }
 
@@ -1614,6 +1654,7 @@ mod tests {
             freight: &freight,
             values: &values,
             ways: &ways,
+            stands: &BTreeMap::new(),
         };
         let rows = vec![
             a_row(7, DaysLeft::Days(30)),
@@ -1675,6 +1716,7 @@ mod tests {
             freight: &freight,
             values: &values,
             ways: &ways,
+            stands: &BTreeMap::new(),
         };
         let mut hub = Hub::default();
         let region = settings_for(&hub);
@@ -1780,6 +1822,7 @@ mod tests {
             },
             comparison: None,
             source_name: "Jita".to_owned(),
+            median: None,
         };
         let shorter = Line {
             row: RestockRow {
@@ -1805,6 +1848,7 @@ mod tests {
             },
             comparison: None,
             source_name: "Jita".to_owned(),
+            median: None,
         };
         assert_eq!(
             compare_lines(&shorter, &longer, SalesRate::Region),
@@ -1904,6 +1948,7 @@ mod tests {
         freight: Freight,
         values: BTreeMap<TypeId, StockValue>,
         ways: WayMap,
+        stands: BTreeMap<TypeId, Stand>,
         drawn: Drawn,
         card_rect: Rect,
     }
@@ -1929,6 +1974,7 @@ mod tests {
                     freight: &state.freight,
                     values: &state.values,
                     ways: &state.ways,
+                    stands: &state.stands,
                 };
                 let mut tabs = |ui: &mut Ui| {
                     crate::kit::tabs::view_tabs(ui, &style, &["Restock", "Explore"], 0);
@@ -2021,6 +2067,7 @@ mod tests {
             freight: &Freight::NotCounted,
             values: &BTreeMap::new(),
             ways: &WayMap::new(),
+            stands: &BTreeMap::new(),
         };
         let mut line = a_line(34, BuyStyle::SellOrders, false);
         line.row.cap = Some(CapReason::Margin);
@@ -2140,6 +2187,7 @@ mod tests {
             freight: Freight::NotCounted,
             values: BTreeMap::new(),
             ways: WayMap::new(),
+            stands: BTreeMap::new(),
             drawn: Drawn::default(),
             card_rect: Rect::NOTHING,
         };
@@ -2186,6 +2234,7 @@ mod tests {
             freight: Freight::NotCounted,
             values: BTreeMap::new(),
             ways: WayMap::new(),
+            stands: BTreeMap::new(),
             drawn: Drawn::default(),
             card_rect: Rect::NOTHING,
         }
@@ -2421,6 +2470,7 @@ mod tests {
             freight: &built.freight,
             values: &built.values,
             ways: &built.ways,
+            stands: &built.stands,
         };
         let hub = Hub::default();
         let lines = lines_from_named(&data, &hub, &inputs, &restocked.rows, "Jita", Some(0));
@@ -2543,6 +2593,7 @@ mod tests {
             freight: &built.freight,
             values: &built.values,
             ways: &built.ways,
+            stands: &built.stands,
         };
         let hub = Hub::default();
         let lines = lines_from_named(&data, &hub, &inputs, &restocked.rows, "Jita", Some(0));
@@ -2581,6 +2632,7 @@ mod tests {
             freight: &built.freight,
             values: &built.values,
             ways: &built.ways,
+            stands: &built.stands,
         };
         let hub = Hub::default();
         let lines = lines_from_named(&data, &hub, &inputs, &restocked.rows, "Jita", Some(0));
@@ -2608,6 +2660,7 @@ mod tests {
             freight: &built.freight,
             values: &built.values,
             ways: &built.ways,
+            stands: &built.stands,
         };
         let hub = Hub::default();
         let lines = lines_from_named(&data, &hub, &inputs, &restocked.rows, "Jita", Some(0));
@@ -2734,6 +2787,7 @@ mod tests {
                 freight: &built.freight,
                 values: &built.values,
                 ways: &built.ways,
+                stands: &built.stands,
             };
             let hub = Hub::default();
             let lines = lines_from_named(&data, &hub, &inputs, &restocked.rows, "Jita", Some(0));

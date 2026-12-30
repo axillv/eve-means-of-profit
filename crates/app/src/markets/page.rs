@@ -1303,6 +1303,7 @@ fn draw_table_card(
                     freight: &inputs.freight,
                     values: &inputs.values,
                     ways: &inputs.ways,
+                    stands: &inputs.stands,
                 };
                 restock_view::show(ui, cx, data, &restock_inputs, &mut tabs).shown
             }

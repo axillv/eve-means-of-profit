@@ -442,6 +442,22 @@ impl EsiFake {
         );
         Arc::make_mut(&mut self.orders).insert((DOMAIN, type_id), json_list(&orders));
     }
+
+    /// Takes away every order for one item at Amarr.
+    fn clear_hub_orders(&mut self, type_id: u32) {
+        Arc::make_mut(&mut self.orders).insert((DOMAIN, type_id), "[]".to_owned());
+    }
+
+    /// Replaces one item's history at Amarr with trades on the last 3 days only.
+    fn set_three_traded_days(&mut self, type_id: u32) {
+        let rows = [18, 19, 20].map(|date| {
+            format!(
+                r#"{{"average":150.00,"date":"1970-02-{date}","highest":150.00,"lowest":150.00,"order_count":3,"volume":6000}}"#
+            )
+        });
+        Arc::make_mut(&mut self.histories)
+            .insert((DOMAIN, type_id), format!("[{}]", rows.join(",")));
+    }
 }
 
 fn market_key(url: &str) -> (u32, u32) {
@@ -713,6 +729,45 @@ fn margin_pictures_show_refused_items_and_the_choices() {
     harness.run_steps(3);
     assert!(!shown(&harness, "30%"), "the list is shut");
     harness.snapshot_options("markets-restock-margin-zoomed-shut", &zoomed);
+}
+
+/// Nobody sells Nocxium or Isogen at Amarr. Nocxium's margin is tested on the 30-day median.
+/// Isogen traded on 3 days only, so it is bought untested and tagged.
+#[test]
+fn margin_pictures_show_a_median_price_and_an_untested_item() {
+    let env = seeded_env();
+    let mut esi = EsiFake::new();
+    esi.clear_hub_orders(37);
+    esi.set_three_traded_days(37);
+    esi.clear_hub_orders(38);
+    let mut harness = market_harness_with(&env, esi);
+
+    let untested = tips(&mut harness, "No price");
+    assert!(
+        untested
+            .iter()
+            .any(|tip| tip.contains("so the margin was not tested")),
+        "the tag says why: {untested:?}"
+    );
+    harness.remove_cursor();
+    harness.run_steps(2);
+
+    // The first dash on Nocxium's row is its price.
+    let row = harness.get_by_label("Nocxium").rect().center().y;
+    let price = harness
+        .query_all_by_label("\u{2013}")
+        .map(|node| node.rect())
+        .filter(|rect| (rect.center().y - row).abs() < 6.0)
+        .min_by(|a, b| a.left().total_cmp(&b.left()))
+        .expect("Nocxium has no price at Amarr");
+    let median = crate::ui::hover_at(&mut harness, price.center());
+    assert!(
+        median
+            .iter()
+            .any(|tip| tip.contains("Domain 30d median 660")),
+        "the dash names the price the margin was tested on: {median:?}"
+    );
+    crate::ui::picture(&mut harness, "markets-restock-no-price");
 }
 
 /// Hovers the first label on screen that reads `text` and returns every tip line shown.

@@ -27,6 +27,15 @@ use super::settings_store;
 /// Ten-thousandths of a unit in one whole m³.
 const TEN_THOUSANDTHS_PER_M3: i64 = 10_000;
 
+/// What the margin used for an item with no price at the hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stand {
+    /// The destination region's 30-day median daily average.
+    Median(Money),
+    /// No median either: nothing was tested.
+    NoPrice,
+}
+
 /// Owned values worked out from one load of the page data.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PageInputs {
@@ -64,6 +73,9 @@ pub struct PageInputs {
     pub shares: Vec<Share>,
     /// Both ways and the way in use for each kept stock type.
     pub ways: WayMap,
+    /// The items whose marked way has no price, when the margin was not tested at one of the
+    /// hub's sell orders.
+    pub stands: BTreeMap<TypeId, Stand>,
 }
 
 /// The per-unit values the Restock footer needs beside each stock item.
@@ -125,8 +137,13 @@ pub fn build(
     let buy_fee = buy_broker(hub_option, from_station, fees);
     let sell_fee = sell_broker(hub_option, to_station, fees);
 
-    let (items, unknown_profit, values, ways) =
-        stock_items(data, hub, tax, buy_fee, sell_fee, freight);
+    let StockItems {
+        items,
+        unknown_profit,
+        values,
+        ways,
+        stands,
+    } = stock_items(data, hub, tax, buy_fee, sell_fee, freight);
     // Each stock type is visited once, so the included items can never outnumber the stock list.
     let left_out = data.stock.len().saturating_sub(items.len());
 
@@ -169,7 +186,18 @@ pub fn build(
         values,
         shares,
         ways,
+        stands,
     }
+}
+
+/// What [`stock_items`] works out, one entry per kept stock type in each map.
+#[derive(Default)]
+struct StockItems {
+    items: Vec<RestockItem>,
+    unknown_profit: BTreeSet<TypeId>,
+    values: BTreeMap<TypeId, StockValue>,
+    ways: WayMap,
+    stands: BTreeMap<TypeId, Stand>,
 }
 
 /// One item per stock type with a book and a known cost, the stock types with no hub price, and
@@ -181,16 +209,8 @@ fn stock_items(
     buy_fee: BrokerFee,
     sell_fee: BrokerFee,
     freight: &Freight,
-) -> (
-    Vec<RestockItem>,
-    BTreeSet<TypeId>,
-    BTreeMap<TypeId, StockValue>,
-    WayMap,
-) {
-    let mut items = Vec::new();
-    let mut unknown_profit = BTreeSet::new();
-    let mut values = BTreeMap::new();
-    let mut ways_by_type = WayMap::new();
+) -> StockItems {
+    let mut kept = StockItems::default();
     for &type_id in &data.stock {
         let Some(book) = data.books.iter().find(|book| book.type_id == type_id) else {
             continue;
@@ -241,30 +261,33 @@ fn stock_items(
         let chosen = sell_ways::in_use(saved, hub.sell_style, ways);
         let chosen_profit = if unknown { None } else { ways.profit(chosen) };
         let unit_profit = if unknown || chosen_profit.is_none() {
-            unknown_profit.insert(type_id);
+            kept.unknown_profit.insert(type_id);
             Money::ZERO
         } else {
             chosen_profit.unwrap_or(Money::ZERO)
         };
-        ways_by_type.insert(type_id, RowWays { ways, chosen });
-        let margin_units = data.margin.and_then(|margin| {
-            margin_units(&MarginTest {
+        kept.ways.insert(type_id, RowWays { ways, chosen });
+        let detail = data.details.get(&type_id);
+        // A missing source price or freight charge leaves nothing to test.
+        let (margin_units, stand) = match data.margin.filter(|_| !unknown) {
+            Some(margin) => margin_limit(&MarginTest {
                 book,
+                marked: chosen,
+                median: detail.and_then(|detail| detail.margin_middle),
                 sell_orders: sell_orders.as_deref(),
-                profit: chosen_profit,
-                mode: chosen,
+                unit_cost,
+                unit_freight,
                 margin,
                 freight,
                 tax,
                 sell_fee,
-            })
-        });
-        let region_sold = data
-            .details
-            .get(&type_id)
-            .and_then(|detail| detail.sold(data.period()));
+            }),
+            None => (None, None),
+        };
+        kept.stands.extend(stand.map(|stand| (type_id, stand)));
+        let region_sold = detail.and_then(|detail| detail.sold(data.period()));
         let your_sold_a_week = your_week(data, type_id);
-        items.push(RestockItem {
+        kept.items.push(RestockItem {
             type_id,
             listed,
             sell_orders,
@@ -275,7 +298,7 @@ fn stock_items(
             unit_volume: book.unit_volume,
             margin_units,
         });
-        values.insert(
+        kept.values.insert(
             type_id,
             StockValue {
                 unit_value: goods,
@@ -283,7 +306,21 @@ fn stock_items(
             },
         );
     }
-    (items, unknown_profit, values, ways_by_type)
+    kept
+}
+
+/// The price the margin is measured against, the way sold at it, and what stood in for a hub
+/// price. With no price for the marked way the item is tested as a listing: under the hub's
+/// cheapest sell order, else at the region's median. `None` when there is neither.
+fn margin_price(
+    book: &Book,
+    marked: SellMode,
+    median: Option<Money>,
+) -> Option<(Money, SellMode, Option<Stand>)> {
+    let at = |mode| sell_ways::sale_price(book, mode).map(|price| (price, mode, None));
+    at(marked)
+        .or_else(|| at(SellMode::SellOrder))
+        .or_else(|| median.map(|price| (price, SellMode::SellOrder, Some(Stand::Median(price)))))
 }
 
 /// What one item's margin is tested with.
@@ -291,20 +328,38 @@ struct MarginTest<'a> {
     book: &'a Book,
     /// The source's sell orders, cheapest first, or `None` for an item bought with a buy order.
     sell_orders: Option<&'a [Order]>,
-    /// The unit profit of the chosen way at the price to buy, or `None` when it is not known.
-    profit: Option<Money>,
-    mode: SellMode,
+    unit_cost: Money,
+    unit_freight: Money,
+    /// The way of selling the row is marked with.
+    marked: SellMode,
+    /// The destination region's median price, when its history has one.
+    median: Option<Money>,
     margin: Rate,
     freight: &'a Freight,
     tax: Rate,
     sell_fee: BrokerFee,
 }
 
+/// The unit limit the margin sets, and what stood in for a hub price.
+fn margin_limit(test: &MarginTest<'_>) -> (Option<u64>, Option<Stand>) {
+    match margin_price(test.book, test.marked, test.median) {
+        Some((price, mode, stand)) => (margin_units(test, price, mode), stand),
+        None => (None, Some(Stand::NoPrice)),
+    }
+}
+
 /// The most units, cheapest first, that earn the margin; `None` when nothing limits the item,
-/// which includes a sale price or profit that is not known.
-fn margin_units(test: &MarginTest<'_>) -> Option<u64> {
-    let known = test.profit?;
-    let price = sell_ways::sale_price(test.book, test.mode)?;
+/// which includes a profit that cannot be worked out.
+fn margin_units(test: &MarginTest<'_>, price: Money, mode: SellMode) -> Option<u64> {
+    let profit = |cost, freight| match mode {
+        SellMode::SellOrder => {
+            sell_ways::listing_profit(price, cost, freight, test.tax, test.sell_fee)
+        }
+        SellMode::BuyOrders => {
+            sell_ways::unit_profits(test.book, cost, freight, test.tax, test.sell_fee).sell_now
+        }
+    };
+    let known = profit(test.unit_cost, test.unit_freight)?;
     let earns = |profit| earns_margin(profit, price, test.margin);
     let Some(orders) = test.sell_orders else {
         return (!earns(known)).then_some(0);
@@ -319,10 +374,7 @@ fn margin_units(test: &MarginTest<'_>) -> Option<u64> {
             order.price,
         )
         .unwrap_or(Money::ZERO);
-        let passes =
-            sell_ways::unit_profits(test.book, order.price, freight, test.tax, test.sell_fee)
-                .profit(test.mode)
-                .is_some_and(earns);
+        let passes = profit(order.price, freight).is_some_and(earns);
         if !passes {
             break;
         }
@@ -1321,12 +1373,90 @@ mod tests {
         );
     }
 
+    /// Accounting 5 and a 1% broker, with the hub marked to list and one buyer at 8,000 ISK.
+    fn listing_data(asks: &[(&str, u64)], margin_ppm: u32, middle: Option<&str>) -> PageData {
+        let mut data = margin_data(asks, margin_ppm);
+        data.any_item_sells.insert(34, StoredSellMode::SellOrder);
+        data.books[0].buy = vec![order(isk("8,000.00"), 1_000)];
+        data.details.get_mut(&34).expect("a detail").margin_middle = middle.map(isk);
+        data
+    }
+
+    fn listing_build(data: &PageData) -> PageInputs {
+        let fees = FeeSettings {
+            accounting: 5,
+            broker_override: Some(Rate::from_ppm(10_000)),
+            ..FeeSettings::default()
+        };
+        build(data, &fees, &places(), name, &[], &Freight::NotCounted)
+    }
+
+    fn units_and_stand(data: &PageData) -> (Option<u64>, Option<Stand>) {
+        let inputs = listing_build(data);
+        let item = inputs.items.first().expect("the item");
+        (item.margin_units, inputs.stands.get(&34).copied())
+    }
+
+    fn stand_of(data: &PageData) -> Option<Stand> {
+        units_and_stand(data).1
+    }
+
+    #[test]
+    fn margin_without_a_listing_uses_the_hub_median() {
+        let median = Some(Stand::Median(isk("14,500.00")));
+        let asks = [("10,000.00", 247)];
+        let data = listing_data(&asks, 200_000, Some("14,500.00"));
+        assert_eq!(units_and_stand(&data), (Some(247), median));
+        let data = listing_data(&asks, 300_000, Some("14,500.00"));
+        assert_eq!(units_and_stand(&data), (Some(0), median));
+
+        let asks = [("9,500.00", 100), ("10,000.00", 147)];
+        let data = listing_data(&asks, 0, Some("10,400.00"));
+        let median = Some(Stand::Median(isk("10,400.00")));
+        assert_eq!(units_and_stand(&data), (Some(100), median));
+    }
+
+    #[test]
+    fn margin_without_any_price_buys_as_before_and_says_so() {
+        let data = listing_data(&[("10,000.00", 247)], 200_000, None);
+        assert_eq!(units_and_stand(&data), (None, Some(Stand::NoPrice)));
+    }
+
+    #[test]
+    fn margin_takes_the_hub_listing_before_the_median() {
+        let mut data = listing_data(&[("10,000.00", 247)], 0, Some("14,500.00"));
+        data.any_item_sells.clear();
+        data.books[0].buy = Vec::new();
+        data.books[0].best_ask = Some(isk("9,000.00"));
+        assert_eq!(units_and_stand(&data), (Some(0), None));
+    }
+
+    #[test]
+    fn no_margin_tests_and_tags_nothing() {
+        let mut data = listing_data(&[("10,000.00", 247)], 0, None);
+        data.margin = None;
+        assert_eq!(units_and_stand(&data), (None, None));
+    }
+
+    #[test]
+    fn a_listing_nets_the_price_less_tax_and_broker() {
+        let net = |price: &str| {
+            let tax = Rate::from_ppm(33_700);
+            let broker = BrokerFee::Npc(Rate::from_ppm(10_000));
+            sell_ways::listing_profit(isk(price), Money::ZERO, Money::ZERO, tax, broker)
+        };
+        assert_eq!(net("14,500.00"), Some(isk("13,866.35")));
+        assert_eq!(net("10,400.00"), Some(isk("9,945.52")));
+        assert_eq!(net("8,999.00"), Some(isk("8,605.7437")));
+    }
+
     #[test]
     fn margin_leaves_an_item_without_a_sale_price_alone() {
         let mut data = margin_data(&[("2,000,000.00", 5)], 0);
         assert_eq!(margin_units_of(&data, &Freight::NotCounted), Some(0));
         data.books[0].buy = Vec::new();
         assert_eq!(margin_units_of(&data, &Freight::NotCounted), None);
+        assert_eq!(stand_of(&data), Some(Stand::NoPrice));
         let data = margin_data(&[], 0);
         assert_eq!(margin_units_of(&data, &Freight::NotCounted), None);
     }

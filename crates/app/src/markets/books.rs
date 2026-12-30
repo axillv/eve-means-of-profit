@@ -303,6 +303,8 @@ const NOT_OUT_DAYS: i64 = 2;
 pub struct BookDetail {
     /// The source region's 30-day median price, when its history is held.
     pub source_middle: Option<Money>,
+    /// The destination region's 30-day median ending yesterday, with at least five traded days.
+    pub margin_middle: Option<Money>,
     /// The 7-day median prices of the source and destination regions, for the price hover.
     pub source_week_middle: Option<Money>,
     pub week_middle: Option<Money>,
@@ -350,6 +352,7 @@ pub fn book_detail(
     let quarter = held.and_then(|held| quarter_window(held, today));
     BookDetail {
         source_middle: history::summarise(source_days).map(|stat| stat.middle),
+        margin_middle: history::middle_ending_yesterday(days, today),
         source_week_middle: history::middle_over(source_days, WEEK_DAYS),
         week_middle: history::middle_over(days, WEEK_DAYS),
         source_sold_a_week: units_over(source_days, today, WEEK_DAYS),
@@ -584,6 +587,30 @@ mod tests {
         ];
         let detail = book_detail(&[], &[], &source_days, 20_500, None);
         assert_eq!(detail.source_middle, Some(m(200_000)));
+    }
+
+    #[test]
+    fn the_margin_middle_ends_yesterday_with_five_traded_days() {
+        let days = [
+            history_day(20_469, 9_000_000, 1),
+            history_day(20_470, 400_000, 1),
+            history_day(20_480, 500_000, 1),
+            history_day(20_490, 600_000, 1),
+            history_day(20_495, 9_000_000, 0),
+            history_day(20_497, 700_000, 1),
+            history_day(20_499, 800_000, 1),
+            history_day(20_500, 9_990_000, 1),
+        ];
+        let detail = book_detail(&[], &days, &[], 20_500, None);
+        assert_eq!(detail.margin_middle, Some(m(600_000)));
+
+        let four: Vec<HistoryDay> = days
+            .iter()
+            .filter(|day| day.day != 20_497)
+            .cloned()
+            .collect();
+        let detail = book_detail(&[], &four, &[], 20_500, None);
+        assert_eq!(detail.margin_middle, None);
     }
 
     #[test]

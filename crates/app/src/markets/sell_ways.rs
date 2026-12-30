@@ -137,6 +137,19 @@ pub fn sale_price(book: &Book, mode: SellMode) -> Option<Money> {
     }
 }
 
+/// The profit per unit of one listing at `price`, after tax, the list broker fee, the unit
+/// cost and freight; `None` when the sale does not fit.
+pub fn listing_profit(
+    price: Money,
+    unit_cost: Money,
+    unit_freight: Money,
+    tax: Rate,
+    sell_fee: BrokerFee,
+) -> Option<Money> {
+    let sale = sell_order_per_unit(price, sell_fee, tax).ok()?;
+    sale.net.checked_sub(unit_cost)?.checked_sub(unit_freight)
+}
+
 /// Both ways' profit per unit after tax, the list broker fee and freight.
 pub fn unit_profits(
     book: &Book,
@@ -149,10 +162,8 @@ pub fn unit_profits(
         let sale = instant_sell(price, tax).ok()?;
         sale.net.checked_sub(unit_cost)?.checked_sub(unit_freight)
     });
-    let list = sale_price(book, SellMode::SellOrder).and_then(|price| {
-        let sale = sell_order_per_unit(price, sell_fee, tax).ok()?;
-        sale.net.checked_sub(unit_cost)?.checked_sub(unit_freight)
-    });
+    let list = sale_price(book, SellMode::SellOrder)
+        .and_then(|price| listing_profit(price, unit_cost, unit_freight, tax, sell_fee));
     Ways { sell_now, list }
 }
 
