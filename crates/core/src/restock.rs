@@ -11,7 +11,7 @@ use std::fmt;
 
 use crate::decimal::div_round;
 use crate::industry::TypeId;
-use crate::money::Money;
+use crate::money::{Money, Rate};
 use crate::trade_route::Order;
 use crate::volume::Volume;
 
@@ -19,6 +19,8 @@ use crate::volume::Volume;
 const DAYS_PER_WEEK: u64 = 7;
 /// Tenths of a day in one whole day.
 const TENTHS_PER_DAY: u64 = 10;
+/// Parts per million in a whole.
+const PPM_PER_WHOLE: i128 = 1_000_000;
 
 /// Units sold over a number of days, kept apart so a rate is never rounded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +83,7 @@ pub enum DaysLeft {
 pub enum CapReason {
     Listed,
     StockDays,
+    Margin,
     PerItem,
     Budget,
     Cargo,
@@ -101,6 +104,9 @@ pub struct RestockItem {
     pub unit_cost: Money,
     pub unit_profit: Money,
     pub unit_volume: Volume,
+    /// The most units, cheapest first, that earn the margin asked for; `None` when no margin
+    /// limits the item.
+    pub margin_units: Option<u64>,
 }
 
 /// The stock target and limits applied to every item.
@@ -280,6 +286,16 @@ fn max_units_within(orders: &[Order], budget: Money) -> Result<u64, RestockError
     Ok(units)
 }
 
+/// Whether `profit` is at least `margin` of the sale `price`, without rounding.
+pub fn earns_margin(profit: Money, price: Money, margin: Rate) -> bool {
+    // An i64 amount times at most u32::MAX fits an i128, so neither product is ever missing.
+    let earned = i128::from(profit.ten_thousandths()).checked_mul(PPM_PER_WHOLE);
+    let asked = i128::from(price.ten_thousandths()).checked_mul(i128::from(margin.ppm()));
+    earned
+        .zip(asked)
+        .is_some_and(|(earned, asked)| earned >= asked)
+}
+
 /// The chosen source's units sold, only when it has a positive number.
 pub fn chosen_sold(item: &RestockItem, rate: SalesRate) -> Option<Sold> {
     let raw = match rate {
@@ -396,9 +412,12 @@ fn prepare(items: &[RestockItem], settings: &RestockSettings) -> Result<Vec<Entr
                     settings.max_per_item.ten_thousandths(),
                     item.unit_cost.ten_thousandths(),
                 )?;
-                let base = wanted.min(per_item_units);
+                let margin_units = item.margin_units.unwrap_or(u64::MAX);
+                let base = wanted.min(margin_units).min(per_item_units);
                 let cap = if sold.is_some() && wanted == 0 {
                     Some(CapReason::StockDays)
+                } else if margin_units < wanted && margin_units <= per_item_units {
+                    Some(CapReason::Margin)
                 } else if per_item_units < wanted {
                     Some(CapReason::PerItem)
                 } else {
@@ -449,9 +468,11 @@ fn sell_take(
         }
         _ => u64::MAX,
     };
+    let margin_units = item.margin_units.unwrap_or(u64::MAX);
     let to_buy = sell
         .wanted
         .min(sell.listed_units)
+        .min(margin_units)
         .min(sell.per_item_units)
         .min(budget_units)
         .min(cargo_units);
@@ -463,6 +484,7 @@ fn sell_take(
         // The smallest limit is the one that gave the units bought; ties go in the listed order.
         [
             (sell.listed_units, CapReason::Listed),
+            (margin_units, CapReason::Margin),
             (sell.per_item_units, CapReason::PerItem),
             (budget_units, CapReason::Budget),
             (cargo_units, CapReason::Cargo),
@@ -638,9 +660,9 @@ pub fn restock(items: &[RestockItem], settings: &RestockSettings) -> Result<Rest
 mod tests {
     use super::{
         CapReason, DEFAULT_MAX_PER_ITEM, DEFAULT_STOCK_DAYS, DaysLeft, Restock, RestockError,
-        RestockItem, RestockRow, RestockSettings, SalesRate, Sold, restock,
+        RestockItem, RestockRow, RestockSettings, SalesRate, Sold, earns_margin, restock,
     };
-    use crate::money::Money;
+    use crate::money::{Money, Rate};
     use crate::volume::Volume;
 
     fn isk(amount: i64) -> Money {
@@ -677,6 +699,7 @@ mod tests {
             unit_cost,
             unit_profit,
             unit_volume,
+            margin_units: None,
         }
     }
 
@@ -1077,6 +1100,7 @@ mod tests {
             unit_cost,
             unit_profit,
             unit_volume,
+            margin_units: None,
         }
     }
 
@@ -1623,5 +1647,138 @@ mod tests {
         let result = restock(&items, &RestockSettings::default()).unwrap();
         assert_eq!(result.rows[0].to_buy, 160);
         assert_eq!(result.rows[0].cap, None);
+    }
+
+    #[test]
+    fn a_margin_is_met_exactly_and_missed_by_one_ten_thousandth() {
+        let none_asked = Rate::from_ppm(0);
+        assert!(earns_margin(Money::ZERO, isk(100), none_asked));
+        assert!(!earns_margin(tt_money(-1), isk(100), none_asked));
+        // 5% of 100 ISK is 5 ISK.
+        let five = Rate::from_ppm(50_000);
+        assert!(earns_margin(isk(5), isk(100), five));
+        assert!(!earns_margin(tt_money(49_999), isk(100), five));
+        // 5% of 0.0003 ISK is 0.000015 ISK, so 0 does not reach it and 0.0001 does.
+        assert!(!earns_margin(Money::ZERO, tt_money(3), five));
+        assert!(earns_margin(tt_money(1), tt_money(3), five));
+        let huge = Money::from_ten_thousandths(i64::MAX);
+        assert!(earns_margin(huge, huge, Rate::from_ppm(1_000_000)));
+        assert!(!earns_margin(huge, huge, Rate::from_ppm(u32::MAX)));
+    }
+
+    /// 100 units at 762,300 and 60 at 800,000, wanting 150, with `margin_units` of them earning
+    /// enough.
+    fn margin_item(type_id: u32, margin_units: Option<u64>) -> RestockItem {
+        RestockItem {
+            margin_units,
+            ..sell_item(
+                type_id,
+                0,
+                Some(150),
+                two_orders(),
+                isk(762_300),
+                isk(50_000),
+                m3(1),
+            )
+        }
+    }
+
+    #[test]
+    fn a_margin_buys_only_the_passing_units_cheapest_first() {
+        // 120 pass: 100 at 762,300 earn 50,000 each, 20 at 800,000 earn 12,300 each.
+        let result = restock(&[margin_item(60, Some(120))], &RestockSettings::default()).unwrap();
+        let row = &result.rows[0];
+        assert_eq!((row.to_buy, row.cap), (120, Some(CapReason::Margin)));
+        assert_eq!(row.cost, isk(92_230_000));
+        assert_eq!(row.profit, isk(5_246_000));
+        assert_eq!(row.volume, m3(120));
+        assert_eq!(result.items, 1);
+        assert_eq!(result.cost, isk(92_230_000));
+        assert_eq!(result.profit, isk(5_246_000));
+
+        // Enough units pass for all that is wanted, so nothing limits the row.
+        let result = restock(&[margin_item(60, Some(160))], &RestockSettings::default()).unwrap();
+        assert_eq!((result.rows[0].to_buy, result.rows[0].cap), (150, None));
+    }
+
+    #[test]
+    fn an_item_failing_the_margin_buys_nothing_and_leaves_the_budget_and_cargo() {
+        let items = [margin_item(61, Some(0)), margin_item(62, None)];
+        let settings = RestockSettings {
+            budget: Some(isk(76_230_000)),
+            cargo: Some(m3(100)),
+            ..RestockSettings::default()
+        };
+        let result = restock(&items, &settings).unwrap();
+        let first = &result.rows[0];
+        assert_eq!((first.to_buy, first.cap), (0, Some(CapReason::Margin)));
+        assert_eq!((first.cost, first.profit), (Money::ZERO, Money::ZERO));
+        assert_eq!(first.volume, Volume::default());
+        assert_eq!(result.rows[1].to_buy, 100);
+        assert_eq!(result.items, 1);
+        assert_eq!(result.cost, isk(76_230_000));
+    }
+
+    #[test]
+    fn margin_ties_come_after_listed_and_before_the_other_limits() {
+        let cap = |margin: u64, week: u64, settings: &RestockSettings| {
+            let item = RestockItem {
+                region_sold: Some(Sold::week(week)),
+                ..margin_item(63, Some(margin))
+            };
+            let result = restock(&[item], settings).unwrap();
+            (result.rows[0].to_buy, result.rows[0].cap)
+        };
+        // 160 units are listed and all 160 pass: listed is named.
+        assert_eq!(
+            cap(160, 240, &RestockSettings::default()),
+            (160, Some(CapReason::Listed))
+        );
+        // Margin, max per item, budget and cargo all give 129 units.
+        let all = RestockSettings {
+            max_per_item: isk(100_000_000),
+            budget: Some(isk(100_000_000)),
+            cargo: Some(m3(129)),
+            ..RestockSettings::default()
+        };
+        assert_eq!(cap(129, 240, &all), (129, Some(CapReason::Margin)));
+        assert_eq!(cap(130, 240, &all), (129, Some(CapReason::PerItem)));
+        // Nothing wanted still reads as stock days.
+        let enough = RestockItem {
+            listed: 150,
+            ..margin_item(64, Some(0))
+        };
+        let result = restock(&[enough], &RestockSettings::default()).unwrap();
+        assert_eq!(result.rows[0].cap, Some(CapReason::StockDays));
+        // An empty source stays listed.
+        let empty = RestockItem {
+            margin_units: Some(0),
+            ..sell_item(65, 0, Some(70), Vec::new(), isk(1), isk(1), m3(1))
+        };
+        let result = restock(&[empty], &RestockSettings::default()).unwrap();
+        assert_eq!(result.rows[0].cap, Some(CapReason::Listed));
+    }
+
+    #[test]
+    fn a_margin_limits_a_buy_order_item_ahead_of_max_per_item() {
+        let one = |margin_units: Option<u64>, settings: &RestockSettings| {
+            let item = RestockItem {
+                margin_units,
+                ..item(66, 0, Some(70), None, isk(1_000), isk(250), m3(10))
+            };
+            let result = restock(&[item], settings).unwrap();
+            (result.rows[0].to_buy, result.rows[0].cap)
+        };
+        let settings = RestockSettings::default();
+        assert_eq!(one(Some(0), &settings), (0, Some(CapReason::Margin)));
+        assert_eq!(one(Some(u64::MAX), &settings), (70, None));
+        let small = RestockSettings {
+            max_per_item: isk(30_000),
+            budget: Some(isk(30_000)),
+            ..RestockSettings::default()
+        };
+        assert_eq!(one(Some(30), &small), (30, Some(CapReason::Margin)));
+        assert_eq!(one(Some(31), &small), (30, Some(CapReason::PerItem)));
+        assert_eq!(one(Some(0), &small), (0, Some(CapReason::Margin)));
     }
 }

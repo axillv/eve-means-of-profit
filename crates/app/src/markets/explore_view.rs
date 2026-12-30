@@ -1722,6 +1722,7 @@ mod tests {
             unit_cost: isk("4.00"),
             unit_profit: Money::ZERO,
             unit_volume: book.unit_volume,
+            margin_units: None,
         };
         let settings = restock::RestockSettings {
             rate: match hub.rate_mode {

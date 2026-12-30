@@ -211,6 +211,7 @@ fn cap_label(cap: Option<CapReason>, source_name: &str) -> String {
             format!("{name} stock")
         }
         Some(CapReason::StockDays) => "Stock days".to_owned(),
+        Some(CapReason::Margin) => "Margin".to_owned(),
         Some(CapReason::PerItem) => "Max per item".to_owned(),
         Some(CapReason::Budget) => "Budget".to_owned(),
         Some(CapReason::Cargo) => "Cargo".to_owned(),
@@ -1437,6 +1438,7 @@ mod tests {
             unit_cost: tt_money(1_000),
             unit_profit: tt_money(100),
             unit_volume: tt_volume(1),
+            margin_units: None,
         }
     }
 
@@ -1861,6 +1863,7 @@ mod tests {
             unit_cost: tt_money(100_000_000_000),
             unit_profit: tt_money(100),
             unit_volume: tt_volume(1),
+            margin_units: None,
         }];
         let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
         let bench = Bench {
