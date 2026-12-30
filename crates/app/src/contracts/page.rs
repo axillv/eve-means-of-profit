@@ -200,6 +200,14 @@ pub struct ContractsPage {
     published_at: Option<i64>,
 }
 
+impl ContractsPage {
+    /// New game data can know a station the old one did not, so the places are looked up again.
+    pub fn game_data_changed(&mut self) {
+        self.place_systems = PlaceSystems::default();
+        self.model_key = None;
+    }
+}
+
 /// Draws the Contracts page: header, setup card, error line and the table card.
 pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut ContractsPage) {
     let ctx = ui.ctx().clone();
@@ -1669,7 +1677,7 @@ fn cut(ui: &mut Ui, shown: &str, full: &str, color: egui::Color32) {
 mod tests {
     use std::cell::Cell;
 
-    use super::PlaceSystems;
+    use super::{ContractsPage, PlaceSystems};
 
     #[test]
     fn a_place_system_is_looked_up_once_while_the_structures_and_data_stay_the_same() {
@@ -1702,5 +1710,15 @@ mod tests {
         systems.prepare(2, false);
         assert_eq!(systems.get(1, look_up), Some(100));
         assert_eq!(lookups.get(), 3);
+    }
+
+    #[test]
+    fn new_game_data_looks_a_place_without_a_system_up_again() {
+        let mut page = ContractsPage::default();
+        page.place_systems.prepare(1, true);
+        assert_eq!(page.place_systems.get(2, || None), None);
+        page.game_data_changed();
+        page.place_systems.prepare(1, true);
+        assert_eq!(page.place_systems.get(2, || Some(100)), Some(100));
     }
 }

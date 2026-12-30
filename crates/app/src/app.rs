@@ -2048,6 +2048,7 @@ impl App {
                             }
                             self.installed = Some(build);
                             self.assets_page.game_data_changed();
+                            self.contracts_page.game_data_changed();
                             if update {
                                 self.shared.notices.push(Notice::info(format!(
                                     "Game data updated to build {build}."
