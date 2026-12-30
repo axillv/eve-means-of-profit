@@ -139,6 +139,8 @@ Your own data is in `user.sqlite`. Settings > Data and logs has `Save backup`, `
 
 If the chosen folder is missing, read-only or without `user.sqlite` at start, the app shows a message box and changes nothing. If it cannot open the data there, for example data made by a newer version, you can choose another folder. Only one copy of the app runs at a time.
 
+The log is in the `logs` folder inside the data folder. The app keeps the last five starts, and the log holds no logins. Settings > Data and logs has `Open log folder`, which opens that folder, `Copy log`, which copies the log, and `Save log file`, which writes it to one file.
+
 Your EVE logins are kept in your system's password store (the keychain). If there is none, the app says so and keeps them in a plain file, `esi/tokens.json`, in the data folder. Anyone who can read that file can read your characters' data.
 
 The app talks to EVE's own servers, two player-run data sites (Fuzzwork for prices, EVE Ref for daily sales), and GitHub for updates.
