@@ -1118,6 +1118,178 @@ mod tests {
     }
 
     #[test]
+    fn goods_kinds_and_status_groups_report_their_bits() {
+        for kind in [ContractKind::ItemExchange, ContractKind::Auction] {
+            assert!(kind.trades_goods(), "{kind:?}");
+        }
+        for kind in [
+            ContractKind::Courier,
+            ContractKind::Loan,
+            ContractKind::Unknown,
+        ] {
+            assert!(!kind.trades_goods(), "{kind:?}");
+        }
+        let live = [ContractStatus::Outstanding, ContractStatus::InProgress];
+        let finished = [
+            ContractStatus::FinishedIssuer,
+            ContractStatus::FinishedContractor,
+            ContractStatus::Finished,
+        ];
+        for status in ContractStatus::ALL {
+            assert_eq!(status.is_live(), live.contains(&status), "{status:?}");
+            assert_eq!(
+                status.is_finished(),
+                finished.contains(&status),
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn contracts_too_large_says_what_went_wrong() {
+        assert_eq!(
+            ContractsTooLarge.to_string(),
+            "the contracts are too large to add up"
+        );
+    }
+
+    #[test]
+    fn a_finished_trade_with_a_bid_that_is_not_an_auction_waits_for_the_wallet() {
+        let filled = Contract {
+            kind: ContractKind::ItemExchange,
+            bids: vec![Bid {
+                bid_id: 1,
+                bidder_id: ME,
+                amount: isk("240,000,000.00"),
+                at: ACCEPTED,
+            }],
+            ..Contract {
+                issuer_id: OTHER,
+                acceptor_id: ME,
+                accepted: Some(COMPLETED),
+                completed: Some(COMPLETED),
+                ..sold()
+            }
+        };
+        assert_eq!(
+            counted(filled, at(10_000, ACCEPTED)).wallet,
+            isk("-240,000,000.00")
+        );
+    }
+
+    #[test]
+    fn a_failed_contract_only_charges_a_courier_collateral_the_wallet_still_holds() {
+        let failed_courier = Contract {
+            issuer_id: OTHER,
+            acceptor_id: ME,
+            accepted: Some(ACCEPTED),
+            completed: Some(COMPLETED),
+            ..courier(ContractStatus::Failed)
+        };
+        assert_eq!(counted(failed_courier, FRESH), Counted::default());
+
+        let goods = Contract {
+            issuer_id: OTHER,
+            acceptor_id: ME,
+            collateral: Some(isk("210,000,000.00")),
+            accepted: Some(ACCEPTED),
+            ..sale(ContractStatus::Failed)
+        };
+        assert_eq!(counted(goods, at(10_000, ISSUED - 1)), Counted::default());
+    }
+
+    #[test]
+    fn newest_keeps_the_later_copy_and_the_first_on_a_tie() {
+        let older = Contract {
+            contract_id: 7,
+            ..sale(ContractStatus::Outstanding)
+        };
+        let newer = Contract {
+            contract_id: 7,
+            ..sold()
+        };
+        let forward = newest([
+            ContractList {
+                at: 100,
+                contracts: std::slice::from_ref(&older),
+            },
+            ContractList {
+                at: 200,
+                contracts: std::slice::from_ref(&newer),
+            },
+        ]);
+        assert_eq!(forward[&7].0, 200);
+        assert_eq!(forward[&7].1.status, ContractStatus::Finished);
+        let backward = newest([
+            ContractList {
+                at: 200,
+                contracts: std::slice::from_ref(&newer),
+            },
+            ContractList {
+                at: 100,
+                contracts: std::slice::from_ref(&older),
+            },
+        ]);
+        assert_eq!(backward[&7].0, 200);
+        assert_eq!(backward[&7].1.status, ContractStatus::Finished);
+        let tie = newest([
+            ContractList {
+                at: 100,
+                contracts: std::slice::from_ref(&older),
+            },
+            ContractList {
+                at: 100,
+                contracts: std::slice::from_ref(&newer),
+            },
+        ]);
+        assert_eq!(tie[&7].0, 100);
+        assert_eq!(tie[&7].1.status, ContractStatus::Outstanding);
+    }
+
+    #[test]
+    fn catch_up_copies_bids_only_when_the_newer_copy_has_more() {
+        fn copy_of(contract: &Contract) -> BTreeMap<i64, (i64, &Contract)> {
+            newest([ContractList {
+                at: 200,
+                contracts: std::slice::from_ref(contract),
+            }])
+        }
+
+        let bid = |bid_id: i64, amount: &str| Bid {
+            bid_id,
+            bidder_id: OTHER,
+            amount: isk(amount),
+            at: ISSUED,
+        };
+        let older = |bids: Vec<Bid>| Contract {
+            contract_id: 9,
+            bids,
+            ..sale(ContractStatus::Outstanding)
+        };
+        let newer = |bids: Vec<Bid>| Contract {
+            contract_id: 9,
+            status: ContractStatus::Finished,
+            bids,
+            ..sale(ContractStatus::Outstanding)
+        };
+
+        let one = newer(vec![bid(1, "150.00")]);
+        let mut old = older(Vec::new());
+        assert!(catch_up(&mut old, 100, &copy_of(&one)));
+        assert_eq!(old.bids, vec![bid(1, "150.00")]);
+
+        let none = newer(Vec::new());
+        let mut old = older(vec![bid(1, "150.00")]);
+        assert!(catch_up(&mut old, 100, &copy_of(&none)));
+        assert_eq!(old.bids, vec![bid(1, "150.00")]);
+
+        let other = newer(vec![bid(2, "160.00")]);
+        let mut old = older(vec![bid(1, "150.00")]);
+        assert!(catch_up(&mut old, 100, &copy_of(&other)));
+        assert_eq!(old.bids, vec![bid(1, "150.00")]);
+    }
+
+    #[test]
     fn every_name_reads_back() {
         for kind in ContractKind::ALL {
             assert_eq!(ContractKind::from_name(kind.name()), Some(kind));

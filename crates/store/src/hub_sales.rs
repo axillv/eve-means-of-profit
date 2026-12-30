@@ -484,6 +484,34 @@ mod tests {
     }
 
     #[test]
+    fn the_journal_window_includes_both_ends() {
+        let from = NOW - 604_800;
+        let journal_rows = vec![
+            journal(1, from - 1, "transaction_tax", Some(-100_000), None),
+            journal(2, from, "transaction_tax", Some(-200_000), None),
+            journal(3, NOW, "transaction_tax", Some(-300_000), None),
+            journal(4, NOW + 1, "transaction_tax", Some(-400_000), None),
+        ];
+        let sell_stations = BTreeMap::from([
+            (from - 1, BTreeSet::from([TO_STATION])),
+            (from, BTreeSet::from([TO_STATION])),
+            (NOW, BTreeSet::from([TO_STATION])),
+            (NOW + 1, BTreeSet::from([TO_STATION])),
+        ]);
+        let (fees, unmatched) = fee_totals(
+            &journal_rows,
+            &sell_stations,
+            &BTreeMap::new(),
+            TO_STATION,
+            from,
+            NOW,
+        )
+        .expect("fee totals");
+        assert_eq!(fees, Money::from_ten_thousandths(500_000));
+        assert_eq!(unmatched, Money::ZERO);
+    }
+
+    #[test]
     fn character_and_item_splits_add_up_to_the_totals() {
         let (_dir, _path, mut store) = open_temp();
         store

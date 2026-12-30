@@ -734,6 +734,42 @@ mod tests {
     }
 
     #[test]
+    fn a_table_missing_a_required_column_is_a_layout_error() {
+        let tables = format!("{OWNERS}CREATE TABLE journals (accountid TEXT, refid INTEGER);");
+        let (_root, path) = profile(&tables, "");
+
+        let error = read(&path).expect_err("a missing column");
+        assert!(
+            matches!(
+                error,
+                JeveError::Layout {
+                    table: "journals",
+                    column: Some("date")
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_trade_read_before_any_journal_row_has_no_journal_line() {
+        let tables = format!("{OWNERS}{JOURNALS}{TRANSACTIONS}");
+        let (_root, path) = profile(
+            &tables,
+            "INSERT INTO owners VALUES ('acc-1', 90000001, '', 'secret');
+             INSERT INTO transactions (accountid, transactiondatetime, transactionid, quantity,
+                 typeid, price, clientid, stationid, transactiontype, transactionfor)
+             VALUES ('acc-1', 1732796518000, 900, 1, 34, 1.0, 90000002, 60003760, 'sell',
+                 'personal');",
+        );
+
+        let wallet = read(&path).expect("read wallet");
+        let character = wallet.characters.first().expect("one character");
+        let trade = character.trades.first().expect("one trade");
+        assert_eq!(trade.journal_ref_id, -1);
+    }
+
+    #[test]
     fn reading_leaves_the_profile_bytes_unchanged() {
         let tables = format!("{OWNERS}{JOURNALS}{TRANSACTIONS}");
         let (_root, path) = profile(

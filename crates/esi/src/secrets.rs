@@ -618,6 +618,25 @@ mod tests {
     }
 
     #[test]
+    fn keychain_first_get_other_returns_a_file_login_eve_did_not_refuse() {
+        let dir = TempDir::new().expect("temp dir");
+        FileStore::new(dir.path())
+            .set(CHARACTER, &RefreshToken::new("F1"))
+            .expect("seed");
+        let fake = Arc::new(FakeKeychain::default());
+        let first = KeychainFirst {
+            keychain: Box::new(store(&fake)),
+            file: Box::new(FileStore::new(dir.path())),
+            keychain_worked: true,
+        };
+        let refused = [RefreshToken::new("R0")];
+        assert_eq!(
+            first.get_other(CHARACTER, &refused).expect("get_other"),
+            Some(RefreshToken::new("F1"))
+        );
+    }
+
+    #[test]
     fn opening_with_a_working_keychain_keeps_the_token_out_of_the_file() {
         let dir = TempDir::new().expect("temp dir");
         let fake = Arc::new(FakeKeychain::default());

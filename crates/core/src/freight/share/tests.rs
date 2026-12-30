@@ -381,6 +381,62 @@ fn unit_charge_refuses_items_a_contract_cannot_hold_and_negative_rates() {
 }
 
 #[test]
+fn unit_charge_allows_zero_volume_and_value_and_refuses_negative_value() {
+    let card = RateCard {
+        per_m3: Some(isk("300")),
+        collateral: Some(rate("1")),
+        ..RateCard::default()
+    };
+    assert_eq!(
+        unit_charge(&card, 34, Volume::default(), Money::ZERO),
+        Ok(UnitCharge {
+            volume: Money::ZERO,
+            collateral: Money::ZERO,
+            total: Money::ZERO,
+        })
+    );
+    assert_eq!(
+        unit_charge(&card, 34, m3("1"), isk("-1")),
+        Err(FreightError::CannotCarry(34))
+    );
+}
+
+#[test]
+fn lines_with_zero_units_are_left_out_of_the_split() {
+    let card = RateCard {
+        minimum: Some(isk("100")),
+        ..RateCard::default()
+    };
+    let shared = shared_quote(&card, 0, &[line(10, 0, "1", "1"), line(20, 1, "1", "0")]).unwrap();
+    assert_eq!(shared.lines, vec![share(20, 1, "0", "0", "100", "100")]);
+    assert_lines_add_up(&shared);
+}
+
+#[test]
+fn allocate_fixed_splits_a_negative_total_with_negative_sign() {
+    use super::{Weight, allocate_fixed};
+
+    let weights = [
+        Weight {
+            type_id: 10,
+            size: 1,
+        },
+        Weight {
+            type_id: 20,
+            size: 1,
+        },
+    ];
+    assert_eq!(
+        allocate_fixed(isk("-100.00"), &weights),
+        Ok(vec![isk("-50.00"), isk("-50.00")])
+    );
+    assert_eq!(
+        allocate_fixed(Money::ZERO, &weights),
+        Ok(vec![Money::ZERO, Money::ZERO])
+    );
+}
+
+#[test]
 fn overflowing_charges_are_an_error() {
     let card = RateCard {
         per_m3: Some(isk("922337203685477")),

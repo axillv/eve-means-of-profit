@@ -1337,4 +1337,291 @@ mod tests {
         };
         assert_eq!(huge.compare_lasting(u64::MAX, huge, 1), None);
     }
+
+    #[test]
+    fn restock_error_displays_its_message() {
+        assert_eq!(
+            RestockError::OutOfRange.to_string(),
+            "a restock value is outside the supported range"
+        );
+    }
+
+    #[test]
+    fn days_left_tenths_keeps_days_and_drops_other_states() {
+        let prepared = |days_left| super::Prepared {
+            sold: None,
+            days_left,
+            base: 0,
+            cap: None,
+            sell: None,
+        };
+        assert_eq!(prepared(DaysLeft::Days(18)).days_left_tenths(), Some(18));
+        assert_eq!(prepared(DaysLeft::SoldOut).days_left_tenths(), None);
+        assert_eq!(prepared(DaysLeft::NoSalesYet).days_left_tenths(), None);
+    }
+
+    #[test]
+    fn ordering_categories_rank_sold_out_then_days_then_no_sales() {
+        use super::category;
+        assert_eq!(category(DaysLeft::SoldOut), 0);
+        assert_eq!(category(DaysLeft::Days(1)), 1);
+        assert_eq!(category(DaysLeft::NoSalesYet), 2);
+    }
+
+    #[test]
+    fn settings_validation_rejects_negative_values_and_allows_zero_budget() {
+        let items = [sell_item(
+            40,
+            0,
+            Some(70),
+            vec![order(isk(1_000), 100)],
+            isk(1_000),
+            isk(500),
+            m3(1),
+        )];
+        let negative_max = RestockSettings {
+            max_per_item: tt_money(-1),
+            ..RestockSettings::default()
+        };
+        assert_eq!(
+            restock(&items, &negative_max),
+            Err(RestockError::OutOfRange)
+        );
+
+        let negative_budget = RestockSettings {
+            budget: Some(tt_money(-1)),
+            ..RestockSettings::default()
+        };
+        assert_eq!(
+            restock(&items, &negative_budget),
+            Err(RestockError::OutOfRange)
+        );
+
+        let negative_cargo = RestockSettings {
+            cargo: Some(tt_volume(-1)),
+            ..RestockSettings::default()
+        };
+        assert_eq!(
+            restock(&items, &negative_cargo),
+            Err(RestockError::OutOfRange)
+        );
+
+        let zero_budget = RestockSettings {
+            budget: Some(Money::ZERO),
+            ..RestockSettings::default()
+        };
+        let result = restock(&items, &zero_budget).unwrap();
+        assert_eq!(result.rows[0].to_buy, 0);
+        assert_eq!(result.rows[0].cap, Some(CapReason::Budget));
+    }
+
+    #[test]
+    fn item_validation_rejects_negative_volume_and_allows_zero_volume() {
+        let negative = [item(
+            41,
+            0,
+            Some(70),
+            None,
+            isk(1_000),
+            isk(100),
+            tt_volume(-1),
+        )];
+        assert_eq!(
+            restock(&negative, &RestockSettings::default()),
+            Err(RestockError::OutOfRange)
+        );
+
+        let zero = [item(
+            42,
+            0,
+            Some(70),
+            None,
+            isk(1_000),
+            isk(100),
+            Volume::default(),
+        )];
+        let result = restock(&zero, &RestockSettings::default()).unwrap();
+        assert_eq!(result.rows[0].to_buy, 70);
+        assert_eq!(result.rows[0].volume, Volume::default());
+    }
+
+    #[test]
+    fn empty_sell_orders_check_unit_cost_sign() {
+        let positive = [sell_item(
+            43,
+            0,
+            Some(70),
+            Vec::new(),
+            isk(1_000),
+            isk(500),
+            m3(1),
+        )];
+        let result = restock(&positive, &RestockSettings::default()).unwrap();
+        assert_eq!(result.rows[0].to_buy, 0);
+        assert_eq!(result.rows[0].cap, Some(CapReason::Listed));
+
+        let zero = [sell_item(
+            44,
+            0,
+            Some(70),
+            Vec::new(),
+            Money::ZERO,
+            isk(500),
+            m3(1),
+        )];
+        let result = restock(&zero, &RestockSettings::default()).unwrap();
+        assert_eq!(result.rows[0].cap, Some(CapReason::Listed));
+
+        let negative = [sell_item(
+            45,
+            0,
+            Some(70),
+            Vec::new(),
+            tt_money(-1),
+            isk(500),
+            m3(1),
+        )];
+        assert_eq!(
+            restock(&negative, &RestockSettings::default()),
+            Err(RestockError::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn sell_orders_check_unit_cost_sign_and_reject_bad_orders() {
+        let zero_cost = [sell_item(
+            46,
+            0,
+            Some(70),
+            vec![order(isk(1_000), 100)],
+            Money::ZERO,
+            isk(100_000),
+            m3(1),
+        )];
+        let result = restock(&zero_cost, &RestockSettings::default()).unwrap();
+        assert_eq!(result.rows[0].to_buy, 70);
+        assert_eq!(result.rows[0].cap, None);
+
+        let negative_cost = [sell_item(
+            47,
+            0,
+            Some(70),
+            vec![order(isk(1_000), 100)],
+            tt_money(-1),
+            isk(100_000),
+            m3(1),
+        )];
+        assert_eq!(
+            restock(&negative_cost, &RestockSettings::default()),
+            Err(RestockError::OutOfRange)
+        );
+
+        let zero_units = [sell_item(
+            48,
+            0,
+            Some(70),
+            vec![order(isk(1_000), 0)],
+            isk(1_000),
+            isk(100),
+            m3(1),
+        )];
+        assert_eq!(
+            restock(&zero_units, &RestockSettings::default()),
+            Err(RestockError::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn allocation_orders_soonest_days_first() {
+        let items = [
+            item(50, 50, Some(70), None, isk(1_000), isk(100), m3(10)),
+            item(51, 10, Some(70), None, isk(1_000), isk(100), m3(10)),
+        ];
+        let settings = RestockSettings {
+            cargo: Some(m3(300)),
+            ..RestockSettings::default()
+        };
+        let result = restock(&items, &settings).unwrap();
+        assert_eq!((result.rows[0].to_buy, result.rows[1].to_buy), (0, 30));
+        assert_eq!(result.rows[0].cap, Some(CapReason::Cargo));
+        assert_eq!(result.rows[1].cap, Some(CapReason::Cargo));
+    }
+
+    #[test]
+    fn zero_weekly_sales_are_no_sales_not_an_error() {
+        let items = [item(52, 100, Some(0), None, isk(1_000), isk(100), m3(1))];
+        let result = restock(&items, &RestockSettings::default()).unwrap();
+        assert_eq!(result.rows[0].days_left, DaysLeft::NoSalesYet);
+        assert_eq!(result.rows[0].to_buy, 0);
+    }
+
+    #[test]
+    fn per_item_equal_to_wanted_has_no_cap() {
+        let items = [item(53, 0, Some(70), None, isk(1_000), isk(100), m3(1))];
+        let settings = RestockSettings {
+            max_per_item: isk(70_000),
+            ..RestockSettings::default()
+        };
+        let result = restock(&items, &settings).unwrap();
+        assert_eq!(result.rows[0].to_buy, 70);
+        assert_eq!(result.rows[0].cap, None);
+    }
+
+    #[test]
+    fn zero_volume_sell_item_ignores_cargo_limit() {
+        let items = [sell_item(
+            54,
+            0,
+            Some(70),
+            vec![order(isk(1_000), 100)],
+            isk(1_000),
+            isk(500),
+            Volume::default(),
+        )];
+        let settings = RestockSettings {
+            cargo: Some(m3(100)),
+            ..RestockSettings::default()
+        };
+        let result = restock(&items, &settings).unwrap();
+        assert_eq!(result.rows[0].to_buy, 70);
+        assert_eq!(result.rows[0].cap, None);
+        assert_eq!(result.rows[0].volume, Volume::default());
+    }
+
+    #[test]
+    fn zero_volume_item_ignores_cargo_limit() {
+        let items = [item(
+            55,
+            0,
+            Some(70),
+            None,
+            isk(1_000),
+            isk(100),
+            Volume::default(),
+        )];
+        let settings = RestockSettings {
+            cargo: Some(m3(100)),
+            ..RestockSettings::default()
+        };
+        let result = restock(&items, &settings).unwrap();
+        assert_eq!(result.rows[0].to_buy, 70);
+        assert_eq!(result.rows[0].cap, None);
+        assert_eq!(result.volume, Volume::default());
+    }
+
+    #[test]
+    fn sell_orders_cap_none_when_wanted_equals_listed_units() {
+        let items = [sell_item(
+            56,
+            0,
+            Some(160),
+            two_orders(),
+            isk(762_300),
+            isk(50_000),
+            m3(1),
+        )];
+        let result = restock(&items, &RestockSettings::default()).unwrap();
+        assert_eq!(result.rows[0].to_buy, 160);
+        assert_eq!(result.rows[0].cap, None);
+    }
 }

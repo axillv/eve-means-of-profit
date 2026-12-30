@@ -902,6 +902,50 @@ fn a_second_press_during_the_first_does_not_leave_the_question_open() {
 }
 
 #[test]
+fn reading_a_missing_character_does_not_read_the_shared_entry_again() {
+    let mac = Mac::with_five_old();
+    five(&mac.start("v1"));
+    five(&mac.start("v1"));
+    mac.windows();
+    let store = mac.start("v2");
+    assert_eq!(store.get(FIVE[0]).unwrap(), Some(token("R1")));
+    assert_eq!(mac.windows(), 1, "the shared entry is read once");
+    mac.inner().reads.clear();
+    assert_eq!(store.get(90_000_006).unwrap(), None);
+    assert!(
+        mac.inner().reads.is_empty(),
+        "a refresh without a newer entry reads nothing: {:?}",
+        mac.inner().reads
+    );
+}
+
+struct ProbeRacer;
+
+impl Entries for ProbeRacer {
+    fn list(&self) -> Result<Vec<Listed>, EntryError> {
+        Ok(Vec::new())
+    }
+
+    fn read(&self, _account: &str) -> Result<String, EntryError> {
+        Ok(PROBE.to_owned())
+    }
+
+    fn add(&self, _account: &str, _text: &str) -> Result<(), EntryError> {
+        Err(EntryError::Exists)
+    }
+
+    fn delete(&self, _account: &str) -> Result<(), EntryError> {
+        Err(EntryError::NotFound)
+    }
+}
+
+#[test]
+fn a_probe_entry_that_is_already_gone_is_not_a_missing_keychain() {
+    let store = SharedStore::new(Box::new(ProbeRacer));
+    assert_eq!(store.probe(), Ok(()));
+}
+
+#[test]
 fn a_check_entry_that_cannot_be_deleted_is_no_missing_keychain() {
     let mac = Mac::default();
     // The add works, the delete does not: another copy has just put its own there.
