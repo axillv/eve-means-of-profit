@@ -22,15 +22,17 @@ use crate::kit::cards::{FormRows, dialog_footer, form_rows, table_card};
 use crate::kit::controls::{choices, text_input};
 use crate::kit::fmt::{self, Separators};
 use crate::kit::numbers;
-use crate::kit::{ButtonKind, add_button, add_enabled_button};
+use crate::kit::{ButtonKind, add_button, add_enabled_button, add_small_button};
 use crate::markets::freight::{end_label, route_label};
 use crate::status::Notice;
 use crate::table::Table;
 use crate::table::model::{Cell, Column, ColumnKind, Row, SortKey};
 use crate::theme::{Style, space, text};
 
-/// How many systems the search under a route field lists.
+/// How many places the search under a route field lists.
 const SEARCH_LIMIT: usize = 10;
+/// How many of those places may be regions.
+const REGION_LIMIT: usize = 3;
 /// The most service rows the list shows before it scrolls.
 const TABLE_ROWS: usize = 12;
 /// The card width under which the editor's two columns stack, in points.
@@ -174,9 +176,9 @@ impl ServiceForm {
             editing: Some(service.id),
             name: service.name.clone(),
             from: Some(entry.route.from),
-            from_name: entry.from_name.clone(),
+            from_name: field_name(entry.route.from, &entry.from_name),
             to: Some(entry.route.to),
-            to_name: entry.to_name.clone(),
+            to_name: field_name(entry.route.to, &entry.to_name),
             from_search: Search::default(),
             to_search: Search::default(),
             route_kind: service.route_kind,
@@ -197,6 +199,14 @@ impl ServiceForm {
                 .map_or_else(String::new, |volume| fmt::field(&volume.to_plain(), sep)),
             max_collateral: money_field(card.max_collateral, sep),
         }
+    }
+}
+
+/// A saved end's name as its field writes it.
+fn field_name(end: RouteEnd, name: &str) -> String {
+    match end {
+        RouteEnd::System(_) => name.to_owned(),
+        RouteEnd::Region(_) => region_field(name),
     }
 }
 
@@ -225,8 +235,8 @@ impl ServiceForm {
     }
 }
 
-/// The Presets card: one small button per preset, with its tip on hover. Returns the index of the
-/// preset clicked this frame.
+/// The Presets card: one small button per preset in its title row, with its tip on hover. Returns
+/// the index of the preset clicked this frame.
 fn presets_card(ui: &mut Ui, style: &Style) -> Option<usize> {
     let mut picked = None;
     table_card(
@@ -239,21 +249,17 @@ fn presets_card(ui: &mut Ui, style: &Style) -> Option<usize> {
                     .color(style.text),
             );
         },
-        |_| {},
         |ui| {
-            ui.add_space(space::M);
-            ui.horizontal(|ui| {
-                ui.add_space(space::L);
-                for (index, preset) in PRESETS.iter().enumerate() {
-                    let response = add_button(ui, style, preset.name, ButtonKind::Plain)
-                        .on_hover_text(preset.tip);
-                    if response.clicked() {
-                        picked = Some(index);
-                    }
+            // The title row fills from the right, so the last preset is drawn first.
+            for (index, preset) in PRESETS.iter().enumerate().rev() {
+                let response = add_small_button(ui, style, preset.name, ButtonKind::Plain)
+                    .on_hover_text(preset.tip);
+                if response.clicked() {
+                    picked = Some(index);
                 }
-            });
-            ui.add_space(space::M);
+            }
         },
+        |_| {},
     );
     picked
 }
@@ -352,7 +358,6 @@ fn read_data(cx: &mut Shared) -> Result<Data, String> {
     })
 }
 
-/// The system at a route's end. The form picks systems only, so a region end has none.
 fn cached_system_name(sde: &Sde, id: u32, names: &mut BTreeMap<u32, String>) -> String {
     if let Some(name) = names.get(&id) {
         return name.clone();
@@ -446,7 +451,7 @@ fn draw_loaded(
     }
 
     ui.add_space(space::M);
-    // Own id scope: the card's right-side width must not share a slot with the table above.
+    // A card remembers the width of its right side per id: two in one scope would repaint for ever.
     if let Some(index) = ui.push_id("presets", |ui| presets_card(ui, style)).inner {
         action = Some(Action::NewFromPreset(index));
     }
@@ -1086,13 +1091,18 @@ fn jumps_hint(
         return "no route".to_owned();
     };
     let (RouteEnd::System(from), RouteEnd::System(to)) = (from, to) else {
-        return "depends on systems".to_owned();
+        return "varies by system".to_owned();
     };
     match map.jumps(from, to, kind) {
         Ok(Some(jumps)) => format!("from map: {jumps}"),
         Ok(None) => "no route".to_owned(),
         Err(error) => error.to_string(),
     }
+}
+
+/// A region as the From and To fields write it.
+fn region_field(name: &str) -> String {
+    format!("{name} (region)")
 }
 
 /// The top id bit marks a region. The search dropdown only carries `u32` ids, and no system id
@@ -1125,12 +1135,17 @@ fn search_end_keys(sde: Option<&Sde>, query: &str) -> Result<Vec<(u32, String)>,
 }
 
 /// Systems first, then regions. A region reads "The Forge (region)" so it is told from a system.
+/// Regions keep their places in the list: the systems take what is left.
 fn search_ends(sde: Option<&Sde>, query: &str) -> Result<Vec<(RouteEnd, String)>, String> {
     let Some(sde) = sde else {
         return Err("Load the game data to search the systems and regions.".to_owned());
     };
+    let regions = sde
+        .search_regions(query, REGION_LIMIT)
+        .map_err(|error| error.to_string())?;
+    // Cannot saturate: at most REGION_LIMIT regions were asked for, fewer than SEARCH_LIMIT.
     let ids = sde
-        .search_systems(query, SEARCH_LIMIT)
+        .search_systems(query, SEARCH_LIMIT.saturating_sub(regions.len()))
         .map_err(|error| error.to_string())?;
     let mut found = Vec::with_capacity(ids.len());
     for id in ids {
@@ -1141,15 +1156,11 @@ fn search_ends(sde: Option<&Sde>, query: &str) -> Result<Vec<(RouteEnd, String)>
         };
         found.push((RouteEnd::System(id), name));
     }
-    let regions = sde
-        .search_regions(query, SEARCH_LIMIT)
-        .map_err(|error| error.to_string())?;
     found.extend(
         regions
             .into_iter()
-            .map(|(id, name)| (RouteEnd::Region(id), format!("{name} (region)"))),
+            .map(|(id, name)| (RouteEnd::Region(id), region_field(&name))),
     );
-    found.truncate(SEARCH_LIMIT);
     Ok(found)
 }
 

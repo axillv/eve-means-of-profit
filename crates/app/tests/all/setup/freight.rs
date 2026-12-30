@@ -588,7 +588,9 @@ fn the_pushx_preset_opens_a_new_service_and_saves_its_rates() {
     let folders = Folders::new();
     let mut harness = start(&folders);
     open_section(&mut harness, "Freight services");
-    click_button(&mut harness, "PushX");
+    ui::click(&mut harness, "PushX");
+    // Fails when the cards keep asking for repaints.
+    harness.run();
     assert_eq!(field_text(&harness, "Name"), "PushX");
     choose_system(&mut harness, "From", "Search From", "jita", "Jita");
     choose_system(&mut harness, "To", "Search To", "kiainti", "Kiainti");
@@ -624,7 +626,7 @@ fn a_region_route_is_labelled_and_removed_with_its_service() {
         "forge",
         "The Forge (region)",
     );
-    assert!(ui::shown(&harness, "depends on systems"));
+    assert!(ui::shown(&harness, "varies by system"));
     type_into(&mut harness, "Contract rate", "5,000,000");
     ui::click(&mut harness, "Save");
     harness.run_steps(3);
@@ -676,5 +678,24 @@ fn a_system_service_moved_to_a_region_route_shows_the_region_names() {
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].from, RouteEnd::Region(10_000_002));
     ui::click(&mut harness, "Alliance");
-    assert!(ui::shown(&harness, "The Forge"));
+    assert!(ui::shown(&harness, "From The Forge (region)"));
+    assert!(ui::shown(&harness, "To The Forge (region)"));
+}
+
+#[test]
+fn a_search_that_finds_many_systems_still_lists_regions() {
+    let folders = Folders::new();
+    let mut harness = start(&folders);
+    open_section(&mut harness, "Freight services");
+    open_new_service(&mut harness);
+    click_button(&mut harness, "From");
+    type_into(&mut harness, "Search From", "e");
+    harness.run_steps(3);
+    let regions = harness
+        .query_all_by(|node| {
+            node.label()
+                .is_some_and(|label| label.ends_with(" (region)"))
+        })
+        .count();
+    assert!(regions > 0, "a region is offered beside the systems");
 }
