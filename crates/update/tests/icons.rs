@@ -204,6 +204,16 @@ mod tests {
                 );
             }
         }
+        let large = chunks
+            .iter()
+            .find(|(kind, _)| *kind == b"ic10")
+            .map(|(_, payload)| decode_png(payload))
+            .expect("ic10 is missing");
+        assert_eq!(large.alpha(99, 512), 0, "the margin is under 100 pixels");
+        assert_eq!(large.alpha(101, 512), 255, "the margin is over 100 pixels");
+        // The corner radius is 185.4, so its edge crosses the diagonal at 154.
+        assert_eq!(large.alpha(148, 148), 0, "the corner is too sharp");
+        assert_eq!(large.alpha(160, 160), 255, "the corner is too round");
     }
 
     #[test]

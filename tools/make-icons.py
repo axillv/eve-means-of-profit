@@ -103,7 +103,7 @@ def without_id(group: str, group_id: str) -> str:
     return re.sub(rf' id="{re.escape(group_id)}"', "", group, count=1)
 
 
-def badge_svg(viewbox: int, radius: int, mark: str) -> str:
+def badge_svg(viewbox: int, radius: float, mark: str) -> str:
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {viewbox} {viewbox}">'
         f'<rect width="{viewbox}" height="{viewbox}" rx="{radius}" fill="#131416"/>'
@@ -304,7 +304,7 @@ def render_sheet(
     """Render every icon side by side in one Chrome screenshot and crop them.
 
     Each spec is (name, svg_text, pixel_size, margin). Icons with a margin sit
-    at 80% of their canvas, centred, with a transparent border.
+    on Apple's grid: 824 of 1024, centred, with a transparent border.
     """
     positions: dict[str, int] = {}
     cells = []
@@ -314,8 +314,8 @@ def render_sheet(
         positions[name] = x
         if margin:
             image = (
-                f'<img src="{name}.svg" style="display:block;width:80%;height:80%;'
-                'margin:10%;box-sizing:border-box">'
+                f'<img src="{name}.svg" style="display:block;width:80.46875%;height:80.46875%;'
+                'margin:9.765625%;box-sizing:border-box">'
             )
         else:
             image = (
@@ -582,6 +582,8 @@ def generate() -> None:
 
     icon64_svg = badge_svg(64, 10, mark_icon)
     small32_svg = badge_svg(32, 6, mark_small)
+    # macOS rounds its corners more: 185.4 of the badge's 824 pixels.
+    mac_svg = badge_svg(64, 14.4, mark_icon)
 
     chrome = find_chrome()
     workdir = Path(tempfile.mkdtemp(prefix="make-icons-"))
@@ -594,7 +596,7 @@ def generate() -> None:
             ("ico-16", small32_svg, 16, False),
         ]
         for size in (16, 32, 64, 128, 256, 512, 1024):
-            specs.append((f"mac-{size}", icon64_svg, size, True))
+            specs.append((f"mac-{size}", mac_svg, size, True))
         rendered = render_sheet(chrome, workdir, specs)
         pngs = {name: stamp_png(data, digest) for name, data in rendered.items()}
         icon_256_png = pngs["icon-256"]
