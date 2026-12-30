@@ -1460,7 +1460,7 @@ mod tests {
         harness.remove_cursor();
         harness.run();
         crate::ui::hide_database_size(&harness);
-        harness.run_steps(1);
+        crate::ui::settle_images(&mut harness);
         harness.snapshot_options(
             "stockpiles_zoomed",
             &SnapshotOptions::default().threshold(3.0),

@@ -426,6 +426,12 @@ impl<'a> Numbers<'a> {
         .filter(|(_, amount)| *amount != Money::ZERO)
         .map(|(label, amount)| format!("{label} {}", fmt::isk(amount, self.sep)))
         .collect();
+        if parts.leftover != Money::ZERO {
+            cost.push(format!(
+                "Leftover \u{2212}{}",
+                fmt::isk(parts.leftover, self.sep)
+            ));
+        }
         cost.extend(missing(&self.economics.cost));
         [
             (!cost.is_empty()).then(|| cost.join("\n")),

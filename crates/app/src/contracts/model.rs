@@ -456,6 +456,7 @@ fn order(lines: &mut [Line]) {
 }
 
 /// What a kept contract is to its character before its row is built.
+#[derive(Clone, Copy)]
 struct Standing {
     issuer: bool,
     state: State,

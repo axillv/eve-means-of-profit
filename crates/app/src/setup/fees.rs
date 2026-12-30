@@ -27,6 +27,8 @@ use crate::status::Notice;
 use crate::theme::{Style, space};
 
 const MIN_BROKER_FEE: &str = "Minimum 100.00 ISK per order.";
+/// The hover on the row that says every character uses the read skills and standings.
+const USED_FOR_HOVER: &str = "Skills and standings per character come in a later version.";
 /// Accounting and Broker Relations, the two skills the sales tax and broker fee use.
 const ACCOUNTING: TypeId = 16_622;
 const BROKER_RELATIONS: TypeId = 3_446;
@@ -170,6 +172,7 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
             cx,
             super::Needs::SkillsAndStandings,
         );
+        used_for_row(rows, &style);
         skill_row(rows, &style, "Accounting", &mut panel.accounting);
         skill_row(
             rows,
@@ -287,6 +290,18 @@ fn results(
 pub(super) fn fee_text(rate: Rate, sep: Separators) -> String {
     let text = percent_text(rate);
     format!("{}%", fmt::field(text.trim_end_matches('%'), sep))
+}
+
+/// The row that says the skills and standings read here are used for every character, with a note
+/// on hover over the whole row.
+fn used_for_row(rows: &mut FormRows<'_>, style: &Style) {
+    rows.narrow("Used for", |ui| {
+        value(ui, style, "Every character").on_hover_text(USED_FOR_HOVER);
+        let row = ui.max_rect();
+        let _row = ui
+            .interact(row, ui.id().with("used for"), egui::Sense::hover())
+            .on_hover_text(USED_FOR_HOVER);
+    });
 }
 
 /// A row with the levels of a skill, from 0 to 5.

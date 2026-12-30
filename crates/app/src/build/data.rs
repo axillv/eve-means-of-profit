@@ -8,7 +8,7 @@ use mop_core::buylist::LinePrice;
 use mop_core::format::group_thousands;
 use mop_core::industry::{JobSplit, RecipeBook, TypeId};
 use mop_core::job_cost::JobCost;
-use mop_core::make_or_buy::{Choice, Reason};
+use mop_core::make_or_buy::{Choice, Decision, Reason};
 use mop_core::money::Money;
 use mop_core::plan::{Plan, PlanProduct};
 use mop_core::plan_cost::{CostParts, OutOfRange, PlanTotals, Valued, plan_totals, value_of};
@@ -23,7 +23,7 @@ use mop_store::reservations::PlanStock;
 use mop_store::{InventionChoice, PlanRecord, PlanSummary};
 
 use super::buy_list::{self, Bought};
-use super::costs::{self, Costs, InventionShown};
+use super::costs::{self, Costs, Holding, InventionShown};
 use super::prices::{self, Manual};
 use super::sources::Sources;
 use super::state::{self, Loaded, me_with, push_error, refresh_claims, type_name};
@@ -112,13 +112,23 @@ pub(crate) enum Why {
     Word(String),
 }
 
-/// The two ways to get one unit of a part.
+/// The two ways to get a part.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Ways {
     pub(crate) materials: Option<Money>,
     pub(crate) job: Option<Money>,
+    /// The invention cost inside `build`, per unit; only a product's build cost holds one.
+    pub(crate) invention: Option<Money>,
     pub(crate) build: Option<Money>,
     pub(crate) buy: Option<Money>,
+    /// The cost of building the decision's quantity, less the value of the spare units.
+    pub(crate) build_total: Option<Money>,
+    /// The cost of buying the decision's quantity.
+    pub(crate) buy_total: Option<Money>,
+    /// The units that building the decision's quantity makes over it.
+    pub(crate) spare: u64,
+    /// What those spare units are worth on the market.
+    pub(crate) spare_value: Option<Money>,
     /// What keeps the part from being costed, for the hover.
     pub(crate) note: Option<String>,
 }
@@ -161,6 +171,8 @@ pub(crate) struct PartRow {
     pub(crate) runs: u64,
     pub(crate) jobs: Option<JobSplit>,
     pub(crate) spare: u64,
+    /// What the plan's spare units are worth on the market; `None` without spare units or a price.
+    pub(crate) spare_value: Option<Money>,
     /// What the jobs left to run cost, by its parts.
     pub(crate) job_cost: Option<JobCost>,
     /// The ME it is built at; `None` for a bought part and a reaction.
@@ -503,10 +515,15 @@ pub(crate) struct Worked {
 }
 
 /// Works out the plan of `loaded`. The error is the one line that says why there is none.
-pub(crate) fn work(loaded: &Loaded, sources: &Sources, cx: &mut Shared) -> Result<Worked, String> {
+pub(crate) fn work(
+    loaded: &Loaded,
+    sources: &Sources,
+    holding: Holding<'_>,
+    cx: &mut Shared,
+) -> Result<Worked, String> {
     let plan = state::plan_loaded(loaded, sources, cx)?;
     let now = (cx.clock)();
-    let costs = costs::compute(loaded, sources, &plan, cx);
+    let costs = costs::compute(loaded, sources, &plan, holding, cx);
     let lines = costs::counted_lines(&costs.inventions);
     let bought = buy_list::work(
         loaded,
@@ -569,7 +586,7 @@ fn show_plan(
         skills: skills_choice(None, sources, cx),
         blueprints: Vec::new(),
     };
-    let worked = match work(loaded, sources, cx) {
+    let worked = match work(loaded, sources, Holding::Plan, cx) {
         Ok(worked) => worked,
         Err(error) => {
             shown.economics = Economics::unknown(&error);
@@ -610,14 +627,14 @@ pub(crate) fn economics(loaded: &Loaded, sources: &Sources, cx: &mut Shared) -> 
         made: BTreeMap::new(),
         ..loaded.clone()
     };
-    let worked = match work(&whole, sources, cx) {
+    let worked = match work(&whole, sources, Holding::Plan, cx) {
         Ok(worked) => worked,
         Err(reason) => return Economics::unknown(&reason),
     };
     if loaded.made.is_empty() {
         return add_up(&whole, sources, &worked, &worked, cx);
     }
-    match work(loaded, sources, cx) {
+    match work(loaded, sources, Holding::Plan, cx) {
         Ok(left) => add_up(&whole, sources, &worked, &left, cx),
         Err(reason) => Economics::unknown(&reason),
     }
@@ -627,19 +644,25 @@ pub(crate) fn economics(loaded: &Loaded, sources: &Sources, cx: &mut Shared) -> 
 /// product sells for, so it is not read here.
 fn sold_value(loaded: &Loaded, sources: &Sources) -> Result<Valued, OutOfRange> {
     let rule = loaded.record.price_rule;
-    let sell_prices: BTreeMap<TypeId, Money> = loaded
-        .products
-        .iter()
-        .filter_map(|product| {
-            let live = prices::live(&sources.held, product.type_id, rule)?;
-            Some((product.type_id, live.per_unit))
-        })
-        .collect();
+    let sell_prices = costs::market_prices(
+        sources,
+        rule,
+        loaded.products.iter().map(|product| product.type_id),
+    );
     let units = loaded
         .products
         .iter()
         .map(|product| (product.type_id, product.quantity));
     value_of(units, &sell_prices)
+}
+
+/// What the jobs of `plan` make over what it needs, at market prices. A spare unit without a price
+/// is worth nothing.
+fn leftover_value(plan: &Plan, sources: &Sources, rule: PriceRule) -> Result<Valued, OutOfRange> {
+    let spare_prices =
+        costs::market_prices(sources, rule, plan.steps.iter().map(|step| step.type_id));
+    let spare = plan.steps.iter().map(|step| (step.type_id, step.spare));
+    value_of(spare, &spare_prices)
 }
 
 /// Adds up `worked`, the whole plan, of which `left` is still to do.
@@ -692,12 +715,13 @@ fn add_up(
         .filter_map(|(type_id, _)| Some((*type_id, price_of(*type_id)?)))
         .collect();
     let held = value_of(used, &used_prices);
+    let leftover = leftover_value(&worked.plan, sources, rule);
     let jobs = job_figure(worked, cx);
     let fees = fees_figure(&worked.costs, cx).unwrap_or(Figure {
         value: Some(Money::ZERO),
         missing: Vec::new(),
     });
-    let (Ok(sold), Ok(held)) = (sold, held) else {
+    let (Ok(sold), Ok(held), Ok(leftover)) = (sold, held, leftover) else {
         return Economics::unknown(RANGE);
     };
     let mut name = |type_id: TypeId| type_name(type_id, cx.sde.as_ref(), &mut cx.notices);
@@ -727,6 +751,7 @@ fn add_up(
         jobs: job_total,
         invention: fee_total,
         from_stock: held.value,
+        leftover: leftover.value,
     };
     let Ok(PlanTotals { cost, sell, profit }) = plan_totals(&parts, sold.value) else {
         return Economics::unknown(RANGE);
@@ -827,9 +852,20 @@ fn part_rows(
     cx: &mut Shared,
 ) -> Vec<PartRow> {
     let linked = linked_units(loaded, cx);
+    let spare_prices = costs::market_prices(
+        sources,
+        loaded.record.price_rule,
+        worked.plan.steps.iter().map(|step| step.type_id),
+    );
     tree::tree(&worked.plan, &sources.recipes, &loaded.products)
         .iter()
-        .map(|line| part_row(line, &linked, loaded, game, worked, cx))
+        .map(|line| PartRow {
+            spare_value: line
+                .step
+                .filter(|step| step.spare > 0)
+                .and_then(|step| spare_prices.get(&step.type_id)?.checked_mul_qty(step.spare)),
+            ..part_row(line, &linked, loaded, game, worked, cx)
+        })
         .collect()
 }
 
@@ -920,6 +956,7 @@ fn part_row(
         runs,
         jobs,
         spare,
+        spare_value: None,
         job_cost: worked
             .costs
             .jobs
@@ -955,7 +992,20 @@ fn why(
     sde: Option<&Sde>,
 ) -> (Why, bool) {
     if product {
-        return (Why::Product, false);
+        // A product is always built, so it is never held against the player's choice.
+        let why = worked
+            .costs
+            .decisions
+            .get(&line.type_id)
+            .map_or(Why::Product, |decision| {
+                let both = decision.build_total.is_some() && decision.buy_total.is_some();
+                if both && invention_uncounted(line.type_id, worked) {
+                    Why::Word("No invention".to_owned())
+                } else {
+                    compared(decision)
+                }
+            });
+        return (why, false);
     }
     if line.recipe.is_none() {
         return (Why::Word(kind_word(line.type_id, sde)), false);
@@ -991,6 +1041,28 @@ fn why(
     (tree::reason(decision), false)
 }
 
+/// Whether a type is invented and some of what that costs could not be counted.
+fn invention_uncounted(type_id: TypeId, worked: &Worked) -> bool {
+    matches!(
+        worked.costs.inventions.parts.get(&type_id),
+        Some(
+            InventionShown::Unavailable(_)
+                | InventionShown::Counted {
+                    fee_note: Some(_),
+                    ..
+                }
+        )
+    )
+}
+
+/// How building a product compares with buying it.
+fn compared(decision: &Decision) -> Why {
+    match (decision.choice, &decision.reason) {
+        (Choice::Buy, Reason::Cheaper) => tree::against(decision),
+        _ => tree::reason(decision),
+    }
+}
+
 /// What an item without a recipe is, in one or two words.
 fn kind_word(type_id: TypeId, sde: Option<&Sde>) -> String {
     let word = || {
@@ -1005,7 +1077,7 @@ fn kind_word(type_id: TypeId, sde: Option<&Sde>) -> String {
     word().unwrap_or_else(|| "No recipe".to_owned())
 }
 
-/// What one unit costs built and bought, from the decision's totals.
+/// What a part costs built and bought, per unit and in all, from the decision's totals.
 fn ways(line: &Line<'_>, worked: &Worked) -> Ways {
     let note = worked.costs.messages.get(&line.type_id).cloned();
     let Some(decision) = worked.costs.decisions.get(&line.type_id) else {
@@ -1015,21 +1087,38 @@ fn ways(line: &Line<'_>, worked: &Worked) -> Ways {
         };
     };
     let per_unit = |total: Money| total.checked_div_qty(decision.quantity);
-    // The step's own job cost is at the decision's quantity only while that is what it builds.
-    let job_total = line
-        .step
-        .filter(|step| step.to_build == decision.quantity)
-        .and_then(|_| worked.costs.jobs.get(&line.type_id))
-        .and_then(|outcome| outcome.as_ref().ok())
-        .map(|step| step.cost.total);
-    let materials_total = job_total
+    let extra = worked
+        .costs
+        .extra
+        .get(&line.type_id)
+        .copied()
+        .unwrap_or(Money::ZERO);
+    let spare_value = decision.spare_value.unwrap_or(Money::ZERO);
+    let materials_total = decision
+        .job_total
         .zip(decision.build_total)
-        .and_then(|(job, build)| build.checked_sub(job));
+        .and_then(|(job, build)| {
+            build
+                .checked_sub(job)?
+                .checked_sub(extra)?
+                .checked_add(spare_value)
+        });
+    // A product's build total without its invention cost is not what building it costs.
+    let build_total = decision
+        .build_total
+        .filter(|_| !(line.depth == 0 && invention_uncounted(line.type_id, worked)));
     Ways {
         materials: materials_total.and_then(per_unit),
-        job: job_total.and_then(per_unit),
-        build: decision.build_total.and_then(per_unit),
+        job: decision.job_total.and_then(per_unit),
+        invention: build_total
+            .and(worked.costs.extra.get(&line.type_id).copied())
+            .and_then(per_unit),
+        build: build_total.and_then(per_unit),
         buy: decision.buy_total.and_then(per_unit),
+        build_total,
+        buy_total: decision.buy_total,
+        spare: decision.spare,
+        spare_value: decision.spare_value,
         note,
     }
 }
@@ -1120,20 +1209,65 @@ pub(crate) fn count_text(value: u64) -> String {
     i64::try_from(value).map_or_else(|_| value.to_string(), group_thousands)
 }
 
-/// The build set with the cheaper side taken on every row, worked out again until nothing moves:
-/// building one part brings its own materials into the plan.
+/// The build set with the cheaper side taken on every part, worked out again until nothing moves:
+/// building one part brings its own materials into the plan. Products are always built, so they
+/// are left as they are.
 pub(crate) fn settle(loaded: &Loaded, sources: &Sources, cx: &mut Shared) -> BTreeSet<TypeId> {
+    take_cheaper_sides(loaded, sources, Holding::Nothing, cx, |worked| {
+        tree::tree(&worked.plan, &sources.recipes, &loaded.products)
+            .iter()
+            .map(|line| line.type_id)
+            .filter(|type_id| !is_product(&loaded.products, *type_id))
+            .collect()
+    })
+}
+
+/// The build set after a part was switched to build, with the cheaper side taken on every part that
+/// came into the plan with it. The parts that were in the plan `before` keep their side, and so do
+/// the ones the player switched.
+pub(crate) fn settle_entered(
+    loaded: &Loaded,
+    before: &BTreeSet<TypeId>,
+    sources: &Sources,
+    cx: &mut Shared,
+) -> BTreeSet<TypeId> {
+    take_cheaper_sides(loaded, sources, Holding::Parts(before), cx, |worked| {
+        plan_types(&worked.plan)
+            .into_iter()
+            .filter(|type_id| {
+                !before.contains(type_id)
+                    && !loaded.by_you.contains(type_id)
+                    && !is_product(&loaded.products, *type_id)
+            })
+            .collect()
+    })
+}
+
+/// Every type a plan builds or buys.
+pub(crate) fn plan_types(plan: &Plan) -> BTreeSet<TypeId> {
+    plan.steps
+        .iter()
+        .map(|step| step.type_id)
+        .chain(plan.buy.iter().map(|line| line.type_id))
+        .collect()
+}
+
+/// Takes the cheaper side on the types `open` names, until nothing moves.
+fn take_cheaper_sides(
+    loaded: &Loaded,
+    sources: &Sources,
+    holding: Holding<'_>,
+    cx: &mut Shared,
+    open: impl Fn(&Worked) -> BTreeSet<TypeId>,
+) -> BTreeSet<TypeId> {
     /// Each pass settles one more level of the chain, and no chain in the game is this deep.
     const PASSES: usize = 12;
     let mut settled = loaded.clone();
     for _ in 0..PASSES {
-        let Ok(worked) = work(&settled, sources, cx) else {
+        let Ok(worked) = work(&settled, sources, holding, cx) else {
             break;
         };
-        let rows: BTreeSet<TypeId> = tree::tree(&worked.plan, &sources.recipes, &settled.products)
-            .iter()
-            .map(|line| line.type_id)
-            .collect();
+        let rows = open(&worked);
         match tree::app_choices(&settled.record.build, &worked.costs.decisions, &rows) {
             Some(build) => settled.record.build = build,
             None => break,
@@ -1717,5 +1851,242 @@ mod tests {
         assert_eq!(switched(&cx), BTreeSet::from([HOBGOBLIN_II]));
         let plan = cx.store.plan(id).expect("read").expect("the plan");
         assert_eq!(plan.build, BTreeSet::from([HOBGOBLIN_II]));
+    }
+
+    const HOBGOBLIN_II_PARTS: [(TypeId, &str); 10] = [
+        (HOBGOBLIN_I, "27500.00"),
+        (9_834, "10450.00"),
+        (9_848, "39990.00"),
+        (11_399, "2150.00"),
+        (11_481, "478.60"),
+        (11_688, "30900.00"),
+        (TRITANIUM, "4.00"),
+        (35, "10.00"),
+        (37, "50.00"),
+        (38, "800.00"),
+    ];
+
+    /// The adjusted prices EVE's cost data gives, in ISK.
+    fn adjusted_prices(cx: &mut Shared) {
+        use mop_esi::industry::MarketPrice;
+        let prices = [
+            (11_399, "17000"),
+            (11_688, "30000"),
+            (9_834, "10000"),
+            (HOBGOBLIN_I, "30000"),
+            (9_848, "40000"),
+            (11_481, "500"),
+            (TRITANIUM, "4"),
+            (35, "10"),
+            (37, "50"),
+            (38, "800"),
+        ]
+        .into_iter()
+        .map(|(type_id, price)| {
+            let price = MarketPrice {
+                adjusted: Some(isk(price)),
+                average: None,
+            };
+            (type_id, price)
+        })
+        .collect();
+        if let Some(fetched) = cx.industry.prices.as_mut() {
+            fetched.data = prices;
+        }
+    }
+
+    /// A saved plan for `product` at the Raitaru in Jita, with the given market.
+    fn plan_in_jita(
+        dir: &TempDir,
+        product: PlanProduct,
+        market: &[(TypeId, &str)],
+    ) -> (Shared, PageData, Option<i64>) {
+        let mut cx = shared(dir);
+        hold_prices(&cx, market);
+        let facility = facility_in_jita(&mut cx);
+        let mut first = first_record(
+            "In Jita".to_owned(),
+            product,
+            PriceRule::SellFivePercent,
+            BTreeSet::new(),
+        );
+        first.manufacturing = Some(facility);
+        let id = cx
+            .store
+            .create_plan(&first, NOW)
+            .expect("the plan is saved");
+        (cx, PageData::default(), Some(id))
+    }
+
+    fn shown_after(data: &mut PageData, selected: &mut Option<i64>, cx: &mut Shared) -> Shown {
+        data.ensure(selected, cx);
+        data.shown.clone().expect("the plan is shown")
+    }
+
+    fn part_of(shown: &Shown, type_id: TypeId) -> &PartRow {
+        shown
+            .parts
+            .iter()
+            .find(|row| row.type_id == type_id)
+            .expect("the row")
+    }
+
+    /// How much less building the row's part costs than buying it.
+    fn saving(row: &PartRow) -> Money {
+        let buy = row.ways.buy_total.expect("a buy total");
+        let build = row.ways.build_total.expect("a build total");
+        buy.checked_sub(build).expect("in range")
+    }
+
+    fn saved_build(cx: &mut Shared, id: i64) -> BTreeSet<TypeId> {
+        cx.store.plan(id).expect("read").expect("the plan").build
+    }
+
+    #[test]
+    fn building_a_part_lowers_the_cost_by_the_difference_its_row_shows() {
+        let dir = TempDir::new().expect("a temp folder");
+        let drones = PlanProduct {
+            type_id: HOBGOBLIN_II,
+            quantity: 10,
+        };
+        let (mut cx, mut data, mut selected) = plan_in_jita(&dir, drones, &HOBGOBLIN_II_PARTS);
+        adjusted_prices(&mut cx);
+        let id = selected.expect("a plan is selected");
+        let before = shown_after(&mut data, &mut selected, &mut cx);
+        let row = part_of(&before, HOBGOBLIN_I);
+        assert!(!row.built);
+        assert_eq!(row.ways.build, Some(isk("4270.70")));
+        assert_eq!(row.ways.buy, Some(isk("27500.00")));
+        assert_eq!(saving(row), isk("232293.00"));
+        assert_eq!((row.ways.spare, row.ways.spare_value), (0, None));
+        assert_eq!(before.economics.cost.value, Some(isk("1240273.00")));
+        assert_eq!(before.job_cost.value, Some(isk("125587")));
+
+        let click = Change::Make(HOBGOBLIN_I, true);
+        actions::change(id, click, &data.game, &mut cx);
+        let after = shown_after(&mut data, &mut selected, &mut cx);
+        assert_eq!(after.economics.cost.value, Some(isk("1007980.00")));
+        assert_eq!(after.job_cost.value, Some(isk("129434")));
+        assert_eq!(saved_build(&mut cx, id), BTreeSet::from([HOBGOBLIN_I]));
+
+        // A product is always built, so taking the cheaper sides leaves it out of the parts.
+        actions::change(id, Change::Reset, &data.game, &mut cx);
+        assert!(!saved_build(&mut cx, id).contains(&HOBGOBLIN_II));
+        assert!(cx.notices.is_empty(), "{:?}", cx.notices);
+    }
+
+    #[test]
+    fn a_part_that_comes_in_with_a_click_starts_on_its_cheaper_side() {
+        const ACCELERATOR: TypeId = 11_688;
+        const CARBONIDE: TypeId = 16_670;
+        // A reaction of 10,000 units, of which the ten accelerators need 310. At 100 a unit the
+        // rest is worth more than the materials; at 0.50 buying the 310 is cheaper.
+        for (carbonide, built) in [("100.00", true), ("0.50", false)] {
+            let dir = TempDir::new().expect("a temp folder");
+            let drones = PlanProduct {
+                type_id: HOBGOBLIN_II,
+                quantity: 10,
+            };
+            let mut market = HOBGOBLIN_II_PARTS.to_vec();
+            market.extend([
+                (CARBONIDE, carbonide),
+                (16_679, "400.00"),
+                (16_682, "500.00"),
+                (4_247, "1000.00"),
+                (16_655, "10.00"),
+                (16_659, "10.00"),
+            ]);
+            let (mut cx, mut data, mut selected) = plan_in_jita(&dir, drones, &market);
+            adjusted_prices(&mut cx);
+            if let Some(systems) = cx.industry.systems.as_mut() {
+                for indices in systems.data.values_mut() {
+                    indices.reaction = Some(mop_core::money::Rate::from_ppm(1_400));
+                }
+            }
+            let athanor = mop_sde::Facility {
+                structure: Some(35_835),
+                security: mop_sde::Security::Low,
+                rigs: Vec::new(),
+            };
+            let reactions = cx.store.add_facility("Athanor", &athanor).expect("saved");
+            let costs = mop_store::FacilityCosts {
+                system: Some(30_000_142),
+                tax: Some(mop_core::money::Rate::from_ppm(10_000)),
+            };
+            cx.store
+                .set_facility_costs(reactions, &costs)
+                .expect("saved");
+            let id = selected.expect("a plan is selected");
+            let mut record = cx.store.plan(id).expect("read").expect("the plan");
+            record.reactions = Some(reactions);
+            // The side saved for a part that is not in the plan yet does not decide it.
+            if !built {
+                record.build.insert(CARBONIDE);
+            }
+            cx.store.save_plan(&record, NOW).expect("saved");
+
+            let before = shown_after(&mut data, &mut selected, &mut cx);
+            assert!(before.parts.iter().all(|row| row.type_id != CARBONIDE));
+            let difference = saving(part_of(&before, ACCELERATOR));
+            let click = Change::Make(ACCELERATOR, true);
+            actions::change(id, click, &data.game, &mut cx);
+            let after = shown_after(&mut data, &mut selected, &mut cx);
+
+            assert_eq!(part_of(&after, CARBONIDE).built, built, "at {carbonide}");
+            assert_eq!(saved_build(&mut cx, id).contains(&CARBONIDE), built);
+            assert_eq!(
+                state::switched(&cx.store, id).expect("the parts read"),
+                BTreeSet::from([ACCELERATOR])
+            );
+            let fell = before
+                .economics
+                .cost
+                .value
+                .expect("a cost")
+                .checked_sub(after.economics.cost.value.expect("a cost"));
+            assert_eq!(fell, Some(difference), "at {carbonide}");
+            assert!(cx.notices.is_empty(), "{:?}", cx.notices);
+        }
+    }
+
+    #[test]
+    fn what_a_product_job_makes_over_the_plan_is_taken_off_the_cost() {
+        const RAM: TypeId = 11_481;
+        let dir = TempDir::new().expect("a temp folder");
+        let ram = PlanProduct {
+            type_id: RAM,
+            quantity: 150,
+        };
+        let market = [
+            (RAM, "478.60"),
+            (TRITANIUM, "4.00"),
+            (35, "10.00"),
+            (36, "40.00"),
+            (37, "50.00"),
+            (38, "800.00"),
+        ];
+        let (mut cx, mut data, mut selected) = plan_in_jita(&dir, ram, &market);
+        let shown = shown_after(&mut data, &mut selected, &mut cx);
+        // Two runs make 200: 96,554 of minerals, less the 50 spare at 478.60.
+        let money = &shown.economics;
+        assert_eq!(money.parts.to_buy, isk("96554.00"));
+        assert_eq!(money.parts.leftover, isk("23930.00"));
+        assert_eq!(money.cost.value, Some(isk("72624.00")));
+        assert_eq!(money.sell.value, Some(isk("71790.00")));
+        assert_eq!(money.profit.value, Some(isk("-834.00")));
+
+        let row = part_of(&shown, RAM);
+        assert_eq!((row.spare, row.spare_value), (50, Some(isk("23930.00"))));
+        assert_eq!(row.ways.build_total, Some(isk("72624.00")));
+        assert_eq!(row.ways.buy_total, Some(isk("71790.00")));
+        assert_eq!(
+            (row.ways.spare, row.ways.spare_value),
+            (50, Some(isk("23930.00")))
+        );
+        // The minerals alone, per unit: 96,554 over 150.
+        assert_eq!(row.ways.materials, Some(isk("643.6933")));
+        // Buying is 1% cheaper, and a product cannot be switched.
+        assert_eq!(row.why, Why::Dearer(1));
+        assert!(!row.against && !shown.can_reset);
     }
 }

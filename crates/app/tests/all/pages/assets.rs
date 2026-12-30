@@ -815,13 +815,7 @@ fn pair_value_pos(harness: &Harness<'_, App>, label: &str) -> egui::Pos2 {
 const PLACES_ALL: &[(&str, &str)] = &[
     ("All places", "5.38B"),
     ("Heimatar", "3.16B"),
-    ("Amamake", "2.6B"),
-    ("Amamake Keepstar", "2.6B"),
-    ("Rens", "554.5M"),
-    ("Rens VI", "554.5M"),
     ("The Forge", "2.22B"),
-    ("Jita", "2.22B"),
-    ("Jita 4-4", "2.22B"),
 ];
 
 const ROWS_ALL: &[(&str, &[&str])] = &[
@@ -902,10 +896,6 @@ const PLACES_AMA: &[(&str, &str)] = &[
     ("Muninn parts", "224.7M"),
     ("Stabber Fleet Issue", "2.7M"),
     ("Rens", "554.5M"),
-    ("Rens VI", "554.5M"),
-    ("The Forge", "2.22B"),
-    ("Jita", "2.22B"),
-    ("Jita 4-4", "2.22B"),
 ];
 
 const ROWS_AMA: &[(&str, &[&str])] = &[
@@ -1025,6 +1015,8 @@ fn assets_place_picture_shows_the_keepstar_and_the_unpriced_hover() {
     let (env, jeve) = assets_env();
     let mut harness = start_assets(&env, &jeve, vec2(1280.0, 720.0));
     open_assets(&mut harness);
+    click_place(&mut harness, "Heimatar");
+    click_place(&mut harness, "Amamake");
     click_place(&mut harness, "Amamake Keepstar");
 
     for text in [
@@ -1218,6 +1210,8 @@ fn assets_zoomed_keeps_the_page_rows_and_both_searches_usable() {
         .expect("the Muninn value");
     assert!(value.right() <= 824.0, "Value is in sight: {value:?}");
 
+    click_place(&mut harness, "Heimatar");
+    click_place(&mut harness, "Amamake");
     click_place(&mut harness, "Amamake Keepstar");
     assert!(shown(&harness, "18"), "picking the Keepstar still works");
     click_place(&mut harness, "All places");
@@ -1233,10 +1227,36 @@ fn assets_zoomed_keeps_the_page_rows_and_both_searches_usable() {
 }
 
 #[test]
+fn collapsed_and_opened_places_come_back_after_a_restart() {
+    let (env, jeve) = assets_env();
+    let mut harness = start_assets(&env, &jeve, vec2(1280.0, 720.0));
+    open_assets(&mut harness);
+
+    click(&mut harness, "Expand all");
+    assert!(
+        shown_in_places(&harness, "Jita 4-4"),
+        "Expand all opens the deeper rows"
+    );
+    click(&mut harness, "Collapse all");
+    assert_places(&harness, PLACES_ALL);
+
+    click_place(&mut harness, "Heimatar");
+    click_place(&mut harness, "Amamake");
+    click_place(&mut harness, "Amamake Keepstar");
+    assert_places(&harness, PLACES_AMA);
+    drop(harness);
+
+    let mut harness = start_assets(&env, &jeve, vec2(1280.0, 720.0));
+    open_assets(&mut harness);
+    assert_places(&harness, PLACES_AMA);
+}
+
+#[test]
 fn the_characters_filter_changes_everything_and_survives_a_restart() {
     let (env, jeve) = assets_env();
     let mut harness = start_assets(&env, &jeve, vec2(1280.0, 720.0));
     open_assets(&mut harness);
+    click(&mut harness, "Expand all");
 
     click(&mut harness, "Characters All");
     click_role_label(&mut harness, Role::CheckBox, "Tamo Rhul");
@@ -1276,6 +1296,7 @@ fn the_prices_chip_changes_the_values_and_saves_the_rule() {
     let (env, jeve) = assets_env();
     let mut harness = start_assets(&env, &jeve, vec2(1280.0, 720.0));
     open_assets(&mut harness);
+    click(&mut harness, "Expand all");
 
     click(&mut harness, "Prices Forge sell 5%");
     click_role_label(&mut harness, Role::Button, "Forge buy max");
@@ -1314,6 +1335,7 @@ fn naming_the_structure_from_its_menu_changes_its_row_and_saves_it() {
     let (env, jeve) = assets_env();
     let mut harness = start_assets(&env, &jeve, vec2(1280.0, 720.0));
     open_assets(&mut harness);
+    click(&mut harness, "Expand all");
 
     right_click_place(&mut harness, "Amamake Keepstar");
     click(&mut harness, "Name this structure…");
