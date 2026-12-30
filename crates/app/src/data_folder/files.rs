@@ -271,17 +271,28 @@ fn is_saved_answer(name: &str) -> bool {
             .is_some_and(is_number)
 }
 
-/// A file of `images/`: a kept icon, portrait or login button.
+/// A file of `images/`: a kept icon, portrait, SKIN icon or login button, or the SKIN icon index.
 fn is_picture(name: &str) -> bool {
     let name = name.strip_suffix(".tmp").unwrap_or(name);
     if matches!(name, "login-white-large.png" | "login-black-large.png") {
         return true;
     }
+    if let Some(build) = name
+        .strip_prefix("skins-index-")
+        .and_then(|rest| rest.strip_suffix(".txt"))
+    {
+        return is_number(build);
+    }
     let Some(stem) = name.strip_suffix(".png") else {
         return false;
     };
     if let Some(rest) = stem.strip_prefix("types-") {
-        return rest.strip_suffix("-icon").is_some_and(is_number);
+        return ["-icon", "-bp", "-relic"]
+            .iter()
+            .any(|kind| rest.strip_suffix(kind).is_some_and(is_number));
+    }
+    if let Some(material) = stem.strip_prefix("skins-") {
+        return material == "grey" || is_number(material);
     }
     stem.strip_prefix("characters-")
         .and_then(|rest| rest.split_once("-portrait"))
@@ -722,6 +733,16 @@ mod tests {
             "esi/tokens.json",
             "images/types-34-icon.png",
             "images/types-34-icon.png.tmp",
+            "images/types-683-bp.png",
+            "images/types-683-bp.png.tmp",
+            "images/types-99902-relic.png",
+            "images/types-99902-relic.png.tmp",
+            "images/skins-2555.png",
+            "images/skins-2555.png.tmp",
+            "images/skins-grey.png",
+            "images/skins-grey.png.tmp",
+            "images/skins-index-3857798.txt",
+            "images/skins-index-3857798.txt.tmp",
             "images/characters-90000001-portrait.png",
             "images/characters-90000001-portrait-64.png",
             "images/login-white-large.png",
@@ -757,6 +778,13 @@ mod tests {
             "esi/data-.json",
             "images/holiday.png",
             "images/types-x-icon.png",
+            "images/types-x-bp.png",
+            "images/types-34-render.png",
+            "images/skins-mine.png",
+            "images/skins-grey.txt",
+            "images/skins-index-.txt",
+            "images/skins-index-old.txt",
+            "images/skins-index-3857798.png",
             "images/nested/types-34-icon.png",
             "update/readme.txt",
             "update/previous/other-program",

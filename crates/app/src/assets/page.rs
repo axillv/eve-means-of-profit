@@ -26,6 +26,7 @@ use crate::kit::frame::{self, Header, Pair, ValueTone};
 use crate::kit::notes::{self, Receipt};
 use crate::kit::numbers;
 use crate::kit::one_of::one_of;
+use crate::kit::{ButtonKind, add_small_button};
 use crate::rail::Page;
 use crate::session::Source;
 use crate::status::Notice;
@@ -36,7 +37,9 @@ use crate::theme::{Style, space, text, width};
 use crate::wallet::page::age_words;
 
 use super::data::{self, StoreInputs};
-use super::model::{self, Facts, Group, GroupDetail, Items, PlaceRow, Places, Spot, Stack, Totals};
+use super::model::{
+    self, Facts, Folds, Group, GroupDetail, Items, PlaceRow, Places, Spot, Stack, Totals,
+};
 use super::name_dialog::{self, Dialog};
 
 /// The setting holding the ticked characters of the Assets page.
@@ -49,6 +52,8 @@ const GROUP_SETTING: &str = "assets.group";
 const COLUMNS_SETTING: &str = "assets.columns";
 /// The price columns that start hidden, until the player shows them.
 const PRICE_OFF: [&str; 3] = ["forge_sell", "forge_buy", "sell_average"];
+/// The setting holding the Places tree's folds.
+const FOLDS_SETTING: &str = "assets.places.folds";
 /// The line shown when the facts could not be read.
 const LOAD_ERROR: &str = "Assets failed to load.";
 /// The notice shown once when a value does not fit in money.
@@ -100,6 +105,7 @@ struct Actions {
     new_group: Option<Group>,
     name_structure: Option<LocationId>,
     set_item: Option<TypeId>,
+    folds: Option<Folds>,
 }
 
 /// The open one-of menus and the last drawn rectangle of each popup.
@@ -149,7 +155,7 @@ pub struct AssetsPage {
     spot: Spot,
     place_search: String,
     item_search: String,
-    folds: BTreeMap<Spot, bool>,
+    folds: Folds,
     group: Group,
     menus: Menus,
     dialog: Option<Dialog>,
@@ -183,7 +189,7 @@ impl Default for AssetsPage {
             spot: Spot::All,
             place_search: String::new(),
             item_search: String::new(),
-            folds: BTreeMap::new(),
+            folds: Folds::default(),
             group: Group::None,
             menus: Menus::default(),
             dialog: None,
@@ -292,6 +298,13 @@ fn read_settings(cx: &mut Shared, page: &mut AssetsPage) {
     }
     match cx.store.setting(GROUP_SETTING) {
         Ok(Some(text)) => page.group = Group::from_setting(&text),
+        Ok(None) => {}
+        Err(error) => cx.notices.push(Notice::error(format!(
+            "Could not read the settings: {error}"
+        ))),
+    }
+    match cx.store.setting(FOLDS_SETTING) {
+        Ok(Some(text)) => page.folds = Folds::from_text(&text),
         Ok(None) => {}
         Err(error) => cx.notices.push(Notice::error(format!(
             "Could not read the settings: {error}"
@@ -898,13 +911,22 @@ fn draw_places(
     actions: &mut Actions,
 ) {
     let mut outcome = PlaceOutcome::default();
+    let mut expand_all = false;
+    let mut collapse_all = false;
     table_card(
         ui,
         style,
         |ui| {
             card_title(ui, style, "Places");
         },
-        |_| {},
+        |ui| {
+            if add_small_button(ui, style, "Collapse all", ButtonKind::Plain).clicked() {
+                collapse_all = true;
+            }
+            if add_small_button(ui, style, "Expand all", ButtonKind::Plain).clicked() {
+                expand_all = true;
+            }
+        },
         |ui| {
             let spacing = ui.spacing().item_spacing;
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -993,28 +1015,30 @@ fn draw_places(
                         let rect = Rect::from_min_size(pos2(origin.x, top), vec2(row_width, row_h));
                         let selected = entry.spot == page.spot;
                         // A search shows its rows whatever the folds, so its arrows are open.
-                        let folded = !searching
-                            && page.folds.get(&entry.spot).copied().unwrap_or(!matches!(
-                                entry.spot,
-                                Spot::All | Spot::Region(_) | Spot::System(_)
-                            ));
+                        let folded = !searching && page.folds.folded(&entry.spot);
                         draw_place_row(ui, style, sep, entry, selected, folded, rect, &mut outcome);
                     }
                 });
             ui.spacing_mut().item_spacing.y = spacing.y;
         },
     );
+    if collapse_all {
+        page.folds.collapse_all();
+        actions.folds = Some(page.folds.clone());
+    }
+    if expand_all {
+        page.folds.expand_all();
+        actions.folds = Some(page.folds.clone());
+    }
     let searching = !page.place_search.trim().is_empty();
     if let Some(spot) = outcome.fold.filter(|_| !searching) {
-        let current = page.folds.get(&spot).copied().unwrap_or(!matches!(
-            spot,
-            Spot::All | Spot::Region(_) | Spot::System(_)
-        ));
-        page.folds.insert(spot, !current);
+        page.folds.toggle(&spot);
+        actions.folds = Some(page.folds.clone());
     }
     if let Some(spot) = outcome.pick {
-        page.folds.insert(spot.clone(), false);
+        page.folds.set(spot.clone(), false);
         page.spot = spot;
+        actions.folds = Some(page.folds.clone());
     }
     if let Some(structure) = outcome.name {
         actions.name_structure = Some(structure);
@@ -1679,6 +1703,10 @@ fn apply_actions(ctx: &Context, cx: &mut Shared, page: &mut AssetsPage, actions:
     if let Some(type_id) = actions.set_item {
         cx.selection.item = Some(type_id);
     }
+    if let Some(folds) = actions.folds {
+        page.folds = folds;
+        save_setting(cx, FOLDS_SETTING, &page.folds.to_text());
+    }
 }
 
 fn save_setting(cx: &mut Shared, key: &str, value: &str) {
@@ -2164,7 +2192,7 @@ mod tests {
             });
         }
         harness.run_steps(3);
-        assert!(harness.state().page.folds.is_empty());
+        assert_eq!(harness.state().page.folds, Folds::default());
         assert_eq!(
             harness.state().page.spot,
             Spot::All,
@@ -2219,6 +2247,17 @@ mod tests {
         let mut cx = shared(&dir);
         set_main(&mut cx);
         let mut harness = harness(cx);
+        harness
+            .state_mut()
+            .page
+            .folds
+            .set(Spot::Region(Some(10_000_002)), false);
+        harness
+            .state_mut()
+            .page
+            .folds
+            .set(Spot::System(Some(30_000_142)), false);
+        harness.run_steps(3);
         let items_left = harness.get_by_label("Items").rect().min.x;
         let place = harness
             .query_all_by_label("Jita 4-4")

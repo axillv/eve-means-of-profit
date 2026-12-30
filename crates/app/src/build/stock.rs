@@ -45,6 +45,11 @@ impl StockChoice {
             PlanStock::Pasted => return "Pasted".to_owned(),
             PlanStock::Characters(scope) => scope,
         };
+        if scope.characters.is_empty()
+            || matches!(&scope.places, Places::Only(places) if places.is_empty())
+        {
+            return "None".to_owned();
+        }
         if matches!(scope.places, Places::All) {
             return "All places".to_owned();
         }
@@ -321,7 +326,7 @@ pub(crate) fn sentence(reason: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use mop_core::industry::TypeId;
     use mop_core::reserve::Claims;
@@ -497,6 +502,43 @@ mod tests {
         assert_eq!(
             claimed_by_others(&scope(&[MAIN], Places::All), &assets, &claims, 13).unwrap(),
             vec![(TRITANIUM, 12, 7), (TRITANIUM, 11, 5)]
+        );
+    }
+
+    #[test]
+    fn a_scope_with_no_character_or_no_place_claims_nothing() {
+        let claims = claims(
+            &[11, 12],
+            &[
+                (1, &[(11, 4)]),
+                (2, &[(11, 3)]),
+                (3, &[(11, 1_500)]),
+                (4, &[(12, 509)]),
+            ],
+        );
+        assert_eq!(
+            claimed_by_others(&scope(&[], Places::All), &assets(), &claims, 12),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            claimed_by_others(
+                &scope(&[MAIN, ALT], Places::Only(BTreeSet::new())),
+                &assets(),
+                &claims,
+                12
+            ),
+            Some(Vec::new())
+        );
+        // A plan with stock still sees the same claims of the plans before it.
+        assert_eq!(
+            claimed_by_others(
+                &scope(&[MAIN, ALT], Places::Only([P1].into())),
+                &assets(),
+                &claims,
+                12
+            )
+            .unwrap(),
+            vec![(HOBGOBLIN_I, 11, 7), (TRITANIUM, 11, 1_500)]
         );
     }
 

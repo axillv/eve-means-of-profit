@@ -1319,6 +1319,9 @@ impl App {
         let (settings, keep_refreshing, window_restore) = saved_start(&mut store)?;
         let sde_path = config.data_dir.join(SDE_DB);
         let sde = open_sde(&sde_path)?;
+        if let Some(sde) = &sde {
+            images::set_types(ctx, images::TypeIcons::from_sde(sde)?);
+        }
         let installed = sde
             .as_ref()
             .map(Sde::build)
@@ -2081,7 +2084,14 @@ impl App {
                 match placed {
                     Ok(()) => match Sde::open(&self.sde_path) {
                         Ok(sde) => {
+                            let types = images::TypeIcons::from_sde(&sde);
                             self.shared.sde = Some(sde);
+                            match types {
+                                Ok(types) => images::set_types(&self.ctx, types),
+                                Err(error) => self.shared.notices.push(Notice::error(format!(
+                                    "Could not read the game data: {error}"
+                                ))),
+                            }
                             self.installed = Some(build);
                             self.assets_page.game_data_changed();
                             if update {
