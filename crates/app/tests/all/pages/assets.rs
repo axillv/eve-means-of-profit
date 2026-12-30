@@ -1050,6 +1050,10 @@ fn assets_place_picture_shows_the_keepstar_and_the_unpriced_hover() {
 
     let at = pair_value_pos(&harness, "Unpriced");
     let tip = crate::ui::hover_at(&mut harness, at);
+    assert!(
+        !tip.iter().any(String::is_empty),
+        "no empty line in the hover: {tip:?}"
+    );
     for line in [
         "Unpriced",
         "50MN Abyssal Microwarpdrive",

@@ -15,6 +15,8 @@ const AMARR: i64 = 60_010_003;
 const PERIMETER_DOCK: i64 = 60_010_004;
 /// A structure EVE gives no system for.
 const FORT: i64 = 1_045_667_241_057;
+/// A structure the player named, with no solar system known for it.
+const NAMED_FORT: i64 = 1_045_667_241_099;
 
 const TRITANIUM: u32 = 34;
 const GILA: u32 = 17_715;
@@ -899,7 +901,11 @@ fn jumps_and_isk_per_jump_say_on_hover_what_they_come_from() {
     // Amarr to Jita: both routes, the one through high security the longer. The cell's own
     // number shows again in the hover, so compare the lines as a set.
     let lines = |tip: Vec<String>| {
-        let mut lines: Vec<String> = tip.into_iter().filter(|line| !line.is_empty()).collect();
+        assert!(
+            !tip.iter().any(String::is_empty),
+            "no empty line at the bottom: {tip:?}"
+        );
+        let mut lines = tip;
         lines.sort();
         lines.dedup();
         lines
@@ -978,6 +984,10 @@ fn jumps_count_by_high_security_else_the_shortest_route() {
         assert!(on_row(&harness, anchor, &row), "{anchor}: {row:?}");
     }
     let tip = crate::ui::hover(&mut harness, "16");
+    assert!(
+        !tip.iter().any(String::is_empty),
+        "no empty line at the bottom: {tip:?}"
+    );
     let mut lines: Vec<String> = tip.into_iter().filter(|line| !line.is_empty()).collect();
     lines.sort();
     lines.dedup();
@@ -991,6 +1001,48 @@ fn jumps_count_by_high_security_else_the_shortest_route() {
             "none"
         ]
     );
+}
+
+#[test]
+fn jumps_on_a_named_structure_without_a_system_say_why() {
+    let env = contracts_env_with(
+        vec![Contract {
+            start_location_id: Some(NAMED_FORT),
+            end_location_id: Some(JITA),
+            ..courier(
+                20,
+                ContractStatus::Outstanding,
+                1_000,
+                "12,000,000.00",
+                "1.00",
+            )
+        }],
+        Vec::new(),
+    );
+    {
+        let mut store = Store::open(&env.data.join("user.sqlite"), W_NOW)
+            .expect("the store opens")
+            .store;
+        store
+            .set_structure_name(NAMED_FORT, "My Fort", W_NOW)
+            .expect("the typed name is saved");
+    }
+    let mut harness = open_contracts_until(&env, vec2(1280.0, 720.0), "Couriers 1");
+    crate::ui::click(&mut harness, "Couriers 1");
+    until(&mut harness, "the named place", |h| shown(h, "My Fort"));
+    harness.run_steps(2);
+    let column = crate::ui::find(&harness, "Jumps")
+        .expect("the Jumps column")
+        .rect()
+        .center()
+        .x;
+    let row = crate::ui::find(&harness, "My Fort")
+        .expect("the From cell")
+        .rect()
+        .center()
+        .y;
+    let tip = crate::ui::hover_at(&mut harness, egui::pos2(column, row));
+    assert_eq!(tip, vec!["EVE gives no solar system for this place."]);
 }
 
 #[test]
@@ -1009,25 +1061,36 @@ fn each_view_keeps_its_own_order_and_columns() {
     crate::ui::click(&mut harness, "Reward");
     assert!(top(&harness, "18M") < top(&harness, "5M"));
     assert!(top(&harness, "5M") < top(&harness, "4.5M"));
+    assert!(
+        shown(&harness, "With"),
+        "Couriers shows With before hiding it"
+    );
     crate::ui::click(&mut harness, "Columns");
     harness
-        .get_by_role_and_label(Role::CheckBox, "Collateral")
+        .get_by_role_and_label(Role::CheckBox, "With")
         .click();
     harness.run_steps(3);
     crate::ui::click(&mut harness, "Items 8");
     harness.run_steps(3);
     assert!(shown(&harness, "You give") && shown(&harness, "Station"));
+    assert!(
+        !shown(&harness, "Reset columns"),
+        "the Columns menu closed on switching views"
+    );
+    assert!(
+        shown(&harness, "With"),
+        "Items keeps its own With column when Couriers hides it"
+    );
     // The Items view still opens in its own order: the open sale above the finished one.
     assert!(top(&harness, "240M ISK") < top(&harness, "236M ISK"));
     crate::ui::click(&mut harness, "Couriers 5");
     harness.run_steps(3);
-    assert!(!shown(&harness, "Collateral") || count(&harness, "Collateral") == 1);
-    assert!(!shown(&harness, "210M"), "the hidden column stays hidden");
+    assert!(!shown(&harness, "With"), "the hidden column stays hidden");
     assert!(top(&harness, "18M") < top(&harness, "5M"), "the sort stays");
     crate::ui::click(&mut harness, "Columns");
     crate::ui::click(&mut harness, "Reset columns");
     harness.run_steps(3);
-    assert!(shown(&harness, "210M"));
+    assert!(shown(&harness, "With"));
 }
 
 #[test]

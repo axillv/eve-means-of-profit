@@ -249,6 +249,8 @@ pub struct Courier {
     pub reward: Option<Money>,
     /// Both routes there; `None` when a system is not known, or the map is not loaded.
     pub route: Option<Route>,
+    /// One of the two places has no known solar system, so jumps cannot be counted.
+    pub no_system: bool,
     /// The reward over the shown jumps; `None` with no reward, no jumps or none to make.
     pub per_jump: Option<Money>,
 }
@@ -371,14 +373,35 @@ pub fn build(input: &Input<'_>) -> Result<Model, OutOfRange> {
         }
         let id = i64::try_from(character.listed.id).map_err(|_error| OutOfRange)?;
         for kept in &character.contracts {
-            let line = line(input, character, id, kept, &mut model)?;
-            let too_old = line
-                .ended
+            let contract = &kept.contract;
+            let issuer = contract.issuer_id == id;
+            let listed = kept.gone_at.is_none() && character.listed.listed_at.is_some();
+            let state = state(contract, listed, issuer, due(contract), input.now);
+            let ended = ended(contract, issuer, state, kept, input.now);
+            let counted = counted(input, character, id, kept)?;
+            if let Some(sum) = &mut model.on_contract {
+                *sum = plus(*sum, counted.0)?;
+            }
+            if let Some(sum) = &mut model.collateral {
+                *sum = plus(*sum, counted.1)?;
+            }
+            let too_old = ended
                 .zip(start)
                 .is_some_and(|(ended, start)| ended <= start);
             if too_old {
                 continue;
             }
+            let line = line(
+                input,
+                character,
+                kept,
+                Standing {
+                    issuer,
+                    state,
+                    ended,
+                    counted,
+                },
+            )?;
             let segment = line.state.segment();
             let listing = if line.courier.is_some() {
                 &mut model.couriers
@@ -432,26 +455,56 @@ fn order(lines: &mut [Line]) {
     });
 }
 
+/// What a kept contract is to its character before its row is built.
+struct Standing {
+    issuer: bool,
+    state: State,
+    ended: Option<i64>,
+    counted: (Money, Money),
+}
+
+/// When a contract ended, by the period and hover rules; `None` while it still runs.
+fn ended(
+    contract: &Contract,
+    issuer: bool,
+    state: State,
+    kept: &KeptContract,
+    now: i64,
+) -> Option<i64> {
+    match state {
+        State::Open | State::Offered | State::UnderWay | State::Overdue => None,
+        // Its goods are still out there, so it stays on the page whatever the period.
+        State::Expired if issuer => None,
+        State::Expired
+        | State::Finished
+        | State::Failed
+        | State::Rejected
+        | State::Cancelled
+        | State::Deleted
+        | State::Reversed
+        | State::Unlisted => Some(
+            contract
+                .completed
+                .unwrap_or_else(|| kept.gone_at.unwrap_or(contract.expires.min(now))),
+        ),
+    }
+}
+
 fn line(
     input: &Input<'_>,
     character: &CharacterContracts,
-    id: i64,
     kept: &KeptContract,
-    model: &mut Model,
+    standing: Standing,
 ) -> Result<Line, OutOfRange> {
     let contract = &kept.contract;
-    let issuer = contract.issuer_id == id;
+    let Standing {
+        issuer,
+        state,
+        ended,
+        counted,
+    } = standing;
     let role = role(contract, issuer);
     let due = due(contract);
-    let listed = kept.gone_at.is_none() && character.listed.listed_at.is_some();
-    let state = state(contract, listed, issuer, due, input.now);
-    let counted = counted(input, character, id, kept)?;
-    if let Some(sum) = &mut model.on_contract {
-        *sum = plus(*sum, counted.0)?;
-    }
-    if let Some(sum) = &mut model.collateral {
-        *sum = plus(*sum, counted.1)?;
-    }
     let items = items(input, contract)?;
     let (name, note, icon) = heading(contract, &items);
     let (give, get) = sides(contract, issuer, &items, &name);
@@ -472,23 +525,6 @@ fn line(
         | State::Deleted
         | State::Reversed
         | State::Unlisted => None,
-    };
-    let ended = match state {
-        State::Open | State::Offered | State::UnderWay | State::Overdue => None,
-        // Its goods are still out there, so it stays on the page whatever the period.
-        State::Expired if issuer => None,
-        State::Expired
-        | State::Finished
-        | State::Failed
-        | State::Rejected
-        | State::Cancelled
-        | State::Deleted
-        | State::Reversed
-        | State::Unlisted => Some(
-            contract
-                .completed
-                .unwrap_or_else(|| kept.gone_at.unwrap_or(contract.expires.min(input.now))),
-        ),
     };
     let courier = (contract.kind == ContractKind::Courier).then(|| courier(input, contract));
     let station = match contract.start_location_id {
@@ -751,10 +787,9 @@ fn with(input: &Input<'_>, contract: &Contract, issuer: bool) -> Option<String> 
 
 fn courier(input: &Input<'_>, contract: &Contract) -> Courier {
     let reward = contract.reward.filter(|amount| *amount > Money::ZERO);
-    let system = |id: Option<i64>| id.and_then(input.system);
-    let route = system(contract.start_location_id)
-        .zip(system(contract.end_location_id))
-        .and_then(|(from, to)| (input.route)(from, to));
+    let from = contract.start_location_id.and_then(input.system);
+    let to = contract.end_location_id.and_then(input.system);
+    let route = from.zip(to).and_then(|(from, to)| (input.route)(from, to));
     let per_jump = reward
         .zip(route.and_then(Route::jumps))
         .and_then(|(reward, jumps)| reward.checked_div_qty(u64::from(jumps)));
@@ -765,6 +800,7 @@ fn courier(input: &Input<'_>, contract: &Contract) -> Courier {
             .filter(|volume| volume.ten_thousandths() > 0),
         reward,
         route,
+        no_system: from.is_none() || to.is_none(),
         per_jump,
     }
 }
@@ -1609,14 +1645,14 @@ mod tests {
             &system,
             &route,
         );
-        let mut found: Vec<(i64, Option<u32>, Option<Money>)> = model
+        let mut found: Vec<(i64, bool, Option<u32>, Option<Money>)> = model
             .couriers
             .lines
             .iter()
             .map(|line| {
                 let terms = line.courier.as_ref().expect("a courier");
                 let end = terms.to.full.parse().expect("an unnamed place is its id");
-                (end, terms.jumps(), terms.per_jump)
+                (end, terms.no_system, terms.jumps(), terms.per_jump)
             })
             .collect();
         found.sort_by_key(|row| row.0);
@@ -1625,17 +1661,19 @@ mod tests {
             [
                 (
                     1,
+                    false,
                     Some(12),
                     Some(Money::from_ten_thousandths(15_000_000_000))
                 ),
                 (
                     2,
+                    false,
                     Some(16),
                     Some(Money::from_ten_thousandths(11_250_000_000))
                 ),
-                (3, Some(0), None),
-                (4, None, None),
-                (5, None, None),
+                (3, false, Some(0), None),
+                (4, true, None, None),
+                (5, false, None, None),
             ]
         );
     }
@@ -1676,8 +1714,10 @@ mod tests {
         assert_eq!(per_jump, [None, None, Some(5_294_117_647)]);
     }
 
+    /// Covers the shared route cache across builds: the model asks its route lookup again each
+    /// time, and the cache counts and stores each ordered pair once.
     #[test]
-    fn a_pair_of_systems_is_looked_up_once() {
+    fn the_shared_route_cache_counts_a_pair_once_across_builds() {
         let counted = std::cell::Cell::new(0);
         let routes = std::cell::RefCell::new(crate::contracts::routes::Routes::default());
         let route = |from: u32, to: u32| {
@@ -1700,6 +1740,48 @@ mod tests {
             );
         }
         assert_eq!(counted.get(), 2);
+    }
+
+    #[test]
+    fn only_couriers_inside_the_period_ask_for_systems_and_routes() {
+        const OLD_END: i64 = 7;
+        let old = Contract {
+            end_location_id: Some(OLD_END),
+            completed: Some(NOW - 31 * DAY),
+            ..courier(2, ContractStatus::Finished)
+        };
+        let current = Contract {
+            end_location_id: Some(AMAMAKE),
+            ..courier(1, ContractStatus::Outstanding)
+        };
+        let characters = [of(KESSA, "Kessa Dorn", vec![kept(old), kept(current)])];
+        let systems = std::cell::RefCell::new(Vec::new());
+        let system = |id: i64| {
+            systems.borrow_mut().push(id);
+            Some(if id == JITA { 100 } else { 101 })
+        };
+        let routes = std::cell::Cell::new(0);
+        let route = |from: u32, to: u32| {
+            assert_eq!((from, to), (100, 101));
+            routes.set(routes.get() + 1);
+            Some(Route {
+                high: Some(12),
+                shortest: Some(11),
+            })
+        };
+        let model = built_routed(
+            &characters,
+            &Pick::All,
+            Period::Month,
+            &StructureNames::new(),
+            &system,
+            &route,
+        );
+        assert_eq!(model.couriers.lines.len(), 1);
+        assert_eq!(routes.get(), 1);
+        let mut looked = systems.borrow().clone();
+        looked.sort_unstable();
+        assert_eq!(looked, [JITA, AMAMAKE]);
     }
 
     #[test]

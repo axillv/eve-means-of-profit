@@ -58,6 +58,8 @@ const CHARACTERS_SETTING: &str = "contracts.characters";
 const PERIOD_SETTING: &str = "contracts.period";
 /// The line shown when the kept contracts could not be read.
 const LOAD_ERROR: &str = "Contracts failed to load.";
+/// The Jumps hover for a courier whose place has no known solar system.
+const NO_SYSTEM: &str = "EVE gives no solar system for this place.";
 /// The You give column, which also takes the width the other columns leave.
 const GIVE_MIN: f32 = 190.0;
 const GET_WIDTH: f32 = 170.0;
@@ -139,6 +141,28 @@ impl Stars {
     }
 }
 
+/// The solar system of each place contracts name, looked up once until the structure names or
+/// the game data change, so that a minute's rebuild asks for none of them again.
+#[derive(Debug, Default)]
+struct PlaceSystems {
+    key: Option<(u64, bool)>,
+    systems: BTreeMap<i64, Option<u32>>,
+}
+
+impl PlaceSystems {
+    fn prepare(&mut self, structures: u64, has_sde: bool) {
+        let key = (structures, has_sde);
+        if self.key != Some(key) {
+            self.key = Some(key);
+            self.systems.clear();
+        }
+    }
+
+    fn get(&mut self, id: i64, look_up: impl FnOnce() -> Option<u32>) -> Option<u32> {
+        *self.systems.entry(id).or_insert_with(look_up)
+    }
+}
+
 /// Everything the Contracts page holds between frames.
 #[derive(Default)]
 pub struct ContractsPage {
@@ -165,6 +189,8 @@ pub struct ContractsPage {
     parties_asked: Option<u64>,
     star: Stars,
     routes: Routes,
+    /// The solar system of each place couriers name, looked up once per structures and game data.
+    place_systems: PlaceSystems,
     model_key: Option<ModelKey>,
     model: Option<Model>,
     /// The rows of the model and the open contracts, built with them and not while drawing.
@@ -435,6 +461,8 @@ fn refresh_model(cx: &mut Shared, page: &mut ContractsPage, ctx: &Context, now: 
     };
     let sep = numbers::style(ctx).separators;
     let market = cx.market.held();
+    let structures = structures_key(cx.session.structures());
+    let has_sde = cx.sde.is_some();
     let key = ModelKey {
         read: page.reads,
         names: page.names_seq,
@@ -444,7 +472,7 @@ fn refresh_model(cx: &mut Shared, page: &mut ContractsPage, ctx: &Context, now: 
         period: page.period,
         segment: page.segment,
         sep,
-        structures: structures_key(cx.session.structures()),
+        structures,
         minute: now.div_euclid(60),
         map: page.star.map().is_some(),
     };
@@ -452,6 +480,7 @@ fn refresh_model(cx: &mut Shared, page: &mut ContractsPage, ctx: &Context, now: 
         return;
     }
     page.model_key = Some(key);
+    page.place_systems.prepare(structures, has_sde);
     let types: BTreeSet<TypeId> = page.names.items.keys().copied().collect();
     let worth = match cx.sde.as_ref() {
         Some(sde) => match Worth::load(&cx.store, &market, sde, &types, now) {
@@ -467,6 +496,7 @@ fn refresh_model(cx: &mut Shared, page: &mut ContractsPage, ctx: &Context, now: 
     page.published_at = worth.as_ref().and_then(Worth::published_at);
     let star = page.star.map();
     let routes = RefCell::new(&mut page.routes);
+    let systems = RefCell::new(&mut page.place_systems);
     let built = model::build(&Input {
         characters: held,
         pick: &page.pick,
@@ -480,7 +510,11 @@ fn refresh_model(cx: &mut Shared, page: &mut ContractsPage, ctx: &Context, now: 
         price: &|type_id| worth.as_ref()?.price(type_id),
         structures: cx.session.structures(),
         valued: &|type_id| !page.names.blueprints.contains(&type_id),
-        system: &|id| place_system(id, cx.sde.as_ref(), &cx.session),
+        system: &|id| {
+            systems
+                .borrow_mut()
+                .get(id, || place_system(id, cx.sde.as_ref(), &cx.session))
+        },
         route: &|from, to| {
             let map = star?;
             let count = || routes::between(map, from, to);
@@ -1345,6 +1379,9 @@ impl Look<'_> {
     /// Both routes of a courier, on hover of its jumps.
     fn jumps_hover(&self, ui: &mut Ui, line: &Line, terms: &Courier) {
         let Some(route) = terms.route else {
+            if terms.no_system {
+                whole_cell(ui, line, "jumps").on_hover_text(NO_SYSTEM);
+            }
             return;
         };
         let count =
@@ -1625,5 +1662,45 @@ fn cut(ui: &mut Ui, shown: &str, full: &str, color: egui::Color32) {
     let (response, cut) = cut_cell(ui, shown, color);
     if cut {
         response.on_hover_text(full);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::PlaceSystems;
+
+    #[test]
+    fn a_place_system_is_looked_up_once_while_the_structures_and_data_stay_the_same() {
+        let mut systems = PlaceSystems::default();
+        systems.prepare(1, true);
+        let lookups = Cell::new(0);
+        let look_up = || {
+            lookups.set(lookups.get() + 1);
+            Some(100)
+        };
+        for _ in 0..3 {
+            assert_eq!(systems.get(1, look_up), Some(100));
+        }
+        assert_eq!(lookups.get(), 1);
+        let missing = Cell::new(0);
+        for _ in 0..2 {
+            let none = || {
+                missing.set(missing.get() + 1);
+                None
+            };
+            assert_eq!(systems.get(2, none), None);
+        }
+        assert_eq!(missing.get(), 1);
+        systems.prepare(1, true);
+        assert_eq!(systems.get(1, look_up), Some(100));
+        assert_eq!(lookups.get(), 1);
+        systems.prepare(2, true);
+        assert_eq!(systems.get(1, look_up), Some(100));
+        assert_eq!(lookups.get(), 2);
+        systems.prepare(2, false);
+        assert_eq!(systems.get(1, look_up), Some(100));
+        assert_eq!(lookups.get(), 3);
     }
 }
