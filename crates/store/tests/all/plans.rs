@@ -6,7 +6,7 @@ use mop_core::money::{Money, Rate};
 use mop_core::volume::Volume;
 use mop_market::book::PriceRule;
 use mop_sde::{Facility, RouteKind, Security};
-use mop_store::{PlanRecord, Store, StoreError};
+use mop_store::{PlanRecord, RouteEnd, Store, StoreError};
 use rusqlite::{Connection, params};
 
 #[cfg(test)]
@@ -126,8 +126,8 @@ mod tests {
         let routes = reopened.routes().expect("routes");
         assert_eq!(routes.len(), 1);
         assert_eq!(
-            (routes[0].from_system, routes[0].to_system),
-            (30000142, 30000189)
+            (routes[0].from, routes[0].to),
+            (RouteEnd::System(30000142), RouteEnd::System(30000189))
         );
         let services = reopened.services(route).expect("services");
         assert_eq!(services.len(), 1);

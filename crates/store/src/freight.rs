@@ -1,4 +1,5 @@
-//! Freight routes between two systems, and the services (rate cards) that carry along them.
+//! Freight routes from a system or region to another, and the services (rate cards) that carry
+//! along them.
 
 use mop_core::freight::RateCard;
 use mop_core::money::{Money, Rate};
@@ -11,11 +12,85 @@ use crate::migrate::Store;
 use crate::plans::plans_using;
 use crate::{bad_code, clean_name, ensure_free, from_stored, id_names, missing_reference};
 
+/// One end of a route: a single solar system, or every system of a region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteEnd {
+    System(u32),
+    Region(u32),
+}
+
+/// A concrete place a cargo leaves or reaches: its solar system, and that system's region when the
+/// game data tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutePlace {
+    pub system: u32,
+    pub region: Option<u32>,
+}
+
+impl RouteEnd {
+    /// Whether the place is at this end. A region end never covers a place of unknown region.
+    pub fn covers(self, place: RoutePlace) -> bool {
+        match self {
+            RouteEnd::System(system) => system == place.system,
+            RouteEnd::Region(region) => place.region == Some(region),
+        }
+    }
+
+    /// The kind code and the id the end is stored as.
+    fn stored(self) -> (i64, i64) {
+        match self {
+            RouteEnd::System(id) => (0, i64::from(id)),
+            RouteEnd::Region(id) => (1, i64::from(id)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteRow {
     pub id: i64,
-    pub from_system: u32,
-    pub to_system: u32,
+    pub from: RouteEnd,
+    pub to: RouteEnd,
+}
+
+impl RouteRow {
+    /// Whether the route carries from `from` to `to`. Routes are directed.
+    pub fn matches(&self, from: RoutePlace, to: RoutePlace) -> bool {
+        self.from.covers(from) && self.to.covers(to)
+    }
+
+    /// Orders routes most specific first: two systems, then one region, then two, then by id.
+    fn specificity(&self) -> (bool, bool, i64) {
+        let from = matches!(self.from, RouteEnd::Region(_));
+        let to = matches!(self.to, RouteEnd::Region(_));
+        (from && to, from || to, self.id)
+    }
+}
+
+/// The routes that carry from `from` to `to`, most specific first: system to system, then those
+/// with one region end, then region to region, ties by route id.
+pub fn matching_routes(routes: &[RouteRow], from: RoutePlace, to: RoutePlace) -> Vec<RouteRow> {
+    let mut matching: Vec<RouteRow> = routes
+        .iter()
+        .filter(|route| route.matches(from, to))
+        .cloned()
+        .collect();
+    matching.sort_by_key(RouteRow::specificity);
+    matching
+}
+
+/// Reads one stored end of a route.
+fn route_end(
+    route: i64,
+    (kind_column, kind): (&str, i64),
+    (id_column, id): (&str, i64),
+) -> Result<RouteEnd> {
+    const TABLE: &str = "routes";
+    let id = from_stored(id, TABLE, route, id_column)?;
+    match kind {
+        0 => Ok(RouteEnd::System(id)),
+        1 => Ok(RouteEnd::Region(id)),
+        _ => Err(bad_code(TABLE, route, kind_column, kind)),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,12 +195,21 @@ fn card_values(card: &RateCard) -> [Option<i64>; 7] {
 }
 
 impl Store {
+    /// Adds the route from one system to another.
     pub fn add_route(&mut self, from: u32, to: u32) -> Result<i64> {
+        self.add_route_between(RouteEnd::System(from), RouteEnd::System(to))
+    }
+
+    /// Adds a route. Refused when one with the same ends is already there.
+    pub fn add_route_between(&mut self, from: RouteEnd, to: RouteEnd) -> Result<i64> {
+        let (from_kind, from_id) = from.stored();
+        let (to_kind, to_id) = to.stored();
         let tx = self.conn.transaction()?;
         let exists: Option<i64> = tx
             .query_row(
-                "SELECT id FROM routes WHERE from_system = ?1 AND to_system = ?2",
-                params![i64::from(from), i64::from(to)],
+                "SELECT id FROM routes WHERE from_system = ?1 AND to_system = ?2 \
+                 AND from_kind = ?3 AND to_kind = ?4",
+                params![from_id, to_id, from_kind, to_kind],
                 |row| row.get(0),
             )
             .optional()?;
@@ -133,8 +217,9 @@ impl Store {
             return Err(StoreError::RouteExists);
         }
         tx.execute(
-            "INSERT INTO routes (from_system, to_system) VALUES (?1, ?2)",
-            params![i64::from(from), i64::from(to)],
+            "INSERT INTO routes (from_system, to_system, from_kind, to_kind) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![from_id, to_id, from_kind, to_kind],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -145,24 +230,27 @@ impl Store {
     pub fn routes(&mut self) -> Result<Vec<RouteRow>> {
         let tx = self.read_tx()?;
         let raw = {
-            let mut stmt =
-                tx.prepare("SELECT id, from_system, to_system FROM routes ORDER BY id")?;
+            let mut stmt = tx.prepare(
+                "SELECT id, from_system, to_system, from_kind, to_kind FROM routes ORDER BY id",
+            )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
                 ))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let routes = raw
             .into_iter()
-            .map(|(id, from, to)| {
+            .map(|(id, from, to, from_kind, to_kind)| {
                 Ok(RouteRow {
                     id,
-                    from_system: from_stored(from, "routes", id, "from_system")?,
-                    to_system: from_stored(to, "routes", id, "to_system")?,
+                    from: route_end(id, ("from_kind", from_kind), ("from_system", from))?,
+                    to: route_end(id, ("to_kind", to_kind), ("to_system", to))?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -646,5 +734,117 @@ mod tests {
             minimum: Some(Money::from_ten_thousandths(50_000_000_000)),
             ..RateCard::default()
         }
+    }
+
+    const FORGE: u32 = 10_000_002;
+    const DOMAIN: u32 = 10_000_043;
+    const JITA: RoutePlace = RoutePlace {
+        system: 30_000_142,
+        region: Some(FORGE),
+    };
+    const PERIMETER: RoutePlace = RoutePlace {
+        system: 30_000_144,
+        region: Some(FORGE),
+    };
+    const AMARR: RoutePlace = RoutePlace {
+        system: 30_002_187,
+        region: Some(DOMAIN),
+    };
+
+    fn matching_ids(routes: &[RouteRow], from: RoutePlace, to: RoutePlace) -> Vec<i64> {
+        matching_routes(routes, from, to)
+            .iter()
+            .map(|route| route.id)
+            .collect()
+    }
+
+    #[test]
+    fn a_region_end_covers_every_system_of_its_region_in_one_direction() {
+        let inside = [RouteRow {
+            id: 1,
+            from: RouteEnd::Region(FORGE),
+            to: RouteEnd::Region(FORGE),
+        }];
+        assert_eq!(matching_ids(&inside, JITA, PERIMETER), [1]);
+        assert_eq!(matching_ids(&inside, PERIMETER, JITA), [1]);
+        assert!(matching_ids(&inside, JITA, AMARR).is_empty());
+
+        let across = [RouteRow {
+            id: 2,
+            from: RouteEnd::Region(FORGE),
+            to: RouteEnd::Region(DOMAIN),
+        }];
+        assert_eq!(matching_ids(&across, JITA, AMARR), [2]);
+        assert!(matching_ids(&across, AMARR, JITA).is_empty());
+
+        let unplaced = RoutePlace {
+            region: None,
+            ..JITA
+        };
+        assert!(matching_ids(&inside, unplaced, PERIMETER).is_empty());
+        assert!(matching_ids(&inside, JITA, unplaced).is_empty());
+    }
+
+    #[test]
+    fn matching_routes_come_most_specific_first_then_by_id() {
+        let (_dir, _path, mut store) = open_temp();
+        let regions = store
+            .add_route_between(RouteEnd::Region(FORGE), RouteEnd::Region(DOMAIN))
+            .expect("region to region");
+        let from_region = store
+            .add_route_between(RouteEnd::Region(FORGE), RouteEnd::System(AMARR.system))
+            .expect("region to system");
+        let to_region = store
+            .add_route_between(RouteEnd::System(JITA.system), RouteEnd::Region(DOMAIN))
+            .expect("system to region");
+        let systems = store
+            .add_route(JITA.system, AMARR.system)
+            .expect("system to system");
+        store
+            .add_route(PERIMETER.system, AMARR.system)
+            .expect("another pair");
+        let routes = store.routes().expect("routes");
+
+        assert_eq!(
+            matching_ids(&routes, JITA, AMARR),
+            [systems, from_region, to_region, regions]
+        );
+        // Only the system end still matches when the regions are not known.
+        let unplaced = |place: RoutePlace| RoutePlace {
+            region: None,
+            ..place
+        };
+        assert_eq!(
+            matching_ids(&routes, unplaced(JITA), unplaced(AMARR)),
+            [systems]
+        );
+    }
+
+    #[test]
+    fn a_route_exists_only_with_the_same_kinds_and_ids() {
+        let (_dir, _path, mut store) = open_temp();
+        let ends = [
+            (RouteEnd::Region(FORGE), RouteEnd::Region(FORGE)),
+            (RouteEnd::Region(FORGE), RouteEnd::System(JITA.system)),
+            (RouteEnd::System(JITA.system), RouteEnd::Region(FORGE)),
+            (
+                RouteEnd::System(JITA.system),
+                RouteEnd::System(AMARR.system),
+            ),
+        ];
+        for (from, to) in ends {
+            store.add_route_between(from, to).expect("a new route");
+            assert!(matches!(
+                store.add_route_between(from, to),
+                Err(StoreError::RouteExists)
+            ));
+        }
+        let read: Vec<(RouteEnd, RouteEnd)> = store
+            .routes()
+            .expect("routes")
+            .into_iter()
+            .map(|route| (route.from, route.to))
+            .collect();
+        assert_eq!(read, ends);
     }
 }

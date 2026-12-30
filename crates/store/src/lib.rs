@@ -45,7 +45,7 @@ use rusqlite::Transaction;
 pub use costs::{FacilityCosts, FeeSettings};
 pub use error::{Result, StoreError};
 pub use facilities::FacilityRow;
-pub use freight::{RouteRow, ServiceRow};
+pub use freight::{RouteEnd, RoutePlace, RouteRow, ServiceRow, matching_routes};
 pub use invention::InventionChoice;
 pub use migrate::{OpenedStore, Store, copy_database};
 pub use net_worth::{ImportReport, NetWorthSettings, PriceHistory};
