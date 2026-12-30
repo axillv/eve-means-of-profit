@@ -581,6 +581,19 @@ mod tests {
     }
 
     #[test]
+    fn a_database_saved_by_schema_8_is_not_imported_so_game_data_downloads_again() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("sde.db");
+        import(&fixture(), &db).unwrap();
+        assert_eq!(SCHEMA_VERSION, 9);
+        let conn = Connection::open(&db).unwrap();
+        conn.pragma_update(None, "user_version", 8).unwrap();
+        drop(conn);
+        let error = expect_error_open(&db);
+        assert!(matches!(error, SdeError::NotImported));
+    }
+
+    #[test]
     fn open_refuses_another_schema_version() {
         let dir = TempDir::new().unwrap();
         let db = dir.path().join("sde.db");
