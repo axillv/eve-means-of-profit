@@ -40,7 +40,7 @@ pub mod wallet;
 pub mod what_to_build;
 pub mod worker;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::ops::ControlFlow;
@@ -1203,6 +1203,8 @@ pub struct App {
     net_worth_page: NetWorthPage,
     net_worth_seen: BTreeMap<u64, u64>,
     net_worth_started: bool,
+    /// The net worth errors already shown since a record was last written.
+    net_worth_said: BTreeSet<String>,
     orders_page: OrdersPage,
     wallet_page: wallet::page::WalletPage,
     contracts_page: contracts::page::ContractsPage,
@@ -1387,6 +1389,7 @@ impl App {
             net_worth_page: NetWorthPage::default(),
             net_worth_seen: BTreeMap::new(),
             net_worth_started: false,
+            net_worth_said: BTreeSet::new(),
             orders_page: OrdersPage::default(),
             wallet_page: wallet::page::WalletPage::default(),
             contracts_page: contracts::page::ContractsPage::default(),
@@ -1939,6 +1942,7 @@ impl App {
             &mut self.shared,
             &mut self.net_worth_seen,
             &mut self.net_worth_started,
+            &mut self.net_worth_said,
         );
         for error in self.recorder.take_errors() {
             self.shared.notices.push(Notice::error(error));
@@ -4278,7 +4282,7 @@ mod tests {
             name: name.to_owned(),
             product: 587,
             quantity: 1,
-            build: std::collections::BTreeSet::new(),
+            build: BTreeSet::new(),
             me: BTreeMap::new(),
             manufacturing: None,
             reactions: None,

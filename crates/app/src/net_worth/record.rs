@@ -32,7 +32,14 @@ const TOO_LARGE: &str = "the sum is too large";
 /// prices of the items of the latest point. The first call only fills `seen`, the revisions of the
 /// characters seen so far. `started` is kept apart from `seen`: a first call that sees no
 /// characters still counts as the first call, so the characters that appear later are recorded.
-pub fn tick(shared: &mut Shared, seen: &mut BTreeMap<u64, u64>, started: &mut bool) {
+/// `said` holds the errors already shown since a record was last written: a change that could
+/// not be recorded is tried again every frame, and its error is said once.
+pub fn tick(
+    shared: &mut Shared,
+    seen: &mut BTreeMap<u64, u64>,
+    started: &mut bool,
+    said: &mut BTreeSet<String>,
+) {
     // The price-copy jobs run on the worker and leave their errors here; each of them asks for
     // a repaint, so the next frame shows them.
     let pending: Vec<Notice> = std::mem::take(&mut *lock(&shared.copy_notices));
@@ -65,9 +72,11 @@ pub fn tick(shared: &mut Shared, seen: &mut BTreeMap<u64, u64>, started: &mut bo
     let recipes = match sde.recipe_book() {
         Ok(recipes) => recipes,
         Err(error) => {
-            shared.notices.push(Notice::error(format!(
-                "Could not record net worth: {error}"
-            )));
+            say(
+                &mut shared.notices,
+                said,
+                format!("Could not record net worth: {error}"),
+            );
             return;
         }
     };
@@ -85,9 +94,11 @@ pub fn tick(shared: &mut Shared, seen: &mut BTreeMap<u64, u64>, started: &mut bo
                 .map(|record| (record.character, record.snapshot))
                 .collect(),
             Err(error) => {
-                shared.notices.push(Notice::error(format!(
-                    "Could not record net worth: {error}"
-                )));
+                say(
+                    &mut shared.notices,
+                    said,
+                    format!("Could not record net worth: {error}"),
+                );
                 BTreeMap::new()
             }
         }
@@ -99,18 +110,21 @@ pub fn tick(shared: &mut Shared, seen: &mut BTreeMap<u64, u64>, started: &mut bo
         let snapshot = match holdings(data, list.as_deref(), sde, &recipes) {
             Ok(Some((holdings, missing_recipe))) => {
                 if missing_recipe {
-                    shared.notices.push(Notice::error(concat!(
+                    let text = concat!(
                         "Could not record net worth: a job's product has no recipe ",
                         "for its activity in the game data, so the job adds nothing",
-                    )));
+                    );
+                    say(&mut shared.notices, said, text.to_owned());
                 }
                 Snapshot::Seen(holdings)
             }
             Ok(None) => continue,
             Err(message) => {
-                shared.notices.push(Notice::error(format!(
-                    "Could not record net worth: {message}"
-                )));
+                say(
+                    &mut shared.notices,
+                    said,
+                    format!("Could not record net worth: {message}"),
+                );
                 continue;
             }
         };
@@ -124,13 +138,24 @@ pub fn tick(shared: &mut Shared, seen: &mut BTreeMap<u64, u64>, started: &mut bo
         };
         match shared.store.add_record(&record) {
             Ok(_) => recorded.push(id),
-            Err(error) => shared.notices.push(Notice::error(format!(
-                "Could not record net worth: {error}"
-            ))),
+            Err(error) => say(
+                &mut shared.notices,
+                said,
+                format!("Could not record net worth: {error}"),
+            ),
         }
     }
     if !recorded.is_empty() {
+        said.clear();
         copy_prices(shared, now, &recorded);
+    }
+}
+
+/// Shows an error, which also writes it to the log, unless it was said already.
+fn say(notices: &mut Vec<Notice>, said: &mut BTreeSet<String>, text: String) {
+    if !said.contains(&text) {
+        notices.push(Notice::error(&text));
+        said.insert(text);
     }
 }
 
@@ -747,15 +772,15 @@ mod tests {
         let mut shared = shared(&dir, Arc::clone(&clock));
         let mut seen = BTreeMap::new();
         let mut started = false;
-        tick(&mut shared, &mut seen, &mut started);
+        tick(&mut shared, &mut seen, &mut started, &mut BTreeSet::new());
 
         shared.session.put_character(character(MAIN));
-        tick(&mut shared, &mut seen, &mut started);
+        tick(&mut shared, &mut seen, &mut started, &mut BTreeSet::new());
         assert_eq!(shared.store.records(0, 100).expect("records read").len(), 0);
 
         clock.store(20, Ordering::SeqCst);
         shared.session.replace(wallet_data("100.00"));
-        tick(&mut shared, &mut seen, &mut started);
+        tick(&mut shared, &mut seen, &mut started, &mut BTreeSet::new());
         let records = shared.store.records(0, 100).expect("records read");
         assert_eq!(records.len(), 1);
         match &records[0].snapshot {
@@ -775,10 +800,10 @@ mod tests {
             .expect("the removal record is written");
         clock.store(40, Ordering::SeqCst);
         shared.session.put_character(character(MAIN));
-        tick(&mut shared, &mut seen, &mut started);
+        tick(&mut shared, &mut seen, &mut started, &mut BTreeSet::new());
         clock.store(50, Ordering::SeqCst);
         shared.session.replace(wallet_data("120.00"));
-        tick(&mut shared, &mut seen, &mut started);
+        tick(&mut shared, &mut seen, &mut started, &mut BTreeSet::new());
         let records = shared.store.records(0, 100).expect("records read");
         assert_eq!(records.len(), 3);
         assert!(matches!(records[1].snapshot, Snapshot::Removed));
@@ -786,5 +811,45 @@ mod tests {
             Snapshot::Seen(holdings) => assert_eq!(holdings.wallet, Some(isk("120.00"))),
             Snapshot::Imported(_) | Snapshot::Removed => panic!("expected a seen record"),
         }
+    }
+
+    #[test]
+    fn a_failing_recipe_book_is_said_once_and_the_point_is_recorded_after() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut shared = shared(&dir, Arc::new(AtomicI64::new(10)));
+        let mut seen = BTreeMap::new();
+        let mut started = false;
+        let mut said = BTreeSet::new();
+        tick(&mut shared, &mut seen, &mut started, &mut said);
+        let game_data = rusqlite::Connection::open(dir.path().join("data").join("sde.sqlite"))
+            .expect("the game data opens");
+        game_data
+            .execute_batch("ALTER TABLE recipes RENAME TO recipes_away")
+            .expect("the recipes are moved away");
+        shared.session.put_character(character(MAIN));
+        shared.session.replace(wallet_data("100.00"));
+
+        for _ in 0..100 {
+            tick(&mut shared, &mut seen, &mut started, &mut said);
+        }
+        assert_eq!(shared.notices.len(), 1);
+        assert!(
+            shared.notices[0]
+                .text
+                .starts_with("Could not record net worth: ")
+        );
+        assert_eq!(shared.notices[0].times(), 1);
+        assert_eq!(shared.store.records(0, 100).expect("records read").len(), 0);
+
+        game_data
+            .execute_batch("ALTER TABLE recipes_away RENAME TO recipes")
+            .expect("the recipes are back");
+        tick(&mut shared, &mut seen, &mut started, &mut said);
+        assert_eq!(shared.store.records(0, 100).expect("records read").len(), 1);
+        assert_eq!(shared.notices.len(), 1);
+        assert!(
+            said.is_empty(),
+            "a written record lets the error be said again"
+        );
     }
 }
