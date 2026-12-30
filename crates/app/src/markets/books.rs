@@ -4,11 +4,12 @@ use std::collections::BTreeSet;
 
 use mop_core::decimal::div_round;
 use mop_core::fees::{
-    BrokerFee, instant_sell, npc_broker_rate, sales_tax_rate, sell_order_per_unit,
+    BrokerFee, Standing, instant_sell, npc_broker_rate, sales_tax_rate, sell_order_per_unit,
 };
 use mop_core::industry::TypeId;
 use mop_core::money::{Money, Rate};
 use mop_core::restock::Sold;
+use mop_core::stock::CharacterId;
 use mop_core::trade_route;
 use mop_core::volume::Volume;
 use mop_esi::places::FIRST_STRUCTURE_ID;
@@ -17,8 +18,8 @@ use mop_market::history::{self, HistoryDay};
 use mop_sde::RouteKind;
 use mop_sde::Sde;
 use mop_sde::map::StarMap;
-use mop_store::FeeSettings;
 use mop_store::hubs::Hub;
+use mop_store::{FeeSettings, FeeSource, Store, StoreError};
 
 use super::flags::{self, Tag};
 use crate::kit::marks::Tone;
@@ -176,6 +177,214 @@ pub(super) fn sales_rate(fees: &FeeSettings) -> Rate {
 
 const DEFAULT_BROKER: Rate = Rate::from_ppm(30_000);
 const DEFAULT_SALES: Rate = Rate::from_ppm(75_000);
+
+/// A percentage as the app writes a fee rate: at most four and at least two decimals, with a
+/// whole percent written as `3.00%` and `7.5%` keeping one.
+pub fn percent_text(rate: Rate) -> String {
+    let exact = rate.to_percent_string();
+    if exact.contains('.') {
+        format!("{exact}%")
+    } else {
+        format!("{exact}.00%")
+    }
+}
+
+/// A skill level as the receipts write it: `0` at none, then `I` to `V`.
+fn level_text(level: u8) -> String {
+    match level {
+        0 => "0".to_owned(),
+        1 => "I".to_owned(),
+        2 => "II".to_owned(),
+        3 => "III".to_owned(),
+        4 => "IV".to_owned(),
+        5 => "V".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// A standing with two decimals, such as `5.23` or `0.00`.
+fn standing_text(standing: Standing) -> String {
+    let hundredths = i32::from(standing.hundredths());
+    let sign = if hundredths < 0 { "-" } else { "" };
+    let magnitude = hundredths.unsigned_abs();
+    let whole = magnitude.checked_div(100).unwrap_or(0);
+    let part = magnitude.checked_rem(100).unwrap_or(0);
+    format!("{sign}{whole}.{part:02}")
+}
+
+/// The EVE name of an NPC station owner corporation, when the game data gives one.
+fn corporation_name(id: u32) -> Option<String> {
+    match id {
+        0 => None,
+        1_000_002 => Some("CBD Corporation".to_owned()),
+        1_000_007 => Some("Poksu Mineral Group".to_owned()),
+        1_000_019 => Some("Ishukone Corporation".to_owned()),
+        1_000_033 => Some("Caldari Business Tribunal".to_owned()),
+        1_000_035 => Some("Caldari Navy".to_owned()),
+        1_000_061 => Some("Emperor Family".to_owned()),
+        1_000_438 => Some("Deathless Custodians".to_owned()),
+        other => Some(format!("Corporation {other}")),
+    }
+}
+
+/// The EVE name of an NPC faction, when the game data gives one.
+fn faction_name(id: u32) -> String {
+    match id {
+        500_001 => "Caldari State".to_owned(),
+        500_002 => "Minmatar Republic".to_owned(),
+        500_003 => "Amarr Empire".to_owned(),
+        500_004 => "Gallente Federation".to_owned(),
+        other => format!("Faction {other}"),
+    }
+}
+
+/// Who supplied one station's fee profile, with the station standings names for receipts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StationFees {
+    pub settings: FeeSettings,
+    pub source: FeeSource,
+    /// Whether the hub names this character or chose it as Best skilled.
+    pub named: bool,
+    pub corporation: Option<String>,
+    pub faction: Option<String>,
+}
+
+impl Default for StationFees {
+    fn default() -> Self {
+        Self::from_settings(FeeSettings::default())
+    }
+}
+
+impl StationFees {
+    /// A typed profile with no station standings names, as unit tests and a structure use.
+    pub fn from_settings(settings: FeeSettings) -> Self {
+        Self {
+            settings,
+            source: FeeSource::Typed,
+            named: false,
+            corporation: None,
+            faction: None,
+        }
+    }
+
+    fn standings_text(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(faction) = &self.faction {
+            parts.push(format!(
+                "{} {}",
+                faction,
+                standing_text(self.settings.faction_standing)
+            ));
+        }
+        if let Some(corporation) = &self.corporation {
+            parts.push(format!(
+                "{} {}",
+                corporation,
+                standing_text(self.settings.corporation_standing)
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    fn skills_text(&self) -> String {
+        format!(
+            "Accounting {}, Broker Relations {}",
+            level_text(self.settings.accounting),
+            level_text(self.settings.broker_relations)
+        )
+    }
+
+    fn character_name(&self) -> Option<&str> {
+        match &self.source {
+            FeeSource::Character { name, .. } => Some(name),
+            FeeSource::Typed => None,
+        }
+    }
+
+    /// `Best skilled`, `Named seller` or `Typed`.
+    pub fn source_label(&self) -> &'static str {
+        match &self.source {
+            FeeSource::Typed => "Typed",
+            FeeSource::Character { .. } if self.named => "Named seller",
+            FeeSource::Character { .. } => "Best skilled",
+        }
+    }
+
+    /// The character skill and standing line, or `None` for the Typed profile.
+    pub fn skill_line(&self) -> Option<String> {
+        let name = self.character_name()?;
+        let mut line = format!("{name}: {}", self.skills_text());
+        if let Some(standings) = self.standings_text() {
+            line.push_str(", ");
+            line.push_str(&standings);
+        }
+        Some(line)
+    }
+
+    /// The source area of a profit receipt: the skill line when a character was used, then the
+    /// source label.
+    pub fn receipt_source(&self) -> String {
+        match self.skill_line() {
+            Some(line) => format!("{line}\n{}", self.source_label()),
+            None => self.source_label().to_owned(),
+        }
+    }
+
+    /// The skills block of the hub card's 7d fees hover.
+    pub fn hub_skills_text(&self) -> String {
+        match self.character_name() {
+            Some(name) => {
+                let mut text = if self.named {
+                    format!("Skills: {name}")
+                } else {
+                    format!("Skills: {name} (Best skilled)")
+                };
+                text.push('\n');
+                text.push_str(&self.skills_text());
+                if let Some(standings) = self.standings_text() {
+                    text.push('\n');
+                    text.push_str(&standings);
+                }
+                text
+            }
+            None => "Skills: Typed".to_owned(),
+        }
+    }
+}
+
+/// Resolves the fees a hub seller pays at one station. A structure, or a station the game data
+/// does not know, keeps the typed profile with no character standings.
+pub fn station_fees(
+    store: &mut Store,
+    sde: Option<&Sde>,
+    station_id: i64,
+    seller: Option<u64>,
+    covered: &BTreeSet<CharacterId>,
+    logged_in: &[(u64, String)],
+    legacy: FeeSettings,
+) -> Result<StationFees, StoreError> {
+    if station_id >= FIRST_STRUCTURE_ID {
+        return Ok(StationFees::from_settings(legacy));
+    }
+    let station = sde.and_then(|sde| sde.station(station_id).ok().flatten());
+    let Some(station) = station else {
+        return Ok(StationFees::from_settings(legacy));
+    };
+    let resolved = store.fees_for_hub_seller(
+        seller,
+        covered,
+        logged_in,
+        station.owner_id,
+        station.faction_id,
+    )?;
+    Ok(StationFees {
+        settings: resolved.settings,
+        source: resolved.source,
+        named: seller.is_some(),
+        corporation: corporation_name(station.owner_id),
+        faction: station.faction_id.map(faction_name),
+    })
+}
 
 /// The broker fee on a buy order placed at `from_station`: the hub's own structure rate when the
 /// station is a structure and the hub sets one, else the NPC rate.
@@ -895,5 +1104,63 @@ mod tests {
             detail.source_middle,
             Some(Money::from_ten_thousandths(10_000))
         );
+    }
+
+    #[test]
+    fn fee_percentages_keep_two_to_four_decimals_and_whole_rates_show_two() {
+        assert_eq!(percent_text(Rate::from_ppm(12_211)), "1.2211%");
+        assert_eq!(percent_text(Rate::from_ppm(14_400)), "1.44%");
+        assert_eq!(percent_text(Rate::from_ppm(33_750)), "3.375%");
+        assert_eq!(percent_text(Rate::from_ppm(75_000)), "7.5%");
+        assert_eq!(percent_text(Rate::from_ppm(30_000)), "3.00%");
+        assert_eq!(percent_text(Rate::from_ppm(0)), "0.00%");
+    }
+
+    #[test]
+    fn station_fee_receipts_name_the_character_skills_and_standings() {
+        let settings = FeeSettings {
+            accounting: 5,
+            broker_relations: 5,
+            faction_standing: Standing::from_hundredths(523).expect("a standing"),
+            corporation_standing: Standing::from_hundredths(610).expect("a standing"),
+            broker_override: None,
+        };
+        let kessa = StationFees {
+            settings,
+            source: FeeSource::Character {
+                id: 90_000_011,
+                name: "Kessa Dorn".to_owned(),
+            },
+            named: false,
+            corporation: Some("Caldari Navy".to_owned()),
+            faction: Some("Caldari State".to_owned()),
+        };
+        assert_eq!(
+            kessa.skill_line().as_deref(),
+            Some(
+                "Kessa Dorn: Accounting V, Broker Relations V, Caldari State 5.23, Caldari Navy 6.10"
+            )
+        );
+        assert_eq!(
+            kessa.receipt_source(),
+            "Kessa Dorn: Accounting V, Broker Relations V, Caldari State 5.23, Caldari Navy 6.10\nBest skilled"
+        );
+        assert_eq!(
+            kessa.hub_skills_text(),
+            "Skills: Kessa Dorn (Best skilled)\nAccounting V, Broker Relations V\nCaldari State 5.23, Caldari Navy 6.10"
+        );
+
+        let mut named = kessa;
+        named.named = true;
+        assert_eq!(named.source_label(), "Named seller");
+        assert_eq!(
+            named.hub_skills_text(),
+            "Skills: Kessa Dorn\nAccounting V, Broker Relations V\nCaldari State 5.23, Caldari Navy 6.10"
+        );
+
+        let typed = StationFees::from_settings(FeeSettings::default());
+        assert_eq!(typed.skill_line(), None);
+        assert_eq!(typed.receipt_source(), "Typed");
+        assert_eq!(typed.hub_skills_text(), "Skills: Typed");
     }
 }
