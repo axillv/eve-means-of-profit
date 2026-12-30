@@ -135,6 +135,15 @@ pub(crate) fn hover(
     crate::ui::hover_at(harness, at)
 }
 
+/// Left-clicks the cell under `header` of the row named `name` in `card`.
+pub(crate) fn click_cell(harness: &mut Harness<'_, App>, card: Card, name: &str, header: &str) {
+    harness.remove_cursor();
+    harness.run_steps(3);
+    let at = cell_at(harness, card, name, header);
+    press(harness, at, PointerButton::Primary);
+    harness.run_steps(6);
+}
+
 /// The lines the hover of the node showing `text` shows.
 pub(crate) fn hover_text(harness: &mut Harness<'_, App>, text: &str) -> Vec<String> {
     harness.remove_cursor();

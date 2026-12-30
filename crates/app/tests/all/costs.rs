@@ -498,7 +498,7 @@ mod tests {
         assert_eq!(footer_value(&harness, "Invention").as_deref(), Some("–"));
         assert_eq!(
             build_ui::row(&harness, Card::Parts, "Hobgoblin II"),
-            ["Hobgoblin II", "Build", "Product", "10"]
+            ["Hobgoblin II", "Build", "Not on market", "10"]
         );
         has_all(
             &build_ui::hover(&mut harness, Card::Parts, "Hobgoblin II", "Need"),
@@ -512,7 +512,7 @@ mod tests {
         has_all(
             &make,
             &[
-                "Whether to build this part or buy it. Right-click to switch, if it can be built.",
+                "Whether to build this part or buy it. Click to switch, if it can be built. Right-click for the menu.",
                 "Materials/unit",
                 "3,886.00",
                 "Job cost/unit",
@@ -526,14 +526,14 @@ mod tests {
         );
         meaning_above(
             harness,
-            "Whether to build this part or buy it. Right-click to switch, if it can be built.",
+            "Whether to build this part or buy it. Click to switch, if it can be built. Right-click for the menu.",
             "Materials/unit",
         );
         let reason = build_ui::hover(harness, Card::Parts, "Hobgoblin I", "Reason");
         has_all(
             &reason,
             &[
-                "Why it says Build or Buy. The cheaper one wins, job fees included, unless it was set by hand.",
+                "The cheaper one wins, job fees and spare units included, unless it was set by hand.",
                 "Materials/unit",
                 "3,886.00",
                 "Job cost/unit",
@@ -547,7 +547,7 @@ mod tests {
         );
         meaning_above(
             harness,
-            "Why it says Build or Buy. The cheaper one wins, job fees included, unless it was set by hand.",
+            "The cheaper one wins, job fees and spare units included, unless it was set by hand.",
             "Materials/unit",
         );
         harness.remove_cursor();
@@ -582,12 +582,12 @@ mod tests {
         has_all(
             &make,
             &[
-                "Whether to build this part or buy it. Right-click to switch, if it can be built.",
+                "Whether to build this part or buy it. Click to switch, if it can be built. Right-click for the menu.",
                 "Build",
                 "Forge sell 5%",
                 "4,270.70",
                 "27,500.00",
-                "Right-click",
+                "Click",
                 "Build instead",
                 "Build saves/unit",
                 "23,229.30",
@@ -595,8 +595,8 @@ mod tests {
         );
         meaning_above(
             &harness,
-            "Whether to build this part or buy it. Right-click to switch, if it can be built.",
-            "Build",
+            "Whether to build this part or buy it. Click to switch, if it can be built. Right-click for the menu.",
+            "Materials/unit",
         );
         build_ui::click(&mut harness, "Reset choices");
         harness.run_steps(4);
@@ -629,6 +629,66 @@ mod tests {
             .expect("the plan reads")
             .expect("the plan exists");
         assert!(record.build.contains(&2454), "{:?}", record.build);
+    }
+
+    #[test]
+    fn a_left_click_on_the_make_cell_switches_the_part_and_a_second_click_sets_it_back() {
+        let env = make_env(&Setup::standard());
+        let mut harness = start(&env);
+        open_with(&mut harness, II_COST);
+        build_ui::click_cell(&mut harness, Card::Parts, "Hobgoblin I", "Make");
+        assert_eq!(
+            build_ui::row(&harness, Card::Parts, "Hobgoblin I"),
+            ["Hobgoblin I", "Build", "84% cheaper", "10"]
+        );
+        wait_for(&mut harness, "the job cost of the built part", |harness| {
+            job_cost(harness).as_deref() == Some("129,434")
+        });
+        let id = harness.state().build_plan().expect("a plan on screen");
+        let record = harness
+            .state_mut()
+            .shared_mut()
+            .store
+            .plan(id)
+            .expect("the plan reads")
+            .expect("the plan exists");
+        assert!(record.build.contains(&2454), "{:?}", record.build);
+        // The click switches the part and opens no item panel.
+        assert_eq!(harness.state_mut().shared_mut().selection.item, None);
+        // The Make hover names the switch and what building saves.
+        let make = build_ui::hover(&mut harness, Card::Parts, "Hobgoblin I", "Make");
+        has_all(
+            &make,
+            &["Click", "Buy instead", "Build saves", "232,293.00"],
+        );
+        build_ui::click_cell(&mut harness, Card::Parts, "Hobgoblin I", "Make");
+        assert_eq!(
+            build_ui::row(&harness, Card::Parts, "Hobgoblin I"),
+            ["Hobgoblin I", "Buy", "Set by you", "10"]
+        );
+    }
+
+    #[test]
+    fn a_left_click_on_the_product_make_cell_switches_nothing() {
+        let env = make_env(&Setup::standard());
+        let mut harness = start(&env);
+        open_with(&mut harness, II_COST);
+        let id = harness.state().build_plan().expect("a plan on screen");
+        let saved = |harness: &mut Harness<'_, App>| {
+            harness
+                .state_mut()
+                .shared_mut()
+                .store
+                .plan(id)
+                .expect("the plan reads")
+                .expect("the plan exists")
+                .build
+        };
+        let before = saved(&mut harness);
+        build_ui::click_cell(&mut harness, Card::Parts, "Hobgoblin II", "Make");
+        assert_eq!(saved(&mut harness), before);
+        // The cell keeps what a click on a row does: the item panel opens.
+        assert_eq!(harness.state_mut().shared_mut().selection.item, Some(2456));
     }
 
     #[test]
