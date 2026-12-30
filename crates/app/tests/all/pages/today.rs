@@ -307,6 +307,7 @@ fn the_today_page_matches_its_snapshot() {
     loaded(&mut harness);
     harness.remove_cursor();
     harness.run();
+    crate::ui::settle_images(&mut harness);
     harness.snapshot("today-empty");
 }
 
@@ -324,5 +325,6 @@ fn the_today_blocks_match_their_snapshot() {
     hold_forge(&mut harness);
     harness.remove_cursor();
     harness.run();
+    crate::ui::settle_images(&mut harness);
     harness.snapshot("today-blocks");
 }

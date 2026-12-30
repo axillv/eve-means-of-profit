@@ -34,6 +34,7 @@ fn what_to_build_offers_a_character_when_empty() {
     harness.remove_cursor();
     harness.set_size(vec2(1280.0, 800.0));
     harness.run();
+    crate::ui::settle_images(&mut harness);
     harness.snapshot("what-to-build-empty");
 }
 
@@ -69,6 +70,7 @@ fn the_what_to_build_page_shows_its_four_views_and_its_filters() {
 
     harness.set_size(vec2(1280.0, 800.0));
     harness.run();
+    crate::ui::settle_images(&mut harness);
     harness.snapshot("what-to-build-filters");
 }
 
