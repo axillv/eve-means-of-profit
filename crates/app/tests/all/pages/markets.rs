@@ -22,6 +22,7 @@ use mop_esi::http::{Http, HttpRequest, HttpResponse};
 use mop_market::error::MarketError;
 use mop_market::fuzzwork::{BytesHttp, BytesResponse};
 use mop_sde::RouteKind;
+use mop_store::RouteEnd;
 use mop_store::Store;
 use mop_store::changes::OrderRow;
 use mop_store::hubs::Hauling;
@@ -1112,6 +1113,56 @@ fn a_preset_in_the_freight_menu_adds_its_service_and_picks_it() {
         .store;
     assert_eq!(store.services(route).expect("the services").len(), 2);
     assert!(shown(&harness, "the name \"PushX\" is already used"));
+}
+
+#[test]
+fn a_region_route_prices_the_hub_by_the_jumps_between_its_stations() {
+    let env = seeded_env();
+    lay_high_sec_gates(&env, 42);
+    {
+        let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+            .expect("the store opens")
+            .store;
+        let route = store
+            .add_route_between(RouteEnd::Region(FORGE), RouteEnd::Region(DOMAIN))
+            .expect("the route is saved");
+        let flat = RateCard {
+            per_contract: Some(Money::parse_isk("5,000,000.00").expect("a rate")),
+            ..RateCard::default()
+        };
+        let service = store
+            .add_service(route, "Forge Local", &flat, RouteKind::Shortest, None)
+            .expect("the flat service is saved");
+        let per_warp = RateCard {
+            per_jump: Some(Money::parse_isk("1,500,000.00").expect("a rate")),
+            per_contract: Some(Money::parse_isk("1,500,000.00").expect("a rate")),
+            ..RateCard::default()
+        };
+        store
+            .add_service(
+                route,
+                "Warp courier",
+                &per_warp,
+                RouteKind::HighSecOnly,
+                None,
+            )
+            .expect("the jump service is saved");
+        let mut hub = store
+            .hubs()
+            .expect("the hubs read")
+            .pop()
+            .expect("the saved hub");
+        hub.hauling = Hauling::Service;
+        hub.service = Some(service);
+        store.save_hub(&hub).expect("the hub saves");
+    }
+    let mut harness = market_harness_on(&env);
+    assert!(shown(&harness, "Freight Forge Local"));
+    crate::ui::click(&mut harness, "Freight Forge Local");
+    harness.run_steps(3);
+    assert!(shown(&harness, "Forge Local 5M"), "the flat price");
+    assert!(shown(&harness, "Warp courier 64.5M"), "42 jumps, 43 warps");
+    crate::ui::picture(&mut harness, "markets-freight-region");
 }
 
 #[test]
