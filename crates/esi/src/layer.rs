@@ -862,6 +862,41 @@ mod tests {
     }
 
     #[test]
+    fn forgetting_one_path_keeps_the_entries_of_other_paths() {
+        let dir = tempfile::tempdir().expect("dir");
+        let expires = http_date(NOW + 300);
+        let http = fake(vec![
+            reply(200, &[("expires", &expires)], r#"{"body":"A"}"#),
+            reply(200, &[("expires", &expires)], r#"{"body":"B"}"#),
+        ]);
+        let mut layer = Layer::open(dir.path(), &http).expect("open");
+        layer
+            .get(NOW, "/characters/90000001/assets", None, "assets")
+            .expect("assets");
+        layer
+            .get(NOW, "/characters/90000001/orders", None, "orders")
+            .expect("orders");
+        assert_eq!(locked(&http.calls).len(), 2);
+
+        layer.forget("/characters/90000001/assets");
+        let kept = layer
+            .get(NOW + 1, "/characters/90000001/orders", None, "orders")
+            .expect("orders still cached");
+        assert!(kept.from_cache);
+        assert_eq!(kept.body, serde_json::json!({"body": "B"}));
+        assert_eq!(locked(&http.calls).len(), 2);
+    }
+
+    #[test]
+    fn a_state_path_that_cannot_be_read_is_a_bad_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        fs::create_dir(dir.path().join("esi-http.json")).expect("directory in the way");
+        let http = fake(vec![]);
+        let opened = Layer::open(dir.path(), &http);
+        assert!(matches!(opened, Err(EsiError::BadFile { .. })));
+    }
+
+    #[test]
     fn a_forgotten_path_asks_again() {
         let dir = tempfile::tempdir().expect("dir");
         let expires = http_date(NOW + 300);

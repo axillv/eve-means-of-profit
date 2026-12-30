@@ -834,3 +834,122 @@ fn orders_region_picture_shows_the_barrage_region_receipt() {
     );
     crate::ui::picture(&mut harness, "orders-region");
 }
+
+const HEADER_PAD: f32 = 8.0;
+
+fn header_cell(harness: &Harness<'_, App>, label: &str) -> Rect {
+    let rect = harness
+        .query_all_by(|node| node.role() == Role::Label && node.value().as_deref() == Some(label))
+        .next()
+        .unwrap_or_else(|| panic!("no header {label:?}"))
+        .rect();
+    Rect::from_min_max(
+        egui::pos2(rect.min.x - HEADER_PAD, rect.min.y),
+        egui::pos2(rect.max.x + HEADER_PAD, rect.max.y),
+    )
+}
+
+fn header_shown(harness: &Harness<'_, App>, label: &str) -> bool {
+    harness
+        .query_all_by(|node| node.role() == Role::Label && node.value().as_deref() == Some(label))
+        .next()
+        .is_some()
+}
+
+fn press_at(harness: &mut Harness<'_, App>, at: egui::Pos2) {
+    harness.hover_at(at);
+    harness.run_steps(1);
+    harness.event(egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run_steps(1);
+}
+
+fn move_pointer_at(harness: &mut Harness<'_, App>, at: egui::Pos2) {
+    harness.event(egui::Event::PointerMoved(at));
+    harness.run_steps(1);
+}
+
+#[test]
+fn orders_columns_edge_drag_picture_widens_location() {
+    let env = orders_env();
+    let mut harness = orders_start(&env);
+    open_orders(&mut harness);
+    let cell = header_cell(&harness, "Location");
+    let edge = egui::pos2(cell.max.x, cell.center().y);
+    press_at(&mut harness, edge);
+    move_pointer_at(&mut harness, edge + vec2(60.0, 0.0));
+    harness.run_steps(2);
+    let width = eve_means_of_profit::table::column_layout(&harness.ctx, egui::Id::new("Orders"))
+        .widths
+        .get("location")
+        .copied();
+    assert!(
+        width.is_some_and(|width| width > 960),
+        "Location was widened: {width:?}"
+    );
+    harness.snapshot("orders-columns-edge-drag");
+}
+
+#[test]
+fn orders_columns_heading_drag_picture_moves_character() {
+    let env = orders_env();
+    let mut harness = orders_start(&env);
+    open_orders(&mut harness);
+    let character = header_cell(&harness, "Character");
+    let side = header_cell(&harness, "Side");
+    let start = character.center();
+    press_at(&mut harness, start);
+    move_pointer_at(&mut harness, egui::pos2(side.min.x, start.y));
+    harness.run_steps(2);
+    harness.snapshot("orders-columns-heading-drag");
+    harness.event(egui::Event::PointerButton {
+        pos: egui::pos2(side.min.x, start.y),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run_steps(2);
+    let order =
+        eve_means_of_profit::table::column_layout(&harness.ctx, egui::Id::new("Orders")).order;
+    assert_eq!(
+        order.iter().take(3).map(String::as_str).collect::<Vec<_>>(),
+        vec!["item", "character", "side"],
+        "Character moved before Side: {order:?}"
+    );
+}
+
+#[test]
+fn orders_columns_menu_picture_shows_side_hidden() {
+    let env = orders_env();
+    let mut harness = orders_start(&env);
+    open_orders(&mut harness);
+    crate::ui::click(&mut harness, "Columns");
+    harness
+        .get_by_role_and_label(Role::CheckBox, "Side")
+        .click();
+    harness.run_steps(3);
+    assert!(!header_shown(&harness, "Side"));
+    crate::ui::snapshot(&mut harness, "orders-columns-menu");
+}
+
+#[test]
+fn orders_columns_reset_picture_restores_the_defaults() {
+    let env = orders_env();
+    let mut harness = orders_start(&env);
+    open_orders(&mut harness);
+    crate::ui::click(&mut harness, "Columns");
+    harness
+        .get_by_role_and_label(Role::CheckBox, "Side")
+        .click();
+    harness.run_steps(2);
+    assert!(!header_shown(&harness, "Side"));
+    crate::ui::click(&mut harness, "Reset columns");
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+    assert!(header_shown(&harness, "Side"));
+    crate::ui::snapshot(&mut harness, "orders-columns-reset");
+}

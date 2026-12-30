@@ -11,18 +11,14 @@ use mop_esi::character_data::JobStatus;
 use super::grouped;
 use crate::Shared;
 use crate::build::prices::age_text;
-use crate::build::state::report;
 use crate::characters::short_names;
 use crate::session::Source;
+use crate::table::Table;
+use crate::table::layout::ColumnLayout;
 use crate::table::model::{Cell, Column, ColumnKind, Row};
-use crate::table::{Table, hidden_from_text};
 
-/// The table's name for its saved hidden columns: `columns.item_owned`.
-const TABLE: &str = "item_owned";
 /// The Item panel's title, on both the Build and the Assets pages.
 const PANEL: &str = "Item";
-/// The column the player can hide.
-const COUNTED: &str = "counted";
 
 /// One row of the Owned table: a character's units of the item in one place.
 struct Holding {
@@ -63,61 +59,49 @@ fn owned(ui: &mut Ui, cx: &mut Shared, type_id: TypeId) {
             .then_with(|| left.place.cmp(&right.place))
     });
 
-    let mut hidden = hidden_columns(ui, cx);
-    ui.horizontal(|ui| {
-        if column_menu(ui, &mut hidden) {
-            hidden.retain(|id| id == COUNTED);
-            ui.data_mut(|data| data.insert_temp(hidden_key(), hidden.clone()));
-            cx.save_hidden_columns(TABLE, &hidden);
-        }
-    });
-    let counted_shown = !hidden.iter().any(|id| id == COUNTED);
-
-    let mut columns = vec![
+    let style = cx.style;
+    let density = cx.density;
+    let columns = vec![
         column("owner", "Character", ColumnKind::Text, 240.0),
         column("place", "Place", ColumnKind::Text, 260.0),
         column("units", "Units", ColumnKind::Number, 90.0),
+        column("counted", "Counted", ColumnKind::Number, 90.0),
     ];
-    if counted_shown {
-        columns.push(column("counted", "Counted", ColumnKind::Number, 90.0));
-    }
+    let owned_id = Id::new("item panel owned");
+    ui.horizontal(|ui| {
+        let response = ui.add(egui::Button::new("Columns"));
+        let _shown = egui::Popup::menu(&response)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(200.0);
+                crate::table::columns_menu(ui, &style, owned_id, &columns, &[]);
+            });
+    });
     let rows: Vec<Row> = holdings
         .iter()
         .enumerate()
-        .map(|(index, holding)| {
-            let mut cells = vec![
+        .map(|(index, holding)| Row {
+            key: u64::try_from(index).unwrap_or(u64::MAX),
+            depth: 0,
+            cells: vec![
                 Cell::text(&holding.owner),
                 Cell::text(&holding.place),
                 Cell::int(i128::from(holding.units), grouped(holding.units)),
-            ];
-            if counted_shown {
-                cells.push(Cell::int(
-                    i128::from(holding.counted),
-                    grouped(holding.counted),
-                ));
-            }
-            Row {
-                key: u64::try_from(index).unwrap_or(u64::MAX),
-                depth: 0,
-                cells,
-            }
+                Cell::int(i128::from(holding.counted), grouped(holding.counted)),
+            ],
         })
         .collect();
     let Some((units, counted)) = totals(&holdings) else {
         ui.label(RichText::new("Could not add up the stock.").color(cx.style.neg));
         return;
     };
-    let mut footer = vec![
+    let footer = vec![
         Cell::text("Total"),
         Cell::text(""),
         Cell::int(i128::from(units), grouped(units)),
+        Cell::int(i128::from(counted), grouped(counted)),
     ];
-    if counted_shown {
-        footer.push(Cell::int(i128::from(counted), grouped(counted)));
-    }
     // The Character cell's short name takes `&mut Shared`, so the table draws with its own style.
-    let style = cx.style;
-    let density = cx.density;
     let mut draw = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
         if column != "owner" {
             return false;
@@ -127,8 +111,9 @@ fn owned(ui: &mut Ui, cx: &mut Shared, type_id: TypeId) {
         };
         short_names::label(ui, cx, holding.owner.as_str())
     };
-    Table::new(Id::new("item panel owned"), &columns)
+    Table::new(owned_id, &columns)
         .panel(Id::new(PANEL))
+        .older_columns("columns.item_owned", ColumnLayout::from_hidden)
         .show_with(ui, &style, density, &rows, Some(&footer), &mut draw);
 }
 
@@ -283,44 +268,6 @@ fn running(cx: &Shared, type_id: TypeId) -> Option<Vec<Running>> {
             })
         })
         .collect()
-}
-
-/// The hidden columns of this session: the saved setting on the first frame, then the frame memory.
-fn hidden_columns(ui: &Ui, cx: &mut Shared) -> Vec<String> {
-    if let Some(hidden) = ui.data(|data| data.get_temp::<Vec<String>>(hidden_key())) {
-        return hidden;
-    }
-    let hidden = match cx.store.setting(&format!("columns.{TABLE}")) {
-        Ok(Some(text)) => hidden_from_text(&text),
-        Ok(None) => Vec::new(),
-        Err(error) => {
-            report(cx, format!("Could not read the settings: {error}"));
-            Vec::new()
-        }
-    };
-    ui.data_mut(|data| data.insert_temp(hidden_key(), hidden.clone()));
-    hidden
-}
-
-fn hidden_key() -> Id {
-    Id::new("item panel owned hidden columns")
-}
-
-/// The Columns menu: a tick per optional column. Returns whether a tick changed.
-fn column_menu(ui: &mut Ui, hidden: &mut Vec<String>) -> bool {
-    let mut changed = false;
-    ui.menu_button("Columns", |ui| {
-        let mut shown = !hidden.iter().any(|id| id == COUNTED);
-        if ui.checkbox(&mut shown, "Counted").changed() {
-            changed = true;
-            if shown {
-                hidden.retain(|id| id != COUNTED);
-            } else {
-                hidden.push(COUNTED.to_owned());
-            }
-        }
-    });
-    changed
 }
 
 fn column(id: &'static str, label: &str, kind: ColumnKind, width: f32) -> Column {

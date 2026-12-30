@@ -517,13 +517,81 @@ fn network(error: impl fmt::Display) -> FetchError {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-    use std::path::Path;
+    use std::io::{self, Cursor, Write};
+    use std::ops::ControlFlow;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use tempfile::TempDir;
 
-    use super::{CONNECT_TIMEOUT, DOWNLOAD_TIMEOUT, FetchError, discard, remove, short_or_network};
+    use super::{
+        CONNECT_TIMEOUT, DOWNLOAD_TIMEOUT, Fetch, FetchError, discard, download_and_prepare,
+        remove, short_or_network,
+    };
+    use crate::SdeError;
+
+    fn fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sde-3607705")
+    }
+
+    /// The fixture files, zipped with them at the root.
+    fn fixture_zip() -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for entry in std::fs::read_dir(fixture()).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer
+                .write_all(&std::fs::read(entry.path()).unwrap())
+                .unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    struct ZipFetch(Vec<u8>);
+
+    impl Fetch for ZipFetch {
+        fn get_text(&self, _url: &str) -> Result<String, FetchError> {
+            Err(FetchError::Network(
+                "the download test does not read text".to_owned(),
+            ))
+        }
+
+        fn download(
+            &self,
+            _url: &str,
+            dest: &mut dyn Write,
+            _progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
+        ) -> Result<u64, FetchError> {
+            dest.write_all(&self.0)
+                .map_err(|error| FetchError::Network(error.to_string()))?;
+            u64::try_from(self.0.len())
+                .map_err(|_error| FetchError::Network("the test zip is too large".to_owned()))
+        }
+    }
+
+    #[test]
+    fn an_import_error_that_does_not_keep_the_download_removes_it() {
+        let dir = TempDir::new().unwrap();
+        let work = dir.path().join("work");
+        let db = dir.path().join("sde.db");
+        let fetch = ZipFetch(fixture_zip());
+        // A directory where the new database would be written makes the import fail with Io.
+        std::fs::create_dir(dir.path().join("sde.db.new")).unwrap();
+
+        let result = download_and_prepare(&fetch, 3_607_705, &work, &db, &mut |_, _| {
+            ControlFlow::Continue(())
+        });
+
+        assert!(
+            matches!(result, Err(FetchError::Import(SdeError::Io { .. }))),
+            "{result:?}"
+        );
+        assert!(!work.join("sde-3607705.zip").exists());
+        assert!(!work.join("sde-3607705.zip.part").exists());
+    }
 
     #[test]
     fn the_download_has_fifteen_minutes_and_the_connect_twenty_seconds() {

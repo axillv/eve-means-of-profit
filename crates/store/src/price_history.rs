@@ -1690,6 +1690,37 @@ mod tests {
     }
 
     #[test]
+    fn retention_drops_counts_the_days_a_new_rule_would_drop() {
+        let (_dir, _path, mut store) = open_temp();
+        let market = store.history_markets().expect("markets")[0].id;
+        for day in 100..=110 {
+            store
+                .record(market, day, &[(PAU, Side::Sell, pau_sell())])
+                .expect("record");
+        }
+        let rule = Retention::new(1, Some(1)).expect("rule");
+        assert_eq!(store.retention_drops(market, rule).expect("drops"), 10);
+        assert_eq!(store.history_usage().expect("usage")[0].days, 11);
+    }
+
+    #[test]
+    fn write_day_rows_writes_each_row_and_returns_the_count() {
+        let (_dir, _path, mut store) = open_temp();
+        let written = store
+            .write_day_rows(
+                FORGE_REGION,
+                &[
+                    (34, history_day(100, 100_000, 30)),
+                    (35, history_day(101, 200_000, 40)),
+                ],
+            )
+            .expect("write");
+        assert_eq!(written, 2);
+        assert_eq!(days_of(&store, 34, FORGE_REGION), [100]);
+        assert_eq!(days_of(&store, 35, FORGE_REGION), [101]);
+    }
+
+    #[test]
     fn units_sold_adds_up_one_region_between_both_days() {
         let (_dir, _path, mut store) = open_temp();
         let days = [

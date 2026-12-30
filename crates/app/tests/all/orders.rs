@@ -30,6 +30,7 @@ mod tests {
     use eve_means_of_profit::session::{EveAccess, PendingLogin, Saved, Session};
     use eve_means_of_profit::theme::Style;
     use eve_means_of_profit::worker::Worker;
+    use eve_means_of_profit::{App, AppConfig};
     use mop_core::fees::{Standing, relist_fee};
     use mop_core::money::{Money, Rate};
     use mop_core::price_step::one_step_under;
@@ -300,6 +301,7 @@ mod tests {
         let dir = TempDir::new().expect("a temp folder");
         let data = dir.path().join("data");
         fs::create_dir_all(data.join("esi")).expect("the data folder");
+        fs::create_dir_all(data.join("cache")).expect("the cache folder");
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
         import(&fixture, &data.join("sde.sqlite")).expect("the fixture imports");
         drop(Store::open(&data.join("user.sqlite"), NOW).expect("the store opens"));
@@ -1006,49 +1008,93 @@ mod tests {
         })
     }
 
+    /// Saves the two login characters' orders and journals for the restart tests.
+    fn save_restart_data(env: &Env, log: &Arc<Mutex<Vec<char>>>) {
+        let eve = FakeEve::new(
+            vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
+            Arc::clone(log),
+        );
+        let mut shared = page_shared(env, eve, Arc::new(NoHttp));
+        picture_journal(&mut shared);
+        let kessa = data_with(
+            KESSA,
+            vec![
+                order(1, PAU, false, "61,500.00", (100, 200), NOW + 61 * DAY),
+                order(2, MORPHITE, true, "2,100.00", (10, 10), NOW + 61 * DAY),
+            ],
+            NOW - 240,
+        );
+        let tamo = data_with(
+            TAMO,
+            vec![order(
+                3,
+                TRITANIUM,
+                false,
+                "1,089,000.00",
+                (22, 300),
+                NOW + 61 * DAY,
+            )],
+            NOW - 120,
+        );
+        mop_esi::saved::save_character(&env.data.join("esi"), &kessa)
+            .expect("Kessa's login data is saved");
+        mop_esi::saved::save_character(&env.data.join("esi"), &tamo)
+            .expect("Tamo's login data is saved");
+    }
+
+    fn app_harness(env: &Env, eve: FakeEve) -> Harness<'static, App> {
+        let config = AppConfig {
+            data_dir: env.data.clone(),
+            cache_dir: env.data.join("cache"),
+            fetch: Box::new(NoNetwork),
+            clock: Box::new(|| NOW),
+            eve: Box::new(eve),
+            market: Box::new(crate::offline::Offline),
+        };
+        let mut harness = crate::ui::start_app(vec2(1280.0, 900.0), config);
+        crate::ui::no_images(&mut harness);
+        harness.state_mut().shared_mut().market = Arc::new(Prices::new(Box::new(NoBytes)));
+        crate::ui::wait_for_app(&mut harness);
+        for _ in 0..500 {
+            if !shown(&harness, "Loading character data…") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+            crate::ui::wait_for_app(&mut harness);
+        }
+        harness.state_mut().show_page(Page::Orders);
+        crate::ui::wait_for_app(&mut harness);
+        harness
+    }
+
+    fn wait_until(h: &mut Harness<'_, App>, what: &str, done: impl Fn(&Harness<'_, App>) -> bool) {
+        for _ in 0..500 {
+            h.run();
+            if done(h) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("{what} did not show");
+    }
+
+    fn orders_columns_key() -> String {
+        format!("table_columns.{:016x}", egui::Id::new("Orders").value())
+    }
+
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one restart test: sets every page setting, then checks them in a new app"
-    )]
     fn filter_period_characters_and_hidden_columns_survive_a_restart() {
         let env = env();
         let log = Arc::new(Mutex::new(Vec::new()));
+        save_restart_data(&env, &log);
         let eve = FakeEve::new(
             vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
             Arc::clone(&log),
         );
-        let mut shared = page_shared(&env, eve, Arc::new(NoHttp));
-        set_characters(
-            &mut shared,
-            vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
-            vec![
-                data_with(
-                    KESSA,
-                    vec![
-                        order(1, PAU, false, "61,500.00", (100, 200), NOW + 61 * DAY),
-                        order(2, MORPHITE, true, "2,100.00", (10, 10), NOW + 61 * DAY),
-                    ],
-                    NOW - 240,
-                ),
-                data_with(
-                    TAMO,
-                    vec![order(
-                        3,
-                        TRITANIUM,
-                        false,
-                        "1,089,000.00",
-                        (22, 300),
-                        NOW + 61 * DAY,
-                    )],
-                    NOW - 120,
-                ),
-            ],
-        );
-        picture_journal(&mut shared);
-        let mut harness = page_harness(shared);
-        settle(&mut harness);
-        assert!(shown(&harness, "Side"));
+        let mut harness = app_harness(&env, eve);
+        wait_until(&mut harness, "the orders table", |h| {
+            shown(h, "Side") && shown(h, "Columns")
+        });
 
         click(&mut harness, "Buy 1");
         click(&mut harness, "Period 30 days");
@@ -1068,9 +1114,10 @@ mod tests {
             .click();
         harness.run_steps(2);
         harness.key_press(Key::Escape);
-        settle(&mut harness);
+        harness.run();
 
-        let store = &harness.state().shared.store;
+        let key = orders_columns_key();
+        let store = &harness.state_mut().shared_mut().store;
         assert_eq!(
             store.setting("orders.filter").expect("filter reads"),
             Some("buy".to_owned())
@@ -1085,8 +1132,15 @@ mod tests {
                 .expect("characters reads"),
             Some(KESSA.to_string())
         );
-        let hidden = store.setting("columns.orders").expect("columns read");
-        assert_eq!(hidden, Some("side".to_owned()));
+        let saved = store.setting(&key).expect("columns read");
+        assert_eq!(saved.as_deref(), Some("hidden=side"));
+        assert_eq!(
+            store
+                .setting("columns.orders")
+                .expect("the old setting reads"),
+            None,
+            "the old setting is never written"
+        );
         assert!(!shown(&harness, "Side"));
         assert!(shown(&harness, "Period 24 hours"));
         assert!(shown(&harness, "Characters 1/2"));
@@ -1099,41 +1153,91 @@ mod tests {
             vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
             Arc::clone(&log),
         );
-        let mut restarted = page_shared(&env, eve, Arc::new(NoHttp));
-        set_characters(
-            &mut restarted,
-            vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
-            vec![
-                data_with(
-                    KESSA,
-                    vec![
-                        order(1, PAU, false, "61,500.00", (100, 200), NOW + 61 * DAY),
-                        order(2, MORPHITE, true, "2,100.00", (10, 10), NOW + 61 * DAY),
-                    ],
-                    NOW - 240,
-                ),
-                data_with(
-                    TAMO,
-                    vec![order(
-                        3,
-                        TRITANIUM,
-                        false,
-                        "1,089,000.00",
-                        (22, 300),
-                        NOW + 61 * DAY,
-                    )],
-                    NOW - 120,
-                ),
-            ],
-        );
-        let mut harness = page_harness(restarted);
-        settle(&mut harness);
-        assert!(shown(&harness, "Period 24 hours"));
-        assert!(shown(&harness, "Characters 1/2"));
-        assert!(shown(&harness, "Buy 1"));
-        assert!(!shown(&harness, "Side"));
-        assert!(shown(&harness, "Morphite"));
+        let mut harness = app_harness(&env, eve);
+        wait_until(&mut harness, "the saved orders table", |h| {
+            shown(h, "Period 24 hours")
+                && shown(h, "Characters 1/2")
+                && shown(h, "Buy 1")
+                && !shown(h, "Side")
+                && shown(h, "Morphite")
+        });
         assert!(!shown(&harness, "Particle Accelerator Unit"));
+    }
+
+    #[test]
+    fn an_older_hidden_choice_is_taken_over_and_a_new_choice_wins() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        save_restart_data(&env, &log);
+        let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+            .expect("the store opens")
+            .store;
+        store
+            .set_setting("columns.orders", "side")
+            .expect("the old setting saves");
+        let eve = FakeEve::new(
+            vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
+            Arc::clone(&log),
+        );
+        let mut harness = app_harness(&env, eve);
+        wait_until(&mut harness, "the collected orders table", |h| {
+            shown(h, "Columns") && !shown(h, "Side")
+        });
+        assert_eq!(
+            harness
+                .state_mut()
+                .shared_mut()
+                .store
+                .setting("columns.orders")
+                .expect("the old setting reads"),
+            Some("side".to_owned())
+        );
+
+        click(&mut harness, "Columns");
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Side")
+            .click();
+        harness.run_steps(2);
+        harness.run();
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Price")
+            .click();
+        harness.run_steps(2);
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(shown(&harness, "Side"));
+        assert!(!shown(&harness, "Price"));
+        let key = orders_columns_key();
+        assert_eq!(
+            harness
+                .state_mut()
+                .shared_mut()
+                .store
+                .setting(&key)
+                .expect("the new setting reads")
+                .as_deref(),
+            Some("hidden=price")
+        );
+        drop(harness);
+
+        let eve = FakeEve::new(
+            vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")],
+            Arc::clone(&log),
+        );
+        let mut harness = app_harness(&env, eve);
+        wait_until(&mut harness, "the new orders table", |h| {
+            shown(h, "Columns") && shown(h, "Side") && !shown(h, "Price")
+        });
+        assert_eq!(
+            harness
+                .state_mut()
+                .shared_mut()
+                .store
+                .setting("columns.orders")
+                .expect("the old setting reads"),
+            Some("side".to_owned()),
+            "the old setting stays untouched"
+        );
     }
 
     #[test]

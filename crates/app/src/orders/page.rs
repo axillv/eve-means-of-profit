@@ -53,14 +53,13 @@ use crate::orders::view::{self, Filter, Line};
 use crate::rail::Page;
 use crate::status::Notice;
 use crate::table::Table;
+use crate::table::layout::ColumnLayout;
 use crate::table::model::{Cell, Column, Direction as SortDirection, Row};
 use crate::theme::{Style, height, space, text};
 use crate::wallet::data::{self, History, Listed};
 use crate::wallet::model::Period;
 use crate::wallet::page::cut_cell;
 
-/// The table's name for its saved hidden columns and the Columns menu.
-const TABLE: &str = "orders";
 /// The setting holding the ticked characters of the Orders page.
 const CHARACTERS_SETTING: &str = "orders.characters";
 /// The setting holding the period of the fee bill.
@@ -154,7 +153,6 @@ struct LinesKey {
 struct RowsKey {
     lines: u64,
     filter: Filter,
-    hidden: u64,
     sep: Separators,
 }
 
@@ -230,8 +228,6 @@ pub struct OrdersPage {
     pick: Pick,
     period: Period,
     filter: Filter,
-    hidden: Vec<String>,
-    hidden_seq: u64,
     relist_levels: BTreeMap<u64, u8>,
     relist_seq: u64,
     period_open: bool,
@@ -289,8 +285,6 @@ impl Default for OrdersPage {
             pick: Pick::All,
             period: Period::Month,
             filter: Filter::All,
-            hidden: Vec::new(),
-            hidden_seq: 0,
             relist_levels: BTreeMap::new(),
             relist_seq: 0,
             period_open: false,
@@ -405,11 +399,6 @@ fn read_settings(cx: &mut Shared, page: &mut OrdersPage) {
                 page.filter = filter;
             }
         }
-        Ok(None) => {}
-        Err(error) => notice_setting_read(cx, &error),
-    }
-    match cx.store.setting(&format!("columns.{TABLE}")) {
-        Ok(Some(text)) => page.hidden = crate::table::hidden_from_text(&text),
         Ok(None) => {}
         Err(error) => notice_setting_read(cx, &error),
     }
@@ -967,17 +956,13 @@ fn refresh_rows(page: &mut OrdersPage, now: i64, sep: Separators) {
     let key = RowsKey {
         lines: page.lines_seq,
         filter: page.filter,
-        hidden: page.hidden_seq,
         sep,
     };
     if page.rows_key.as_ref() == Some(&key) {
         return;
     }
     page.rows_key = Some(key);
-    let visible: Vec<Column> = view::columns(0.0)
-        .into_iter()
-        .filter(|column| !page.hidden.iter().any(|id| id == column.id))
-        .collect();
+    let columns = view::columns(0.0);
     let shown = view::shown(&page.lines, page.filter);
     let sums = view::sums(&shown);
     let rows = shown
@@ -985,7 +970,7 @@ fn refresh_rows(page: &mut OrdersPage, now: i64, sep: Separators) {
         .map(|line| Row {
             key: line.order_id.cast_unsigned(),
             depth: 0,
-            cells: view::cells_for(line, now, sep, &visible),
+            cells: view::cells_for(line, now, sep, &columns),
         })
         .collect();
     page.sums = sums;
@@ -1517,7 +1502,6 @@ fn draw_table(
     let all_columns = view::columns(0.0);
     let counts = page.counts;
     let filter = page.filter;
-    let mut hidden_next = page.hidden.clone();
     let mut new_filter = None;
     let mut update_clicked = false;
     {
@@ -1535,23 +1519,7 @@ fn draw_table(
             if let Some(index) = controls::segments(ui, &style, &items, filter_index(filter)) {
                 new_filter = filter_from_index(index);
             }
-            ui.menu_button(
-                RichText::new("Columns")
-                    .font(text::SMALL.font())
-                    .color(style.mute),
-                |ui| {
-                    for column in &all_columns {
-                        let mut shown = !hidden_next.iter().any(|id| id.as_str() == column.id);
-                        if ui.checkbox(&mut shown, column.label.as_str()).changed() {
-                            if shown {
-                                hidden_next.retain(|id| id.as_str() != column.id);
-                            } else {
-                                hidden_next.push(column.id.to_owned());
-                            }
-                        }
-                    }
-                },
-            );
+            crate::table::columns_button(ui, &style, Id::new("Orders"), &all_columns, &[]);
         };
         table_card(ui, &style, left, right, |ui| {
             if !fetched {
@@ -1567,12 +1535,6 @@ fn draw_table(
             show_rows(ui, cx, page, &all_columns, density, now, sep);
         });
     }
-    if hidden_next != page.hidden {
-        page.hidden = hidden_next;
-        bump(&mut page.hidden_seq);
-        cx.save_hidden_columns(TABLE, &page.hidden);
-        after_own_save(cx, page);
-    }
     if let Some(picked) = new_filter {
         page.filter = picked;
         save_setting(cx, page, FILTER_SETTING, picked.code());
@@ -1583,9 +1545,15 @@ fn draw_table(
 /// The space a table cell keeps free beside its text, both sides together.
 const CELL_SIDES: f32 = 16.0;
 
-/// The shown columns for a table `panel` wide. The Character column fits the longest name of the
-/// lines, and the Item column takes what is left.
-fn fitted_columns(ui: &Ui, page: &OrdersPage, all_columns: &[Column], panel: f32) -> Vec<Column> {
+/// The columns for a table `panel` wide. The Character column fits the longest name of the
+/// lines, and the Item column takes what the shown columns leave.
+fn fitted_columns(
+    ui: &Ui,
+    page: &OrdersPage,
+    all_columns: &[Column],
+    panel: f32,
+    layout: &ColumnLayout,
+) -> Vec<Column> {
     let names: BTreeSet<&str> = page
         .lines
         .iter()
@@ -1607,16 +1575,36 @@ fn fitted_columns(ui: &Ui, page: &OrdersPage, all_columns: &[Column], panel: f32
         }
         column
     };
-    let shown = |column: &Column| !page.hidden.iter().any(|id| id.as_str() == column.id);
-    let fixed: f32 = all_columns
+    let placed = layout.placed(all_columns, &[]);
+    let fixed: f32 = placed
         .iter()
-        .filter(|column| column.id != "item" && shown(column))
-        .map(|column| fit(column.clone()).width)
+        .filter_map(|placed| {
+            all_columns
+                .get(placed.index)
+                .map(|column| (placed.width, column))
+        })
+        .filter(|(_, column)| column.id != "item")
+        .map(|(width, column)| {
+            if layout.widths.contains_key(column.id) {
+                width
+            } else {
+                fit(column.clone()).width
+            }
+        })
         .sum();
-    view::columns(panel - fixed)
+    let item = view::columns(panel - fixed)
         .into_iter()
-        .filter(shown)
-        .map(fit)
+        .next()
+        .map_or(150.0, |column| column.width);
+    all_columns
+        .iter()
+        .cloned()
+        .map(|mut column| {
+            if column.id == "item" {
+                column.width = item;
+            }
+            fit(column)
+        })
         .collect()
 }
 
@@ -1634,7 +1622,8 @@ fn show_rows(
     sep: Separators,
 ) {
     let style = cx.style;
-    let columns = fitted_columns(ui, page, all_columns, ui.available_width());
+    let layout = crate::table::column_layout(ui.ctx(), Id::new("Orders"));
+    let columns = fitted_columns(ui, page, all_columns, ui.available_width(), &layout);
     let cells_by_key: BTreeMap<u64, &[Cell]> = page
         .rows
         .iter()
@@ -1743,6 +1732,7 @@ fn show_rows(
                 Table::new(Id::new("Orders"), &columns)
                     .icons("item", &icon)
                     .no_arrows()
+                    .older_columns("columns.orders", ColumnLayout::from_hidden)
                     .start(BTreeSet::new(), start_sort)
                     .show_with(ui, &style, density, &page.rows, None, &mut draw)
                     .clicked

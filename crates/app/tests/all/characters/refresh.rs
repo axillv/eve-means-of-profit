@@ -355,7 +355,19 @@ fn a_wallet_no_longer_permitted_is_forgotten_and_net_worth_records_it_as_unknown
     saved::save_character(&esi_dir(&env), &data).expect("the saved data");
     let mut harness = open_app(&env, &eve, true);
     drop(settle_start(&mut harness));
-    frames(&mut harness);
+    for _ in 0..WAIT_STEPS {
+        harness.step();
+        let saved = harness
+            .state_mut()
+            .shared_mut()
+            .store
+            .records(0, NOW + 1)
+            .is_ok_and(|records| !records.is_empty());
+        if saved {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 
     let shared = harness.state_mut().shared_mut();
     let kept = shared.session.character_data(MAIN).expect("Main's data");

@@ -1,5 +1,14 @@
 //! The controls the Settings sections share: dropdowns, a dropdown with a search in it, tick boxes,
 //! number fields with their unit or error, and the card with a button in its title row.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use egui::{
     Align, CornerRadius, CursorIcon, Hyperlink, Label, Layout, Popup, PopupCloseBehavior, Rect,
@@ -93,8 +102,14 @@ pub(crate) fn check(ui: &mut Ui, style: &Style, name: &str, word: &str, on: bool
         let mark = ui
             .painter()
             .layout_no_wrap(CHECK.to_owned(), text::SMALL.font(), style.accent);
-        ui.painter()
-            .galley(square.center() - mark.size() / 2.0, mark, style.accent);
+        ui.painter().galley(
+            pos2(
+                square.center().x - mark.size().x / 2.0,
+                square.center().y - mark.size().y / 2.0,
+            ),
+            mark,
+            style.accent,
+        );
     }
     ui.painter().galley(
         pos2(

@@ -559,3 +559,49 @@ impl Store {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_temp() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("eve.db"), 1_000)
+            .expect("open")
+            .store;
+        (dir, store)
+    }
+
+    #[test]
+    fn warn_under_accepts_100_and_refuses_101() {
+        let (_dir, mut store) = open_temp();
+        let id = store.create_stockpile("Home", None).expect("create");
+        let mut stockpile = store
+            .stockpile(id)
+            .expect("read")
+            .expect("created stockpile");
+        stockpile.warn_under = 100;
+        store.save_stockpile(&stockpile).expect("100 is allowed");
+        assert_eq!(
+            store
+                .stockpile(id)
+                .expect("read")
+                .expect("saved")
+                .warn_under,
+            100
+        );
+        stockpile.warn_under = 101;
+        assert!(matches!(
+            store.save_stockpile(&stockpile),
+            Err(StoreError::InvalidStockpile(_))
+        ));
+        assert_eq!(
+            store
+                .stockpile(id)
+                .expect("read")
+                .expect("saved")
+                .warn_under,
+            100
+        );
+    }
+}

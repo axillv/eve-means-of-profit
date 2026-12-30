@@ -1,8 +1,17 @@
 //! The page frame, the page header and the card footer: the parts every rebuilt page shares.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use egui::{
     Align, Color32, Frame, Layout, Rect, RichText, Sense, Stroke, TextStyle, Ui, UiBuilder, Vec2,
-    vec2,
+    pos2, vec2,
 };
 
 use super::{ButtonKind, add_button, add_enabled_button};
@@ -220,8 +229,8 @@ pub fn footer_with_hover(
         Sense::hover(),
     );
     let inner = Rect::from_min_max(
-        rect.min + vec2(space::L, 0.0),
-        rect.max - vec2(space::L, 0.0),
+        pos2(rect.min.x + space::L, rect.min.y),
+        pos2(rect.max.x - space::L, rect.max.y),
     );
     let mut clicked = false;
     {
@@ -330,8 +339,8 @@ pub fn footer_actions(
         Sense::hover(),
     );
     let inner = Rect::from_min_max(
-        rect.min + vec2(space::L, 0.0),
-        rect.max - vec2(space::L, 0.0),
+        pos2(rect.min.x + space::L, rect.min.y),
+        pos2(rect.max.x - space::L, rect.max.y),
     );
     let mut clicks = FooterClicks {
         two_rows,

@@ -274,6 +274,30 @@ mod tests {
     }
 
     #[test]
+    fn margin_limit_accepts_one_hundred_percent_and_refuses_above() {
+        let (_dir, _path, mut store) = open_temp();
+        let setup = TradeRouteSetup {
+            min_margin: Rate::from_ppm(1_000_000),
+            ..TradeRouteSetup::default()
+        };
+        store
+            .save_trade_route_setup("Main run", &setup)
+            .expect("save at the limit");
+        assert_eq!(store.trade_route_setup("Main run").expect("read"), setup);
+        let above = RawSetup {
+            id: 7,
+            from_station: DEFAULT_FROM_STATION,
+            to_station: DEFAULT_TO_STATION,
+            cargo_m3: 625_000_000,
+            budget: None,
+            sell_mode: 1,
+            min_margin_ppm: 1_000_001,
+            service: None,
+        };
+        assert!(matches!(above.into_setup(), Err(StoreError::BadData(_))));
+    }
+
+    #[test]
     fn a_setup_the_store_will_not_keep_is_refused() {
         let (_dir, _path, mut store) = open_temp();
         let saved = TradeRouteSetup {

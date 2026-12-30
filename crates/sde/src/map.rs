@@ -228,3 +228,29 @@ impl Sde {
         Ok(StarMap { security, gates })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::Sde;
+    use crate::import::import;
+
+    fn fixture() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sde-3607705")
+    }
+
+    #[test]
+    fn region_name_reads_a_known_region_and_none_for_an_unknown_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sde.db");
+        import(&fixture(), &db).unwrap();
+        let sde = Sde::open(&db).unwrap();
+
+        assert_eq!(
+            sde.region_name(10_000_002).unwrap().as_deref(),
+            Some("The Forge")
+        );
+        assert_eq!(sde.region_name(1).unwrap(), None);
+    }
+}
