@@ -106,6 +106,11 @@ impl Money {
         self.scaled(1, i128::from(qty))
     }
 
+    /// The amount times `numerator` / `denominator`, rounded once to 0.0001 ISK.
+    pub(crate) fn checked_mul_ratio(self, numerator: u64, denominator: u64) -> Option<Money> {
+        self.scaled(i128::from(numerator), i128::from(denominator))
+    }
+
     /// The exact amount, ungrouped, without trailing decimal zeros. `parse_isk` reads it back.
     pub fn to_plain(self) -> String {
         plain(self.0)

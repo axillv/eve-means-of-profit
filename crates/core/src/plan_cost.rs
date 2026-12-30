@@ -25,6 +25,9 @@ pub struct CostParts {
     pub invention: Money,
     /// The units taken from stock, at the price they would cost to buy.
     pub from_stock: Money,
+    /// The units that jobs make over what the plan needs, at their market price. Taken off the
+    /// cost, which can then be below zero.
+    pub leftover: Money,
 }
 
 /// A plan's cost, what its products sell for, and the difference.
@@ -66,7 +69,7 @@ pub fn value_of(
     Ok(valued)
 }
 
-/// Adds up the parts of the cost and takes them off what the products sell for.
+/// Adds up the parts of the cost, less the leftover, and takes that off what the products sell for.
 pub fn plan_totals(parts: &CostParts, sell: Money) -> Result<PlanTotals, OutOfRange> {
     let cost = [
         parts.to_buy,
@@ -77,6 +80,7 @@ pub fn plan_totals(parts: &CostParts, sell: Money) -> Result<PlanTotals, OutOfRa
     ]
     .into_iter()
     .try_fold(Money::ZERO, Money::checked_add)
+    .and_then(|sum| sum.checked_sub(parts.leftover))
     .ok_or(OutOfRange)?;
     let profit = sell.checked_sub(cost).ok_or(OutOfRange)?;
     Ok(PlanTotals { cost, sell, profit })
@@ -117,6 +121,7 @@ mod tests {
             jobs: isk("58300000.10"),
             invention: isk("3200000.05"),
             from_stock: isk("63664180.00"),
+            leftover: Money::ZERO,
         };
         let totals = plan_totals(&parts, isk("2593215900.00")).unwrap();
         assert_eq!(totals.cost, isk("2076297080.40"));
@@ -136,5 +141,23 @@ mod tests {
         assert_eq!(plan_totals(&parts, Money::ZERO), Err(OutOfRange));
         let prices = BTreeMap::from([(MORPHITE, most)]);
         assert_eq!(value_of([(MORPHITE, 2)], &prices), Err(OutOfRange));
+    }
+
+    #[test]
+    fn the_leftover_is_taken_off_the_cost_which_can_fall_below_zero() {
+        let parts = CostParts {
+            to_buy: isk("1000.00"),
+            jobs: isk("148.00"),
+            leftover: isk("4170000.00"),
+            ..CostParts::default()
+        };
+        let totals = plan_totals(&parts, isk("2000.00")).unwrap();
+        assert_eq!(totals.cost, isk("-4168852.00"));
+        assert_eq!(totals.profit, isk("4170852.00"));
+        let least = CostParts {
+            leftover: Money::from_ten_thousandths(i64::MIN),
+            ..CostParts::default()
+        };
+        assert_eq!(plan_totals(&least, Money::ZERO), Err(OutOfRange));
     }
 }
