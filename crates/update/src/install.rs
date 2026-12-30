@@ -10,7 +10,7 @@ use crate::release::Platform;
 
 /// The file in the keep folder that names the kept program when it is a plain Linux program. Its
 /// content is the kept program's file name.
-const KEPT_PLAIN: &str = "kept-plain";
+pub const KEPT_PLAIN: &str = "kept-plain";
 
 /// The system the app is running on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
