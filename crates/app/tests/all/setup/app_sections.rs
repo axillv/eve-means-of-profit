@@ -26,7 +26,13 @@ fn a_small_window_keeps_every_display_button_inside_its_card() {
     let mut harness = start_at(&folders, size);
     harness.state_mut().shared_mut().data_dir = PathBuf::from("/data/eve-means-of-profit");
     open_section(&mut harness, "Display");
-    for label in ["200%", "Check now", "Open folder", "Save log file"] {
+    for label in [
+        "200%",
+        "Check now",
+        "Open folder",
+        "Save log file",
+        "Open log folder",
+    ] {
         reveal_nth(&mut harness, label, 0);
         let rect = harness.get_by_label(label).rect();
         assert!(rect.right() <= size.x - 32.0, "{label} ends at {rect:?}");

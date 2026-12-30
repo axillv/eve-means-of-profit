@@ -5,8 +5,9 @@
 use std::io;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
-use egui::{Align, Color32, Label, Layout, RichText, Ui};
+use egui::{Align, Color32, Context, Id, Label, Layout, RichText, Ui};
 use mop_core::money::Money;
 use mop_store::{Density, InterfaceSize, Store};
 
@@ -179,7 +180,7 @@ fn data_rows(rows: &mut FormRows<'_>, cx: &mut Shared) {
     rows.narrow("Data folder", |ui| {
         parts::from_right(ui, |ui| {
             if parts::small(ui, &style, "Open folder")
-                && let Err(error) = open_data_folder(&data_dir)
+                && let Err(error) = open_folder(ui.ctx(), &data_dir)
             {
                 cx.notices.push(Notice::error(format!(
                     "Could not open the data folder: {error}"
@@ -210,6 +211,13 @@ fn data_rows(rows: &mut FormRows<'_>, cx: &mut Shared) {
     });
     rows.narrow("Log", |ui| {
         parts::from_right(ui, |ui| {
+            if parts::small(ui, &style, "Open log folder")
+                && let Err(error) = open_log_folder(ui.ctx(), &data_dir)
+            {
+                cx.notices.push(Notice::error(format!(
+                    "Could not open the log folder: {error}"
+                )));
+            }
             if parts::small(ui, &style, "Save log file")
                 && let Some(path) = rfd::FileDialog::new()
                     .set_file_name("eve-means-of-profit-log.txt")
@@ -327,9 +335,40 @@ fn density_label(density: Density) -> &'static str {
     }
 }
 
-/// Starts the platform's file manager on `data_dir` without waiting for it: `explorer` reports
+/// Opens a folder in the system's file manager.
+pub type FolderOpener = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
+
+#[derive(Clone)]
+struct FolderOpenerSlot(FolderOpener);
+
+/// Test hook: replaces the file manager for the app that owns `ctx`.
+pub fn set_folder_opener(ctx: &Context, opener: FolderOpener) {
+    ctx.data_mut(|data| data.insert_temp(Id::new("folder-opener"), FolderOpenerSlot(opener)));
+}
+
+fn folder_opener(ctx: &Context) -> FolderOpener {
+    ctx.data(|data| data.get_temp::<FolderOpenerSlot>(Id::new("folder-opener")))
+        .map_or_else(
+            || -> FolderOpener { Arc::new(open_in_file_manager) },
+            |slot| slot.0,
+        )
+}
+
+/// Opens `folder` with the hooked opener, or with the file manager when no hook is set.
+fn open_folder(ctx: &Context, folder: &Path) -> Result<(), String> {
+    folder_opener(ctx)(folder)
+}
+
+/// Opens the log folder in the system's file manager, creating it first when it is missing.
+pub(crate) fn open_log_folder(ctx: &Context, data_dir: &Path) -> Result<(), String> {
+    let folder = logfile::folder(data_dir);
+    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    open_folder(ctx, &folder)
+}
+
+/// Starts the platform's file manager on `folder` without waiting for it: `explorer` reports
 /// failure even when it opened the folder, so its exit is never read.
-fn open_data_folder(data_dir: &Path) -> Result<(), String> {
+fn open_in_file_manager(folder: &Path) -> Result<(), String> {
     let mut command = if cfg!(target_os = "macos") {
         Command::new("open")
     } else if cfg!(target_os = "windows") {
@@ -338,7 +377,7 @@ fn open_data_folder(data_dir: &Path) -> Result<(), String> {
         Command::new("xdg-open")
     };
     command
-        .arg(data_dir)
+        .arg(folder)
         .spawn()
         .map(|_| ())
         .map_err(|error| error.to_string())
@@ -631,6 +670,7 @@ mod tests {
             "Save backup",
             "Copy log",
             "Save log file",
+            "Open log folder",
         ] {
             assert!(
                 harness.query_by_label(label).is_some(),
@@ -653,6 +693,109 @@ mod tests {
                 .any(|notice| notice.text.contains("The log is empty.")),
             "{:?}",
             harness.state().notices
+        );
+    }
+
+    /// Replaces the file manager with one that records each folder it is asked to open.
+    fn recording_opener(harness: &Harness<'_, Shared>) -> Arc<Mutex<Vec<std::path::PathBuf>>> {
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&opened);
+        super::set_folder_opener(
+            &harness.ctx,
+            Arc::new(move |folder: &Path| {
+                seen.lock()
+                    .expect("the recorded folders")
+                    .push(folder.to_path_buf());
+                Ok(())
+            }),
+        );
+        opened
+    }
+
+    #[test]
+    fn open_log_folder_creates_a_missing_log_folder_and_opens_it() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut harness = panel(&dir);
+        harness.run_steps(2);
+        let opened = recording_opener(&harness);
+
+        harness.get_by_label("Open log folder").click();
+        harness.run_steps(2);
+
+        assert_eq!(
+            *opened.lock().expect("the recorded folders"),
+            vec![dir.path().join("logs")]
+        );
+        assert!(
+            dir.path().join("logs").is_dir(),
+            "the log folder is created"
+        );
+        assert!(
+            harness.state().notices.is_empty(),
+            "{:?}",
+            harness.state().notices
+        );
+    }
+
+    #[test]
+    fn open_folder_opens_the_data_folder() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut harness = panel(&dir);
+        harness.run_steps(2);
+        let opened = recording_opener(&harness);
+
+        harness.get_by_label("Open folder").click();
+        harness.run_steps(2);
+
+        assert_eq!(
+            *opened.lock().expect("the recorded folders"),
+            vec![dir.path().to_path_buf()]
+        );
+    }
+
+    #[test]
+    fn a_failing_file_manager_is_reported_for_the_log_folder() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut harness = panel(&dir);
+        harness.run_steps(2);
+        super::set_folder_opener(
+            &harness.ctx,
+            Arc::new(|_: &Path| Err("no file manager".to_owned())),
+        );
+
+        harness.get_by_label("Open log folder").click();
+        harness.run_steps(2);
+
+        let notices = &harness.state().notices;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].level, Level::Error);
+        assert_eq!(
+            notices[0].text,
+            "Could not open the log folder: no file manager"
+        );
+    }
+
+    #[test]
+    fn a_file_named_logs_is_reported_and_nothing_is_opened() {
+        let dir = TempDir::new().expect("a temporary directory");
+        std::fs::write(dir.path().join("logs"), "not a folder").expect("the file");
+        let mut harness = panel(&dir);
+        harness.run_steps(2);
+        let opened = recording_opener(&harness);
+
+        harness.get_by_label("Open log folder").click();
+        harness.run_steps(2);
+
+        assert!(opened.lock().expect("the recorded folders").is_empty());
+        let notices = &harness.state().notices;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].level, Level::Error);
+        assert!(
+            notices[0]
+                .text
+                .starts_with("Could not open the log folder: "),
+            "{}",
+            notices[0].text
         );
     }
 

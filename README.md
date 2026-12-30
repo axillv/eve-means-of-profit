@@ -135,7 +135,9 @@ The data folder is at:
 - Linux: `~/.local/share/eve-means-of-profit`
 - macOS: `~/Library/Application Support/eve-means-of-profit`
 
-Your own data is in `user.sqlite`. In Settings, under Display and updates, Save backup… saves a copy of it, and Open data folder opens the folder.
+Your own data is in `user.sqlite`. In Settings, under Display, `Save backup` saves a copy of it, and `Open folder` opens the data folder.
+
+The log is in the `logs` folder inside the data folder. The app keeps the last five starts, and the log holds no logins. In Settings, under Display, `Open log folder` opens that folder, `Copy log` copies the log and `Save log file` writes it to one file.
 
 Your EVE logins are kept in your system's password store (the keychain). If there is none, the app says so and keeps them in a plain file, `esi/tokens.json`, in the data folder. Anyone who can read that file can read your characters' data.
 
