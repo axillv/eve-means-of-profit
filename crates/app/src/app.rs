@@ -10,6 +10,7 @@ pub mod card_page;
 pub mod characters;
 pub mod claims;
 pub mod contracts;
+pub mod data_folder;
 pub mod dock;
 pub mod empty;
 pub mod first_run;
@@ -201,6 +202,8 @@ pub struct Shared {
     pub refresh_while_open: bool,
     /// The data folder, shown on the Settings page.
     pub data_dir: PathBuf,
+    /// The OS config folder that holds the data-folder pointer and any pending folder change.
+    pub config_dir: PathBuf,
     pub notices: Vec<Notice>,
     pub clock: Clock,
     /// The characters and their saved data, jEve's profile, and the structure names.
@@ -259,6 +262,17 @@ pub fn request_new_version_check(ctx: &Context) {
 /// The egui temp flag a player's version-check request leaves for the next frame.
 fn new_version_check_id() -> egui::Id {
     egui::Id::new("new version check asked")
+}
+
+/// Asks the next frame to close the window and start the app again, so the next start applies the
+/// pending data-folder change written with [`data_folder::write_change`], then closes the window.
+pub fn request_folder_restart(ctx: &Context) {
+    ctx.data_mut(|data| data.insert_temp(folder_restart_id(), true));
+}
+
+/// The egui temp flag a folder-change restart leaves for the next frame.
+fn folder_restart_id() -> egui::Id {
+    egui::Id::new("folder restart asked")
 }
 
 /// Whether the rail shows icons alone: when the player asked for it, or when the window is
@@ -1295,6 +1309,9 @@ impl App {
         let page = saved_page(&store)?;
         setup::number_style::start(ctx, &store)?;
         let (events_tx, events) = mpsc::channel();
+        let config_dir = directories::ProjectDirs::from("", "", "eve-means-of-profit")
+            .map(|dirs| dirs.config_dir().to_path_buf())
+            .unwrap_or_else(|| config.data_dir.clone());
         let mut app = Self {
             ctx: ctx.clone(),
             shared: Shared {
@@ -1311,6 +1328,7 @@ impl App {
                 rail_icons_only: settings.rail_icons_only,
                 refresh_while_open: keep_refreshing,
                 data_dir: config.data_dir,
+                config_dir,
                 notices,
                 clock: config.clock,
                 session: Session::new(config.eve),
@@ -1533,6 +1551,14 @@ impl App {
             .unwrap_or(false);
         if asked {
             self.check_for_new_version(true);
+        }
+        let folder_restart = self
+            .ctx
+            .data_mut(|data| data.remove_temp::<bool>(folder_restart_id()))
+            .unwrap_or(false);
+        if folder_restart {
+            self.quitting = true;
+            self.ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Comma)) {
             self.go_to(Page::Setup);
@@ -2733,6 +2759,7 @@ mod tests {
             rail_icons_only: false,
             refresh_while_open: false,
             data_dir: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
             notices: Vec::new(),
             clock: Box::new(|| NOW),
             session: Session::new(Box::new(NoEve)),
@@ -3101,6 +3128,26 @@ mod tests {
         assert_eq!(fake.version_asks(), 1);
         assert!(
             ctx.data(|data| data.get_temp::<bool>(new_version_check_id()))
+                .is_none(),
+            "the flag is used once"
+        );
+    }
+
+    #[test]
+    fn a_folder_restart_request_closes_the_window_and_really_quits() {
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeGithub::new(GithubAnswer::Text(SAME));
+        let (ctx, mut app) = app_with_fake(&dir, &fake);
+
+        request_folder_restart(&ctx);
+        let output = run_frame_output(&ctx, &mut app);
+        let closes = asked_to_close(&output);
+        output.drop_without_applying_deltas();
+
+        assert!(closes, "the window is asked to close");
+        assert!(app.quitting, "the close goes through even with a hide");
+        assert!(
+            ctx.data(|data| data.get_temp::<bool>(folder_restart_id()))
                 .is_none(),
             "the flag is used once"
         );

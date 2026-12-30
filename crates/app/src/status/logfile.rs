@@ -93,6 +93,12 @@ pub fn install(log: Log) {
     *slot() = Some(log);
 }
 
+/// Closes the installed log by dropping its file. Later [`write`] calls do nothing until a new log
+/// is installed; a start that launches another program calls this first so the log file is free.
+pub fn close() {
+    *slot() = None;
+}
+
 /// Writes one line to the installed log, stamped with the current time. Does nothing when no log
 /// is installed, and never panics: a poisoned lock is taken over.
 pub fn write(level: &str, text: &str) {
@@ -367,7 +373,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{KEEP, Log, MAX_BYTES, kept_text, redact, utc, write};
+    use super::{KEEP, Log, MAX_BYTES, close, install, kept_text, redact, utc, write};
 
     const START: i64 = 1_765_450_923;
 
@@ -500,5 +506,15 @@ mod tests {
     #[test]
     fn write_with_no_log_installed_does_nothing() {
         write("error", "nothing installed");
+    }
+
+    #[test]
+    fn close_drops_the_installed_log_and_later_writes_do_nothing() {
+        let dir = tempdir().expect("tempdir");
+        let (log, path) = Log::open(dir.path(), START).expect("open");
+        install(log);
+        close();
+        write("error", "after close");
+        fs::remove_file(&path).expect("the log file is no longer held open");
     }
 }
