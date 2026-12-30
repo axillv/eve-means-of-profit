@@ -77,10 +77,30 @@ pub fn resolve_profile(
     logged_in: &[(u64, String)],
     legacy: FeeSettings,
 ) -> Result<FeeProfile, StoreError> {
-    Ok(FeeProfile {
-        buy: books::station_fees(store, sde, from_station, seller, covered, logged_in, legacy)?,
-        sell: books::station_fees(store, sde, to_station, seller, covered, logged_in, legacy)?,
-    })
+    let sell = books::station_fees(store, sde, to_station, seller, covered, logged_in, legacy)?;
+    let mut buy = match &sell.source {
+        mop_store::FeeSource::Character { id, .. } => books::station_fees(
+            store,
+            sde,
+            from_station,
+            Some(*id),
+            &BTreeSet::new(),
+            logged_in,
+            legacy,
+        )?,
+        mop_store::FeeSource::Typed => books::station_fees(
+            store,
+            sde,
+            from_station,
+            None,
+            &BTreeSet::new(),
+            &[],
+            legacy,
+        )?,
+    };
+    // Both ends use one seller; the source's broker fee is that seller's at the source station.
+    buy.named = sell.named;
+    Ok(FeeProfile { buy, sell })
 }
 
 /// Owned values worked out from one load of the page data.
@@ -1157,7 +1177,7 @@ mod tests {
     }
 
     #[test]
-    fn d1_one_billion_sale_tax_difference_is_41_25_million() {
+    fn one_billion_sale_tax_difference_is_41_25_million() {
         let mut data = PageData::default();
         data.stock = BTreeSet::from([34]);
         let mut priced = book(34);
@@ -1257,5 +1277,121 @@ mod tests {
             &Freight::NotCounted,
         );
         assert_eq!(inputs.items[0].unit_profit, isk("950,000.00"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one self-contained setup of a store, game data station, two characters and the resolved profile"
+    )]
+    fn best_skilled_buy_side_uses_the_same_seller_at_the_source_station() {
+        use std::path::Path;
+
+        use mop_core::fees::{Standing, npc_broker_rate};
+        use mop_store::{CharacterStanding, FeeSource, StandingKind, Store};
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let mut store = Store::open(&dir.path().join("user.sqlite"), 1_000)
+            .expect("the store opens")
+            .store;
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../sde/tests/fixtures/sde-3607705");
+        let db = dir.path().join("sde.sqlite");
+        mop_sde::import(&source, &db).expect("the fixture imports");
+        let conn = rusqlite::Connection::open(&db).expect("the game data opens");
+        conn.execute(
+            "INSERT INTO stations (id, name, system_id, owner_id, faction_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                60_008_494_i64,
+                "Amarr VIII (Oris) - Emperor Family Academy",
+                30_002_187_i64,
+                1_000_061_i64,
+                500_003_i64
+            ],
+        )
+        .expect("the Amarr station is named");
+        drop(conn);
+        let sde = Sde::open(&db).expect("the fixture opens");
+
+        let kessa_skills = BTreeMap::from([(16_622_u32, 5), (3_446, 5)]);
+        store
+            .save_character_skills(90_000_011, "Kessa Dorn", &kessa_skills, 1_000)
+            .expect("Kessa skills");
+        store
+            .save_character_standings(
+                90_000_011,
+                "Kessa Dorn",
+                &[CharacterStanding {
+                    from: StandingKind::Faction,
+                    from_id: 500_003,
+                    standing: Standing::from_hundredths(200).expect("standing"),
+                }],
+                1_000,
+            )
+            .expect("Kessa standings");
+        store
+            .save_character_skills(90_000_012, "Tamo Rhul", &kessa_skills, 1_000)
+            .expect("Tamo skills");
+        store
+            .save_character_standings(
+                90_000_012,
+                "Tamo Rhul",
+                &[
+                    CharacterStanding {
+                        from: StandingKind::Faction,
+                        from_id: 500_001,
+                        standing: Standing::from_hundredths(523).expect("standing"),
+                    },
+                    CharacterStanding {
+                        from: StandingKind::NpcCorp,
+                        from_id: 1_000_035,
+                        standing: Standing::from_hundredths(610).expect("standing"),
+                    },
+                ],
+                1_000,
+            )
+            .expect("Tamo standings");
+
+        let profile = resolve_profile(
+            &mut store,
+            Some(&sde),
+            60_003_760,
+            60_008_494,
+            None,
+            &BTreeSet::new(),
+            &[
+                (90_000_012, "Tamo Rhul".to_owned()),
+                (90_000_011, "Kessa Dorn".to_owned()),
+            ],
+            FeeSettings::default(),
+        )
+        .expect("the profile");
+        let kessa = FeeSource::Character {
+            id: 90_000_011,
+            name: "Kessa Dorn".to_owned(),
+        };
+        assert_eq!(profile.sell.source, kessa);
+        assert_eq!(profile.sell.settings.accounting, 5);
+        assert_eq!(sales_rate(profile.sell_settings()), Rate::from_ppm(33_750));
+        assert_eq!(
+            books::broker_rate(profile.sell_settings()),
+            Rate::from_ppm(14_400)
+        );
+        assert_eq!(profile.buy.source, kessa);
+        assert_eq!(
+            books::broker_rate(profile.buy_settings()),
+            Rate::from_ppm(15_000),
+            "the source uses Kessa's Jita fee, not Tamo's better 1.2211%"
+        );
+        assert_eq!(
+            npc_broker_rate(
+                5,
+                Standing::from_hundredths(523).expect("standing"),
+                Standing::from_hundredths(610).expect("standing"),
+            )
+            .expect("rate"),
+            Rate::from_ppm(12_211)
+        );
     }
 }

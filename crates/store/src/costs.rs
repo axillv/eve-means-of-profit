@@ -333,8 +333,11 @@ impl Store {
         }
         let mut best: Option<(u32, String, u64, String, FeeSettings)> = None;
         for (id, name) in candidates {
-            let own = character_fee_settings(&tx, *id, owner_corporation_id, faction_id, legacy)?;
-            let settings = own.as_ref().map_or(legacy, |(settings, _)| *settings);
+            let Some((settings, _)) =
+                character_fee_settings(&tx, *id, owner_corporation_id, faction_id, legacy)?
+            else {
+                continue;
+            };
             let (tax, broker) = fee_rates(&settings)?;
             let total = tax
                 .ppm()
@@ -351,8 +354,14 @@ impl Store {
                 best = Some((total, key_name, *id, name.clone(), settings));
             }
         }
+        let Some((_, _, id, name, settings)) = best else {
+            tx.commit()?;
+            return Ok(ResolvedFees {
+                settings: legacy,
+                source: FeeSource::Typed,
+            });
+        };
         tx.commit()?;
-        let (_, _, id, name, settings) = best.ok_or(StoreError::NotFound)?;
         Ok(ResolvedFees {
             settings,
             source: FeeSource::Character { id, name },

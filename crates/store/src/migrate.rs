@@ -689,7 +689,8 @@ CREATE TABLE character_skill_reads (
     character_id INTEGER PRIMARY KEY CHECK (character_id > 0),
     name TEXT NOT NULL CHECK (length(name) > 0),
     skills_at INTEGER,
-    standings_at INTEGER
+    standings_at INTEGER,
+    attempt_at INTEGER
 );
 ALTER TABLE hubs ADD COLUMN seller INTEGER CHECK (seller IS NULL OR seller > 0);
 CREATE TABLE plan_inventors (

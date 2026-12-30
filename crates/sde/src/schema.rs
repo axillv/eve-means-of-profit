@@ -162,4 +162,13 @@ pub(crate) const CREATE_TABLES: &str = "
         owner_id INTEGER NOT NULL DEFAULT 0,
         faction_id INTEGER
     );
+    CREATE TABLE npc_corporations (
+        corporation_id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        faction_id INTEGER
+    );
+    CREATE TABLE factions (
+        faction_id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL
+    );
 ";

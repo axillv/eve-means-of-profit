@@ -292,6 +292,8 @@ struct Download {
     facilities: Facilities,
     map: MapData,
     stations: Vec<Station>,
+    npc_corporations: Vec<stations::NpcCorporation>,
+    factions: Vec<stations::Faction>,
     decryptors: Vec<Decryptor>,
     /// The job cost bonus of each type that has one: its type id and multiplier in hundredths.
     job_costs: Vec<(TypeId, u32)>,
@@ -315,7 +317,7 @@ impl Download {
             .iter()
             .map(|row| (row.id, row.name.clone()))
             .collect();
-        let stations = stations::read(source, &system_names)?;
+        let station_data = stations::read(source, &system_names)?;
         Ok(Self {
             build_number,
             release_date,
@@ -327,7 +329,9 @@ impl Download {
             recipes: recipes.by_product.into_values().collect(),
             facilities,
             map,
-            stations,
+            stations: station_data.stations,
+            npc_corporations: station_data.corporations,
+            factions: station_data.factions,
             decryptors,
             job_costs,
             inventions,

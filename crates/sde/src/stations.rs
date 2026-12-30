@@ -13,6 +13,7 @@ use crate::query::Sde;
 
 const STATIONS_FILE: &str = "npcStations.jsonl";
 const CORPORATIONS_FILE: &str = "npcCorporations.jsonl";
+const FACTIONS_FILE: &str = "factions.jsonl";
 const OPERATIONS_FILE: &str = "stationOperations.jsonl";
 const MOONS_FILE: &str = "mapMoons.jsonl";
 const PLANETS_FILE: &str = "mapPlanets.jsonl";
@@ -69,6 +70,35 @@ struct CorporationRecord {
 struct Corporation {
     name: String,
     faction_id: Option<u32>,
+}
+
+/// One NPC corporation as the game data stores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NpcCorporation {
+    pub id: u32,
+    pub name: String,
+    pub faction_id: Option<u32>,
+}
+
+/// One faction as the game data stores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Faction {
+    pub id: u32,
+    pub name: String,
+}
+
+/// The stations of the download and the names of their owners.
+pub(crate) struct StationData {
+    pub stations: Vec<Station>,
+    pub corporations: Vec<NpcCorporation>,
+    pub factions: Vec<Faction>,
+}
+
+#[derive(serde::Deserialize)]
+struct FactionRecord {
+    #[serde(rename = "_key")]
+    key: Option<u32>,
+    name: Option<LocalizedName>,
 }
 
 #[derive(serde::Deserialize)]
@@ -176,8 +206,9 @@ struct Orbits<'a> {
 pub(crate) fn read(
     source: &mut Source,
     system_names: &BTreeMap<u32, String>,
-) -> Result<Vec<Station>, SdeError> {
+) -> Result<StationData, SdeError> {
     let corporations = corporation_names(source)?;
+    let factions = factions(source)?;
     let operations = operation_names(source)?;
     let entries = parse_file::<StationRecord>(source, STATIONS_FILE)?
         .into_iter()
@@ -220,7 +251,30 @@ pub(crate) fn read(
             faction_id: corporation.faction_id,
         });
     }
-    Ok(stations)
+    let corporations = corporations
+        .into_iter()
+        .map(|(id, corporation)| NpcCorporation {
+            id,
+            name: corporation.name,
+            faction_id: corporation.faction_id,
+        })
+        .collect();
+    Ok(StationData {
+        stations,
+        corporations,
+        factions,
+    })
+}
+
+fn factions(source: &mut Source) -> Result<Vec<Faction>, SdeError> {
+    let mut factions = Vec::new();
+    for (line, record) in parse_file::<FactionRecord>(source, FACTIONS_FILE)? {
+        factions.push(Faction {
+            id: required(record.key, FACTIONS_FILE, line, "_key")?,
+            name: english_name(record.name, FACTIONS_FILE, line)?,
+        });
+    }
+    Ok(factions)
 }
 
 fn corporation_names(source: &mut Source) -> Result<BTreeMap<u32, Corporation>, SdeError> {
@@ -424,6 +478,30 @@ impl Sde {
             )
             .optional()?;
         Ok(station)
+    }
+
+    /// The English name of the NPC corporation with this id, when the game data has one.
+    pub fn npc_corporation_name(&self, id: u32) -> Result<Option<String>, SdeError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT name FROM npc_corporations WHERE corporation_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// The English name of the faction with this id, when the game data has one.
+    pub fn faction_name(&self, id: u32) -> Result<Option<String>, SdeError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT name FROM factions WHERE faction_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// The English names of the stations with these ids. An id that is not a station is left out.

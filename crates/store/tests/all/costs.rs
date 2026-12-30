@@ -592,6 +592,78 @@ mod tests {
     }
 
     #[test]
+    fn best_skilled_skips_an_unread_character_and_never_lends_it_typed_values() {
+        let (_dir, _path, mut store) = store_with_two_facilities();
+        let typed = FeeSettings {
+            accounting: 5,
+            broker_relations: 5,
+            faction_standing: standing(StandingKind::Faction, 500_001, 523).standing,
+            corporation_standing: standing(StandingKind::NpcCorp, 1_000_035, 610).standing,
+            broker_override: None,
+        };
+        store.save_fee_settings(&typed).expect("typed");
+        save_character(
+            &mut store,
+            90_000_001,
+            "Kessa Dorn",
+            4,
+            5,
+            &[
+                standing(StandingKind::Faction, AMARR_EMPIRE, 200),
+                standing(StandingKind::NpcCorp, EMPEROR_FAMILY, 0),
+            ],
+        );
+        let logged_in = vec![
+            (90_000_002, "Tamo Rhul".to_owned()),
+            (90_000_001, "Kessa Dorn".to_owned()),
+        ];
+        let resolved = store
+            .fees_for_hub_seller(
+                None,
+                &BTreeSet::new(),
+                &logged_in,
+                EMPEROR_FAMILY,
+                Some(AMARR_EMPIRE),
+            )
+            .expect("best skilled");
+        assert_eq!(
+            resolved.source,
+            FeeSource::Character {
+                id: 90_000_001,
+                name: "Kessa Dorn".to_owned(),
+            },
+            "an unread Tamo must not win with the Typed profile"
+        );
+        assert_eq!(resolved.settings.accounting, 4);
+        assert_eq!(
+            resolved.settings.faction_standing,
+            standing(StandingKind::Faction, AMARR_EMPIRE, 200).standing
+        );
+        assert_eq!(
+            resolved.settings.corporation_standing,
+            Standing::default(),
+            "the Typed Caldari standings do not apply at Amarr"
+        );
+
+        let only_unread = store
+            .fees_for_hub_seller(
+                None,
+                &BTreeSet::new(),
+                &[(90_000_002, "Tamo Rhul".to_owned())],
+                EMPEROR_FAMILY,
+                Some(AMARR_EMPIRE),
+            )
+            .expect("no read character");
+        assert_eq!(
+            only_unread,
+            ResolvedFees {
+                settings: typed,
+                source: FeeSource::Typed,
+            }
+        );
+    }
+
+    #[test]
     fn best_skilled_uses_typed_when_missing_and_breaks_ties() {
         let (_dir, _path, mut store) = store_with_two_facilities();
         let typed = FeeSettings {

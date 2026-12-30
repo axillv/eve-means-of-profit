@@ -10,7 +10,7 @@ use super::{Download, Facilities, MapData};
 use crate::error::SdeError;
 use crate::invention::InventionActivity;
 use crate::schema::{CREATE_TABLES, SCHEMA_VERSION, activity_name};
-use crate::stations::Station;
+use crate::stations::{Faction, NpcCorporation, Station};
 
 /// SQLite integers are signed 64-bit. A value that does not fit is refused.
 fn sql_int(value: u64) -> Result<i64, SdeError> {
@@ -169,6 +169,7 @@ fn write_rows(tx: &Transaction<'_>, download: &Download) -> Result<(), SdeError>
     write_attributes(tx, download)?;
     write_map(tx, &download.map)?;
     write_stations(tx, &download.stations)?;
+    write_station_owners(tx, &download.npc_corporations, &download.factions)?;
     Ok(())
 }
 
@@ -256,6 +257,29 @@ fn write_stations(tx: &Transaction<'_>, stations: &[Station]) -> Result<(), SdeE
             station.owner_id,
             station.faction_id
         ])?;
+    }
+    Ok(())
+}
+
+fn write_station_owners(
+    tx: &Transaction<'_>,
+    corporations: &[NpcCorporation],
+    factions: &[Faction],
+) -> Result<(), SdeError> {
+    let mut insert_corp = tx.prepare(
+        "INSERT INTO npc_corporations (corporation_id, name, faction_id) VALUES (?1, ?2, ?3)",
+    )?;
+    for corporation in corporations {
+        insert_corp.execute(params![
+            corporation.id,
+            corporation.name,
+            corporation.faction_id
+        ])?;
+    }
+    let mut insert_faction =
+        tx.prepare("INSERT INTO factions (faction_id, name) VALUES (?1, ?2)")?;
+    for faction in factions {
+        insert_faction.execute(params![faction.id, faction.name])?;
     }
     Ok(())
 }

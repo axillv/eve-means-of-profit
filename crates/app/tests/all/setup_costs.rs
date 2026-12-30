@@ -175,21 +175,26 @@ mod tests {
                 .store
         }
 
-        /// Adds Amarr VIII, owned by the Emperor Family and the Amarr Empire, to the game data.
-        fn add_amarr_station(&self) {
+        /// Adds one NPC station to the game data, owned by `owner_id` and its faction.
+        fn add_station(&self, id: i64, name: &str, owner_id: u32, faction_id: Option<u32>) {
             let db = Connection::open(self.data.join("sde.sqlite")).expect("the game data opens");
             db.execute(
                 "INSERT INTO stations (id, name, system_id, owner_id, faction_id) \
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![
-                    AMARR_STATION,
-                    AMARR_FULL,
-                    30_002_187_i64,
-                    1_000_061_i64,
-                    500_003_i64
+                    id,
+                    name,
+                    30_000_142_i64,
+                    i64::from(owner_id),
+                    faction_id.map(i64::from)
                 ],
             )
             .expect("the station is added");
+        }
+
+        /// Adds Amarr VIII, owned by the Emperor Family and the Amarr Empire, to the game data.
+        fn add_amarr_station(&self) {
+            self.add_station(AMARR_STATION, AMARR_FULL, 1_000_061, Some(500_003));
         }
     }
 
@@ -865,7 +870,17 @@ mod tests {
         let mut store = folders.store();
         assert_eq!(
             store.character_skills(KESSA).unwrap(),
-            BTreeMap::from([(16_622, 3), (3_446, 4)])
+            BTreeMap::from([
+                (3_446, 4),
+                (11_445, 0),
+                (11_446, 0),
+                (11_452, 0),
+                (11_453, 0),
+                (16_622, 3),
+                (21_791, 0),
+                (23_087, 0),
+                (23_121, 0),
+            ])
         );
         assert_eq!(
             store.character_standings(KESSA).unwrap(),
@@ -1147,17 +1162,21 @@ mod tests {
             &["1.44%", "14.40M on 1B ISK", "from skills"]
         ));
         let standings = folders.store().character_standings(KESSA).unwrap();
-        assert_eq!(standings.len(), 4);
+        assert_eq!(
+            standings.len(),
+            3,
+            "editing one field saves only that field"
+        );
         assert!(standings.iter().any(|entry| {
             entry.from == StandingKind::Faction
                 && entry.from_id == 500_003
                 && entry.standing == standing(200)
         }));
-        assert!(standings.iter().any(|entry| {
-            entry.from == StandingKind::NpcCorp
-                && entry.from_id == 1_000_061
-                && entry.standing == standing(0)
-        }));
+        assert!(
+            !standings
+                .iter()
+                .any(|entry| { entry.from == StandingKind::NpcCorp && entry.from_id == 1_000_061 })
+        );
         assert!(standings.iter().any(|entry| {
             entry.from == StandingKind::Faction
                 && entry.from_id == 500_001
@@ -1168,5 +1187,166 @@ mod tests {
                 && entry.from_id == 1_000_035
                 && entry.standing == standing(610)
         }));
+    }
+
+    #[test]
+    fn station_owner_and_faction_names_come_from_the_game_data() {
+        let folders = Folders::new();
+        let dodixie = "Dodixie IX - Moon 20 - Federation Navy Assembly Plant";
+        let rens = "Rens VI - Moon 8 - Minmatar Fleet Assembly Plant";
+        let hek = "Hek VIII - Moon 12 - Republic Fleet Assembly Plant";
+        folders.add_station(60_001_216, dodixie, 1_000_120, Some(500_004));
+        folders.add_station(60_002_561, rens, 1_000_049, Some(500_002));
+        folders.add_station(60_006_775, hek, 1_000_057, Some(500_002));
+        seed_kessa(&mut folders.store(), NOW);
+        let eve = FakeEve::new(vec![login_character(KESSA, "Kessa Dorn")]);
+        let mut harness = start_with_eve(&folders, Box::new(eve));
+        open_section(&mut harness, "Fees and skills");
+
+        choose_station(&mut harness, "dodixie", dodixie);
+        assert!(shown(&harness, "Gallente Federation"));
+        assert!(shown(&harness, "Federation Navy"));
+        assert!(shown(
+            &harness,
+            "Kessa Dorn: Accounting V, Broker Relations V, Gallente Federation 0.00, Federation Navy 0.00"
+        ));
+        assert!(!shown(&harness, "Corporation 1000120"));
+        assert!(!shown(&harness, "Faction 500004"));
+
+        choose_station(&mut harness, "rens", rens);
+        assert!(shown(&harness, "Minmatar Republic"));
+        assert!(shown(&harness, "Minmatar Fleet"));
+        assert!(!shown(&harness, "Corporation 1000049"));
+
+        choose_station(&mut harness, "hek", hek);
+        assert!(shown(&harness, "Minmatar Republic"));
+        assert!(shown(&harness, "Republic Fleet"));
+        assert!(!shown(&harness, "Corporation 1000057"));
+    }
+
+    #[test]
+    fn a_fees_edit_copies_the_typed_invention_levels_before_a_character_is_read() {
+        let folders = Folders::new();
+        {
+            let mut store = folders.store();
+            store
+                .save_fee_settings(&FeeSettings {
+                    accounting: 4,
+                    broker_relations: 4,
+                    faction_standing: standing(523),
+                    corporation_standing: standing(610),
+                    broker_override: None,
+                })
+                .unwrap();
+            for (type_id, level) in [(11_453, 4), (11_446, 4), (23_121, 4)] {
+                store.set_invention_skill(type_id, level).unwrap();
+            }
+        }
+        let eve = FakeEve::new(vec![login_character(KESSA, "Kessa Dorn")]);
+        let mut harness = start_with_eve(&folders, Box::new(eve));
+        open_section(&mut harness, "Fees and skills");
+        crate::ui::click_on_row(&mut harness, "Accounting", "3");
+
+        let mut store = folders.store();
+        let levels = store.character_skills(KESSA).unwrap();
+        assert_eq!(levels.get(&16_622), Some(&3));
+        assert_eq!(levels.get(&3_446), Some(&4));
+        assert_eq!(levels.get(&11_453), Some(&4));
+        assert_eq!(levels.get(&11_446), Some(&4));
+        assert_eq!(levels.get(&23_121), Some(&4));
+        let skills = mop_core::invention::Skills {
+            science1: *levels.get(&11_453).unwrap_or(&0),
+            science2: *levels.get(&11_446).unwrap_or(&0),
+            encryption: *levels.get(&23_121).unwrap_or(&0),
+        };
+        let chance = mop_core::invention::chance(Rate::from_ppm(340_000), skills, None)
+            .expect("a valid chance");
+        assert_eq!(chance.percent_string(), "46.47");
+    }
+
+    #[test]
+    fn a_read_while_fees_is_open_updates_the_fields_and_is_not_overwritten() {
+        let folders = Folders::new();
+        let eve = FakeEve::new(vec![login_character(KESSA, "Kessa Dorn")]);
+        let mut harness = start_with_eve(&folders, Box::new(eve));
+        open_section(&mut harness, "Fees and skills");
+        assert_eq!(field_text(&harness, "Caldari State"), "0.00");
+
+        {
+            let store = &mut harness.state_mut().shared_mut().store;
+            store
+                .save_character_skills(
+                    KESSA,
+                    "Kessa Dorn",
+                    &BTreeMap::from([(16_622, 5), (3_446, 5), (11_453, 4)]),
+                    NOW,
+                )
+                .unwrap();
+            store
+                .save_character_standings(
+                    KESSA,
+                    "Kessa Dorn",
+                    &[
+                        CharacterStanding {
+                            from: StandingKind::Faction,
+                            from_id: 500_001,
+                            standing: standing(523),
+                        },
+                        CharacterStanding {
+                            from: StandingKind::NpcCorp,
+                            from_id: 1_000_035,
+                            standing: standing(610),
+                        },
+                    ],
+                    NOW,
+                )
+                .unwrap();
+        }
+        harness.run_steps(2);
+        assert_eq!(field_text(&harness, "Caldari State"), "5.23");
+        assert_eq!(field_text(&harness, "Caldari Navy"), "6.10");
+        assert!(shown(
+            &harness,
+            "Kessa Dorn: Accounting V, Broker Relations V, Caldari State 5.23, Caldari Navy 6.10"
+        ));
+
+        crate::ui::click_on_row(&mut harness, "Accounting", "4");
+        let mut store = folders.store();
+        let skills = store.character_skills(KESSA).unwrap();
+        assert_eq!(skills.get(&16_622), Some(&4));
+        assert_eq!(skills.get(&3_446), Some(&5));
+        assert_eq!(skills.get(&11_453), Some(&4));
+        let standings = store.character_standings(KESSA).unwrap();
+        assert_eq!(standings.len(), 2);
+        assert!(standings.iter().any(|entry| {
+            entry.from == StandingKind::Faction
+                && entry.from_id == 500_001
+                && entry.standing == standing(523)
+        }));
+        assert!(standings.iter().any(|entry| {
+            entry.from == StandingKind::NpcCorp
+                && entry.from_id == 1_000_035
+                && entry.standing == standing(610)
+        }));
+    }
+
+    #[test]
+    fn the_fees_controls_show_their_hover_tooltips() {
+        let folders = Folders::new();
+        let eve = FakeEve::new(vec![login_character(KESSA, "Kessa Dorn")]);
+        let mut harness = start_with_eve(&folders, Box::new(eve));
+        open_section(&mut harness, "Fees and skills");
+        let tip = crate::ui::hover(&mut harness, "Character Kessa Dorn");
+        assert!(
+            tip.iter()
+                .any(|line| line == "Whose saved values this section shows and edits."),
+            "{tip:?}"
+        );
+        let tip = crate::ui::hover(&mut harness, "Station Jita 4-4");
+        assert!(
+            tip.iter().any(|line| line
+                == "Where the rates are worked out. Changing it updates only the preview."),
+            "{tip:?}"
+        );
     }
 }

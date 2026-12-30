@@ -954,6 +954,9 @@ fn apply(inner: &mut Inner, cx: &mut Shared, ctx: &Context, msg: Msg) {
 }
 
 fn apply_outcome(cx: &mut Shared, outcome: refresh::Outcome) {
+    if outcome.skills_changed {
+        cx.store.note_outside_saves();
+    }
     if let Some(data) = outcome.data {
         cx.session.replace(data);
     }

@@ -212,30 +212,17 @@ fn standing_text(standing: Standing) -> String {
     format!("{sign}{whole}.{part:02}")
 }
 
-/// The EVE name of an NPC station owner corporation, when the game data gives one.
+/// Accounting is the skill that sets the sales tax, which also applies at a structure.
+const ACCOUNTING: TypeId = 16_622;
+
+/// The fallback label for an NPC station owner corporation the game data did not name.
 fn corporation_name(id: u32) -> Option<String> {
-    match id {
-        0 => None,
-        1_000_002 => Some("CBD Corporation".to_owned()),
-        1_000_007 => Some("Poksu Mineral Group".to_owned()),
-        1_000_019 => Some("Ishukone Corporation".to_owned()),
-        1_000_033 => Some("Caldari Business Tribunal".to_owned()),
-        1_000_035 => Some("Caldari Navy".to_owned()),
-        1_000_061 => Some("Emperor Family".to_owned()),
-        1_000_438 => Some("Deathless Custodians".to_owned()),
-        other => Some(format!("Corporation {other}")),
-    }
+    (id != 0).then(|| format!("Corporation {id}"))
 }
 
-/// The EVE name of an NPC faction, when the game data gives one.
+/// The fallback label for a faction the game data did not name.
 fn faction_name(id: u32) -> String {
-    match id {
-        500_001 => "Caldari State".to_owned(),
-        500_002 => "Minmatar Republic".to_owned(),
-        500_003 => "Amarr Empire".to_owned(),
-        500_004 => "Gallente Federation".to_owned(),
-        other => format!("Faction {other}"),
-    }
+    format!("Faction {id}")
 }
 
 /// Who supplied one station's fee profile, with the station standings names for receipts.
@@ -352,8 +339,10 @@ impl StationFees {
     }
 }
 
-/// Resolves the fees a hub seller pays at one station. A structure, or a station the game data
-/// does not know, keeps the typed profile with no character standings.
+/// Resolves the fees a hub seller pays at one station. A structure uses the seller's Accounting
+/// for sales tax (or Best skilled among characters with their own values), keeps the typed broker
+/// fields and the app-wide broker override, and uses no character standings. A station the game
+/// data does not know keeps the typed profile.
 pub fn station_fees(
     store: &mut Store,
     sde: Option<&Sde>,
@@ -364,7 +353,7 @@ pub fn station_fees(
     legacy: FeeSettings,
 ) -> Result<StationFees, StoreError> {
     if station_id >= FIRST_STRUCTURE_ID {
-        return Ok(StationFees::from_settings(legacy));
+        return structure_fees(store, seller, covered, logged_in, legacy);
     }
     let station = sde.and_then(|sde| sde.station(station_id).ok().flatten());
     let Some(station) = station else {
@@ -377,12 +366,107 @@ pub fn station_fees(
         station.owner_id,
         station.faction_id,
     )?;
+    let corporation = sde
+        .and_then(|sde| sde.npc_corporation_name(station.owner_id).ok().flatten())
+        .or_else(|| corporation_name(station.owner_id));
+    let faction = station.faction_id.map(|id| {
+        sde.and_then(|sde| sde.faction_name(id).ok().flatten())
+            .unwrap_or_else(|| faction_name(id))
+    });
     Ok(StationFees {
         settings: resolved.settings,
         source: resolved.source,
         named: seller.is_some(),
-        corporation: corporation_name(station.owner_id),
-        faction: station.faction_id.map(faction_name),
+        corporation,
+        faction,
+    })
+}
+
+/// The seller's Accounting for a structure, keeping the typed broker fields and override.
+fn structure_fees(
+    store: &mut Store,
+    seller: Option<u64>,
+    covered: &BTreeSet<CharacterId>,
+    logged_in: &[(u64, String)],
+    legacy: FeeSettings,
+) -> Result<StationFees, StoreError> {
+    let chosen: Option<(u64, String)> = if let Some(id) = seller {
+        if store.character_has_values(id)? {
+            let name = logged_in
+                .iter()
+                .find(|(held, _)| *held == id)
+                .map(|(_, name)| name.clone())
+                .or_else(|| {
+                    store
+                        .character_read(id)
+                        .ok()
+                        .flatten()
+                        .map(|read| read.name)
+                })
+                .unwrap_or_else(|| format!("Character {id}"));
+            Some((id, name))
+        } else {
+            None
+        }
+    } else {
+        let candidates: Vec<&(u64, String)> = if logged_in.is_empty() {
+            Vec::new()
+        } else if covered.is_empty() {
+            logged_in.iter().collect()
+        } else {
+            let filtered: Vec<&(u64, String)> = logged_in
+                .iter()
+                .filter(|(id, _)| i64::try_from(*id).is_ok_and(|id| covered.contains(&id)))
+                .collect();
+            if filtered.is_empty() {
+                logged_in.iter().collect()
+            } else {
+                filtered
+            }
+        };
+        let mut best: Option<(u32, String, u64, String)> = None;
+        for (id, name) in candidates {
+            if !store.character_has_values(*id)? {
+                continue;
+            }
+            let level = store.character_skill_level(*id, ACCOUNTING)?;
+            let tax = sales_tax_rate(level)
+                .map_err(|error| StoreError::BadData(format!("fee settings: {error}")))?;
+            let key = name.to_lowercase();
+            let better = match &best {
+                None => true,
+                Some((best_tax, best_name, best_id, _)) => {
+                    (tax.ppm(), key.as_str(), *id) < (*best_tax, best_name.as_str(), *best_id)
+                }
+            };
+            if better {
+                best = Some((tax.ppm(), key, *id, name.clone()));
+            }
+        }
+        best.map(|(_, _, id, name)| (id, name))
+    };
+    let Some((id, name)) = chosen else {
+        return Ok(StationFees {
+            settings: legacy,
+            source: FeeSource::Typed,
+            named: seller.is_some(),
+            corporation: None,
+            faction: None,
+        });
+    };
+    let accounting = store.character_skill_level(id, ACCOUNTING)?;
+    Ok(StationFees {
+        settings: FeeSettings {
+            accounting,
+            broker_relations: legacy.broker_relations,
+            faction_standing: legacy.faction_standing,
+            corporation_standing: legacy.corporation_standing,
+            broker_override: legacy.broker_override,
+        },
+        source: FeeSource::Character { id, name },
+        named: seller.is_some(),
+        corporation: None,
+        faction: None,
     })
 }
 

@@ -113,6 +113,34 @@ mod tests {
     }
 
     #[test]
+    fn station_owner_and_faction_names_come_from_the_game_data() {
+        let dir = TempDir::new().unwrap();
+        let sde = import_and_open(&fixture(), &dir);
+        assert_eq!(
+            sde.npc_corporation_name(1_000_120).unwrap().as_deref(),
+            Some("Federation Navy")
+        );
+        assert_eq!(
+            sde.npc_corporation_name(1_000_049).unwrap().as_deref(),
+            Some("Minmatar Fleet")
+        );
+        assert_eq!(
+            sde.npc_corporation_name(1_000_057).unwrap().as_deref(),
+            Some("Republic Fleet")
+        );
+        assert_eq!(
+            sde.faction_name(500_004).unwrap().as_deref(),
+            Some("Gallente Federation")
+        );
+        assert_eq!(
+            sde.faction_name(500_002).unwrap().as_deref(),
+            Some("Minmatar Republic")
+        );
+        assert_eq!(sde.npc_corporation_name(999).unwrap(), None);
+        assert_eq!(sde.faction_name(999).unwrap(), None);
+    }
+
+    #[test]
     fn each_of_the_eight_stations_gets_its_expected_name() {
         let dir = TempDir::new().unwrap();
         let sde = import_and_open(&stations_source(&dir), &dir);

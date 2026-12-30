@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 
 fn wallet_fails(data: &mut CharacterData) -> Results {
@@ -199,6 +201,36 @@ fn refresh_fetches_one_character_names_its_structures_and_saves() {
         .and_then(|entry| entry.name.clone());
     assert_eq!(named.as_deref(), Some("Home Fort"));
     assert!(notices(&mut harness).is_empty());
+}
+
+#[test]
+fn a_background_skills_read_tells_the_pages_the_store_changed() {
+    let env = env();
+    let eve = FakeEve::new(&env, all_not_yet);
+    let mut harness = open(&env, &eve);
+    let old = NOW - 86_400;
+    {
+        let store = &mut harness.state_mut().shared_mut().store;
+        store
+            .save_character_skills(MAIN, "Main", &BTreeMap::from([(16_622, 4)]), old)
+            .unwrap();
+        store
+            .save_character_standings(MAIN, "Main", &[], old)
+            .unwrap();
+        store
+            .note_character_skills_attempt(MAIN, "Main", old)
+            .unwrap();
+    }
+    harness.run_steps(2);
+    let before = harness.state_mut().shared_mut().store.revision();
+    press_row(&mut harness, "Main", "Update");
+    assert_eq!(eve.log(|log| log.refreshed.clone()), vec![MAIN]);
+    let after = harness.state_mut().shared_mut().store.revision();
+    assert_eq!(
+        after,
+        before + 1,
+        "the pages must see the store change after a background skills read"
+    );
 }
 
 #[test]

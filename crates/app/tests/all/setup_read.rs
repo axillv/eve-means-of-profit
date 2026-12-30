@@ -755,6 +755,69 @@ mod tests {
     }
 
     #[test]
+    fn an_invention_read_of_an_unread_character_keeps_the_typed_fee_standings() {
+        let env = Env::new();
+        {
+            let mut store = env.store();
+            store
+                .save_fee_settings(&FeeSettings {
+                    accounting: 5,
+                    broker_relations: 5,
+                    faction_standing: standing(523),
+                    corporation_standing: standing(610),
+                    broker_override: None,
+                })
+                .unwrap();
+            // Fresh empty reads stop the start-up refresh: the character still has no own values.
+            store
+                .save_character_skills(ANA, "Ana Tester", &BTreeMap::new(), NOW)
+                .unwrap();
+            store
+                .save_character_standings(ANA, "Ana Tester", &[], NOW)
+                .unwrap();
+        }
+        let (eve, _refuse) = FakeEve::new(vec![ana()]);
+        let mut harness = start(&env, eve);
+        open_section(&mut harness, "Invention skills");
+        click(&mut harness, "Read skills");
+        wait_for_notice(
+            &mut harness,
+            Level::Notice,
+            "Read invention skills from Ana Tester.",
+        );
+        harness.run_steps(2);
+
+        let mut store = env.store();
+        assert_eq!(
+            store.character_standings(ANA).unwrap(),
+            vec![
+                CharacterStanding {
+                    from: StandingKind::NpcCorp,
+                    from_id: 1_000_035,
+                    standing: standing(610),
+                },
+                CharacterStanding {
+                    from: StandingKind::Faction,
+                    from_id: 500_001,
+                    standing: standing(523),
+                },
+            ],
+            "the Typed fee standings stand in until a full read"
+        );
+        open_section(&mut harness, "Fees and skills");
+        assert!(crate::ui::on_row(
+            &harness,
+            "Sales tax",
+            &["4.20%", "42.00M on 1B ISK"]
+        ));
+        assert!(crate::ui::on_row(
+            &harness,
+            "Broker fee",
+            &["1.2211%", "12.21M on 1B ISK"]
+        ));
+    }
+
+    #[test]
     fn a_refused_invention_read_leaves_the_rows_and_says_to_log_in_again() {
         let env = Env::new();
         let (eve, refuse) = FakeEve::new(vec![ana()]);

@@ -12,7 +12,6 @@
 
 use egui::{Align, Label, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use mop_core::fees::{Standing, npc_broker_rate, sales_tax_rate};
-use mop_core::industry::TypeId;
 use mop_core::money::{Money, Rate};
 use mop_esi::skills::{NpcStanding, StandingFrom};
 use mop_sde::Sde;
@@ -29,9 +28,6 @@ use crate::status::Notice;
 use crate::theme::{Style, space, text};
 
 const MIN_BROKER_FEE: &str = "Minimum 100.00 ISK per order.";
-/// Accounting and Broker Relations, the two skills the sales tax and broker fee use.
-const ACCOUNTING: TypeId = 16_622;
-const BROKER_RELATIONS: TypeId = 3_446;
 /// Jita 4-4, the station the preview starts at.
 const DEFAULT_STATION: i64 = 60_003_760;
 const JITA_STATION_NAME: &str = "Jita 4-4";
@@ -69,9 +65,9 @@ impl Owner {
         Self {
             station_name: JITA_STATION_NAME.to_owned(),
             corporation_id: CALDARI_NAVY,
-            corporation_name: corporation_name(CALDARI_NAVY),
+            corporation_name: corporation_label(CALDARI_NAVY),
             faction_id: Some(CALDARI_STATE),
-            faction_name: faction_name(CALDARI_STATE),
+            faction_name: faction_label(CALDARI_STATE),
         }
     }
 
@@ -83,11 +79,21 @@ impl Owner {
             return Self {
                 station_name: short_station(&station.name),
                 corporation_id: station.owner_id,
-                corporation_name: corporation_name(station.owner_id),
+                corporation_name: sde
+                    .npc_corporation_name(station.owner_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| corporation_label(station.owner_id)),
                 faction_id: station.faction_id,
-                faction_name: station
-                    .faction_id
-                    .map_or_else(|| FACTION_WORD.to_owned(), faction_name),
+                faction_name: station.faction_id.map_or_else(
+                    || FACTION_WORD.to_owned(),
+                    |id| {
+                        sde.faction_name(id)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| faction_label(id))
+                    },
+                ),
             };
         }
         if station_id == DEFAULT_STATION {
@@ -141,6 +147,8 @@ pub(super) struct Panel {
     read_age: Option<i64>,
     /// The first load has picked the default character.
     started: bool,
+    /// The store revision the fields were last loaded at.
+    store_revision: u64,
     /// The read in flight, if one is.
     reading: Option<super::Reading>,
 }
@@ -159,6 +167,9 @@ pub(super) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     }
     if let Some(answer) = super::take_read(&mut panel.reading, cx) {
         apply_read(panel, cx, answer);
+    }
+    if panel.loaded && panel.reading.is_none() && panel.store_revision != cx.store.revision() {
+        reload(panel, cx);
     }
     let before = (panel.character, panel.station);
     draw(panel, ui, cx);
@@ -227,6 +238,7 @@ fn load_target(panel: &mut Panel, cx: &mut Shared) -> Result<(), String> {
     panel.loaded = true;
     panel.saved = settings;
     panel.failed = None;
+    panel.store_revision = cx.store.revision();
     put_fields(panel, settings);
     Ok(())
 }
@@ -418,7 +430,7 @@ fn station_row(rows: &mut FormRows<'_>, style: &Style, panel: &mut Panel, cx: &m
                 .filter_map(|(id, name)| u32::try_from(id).ok().map(|id| (id, name)))
                 .collect())
         };
-        picked = parts::search_dropdown(
+        picked = parts::search_dropdown_with_hover(
             ui,
             style,
             "Station",
@@ -426,6 +438,7 @@ fn station_row(rows: &mut FormRows<'_>, style: &Style, panel: &mut Panel, cx: &m
             &shown,
             &mut panel.station_search,
             &mut find,
+            "Where the rates are worked out. Changing it updates only the preview.",
         );
     });
     if let Some((id, full_name)) = picked {
@@ -526,6 +539,7 @@ fn save_edits(panel: &mut Panel, cx: &mut Shared) {
         None => {
             panel.saved = settings;
             panel.failed = None;
+            panel.store_revision = cx.store.revision();
             if let Some(id) = panel.character {
                 panel.source_name = character_name(cx, id, None);
             }
@@ -538,7 +552,9 @@ fn save_edits(panel: &mut Panel, cx: &mut Shared) {
     }
 }
 
-/// Saves one character's full shown fee fields, keeping every other skill and standing it holds.
+/// Saves one character's changed shown fee fields, keeping every other skill and standing it holds.
+/// The first edit copies the whole shown profile first, then changes the edited field, and a value
+/// the store read more recently is never overwritten.
 fn save_character_fields(
     panel: &Panel,
     cx: &mut Shared,
@@ -546,17 +562,34 @@ fn save_character_fields(
     settings: &FeeSettings,
 ) -> Result<(), String> {
     let name = character_name(cx, id, None);
-    let mut skills = cx
+    let has_values = cx
         .store
-        .character_skills(id)
+        .character_has_values(id)
         .map_err(|error| error.to_string())?;
-    skills.insert(ACCOUNTING, settings.accounting);
-    skills.insert(BROKER_RELATIONS, settings.broker_relations);
-    let mut standings = cx
-        .store
-        .character_standings(id)
-        .map_err(|error| error.to_string())?;
-    if let Some(faction_id) = panel.owner.faction_id {
+    let (mut skills, mut standings) = if has_values {
+        (
+            cx.store
+                .character_skills(id)
+                .map_err(|error| error.to_string())?,
+            cx.store
+                .character_standings(id)
+                .map_err(|error| error.to_string())?,
+        )
+    } else {
+        super::initial_character_profile(
+            cx,
+            Some((panel.owner.corporation_id, panel.owner.faction_id)),
+        )?
+    };
+    if !has_values || settings.accounting != panel.saved.accounting {
+        skills.insert(super::ACCOUNTING, settings.accounting);
+    }
+    if !has_values || settings.broker_relations != panel.saved.broker_relations {
+        skills.insert(super::BROKER_RELATIONS, settings.broker_relations);
+    }
+    if let Some(faction_id) = panel.owner.faction_id
+        && (!has_values || settings.faction_standing != panel.saved.faction_standing)
+    {
         upsert_standing(
             &mut standings,
             StandingKind::Faction,
@@ -564,7 +597,9 @@ fn save_character_fields(
             settings.faction_standing,
         );
     }
-    if panel.owner.corporation_id != 0 {
+    if panel.owner.corporation_id != 0
+        && (!has_values || settings.corporation_standing != panel.saved.corporation_standing)
+    {
         upsert_standing(
             &mut standings,
             StandingKind::NpcCorp,
@@ -743,32 +778,14 @@ fn standing(label: &str, typed: &str, sep: Separators) -> Result<Standing, Strin
     Standing::parse(fmt::typed(typed, sep).trim()).map_err(|error| format!("{label}: {error}"))
 }
 
-/// The faction name for an NPC faction id.
-fn faction_name(id: u32) -> String {
-    match id {
-        500_001 => "Caldari State",
-        500_002 => "Minmatar Republic",
-        500_003 => "Amarr Empire",
-        500_004 => "Gallente Federation",
-        500_006 => "CONCORD Assembly",
-        _ => return format!("Faction {id}"),
-    }
-    .to_owned()
+/// The fallback label for a faction the game data did not name.
+fn faction_label(id: u32) -> String {
+    format!("Faction {id}")
 }
 
-/// The corporation name for an NPC corporation id.
-fn corporation_name(id: u32) -> String {
-    match id {
-        1_000_002 => "CBD Corporation",
-        1_000_007 => "Poksu Mineral Group",
-        1_000_019 => "Ishukone Corporation",
-        1_000_033 => "Caldari Business Tribunal",
-        1_000_035 => "Caldari Navy",
-        1_000_061 => "Emperor Family",
-        1_000_438 => "Deathless Custodians",
-        _ => return format!("Corporation {id}"),
-    }
-    .to_owned()
+/// The fallback label for a corporation the game data did not name.
+fn corporation_label(id: u32) -> String {
+    format!("Corporation {id}")
 }
 
 /// A percentage as the panels show it: at least 2 and at most 4 decimals, trailing zeros past the

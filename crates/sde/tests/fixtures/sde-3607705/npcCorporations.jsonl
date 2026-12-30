@@ -1,1 +1,5 @@
 {"_key": 1000035, "name": {"en": "Caldari Navy"}, "factionID": 500001}
+{"_key": 1000061, "name": {"en": "Emperor Family"}, "factionID": 500003}
+{"_key": 1000049, "name": {"en": "Minmatar Fleet"}, "factionID": 500002}
+{"_key": 1000057, "name": {"en": "Republic Fleet"}, "factionID": 500002}
+{"_key": 1000120, "name": {"en": "Federation Navy"}, "factionID": 500004}

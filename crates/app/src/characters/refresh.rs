@@ -35,6 +35,8 @@ pub(super) struct Outcome {
     /// The structure names after naming, when naming ran and EVE answered.
     pub(super) structures: Option<StructureNames>,
     pub(super) notices: Vec<Notice>,
+    /// Whether skills or standings were saved for this character in the user database.
+    pub(super) skills_changed: bool,
     /// The login state to show: expired after a refused kind, otherwise what the login says.
     pub(super) login: Option<Login>,
 }
@@ -287,9 +289,11 @@ fn refresh_one(
             "Could not refresh {name}: login expired, log in again."
         )));
     }
-    if let Some(store) = store.as_mut() {
-        refresh_skills(eve, store, id, &name, now, &mut notices);
-    }
+    let skills_changed = if let Some(store) = store.as_mut() {
+        refresh_skills(eve, store, id, &name, now, expired, &mut notices)
+    } else {
+        false
+    };
     let changed = fetched || dropped;
     if changed && let Err(error) = eve.save_character(&data) {
         notices.push(Notice::error(format!(
@@ -310,36 +314,50 @@ fn refresh_one(
         data: changed.then_some(data),
         structures: named,
         notices,
+        skills_changed,
         login,
     };
     (outcome, tally)
 }
 
 /// Reads a character's skills and standings from EVE and keeps them when the stored copy is due.
-/// A failed read shows one notice and leaves the last good values as they are.
+/// The attempt is recorded first so a failure or refusal is retried at most once a day, and the
+/// last good values stay. Returns whether any values were saved.
 fn refresh_skills(
     eve: &mut dyn EveAccess,
     store: &mut Store,
     character_id: u64,
     name: &str,
     now: i64,
+    login_expired: bool,
     notices: &mut Vec<Notice>,
-) {
+) -> bool {
     let due = match store.skills_standings_due(character_id, now) {
         Ok(due) => due,
         Err(error) => {
             notices.push(Notice::error(format!("Could not read {name}: {error}")));
-            return;
+            return false;
         }
     };
     if !due {
-        return;
+        return false;
+    }
+    if let Err(error) = store.note_character_skills_attempt(character_id, name, now) {
+        notices.push(Notice::error(format!("Could not read {name}: {error}")));
+        return false;
+    }
+    if login_expired {
+        return false;
     }
     let (skills, standings) = match eve.read_skills_and_standings(character_id, now) {
         Ok(read) => read,
         Err(error) => {
-            notices.push(Notice::error(skills_read_error(name, &error)));
-            return;
+            if is_refusal(&error) {
+                notices.push(Notice::info(skills_read_error(name, &error)));
+            } else {
+                notices.push(Notice::error(skills_read_error(name, &error)));
+            }
+            return false;
         }
     };
     let standings = match store_standings(standings) {
@@ -348,30 +366,39 @@ fn refresh_skills(
             notices.push(Notice::error(format!(
                 "Could not save the standings of {name}: {error}"
             )));
-            return;
+            return false;
         }
     };
-    if let Err(error) = store.save_character_skills(character_id, name, &skills.levels, now) {
-        notices.push(Notice::error(format!(
+    let mut saved = false;
+    match store.save_character_skills(character_id, name, &skills.levels, now) {
+        Ok(()) => saved = true,
+        Err(error) => notices.push(Notice::error(format!(
             "Could not save the skills of {name}: {error}"
-        )));
+        ))),
     }
-    if let Err(error) = store.save_character_standings(character_id, name, &standings, now) {
-        notices.push(Notice::error(format!(
+    match store.save_character_standings(character_id, name, &standings, now) {
+        Ok(()) => saved = true,
+        Err(error) => notices.push(Notice::error(format!(
             "Could not save the standings of {name}: {error}"
-        )));
+        ))),
     }
+    saved
 }
 
-/// One read failure as the notice the player sees. A missing permission says how to allow it.
-fn skills_read_error(name: &str, error: &EsiError) -> String {
-    if matches!(
+/// Whether EVE refused the read because the permission is missing or the login is revoked.
+fn is_refusal(error: &EsiError) -> bool {
+    matches!(
         error,
         EsiError::Server(403)
             | EsiError::Denied(_)
             | EsiError::NoPermission { .. }
             | EsiError::Forbidden { .. }
-    ) {
+    )
+}
+
+/// One read failure as the notice the player sees. A missing permission says how to allow it.
+fn skills_read_error(name: &str, error: &EsiError) -> String {
+    if is_refusal(error) {
         format!("Could not read {name}: EVE refused. Log in again and allow skills and standings.")
     } else {
         format!("Could not read {name}: {error}")
@@ -537,6 +564,7 @@ mod tests {
 
     use super::*;
     use crate::session::PendingLogin;
+    use crate::status::Level;
 
     const CHARACTER: u64 = 90_000_001;
     const STATION: i64 = 60_003_760;
@@ -1748,6 +1776,111 @@ mod tests {
                 (Some(1_000), Some(1_000))
             );
         }
+    }
+
+    #[test]
+    fn a_refused_read_is_tried_once_a_day_and_keeps_one_quiet_notice() {
+        let (_dir, mut store) = open_temp();
+        seed_values(&mut store, CHARACTER, "Main", 1_000);
+        let mut eve = FakeEve::new(|_| Vec::new()).with_skills(|_| {
+            Err(EsiError::NoPermission {
+                permission: "Standings",
+            })
+        });
+        let calls = Arc::clone(&eve.skills_calls);
+        let mut slot = Some(store);
+        let first_at = 1_000 + 86_400;
+        let (first, _) = refresh_one(
+            &mut eve,
+            target(),
+            &StructureNames::new(),
+            first_at,
+            &mut slot,
+        );
+        assert_eq!(first.notices.len(), 1);
+        assert_eq!(first.notices[0].level, Level::Notice);
+        assert_eq!(
+            first.notices[0].text,
+            "Could not read Main: EVE refused. Log in again and allow skills and standings."
+        );
+        assert_eq!(*calls.lock().expect("calls"), vec![CHARACTER]);
+
+        let (same_day, _) = refresh_one(
+            &mut eve,
+            target(),
+            &StructureNames::new(),
+            first_at + 3_600,
+            &mut slot,
+        );
+        assert!(same_day.notices.is_empty());
+        assert_eq!(calls.lock().expect("calls").len(), 1);
+
+        let mut store = slot.expect("store");
+        let read = store
+            .character_read(CHARACTER)
+            .expect("read")
+            .expect("record");
+        assert_eq!(read.attempt_at, Some(first_at));
+        assert_eq!(read.skills_at, Some(1_000));
+        assert_eq!(
+            store.character_skills(CHARACTER).expect("skills"),
+            BTreeMap::from([(16_622, 4)])
+        );
+        let mut slot = Some(store);
+
+        let next_at = first_at + 86_400;
+        let (next_day, _) = refresh_one(
+            &mut eve,
+            target(),
+            &StructureNames::new(),
+            next_at,
+            &mut slot,
+        );
+        assert_eq!(next_day.notices.len(), 1);
+        assert_eq!(calls.lock().expect("calls").len(), 2);
+        let mut store = slot.expect("store");
+        assert_eq!(
+            store
+                .character_read(CHARACTER)
+                .expect("read")
+                .expect("record")
+                .attempt_at,
+            Some(next_at)
+        );
+    }
+
+    #[test]
+    fn an_expired_login_records_the_attempt_without_a_second_skills_notice() {
+        fn login_expired(_data: &mut CharacterData) -> Results {
+            vec![(Kind::Assets, Err(EsiError::LoginExpired))]
+        }
+        let (_dir, mut store) = open_temp();
+        seed_values(&mut store, CHARACTER, "Main", 1_000);
+        let mut eve = FakeEve::new(login_expired).with_skills(|_| Err(EsiError::LoginExpired));
+        let calls = Arc::clone(&eve.skills_calls);
+        let mut slot = Some(store);
+        let now = 1_000 + 86_400;
+        let (outcome, _) = refresh_one(&mut eve, target(), &StructureNames::new(), now, &mut slot);
+        let texts: Vec<&str> = outcome
+            .notices
+            .iter()
+            .map(|notice| notice.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["Could not refresh Main: login expired, log in again."]
+        );
+        assert!(
+            calls.lock().expect("calls").is_empty(),
+            "an expired login must not try the skills read"
+        );
+        let mut store = slot.expect("store");
+        let read = store
+            .character_read(CHARACTER)
+            .expect("read")
+            .expect("record");
+        assert_eq!(read.attempt_at, Some(now));
+        assert_eq!(read.skills_at, Some(1_000));
     }
 
     #[test]

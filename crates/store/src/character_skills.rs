@@ -51,6 +51,7 @@ pub struct CharacterRead {
     pub name: String,
     pub skills_at: Option<i64>,
     pub standings_at: Option<i64>,
+    pub attempt_at: Option<i64>,
 }
 
 /// One standing of a character with an agent, NPC corporation or faction.
@@ -116,7 +117,7 @@ pub(crate) fn read_character_read(
 ) -> Result<Option<CharacterRead>> {
     Ok(conn
         .query_row(
-            "SELECT name, skills_at, standings_at FROM character_skill_reads \
+            "SELECT name, skills_at, standings_at, attempt_at FROM character_skill_reads \
              WHERE character_id = ?1",
             params![character_id],
             |row| {
@@ -124,6 +125,7 @@ pub(crate) fn read_character_read(
                     name: row.get(0)?,
                     skills_at: row.get(1)?,
                     standings_at: row.get(2)?,
+                    attempt_at: row.get(3)?,
                 })
             },
         )
@@ -465,8 +467,8 @@ impl Store {
     pub fn character_reads(&mut self) -> Result<BTreeMap<u64, CharacterRead>> {
         let tx = self.read_tx()?;
         let mut stmt = tx.prepare(
-            "SELECT character_id, name, skills_at, standings_at FROM character_skill_reads \
-             ORDER BY character_id",
+            "SELECT character_id, name, skills_at, standings_at, attempt_at \
+             FROM character_skill_reads ORDER BY character_id",
         )?;
         let raw = stmt
             .query_map([], |row| {
@@ -475,12 +477,13 @@ impl Store {
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<i64>>(2)?,
                     row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
         let mut reads = BTreeMap::new();
-        for (character_id, name, skills_at, standings_at) in raw {
+        for (character_id, name, skills_at, standings_at, attempt_at) in raw {
             let character_id: u64 = from_stored(character_id, READS, character_id, "character_id")?;
             reads.insert(
                 character_id,
@@ -488,6 +491,7 @@ impl Store {
                     name,
                     skills_at,
                     standings_at,
+                    attempt_at,
                 },
             );
         }
@@ -504,15 +508,40 @@ impl Store {
         Ok(found)
     }
 
+    /// Records an automatic skills and standings read attempt without changing the last good
+    /// values, so a failed or refused read is tried again at most once a day.
+    pub fn note_character_skills_attempt(
+        &mut self,
+        character_id: u64,
+        name: &str,
+        now: i64,
+    ) -> Result<()> {
+        let key = character_key(character_id)?;
+        let name = clean_name(name)?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO character_skill_reads \
+             (character_id, name, skills_at, standings_at, attempt_at) \
+             VALUES (?1, ?2, NULL, NULL, ?3) \
+             ON CONFLICT (character_id) DO UPDATE SET attempt_at = excluded.attempt_at",
+            params![key, name, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// True when the character has no skills or standings read yet, or either last read is a day
-    /// old or more at `now`.
+    /// old or more at `now`, and no attempt was made in the last day.
     pub fn skills_standings_due(&mut self, character_id: u64, now: i64) -> Result<bool> {
         let key = character_key(character_id)?;
         let tx = self.read_tx()?;
         let read = read_character_read(&tx, key)?;
         let due = match read {
             None => true,
-            Some(read) => due_at(read.skills_at, now) || due_at(read.standings_at, now),
+            Some(read) => {
+                (due_at(read.skills_at, now) || due_at(read.standings_at, now))
+                    && due_at(read.attempt_at, now)
+            }
         };
         tx.commit()?;
         Ok(due)
@@ -594,6 +623,7 @@ mod tests {
                 name: "Main".to_owned(),
                 skills_at: Some(1_000),
                 standings_at: Some(2_000),
+                attempt_at: None,
             })
         );
         assert!(store.character_has_values(FIRST).expect("has values"));
@@ -630,6 +660,7 @@ mod tests {
                 name: "Main".to_owned(),
                 skills_at: Some(1_000),
                 standings_at: Some(2_000),
+                attempt_at: None,
             })
         );
         assert_eq!(
@@ -638,6 +669,7 @@ mod tests {
                 name: "Alt".to_owned(),
                 skills_at: Some(3_000),
                 standings_at: Some(4_000),
+                attempt_at: None,
             })
         );
     }
@@ -673,6 +705,7 @@ mod tests {
                 name: "Main".to_owned(),
                 skills_at: Some(1_000),
                 standings_at: Some(1_500),
+                attempt_at: None,
             })
         );
 
@@ -689,6 +722,7 @@ mod tests {
                 name: "Alt".to_owned(),
                 skills_at: None,
                 standings_at: None,
+                attempt_at: None,
             })
         );
         assert!(store.character_has_values(SECOND).expect("has values"));
@@ -748,6 +782,7 @@ mod tests {
                 name: "Main".to_owned(),
                 skills_at: Some(1_000),
                 standings_at: Some(1_000),
+                attempt_at: None,
             })
         );
         assert!(!store.character_has_values(SECOND).expect("no values"));
@@ -808,6 +843,7 @@ mod tests {
                 name: "Main".to_owned(),
                 skills_at: Some(2_000),
                 standings_at: Some(1_000),
+                attempt_at: None,
             })
         );
         assert!(
@@ -828,6 +864,7 @@ mod tests {
                 name: "Main".to_owned(),
                 skills_at: Some(2_000),
                 standings_at: Some(1_000),
+                attempt_at: None,
             })
         );
     }

@@ -74,6 +74,8 @@ pub(super) struct Panel {
     game: Option<SkillList>,
     /// The chosen character; `None` shows and edits the Typed fallback.
     character: Option<u64>,
+    /// The store revision the panel was last loaded at.
+    store_revision: u64,
     /// The read in flight, if one is.
     reading: Option<super::Reading>,
 }
@@ -98,6 +100,7 @@ impl Default for Panel {
             stored_names: BTreeMap::new(),
             game: None,
             character: None,
+            store_revision: 0,
             reading: None,
         }
     }
@@ -109,6 +112,9 @@ pub(super) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     }
     if let Some(answer) = super::take_read(&mut panel.reading, cx) {
         apply_read(panel, cx, answer);
+    }
+    if panel.tried && panel.reading.is_none() && panel.store_revision != cx.store.revision() {
+        reload_character(panel, cx);
     }
     let before = panel.character;
     draw(panel, ui, cx);
@@ -126,11 +132,7 @@ fn apply_read(panel: &mut Panel, cx: &mut Shared, answer: super::ReadAnswer) {
         skills,
         standings: _,
     } = answer;
-    let now = (cx.clock)();
-    match cx
-        .store
-        .save_character_skills(character, &name, &skills.levels, now)
-    {
+    match save_read_skills(cx, character, &name, &skills.levels) {
         Ok(()) => {
             if panel.character == Some(character) {
                 reload_character(panel, cx);
@@ -138,26 +140,44 @@ fn apply_read(panel: &mut Panel, cx: &mut Shared, answer: super::ReadAnswer) {
             cx.notices
                 .push(Notice::info(format!("Read invention skills from {name}.")));
         }
-        Err(error) => cx.notices.push(Notice::error(format!(
-            "Could not save the invention skills: {error}"
-        ))),
+        Err(error) => cx.notices.push(Notice::error(error)),
     }
+}
+
+/// Saves invention skills read for a character. A character with no standings yet keeps the Typed
+/// fallback standings, so its fees do not drop to zero until a full read.
+fn save_read_skills(
+    cx: &mut Shared,
+    character: u64,
+    name: &str,
+    levels: &BTreeMap<TypeId, u8>,
+) -> Result<(), String> {
+    let has_standings = !cx
+        .store
+        .character_standings(character)
+        .map_err(|error| format!("Could not save the invention skills: {error}"))?
+        .is_empty();
+    if !has_standings {
+        let standings = super::legacy_standings(cx)
+            .map_err(|error| format!("Could not save the invention skills: {error}"))?;
+        cx.store
+            .save_character_typed(character, name, None, Some(&standings))
+            .map_err(|error| format!("Could not save the invention skills: {error}"))?;
+    }
+    let now = (cx.clock)();
+    cx.store
+        .save_character_skills(character, name, levels, now)
+        .map_err(|error| format!("Could not save the invention skills: {error}"))
 }
 
 /// Saves every skill of a character read for another page, and says so.
 pub(super) fn save_answer(cx: &mut Shared, answer: &super::ReadAnswer) {
-    let now = (cx.clock)();
-    match cx
-        .store
-        .save_character_skills(answer.character, &answer.name, &answer.skills.levels, now)
-    {
+    match save_read_skills(cx, answer.character, &answer.name, &answer.skills.levels) {
         Ok(()) => cx.notices.push(Notice::info(format!(
             "Read invention skills from {}.",
             answer.name
         ))),
-        Err(error) => cx.notices.push(Notice::error(format!(
-            "Could not save the invention skills: {error}"
-        ))),
+        Err(error) => cx.notices.push(Notice::error(error)),
     }
 }
 
@@ -208,10 +228,21 @@ fn load(panel: &mut Panel, cx: &mut Shared) {
 
 /// Loads the chosen character's own skill rows. No own rows means the Typed fallback shows.
 fn reload_character(panel: &mut Panel, cx: &mut Shared) {
+    let has_values = match panel.character {
+        Some(id) => match cx.store.character_has_values(id) {
+            Ok(has) => has,
+            Err(error) => {
+                cx.notices.push(Notice::error(format!(
+                    "Could not load the invention skills: {error}"
+                )));
+                false
+            }
+        },
+        None => false,
+    };
     panel.own_skills = match panel.character {
-        Some(id) => match cx.store.character_skills(id) {
-            Ok(skills) if !skills.is_empty() => Some(skills),
-            Ok(_) => None,
+        Some(id) if has_values => match cx.store.character_skills(id) {
+            Ok(skills) => Some(skills),
             Err(error) => {
                 cx.notices.push(Notice::error(format!(
                     "Could not load the invention skills: {error}"
@@ -219,8 +250,9 @@ fn reload_character(panel: &mut Panel, cx: &mut Shared) {
                 None
             }
         },
-        None => None,
+        _ => None,
     };
+    panel.store_revision = cx.store.revision();
 }
 
 /// The invention skills of the game data.
@@ -317,7 +349,7 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
             rows.narrow("Default Inventor", |ui| {
                 let width = ui.available_width();
                 let options = inventor_options(cx, *default_inventor, stored_names);
-                picked_inventor = parts::dropdown(
+                picked_inventor = parts::dropdown_with_hover(
                     ui,
                     &style,
                     "Default Inventor",
@@ -325,6 +357,7 @@ fn draw(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
                     Some(*default_inventor),
                     "Best skilled",
                     &options,
+                    "Who handles invention for a T2 item unless the item picks someone else.",
                 );
             });
             rows.narrow("Attempts", |ui| {
@@ -420,17 +453,34 @@ fn apply_saves(
     };
     if let Some(id) = panel.character {
         let name = character_name(cx, id, &panel.stored_names);
-        let mut skills = match panel.own_skills.as_ref() {
-            Some(own) => own.clone(),
-            None => {
-                let mut fallback = BTreeMap::new();
-                for skill in list {
-                    fallback.insert(
-                        skill.type_id,
-                        panel.typed_skills.get(&skill.type_id).copied().unwrap_or(0),
-                    );
+        let has_values = match cx.store.character_has_values(id) {
+            Ok(has) => has,
+            Err(error) => {
+                cx.notices.push(Notice::error(format!(
+                    "Could not save the invention skills: {error}"
+                )));
+                return;
+            }
+        };
+        let (mut skills, standings) = if has_values {
+            match cx.store.character_skills(id) {
+                Ok(skills) => (skills, None),
+                Err(error) => {
+                    cx.notices.push(Notice::error(format!(
+                        "Could not save the invention skills: {error}"
+                    )));
+                    return;
                 }
-                fallback
+            }
+        } else {
+            match super::initial_character_profile(cx, None) {
+                Ok((skills, standings)) => (skills, Some(standings)),
+                Err(error) => {
+                    cx.notices.push(Notice::error(format!(
+                        "Could not save the invention skills: {error}"
+                    )));
+                    return;
+                }
             }
         };
         for skill in list {
@@ -439,9 +489,12 @@ fn apply_saves(
         skills.insert(type_id, level);
         match cx
             .store
-            .save_character_typed(id, &name, Some(&skills), None)
+            .save_character_typed(id, &name, Some(&skills), standings.as_deref())
         {
-            Ok(()) => panel.own_skills = Some(skills),
+            Ok(()) => {
+                panel.own_skills = Some(skills);
+                panel.store_revision = cx.store.revision();
+            }
             Err(error) => cx.notices.push(Notice::error(format!(
                 "Could not save the invention skills: {error}"
             ))),

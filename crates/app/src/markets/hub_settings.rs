@@ -510,11 +510,17 @@ fn million_text(amount: Money) -> String {
 
 /// The 1B ISK fee receipt of one resolved seller at an NPC station.
 fn fee_receipt(view: &StationFees) -> FeeReceipt {
+    let fee = BrokerFee::Npc(broker_rate(&view.settings));
+    fee_receipt_for(view, fee)
+}
+
+/// The 1B ISK fee receipt of one resolved seller with the broker fee the sale pays.
+fn fee_receipt_for(view: &StationFees, fee: BrokerFee) -> FeeReceipt {
     let tax_rate = sales_rate(&view.settings);
-    let broker_rate = broker_rate(&view.settings);
+    let broker_rate = books::broker_percent(fee);
     let sale = one_billion();
     let tax = sales_tax(sale, tax_rate).unwrap_or(Money::ZERO);
-    let broker = broker_charge(sale, BrokerFee::Npc(broker_rate))
+    let broker = broker_charge(sale, fee)
         .ok()
         .and_then(|charge| charge.total())
         .unwrap_or(Money::ZERO);
@@ -814,7 +820,8 @@ fn seller_dropdown(rows: &mut FormRows<'_>, style: &Style, ed: &mut Editor) -> b
             &label,
             width,
             ed.seller_open.is_open(),
-        );
+        )
+        .on_hover_text("Whose skills and standings set this hub's tax and broker fee.");
         ed.seller_anchor = response.rect;
         clicked = response.clicked();
     });
@@ -994,7 +1001,16 @@ fn selling_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
     ensure_fee_view(ed, cx);
     let view = ed.fee_view.clone().unwrap_or_default();
     let structure = ed.to.id >= FIRST_STRUCTURE_ID;
-    let receipt = (!structure).then(|| fee_receipt(&view));
+    let receipt = if structure {
+        let fee = parse_percent("Structure broker fee", &ed.sell_fee)
+            .ok()
+            .flatten()
+            .map(BrokerFee::structure)
+            .unwrap_or_else(|| BrokerFee::Npc(broker_rate(&view.settings)));
+        Some(fee_receipt_for(&view, fee))
+    } else {
+        Some(fee_receipt(&view))
+    };
     let broker_text = books::percent_text(broker_rate(&view.settings));
     let tax_text = books::percent_text(sales_rate(&view.settings));
     dialog_form_card(ui, &style, "Selling", |rows| {
@@ -1807,6 +1823,8 @@ mod tests {
     const AMARR_NAME: &str = "Amarr VIII (FromOris) - Emperor Family Academy";
     const OTHER_STATION: i64 = 60_008_500;
     const OTHER_NAME: &str = "Rens VI - Moon 8 - Brutor Tribe Treasury";
+    const DODIXIE_STATION: i64 = 60_001_216;
+    const DODIXIE_NAME: &str = "Dodixie IX - Moon 20 - Federation Navy Assembly Plant";
     const JITA_SYSTEM: u32 = 30_000_142;
     const AMARR_SYSTEM: u32 = 30_002_187;
     const JITA_STATION_NAME: &str = "Jita IV - Moon 4 - Caldari Navy Assembly Plant";
@@ -2705,6 +2723,18 @@ mod tests {
             params![OTHER_STATION, OTHER_NAME, i64::from(JITA_SYSTEM)],
         )
         .expect("the other station is named");
+        conn.execute(
+            "INSERT INTO stations (id, name, system_id, owner_id, faction_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                DODIXIE_STATION,
+                DODIXIE_NAME,
+                i64::from(JITA_SYSTEM),
+                1_000_120_i64,
+                500_004_i64
+            ],
+        )
+        .expect("the Dodixie station is named");
         drop(conn);
         Sde::open(&db).expect("the fixture opens")
     }
@@ -3857,6 +3887,8 @@ mod tests {
     }
 
     fn hover_tip<S>(harness: &mut Harness<'_, S>, label: &str) -> Vec<String> {
+        harness.get_by_label(label).scroll_to_me();
+        harness.run();
         let at = harness.get_by_label(label).rect().center();
         let before = labels(harness);
         harness.hover_at(at);
@@ -3958,6 +3990,14 @@ mod tests {
 
         assert!(harness.query_by_label("1.2211%").is_some());
         assert!(harness.query_by_label("3.375%").is_some());
+        let tips = hover_tip(&mut harness, "Seller Best skilled");
+        assert!(
+            tips.iter()
+                .any(|tip| tip == "Whose skills and standings set this hub's tax and broker fee."),
+            "the seller tooltip shows: {tips:?}"
+        );
+        harness.remove_cursor();
+        harness.run_steps(1);
         let tips = hover_tip(&mut harness, "Broker fee");
         for wanted in [
             "Fee receipt",
@@ -4131,6 +4171,149 @@ mod tests {
         assert!(
             harness.query_by_label("3.375%").is_some(),
             "sales tax still comes from the stored profile at a structure"
+        );
+    }
+
+    #[test]
+    fn a_structure_uses_the_named_sellers_accounting_and_shows_a_sales_tax_receipt() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.session.put_character(character(KESSA, "Kessa Dorn"));
+        save_trader(&mut shared, KESSA, "Kessa Dorn", 5, 5, &[]);
+        let hub = station_hub(STATION, STRUCT_B, Some(KESSA));
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        let mut hub = hub;
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        assert!(harness.query_by_label("3.375%").is_some());
+        assert!(harness.query_by_label("7.5%").is_none());
+        let tips = hover_tip(&mut harness, "Sales tax");
+        for wanted in [
+            "Fee receipt",
+            "1B ISK",
+            "Sales tax 3.375%",
+            "33.75M",
+            "Kessa Dorn: Accounting V, Broker Relations 0\nNamed seller",
+        ] {
+            assert!(
+                tips.iter().any(|tip| tip == wanted),
+                "the structure receipt shows {wanted:?}: {tips:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_structure_best_skilled_ignores_an_unread_character() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.session.put_character(character(TAMO, "Tamo Rhul"));
+        shared.session.put_character(character(KESSA, "Kessa Dorn"));
+        save_trader(&mut shared, KESSA, "Kessa Dorn", 5, 5, &[]);
+        let hub = station_hub(STATION, STRUCT_B, None);
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        let mut hub = hub;
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        assert!(harness.query_by_label("3.375%").is_some());
+        let tips = hover_tip(&mut harness, "Sales tax");
+        assert!(
+            tips.iter()
+                .any(|tip| tip == "Kessa Dorn: Accounting V, Broker Relations 0\nBest skilled"),
+            "the best-skilled structure receipt shows Kessa: {tips:?}"
+        );
+        assert!(
+            !tips.iter().any(|tip| tip.contains("Tamo")),
+            "an unread Tamo must not win with Typed values: {tips:?}"
+        );
+    }
+
+    #[test]
+    fn best_skilled_at_an_npc_station_ignores_an_unread_character_and_keeps_read_standings() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.sde = Some(amarr_sde(&dir));
+        shared.session.put_character(character(TAMO, "Tamo Rhul"));
+        shared.session.put_character(character(KESSA, "Kessa Dorn"));
+        save_trader(
+            &mut shared,
+            KESSA,
+            "Kessa Dorn",
+            4,
+            5,
+            &[
+                (mop_store::StandingKind::Faction, 500_003, 200),
+                (mop_store::StandingKind::NpcCorp, 1_000_061, 0),
+            ],
+        );
+        shared
+            .store
+            .save_fee_settings(&mop_store::FeeSettings {
+                accounting: 5,
+                broker_relations: 5,
+                faction_standing: mop_core::fees::Standing::from_hundredths(523).expect("standing"),
+                corporation_standing: mop_core::fees::Standing::from_hundredths(610)
+                    .expect("standing"),
+                broker_override: None,
+            })
+            .expect("typed settings");
+        let hub = station_hub(STATION, AMARR_STATION, None);
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        let mut hub = hub;
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        assert!(harness.query_by_label("4.2%").is_some());
+        assert!(harness.query_by_label("1.44%").is_some());
+        let tips = hover_tip(&mut harness, "Broker fee");
+        for wanted in [
+            "Sales tax 4.2%",
+            "42.00M",
+            "Broker fee 1.44%",
+            "14.40M",
+            "Kessa Dorn: Accounting IV, Broker Relations V, Amarr Empire 2.00, Emperor Family 0.00\nBest skilled",
+        ] {
+            assert!(
+                tips.iter().any(|tip| tip == wanted),
+                "the Amarr receipt shows {wanted:?}: {tips:?}"
+            );
+        }
+        assert!(
+            !tips.iter().any(|tip| tip.contains("Tamo")),
+            "an unread Tamo must not win with Typed values: {tips:?}"
+        );
+    }
+
+    #[test]
+    fn hub_receipt_names_the_station_owner_and_faction_from_the_game_data() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.sde = Some(amarr_sde(&dir));
+        shared.session.put_character(character(KESSA, "Kessa Dorn"));
+        save_trader(&mut shared, KESSA, "Kessa Dorn", 5, 5, &[]);
+        let hub = station_hub(STATION, DODIXIE_STATION, None);
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        let mut hub = hub;
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        let tips = hover_tip(&mut harness, "Broker fee");
+        assert!(
+            tips.iter().any(|tip| {
+                tip == "Kessa Dorn: Accounting V, Broker Relations V, Gallente Federation 0.00, Federation Navy 0.00\nBest skilled"
+            }),
+            "the Dodixie receipt names its owner and faction: {tips:?}"
+        );
+        assert!(
+            !tips.iter().any(|tip| {
+                tip.contains("Corporation 1000120") || tip.contains("Faction 500004")
+            }),
+            "no numeric station owner stands in for the names: {tips:?}"
         );
     }
 }

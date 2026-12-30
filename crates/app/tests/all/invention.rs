@@ -598,6 +598,21 @@ mod tests {
     }
 
     #[test]
+    fn the_build_skills_headings_show_their_hover_tooltips() {
+        let env = make_env(&Setup::standard());
+        let mut harness = start(&env);
+        open(&mut harness, "46.47%");
+        open_chip(&mut harness, "Skills");
+        let lines = build_ui::hover_text(&mut harness, "Inventor");
+        has_line(&lines, "Who makes each item, from their skill levels.");
+        let lines = build_ui::hover_text(&mut harness, "Chance");
+        has_line(
+            &lines,
+            "Odds one attempt gives a blueprint copy, from the inventor's skill levels.",
+        );
+    }
+
+    #[test]
     fn without_saved_skills_the_hint_shows_and_the_chance_counts_them_as_zero() {
         let env = make_env(&Setup {
             skills: false,

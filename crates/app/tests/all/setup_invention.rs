@@ -20,6 +20,7 @@ mod tests {
     use eve_means_of_profit::rail::Page;
     use eve_means_of_profit::session::{EveAccess, NoEve, PendingLogin};
     use eve_means_of_profit::{App, AppConfig};
+    use mop_core::fees::Standing;
     use mop_core::industry::TypeId;
     use mop_core::invention::AttemptRule;
     use mop_core::money::Rate;
@@ -28,7 +29,7 @@ mod tests {
     use mop_esi::error::EsiError;
     use mop_esi::places::{NamingReport, StructureNames};
     use mop_sde::{Fetch, FetchError, import};
-    use mop_store::{CharacterStanding, DefaultInventor, Store};
+    use mop_store::{CharacterStanding, DefaultInventor, FeeSettings, StandingKind, Store};
     use tempfile::TempDir;
 
     const NOW: i64 = 1_000_000;
@@ -682,10 +683,12 @@ mod tests {
         assert_eq!(
             folders.store().character_skills(KESSA).unwrap(),
             BTreeMap::from([
+                (3_446, 0),
                 (11_445, 0),
                 (11_446, 0),
                 (MECHANICAL_ENGINEERING, 1),
                 (ELECTRONIC_ENGINEERING, 3),
+                (16_622, 0),
                 (21_791, 0),
                 (23_087, 0),
                 (GALLENTE_ENCRYPTION, 2),
@@ -741,6 +744,142 @@ mod tests {
         assert_eq!(
             folders.store().default_inventor().unwrap(),
             DefaultInventor::Character(TAMO)
+        );
+    }
+
+    #[test]
+    fn editing_an_invention_level_copies_the_typed_fee_profile_before_fees_are_read() {
+        let folders = Folders::new();
+        {
+            let mut store = folders.store();
+            store
+                .save_fee_settings(&FeeSettings {
+                    accounting: 5,
+                    broker_relations: 5,
+                    faction_standing: Standing::from_hundredths(523).unwrap(),
+                    corporation_standing: Standing::from_hundredths(610).unwrap(),
+                    broker_override: None,
+                })
+                .unwrap();
+        }
+        let eve = FakeEve::new(vec![login_character(KESSA, "Kessa Dorn")]);
+        let mut harness = start_with_eve(&folders, Box::new(eve));
+        open_section(&mut harness, "Invention skills");
+        click_level(&mut harness, "Mechanical Engineering", "1");
+
+        let mut store = folders.store();
+        let skills = store.character_skills(KESSA).unwrap();
+        assert_eq!(skills.get(&16_622), Some(&5));
+        assert_eq!(skills.get(&3_446), Some(&5));
+        assert_eq!(skills.get(&MECHANICAL_ENGINEERING), Some(&1));
+        let standings = store.character_standings(KESSA).unwrap();
+        assert_eq!(standings.len(), 2);
+        assert!(standings.iter().any(|entry| {
+            entry.from == StandingKind::Faction
+                && entry.from_id == 500_001
+                && entry.standing == Standing::from_hundredths(523).unwrap()
+        }));
+        assert!(standings.iter().any(|entry| {
+            entry.from == StandingKind::NpcCorp
+                && entry.from_id == 1_000_035
+                && entry.standing == Standing::from_hundredths(610).unwrap()
+        }));
+
+        open_section(&mut harness, "Fees and skills");
+        assert!(crate::ui::on_row(
+            &harness,
+            "Sales tax",
+            &["3.375%", "33.75M on 1B ISK"]
+        ));
+        assert!(crate::ui::on_row(
+            &harness,
+            "Broker fee",
+            &["1.2211%", "12.21M on 1B ISK"]
+        ));
+    }
+
+    #[test]
+    fn a_read_while_invention_is_open_refreshes_the_levels_and_is_not_overwritten() {
+        let folders = Folders::new();
+        let eve = FakeEve::new(vec![login_character(KESSA, "Kessa Dorn")]);
+        let mut harness = start_with_eve(&folders, Box::new(eve));
+        open_section(&mut harness, "Invention skills");
+        assert_eq!(
+            marked_on_row(&harness, "Mechanical Engineering", &LEVELS).as_deref(),
+            Some("0")
+        );
+
+        {
+            let store = &mut harness.state_mut().shared_mut().store;
+            store
+                .save_character_skills(
+                    KESSA,
+                    "Kessa Dorn",
+                    &BTreeMap::from([
+                        (16_622, 5),
+                        (3_446, 5),
+                        (ELECTRONIC_ENGINEERING, 4),
+                        (11_446, 4),
+                        (MECHANICAL_ENGINEERING, 4),
+                        (GALLENTE_ENCRYPTION, 4),
+                    ]),
+                    NOW,
+                )
+                .unwrap();
+            store
+                .save_character_standings(
+                    KESSA,
+                    "Kessa Dorn",
+                    &[
+                        CharacterStanding {
+                            from: StandingKind::Faction,
+                            from_id: 500_001,
+                            standing: Standing::from_hundredths(523).unwrap(),
+                        },
+                        CharacterStanding {
+                            from: StandingKind::NpcCorp,
+                            from_id: 1_000_035,
+                            standing: Standing::from_hundredths(610).unwrap(),
+                        },
+                    ],
+                    NOW,
+                )
+                .unwrap();
+        }
+        harness.run_steps(2);
+        assert_eq!(
+            marked_on_row(&harness, "Electronic Engineering", &LEVELS).as_deref(),
+            Some("4")
+        );
+        assert_eq!(
+            marked_on_row(&harness, "Mechanical Engineering", &LEVELS).as_deref(),
+            Some("4")
+        );
+
+        click_level(&mut harness, "Mechanical Engineering", "1");
+        let mut store = folders.store();
+        let skills = store.character_skills(KESSA).unwrap();
+        assert_eq!(skills.get(&16_622), Some(&5));
+        assert_eq!(skills.get(&3_446), Some(&5));
+        assert_eq!(skills.get(&ELECTRONIC_ENGINEERING), Some(&4));
+        assert_eq!(skills.get(&11_446), Some(&4));
+        assert_eq!(skills.get(&MECHANICAL_ENGINEERING), Some(&1));
+        assert_eq!(skills.get(&GALLENTE_ENCRYPTION), Some(&4));
+        assert_eq!(store.character_standings(KESSA).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_invention_controls_show_their_hover_tooltips() {
+        let folders = Folders::new();
+        let eve = FakeEve::new(vec![login_character(KESSA, "Kessa Dorn")]);
+        let mut harness = start_with_eve(&folders, Box::new(eve));
+        open_section(&mut harness, "Invention skills");
+        let tip = crate::ui::hover(&mut harness, "Default Inventor Best skilled");
+        assert!(
+            tip.iter().any(|line| {
+                line == "Who handles invention for a T2 item unless the item picks someone else."
+            }),
+            "{tip:?}"
         );
     }
 

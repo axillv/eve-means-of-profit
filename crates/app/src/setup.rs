@@ -25,9 +25,12 @@ use egui::{
     WidgetInfo, WidgetType, pos2, vec2,
 };
 
+use std::collections::BTreeMap;
+
+use mop_core::industry::TypeId;
 use mop_esi::error::EsiError;
 use mop_esi::skills::{CharacterSkills, NpcStanding};
-use mop_store::StoreError;
+use mop_store::{CharacterStanding, StandingKind, StoreError};
 
 use crate::Shared;
 use crate::kit::cards::FormRows;
@@ -41,6 +44,83 @@ use crate::theme::{Style, height, space, text};
 
 const READING: &str = "Reading";
 const REFUSED: &str = "EVE refused. Log in again and allow skills and standings.";
+/// Accounting and Broker Relations are the two skills the fee fields edit.
+pub(super) const ACCOUNTING: TypeId = 16_622;
+pub(super) const BROKER_RELATIONS: TypeId = 3_446;
+/// The Caldari State faction and Caldari Navy corporation of the Typed fallback standings.
+const CALDARI_STATE: u32 = 500_001;
+const CALDARI_NAVY: u32 = 1_000_035;
+
+/// The Typed fallback standings copied to a character with no values of its own yet.
+pub(super) fn legacy_standings(cx: &mut Shared) -> Result<Vec<CharacterStanding>, String> {
+    let typed = cx.store.fee_settings().map_err(|error| error.to_string())?;
+    Ok(vec![
+        CharacterStanding {
+            from: StandingKind::Faction,
+            from_id: CALDARI_STATE,
+            standing: typed.faction_standing,
+        },
+        CharacterStanding {
+            from: StandingKind::NpcCorp,
+            from_id: CALDARI_NAVY,
+            standing: typed.corporation_standing,
+        },
+    ])
+}
+
+/// The full profile shown at the moment a character gets its first own value: Typed fee skills,
+/// standings and invention levels, plus the station standings shown on Fees when a station is
+/// known. The caller then applies the one field the player changed.
+pub(super) fn initial_character_profile(
+    cx: &mut Shared,
+    station: Option<(u32, Option<u32>)>,
+) -> Result<(BTreeMap<TypeId, u8>, Vec<CharacterStanding>), String> {
+    let typed = cx.store.fee_settings().map_err(|error| error.to_string())?;
+    let mut skills = cx
+        .store
+        .invention_skills()
+        .map_err(|error| error.to_string())?;
+    if let Some(sde) = cx.sde.as_ref()
+        && let Ok(list) = sde.invention_skills()
+    {
+        for skill in list {
+            skills.entry(skill.type_id).or_insert(0);
+        }
+    }
+    skills.insert(ACCOUNTING, typed.accounting);
+    skills.insert(BROKER_RELATIONS, typed.broker_relations);
+    let mut standings = legacy_standings(cx)?;
+    if let Some((corporation_id, faction_id)) = station {
+        for (from, from_id, standing) in [
+            (
+                StandingKind::Faction,
+                faction_id,
+                Some(typed.faction_standing),
+            ),
+            (
+                StandingKind::NpcCorp,
+                (corporation_id != 0).then_some(corporation_id),
+                Some(typed.corporation_standing),
+            ),
+        ] {
+            let Some(from_id) = from_id else { continue };
+            let Some(standing) = standing else { continue };
+            if let Some(entry) = standings
+                .iter_mut()
+                .find(|entry| entry.from == from && entry.from_id == from_id)
+            {
+                entry.standing = standing;
+            } else {
+                standings.push(CharacterStanding {
+                    from,
+                    from_id,
+                    standing,
+                });
+            }
+        }
+    }
+    Ok((skills, standings))
+}
 
 /// What one read answers: the character's skills and standings, or why they could not be read.
 pub(super) type ReadResult = Result<(CharacterSkills, Vec<NpcStanding>), EsiError>;
@@ -396,7 +476,7 @@ pub(super) fn read_row(
                 .map(|(id, name)| (Some(*id), name.clone()))
                 .collect();
             options.push((None, "Typed".to_owned()));
-            let picked = parts::dropdown(
+            let picked = parts::dropdown_with_hover(
                 ui,
                 &style,
                 "Character",
@@ -404,6 +484,7 @@ pub(super) fn read_row(
                 Some(*character),
                 "Typed",
                 &options,
+                "Whose saved values this section shows and edits.",
             );
             if let Some(picked) = picked {
                 *character = picked;

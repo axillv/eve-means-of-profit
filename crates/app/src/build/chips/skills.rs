@@ -164,27 +164,34 @@ fn header(ui: &mut Ui, style: &Style, left_width: f32, gap: f32) {
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            let heading = |ui: &mut Ui, words: &str| {
+            let heading = |ui: &mut Ui, words: &str, hover: &str| {
                 ui.label(
                     RichText::new(words)
                         .font(text::SMALL.font())
                         .color(style.mute),
-                );
+                )
+                .on_hover_text(hover);
             };
             ui.allocate_ui_with_layout(
                 vec2(left_width, height::COMPACT),
                 Layout::left_to_right(Align::Center),
-                |ui| heading(ui, "T2 items"),
+                |ui| heading(ui, "T2 items", "The invented items in this plan."),
             );
             ui.allocate_ui_with_layout(
                 vec2(INVENTOR_WIDTH, height::COMPACT),
                 Layout::left_to_right(Align::Center),
-                |ui| heading(ui, "Inventor"),
+                |ui| heading(ui, "Inventor", "Who makes each item, from their skill levels."),
             );
             ui.allocate_ui_with_layout(
                 vec2(CHANCE_WIDTH, height::COMPACT),
                 Layout::right_to_left(Align::Center),
-                |ui| heading(ui, "Chance"),
+                |ui| {
+                    heading(
+                        ui,
+                        "Chance",
+                        "Odds one attempt gives a blueprint copy, from the inventor's skill levels.",
+                    );
+                },
             );
         },
     );
@@ -245,7 +252,8 @@ fn row(
                 let open = Popup::is_id_open(ui.ctx(), ui.next_auto_id().with("popup"));
                 let accessible = format!("Inventor {} {}", item.name, item.inventor);
                 let field =
-                    dropdown_field(ui, style, &accessible, &item.inventor, INVENTOR_WIDTH, open);
+                    dropdown_field(ui, style, &accessible, &item.inventor, INVENTOR_WIDTH, open)
+                        .on_hover_text("Whose skills set this item's chance.");
                 let current = picker_choice(item.picked);
                 Popup::menu(&field)
                     .width(MENU_WIDTH)
