@@ -19,8 +19,8 @@ use mop_sde::{Fetch, FetchError, import};
 use mop_store::Store;
 use tempfile::TempDir;
 
-const NOW: i64 = 1_000_000;
-const MAIN: u64 = 2_112_000_001;
+pub(super) const NOW: i64 = 1_000_000;
+pub(super) const MAIN: u64 = 2_112_000_001;
 const JITA_4_4: i64 = 60_003_760;
 const PAU: u32 = 11_688;
 const MORPHITE: u32 = 11_399;
@@ -105,13 +105,13 @@ impl EveAccess for FakeEve {
 }
 
 /// A data folder with the game data imported and a user's store that checks no game data.
-struct Env {
-    _dir: TempDir,
-    data: PathBuf,
-    cache: PathBuf,
+pub(super) struct Env {
+    pub(super) _dir: TempDir,
+    pub(super) data: PathBuf,
+    pub(super) cache: PathBuf,
 }
 
-fn env() -> Env {
+pub(super) fn env() -> Env {
     let dir = TempDir::new().expect("a temp folder");
     let data = dir.path().join("data");
     let cache = dir.path().join("cache");
@@ -137,7 +137,7 @@ fn env() -> Env {
     }
 }
 
-fn character(id: u64, name: &str) -> Character {
+pub(super) fn character(id: u64, name: &str) -> Character {
     Character {
         id,
         name: name.to_owned(),
@@ -175,7 +175,7 @@ fn order(
 
 /// Main's orders: 100 of 200 PAU for sale, 10 of 10 Morphite bought (expired), and 50 of
 /// 50 PAU for sale by the corporation: PAU, Morphite, PAU in the given order.
-fn main_data(fetched: i64) -> CharacterData {
+pub(super) fn main_data(fetched: i64) -> CharacterData {
     let mut corp = order(
         3,
         PAU,
@@ -218,7 +218,7 @@ fn main_data(fetched: i64) -> CharacterData {
     }
 }
 
-fn start(env: &Env, characters: Vec<Character>) -> Harness<'static, App> {
+pub(super) fn start(env: &Env, characters: Vec<Character>) -> Harness<'static, App> {
     let config = AppConfig {
         data_dir: env.data.clone(),
         cache_dir: env.cache.clone(),
@@ -233,13 +233,13 @@ fn start(env: &Env, characters: Vec<Character>) -> Harness<'static, App> {
 }
 
 /// Runs frames until the start-up read has arrived: the page's loading line is gone.
-fn loaded(harness: &mut Harness<'_, App>) {
+pub(super) fn loaded(harness: &mut Harness<'_, App>) {
     until(harness, "the saved data", |h| {
         !shown(h, "Loading character data…")
     });
 }
 
-fn setting(harness: &mut Harness<'_, App>, key: &str) -> Option<String> {
+pub(super) fn setting(harness: &mut Harness<'_, App>, key: &str) -> Option<String> {
     harness
         .state_mut()
         .shared_mut()
@@ -248,7 +248,7 @@ fn setting(harness: &mut Harness<'_, App>, key: &str) -> Option<String> {
         .expect("the setting reads")
 }
 
-fn notices(harness: &mut Harness<'_, App>) -> Vec<String> {
+pub(super) fn notices(harness: &mut Harness<'_, App>) -> Vec<String> {
     harness
         .state_mut()
         .shared_mut()

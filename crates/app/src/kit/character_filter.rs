@@ -392,9 +392,36 @@ pub(crate) fn row(
     value: Option<&str>,
     ticked: bool,
 ) -> bool {
+    row_inner(ui, style, name, value, ticked, true)
+}
+
+/// A row with a tick box and a name, or drawn muted and not clickable when `enabled` is false.
+pub(crate) fn tick_row(
+    ui: &mut Ui,
+    style: &Style,
+    name: &str,
+    ticked: bool,
+    enabled: bool,
+) -> bool {
+    row_inner(ui, style, name, None, ticked, enabled)
+}
+
+fn row_inner(
+    ui: &mut Ui,
+    style: &Style,
+    name: &str,
+    value: Option<&str>,
+    ticked: bool,
+    enabled: bool,
+) -> bool {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), height::CONTROL), Sense::click());
-    if response.hovered() {
+        ui.allocate_exact_size(vec2(ui.available_width(), height::CONTROL), sense);
+    if enabled && response.hovered() {
         ui.painter().rect_filled(rect, 0.0, style.row);
     }
     let middle = rect.center().y;
@@ -402,7 +429,11 @@ pub(crate) fn row(
         pos2(rect.left() + TICK_LEFT, middle - TICK_SIZE / 2.0),
         vec2(TICK_SIZE, TICK_SIZE),
     );
-    let outline = if ticked { style.accent } else { style.tick };
+    let outline = if ticked && enabled {
+        style.accent
+    } else {
+        style.tick
+    };
     ui.painter().rect(
         tick,
         CornerRadius::same(style.icon_radius),
@@ -415,8 +446,9 @@ pub(crate) fn row(
             .iter()
             .map(|&(dx, dy)| pos2(tick.center().x + dx, tick.center().y + dy))
             .collect();
+        let stroke = if enabled { style.accent } else { style.tick };
         ui.painter()
-            .add(Shape::line(points, Stroke::new(TICK_STROKE, style.accent)));
+            .add(Shape::line(points, Stroke::new(TICK_STROKE, stroke)));
     }
     let font = text::LABEL.font();
     let name_x = tick.right() + NAME_GAP;
@@ -431,7 +463,8 @@ pub(crate) fn row(
     } else {
         right_edge - name_x
     };
-    let rich = RichText::new(name).font(font.clone()).color(style.text);
+    let color = if enabled { style.text } else { style.mute };
+    let rich = RichText::new(name).font(font.clone()).color(color);
     let name_galley = WidgetText::from(rich).into_galley(
         ui,
         Some(TextWrapMode::Truncate),
@@ -440,7 +473,7 @@ pub(crate) fn row(
     );
     let elided = name_galley.elided;
     let name_pos = pos2(name_x, middle - name_galley.size().y / 2.0);
-    ui.painter().galley(name_pos, name_galley, style.text);
+    ui.painter().galley(name_pos, name_galley, color);
     if let Some(value_galley) = value_galley {
         let pos = pos2(
             right_edge - value_galley.size().x,
@@ -453,9 +486,15 @@ pub(crate) fn row(
     } else {
         response
     };
-    response
-        .widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), ticked, name));
-    response.clicked()
+    response.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::Checkbox,
+            enabled && ui.is_enabled(),
+            ticked,
+            name,
+        )
+    });
+    enabled && response.clicked()
 }
 
 /// The one point line between the All row and the entries.

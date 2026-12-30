@@ -17,7 +17,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::ui::{click, find, hover, shown, until, wait_for_worker};
-    use egui::{Event, Key, Modifiers, PointerButton, Rect, vec2};
+    use egui::{Event, Id, Key, Modifiers, PointerButton, Rect, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
     use eve_means_of_profit::build::prices::Prices;
@@ -659,11 +659,19 @@ mod tests {
         );
         harness.key_press(Key::Escape);
         harness.run();
+        let columns_key = format!("table_columns.{:016x}", Id::new("Assets").value());
+        assert_eq!(
+            store_of(&env.data)
+                .setting(&columns_key)
+                .expect("the setting reads"),
+            Some("shown=forge_buy,forge_sell,sell_average".to_owned())
+        );
         assert_eq!(
             store_of(&env.data)
                 .setting("assets.columns")
-                .expect("the setting reads"),
-            Some("forge_sell,forge_buy,sell_average".to_owned())
+                .expect("the old setting reads"),
+            None,
+            "the old setting is never written"
         );
         assert!(shown(&harness, "Columns Standard +3"));
 
@@ -719,9 +727,61 @@ mod tests {
         harness.run();
         assert_eq!(
             store_of(&env.data)
-                .setting("assets.columns")
+                .setting(&columns_key)
                 .expect("the setting reads"),
+            Some(String::new())
+        );
+        assert_eq!(
+            store_of(&env.data)
+                .setting("assets.columns")
+                .expect("the old setting reads"),
             None
+        );
+    }
+
+    #[test]
+    fn an_older_price_choice_is_taken_over_and_a_new_choice_wins() {
+        let env = test_env();
+        let jeve = jeve_profile();
+        let mut store = store_of(&env.data);
+        store
+            .set_setting("assets.columns", "forge_sell")
+            .expect("the old setting saves");
+        let (mut harness, _) = start(&env, &jeve, Vec::new(), CountingForge::all_rows());
+        harness.run();
+        until(&mut harness, "the older price column", |h| {
+            shown(h, "Forge sell min")
+        });
+        assert!(!shown(&harness, "Forge buy max"));
+        assert_eq!(
+            store_of(&env.data)
+                .setting("assets.columns")
+                .expect("the old setting reads"),
+            Some("forge_sell".to_owned())
+        );
+
+        click(&mut harness, "Columns Standard +1");
+        click_role_label(
+            &mut harness,
+            egui::accesskit::Role::CheckBox,
+            "Forge buy max",
+        );
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(shown(&harness, "Forge sell min"));
+        assert!(shown(&harness, "Forge buy max"));
+        drop(harness);
+
+        let (mut harness, _) = start(&env, &jeve, Vec::new(), CountingForge::all_rows());
+        harness.run();
+        assert!(shown(&harness, "Forge sell min"));
+        assert!(shown(&harness, "Forge buy max"));
+        assert_eq!(
+            store_of(&env.data)
+                .setting("assets.columns")
+                .expect("the old setting reads"),
+            Some("forge_sell".to_owned()),
+            "the old setting stays untouched"
         );
     }
 

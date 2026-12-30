@@ -348,14 +348,36 @@ pub fn to_tsv(
     shown: &[usize],
     footer: Option<&[Cell]>,
 ) -> String {
-    let mut lines = vec![line(columns.iter().map(|column| column.label.as_str()))];
+    let order: Vec<usize> = (0..columns.len()).collect();
+    to_tsv_ordered(columns, &order, rows, shown, footer)
+}
+
+/// The copied text with only the columns at `order`, in that order, and their cells in the same
+/// positions of each row and the footer. See [`to_tsv`].
+pub fn to_tsv_ordered(
+    columns: &[Column],
+    order: &[usize],
+    rows: &[Row],
+    shown: &[usize],
+    footer: Option<&[Cell]>,
+) -> String {
+    let mut lines =
+        vec![line(order.iter().filter_map(|&at| {
+            columns.get(at).map(|column| column.label.as_str())
+        }))];
     for &index in shown {
         if let Some(row) = rows.get(index) {
-            lines.push(line(row.cells.iter().map(|cell| cell.plain.as_str())));
+            lines.push(line(order.iter().filter_map(|&at| {
+                row.cells.get(at).map(|cell| cell.plain.as_str())
+            })));
         }
     }
     if let Some(cells) = footer {
-        lines.push(line(cells.iter().map(|cell| cell.plain.as_str())));
+        lines.push(line(
+            order
+                .iter()
+                .filter_map(|&at| cells.get(at).map(|cell| cell.plain.as_str())),
+        ));
     }
     lines.join("\n")
 }

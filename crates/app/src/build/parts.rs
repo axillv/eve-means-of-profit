@@ -259,9 +259,8 @@ fn table_and_footer(
 }
 
 /// Says what a column means while the pointer rests on its header. The table draws its own headers,
-/// so each one's response is read back by the id the table gave it. Both Build tables fill every
-/// column, so a column's position in `columns` is its header position. Replace this when the shared
-/// column descriptions move the hover into the table.
+/// so each one's response is read back by the id the table gave it, its column id. Replace this
+/// when the shared column descriptions move the hover into the table.
 pub(super) fn header_meanings(
     ui: &Ui,
     style: &Style,
@@ -269,11 +268,11 @@ pub(super) fn header_meanings(
     columns: &[Column],
     meanings: &[(&str, &str)],
 ) {
-    for (position, column) in columns.iter().enumerate() {
+    for column in columns {
         let Some((_, meaning)) = meanings.iter().find(|(id, _)| *id == column.id) else {
             continue;
         };
-        if let Some(response) = ui.ctx().read_response(table.with(("head", position))) {
+        if let Some(response) = ui.ctx().read_response(table.with(("head", column.id))) {
             response.on_hover_ui(|ui| notes::explanation(ui, style, meaning, None));
         }
     }
