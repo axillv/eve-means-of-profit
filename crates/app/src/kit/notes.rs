@@ -1,5 +1,14 @@
 //! The empty card, the error line and the receipt: one short sentence with one button, the orange
 //! line a failed load leaves above the last good data, and the hover explanation of one number.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use egui::{
     Color32, CornerRadius, Frame, Id, Label, Margin, Rect, RichText, Sense, Ui, WidgetInfo,
@@ -16,6 +25,7 @@ const RECEIPT_WIDTH: f32 = 260.0;
 /// The inside margin of a card: `x` points at its sides, `y` at its top and bottom.
 fn margin(x: f32, y: f32) -> Margin {
     #[expect(
+        clippy::as_conversions,
         clippy::cast_possible_truncation,
         reason = "the kit's spaces are whole points well inside i8's range"
     )]

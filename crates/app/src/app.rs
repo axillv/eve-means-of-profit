@@ -270,6 +270,7 @@ fn rail_icons_only(setting: bool, width: f32) -> bool {
 /// The page's frame: the page background, with the mock-up's padding at the sides and top and
 /// bottom.
 #[expect(
+    clippy::as_conversions,
     clippy::cast_possible_truncation,
     reason = "the theme's page margins are whole points"
 )]

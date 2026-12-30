@@ -1,5 +1,14 @@
 //! The setting chip ("Budget 500M ▾"), its compact form for card headers, and the filter segments
 //! ("All 14 | Buy now 6"). Pages use these instead of drawing their own.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::sync::Arc;
 
@@ -411,6 +420,7 @@ fn draw_segments(
         .map(|galley| galley.size().x + 2.0 * pad)
         .sum();
     #[expect(
+        clippy::as_conversions,
         clippy::cast_precision_loss,
         reason = "a segment count stays far below 2^24, where f32 holds whole points exactly"
     )]
