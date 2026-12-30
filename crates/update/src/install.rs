@@ -179,6 +179,7 @@ fn replace_windows_program(new_program: &Path, program: &Path) -> Result<(), Upd
     replace_windows_program_with(
         new_program,
         program,
+        &mut |path| fs::remove_file(path),
         &mut |from, to| fs::rename(from, to),
         &mut copy_and_sync,
     )
@@ -197,6 +198,7 @@ fn copy_and_sync(from: &Path, to: &Path) -> io::Result<()> {
 fn replace_windows_program_with(
     new_program: &Path,
     program: &Path,
+    remove_old: &mut dyn FnMut(&Path) -> io::Result<()>,
     rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
     copy_old: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
 ) -> Result<(), UpdateError> {
@@ -209,7 +211,7 @@ fn replace_windows_program_with(
         discard_new(&new_file);
         return Err(error);
     }
-    match fs::remove_file(&old_file) {
+    match remove_old(&old_file) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -710,6 +712,46 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_mac_target_built_for_another_system_is_not_a_release() {
+        let app = App::new();
+        let bundle = app.dir.path().join("EVE.app");
+        assert_eq!(
+            install(&app.new_program, &Target::MacApp(bundle), None),
+            Err(UpdateError::NotARelease)
+        );
+        assert_eq!(fs::read(&app.program).unwrap(), b"old");
+    }
+
+    #[test]
+    fn a_leftover_old_path_that_cannot_be_removed_stops_the_windows_replacement() {
+        let app = App::new();
+        let folder = app.dir.path().join("apps");
+        let old_program = folder.join(".eve.AppImage.old");
+        let mut renames = 0;
+
+        let result = replace_windows_program_with(
+            &app.new_program,
+            &app.program,
+            &mut |_path| Err(io::Error::new(io::ErrorKind::PermissionDenied, "refused")),
+            &mut |from, to| {
+                renames += 1;
+                fs::rename(from, to)
+            },
+            &mut copy_and_sync,
+        );
+
+        assert_eq!(result, Err(UpdateError::ReadOnlyFolder(folder.clone())));
+        assert_eq!(
+            renames, 0,
+            "the program must not be renamed while the old path cannot be removed"
+        );
+        assert_eq!(fs::read(&app.program).unwrap(), b"old");
+        assert!(!folder.join(".eve.AppImage.new").exists());
+        assert!(!old_program.exists());
+    }
+
     #[test]
     fn the_windows_replacement_leaves_the_exact_new_bytes_and_the_old_program_aside() {
         let app = App::new();
@@ -735,6 +777,7 @@ mod tests {
         let result = replace_windows_program_with(
             &app.new_program,
             &app.program,
+            &mut |path| fs::remove_file(path),
             &mut |from, to| {
                 renames += 1;
                 if renames == 1 {
@@ -766,6 +809,7 @@ mod tests {
         let result = replace_windows_program_with(
             &app.new_program,
             &app.program,
+            &mut |path| fs::remove_file(path),
             &mut |_from, _to| {
                 renames += 1;
                 Err(io::Error::other("rename blocked"))
@@ -790,6 +834,7 @@ mod tests {
         let result = replace_windows_program_with(
             &app.new_program,
             &app.program,
+            &mut |path| fs::remove_file(path),
             &mut |_from, _to| {
                 renames += 1;
                 Err(io::Error::other("rename failed"))

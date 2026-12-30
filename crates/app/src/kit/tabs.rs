@@ -1,4 +1,13 @@
 //! Object tabs and view tabs: the hub row of a page header and the row that fills a card header.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use std::sync::Arc;
 
@@ -169,7 +178,10 @@ pub fn view_tabs(ui: &mut Ui, style: &Style, labels: &[&str], selected: usize) -
             style.mute
         };
         row.painter().galley(
-            tab_rect.center() - galley.size() / 2.0,
+            pos2(
+                tab_rect.center().x - galley.size().x / 2.0,
+                tab_rect.center().y - galley.size().y / 2.0,
+            ),
             Arc::clone(galley),
             color,
         );

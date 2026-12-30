@@ -2,10 +2,19 @@
 //! hidden, tabs not draggable, no close buttons, no tab menus, and the show-tab-bar button kept at
 //! size 0. Each panel draws its own header with its name and, when its body has a table, a button
 //! that copies the table.
+// Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::integer_division
+    )
+)]
 
 use egui::{
     Align, CornerRadius, Id, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, UiBuilder,
-    WidgetText, vec2,
+    WidgetText, pos2, vec2,
 };
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 use mop_store::Store;
@@ -225,8 +234,8 @@ fn panel_header(ui: &mut Ui, theme: &Style, title: &str, right: impl FnOnce(&mut
     let mut header = ui.new_child(
         UiBuilder::new()
             .max_rect(Rect::from_min_max(
-                rect.min + vec2(1.0, 1.0),
-                rect.max - vec2(1.0, 0.0),
+                pos2(rect.min.x + 1.0, rect.min.y + 1.0),
+                pos2(rect.max.x - 1.0, rect.max.y),
             ))
             .layout(Layout::top_down(Align::Min)),
     );

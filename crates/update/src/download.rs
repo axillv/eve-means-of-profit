@@ -185,7 +185,7 @@ mod tests {
     use mop_sde::{Fetch, FetchError};
     use tempfile::TempDir;
 
-    use super::{MAX_PROGRAM_BYTES, MAX_SIGNATURE_BYTES, download};
+    use super::{MAX_PROGRAM_BYTES, MAX_SIGNATURE_BYTES, discard, download, replace};
     use crate::release::{Asset, Platform, Release, program_name, signature_name};
     use crate::verify::trusted_comment;
     use crate::{UpdateError, Version};
@@ -277,6 +277,35 @@ mod tests {
         }
     }
 
+    /// A `Fetch` that writes its fixed body, reports `progress_done` to the progress callback,
+    /// and returns `result` as the byte count unless the callback breaks.
+    struct ReportedFetch {
+        signature: String,
+        body: Vec<u8>,
+        progress_done: u64,
+        result: u64,
+    }
+
+    impl Fetch for ReportedFetch {
+        fn get_text(&self, _url: &str) -> Result<String, FetchError> {
+            Ok(self.signature.clone())
+        }
+
+        fn download(
+            &self,
+            _url: &str,
+            dest: &mut dyn Write,
+            progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
+        ) -> Result<u64, FetchError> {
+            dest.write_all(&self.body)
+                .map_err(|error| FetchError::Network(error.to_string()))?;
+            match progress(self.progress_done, None) {
+                ControlFlow::Break(()) => Err(FetchError::Cancelled),
+                ControlFlow::Continue(()) => Ok(self.result),
+            }
+        }
+    }
+
     fn run(
         fetch: &FakeFetch,
         release: &Release,
@@ -340,6 +369,164 @@ mod tests {
             }
         );
         assert_empty(dir.path());
+    }
+
+    #[test]
+    fn a_program_at_the_size_limit_is_not_refused_before_the_signature_fetch() {
+        let dir = TempDir::new().unwrap();
+        let fetch = FakeFetch::new(Err(FetchError::Http { status: 404 }), BYTES);
+        let error = run(
+            &fetch,
+            &release(MAX_PROGRAM_BYTES),
+            "unused",
+            dir.path(),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            UpdateError::Fetch("the server answered with status 404".to_owned())
+        );
+        assert_eq!(
+            fetch.asked(),
+            vec!["https://example.invalid/signature".to_owned()]
+        );
+        assert_empty(dir.path());
+    }
+
+    #[test]
+    fn a_signature_file_at_the_size_limit_is_checked_after_the_download() {
+        let dir = TempDir::new().unwrap();
+        let (key, _) = signed(BYTES, &trusted_comment(version("0.2.0"), FILE));
+        let at_limit = "x".repeat(MAX_SIGNATURE_BYTES);
+        let fetch = FakeFetch::new(Ok(at_limit), BYTES);
+        let error = run(&fetch, &release(11), &key, dir.path(), &mut Vec::new()).unwrap_err();
+        assert_eq!(error, UpdateError::BadSignature);
+        assert_eq!(
+            fetch.asked(),
+            vec![
+                "https://example.invalid/signature".to_owned(),
+                "https://example.invalid/program".to_owned(),
+            ]
+        );
+        assert_empty(dir.path());
+    }
+
+    #[test]
+    fn more_bytes_reported_than_the_release_says_cancel_the_download() {
+        let dir = TempDir::new().unwrap();
+        let fetch = ReportedFetch {
+            signature: "unused".to_owned(),
+            body: BYTES.to_vec(),
+            progress_done: 12,
+            result: 11,
+        };
+        let error = download(
+            &fetch,
+            &release(11),
+            Platform::LinuxAppImage,
+            "unused",
+            dir.path(),
+            &mut |_done, _total| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            UpdateError::WrongSize {
+                expected: 11,
+                got: 11,
+            }
+        );
+        assert_empty(dir.path());
+    }
+
+    #[test]
+    fn a_reported_byte_count_that_differs_from_the_release_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let (key, signature) = signed(BYTES, &trusted_comment(version("0.2.0"), FILE));
+        let fetch = ReportedFetch {
+            signature,
+            body: BYTES.to_vec(),
+            progress_done: 11,
+            result: 10,
+        };
+        let error = download(
+            &fetch,
+            &release(11),
+            Platform::LinuxAppImage,
+            &key,
+            dir.path(),
+            &mut |_done, _total| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            UpdateError::WrongSize {
+                expected: 11,
+                got: 11,
+            }
+        );
+        assert_empty(dir.path());
+    }
+
+    #[test]
+    fn a_failed_rename_without_a_target_names_the_part_file() {
+        let dir = TempDir::new().unwrap();
+        let part = dir.path().join("program.part");
+        let target = dir.path().join("program");
+        let error = replace(&part, &target).unwrap_err();
+        let UpdateError::Io(text) = error else {
+            panic!("expected Io, got {error:?}");
+        };
+        assert!(
+            text.starts_with(&part.display().to_string()),
+            "{text:?} should name {part:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_rename_removes_an_existing_target_before_retrying() {
+        let dir = TempDir::new().unwrap();
+        let part = dir.path().join("missing.part");
+        let target = dir.path().join("program");
+        fs::write(&target, b"old").unwrap();
+        let error = replace(&part, &target).unwrap_err();
+        let UpdateError::Io(text) = error else {
+            panic!("expected Io, got {error:?}");
+        };
+        assert!(
+            text.starts_with(&part.display().to_string()),
+            "{text:?} should name {part:?}"
+        );
+        assert!(
+            !target.exists(),
+            "the old target should be removed before the retry"
+        );
+    }
+
+    #[test]
+    fn discard_keeps_the_error_when_the_part_is_missing() {
+        let dir = TempDir::new().unwrap();
+        let part = dir.path().join("missing.part");
+        assert_eq!(
+            discard(&part, UpdateError::BadSignature),
+            UpdateError::BadSignature
+        );
+    }
+
+    #[test]
+    fn discard_reports_a_part_that_cannot_be_removed() {
+        let dir = TempDir::new().unwrap();
+        let part = dir.path().join("part-folder");
+        fs::create_dir(&part).unwrap();
+        let error = discard(&part, UpdateError::BadSignature);
+        let UpdateError::Io(text) = error else {
+            panic!("expected Io, got {error:?}");
+        };
+        assert!(
+            text.starts_with(&part.display().to_string()),
+            "{text:?} should name {part:?}"
+        );
     }
 
     #[test]

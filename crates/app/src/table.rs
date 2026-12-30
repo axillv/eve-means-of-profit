@@ -1,6 +1,7 @@
 //! The table widget: a header that sorts, rows that scroll without laying out every row, tree rows
 //! that fold, a footer, and custom cells. What it shows is worked out in [`model`].
 
+pub mod layout;
 pub mod model;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,17 +10,22 @@ use std::iter;
 use egui::epaint::PathStroke;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align, Color32, CornerRadius, Id, Label, Layout, Pos2, Rect, RichText, ScrollArea, Sense,
-    Shape, TextStyle, TextWrapMode, Ui, UiBuilder, WidgetInfo, WidgetText, WidgetType, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, Id, Key, Label, Layout, PointerButton, Pos2, Rect,
+    Response, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui,
+    UiBuilder, WidgetInfo, WidgetText, WidgetType, pos2, vec2,
 };
 use mop_store::Density;
 
 use crate::Shared;
 use crate::status::Notice;
 use crate::theme::{Style, height as theme_height, space};
+use layout::{ColumnLayout, MAX_WIDTH, MIN_WIDTH};
+
+/// An older setting key and the function that reads its saved column choice.
+type OlderColumns = (&'static str, fn(&str) -> ColumnLayout);
 use model::{
     Cell, Column, ColumnKind, Direction, Row, cell_values, changed_cells, frozen_order, moved_rows,
-    row_height, sort_order, span, to_tsv, visible,
+    row_height, sort_order, span, to_tsv_ordered, visible,
 };
 
 /// The memory key that asks the table with this id to copy itself as TSV. The panel's `Copy table`
@@ -100,6 +106,42 @@ pub fn hidden_to_text(hidden: &[String]) -> String {
     hidden.join(",")
 }
 
+/// The memory key of the current column choice of the table with `id`.
+fn layout_key(id: Id) -> Id {
+    id.with("column layout")
+}
+
+/// What the table keeps for its column choice: the current choice and the last one loaded or
+/// queued to save.
+#[derive(Debug, Clone, Default)]
+struct LayoutSlot {
+    layout: ColumnLayout,
+    saved: ColumnLayout,
+    loaded: bool,
+}
+
+fn layout_slot(ctx: &egui::Context, id: Id) -> LayoutSlot {
+    ctx.data(|data| data.get_temp::<LayoutSlot>(layout_key(id)))
+        .unwrap_or_default()
+}
+
+fn put_layout_slot(ctx: &egui::Context, id: Id, slot: LayoutSlot) {
+    ctx.data_mut(|data| data.insert_temp(layout_key(id), slot));
+}
+
+/// The current column choice for the table with `id`. A page or a Columns button can read it
+/// without the table drawing.
+pub fn column_layout(ctx: &egui::Context, id: Id) -> ColumnLayout {
+    layout_slot(ctx, id).layout
+}
+
+/// Changes the current column choice of the table with `id` without saving it.
+fn update_layout(ctx: &egui::Context, id: Id, change: impl FnOnce(&mut ColumnLayout)) {
+    let mut slot = layout_slot(ctx, id);
+    change(&mut slot.layout);
+    put_layout_slot(ctx, id, slot);
+}
+
 /// The memory key of the level the table with this id was left at.
 fn level_key(id: Id) -> Id {
     id.with("column level")
@@ -130,9 +172,17 @@ pub fn level_choices(ui: &mut Ui, current: Level) -> Option<Level> {
     picked
 }
 
+/// One column to draw: the column, its index in the table's own columns and its drawn width.
+#[derive(Debug, Clone, Copy)]
+struct ShownColumn<'a> {
+    column: &'a Column,
+    index: usize,
+    width: f32,
+}
+
 /// How many leading columns show before a `+N columns` cell: all of them when they fit the panel,
 /// else the first and every further one that still leaves room for the `+N` cell.
-fn fit_count(columns: &[Column], panel_width: f32) -> usize {
+fn fit_count(columns: &[ShownColumn], panel_width: f32) -> usize {
     let total: f32 = columns.iter().map(|column| column.width).sum();
     if total <= panel_width {
         return columns.len();
@@ -148,29 +198,6 @@ fn fit_count(columns: &[Column], panel_width: f32) -> usize {
         }
     }
     count
-}
-
-/// The columns to draw, the width to lay them out in, and how many are hidden behind a `+N` cell.
-fn visible_columns(
-    columns: &[Column],
-    level: Level,
-    panel_width: f32,
-) -> (&[Column], f32, Option<usize>) {
-    match level {
-        Level::Technical => {
-            let total: f32 = columns.iter().map(|column| column.width).sum();
-            (columns, panel_width.max(total), None)
-        }
-        Level::Summary | Level::Standard => {
-            let count = fit_count(columns, panel_width);
-            let more = count < columns.len();
-            (
-                columns.get(..count).unwrap_or(columns),
-                panel_width,
-                more.then_some(columns.len() - count),
-            )
-        }
-    }
 }
 
 /// The level this frame draws with: the kept level, else `start`, else Technical. A change clears
@@ -189,12 +216,47 @@ fn keep_level(ui: &Ui, id: Id, state: &mut State, start: Option<Level>) -> Level
 /// Drops a sort on a column Summary or Standard hides: it would order the rows by a column that is
 /// not drawn and has no header mark. A page hiding a column only rebuilds its own list, so
 /// Technical keeps the sort it was given.
-fn drop_hidden_sort(state: &mut State, level: Level, drawn: usize) {
+fn drop_hidden_sort(state: &mut State, level: Level, drawn: &[usize]) {
     if matches!(level, Level::Summary | Level::Standard)
-        && state.sort.is_some_and(|(position, _)| position >= drawn)
+        && state
+            .sort
+            .is_some_and(|(position, _)| !drawn.contains(&position))
     {
         state.sort = None;
         state.kept_sort = None;
+    }
+}
+
+/// Whether the column at `position` is shown by `layout`, given the ids `off` by default.
+fn layout_shows(layout: &ColumnLayout, columns: &[Column], position: usize, off: &[&str]) -> bool {
+    let Some(column) = columns.get(position) else {
+        return false;
+    };
+    if position == 0 {
+        true
+    } else if off.contains(&column.id) {
+        layout.shown.contains(column.id)
+    } else {
+        !layout.hidden.contains(column.id)
+    }
+}
+
+/// Parks a sort whose column the layout hides, and brings a parked sort back when its column is
+/// shown again. The saved sort is left alone.
+fn park_hidden_sort(state: &mut State, columns: &[Column], layout: &ColumnLayout, off: &[&str]) {
+    if let Some((position, direction)) = state.sort
+        && let Some(column) = columns.get(position)
+        && !layout_shows(layout, columns, position, off)
+    {
+        state.kept_sort = Some((column.id, direction));
+        state.sort = None;
+    }
+    if state.sort.is_none()
+        && let Some((id, direction)) = state.kept_sort
+        && let Some(position) = columns.iter().position(|column| column.id == id)
+        && layout_shows(layout, columns, position, off)
+    {
+        state.sort = Some((position, direction));
     }
 }
 
@@ -305,13 +367,23 @@ fn sort_key(table: u64) -> String {
     format!("table_sort.{table:016x}")
 }
 
-/// The sorts travelling between the tables and [`sync_sorts`], which owns the store: the ids still
-/// waiting for their saved answer, the answers, and the sorts that changed and must be saved.
+/// The setting key of the saved column choice of the table with id `table`.
+fn columns_key(table: u64) -> String {
+    format!("table_columns.{table:016x}")
+}
+
+/// The sorts and column choices travelling between the tables and [`sync_sorts`], which owns the
+/// store: the ids still waiting for their saved answer, the answers, and what changed and must be
+/// saved.
 #[derive(Debug, Default, Clone)]
 struct SortMailbox {
     wanted: BTreeSet<u64>,
     saved: BTreeMap<u64, String>,
     changed: BTreeMap<u64, String>,
+    wanted_columns: BTreeSet<u64>,
+    saved_columns: BTreeMap<u64, String>,
+    changed_columns: BTreeMap<u64, String>,
+    older_columns: BTreeMap<u64, OlderColumns>,
 }
 
 fn mailbox_key() -> Id {
@@ -329,9 +401,29 @@ fn put_mailbox(ui: &Ui, mailbox: SortMailbox) {
     ui.data_mut(|data| data.insert_temp(mailbox_key(), mailbox));
 }
 
-/// Answers the tables' questions about their saved sorts and saves the ones that changed. Called
-/// once at the end of each frame, after the pages have drawn. Without an app (as in the table's own
-/// tests) nothing calls this, so the tables keep their sort for the run only.
+/// Queues the column choice of table `table` to be saved as `text` by the next sync call.
+fn queue_columns_save(ui: &Ui, table: u64, text: String) {
+    let mut mailbox = mailbox(ui);
+    mailbox.changed_columns.insert(table, text);
+    put_mailbox(ui, mailbox);
+}
+
+fn setting_read_error(cx: &mut Shared, error: &impl std::fmt::Display) {
+    cx.notices.push(Notice::error(format!(
+        "Could not read the settings: {error}"
+    )));
+}
+
+fn setting_save_error(cx: &mut Shared, error: &impl std::fmt::Display) {
+    cx.notices.push(Notice::error(format!(
+        "Could not save the settings: {error}"
+    )));
+}
+
+/// Answers the tables' questions about their saved sorts and column choices, and saves the ones
+/// that changed. Called once at the end of each frame, after the pages have drawn. Without an app
+/// (as in the table's own tests) nothing calls this, so the tables keep their choices for the run
+/// only.
 pub(crate) fn sync_sorts(ctx: &egui::Context, cx: &mut Shared) {
     let Some(mut mailbox) = ctx.data(|data| data.get_temp::<SortMailbox>(mailbox_key())) else {
         return;
@@ -341,9 +433,7 @@ pub(crate) fn sync_sorts(ctx: &egui::Context, cx: &mut Shared) {
             Ok(Some(text)) => text,
             Ok(None) => String::new(),
             Err(error) => {
-                cx.notices.push(Notice::error(format!(
-                    "Could not read the settings: {error}"
-                )));
+                setting_read_error(cx, &error);
                 String::new()
             }
         };
@@ -352,9 +442,34 @@ pub(crate) fn sync_sorts(ctx: &egui::Context, cx: &mut Shared) {
     }
     for (table, text) in std::mem::take(&mut mailbox.changed) {
         if let Err(error) = cx.store.set_setting(&sort_key(table), &text) {
-            cx.notices.push(Notice::error(format!(
-                "Could not save the settings: {error}"
-            )));
+            setting_save_error(cx, &error);
+        }
+    }
+    for table in std::mem::take(&mut mailbox.wanted_columns) {
+        let answer = match cx.store.setting(&columns_key(table)) {
+            Ok(Some(text)) => text,
+            Ok(None) => match mailbox.older_columns.get(&table).copied() {
+                Some((key, read)) => match cx.store.setting(key) {
+                    Ok(Some(text)) => read(&text).to_text(),
+                    Ok(None) => String::new(),
+                    Err(error) => {
+                        setting_read_error(cx, &error);
+                        String::new()
+                    }
+                },
+                None => String::new(),
+            },
+            Err(error) => {
+                setting_read_error(cx, &error);
+                String::new()
+            }
+        };
+        mailbox.saved_columns.insert(table, answer);
+        ctx.request_repaint();
+    }
+    for (table, text) in std::mem::take(&mut mailbox.changed_columns) {
+        if let Err(error) = cx.store.set_setting(&columns_key(table), &text) {
+            setting_save_error(cx, &error);
         }
     }
     ctx.data_mut(|data| data.insert_temp(mailbox_key(), mailbox));
@@ -373,6 +488,14 @@ const MARK_WIDTH: f32 = 8.0;
 const MARK_GAP: f32 = 4.0;
 /// The room left at each side of a cell's text, so a number does not touch the next column's text.
 const CELL_PAD: f32 = 8.0;
+/// The width of the drag zone at a header cell's right edge, in points.
+const RESIZE_ZONE: f32 = 8.0;
+/// The width of the accent guide line, in points.
+const GUIDE_WIDTH: f32 = 2.0;
+/// How much of the moved column stays visible while it is dragged.
+const DIM_OPACITY: f32 = 0.35;
+/// How many cells of a column a double-click measures.
+const FIT_SAMPLES: usize = 200;
 
 /// The least height a table outside a card keeps for its rows, in points: egui's own default.
 const SCROLL_MIN: f32 = 64.0;
@@ -414,6 +537,87 @@ impl Level {
             Level::Standard | Level::Technical => Level::Technical,
         }
     }
+}
+
+/// Draws the Columns menu contents for the table with `id`: a tick for every column in the
+/// player's order, the first column on and disabled, a line, then Reset columns. Ticking keeps the
+/// menu open. `off` names the columns off by default.
+pub fn columns_menu(ui: &mut Ui, style: &Style, id: Id, columns: &[Column], off: &[&str]) {
+    let mut slot = layout_slot(ui.ctx(), id);
+    let every = slot.layout.every(columns, off);
+    let mut changed = false;
+    for (index, shown) in every {
+        let Some(column) = columns.get(index) else {
+            continue;
+        };
+        let enabled = index != 0;
+        let clicked = crate::kit::character_filter::tick_row(
+            ui,
+            style,
+            column.label.as_str(),
+            shown,
+            enabled,
+        );
+        if clicked {
+            slot.layout.set_shown(columns, column.id, !shown, off);
+            changed = true;
+        }
+    }
+    ui.separator();
+    let can_reset = !slot.layout.is_default();
+    let sense = if can_reset {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), theme_height::CONTROL), sense);
+    if can_reset && response.hovered() {
+        ui.painter().rect_filled(rect, 0.0, style.row);
+    }
+    let color = if can_reset { style.text } else { style.mute };
+    let galley = ui.painter().layout_no_wrap(
+        "Reset columns".to_owned(),
+        crate::theme::text::LABEL.font(),
+        color,
+    );
+    ui.painter().galley(
+        pos2(
+            rect.left() + space::M,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        color,
+    );
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, can_reset, "Reset columns"));
+    if can_reset && response.clicked() {
+        slot.layout.reset();
+        changed = true;
+    }
+    if changed {
+        slot.loaded = true;
+        slot.saved = slot.layout.clone();
+        let text = slot.layout.to_text();
+        put_layout_slot(ui.ctx(), id, slot);
+        queue_columns_save(ui, id.value(), text);
+    } else {
+        put_layout_slot(ui.ctx(), id, slot);
+    }
+}
+
+/// The small `Columns` button of a card header, opening the Columns menu of the table with `id`.
+pub fn columns_button(ui: &mut Ui, style: &Style, id: Id, columns: &[Column], off: &[&str]) {
+    let response = ui.add(egui::Button::new(
+        RichText::new("Columns")
+            .font(crate::theme::text::SMALL.font())
+            .color(style.mute),
+    ));
+    let _shown = egui::Popup::menu(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width(200.0);
+            columns_menu(ui, style, id, columns, off);
+        });
 }
 
 /// What the table reports from one frame.
@@ -459,6 +663,12 @@ struct State {
     changed: BTreeSet<(u64, usize)>,
     /// The column ids of the last frame, to notice a hidden or restored column.
     column_ids: Vec<&'static str>,
+    /// Whether the saved column choice has been answered.
+    columns_loaded: bool,
+    /// The column edge being dragged to set its width.
+    resizing: Option<Resize>,
+    /// The column heading being dragged to move the column.
+    moving: Option<MoveDrag>,
     /// The value of the resort counter the table has already obeyed.
     resort_seen: u64,
     /// What was asked for the next changed values.
@@ -488,6 +698,21 @@ struct Built {
     expanded: bool,
 }
 
+/// A width drag at a column edge.
+#[derive(Debug, Clone)]
+struct Resize {
+    column: &'static str,
+    start_width: f32,
+    last_delta: f32,
+}
+
+/// A heading drag that may move a column.
+#[derive(Debug, Clone)]
+struct MoveDrag {
+    column: &'static str,
+    pointer: Pos2,
+}
+
 /// Takes the saved sort from the mailbox, or asks for it, until the table has an answer.
 fn load_sort(ui: &Ui, columns: &[Column], id: Id, state: &mut State) {
     if state.sort_loaded {
@@ -508,6 +733,35 @@ fn load_sort(ui: &Ui, columns: &[Column], id: Id, state: &mut State) {
         }
         None => {
             mailbox.wanted.insert(table);
+        }
+    }
+    put_mailbox(ui, mailbox);
+}
+
+/// Takes the saved column choice from the mailbox, or asks for it, until the table has an answer.
+fn load_columns(ui: &Ui, id: Id, older: Option<OlderColumns>, state: &mut State) {
+    if state.columns_loaded {
+        return;
+    }
+    let table = id.value();
+    let mut mailbox = mailbox(ui);
+    match mailbox.saved_columns.remove(&table) {
+        Some(text) => {
+            let layout = ColumnLayout::from_text(&text);
+            let mut slot = layout_slot(ui.ctx(), id);
+            if !slot.loaded {
+                slot.layout = layout.clone();
+                slot.saved = layout;
+            }
+            slot.loaded = true;
+            put_layout_slot(ui.ctx(), id, slot);
+            state.columns_loaded = true;
+        }
+        None => {
+            mailbox.wanted_columns.insert(table);
+            if let Some(older) = older {
+                mailbox.older_columns.insert(table, older);
+            }
         }
     }
     put_mailbox(ui, mailbox);
@@ -690,7 +944,7 @@ type Icon<'a> = (&'static str, &'a dyn Fn(u64) -> Option<u32>);
 #[derive(Clone, Copy)]
 struct Look<'a> {
     id: Id,
-    columns: &'a [Column],
+    columns: &'a [ShownColumn<'a>],
     style: &'a Style,
     height: f32,
     selected: Option<u64>,
@@ -700,6 +954,36 @@ struct Look<'a> {
     no_arrows: bool,
     own_arrows: bool,
     card: bool,
+    moving: Option<&'static str>,
+}
+
+/// Where a column edge guide is drawn.
+#[derive(Debug, Clone, Copy)]
+enum GuideSpan {
+    Header,
+    Body,
+}
+
+/// The accent line at a column edge: resizing or hovering an edge, or where a heading will land.
+#[derive(Debug, Clone, Copy)]
+struct Guide {
+    x: f32,
+    span: GuideSpan,
+}
+
+/// The small box with the heading text that follows the pointer while a column moves.
+#[derive(Debug, Clone)]
+struct DragBox {
+    text: String,
+    pointer: Pos2,
+}
+
+/// What drawing the header reported.
+#[derive(Debug, Default)]
+struct HeaderOutput {
+    click: Option<HeaderClick>,
+    guide: Option<Guide>,
+    drag_box: Option<DragBox>,
 }
 
 /// A table of `rows` under `columns`. Pass the same `id` every frame: the sort and the folds are kept under it.
@@ -711,6 +995,8 @@ pub struct Table<'a> {
     id: Id,
     panel: Id,
     columns: &'a [Column],
+    off: &'a [&'static str],
+    older: Option<OlderColumns>,
     selected: Option<u64>,
     fit_rows: Option<usize>,
     icons: Option<Icon<'a>>,
@@ -730,6 +1016,8 @@ impl<'a> Table<'a> {
             id,
             panel: id,
             columns,
+            off: &[],
+            older: None,
             selected: None,
             fit_rows: None,
             icons: None,
@@ -742,6 +1030,19 @@ impl<'a> Table<'a> {
             expanded: false,
             level: None,
         }
+    }
+
+    /// The column ids that are off by default, until the player shows them in the Columns menu.
+    pub fn off(mut self, off: &'a [&'static str]) -> Self {
+        self.off = off;
+        self
+    }
+
+    /// Reads an older saved setting when the table has no saved column choice of its own yet.
+    /// The older setting is never written or deleted; the first change saves the new key.
+    pub fn older_columns(mut self, key: &'static str, read: fn(&str) -> ColumnLayout) -> Self {
+        self.older = Some((key, read));
+        self
     }
 
     /// The level the table starts at, until the player picks another. Without this every column is
@@ -923,6 +1224,7 @@ impl<'a> Table<'a> {
         self.seed_start(&mut state);
         let table = self.id.value();
         load_sort(ui, self.columns, self.id, &mut state);
+        load_columns(ui, self.id, self.older, &mut state);
         let level = keep_level(ui, self.id, &mut state, self.level);
         let height = row_height(density);
         let mut response = TableResponse::default();
@@ -932,30 +1234,60 @@ impl<'a> Table<'a> {
         } else {
             (HEADER_HEIGHT, 0.0)
         };
-        let filled;
-        let (columns, width, more) = if self.fill {
-            let mut columns = self.columns.to_vec();
-            let min_total: f32 =
-                columns.iter().map(|column| column.width).sum::<f32>() + 2.0 * edge;
-            if let Some(first) = columns.first_mut() {
+        let layout = layout_slot(ui.ctx(), self.id).layout;
+        let placed = layout.placed(self.columns, self.off);
+        let placed_indices: Vec<usize> = placed.iter().map(|placed| placed.index).collect();
+        let mut shown: Vec<ShownColumn> = placed
+            .iter()
+            .filter_map(|placed| {
+                self.columns.get(placed.index).map(|column| ShownColumn {
+                    column,
+                    index: placed.index,
+                    width: placed.width,
+                })
+            })
+            .collect();
+        let (width, more) = if self.fill {
+            let min_total: f32 = shown.iter().map(|column| column.width).sum::<f32>() + 2.0 * edge;
+            let has_custom_first = self
+                .columns
+                .first()
+                .is_some_and(|column| layout.widths.contains_key(column.id));
+            if !has_custom_first
+                && let Some(first) = shown.iter_mut().find(|column| column.index == 0)
+            {
                 first.width += (panel_width - min_total).max(0.0);
             }
-            let width = min_total.max(panel_width);
-            filled = columns;
-            (filled.as_slice(), width, None)
+            (min_total.max(panel_width), None)
         } else {
-            visible_columns(self.columns, level, panel_width)
+            match level {
+                Level::Summary | Level::Standard => {
+                    let count = fit_count(&shown, panel_width);
+                    let more = (count < shown.len()).then_some(shown.len() - count);
+                    shown.truncate(count);
+                    (panel_width, more)
+                }
+                Level::Technical => {
+                    let total: f32 = shown.iter().map(|column| column.width).sum();
+                    (panel_width.max(total), None)
+                }
+            }
         };
-        // Move the sort to its column's new position first, then drop it if the level hides it.
+        let drawn_indices: Vec<usize> = shown.iter().map(|column| column.index).collect();
+        // Move the sort to its column's new position first, then park it if the layout hides it,
+        // then drop it if the level hides it.
         let resort = notice_changes(ui, self.columns, self.panel, &mut state);
-        drop_hidden_sort(&mut state, level, columns.len());
+        park_hidden_sort(&mut state, self.columns, &layout, self.off);
+        drop_hidden_sort(&mut state, level, &drawn_indices);
         let sort_before = state.sort;
 
         let (header, _) = ui.allocate_exact_size(vec2(width, header_height), Sense::hover());
         let titles = header.shrink2(vec2(edge, 0.0));
-        let click = draw_header(ui, self.id, columns, more, titles, style, &mut state.sort);
+        let header_out =
+            self.draw_header_cells(ui, &shown, more, titles, style, height, rows, &mut state);
+        let click = header_out.click;
         let save_sort = apply_header_click(&mut state, click, level, self.id, ui);
-        remember_clicked_sort(&mut state, click, columns);
+        remember_clicked_sort(&mut state, click, self.columns);
         // The hairline under the header takes its own point, so no data row loses one.
         horizontal(ui, header.min.x, header.max.x, header.max.y, style.line);
         // The header allocation already left the item spacing after it: take it back, then leave
@@ -981,12 +1313,21 @@ impl<'a> Table<'a> {
         if !self.expanded {
             state.collapsed = collapsed;
         }
-        copy_if_asked(ui, self.panel, self.columns, rows, &state.shown, footer);
+        copy_if_asked(
+            ui,
+            self.panel,
+            self.columns,
+            &placed_indices,
+            rows,
+            &state.shown,
+            footer,
+        );
         let collapsed = drawn_folds(&no_folds, &state, self.expanded);
+        let moving = state.moving.as_ref().map(|moving| moving.column);
 
         let look = Look {
             id: self.id,
-            columns,
+            columns: &shown,
             style,
             height,
             selected: self.selected,
@@ -996,6 +1337,7 @@ impl<'a> Table<'a> {
             no_arrows: self.no_arrows,
             own_arrows: self.own_arrows,
             card: self.card,
+            moving,
         };
         // The footer is drawn below the scroll area, so the rows leave room for it.
         let footer_height = if footer.is_some() { height } else { 0.0 };
@@ -1007,7 +1349,7 @@ impl<'a> Table<'a> {
             let content = f32::from(u16::try_from(wanted).unwrap_or(u16::MAX)) * height;
             body = body.min(content);
         }
-        ScrollArea::vertical()
+        let scroll_out = ScrollArea::vertical()
             .id_salt(self.id)
             .auto_shrink([false, false])
             // A card ends right under its rows, so one row leaves no empty strip.
@@ -1032,11 +1374,13 @@ impl<'a> Table<'a> {
                     }
                 }
             });
+        let body_bottom = scroll_out.inner_rect.bottom();
 
         if let Some(cells) = footer {
             let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-            draw_footer(ui, columns, cells, rect, style);
+            draw_footer(ui, &shown, cells, rect, style, moving);
         }
+        paint_header_guides(ui, &header_out, header, body_bottom, style);
 
         // Unfold the row if it was folded, else fold it. An expanded table keeps its folds for
         // when it shrinks again.
@@ -1053,10 +1397,390 @@ impl<'a> Table<'a> {
         if response.toggled.is_some() || state.sort != sort_before {
             ui.ctx().request_repaint();
         }
+        let mut slot = layout_slot(ui.ctx(), self.id);
+        let dragging = state.resizing.is_some() || state.moving.is_some();
+        if !dragging && slot.layout != slot.saved {
+            let text = slot.layout.to_text();
+            slot.saved = slot.layout.clone();
+            queue_columns_save(ui, table, text);
+        }
+        put_layout_slot(ui.ctx(), self.id, slot);
         // The panel header reads this next frame to show its re-sort button.
         ui.data_mut(|data| data.insert_temp(rows_moved(self.panel), state.moved));
         ui.data_mut(|data| data.insert_temp(self.id, state));
         response
+    }
+
+    /// Draws the header cells and their resize zones, and handles resizing, moving headings and
+    /// the right-click menu. Reports the click, the edge guide and the drag box.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the header needs the drawn columns, the table style and the kept state"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one header frame: headings, edges, dragging and the right-click menu"
+    )]
+    fn draw_header_cells(
+        &self,
+        ui: &mut Ui,
+        shown: &[ShownColumn],
+        more: Option<usize>,
+        rect: Rect,
+        style: &Style,
+        height: f32,
+        rows: &[Row],
+        state: &mut State,
+    ) -> HeaderOutput {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, style.panel);
+        let mut output = HeaderOutput::default();
+        let mut drag_guide = None;
+        let mut hover_guide = None;
+        let rects = cell_rects(shown, rect);
+        let heads: Vec<Response> = shown
+            .iter()
+            .zip(rects.iter().copied())
+            .map(|(column, cell)| {
+                ui.interact(
+                    cell,
+                    self.id.with(("head", column.column.id)),
+                    Sense::click_and_drag(),
+                )
+            })
+            .collect();
+        let handles: Vec<Response> = shown
+            .iter()
+            .zip(rects.iter().copied())
+            .map(|(column, cell)| {
+                ui.interact(
+                    resize_zone(cell, rect),
+                    self.id.with(("resize", column.column.id)),
+                    Sense::click_and_drag(),
+                )
+            })
+            .collect();
+        for (((column, cell), head), handle) in shown
+            .iter()
+            .zip(rects.iter().copied())
+            .zip(heads.iter())
+            .zip(handles.iter())
+        {
+            if head.secondary_clicked() || handle.secondary_clicked() {
+                let pointer = head
+                    .interact_pointer_pos()
+                    .or_else(|| handle.interact_pointer_pos())
+                    .or_else(|| ui.input(|input| input.pointer.latest_pos()))
+                    .unwrap_or(cell.center());
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(self.id.with("columns heading menu"), pointer);
+                });
+            }
+
+            if head.clicked() {
+                state.sort = Some(next_sort(state.sort, column.index, column.column.kind));
+                output.click = Some(HeaderClick::Sort);
+            }
+            if head.drag_started_by(PointerButton::Primary) {
+                let pointer = head
+                    .interact_pointer_pos()
+                    .or_else(|| ui.input(|input| input.pointer.latest_pos()))
+                    .unwrap_or(cell.center());
+                state.moving = Some(MoveDrag {
+                    column: column.column.id,
+                    pointer,
+                });
+            }
+            if head.dragged_by(PointerButton::Primary)
+                && let Some(moving) = state.moving.as_mut()
+                && moving.column == column.column.id
+                && let Some(pointer) = head
+                    .interact_pointer_pos()
+                    .or_else(|| ui.input(|input| input.pointer.latest_pos()))
+            {
+                moving.pointer = pointer;
+            }
+            if head.drag_stopped()
+                && state
+                    .moving
+                    .as_ref()
+                    .is_some_and(|moving| moving.column == column.column.id)
+                && let Some(moving) = state.moving.take()
+                && !ui.input(|input| input.key_pressed(Key::Escape))
+            {
+                let pointer = head
+                    .interact_pointer_pos()
+                    .or_else(|| ui.input(|input| input.pointer.latest_pos()))
+                    .unwrap_or(moving.pointer);
+                self.commit_column_move(
+                    ui.ctx(),
+                    shown,
+                    rects.as_slice(),
+                    rect,
+                    moving.column,
+                    pointer,
+                );
+            }
+
+            if handle.hovered() || handle.dragged_by(PointerButton::Primary) {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+            if handle.double_clicked() {
+                let sorted = matches!(state.sort, Some((sorted, _)) if sorted == column.index);
+                let width = self.fit_column_width(ui, style, *column, rows, height, sorted);
+                update_layout(ui.ctx(), self.id, |layout| {
+                    layout.set_width(column.column.id, width);
+                });
+            }
+            if handle.drag_started_by(PointerButton::Primary) {
+                if self.fill
+                    && let Some(first) = shown.iter().find(|column| column.index == 0)
+                {
+                    update_layout(ui.ctx(), self.id, |layout| {
+                        layout.set_width(first.column.id, first.width);
+                    });
+                }
+                state.resizing = Some(Resize {
+                    column: column.column.id,
+                    start_width: column.width,
+                    last_delta: 0.0,
+                });
+            }
+            if handle.dragged_by(PointerButton::Primary) {
+                let delta = handle.total_drag_delta().map_or(0.0, |delta| delta.x);
+                if let Some(resize) = state.resizing.as_mut()
+                    && resize.column == column.column.id
+                {
+                    resize.last_delta = delta;
+                    let width = resize.start_width + delta;
+                    update_layout(ui.ctx(), self.id, |layout| {
+                        layout.set_width(column.column.id, width);
+                    });
+                    let width = width.clamp(MIN_WIDTH, MAX_WIDTH);
+                    drag_guide = Some(cell.min.x + width);
+                }
+            }
+            if handle.drag_stopped()
+                && let Some(resize) = state.resizing.as_ref()
+                && resize.column == column.column.id
+            {
+                let width = resize.start_width + resize.last_delta;
+                update_layout(ui.ctx(), self.id, |layout| {
+                    layout.set_width(column.column.id, width);
+                });
+                state.resizing = None;
+            }
+            if handle.hovered()
+                && !handle.dragged_by(PointerButton::Primary)
+                && state.resizing.is_none()
+            {
+                hover_guide = Some(cell.max.x);
+            }
+
+            let dimmed = state
+                .moving
+                .as_ref()
+                .is_some_and(|moving| moving.column == column.column.id);
+            let sorted = matches!(state.sort, Some((sorted, _)) if sorted == column.index);
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(header_label_rect(cell, column.column.kind, sorted))
+                    .layout(layout_for(column.column.kind)),
+                |ui| {
+                    if dimmed {
+                        ui.multiply_opacity(DIM_OPACITY);
+                    }
+                    header_label(ui, &column.column.label, style);
+                },
+            );
+            match state.sort {
+                Some((sorted, direction)) if sorted == column.index => {
+                    let color = if dimmed {
+                        style.text.gamma_multiply(DIM_OPACITY)
+                    } else {
+                        style.text
+                    };
+                    sort_mark(ui, cell, direction, color);
+                }
+                Some(_) | None => {}
+            }
+        }
+        self.heading_menu(ui, style);
+        if let Some(more) = more {
+            let cell = Rect::from_min_size(
+                pos2(rect.max.x - MORE_WIDTH, rect.min.y),
+                vec2(MORE_WIDTH, rect.height()),
+            );
+            if ui
+                .interact(cell, self.id.with("more columns"), Sense::click())
+                .clicked()
+            {
+                output.click = Some(HeaderClick::More);
+            }
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(cell.shrink2(vec2(CELL_PAD, 0.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    header_label(ui, &format!("+{more} columns"), style);
+                },
+            );
+        }
+        if let Some(moving) = state.moving.as_ref() {
+            if ui.input(|input| input.key_pressed(Key::Escape)) {
+                state.moving = None;
+            } else {
+                let x = nearest_boundary_x(&rects, rect, moving.pointer.x);
+                let text = self
+                    .columns
+                    .iter()
+                    .find(|column| column.id == moving.column)
+                    .map(|column| column.label.clone())
+                    .unwrap_or_default();
+                output.guide = Some(Guide {
+                    x,
+                    span: GuideSpan::Body,
+                });
+                output.drag_box = Some(DragBox {
+                    text,
+                    pointer: moving.pointer,
+                });
+            }
+        }
+        if output.guide.is_none() {
+            if let Some(x) = drag_guide {
+                output.guide = Some(Guide {
+                    x,
+                    span: GuideSpan::Body,
+                });
+            } else if let Some(x) = hover_guide {
+                output.guide = Some(Guide {
+                    x,
+                    span: GuideSpan::Header,
+                });
+            }
+        }
+        output
+    }
+
+    /// Draws the open Columns menu of a right-clicked heading, anchored where it was clicked.
+    fn heading_menu(&self, ui: &Ui, style: &Style) {
+        let key = self.id.with("columns heading menu");
+        let Some(pos) = ui.ctx().data(|data| data.get_temp::<Pos2>(key)) else {
+            return;
+        };
+        let popup_id = self.id.with("columns heading menu popup");
+        let layer = egui::LayerId::new(egui::Order::Foreground, popup_id);
+        let mut open = true;
+        let _shown = egui::Popup::new(
+            popup_id,
+            ui.ctx().clone(),
+            egui::PopupAnchor::Position(pos),
+            layer,
+        )
+        .kind(egui::PopupKind::Menu)
+        .layout(Layout::top_down_justified(Align::Min))
+        .style(egui::containers::menu::menu_style)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .open_bool(&mut open)
+        .show(|ui| {
+            ui.set_width(200.0);
+            columns_menu(ui, style, self.id, self.columns, self.off);
+        });
+        if !open {
+            ui.ctx().data_mut(|data| data.remove_temp::<Pos2>(key));
+        }
+    }
+
+    /// Moves a dragged heading to the nearest column boundary to the pointer.
+    fn commit_column_move(
+        &self,
+        ctx: &egui::Context,
+        shown: &[ShownColumn],
+        rects: &[Rect],
+        rect: Rect,
+        moving: &str,
+        pointer: Pos2,
+    ) {
+        let boundary = nearest_boundary(rects, rect, pointer.x);
+        let before = shown.get(boundary).map(|column| column.column.id);
+        update_layout(ctx, self.id, |layout| {
+            layout.move_to(self.columns, moving, before);
+        });
+    }
+
+    /// The width that fits a column's heading and its cell texts, with padding, icon, indent and
+    /// arrow where that column has them.
+    fn fit_column_width(
+        &self,
+        ui: &Ui,
+        style: &Style,
+        shown: ShownColumn,
+        rows: &[Row],
+        height: f32,
+        sorted: bool,
+    ) -> f32 {
+        let column = shown.column;
+        let title = RichText::new(&column.label)
+            .small()
+            .strong()
+            .color(style.mute);
+        let title_width = WidgetText::from(title)
+            .into_galley(
+                ui,
+                Some(TextWrapMode::Extend),
+                f32::INFINITY,
+                TextStyle::Small,
+            )
+            .size()
+            .x;
+        let heading_right = if sorted {
+            MARK_INSET + MARK_WIDTH / 2.0 + MARK_GAP
+        } else {
+            CELL_PAD
+        };
+        let mut widest = title_width + CELL_PAD + heading_right;
+        let mut ranked: Vec<(&Row, usize)> = rows
+            .iter()
+            .map(|row| {
+                let chars = row.cells.get(shown.index).map_or(0, cell_chars);
+                (row, chars)
+            })
+            .collect();
+        if ranked.len() > FIT_SAMPLES {
+            ranked.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+            ranked.truncate(FIT_SAMPLES);
+        }
+        for (row, _) in ranked {
+            let Some(cell) = row.cells.get(shown.index) else {
+                continue;
+            };
+            let text_width = cell_label(ui, cell, style)
+                .into_galley(
+                    ui,
+                    Some(TextWrapMode::Extend),
+                    f32::INFINITY,
+                    TextStyle::Body,
+                )
+                .size()
+                .x;
+            let first = shown.index == 0;
+            let depth = f32::from(u16::try_from(row.depth).unwrap_or(u16::MAX));
+            let overhead = if first && self.no_arrows {
+                CELL_PAD * 2.0 + if self.card { 0.0 } else { ARROW_GAP }
+            } else if first {
+                CELL_PAD * 2.0 + ARROW_WIDTH + ARROW_GAP + depth * INDENT
+            } else {
+                CELL_PAD * 2.0
+            };
+            let icon_extra = self
+                .icons
+                .filter(|(id, _)| *id == column.id)
+                .and_then(|(_, icon)| icon(row.key))
+                .map_or(0.0, |_| (height - 4.0).max(8.0) + 4.0);
+            widest = widest.max(text_width + overhead + icon_extra);
+        }
+        widest.clamp(MIN_WIDTH, MAX_WIDTH)
     }
 }
 
@@ -1065,6 +1789,7 @@ fn copy_if_asked(
     ui: &mut Ui,
     panel: Id,
     columns: &[Column],
+    order: &[usize],
     rows: &[Row],
     shown: &[usize],
     footer: Option<&[Cell]>,
@@ -1073,7 +1798,8 @@ fn copy_if_asked(
         .data_mut(|data| data.remove_temp::<bool>(copy_request(panel)))
         .unwrap_or(false)
     {
-        ui.ctx().copy_text(to_tsv(columns, rows, shown, footer));
+        ui.ctx()
+            .copy_text(to_tsv_ordered(columns, order, rows, shown, footer));
     }
 }
 
@@ -1085,8 +1811,8 @@ fn keys_of(rows: &[Row], order: &[usize]) -> Vec<u64> {
         .collect()
 }
 
-/// The rectangle of each column in a row at `rect`, left to right.
-fn cell_rects(columns: &[Column], rect: Rect) -> Vec<Rect> {
+/// The rectangle of each drawn column in a row at `rect`, left to right.
+fn cell_rects(columns: &[ShownColumn], rect: Rect) -> Vec<Rect> {
     let mut x = rect.min.x;
     columns
         .iter()
@@ -1096,6 +1822,115 @@ fn cell_rects(columns: &[Column], rect: Rect) -> Vec<Rect> {
             cell
         })
         .collect()
+}
+
+/// The drag zone at a cell's right edge, 8 points wide and kept inside `rect` at the last cell.
+fn resize_zone(cell: Rect, rect: Rect) -> Rect {
+    let mut left = cell.max.x - RESIZE_ZONE / 2.0;
+    let mut right = cell.max.x + RESIZE_ZONE / 2.0;
+    if right > rect.max.x {
+        right = rect.max.x;
+        left = right - RESIZE_ZONE;
+    }
+    if left < rect.min.x {
+        left = rect.min.x;
+        right = (left + RESIZE_ZONE).min(rect.max.x);
+    }
+    Rect::from_min_max(pos2(left, cell.min.y), pos2(right, cell.max.y))
+}
+
+/// The index of the column boundary nearest `x`: 0 is before the first column, `columns.len()` is
+/// after the last. Returns the index and the x of the chosen boundary.
+fn nearest_boundary(rects: &[Rect], rect: Rect, x: f32) -> usize {
+    let mut best = 0;
+    let mut best_distance = f32::INFINITY;
+    for boundary in 0..=rects.len() {
+        let edge = if boundary == 0 {
+            rects.first().map_or(rect.min.x, |first| first.min.x)
+        } else {
+            rects
+                .get(boundary - 1)
+                .map_or(rect.max.x, |last| last.max.x)
+        };
+        let distance = (x - edge).abs();
+        if distance < best_distance {
+            best_distance = distance;
+            best = boundary;
+        }
+    }
+    best
+}
+
+/// The x of the column boundary nearest `x`.
+fn nearest_boundary_x(rects: &[Rect], rect: Rect, x: f32) -> f32 {
+    let boundary = nearest_boundary(rects, rect, x);
+    if boundary == 0 {
+        rects.first().map_or(rect.min.x, |first| first.min.x)
+    } else {
+        rects
+            .get(boundary - 1)
+            .map_or(rect.max.x, |last| last.max.x)
+    }
+}
+
+/// The number of characters a cell shows, for picking the cells a double-click measures.
+fn cell_chars(cell: &Cell) -> usize {
+    let lead = cell
+        .lead
+        .as_deref()
+        .map_or(0, |lead| lead.chars().count() + 1);
+    let note = cell
+        .note
+        .as_deref()
+        .map_or(0, |note| note.chars().count() + 3);
+    lead + cell.text.chars().count() + note
+}
+
+/// Draws the accent guide and the drag box of a header drag or edge hover.
+fn paint_header_guides(
+    ui: &Ui,
+    output: &HeaderOutput,
+    header: Rect,
+    body_bottom: f32,
+    style: &Style,
+) {
+    if let Some(guide) = output.guide {
+        let top = header.min.y;
+        let bottom = match guide.span {
+            GuideSpan::Header => header.max.y,
+            GuideSpan::Body => body_bottom.max(header.max.y),
+        };
+        let x = guide.x.clamp(
+            header.min.x + GUIDE_WIDTH / 2.0,
+            header.max.x - GUIDE_WIDTH / 2.0,
+        );
+        let line = Rect::from_min_max(
+            pos2(x - GUIDE_WIDTH / 2.0, top),
+            pos2(x + GUIDE_WIDTH / 2.0, bottom),
+        );
+        ui.painter()
+            .rect_filled(line, CornerRadius::ZERO, style.accent);
+    }
+    if let Some(drag_box) = &output.drag_box {
+        let font = crate::theme::text::BODY.font();
+        let galley = ui
+            .painter()
+            .layout_no_wrap(drag_box.text.clone(), font, style.text);
+        let pad = vec2(space::M, space::XS);
+        let size = galley.size() + pad * 2.0;
+        let rect = Rect::from_min_size(
+            pos2(drag_box.pointer.x - size.x, drag_box.pointer.y + space::XS),
+            size,
+        );
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(style.radius),
+            style.panel,
+            Stroke::new(1.0, style.line),
+            StrokeKind::Inside,
+        );
+        ui.painter().galley(rect.min + pad, galley, style.text);
+    }
 }
 
 /// Draws one row's item picture before its cell text: `height` is the row's height, so the
@@ -1227,65 +2062,6 @@ enum HeaderClick {
     More,
 }
 
-/// Draws the header: the drawn columns, and a `+N columns` cell when `more` is set. Reports what
-/// was clicked.
-fn draw_header(
-    ui: &mut Ui,
-    id: Id,
-    columns: &[Column],
-    more: Option<usize>,
-    rect: Rect,
-    style: &Style,
-    sort: &mut Option<(usize, Direction)>,
-) -> Option<HeaderClick> {
-    ui.painter()
-        .rect_filled(rect, CornerRadius::ZERO, style.panel);
-    let mut clicked = None;
-    for (position, (column, cell)) in columns.iter().zip(cell_rects(columns, rect)).enumerate() {
-        let click = ui.interact(cell, id.with(("head", position)), Sense::click());
-        if click.clicked() {
-            *sort = Some(next_sort(*sort, position, column.kind));
-            clicked = Some(HeaderClick::Sort);
-        }
-        let sorted = matches!(*sort, Some((sorted, _)) if sorted == position);
-        ui.scope_builder(
-            UiBuilder::new()
-                .max_rect(header_label_rect(cell, column.kind, sorted))
-                .layout(layout_for(column.kind)),
-            |ui| {
-                header_label(ui, &column.label, style);
-            },
-        );
-        match *sort {
-            Some((sorted, direction)) if sorted == position => {
-                sort_mark(ui, cell, direction, style.text);
-            }
-            Some(_) | None => {}
-        }
-    }
-    if let Some(more) = more {
-        let cell = Rect::from_min_size(
-            pos2(rect.max.x - MORE_WIDTH, rect.min.y),
-            vec2(MORE_WIDTH, rect.height()),
-        );
-        if ui
-            .interact(cell, id.with("more columns"), Sense::click())
-            .clicked()
-        {
-            clicked = Some(HeaderClick::More);
-        }
-        ui.scope_builder(
-            UiBuilder::new()
-                .max_rect(cell.shrink2(vec2(CELL_PAD, 0.0)))
-                .layout(Layout::left_to_right(Align::Center)),
-            |ui| {
-                header_label(ui, &format!("+{more} columns"), style);
-            },
-        );
-    }
-    clicked
-}
-
 /// The corners of the sort triangle for the sort direction, after the label at the right of the cell.
 pub fn sort_mark_points(cell: Rect, direction: Direction) -> Vec<Pos2> {
     let centre = pos2(cell.max.x - MARK_INSET, cell.center().y);
@@ -1350,16 +2126,29 @@ fn flip(direction: Direction) -> Direction {
     }
 }
 
-fn draw_footer(ui: &mut Ui, columns: &[Column], cells: &[Cell], rect: Rect, style: &Style) {
+fn draw_footer(
+    ui: &mut Ui,
+    columns: &[ShownColumn],
+    cells: &[Cell],
+    rect: Rect,
+    style: &Style,
+    moving: Option<&'static str>,
+) {
     ui.painter()
         .rect_filled(rect, CornerRadius::ZERO, style.panel);
-    for (position, (column, cell)) in columns.iter().zip(cell_rects(columns, rect)).enumerate() {
-        let text = cells.get(position).map_or("", |cell| cell.text.as_str());
+    for (column, cell) in columns.iter().zip(cell_rects(columns, rect)) {
+        let text = cells
+            .get(column.index)
+            .map_or("", |cell| cell.text.as_str());
+        let dimmed = moving == Some(column.column.id);
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(cell.shrink2(vec2(CELL_PAD, 0.0)))
-                .layout(layout_for(column.kind)),
+                .layout(layout_for(column.column.kind)),
             |ui| {
+                if dimmed {
+                    ui.multiply_opacity(DIM_OPACITY);
+                }
                 plain_label(ui, text);
             },
         );
@@ -1370,6 +2159,10 @@ fn draw_footer(ui: &mut Ui, columns: &[Column], cells: &[Cell], rect: Rect, styl
 ///
 /// The row's own click area is created first and the cells and arrow after it, so a cell that
 /// takes clicks (such as a custom checkbox) and the arrow win over the row.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one row: its fill, each cell, the fold arrow and the row click"
+)]
 fn draw_row(
     look: Look,
     ui: &mut Ui,
@@ -1402,32 +2195,38 @@ fn draw_row(
     // Depths past 65,535 levels are indented as 65,535: no tree is that deep, and the list still draws.
     let depth = f32::from(u16::try_from(row.depth).unwrap_or(u16::MAX));
     let mut arrow = None;
-    for (position, (column, cell)) in look
+    for (column, cell) in look
         .columns
         .iter()
         .zip(cell_rects(look.columns, rect.shrink2(vec2(edge, 0.0))))
-        .enumerate()
     {
-        if look.changed.contains(&(row.key, position)) {
+        let first = column.index == 0;
+        let dimmed = look.moving == Some(column.column.id);
+        if look.changed.contains(&(row.key, column.index)) {
             ui.painter()
                 .rect_filled(cell, CornerRadius::ZERO, look.style.sel);
         }
-        let content = if position == 0 && !look.own_arrows && has_children(rows, index) {
+        let content = if first && !look.own_arrows && has_children(rows, index) {
             let arrow_rect = Rect::from_min_size(
                 pos2(cell.min.x + CELL_PAD + depth * INDENT, cell.min.y),
                 vec2(ARROW_WIDTH, look.height),
             );
+            let arrow_color = if dimmed {
+                look.style.text.gamma_multiply(DIM_OPACITY)
+            } else {
+                look.style.text
+            };
             fold_mark(
                 ui,
                 arrow_rect,
                 look.collapsed.contains(&row.key),
-                look.style.text,
+                arrow_color,
             );
             arrow = Some(arrow_rect);
             Rect::from_min_max(pos2(arrow_rect.max.x, cell.min.y), cell.max)
-        } else if position == 0 && look.no_arrows {
+        } else if first && look.no_arrows {
             Rect::from_min_max(pos2(cell.min.x + CELL_PAD, cell.min.y), cell.max)
-        } else if position == 0 {
+        } else if first {
             // A leaf keeps the text place an arrow would take, so siblings line up.
             let left = cell.min.x + CELL_PAD + depth * INDENT + ARROW_WIDTH;
             Rect::from_min_max(pos2(left, cell.min.y), cell.max)
@@ -1435,7 +2234,7 @@ fn draw_row(
             cell
         };
         // The first column's padding is before its indent and arrow; the others take it here.
-        let text_rect = if position == 0 {
+        let text_rect = if first {
             Rect::from_min_max(
                 pos2(content.min.x + first_gap, content.min.y),
                 pos2(cell.max.x - CELL_PAD, content.max.y),
@@ -1446,18 +2245,21 @@ fn draw_row(
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(text_rect)
-                .layout(layout_for(column.kind)),
+                .layout(layout_for(column.column.kind)),
             |ui| {
+                if dimmed {
+                    ui.multiply_opacity(DIM_OPACITY);
+                }
                 // A cell the callback drew is left as it is.
-                if !draw(ui, row.key, column.id) {
+                if !draw(ui, row.key, column.column.id) {
                     let icon = look
                         .icons
-                        .filter(|(id, _)| *id == column.id)
+                        .filter(|(id, _)| *id == column.column.id)
                         .and_then(|(_, icon)| icon(row.key));
                     if let Some(id) = icon {
                         cell_icon(ui, look.height, id);
                     }
-                    if let Some(cell) = row.cells.get(position) {
+                    if let Some(cell) = row.cells.get(column.index) {
                         plain_label(ui, cell_label(ui, cell, look.style));
                     }
                 }
@@ -2281,6 +3083,93 @@ mod tests {
         assert!(rect.max.x < left, "the label ends before the mark");
         assert!(right <= cell.max.x - MARK_GAP, "the mark keeps its gap");
         assert!(right < cell.max.x, "the mark stays inside the cell");
+    }
+
+    #[test]
+    fn an_older_column_setting_is_used_once_and_reset_keeps_the_empty_choice() {
+        let dir = tempfile::TempDir::new().expect("a temp folder");
+        let mut cx = crate::build::state::tests::shared(&dir);
+        cx.store
+            .set_setting("columns.older_test", "need")
+            .expect("the older setting saves");
+        let id = Id::new("older columns test");
+        let key = format!("table_columns.{:016x}", id.value());
+        let style = Style::eve_dense();
+        let table_columns = columns();
+        let rows = value_rows();
+        let mut harness = Harness::builder()
+            .with_size(vec2(800.0, 400.0))
+            .build_ui(move |ui| {
+                style.apply(ui.ctx());
+                Table::new(id, &table_columns)
+                    .older_columns("columns.older_test", ColumnLayout::from_hidden)
+                    .show(ui, &style, Density::Normal, &rows, None);
+            });
+        harness.run();
+        sync_sorts(&harness.ctx, &mut cx);
+        harness.run_steps(2);
+        assert!(cx.store.setting(&key).expect("the store reads").is_none());
+        assert_eq!(
+            cx.store
+                .setting("columns.older_test")
+                .expect("the store reads")
+                .as_deref(),
+            Some("need")
+        );
+        assert!(
+            column_layout(&harness.ctx, id).hidden.contains("need"),
+            "the older hidden column is taken over"
+        );
+        let asked = harness
+            .ctx
+            .data(|data| data.get_temp::<SortMailbox>(mailbox_key()))
+            .unwrap_or_default();
+        assert!(
+            asked.wanted_columns.is_empty(),
+            "the table stops asking once answered"
+        );
+
+        let mut slot = layout_slot(&harness.ctx, id);
+        slot.layout.reset();
+        slot.saved = slot.layout.clone();
+        put_layout_slot(&harness.ctx, id, slot.clone());
+        let mut queued = harness
+            .ctx
+            .data(|data| data.get_temp::<SortMailbox>(mailbox_key()))
+            .unwrap_or_default();
+        queued
+            .changed_columns
+            .insert(id.value(), slot.layout.to_text());
+        harness
+            .ctx
+            .data_mut(|data| data.insert_temp(mailbox_key(), queued));
+        sync_sorts(&harness.ctx, &mut cx);
+        harness.run_steps(2);
+        assert_eq!(
+            cx.store.setting(&key).expect("the store reads").as_deref(),
+            Some(""),
+            "a reset saves the empty default choice"
+        );
+        drop(harness);
+
+        let style = Style::eve_dense();
+        let table_columns = columns();
+        let rows = value_rows();
+        let mut restarted = Harness::builder()
+            .with_size(vec2(800.0, 400.0))
+            .build_ui(move |ui| {
+                style.apply(ui.ctx());
+                Table::new(id, &table_columns)
+                    .older_columns("columns.older_test", ColumnLayout::from_hidden)
+                    .show(ui, &style, Density::Normal, &rows, None);
+            });
+        restarted.run();
+        sync_sorts(&restarted.ctx, &mut cx);
+        restarted.run_steps(2);
+        assert!(
+            column_layout(&restarted.ctx, id).is_default(),
+            "the saved empty choice wins over the older setting"
+        );
     }
 
     #[test]

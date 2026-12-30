@@ -418,6 +418,23 @@ mod tests {
     }
 
     #[test]
+    fn clear_reports_a_pending_file_that_cannot_be_removed() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().join("update");
+        fs::create_dir_all(dir.join(PENDING_FILE)).unwrap();
+
+        let error = clear(&dir).unwrap_err();
+
+        let UpdateError::Io(text) = error else {
+            panic!("expected Io, got {error:?}");
+        };
+        assert!(
+            text.starts_with(&dir.join(PENDING_FILE).display().to_string()),
+            "{text:?} should name the pending file"
+        );
+    }
+
+    #[test]
     fn note_without_a_trailing_newline_is_read() {
         let temp = tempdir().unwrap();
         let dir = temp.path().join("update");

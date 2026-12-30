@@ -1137,6 +1137,98 @@ mod tests {
     }
 
     #[test]
+    fn freight_per_m3_stops_a_marginal_source_order() {
+        let sell = [order("8.00", 50), order("9.80", 50)];
+        let buy = [order("10.00", 100)];
+        let card = RateCard {
+            per_m3: Some(isk("1.00")),
+            ..RateCard::default()
+        };
+        let run = RouteInput {
+            unit_volume: m3("1"),
+            tax: Rate::from_ppm(0),
+            freight: Some(&card),
+            ..input(&sell, &buy)
+        };
+        let receipt = receipt_agrees(&run);
+        assert_eq!(receipt.row.units, 50);
+        assert_eq!(receipt.row.run_profit, isk("50.00"));
+    }
+
+    #[test]
+    fn a_zero_budget_with_a_buy_order_fee_buys_nothing() {
+        let sell = [order("10.00", 10)];
+        let buy = [order("20.00", 10)];
+        let run = RouteInput {
+            budget: Some(Money::ZERO),
+            buy_fee: Some(BrokerFee::Npc(rate("3"))),
+            ..input(&sell, &buy)
+        };
+        let receipt = receipt(&run).expect("a receipt");
+        assert_eq!(receipt.row.units, 0);
+        assert_eq!(receipt.stop, Stop::Budget);
+    }
+
+    #[test]
+    fn a_buy_order_fee_counts_the_minimum_on_the_walk() {
+        let sell = [order("1.00", 10)];
+        let buy = [order("20.00", 10)];
+        let run = RouteInput {
+            tax: Rate::from_ppm(0),
+            buy_fee: Some(BrokerFee::Npc(rate("3"))),
+            ..input(&sell, &buy)
+        };
+        let result = route(&run).expect("a route");
+        assert_eq!(result.units, 10);
+    }
+
+    #[test]
+    fn a_zero_price_with_a_budget_is_out_of_range() {
+        let sell = [order("0.00", 10)];
+        let buy = [order("5.00", 10)];
+        let run = RouteInput {
+            budget: Some(isk("100.00")),
+            tax: Rate::from_ppm(0),
+            ..input(&sell, &buy)
+        };
+        assert_eq!(route(&run), Err(RouteError::OutOfRange));
+    }
+
+    #[test]
+    fn an_exact_minimum_margin_is_kept() {
+        let sell = [order("9.00", 1)];
+        let buy = [order("10.00", 1)];
+        let run = RouteInput {
+            min_margin: rate("10"),
+            tax: Rate::from_ppm(0),
+            ..input(&sell, &buy)
+        };
+        let result = route(&run).expect("a route");
+        receipt_agrees(&run);
+        assert_eq!(result.units, 1);
+    }
+
+    #[test]
+    fn a_slice_with_zero_profit_is_refused() {
+        let sell = [order("5.00", 10)];
+        let buy = [order("5.00", 10)];
+        let run = RouteInput {
+            tax: Rate::from_ppm(0),
+            ..input(&sell, &buy)
+        };
+        let receipt = receipt(&run).expect("a receipt");
+        assert_eq!(receipt.row, row(0, "0", "0", "0", "0", "0", 0));
+        assert_eq!(
+            receipt.stop,
+            Stop::Margin {
+                units: 10,
+                price: isk("5.00"),
+                per_unit: Money::ZERO
+            }
+        );
+    }
+
+    #[test]
     fn a_destination_depth_caps_the_walk() {
         let sell = [order("100", 20_000)];
         let buy = [order("110", 12_000)];
@@ -1185,6 +1277,56 @@ mod tests {
         };
         assert_eq!(route(&bad_volume), Err(RouteError::OutOfRange));
         assert_eq!(receipt(&bad_volume), Err(RouteError::OutOfRange));
+    }
+
+    #[test]
+    fn a_zero_price_is_allowed() {
+        let sell = [order("0.00", 10)];
+        let buy = [order("5.00", 10)];
+        let run = RouteInput {
+            tax: Rate::from_ppm(0),
+            ..input(&sell, &buy)
+        };
+        let result = route(&run).expect("a zero price is in range");
+        assert_eq!(result.units, 10);
+    }
+
+    #[test]
+    fn check_input_rejects_negative_cargo_and_budget_but_allows_zero() {
+        let sell = [order("4", 10)];
+        let buy = [order("5", 10)];
+        let base = input(&sell, &buy);
+        assert_eq!(super::check_input(&base), Ok(()));
+
+        let zero_cargo = RouteInput {
+            cargo: Volume::default(),
+            ..base
+        };
+        assert_eq!(super::check_input(&zero_cargo), Ok(()));
+
+        let negative_cargo = RouteInput {
+            cargo: Volume::from_ten_thousandths(-1),
+            ..base
+        };
+        assert_eq!(
+            super::check_input(&negative_cargo),
+            Err(RouteError::OutOfRange)
+        );
+
+        let zero_budget = RouteInput {
+            budget: Some(Money::ZERO),
+            ..base
+        };
+        assert_eq!(super::check_input(&zero_budget), Ok(()));
+
+        let negative_budget = RouteInput {
+            budget: Some(Money::from_ten_thousandths(-1)),
+            ..base
+        };
+        assert_eq!(
+            super::check_input(&negative_budget),
+            Err(RouteError::OutOfRange)
+        );
     }
 
     #[test]
@@ -1276,6 +1418,45 @@ mod tests {
         assert_eq!(fill.cost, isk("1000000"));
         assert_eq!(fill.freight, Money::ZERO);
         assert_eq!(fill.profit, isk("406000"));
+    }
+
+    #[test]
+    fn a_smaller_hold_uses_the_remaining_cargo_not_the_item_cargo() {
+        let sell = [order("4.00", 1_000)];
+        let buy = [order("5.00", 1_000)];
+        let inputs = [input(&sell, &buy)];
+        let fill = fill_hold(&inputs, m3("5"), None, 0, None).expect("a hold");
+        assert_eq!(
+            fill.items,
+            vec![FilledItem {
+                type_id: 34,
+                units: 500,
+                avg_buy: isk("4.00"),
+            }]
+        );
+        assert_eq!(fill.volume, m3("5"));
+    }
+
+    #[test]
+    fn an_empty_hold_or_spent_budget_stops_before_reading_an_item() {
+        let sell = [order("-1.00", 10)];
+        let buy = [order("5.00", 10)];
+        let inputs = [input(&sell, &buy)];
+        let empty = HoldFill {
+            items: Vec::new(),
+            volume: Volume::default(),
+            cost: Money::ZERO,
+            freight: Money::ZERO,
+            profit: Money::ZERO,
+        };
+        assert_eq!(
+            fill_hold(&inputs, Volume::default(), None, 0, None),
+            Ok(empty.clone())
+        );
+        assert_eq!(
+            fill_hold(&inputs, DEFAULT_CARGO, Some(Money::ZERO), 0, None),
+            Ok(empty)
+        );
     }
 
     #[test]

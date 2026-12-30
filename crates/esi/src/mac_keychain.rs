@@ -108,3 +108,28 @@ impl Entries for MacKeychain {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use security_framework::base::Error;
+
+    use super::*;
+
+    #[test]
+    fn real_keychain_error_codes_map_to_the_store_errors() {
+        assert_eq!(entry_error(Error::from_code(-25_300)), EntryError::NotFound);
+        assert_eq!(entry_error(Error::from_code(-25_299)), EntryError::Exists);
+        assert!(matches!(
+            entry_error(Error::from_code(-128)),
+            EntryError::Refused(_)
+        ));
+        assert!(matches!(
+            entry_error(Error::from_code(-25_293)),
+            EntryError::Refused(_)
+        ));
+        assert!(matches!(
+            entry_error(Error::from_code(-1)),
+            EntryError::Failed(_)
+        ));
+    }
+}

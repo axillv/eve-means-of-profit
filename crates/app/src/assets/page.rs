@@ -31,14 +31,14 @@ use crate::rail::Page;
 use crate::session::Source;
 use crate::status::Notice;
 use crate::table::Table;
+use crate::table::layout::ColumnLayout;
 use crate::table::model::{Column, ColumnKind, Direction, row_height};
 use crate::theme::{Style, space, text, width};
 use crate::wallet::page::age_words;
 
 use super::data::{self, StoreInputs};
 use super::model::{
-    self, Facts, Folds, Group, GroupDetail, Items, PlaceRow, Places, PriceColumns, Spot, Stack,
-    Totals,
+    self, Facts, Folds, Group, GroupDetail, Items, PlaceRow, Places, Spot, Stack, Totals,
 };
 use super::name_dialog::{self, Dialog};
 
@@ -50,6 +50,8 @@ const OLD_FILTER_SETTING: &str = "assets.characters";
 const GROUP_SETTING: &str = "assets.group";
 /// The setting holding the optional price columns.
 const COLUMNS_SETTING: &str = "assets.columns";
+/// The price columns that start hidden, until the player shows them.
+const PRICE_OFF: [&str; 3] = ["forge_sell", "forge_buy", "sell_average"];
 /// The setting holding the Places tree's folds.
 const FOLDS_SETTING: &str = "assets.places.folds";
 /// The line shown when the facts could not be read.
@@ -101,7 +103,6 @@ struct Actions {
     new_pick: Option<Pick>,
     new_rule: Option<PriceRule>,
     new_group: Option<Group>,
-    new_columns: Option<PriceColumns>,
     name_structure: Option<LocationId>,
     set_item: Option<TypeId>,
     folds: Option<Folds>,
@@ -143,7 +144,6 @@ struct ItemsKey {
     spot: Spot,
     query: String,
     group: Group,
-    columns: PriceColumns,
     sep: Separators,
 }
 
@@ -157,7 +157,6 @@ pub struct AssetsPage {
     item_search: String,
     folds: Folds,
     group: Group,
-    columns: PriceColumns,
     menus: Menus,
     dialog: Option<Dialog>,
     facts: Option<Facts>,
@@ -192,7 +191,6 @@ impl Default for AssetsPage {
             item_search: String::new(),
             folds: Folds::default(),
             group: Group::None,
-            columns: PriceColumns::default(),
             menus: Menus::default(),
             dialog: None,
             facts: None,
@@ -305,13 +303,6 @@ fn read_settings(cx: &mut Shared, page: &mut AssetsPage) {
             "Could not read the settings: {error}"
         ))),
     }
-    match cx.store.setting(COLUMNS_SETTING) {
-        Ok(Some(text)) => page.columns = PriceColumns::from_text(&text),
-        Ok(None) => {}
-        Err(error) => cx.notices.push(Notice::error(format!(
-            "Could not read the settings: {error}"
-        ))),
-    }
     match cx.store.setting(FOLDS_SETTING) {
         Ok(Some(text)) => page.folds = Folds::from_text(&text),
         Ok(None) => {}
@@ -319,6 +310,17 @@ fn read_settings(cx: &mut Shared, page: &mut AssetsPage) {
             "Could not read the settings: {error}"
         ))),
     }
+}
+
+/// Turns the older price column text into a layout that shows the price columns it names.
+fn price_layout(text: &str) -> ColumnLayout {
+    let mut layout = ColumnLayout::default();
+    for id in text.split(',') {
+        if model::PRICE_COLUMNS.iter().any(|price| price.id == id) {
+            layout.shown.insert(id.to_owned());
+        }
+    }
+    layout
 }
 
 fn read_old_filter(cx: &mut Shared) -> Result<Option<BTreeSet<u64>>, String> {
@@ -476,7 +478,6 @@ fn refresh_models(page: &mut AssetsPage, cx: &mut Shared, sep: Separators) {
         spot: page.spot.clone(),
         query: page.item_search.clone(),
         group: page.group,
-        columns: page.columns,
         sep,
     };
     let mut items_built = false;
@@ -493,7 +494,6 @@ fn refresh_models(page: &mut AssetsPage, cx: &mut Shared, sep: Separators) {
                 &page.spot,
                 &page.item_search,
                 page.group,
-                page.columns,
                 sep,
             )
         };
@@ -1202,9 +1202,15 @@ fn draw_items(
 ) {
     let search_for_body = page.item_search.clone();
     let group = page.group;
-    let columns = page.columns;
+    let in_column = matches!(
+        page.spot,
+        Spot::Place(_) | Spot::Loose(_, _) | Spot::Container(_)
+    );
+    let menu_columns: Vec<Column> = item_column_specs(in_column)
+        .into_iter()
+        .map(|(id, label, kind, _)| column(id, label, kind, 0.0))
+        .collect();
     let mut new_group = None;
-    let mut new_columns = None;
     let mut clicked_item = None;
     let items = page.items.as_ref();
     let facts = page.facts.as_ref();
@@ -1246,11 +1252,10 @@ fn draw_items(
             draw_columns_chip(
                 ui,
                 style,
-                columns,
+                &menu_columns,
                 &mut page.menus.columns_open,
                 &mut page.menus.columns_rect,
                 &mut page.menus.columns_seen,
-                &mut new_columns,
             );
         },
         |ui| {
@@ -1264,7 +1269,6 @@ fn draw_items(
                 pick,
                 spot,
                 group,
-                columns,
                 &search_for_body,
                 &mut clicked_item,
             );
@@ -1272,9 +1276,6 @@ fn draw_items(
     );
     if let Some(group) = new_group {
         actions.new_group = Some(group);
-    }
-    if let Some(columns) = new_columns {
-        actions.new_columns = Some(columns);
     }
     if let Some(type_id) = clicked_item {
         actions.set_item = Some(type_id);
@@ -1284,15 +1285,16 @@ fn draw_items(
 fn draw_columns_chip(
     ui: &mut Ui,
     style: &Style,
-    columns: PriceColumns,
+    columns: &[Column],
     open: &mut bool,
     popup_rect: &mut Option<Rect>,
     seen: &mut Option<u64>,
-    new_columns: &mut Option<PriceColumns>,
 ) {
+    let id = Id::new("Assets");
+    let layout = crate::table::column_layout(ui.ctx(), id);
     let ticked = model::PRICE_COLUMNS
         .iter()
-        .filter(|column| columns.shown(column.id))
+        .filter(|price| layout.shown.contains(price.id))
         .count();
     let value = if ticked == 0 {
         "Standard".to_owned()
@@ -1337,26 +1339,44 @@ fn draw_columns_chip(
         *popup_rect = None;
         return;
     }
-    let id = ui.make_persistent_id("assets columns popup");
+    let popup_id = ui.make_persistent_id("assets columns popup");
     let left = (anchor.rect.right() - width::POPOVER - 2.0 * space::XS).max(space::XS);
-    let shown = Area::new(id)
+    let shown = Area::new(popup_id)
         .order(Order::Foreground)
         .fixed_pos(pos2(left, anchor.rect.bottom() + space::XS))
         .show(ui.ctx(), |ui| {
             crate::kit::sheet_body(ui, style, vec2(space::XS, space::XS), |ui| {
                 ui.set_width(width::POPOVER);
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for price in model::PRICE_COLUMNS {
-                    let shown = columns.shown(price.id);
-                    if character_filter::row(ui, style, price.label, None, shown) {
-                        let mut next = columns;
-                        next.set(price.id, !shown);
-                        *new_columns = Some(next);
-                    }
-                }
+                crate::table::columns_menu(ui, style, id, columns, &PRICE_OFF);
             });
         });
     *popup_rect = Some(shown.response.rect);
+}
+
+/// The Items table columns and their widths: the base columns, and every price column.
+fn item_column_specs(in_column: bool) -> Vec<(&'static str, &'static str, ColumnKind, Width)> {
+    let mut wanted = vec![
+        ("item", "Item", ColumnKind::Text, ITEM_WIDTH),
+        ("character", "Character", ColumnKind::Text, CHARACTER_WIDTH),
+        if in_column {
+            ("in", "In", ColumnKind::Text, PLACE_WIDTH)
+        } else {
+            ("place", "Place", ColumnKind::Text, PLACE_WIDTH)
+        },
+        ("units", "Units", ColumnKind::Number, UNITS_WIDTH),
+        ("volume", "m³", ColumnKind::Number, VOLUME_WIDTH),
+        ("value", "Value", ColumnKind::Money, VALUE_WIDTH),
+    ];
+    for price in model::PRICE_COLUMNS {
+        let width = if price.id == "sell_average" {
+            AVERAGE_WIDTH
+        } else {
+            PRICE_WIDTH
+        };
+        wanted.push((price.id, price.label, ColumnKind::Money, width));
+    }
+    wanted
 }
 
 #[expect(
@@ -1373,7 +1393,6 @@ fn draw_items_body(
     pick: &Pick,
     spot: &Spot,
     group: Group,
-    columns: PriceColumns,
     search: &str,
     clicked_item: &mut Option<TypeId>,
 ) {
@@ -1401,41 +1420,34 @@ fn draw_items_body(
         spot,
         Spot::Place(_) | Spot::Loose(_, _) | Spot::Container(_)
     );
-    let mut wanted = vec![
-        ("item", "Item", ColumnKind::Text, ITEM_WIDTH),
-        ("character", "Character", ColumnKind::Text, CHARACTER_WIDTH),
-        if in_column {
-            ("in", "In", ColumnKind::Text, PLACE_WIDTH)
-        } else {
-            ("place", "Place", ColumnKind::Text, PLACE_WIDTH)
-        },
-        ("units", "Units", ColumnKind::Number, UNITS_WIDTH),
-        ("volume", "m³", ColumnKind::Number, VOLUME_WIDTH),
-        ("value", "Value", ColumnKind::Money, VALUE_WIDTH),
-    ];
-    for price in model::PRICE_COLUMNS {
-        if columns.shown(price.id) {
-            let width = if price.id == "sell_average" {
-                AVERAGE_WIDTH
-            } else {
-                PRICE_WIDTH
-            };
-            wanted.push((price.id, price.label, ColumnKind::Money, width));
+    let id = Id::new("Assets");
+    let layout = crate::table::column_layout(ui.ctx(), id);
+    let specs = item_column_specs(in_column);
+    let bare: Vec<Column> = specs
+        .iter()
+        .map(|&(id, label, kind, _)| column(id, label, kind, 0.0))
+        .collect();
+    let mut shown = vec![false; specs.len()];
+    for (index, is_shown) in layout.every(&bare, &PRICE_OFF) {
+        if let Some(slot) = shown.get_mut(index) {
+            *slot = is_shown;
         }
     }
-    let widths: Vec<Width> = wanted.iter().map(|(_, _, _, width)| *width).collect();
+    let widths: Vec<Width> = specs.iter().map(|&(_, _, _, width)| width).collect();
     // The card keeps one `space::S` free at each side of its columns.
-    let widths = fit_widths(&widths, ui.available_width() - 2.0 * space::S);
-    let columns_list: Vec<Column> = wanted
-        .into_iter()
+    let widths = fit_widths(&widths, &shown, ui.available_width() - 2.0 * space::S);
+    let columns_list: Vec<Column> = specs
+        .iter()
         .zip(widths)
-        .map(|((id, label, kind, _), width)| column(id, label, kind, width))
+        .map(|(&(id, label, kind, _), width)| column(id, label, kind, width))
         .collect();
     let mut draw = |ui: &mut Ui, key: u64, column_id: &'static str| -> bool {
         draw_items_cell(ui, style, sep, density, items, key, column_id)
     };
-    let table = Table::new(Id::new("Assets"), &columns_list)
+    let table = Table::new(id, &columns_list)
         .in_card()
+        .off(&PRICE_OFF)
+        .older_columns(COLUMNS_SETTING, price_layout)
         .start(BTreeSet::new(), Some((VALUE_COLUMN, Direction::Descending)));
     let table = if group == Group::None {
         table
@@ -1451,11 +1463,21 @@ fn draw_items_body(
     }
 }
 
-/// The column widths in `room` points: their full widths when these fit, else all narrowed by the
-/// same share of what each can give up, down to their narrowest.
-fn fit_widths(widths: &[Width], room: f32) -> Vec<f32> {
-    let full: f32 = widths.iter().map(|width| width.0).sum();
-    let narrow: f32 = widths.iter().map(|width| width.1).sum();
+/// The column widths in `room` points: the shown columns take their full widths when these fit,
+/// else they narrow together down to their narrowest; hidden columns keep their full width.
+fn fit_widths(widths: &[Width], shown: &[bool], room: f32) -> Vec<f32> {
+    let full: f32 = widths
+        .iter()
+        .zip(shown)
+        .filter(|(_, shown)| **shown)
+        .map(|(width, _)| width.0)
+        .sum();
+    let narrow: f32 = widths
+        .iter()
+        .zip(shown)
+        .filter(|(_, shown)| **shown)
+        .map(|(width, _)| width.1)
+        .sum();
     let share = if full <= room || full <= narrow {
         1.0
     } else {
@@ -1463,7 +1485,14 @@ fn fit_widths(widths: &[Width], room: f32) -> Vec<f32> {
     };
     widths
         .iter()
-        .map(|width| width.1 + (width.0 - width.1) * share)
+        .zip(shown)
+        .map(|(width, shown)| {
+            if *shown {
+                width.1 + (width.0 - width.1) * share
+            } else {
+                width.0
+            }
+        })
         .collect()
 }
 
@@ -1660,20 +1689,6 @@ fn apply_actions(ctx: &Context, cx: &mut Shared, page: &mut AssetsPage, actions:
     if let Some(group) = actions.new_group {
         page.group = group;
         save_setting(cx, GROUP_SETTING, group.setting());
-    }
-    if let Some(columns) = actions.new_columns {
-        page.columns = columns;
-        let text = columns.text();
-        let result = if text.is_empty() {
-            cx.store.clear_setting(COLUMNS_SETTING)
-        } else {
-            cx.store.set_setting(COLUMNS_SETTING, &text)
-        };
-        if let Err(error) = result {
-            cx.notices.push(Notice::error(format!(
-                "Could not save the settings: {error}"
-            )));
-        }
     }
     if let Some(structure) = actions.name_structure {
         match cx.store.structure_name(structure) {
@@ -1916,6 +1931,7 @@ mod tests {
                         return;
                     }
                     show(ui, &mut state.shared, &mut state.page);
+                    crate::table::sync_sorts(&ui.ctx().clone(), &mut state.shared);
                 },
                 Bench {
                     shared,
@@ -1985,9 +2001,9 @@ mod tests {
                 .state_mut()
                 .shared
                 .store
-                .setting(COLUMNS_SETTING)
+                .setting(&format!("table_columns.{:016x}", Id::new("Assets").value()))
                 .expect("the setting reads"),
-            Some("forge_sell".to_owned())
+            Some("shown=forge_sell".to_owned())
         );
     }
 
@@ -2211,9 +2227,17 @@ mod tests {
     #[test]
     fn columns_narrow_together_only_when_they_do_not_fit() {
         let widths = [Width(100.0, 60.0), Width(80.0, 60.0)];
-        assert_eq!(fit_widths(&widths, 200.0), vec![100.0, 80.0]);
-        assert_eq!(fit_widths(&widths, 150.0), vec![80.0, 70.0]);
-        assert_eq!(fit_widths(&widths, 90.0), vec![60.0, 60.0]);
+        let both = [true, true];
+        assert_eq!(fit_widths(&widths, &both, 200.0), vec![100.0, 80.0]);
+        assert_eq!(fit_widths(&widths, &both, 150.0), vec![80.0, 70.0]);
+        assert_eq!(fit_widths(&widths, &both, 90.0), vec![60.0, 60.0]);
+        let one = [true, false];
+        assert_eq!(
+            fit_widths(&widths, &one, 200.0),
+            vec![100.0, 80.0],
+            "a hidden column does not count against the room"
+        );
+        assert_eq!(fit_widths(&widths, &one, 150.0), vec![100.0, 80.0]);
     }
 
     #[test]
