@@ -1064,13 +1064,6 @@ fn ways(line: &Line<'_>, worked: &Worked) -> Ways {
         };
     };
     let per_unit = |total: Money| total.checked_div_qty(decision.quantity);
-    // The step's own job cost is at the decision's quantity only while that is what it builds.
-    let job_total = line
-        .step
-        .filter(|step| step.to_build == decision.quantity)
-        .and_then(|_| worked.costs.jobs.get(&line.type_id))
-        .and_then(|outcome| outcome.as_ref().ok())
-        .map(|step| step.cost.total);
     let extra = worked
         .costs
         .extra
@@ -1078,7 +1071,8 @@ fn ways(line: &Line<'_>, worked: &Worked) -> Ways {
         .copied()
         .unwrap_or(Money::ZERO);
     let spare_value = decision.spare_value.unwrap_or(Money::ZERO);
-    let materials_total = job_total
+    let materials_total = decision
+        .job_total
         .zip(decision.build_total)
         .and_then(|(job, build)| {
             build
@@ -1088,7 +1082,7 @@ fn ways(line: &Line<'_>, worked: &Worked) -> Ways {
         });
     Ways {
         materials: materials_total.and_then(per_unit),
-        job: job_total.and_then(per_unit),
+        job: decision.job_total.and_then(per_unit),
         build: decision.build_total.and_then(per_unit),
         buy: decision.buy_total.and_then(per_unit),
         build_total: decision.build_total,

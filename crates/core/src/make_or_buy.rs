@@ -78,6 +78,8 @@ pub struct Decision {
     /// Materials, job cost and any further cost, less the value of the spare units. It can be
     /// below zero.
     pub build_total: Option<Money>,
+    /// The job cost inside `build_total`; `None` when there is no build total.
+    pub job_total: Option<Money>,
     /// The units that building makes over `quantity`, because jobs take whole runs.
     pub spare: u64,
     /// What the spare units are worth on the market; `None` without spare units or a price.
@@ -238,6 +240,7 @@ impl Side {
 /// The build side of one part: its total, or why it cannot be built, and its jobs' missing prices.
 struct Build {
     total: Result<Money, Reason>,
+    job: Option<Money>,
     incomplete: Vec<TypeId>,
 }
 
@@ -314,6 +317,7 @@ impl Solver<'_, '_> {
                 quantity,
                 buy_total,
                 build_total: build.total.as_ref().ok().copied(),
+                job_total: build.total.as_ref().ok().and(build.job),
                 spare,
                 spare_value,
                 reason,
@@ -334,6 +338,7 @@ impl Solver<'_, '_> {
         let Some(&modifier) = input.modifiers.get(&type_id) else {
             return Ok(Build {
                 total: Err(Reason::NoFacility(recipe.activity)),
+                job: None,
                 incomplete: Vec::new(),
             });
         };
@@ -363,6 +368,7 @@ impl Solver<'_, '_> {
         let Some(setup) = setup else {
             return Ok(Build {
                 total: Err(Reason::NoFacility(recipe.activity)),
+                job: None,
                 incomplete: Vec::new(),
             });
         };
@@ -379,6 +385,7 @@ impl Solver<'_, '_> {
         };
         Ok(Build {
             total,
+            job: Some(step.cost.total),
             incomplete: step.missing_prices,
         })
     }
@@ -664,6 +671,7 @@ mod tests {
         assert_eq!(result[&A].quantity, 20);
         assert_eq!(result[&A].buy_total, Some(isk("22200")));
         assert_eq!(result[&A].build_total, Some(isk("2166")));
+        assert_eq!(result[&A].job_total, Some(isk("148")));
         assert_eq!(result[&A].reason, Reason::Cheaper);
         assert!(result[&A].job_cost_incomplete.is_empty());
         assert_eq!(result[&A].reason_text(), "build: 2,166.00 vs buy 22,200.00");
