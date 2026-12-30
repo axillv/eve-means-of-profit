@@ -1113,7 +1113,7 @@ fn a_zoomed_screen_keeps_every_control_on_the_page() {
     // The table's faded edges blend a little differently on each system. A changed digit still
     // differs by far more.
     crate::ui::hide_database_size(&harness);
-    harness.run_steps(1);
+    crate::ui::settle_images(&mut harness);
     harness.snapshot_options(
         "markets-zoomed",
         &egui_kittest::SnapshotOptions::default().threshold(3.0),

@@ -2008,6 +2008,7 @@ mod tests {
             density: Density::Normal,
             rail_icons_only: false,
             refresh_while_open: false,
+            config_dir: data_dir.clone(),
             data_dir,
             notices: Vec::new(),
             clock: Box::new(|| NOW),

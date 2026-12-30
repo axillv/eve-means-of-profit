@@ -1128,6 +1128,7 @@ fn contracts_fit_a_zoomed_screen() {
 fn zoomed_picture(harness: &mut Harness<'static, App>, name: &str) {
     harness.remove_cursor();
     harness.run();
+    crate::ui::settle_images(&mut harness);
     harness.snapshot_options(
         name,
         &egui_kittest::SnapshotOptions::default().threshold(3.0),
