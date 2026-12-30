@@ -4,7 +4,7 @@
 //! generic over the harness state, so the helpers' own tests can use a small test UI.
 use std::sync::{Arc, LazyLock, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, Node};
@@ -332,8 +332,25 @@ pub(crate) fn set_shown_path<S>(harness: &Harness<'_, S>, text: &str) {
 /// picture. Every picture goes through here.
 pub(crate) fn picture<S>(harness: &mut Harness<'_, S>, name: &str) {
     hide_database_size(harness);
-    harness.run_steps(1);
+    settle_images(harness);
     harness.snapshot(name);
+}
+
+/// Runs frames until no picture fetch is running for two frames in a row, so a failed picture
+/// shows its placeholder, a loaded one its texture, and a fallback fetch started by a failure is
+/// awaited too.
+pub(crate) fn settle_images<S>(harness: &mut Harness<'_, S>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut clean_frames = 0;
+    while clean_frames < 2 && Instant::now() < deadline {
+        harness.run_steps(1);
+        if images::is_fetching(&harness.ctx) {
+            clean_frames = 0;
+            thread::sleep(Duration::from_millis(1));
+        } else {
+            clean_frames += 1;
+        }
+    }
 }
 
 /// Takes a snapshot named `name`, with no hover highlight: the pointer is removed and frames run.

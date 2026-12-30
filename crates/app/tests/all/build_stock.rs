@@ -13,7 +13,7 @@ mod tests {
 
     use crate::build_ui::{self, Card};
     use egui::accesskit::{Role, Toggled};
-    use egui::{PointerButton, vec2};
+    use egui::{PointerButton, Rect, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable, by};
     use eve_means_of_profit::build::prices::Prices;
@@ -348,6 +348,27 @@ mod tests {
         harness.run_steps(4);
     }
 
+    /// Clicks the `All` or `Clear` link on the popover heading `heading`.
+    fn click_heading_link(harness: &mut Harness<'_, App>, heading: &str, link: &str) {
+        let mut rects: Vec<Rect> = harness
+            .query_all_by_label(link)
+            .map(|node| node.rect())
+            .collect();
+        rects.sort_by(|a, b| {
+            a.center()
+                .y
+                .total_cmp(&b.center().y)
+                .then_with(|| a.center().x.total_cmp(&b.center().x))
+        });
+        rects.dedup_by(|a, b| a.center().distance(b.center()) < 1.0);
+        let index = if heading == "Characters" { 0 } else { 1 };
+        let rect = rects
+            .get(index)
+            .unwrap_or_else(|| panic!("no {link:?} link on {heading:?} in {rects:?}"));
+        build_ui::press(harness, rect.center(), PointerButton::Primary);
+        harness.run_steps(4);
+    }
+
     /// Whether the Stock popover is open.
     fn stock_open(harness: &Harness<'_, App>) -> bool {
         harness
@@ -540,7 +561,16 @@ mod tests {
             Places::Only(BTreeSet::from([JITA_4_4]))
         );
 
-        assert!(disabled(&harness, JITA_LABEL));
+        assert!(!disabled(&harness, JITA_LABEL));
+        click_box(&mut harness, Role::CheckBox, JITA_LABEL);
+        assert!(!ticked(&harness, JITA_LABEL));
+        assert!(!ticked(&harness, "All places"));
+        assert_own_buy(&harness, "–", "300");
+        assert_eq!(build_ui::chip_value(&harness, "Stock"), "None");
+        assert_eq!(
+            scope_of(&stored_stock(&env)).places,
+            Places::Only(BTreeSet::new())
+        );
         click_box(&mut harness, Role::CheckBox, JITA_LABEL);
         assert!(ticked(&harness, JITA_LABEL));
         assert_own_buy(&harness, "100", "200");
@@ -555,13 +585,171 @@ mod tests {
             scope_of(&stored_stock(&env)).characters,
             BTreeSet::from([ALT])
         );
-        assert!(disabled(&harness, "Alt (jEve)"));
+        assert_own_buy(&harness, "60", "240");
+        assert!(!disabled(&harness, "Alt (jEve)"));
+        click_box(&mut harness, Role::CheckBox, "Alt (jEve)");
+        assert!(!ticked(&harness, "Alt (jEve)"));
+        assert_own_buy(&harness, "–", "300");
+        assert_eq!(build_ui::chip_value(&harness, "Stock"), "None");
+        assert_eq!(scope_of(&stored_stock(&env)).characters, BTreeSet::new());
         click_box(&mut harness, Role::CheckBox, "Alt (jEve)");
         assert!(ticked(&harness, "Alt (jEve)"));
+        assert_own_buy(&harness, "60", "240");
         assert_eq!(
             scope_of(&stored_stock(&env)).characters,
             BTreeSet::from([ALT])
         );
+    }
+
+    fn three_characters_env() -> (Env, TempDir, FakeEve) {
+        let env = make_env();
+        save_main(&env);
+        let jeve = jeve_profile();
+        let eve = FakeEve {
+            characters: vec![character(MAIN, "Main"), character(ALT, "Alt")],
+            jeve: Some(jeve.path().to_path_buf()),
+        };
+        (env, jeve, eve)
+    }
+
+    #[test]
+    fn all_and_clear_links_set_every_entry_or_none() {
+        let (env, _jeve, eve) = three_characters_env();
+        let mut harness = start_sized(&env, eve, 1100.0);
+        make_plan(&mut harness);
+        pick_stock(&mut harness, "Characters");
+        assert_own_buy(&harness, "225", "75");
+
+        click_heading_link(&mut harness, "Characters", "Clear");
+        for name in ["Main", "Alt (jEve)", "Hauler (jEve)"] {
+            assert!(!ticked(&harness, name), "{name} is unticked");
+        }
+        assert!(ticked(&harness, "All places"));
+        assert_own_buy(&harness, "–", "300");
+        assert_eq!(build_ui::chip_value(&harness, "Stock"), "None");
+        assert_eq!(
+            scope_of(&stored_stock(&env)),
+            &StockScope {
+                characters: BTreeSet::new(),
+                places: Places::All,
+            }
+        );
+
+        // Ticking one character after Clear counts only that one.
+        click_box(&mut harness, Role::CheckBox, "Main");
+        assert!(ticked(&harness, "Main"));
+        assert!(!ticked(&harness, "Alt (jEve)"));
+        assert_own_buy(&harness, "160", "140");
+        assert_eq!(
+            scope_of(&stored_stock(&env)).characters,
+            BTreeSet::from([MAIN])
+        );
+
+        click_heading_link(&mut harness, "Characters", "All");
+        for name in ["Main", "Alt (jEve)", "Hauler (jEve)"] {
+            assert!(ticked(&harness, name), "{name} is ticked");
+        }
+        assert_eq!(
+            scope_of(&stored_stock(&env)).characters,
+            BTreeSet::from([MAIN, ALT, HAULER])
+        );
+        assert_own_buy(&harness, "225", "75");
+
+        click_heading_link(&mut harness, "Places", "Clear");
+        assert!(!ticked(&harness, "All places"));
+        assert!(!ticked(&harness, JITA_LABEL));
+        assert!(!ticked(&harness, "Home Fort"));
+        assert_own_buy(&harness, "–", "300");
+        assert_eq!(build_ui::chip_value(&harness, "Stock"), "None");
+        assert_eq!(
+            scope_of(&stored_stock(&env)).places,
+            Places::Only(BTreeSet::new())
+        );
+
+        // Ticking one place after Clear counts only that place.
+        click_box(&mut harness, Role::CheckBox, "Home Fort");
+        assert!(ticked(&harness, "Home Fort"));
+        assert!(!ticked(&harness, JITA_LABEL));
+        assert_eq!(
+            scope_of(&stored_stock(&env)).places,
+            Places::Only(BTreeSet::from([HOME_FORT]))
+        );
+        assert_own_buy(&harness, "120", "180");
+
+        click_heading_link(&mut harness, "Places", "All");
+        assert!(ticked(&harness, "All places"));
+        assert!(!ticked(&harness, "Home Fort"));
+        assert_eq!(scope_of(&stored_stock(&env)).places, Places::All);
+        assert_own_buy(&harness, "225", "75");
+    }
+
+    #[test]
+    fn the_stock_popover_picture_is_taken_for_the_owner() {
+        let (env, _jeve, eve) = three_characters_env();
+        let mut harness = start_sized(&env, eve, 1100.0);
+        make_plan(&mut harness);
+        pick_stock(&mut harness, "Characters");
+        harness.set_size(vec2(1280.0, 720.0));
+        harness.run_steps(4);
+        crate::ui::snapshot(&mut harness, "build-stock");
+    }
+
+    #[test]
+    fn a_plan_with_no_character_loads_back_unchanged() {
+        let (env, _jeve, eve) = three_characters_env();
+        let mut harness = start_sized(&env, eve.clone(), 1100.0);
+        make_plan(&mut harness);
+        pick_stock(&mut harness, "Characters");
+        click_heading_link(&mut harness, "Characters", "Clear");
+        build_ui::close(&mut harness);
+        drop(harness);
+        assert_eq!(
+            scope_of(&stored_stock(&env)),
+            &StockScope {
+                characters: BTreeSet::new(),
+                places: Places::All,
+            }
+        );
+
+        let mut harness = start_sized(&env, eve, 1100.0);
+        build_ui::open_plan(&mut harness, PLAN_NAME);
+        build_ui::open_chip(&mut harness, "Stock");
+        for name in ["Main", "Alt (jEve)", "Hauler (jEve)"] {
+            assert!(!ticked(&harness, name), "{name} stays unticked");
+        }
+        assert!(ticked(&harness, "All places"));
+        assert_own_buy(&harness, "–", "300");
+        assert_eq!(build_ui::chip_value(&harness, "Stock"), "None");
+    }
+
+    #[test]
+    fn a_plan_with_no_place_loads_back_unchanged() {
+        let (env, _jeve, eve) = three_characters_env();
+        let mut harness = start_sized(&env, eve.clone(), 1100.0);
+        make_plan(&mut harness);
+        pick_stock(&mut harness, "Characters");
+        click_heading_link(&mut harness, "Places", "Clear");
+        build_ui::close(&mut harness);
+        drop(harness);
+        assert_eq!(
+            scope_of(&stored_stock(&env)),
+            &StockScope {
+                characters: BTreeSet::from([MAIN, ALT, HAULER]),
+                places: Places::Only(BTreeSet::new()),
+            }
+        );
+
+        let mut harness = start_sized(&env, eve, 1100.0);
+        build_ui::open_plan(&mut harness, PLAN_NAME);
+        build_ui::open_chip(&mut harness, "Stock");
+        for name in ["Main", "Alt (jEve)", "Hauler (jEve)"] {
+            assert!(ticked(&harness, name), "{name} stays ticked");
+        }
+        assert!(!ticked(&harness, "All places"));
+        assert!(!ticked(&harness, "Home Fort"));
+        assert!(!ticked(&harness, JITA_LABEL));
+        assert_own_buy(&harness, "–", "300");
+        assert_eq!(build_ui::chip_value(&harness, "Stock"), "None");
     }
 
     #[test]

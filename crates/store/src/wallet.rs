@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use mop_core::industry::TypeId;
 use mop_core::money::Money;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::error::{Result, StoreError};
 use crate::migrate::Store;
@@ -206,7 +206,7 @@ impl Store {
     /// are readable even when `journal` returns `None`. Empty when there are none.
     pub fn kept_journal(&mut self, character_id: u64) -> Result<Vec<JournalRow>> {
         let character = to_stored_u64(character_id)?;
-        let tx = self.read_tx()?;
+        let tx = self.conn.savepoint()?;
         let rows = journal_rows(&tx, character)?;
         tx.commit()?;
         Ok(rows)
@@ -217,7 +217,7 @@ impl Store {
     /// none.
     pub fn kept_transactions(&mut self, character_id: u64) -> Result<Vec<TransactionRow>> {
         let character = to_stored_u64(character_id)?;
-        let tx = self.read_tx()?;
+        let tx = self.conn.savepoint()?;
         let rows = transaction_rows(&tx, character)?;
         tx.commit()?;
         Ok(rows)
@@ -370,7 +370,7 @@ fn flag_value(flag: bool) -> i64 {
 }
 
 /// The character's stored journal rows, by id.
-fn journal_rows(tx: &Transaction<'_>, character: i64) -> Result<Vec<JournalRow>> {
+fn journal_rows(tx: &Connection, character: i64) -> Result<Vec<JournalRow>> {
     let mut stmt = tx.prepare(
         "SELECT id, at, ref_type, ref_id, first_party_id, second_party_id, amount, balance, \
          reason, tax, tax_receiver_id, context_id, context_id_type, description \
@@ -398,7 +398,7 @@ fn journal_rows(tx: &Transaction<'_>, character: i64) -> Result<Vec<JournalRow>>
 }
 
 /// The character's stored transactions, by transaction id.
-fn transaction_rows(tx: &Transaction<'_>, character: i64) -> Result<Vec<TransactionRow>> {
+fn transaction_rows(tx: &Connection, character: i64) -> Result<Vec<TransactionRow>> {
     let mut stmt = tx.prepare(
         "SELECT transaction_id, at, client_id, is_buy, is_personal, journal_ref_id, location_id, \
          quantity, type_id, unit_price FROM wallet_transactions WHERE character_id = ?1 \

@@ -653,6 +653,24 @@ pub fn dialog(
     dialog_of(ctx, style, id, title, DIALOG_WIDTH, body, left, right)
 }
 
+/// Draws the modal [`dialog`] `width` points wide, for windows narrower than Hub settings.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "same arguments as dialog, plus the width it differs in"
+)]
+pub fn dialog_width(
+    ctx: &Context,
+    style: &Style,
+    id: Id,
+    title: &str,
+    width: f32,
+    body: impl FnOnce(&mut Ui),
+    left: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui),
+) -> bool {
+    dialog_of(ctx, style, id, title, width, body, left, right)
+}
+
 /// Draws the small [`dialog`] that asks before something is done, with only `right` in its footer.
 pub fn question(
     ctx: &Context,

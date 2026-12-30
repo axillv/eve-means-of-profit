@@ -429,9 +429,10 @@ pub fn show(cx: &mut Shared, ctx: &Context, data: &mut PageData) {
     }
 }
 
-/// Saves the answer's books, histories, hub reads and route setting. The first store error stops
-/// it, so the rows already written stay and the caller shows one notice. Items that failed this
-/// run keep their earlier saved entry, and their books are never written over.
+/// Saves the answer's books, histories and hub reads in one commit, then its route setting. A
+/// failing row write leaves none of this update's rows; a failing setting write keeps them. Either
+/// way the caller shows one notice. Items that failed this run keep their earlier saved entry, and
+/// their books are never written over.
 fn save(
     cx: &mut Shared,
     done: &Done,
@@ -457,19 +458,18 @@ fn save(
     }
     let from_region = done.from.region;
     let to_region = done.to.region;
-    for item in &done.items {
-        cx.store
-            .save_order_book(from_region, item.type_id, item.fetched_at, &item.source)?;
-        cx.store
-            .save_order_book(to_region, item.type_id, item.fetched_at, &item.destination)?;
-        cx.store
-            .save_day_history(item.type_id, to_region, &item.days)?;
-        cx.store
-            .save_day_history(item.type_id, from_region, &item.source_days)?;
-    }
-    if let Target::Hub(hub_id, _, _) = target {
-        save_reads(cx, done, hub_id, from_id, to_id, characters, now)?;
-    }
+    cx.store.in_one_save(|store| -> Result<(), StoreError> {
+        for item in &done.items {
+            store.save_order_book(from_region, item.type_id, item.fetched_at, &item.source)?;
+            store.save_order_book(to_region, item.type_id, item.fetched_at, &item.destination)?;
+            store.save_day_history(item.type_id, to_region, &item.days)?;
+            store.save_day_history(item.type_id, from_region, &item.source_days)?;
+        }
+        if let Target::Hub(hub_id, _, _) = target {
+            save_reads(store, done, hub_id, from_id, to_id, characters, now)?;
+        }
+        Ok(())
+    })??;
     let mut items: Vec<TypeId> = done.items.iter().map(|item| item.type_id).collect();
     for (index, &type_id) in prior_items.iter().enumerate() {
         if kept.contains(&type_id) {
@@ -501,7 +501,7 @@ fn save(
 
 /// Writes one hub read per item, skipping the reads when the hub was deleted while the job ran.
 fn save_reads(
-    cx: &mut Shared,
+    store: &mut mop_store::Store,
     done: &Done,
     hub_id: i64,
     from_id: i64,
@@ -509,7 +509,7 @@ fn save_reads(
     characters: &[u64],
     now: i64,
 ) -> Result<(), StoreError> {
-    let exists = match cx.store.hub(hub_id) {
+    let exists = match store.hub(hub_id) {
         Ok(_) => true,
         Err(StoreError::NotFound) => false,
         Err(error) => return Err(error),
@@ -518,9 +518,7 @@ fn save_reads(
         return Ok(());
     }
     let hub = u64::try_from(hub_id).map_err(|_error| StoreError::TooLarge)?;
-    let sales = cx
-        .store
-        .hub_sales(to_id, from_id, characters, done.to.region, now)?;
+    let sales = store.hub_sales(to_id, from_id, characters, done.to.region, now)?;
     for item in &done.items {
         let detail = done.details.get(&item.type_id);
         let listed_units = match detail {
@@ -537,7 +535,7 @@ fn save_reads(
         };
         let your_7d_units = sales.items.get(&item.type_id).map_or(0, |item| item.units);
         let region_7d_units = detail.and_then(|detail| detail.sold_a_week).unwrap_or(0);
-        cx.store.save_hub_read(&HubRead {
+        store.save_hub_read(&HubRead {
             hub,
             type_id: item.type_id,
             at: item.fetched_at,
@@ -1056,6 +1054,7 @@ mod tests {
             rail_icons_only: false,
             refresh_while_open: false,
             data_dir: dir.path().join("data"),
+            config_dir: dir.path().join("data"),
             notices: Vec::new(),
             clock: Box::new(|| NOW),
             session: Session::new(Box::new(NoEve)),
@@ -2550,6 +2549,123 @@ mod tests {
         load_saved(&mut env.cx, &mut fresh);
         assert_eq!(fresh.books, data.books);
         assert_eq!(fresh.details, data.details);
+    }
+
+    /// SQLite's file change counter, the four bytes at offset 24 of the database file: up by one
+    /// for each commit that changed the file.
+    fn commit_count(cx: &Shared) -> u32 {
+        let bytes = std::fs::read(cx.data_dir.with_file_name("user.sqlite"))
+            .expect("the database file reads");
+        u32::from_be_bytes(bytes[24..28].try_into().expect("four bytes"))
+    }
+
+    fn three_item_done(env: &Env) -> Done {
+        let from = station(JITA, JITA_SYSTEM, FORGE);
+        let to = station(AMARR, AMARR_SYSTEM, DOMAIN);
+        let plans = [TRITANIUM, MEXALLON, ISOGEN]
+            .map(|type_id| route_plan(&env.cx, type_id, "4.00", "5.00"));
+        done(from, to, NOW, Some(NOW - 10), None, plans.into(), &env.star)
+    }
+
+    #[test]
+    fn an_answer_with_several_items_takes_one_commit_for_its_rows_and_one_for_its_list() {
+        let mut env = env();
+        let hub_id = stored_hub(&mut env.cx, JITA, AMARR);
+        let hub = u64::try_from(hub_id).expect("a positive id");
+        let ctx = Context::default();
+        send_answer(
+            &ctx,
+            Answer {
+                result: Ok(three_item_done(&env)),
+                target: Target::Hub(hub_id, JITA, AMARR),
+                from_id: JITA,
+                to_id: AMARR,
+                characters: vec![9001],
+                now: NOW,
+            },
+        );
+
+        let before = commit_count(&env.cx);
+        tick(&mut env.cx, &ctx);
+
+        assert_eq!(commit_count(&env.cx) - before, 2);
+        assert!(env.cx.notices.is_empty());
+        assert_eq!(env.cx.store.order_books(FORGE).expect("books").len(), 3);
+        assert_eq!(env.cx.store.order_books(DOMAIN).expect("books").len(), 3);
+        for type_id in [TRITANIUM, MEXALLON, ISOGEN] {
+            for region in [FORGE, DOMAIN] {
+                assert_eq!(
+                    env.cx.store.day_history(type_id, region).expect("days"),
+                    vec![history_day(TODAY - 1, 1_000)]
+                );
+            }
+            assert_eq!(
+                env.cx
+                    .store
+                    .hub_reads(hub, type_id, 10)
+                    .expect("reads")
+                    .len(),
+                1
+            );
+        }
+        assert!(
+            env.cx
+                .store
+                .setting(&saved_key(Target::Hub(hub_id, JITA, AMARR)))
+                .expect("setting read")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_refused_row_in_the_second_item_leaves_none_of_the_updates_rows() {
+        let mut env = env();
+        let hub_id = stored_hub(&mut env.cx, JITA, AMARR);
+        let hub = u64::try_from(hub_id).expect("a positive id");
+        let ctx = Context::default();
+        let mut done = three_item_done(&env);
+        done.items[1].days[0].volume = u64::MAX;
+        send_answer(
+            &ctx,
+            Answer {
+                result: Ok(done),
+                target: Target::Hub(hub_id, JITA, AMARR),
+                from_id: JITA,
+                to_id: AMARR,
+                characters: vec![9001],
+                now: NOW,
+            },
+        );
+
+        tick(&mut env.cx, &ctx);
+
+        assert_eq!(env.cx.notices.len(), 1);
+        assert_eq!(env.cx.notices[0].level, Level::Error);
+        assert_eq!(
+            env.cx.notices[0].text,
+            "Could not save the market data: the number is too large to store"
+        );
+        assert_eq!(env.cx.store.order_books(FORGE).expect("books"), Vec::new());
+        assert_eq!(env.cx.store.order_books(DOMAIN).expect("books"), Vec::new());
+        for type_id in [TRITANIUM, MEXALLON, ISOGEN] {
+            for region in [FORGE, DOMAIN] {
+                assert_eq!(
+                    env.cx.store.day_history(type_id, region).expect("days"),
+                    Vec::new()
+                );
+            }
+            assert_eq!(
+                env.cx.store.hub_reads(hub, type_id, 10).expect("reads"),
+                Vec::new()
+            );
+        }
+        assert_eq!(
+            env.cx
+                .store
+                .setting(&saved_key(Target::Hub(hub_id, JITA, AMARR)))
+                .expect("setting read"),
+            None
+        );
     }
 
     #[test]
