@@ -1,4 +1,5 @@
-//! The Contracts page: the setup card, and one table of contracts whose items open under them.
+//! The Contracts page: the setup card, and the Items and Couriers views of the contracts, each
+//! with its own table. An item contract's items open under it.
 // Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
 #![cfg_attr(
     not(test),
@@ -9,7 +10,7 @@
     )
 )]
 
-use std::cell::Cell as Flag;
+use std::cell::{Cell as Flag, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -19,9 +20,13 @@ use egui::{
 };
 use mop_core::industry::TypeId;
 use mop_core::money::Money;
+use mop_sde::{Sde, StarMap};
 
 use super::data::{self, CharacterContracts, Listed};
-use super::model::{self, Input, Item, Line, Model, Segment, Side, State, left_text};
+use super::model::{
+    self, Courier, Input, Item, Line, Model, Place, Segment, Side, State, View, left_text,
+};
+use super::routes::{self, Routes};
 use crate::Shared;
 use crate::assets::worth::Worth;
 use crate::build::inputs::rule_name;
@@ -34,7 +39,9 @@ use crate::kit::controls;
 use crate::kit::fmt::{self, Separators};
 use crate::kit::frame::{self, Header, Pair, ValueTone};
 use crate::kit::one_of::one_of;
+use crate::kit::tabs::view_tabs;
 use crate::kit::{notes, numbers};
+use crate::markets::freight::place_system;
 use crate::net_worth::record;
 use crate::orders::rows::utc_text;
 use crate::rail::Page;
@@ -51,7 +58,7 @@ const CHARACTERS_SETTING: &str = "contracts.characters";
 const PERIOD_SETTING: &str = "contracts.period";
 /// The line shown when the kept contracts could not be read.
 const LOAD_ERROR: &str = "Contracts failed to load.";
-/// The narrowest You give column.
+/// The You give column, which also takes the width the other columns leave.
 const GIVE_MIN: f32 = 190.0;
 const GET_WIDTH: f32 = 170.0;
 const TYPE_WIDTH: f32 = 80.0;
@@ -60,6 +67,15 @@ const WITH_WIDTH: f32 = 104.0;
 const STATION_WIDTH: f32 = 140.0;
 const LEFT_WIDTH: f32 = 86.0;
 const CHARACTER_WIDTH: f32 = 104.0;
+/// The From column, which also takes the width the other courier columns leave.
+const FROM_WIDTH: f32 = 110.0;
+const TO_WIDTH: f32 = 100.0;
+const JUMPS_WIDTH: f32 = 62.0;
+const VOLUME_WIDTH: f32 = 72.0;
+const COLLATERAL_WIDTH: f32 = 86.0;
+const REWARD_WIDTH: f32 = 72.0;
+const PER_JUMP_WIDTH: f32 = 80.0;
+const COURIER_TYPE_WIDTH: f32 = 72.0;
 /// The room of a fold arrow, and how far a contract's items sit in from it.
 const ARROW: f32 = 14.0;
 
@@ -79,6 +95,8 @@ struct ModelKey {
     sep: Separators,
     structures: u64,
     minute: i64,
+    /// Whether the star map had loaded, so jumps could be counted.
+    map: bool,
 }
 
 /// The names the contracts need, looked up once per read.
@@ -101,6 +119,26 @@ struct TableRows {
     shown: BTreeMap<u64, (usize, Option<usize>)>,
 }
 
+/// The star map, loaded once on the worker when the page is first shown.
+#[derive(Default)]
+enum Stars {
+    #[default]
+    NotAsked,
+    Loading(Receiver<Result<StarMap, String>>),
+    Loaded(StarMap),
+    /// The notice has said why; jumps stay dashes until the app is started again.
+    Failed,
+}
+
+impl Stars {
+    fn map(&self) -> Option<&StarMap> {
+        match self {
+            Self::Loaded(map) => Some(map),
+            Self::NotAsked | Self::Loading(_) | Self::Failed => None,
+        }
+    }
+}
+
 /// Everything the Contracts page holds between frames.
 #[derive(Default)]
 pub struct ContractsPage {
@@ -108,6 +146,8 @@ pub struct ContractsPage {
     pick: Pick,
     period: Period,
     segment: Segment,
+    /// The view shown; Items on every visit of a new run.
+    view: View,
     period_open: bool,
     period_rect: Option<Rect>,
     /// The frame the page was last drawn, so an open list closes when the page was left.
@@ -123,6 +163,8 @@ pub struct ContractsPage {
     names_seq: u64,
     parties_rx: Option<Receiver<Result<PartyNames, String>>>,
     parties_asked: Option<u64>,
+    star: Stars,
+    routes: Routes,
     model_key: Option<ModelKey>,
     model: Option<Model>,
     /// The rows of the model and the open contracts, built with them and not while drawing.
@@ -144,6 +186,8 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut ContractsPage) {
     take_parties(page);
     start_read(cx, page, &ctx, now);
     start_parties(cx, page, &ctx, now);
+    take_star(cx, page);
+    start_star(cx, page, &ctx);
     refresh_model(cx, page, &ctx, now);
     draw(ui, cx, page, now);
 }
@@ -344,6 +388,47 @@ fn take_parties(page: &mut ContractsPage) {
     page.parties_rx = None;
 }
 
+fn start_star(cx: &mut Shared, page: &mut ContractsPage, ctx: &Context) {
+    if !matches!(page.star, Stars::NotAsked) || cx.sde.is_none() {
+        return;
+    }
+    let game_data = cx.data_dir.join(crate::SDE_DB);
+    let (tx, rx) = mpsc::channel();
+    let repaint = ctx.clone();
+    if cx.worker.run(Box::new(move || {
+        let result = Sde::open(&game_data)
+            .and_then(|sde| sde.star_map())
+            .map_err(|error| format!("Could not load the star map: {error}"));
+        drop(tx.send(result));
+        repaint.request_repaint();
+    })) {
+        page.star = Stars::Loading(rx);
+    } else {
+        page.star = Stars::Failed;
+        cx.notices.push(Notice::error(
+            "The background worker has stopped. Restart the app.",
+        ));
+    }
+}
+
+fn take_star(cx: &mut Shared, page: &mut ContractsPage) {
+    let Stars::Loading(rx) = &page.star else {
+        return;
+    };
+    let result = match rx.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => Err("The star map load stopped.".to_owned()),
+    };
+    page.star = match result {
+        Ok(map) => Stars::Loaded(map),
+        Err(error) => {
+            cx.notices.push(Notice::error(error));
+            Stars::Failed
+        }
+    };
+}
+
 fn refresh_model(cx: &mut Shared, page: &mut ContractsPage, ctx: &Context, now: i64) {
     let Some(held) = page.held.as_deref() else {
         return;
@@ -361,6 +446,7 @@ fn refresh_model(cx: &mut Shared, page: &mut ContractsPage, ctx: &Context, now: 
         sep,
         structures: structures_key(cx.session.structures()),
         minute: now.div_euclid(60),
+        map: page.star.map().is_some(),
     };
     if page.model_key.as_ref() == Some(&key) {
         return;
@@ -379,6 +465,8 @@ fn refresh_model(cx: &mut Shared, page: &mut ContractsPage, ctx: &Context, now: 
     };
     page.price_label = worth.as_ref().map_or("", |worth| rule_name(worth.rule()));
     page.published_at = worth.as_ref().and_then(Worth::published_at);
+    let star = page.star.map();
+    let routes = RefCell::new(&mut page.routes);
     let built = model::build(&Input {
         characters: held,
         pick: &page.pick,
@@ -392,6 +480,12 @@ fn refresh_model(cx: &mut Shared, page: &mut ContractsPage, ctx: &Context, now: 
         price: &|type_id| worth.as_ref()?.price(type_id),
         structures: cx.session.structures(),
         valued: &|type_id| !page.names.blueprints.contains(&type_id),
+        system: &|id| place_system(id, cx.sde.as_ref(), &cx.session),
+        route: &|from, to| {
+            let map = star?;
+            let count = || routes::between(map, from, to);
+            Some(routes.borrow_mut().get(from, to, count))
+        },
     });
     page.model = match built {
         Ok(model) => Some(model),
@@ -409,7 +503,10 @@ fn rebuild_rows(page: &mut ContractsPage, sep: Separators) {
     page.table = page
         .model
         .as_ref()
-        .map(|model| table_rows(model, &page.open, sep))
+        .map(|model| match page.view {
+            View::Items => table_rows(model, &page.open, sep),
+            View::Couriers => courier_rows(model, sep),
+        })
         .unwrap_or_default();
 }
 
@@ -420,6 +517,7 @@ fn structures_key(structures: &mop_esi::places::StructureNames) -> u64 {
         id.hash(&mut hasher);
         entry.name.hash(&mut hasher);
         entry.refused.hash(&mut hasher);
+        entry.system_id.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -589,6 +687,7 @@ fn draw_table_card(ui: &mut Ui, cx: &Shared, page: &mut ContractsPage) -> bool {
     let style = cx.style;
     let sep = numbers::style(ui.ctx()).separators;
     let mut update = false;
+    let mut picked_view = None;
     let mut picked = None;
     let mut toggled = None;
     {
@@ -597,11 +696,24 @@ fn draw_table_card(ui: &mut Ui, cx: &Shared, page: &mut ContractsPage) -> bool {
             ui,
             &style,
             |ui| {
-                ui.label(
-                    egui::RichText::new("Contracts")
-                        .font(text::TITLE.font())
-                        .color(style.text),
-                );
+                let labels: Vec<String> = View::ALL
+                    .into_iter()
+                    .map(|view| match &page.model {
+                        Some(model) => {
+                            // The first count is every segment's.
+                            let [every, ..] = model.listing(view).counts;
+                            format!("{} {every}", view.label())
+                        }
+                        None => view.label().to_owned(),
+                    })
+                    .collect();
+                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+                let selected = View::ALL
+                    .iter()
+                    .position(|view| *view == page.view)
+                    .unwrap_or(0);
+                picked_view = view_tabs(ui, &style, &labels, selected)
+                    .and_then(|index| View::ALL.get(index).copied());
             },
             |ui| {
                 let Some(model) = &page.model else {
@@ -609,27 +721,42 @@ fn draw_table_card(ui: &mut Ui, cx: &Shared, page: &mut ContractsPage) -> bool {
                 };
                 let items: Vec<(&str, usize)> = Segment::ALL
                     .into_iter()
-                    .zip(model.counts)
+                    .zip(model.listing(page.view).counts)
                     .map(|(segment, count)| (segment.label(), count))
                     .collect();
                 let selected = Segment::ALL
                     .iter()
                     .position(|segment| *segment == page.segment)
                     .unwrap_or(0);
+                // Columns stands at the right end, whichever way the row is filled.
+                let from_the_right = ui.layout().main_dir() == egui::Direction::RightToLeft;
+                if from_the_right {
+                    columns_button(ui, &style, page.view);
+                }
                 picked = controls::segments(ui, &style, &items, selected)
                     .and_then(|index| Segment::ALL.get(index).copied());
+                if !from_the_right {
+                    columns_button(ui, &style, page.view);
+                }
             },
             |ui| {
                 let Some(model) = &page.model else {
                     return;
                 };
+                let listing = model.listing(page.view);
                 let none_kept = page
                     .held
                     .as_ref()
                     .is_some_and(|held| held.iter().all(|one| one.contracts.is_empty()));
                 if none_kept {
                     update = notes::empty(ui, &style, "No contracts yet.", Some("Update"));
-                } else if model.lines.is_empty() {
+                } else if listing.counts == [0; 5] {
+                    let none = match page.view {
+                        View::Items => "No item contracts.",
+                        View::Couriers => "No courier contracts.",
+                    };
+                    notes::empty(ui, &style, none, None);
+                } else if listing.lines.is_empty() {
                     notes::empty(ui, &style, "Nothing in this period.", None);
                 } else {
                     toggled = show_table(ui, cx, page, model, sep);
@@ -637,18 +764,46 @@ fn draw_table_card(ui: &mut Ui, cx: &Shared, page: &mut ContractsPage) -> bool {
             },
         );
     }
+    let mut changed = false;
+    if let Some(view) = picked_view
+        && view != page.view
+    {
+        page.view = view;
+        changed = true;
+    }
     if let Some(segment) = picked {
         page.segment = segment;
     }
-    if let Some(key) = toggled
-        && !page.open.remove(&key)
-    {
-        page.open.insert(key);
+    if let Some(key) = toggled {
+        if !page.open.remove(&key) {
+            page.open.insert(key);
+        }
+        changed = true;
     }
-    if toggled.is_some() {
+    if changed {
         rebuild_rows(page, numbers::style(ui.ctx()).separators);
+        ui.ctx().request_repaint();
     }
     update
+}
+
+/// The id of a view's table, under which its sort and its column choice are kept.
+fn table_id(view: View) -> Id {
+    match view {
+        View::Items => Id::new("Contracts items"),
+        View::Couriers => Id::new("Contracts couriers"),
+    }
+}
+
+fn view_columns(view: View) -> Vec<Column> {
+    match view {
+        View::Items => item_columns(),
+        View::Couriers => courier_columns(),
+    }
+}
+
+fn columns_button(ui: &mut Ui, style: &Style, view: View) {
+    crate::table::columns_button(ui, style, table_id(view), &view_columns(view), &[]);
 }
 
 /// What a table row stands for: a contract, or one of its items.
@@ -764,9 +919,9 @@ fn item_column(line: &Line, item: &Item) -> &'static str {
 
 /// The rows of the table, with the items of each open contract under it.
 fn table_rows(model: &Model, open: &BTreeSet<u64>, sep: Separators) -> TableRows {
-    let mut rows = Vec::with_capacity(model.lines.len());
+    let mut rows = Vec::with_capacity(model.items.lines.len());
     let mut shown = BTreeMap::new();
-    for (at, line) in model.lines.iter().enumerate() {
+    for (at, line) in model.items.lines.iter().enumerate() {
         rows.push(Row {
             key: line.key,
             depth: 0,
@@ -778,7 +933,7 @@ fn table_rows(model: &Model, open: &BTreeSet<u64>, sep: Separators) -> TableRows
                 line.with
                     .as_deref()
                     .map_or_else(|| number_cell(None), text_cell),
-                text_cell(&line.place),
+                text_cell(&line.place.label),
                 number_cell(line.left.map(i128::from)),
                 text_cell(&line.character),
             ],
@@ -830,21 +985,9 @@ fn table_rows(model: &Model, open: &BTreeSet<u64>, sep: Separators) -> TableRows
     TableRows { rows, shown }
 }
 
-fn columns(panel: f32) -> Vec<Column> {
-    let others = GET_WIDTH
-        + TYPE_WIDTH
-        + STATE_WIDTH
-        + WITH_WIDTH
-        + STATION_WIDTH
-        + LEFT_WIDTH
-        + CHARACTER_WIDTH;
+fn item_columns() -> Vec<Column> {
     vec![
-        column(
-            "give",
-            "You give",
-            ColumnKind::Text,
-            (panel - others).max(GIVE_MIN),
-        ),
+        column("give", "You give", ColumnKind::Text, GIVE_MIN),
         column("get", "You get", ColumnKind::Text, GET_WIDTH),
         column("type", "Type", ColumnKind::Text, TYPE_WIDTH),
         column("state", "State", ColumnKind::Text, STATE_WIDTH),
@@ -855,7 +998,113 @@ fn columns(panel: f32) -> Vec<Column> {
     ]
 }
 
-/// Draws the table and its footer. Returns the contract whose items the player opened or closed.
+fn courier_columns() -> Vec<Column> {
+    vec![
+        column("from", "From", ColumnKind::Text, FROM_WIDTH),
+        column("to", "To", ColumnKind::Text, TO_WIDTH),
+        column("jumps", "Jumps", ColumnKind::Number, JUMPS_WIDTH),
+        column("volume", "m³", ColumnKind::Number, VOLUME_WIDTH),
+        column(
+            "collateral",
+            "Collateral",
+            ColumnKind::Number,
+            COLLATERAL_WIDTH,
+        ),
+        column("reward", "Reward", ColumnKind::Number, REWARD_WIDTH),
+        column("per_jump", "ISK/jump", ColumnKind::Number, PER_JUMP_WIDTH),
+        column("type", "Type", ColumnKind::Text, COURIER_TYPE_WIDTH),
+        column("state", "State", ColumnKind::Text, STATE_WIDTH),
+        column("with", "With", ColumnKind::Text, WITH_WIDTH),
+        column("left", "Time left", ColumnKind::Number, LEFT_WIDTH),
+        column("character", "Character", ColumnKind::Text, CHARACTER_WIDTH),
+    ]
+}
+
+/// The words of a courier's number cell, and the number it sorts by.
+fn courier_number(terms: &Courier, column: &str, sep: Separators) -> (String, Option<i128>) {
+    let money = |amount: Option<Money>| {
+        amount.map(|amount| {
+            (
+                fmt::short(amount, sep),
+                i128::from(amount.ten_thousandths()),
+            )
+        })
+    };
+    let found = match column {
+        "jumps" => terms
+            .jumps()
+            .map(|jumps| (jumps.to_string(), i128::from(jumps))),
+        "volume" => terms.volume.map(|volume| {
+            (
+                fmt::volume(volume, sep),
+                i128::from(volume.ten_thousandths()),
+            )
+        }),
+        "reward" => money(terms.reward),
+        "per_jump" => money(terms.per_jump),
+        _ => None,
+    };
+    found.map_or_else(
+        || (fmt::MISSING.to_owned(), None),
+        |(words, number)| (words, Some(number)),
+    )
+}
+
+/// The rows of the Couriers view.
+fn courier_rows(model: &Model, sep: Separators) -> TableRows {
+    let mut rows = Vec::with_capacity(model.couriers.lines.len());
+    let mut shown = BTreeMap::new();
+    for (at, line) in model.couriers.lines.iter().enumerate() {
+        let Some(terms) = &line.courier else {
+            continue;
+        };
+        let place = |place: &Place| {
+            if place.label.is_empty() {
+                number_cell(None)
+            } else {
+                text_cell(&place.label)
+            }
+        };
+        let number = |column: &str| {
+            let (words, number) = courier_number(terms, column, sep);
+            shown_cell(words, number.map_or(SortKey::Missing, SortKey::Int))
+        };
+        let collateral = line.collateral.map_or_else(
+            || shown_cell(fmt::MISSING.to_owned(), SortKey::Missing),
+            |amount| {
+                shown_cell(
+                    fmt::short(amount, sep),
+                    SortKey::Int(i128::from(amount.ten_thousandths())),
+                )
+            },
+        );
+        rows.push(Row {
+            key: line.key,
+            depth: 0,
+            cells: vec![
+                place(&line.place),
+                place(&terms.to),
+                number("jumps"),
+                number("volume"),
+                collateral,
+                number("reward"),
+                number("per_jump"),
+                text_cell(line.role.label()),
+                text_cell(line.state.label()),
+                line.with
+                    .as_deref()
+                    .map_or_else(|| number_cell(None), text_cell),
+                number_cell(line.left.map(i128::from)),
+                text_cell(&line.character),
+            ],
+        });
+        shown.insert(line.key, (at, None));
+    }
+    TableRows { rows, shown }
+}
+
+/// Draws the view's table and its footer. Returns the contract whose items the player opened or
+/// closed.
 fn show_table(
     ui: &mut Ui,
     cx: &Shared,
@@ -864,11 +1113,13 @@ fn show_table(
     sep: Separators,
 ) -> Option<u64> {
     let style = cx.style;
-    let columns = columns(ui.available_width());
+    let view = page.view;
+    let columns = view_columns(view);
+    let lines = &model.listing(view).lines;
     let rows = &page.table.rows;
     let shown = |key: u64| -> Option<Shown<'_>> {
         let (at, item) = page.table.shown.get(&key)?;
-        let line = model.lines.get(*at)?;
+        let line = lines.get(*at)?;
         match item {
             None => Some(Shown::Contract(line)),
             Some(index) => line.items.get(*index).map(|item| Shown::Item(line, item)),
@@ -887,11 +1138,14 @@ fn show_table(
         };
         let mut draw = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
             match shown(key) {
-                Some(Shown::Contract(line)) => {
-                    if look.contract(ui, line, column) {
-                        arrow.set(Some(key));
+                Some(Shown::Contract(line)) => match &line.courier {
+                    Some(terms) => look.courier(ui, line, terms, column),
+                    None => {
+                        if look.contract(ui, line, column) {
+                            arrow.set(Some(key));
+                        }
                     }
-                }
+                },
                 Some(Shown::Item(line, item)) => look.item(ui, line, item, column),
                 None => return false,
             }
@@ -902,23 +1156,17 @@ fn show_table(
                 .max_rect(rect)
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
-                Table::new(Id::new("Contracts"), &columns)
+                Table::new(table_id(view), &columns)
                     .own_arrows()
+                    .fill()
                     .show_with(ui, &style, cx.density, rows, None, &mut draw)
             },
         )
         .inner
         .clicked
     };
-    let sums = [
-        ("Sold", model.sold),
-        ("Bought", model.bought),
-        ("Couriers", model.couriers),
-        ("Hauling", model.hauling),
-    ];
-    let texts: Vec<(&str, String)> = sums
+    let texts: Vec<(&str, String)> = footer_sums(model, view)
         .into_iter()
-        .filter(|(label, sum)| *label != "Hauling" || *sum != Money::ZERO)
         .map(|(label, sum)| (label, fmt::short(sum, sep)))
         .collect();
     let pairs: Vec<Pair<'_>> = texts.iter().map(|(label, sum)| plain(label, sum)).collect();
@@ -927,6 +1175,15 @@ fn show_table(
         .get()
         .or(clicked)
         .filter(|key| matches!(shown(*key), Some(Shown::Contract(line)) if line.items.len() > 1))
+}
+
+/// The sums under a view's table. Earned shows only when a courier was carried.
+fn footer_sums(model: &Model, view: View) -> Vec<(&'static str, Money)> {
+    match view {
+        View::Items => vec![("Sold", model.sold), ("Bought", model.bought)],
+        View::Couriers if model.earned == Money::ZERO => vec![("Paid", model.paid)],
+        View::Couriers => vec![("Paid", model.paid), ("Earned", model.earned)],
+    }
 }
 
 /// What every cell of the table is drawn with.
@@ -953,6 +1210,23 @@ impl Look<'_> {
         match column {
             "give" => return self.side(ui, line, &line.give, column),
             "get" => return self.side(ui, line, &line.get, column),
+            "station" => {
+                let color = if quiet || line.state == State::Failed {
+                    style.mute
+                } else {
+                    style.text
+                };
+                self.place(ui, &line.place, color);
+            }
+            _ => self.common(ui, line, column),
+        }
+        false
+    }
+
+    /// Draws a cell both views have.
+    fn common(&self, ui: &mut Ui, line: &Line, column: &'static str) {
+        let style = self.style;
+        match column {
             "type" => {
                 paint_cell(ui, line.role.label(), style.text, false);
             }
@@ -976,27 +1250,6 @@ impl Look<'_> {
                 Some(name) => cut(ui, name, name, style.text),
                 None => self.missing(ui),
             },
-            "station" => {
-                let color = if quiet || line.state == State::Failed {
-                    style.mute
-                } else {
-                    style.text
-                };
-                let (response, _) = cut_cell(ui, &line.place, color);
-                if !line.place_hover.is_empty() {
-                    response.on_hover_ui(|ui| {
-                        ui.spacing_mut().item_spacing.y = space::XS;
-                        for (index, text) in line.place_hover.iter().enumerate() {
-                            let color = if index == 0 { style.text } else { style.mute };
-                            ui.label(
-                                egui::RichText::new(text)
-                                    .font(text::BODY.font())
-                                    .color(color),
-                            );
-                        }
-                    });
-                }
-            }
             "left" => match line.left {
                 Some(left) => {
                     paint_cell(ui, &left_text(left), style.text, false);
@@ -1005,7 +1258,131 @@ impl Look<'_> {
             },
             _ => cut(ui, &line.character, &line.character, style.text),
         }
-        false
+    }
+
+    /// Draws a place's short name, with its full name or why it has none on hover.
+    fn place(&self, ui: &mut Ui, place: &Place, color: egui::Color32) {
+        if place.label.is_empty() {
+            self.missing(ui);
+            return;
+        }
+        let (response, cut) = cut_cell(ui, &place.label, color);
+        if !place.hover.is_empty() {
+            response.on_hover_ui(|ui| {
+                ui.spacing_mut().item_spacing.y = space::XS;
+                for (index, text) in place.hover.iter().enumerate() {
+                    let color = if index == 0 {
+                        self.style.text
+                    } else {
+                        self.style.mute
+                    };
+                    ui.label(
+                        egui::RichText::new(text)
+                            .font(text::BODY.font())
+                            .color(color),
+                    );
+                }
+            });
+        } else if cut {
+            response.on_hover_text(&place.label);
+        }
+    }
+
+    /// Draws one cell of a courier.
+    fn courier(&self, ui: &mut Ui, line: &Line, terms: &Courier, column: &'static str) {
+        let style = self.style;
+        let base = if quiet_terms(line.state) {
+            style.mute
+        } else {
+            style.text
+        };
+        match column {
+            "from" | "to" => {
+                let quiet = quiet_terms(line.state) || line.state == State::Finished;
+                let color = if quiet { style.mute } else { style.text };
+                let place = if column == "from" {
+                    &line.place
+                } else {
+                    &terms.to
+                };
+                self.place(ui, place, color);
+            }
+            "jumps" | "per_jump" => {
+                let (words, number) = courier_number(terms, column, self.sep);
+                let color = if number.is_some() { base } else { style.mute };
+                paint_cell(ui, &words, color, false);
+                if column == "jumps" {
+                    self.jumps_hover(ui, line, terms);
+                } else {
+                    self.per_jump_hover(ui, line, terms);
+                }
+            }
+            "volume" | "collateral" | "reward" => {
+                let words = if column == "collateral" {
+                    line.collateral.map_or_else(
+                        || fmt::MISSING.to_owned(),
+                        |amount| fmt::short(amount, self.sep),
+                    )
+                } else {
+                    courier_number(terms, column, self.sep).0
+                };
+                let color = if words == fmt::MISSING {
+                    style.mute
+                } else {
+                    base
+                };
+                paint_cell(ui, &words, color, false);
+                self.details(whole_cell(ui, line, column), line);
+            }
+            "type" => {
+                self.common(ui, line, column);
+                self.details(whole_cell(ui, line, column), line);
+            }
+            _ => self.common(ui, line, column),
+        }
+    }
+
+    /// Both routes of a courier, on hover of its jumps.
+    fn jumps_hover(&self, ui: &mut Ui, line: &Line, terms: &Courier) {
+        let Some(route) = terms.route else {
+            return;
+        };
+        let count =
+            |jumps: Option<u32>| jumps.map_or_else(|| "none".to_owned(), |jumps| jumps.to_string());
+        let (high, shortest) = (count(route.high), count(route.shortest));
+        whole_cell(ui, line, "jumps").on_hover_ui(|ui| {
+            notes::list(
+                ui,
+                self.style,
+                &route_name(line, terms),
+                &[("High security", &high), ("Shortest", &shortest)],
+                "",
+            );
+        });
+    }
+
+    /// The reward and the jumps it was divided by, on hover of ISK per jump.
+    fn per_jump_hover(&self, ui: &mut Ui, line: &Line, terms: &Courier) {
+        let (Some(reward), Some(jumps), Some(per_jump)) =
+            (terms.reward, terms.jumps(), terms.per_jump)
+        else {
+            return;
+        };
+        let isk = |amount: Money| format!("{} ISK", fmt::isk(amount, self.sep));
+        let (reward, jumps, per_jump) = (isk(reward), jumps.to_string(), isk(per_jump));
+        whole_cell(ui, line, "per_jump").on_hover_ui(|ui| {
+            notes::list(
+                ui,
+                self.style,
+                &route_name(line, terms),
+                &[
+                    ("Reward", &reward),
+                    ("Jumps", &jumps),
+                    ("Per jump", &per_jump),
+                ],
+                "",
+            );
+        });
     }
 
     /// Draws one side of a contract, with its details on hover. Returns whether its arrow was clicked.
@@ -1214,6 +1591,20 @@ impl Look<'_> {
     fn missing(&self, ui: &mut Ui) {
         paint_cell(ui, fmt::MISSING, self.style.mute, false);
     }
+}
+
+/// The hover area of a cell.
+fn whole_cell(ui: &mut Ui, line: &Line, column: &'static str) -> Response {
+    ui.interact(
+        ui.max_rect(),
+        ui.id().with(("contract-cell", line.key, column)),
+        Sense::hover(),
+    )
+}
+
+/// A courier's two places, as the title of its hovers.
+fn route_name(line: &Line, terms: &Courier) -> String {
+    format!("{} to {}", line.place.label, terms.to.label)
 }
 
 /// Whether a contract's ended state mutes both sides.
