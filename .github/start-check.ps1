@@ -179,7 +179,13 @@ public static extern uint GetWindowThreadProcessId(IntPtr window, out uint proce
     $panicLogged = $false
     foreach ($log in @(Get-ChildItem -Path (Join-Path (Join-Path (Join-Path $env:APPDATA 'eve-means-of-profit') 'data') 'logs') -Filter 'start-*.log' -File -ErrorAction SilentlyContinue)) {
       Copy-Item -Path $log.FullName -Destination $checkDir -Force
-      if (Select-String -Path $log.FullName -Pattern 'panic on purpose' -SimpleMatch -Quiet) { $panicLogged = $true }
+      if (Select-String -Path $log.FullName -Pattern 'panic on purpose' -SimpleMatch -Quiet) {
+        $panicLogged = $true
+        if (-not (Select-String -Path $log.FullName -Pattern ' step creating the app' -SimpleMatch -Quiet)) {
+          Write-Host "No 'step creating the app' line in the log of the panic"
+          $failed = $true
+        }
+      }
     }
     if (-not $panicLogged) {
       Write-Host "No 'panic on purpose' line in the app log"
@@ -213,6 +219,34 @@ public static extern uint GetWindowThreadProcessId(IntPtr window, out uint proce
             $failed = $true
           }
         }
+      }
+
+      # The newest log is this start's: it must show how far the start got.
+      $newest = $logs | Sort-Object Name | Select-Object -Last 1
+      $lines = @(Get-Content -Path $newest.FullName)
+      $steps = @(
+        'checking the data folder for an update',
+        'opening the logins',
+        'starting the window and graphics',
+        'creating the app',
+        'drawing the first frame',
+        'first frame drawn'
+      )
+      $next = 0
+      foreach ($line in $lines) {
+        if ($next -lt $steps.Count -and $line.Contains(" step $($steps[$next])")) { $next++ }
+      }
+      if ($next -lt $steps.Count) {
+        Write-Host "No line for the start step '$($steps[$next])' after the steps before it"
+        $failed = $true
+      }
+      if (@($lines | Where-Object { $_.Contains(' graphics ') }).Count -eq 0) {
+        Write-Host 'No graphics line in the app log'
+        $failed = $true
+      }
+      if (@($lines | Where-Object { $_.Contains(' start Windows ') -and $_.Contains(' build ') }).Count -eq 0) {
+        Write-Host 'No Windows version line in the app log'
+        $failed = $true
       }
     }
 

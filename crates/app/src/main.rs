@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use eve_means_of_profit::session::{EveAccess, LiveEve, close_logins};
 use eve_means_of_profit::settings_window::VERSION;
 use eve_means_of_profit::setup::number_style::use_computer_style;
-use eve_means_of_profit::status::{Notice, logfile};
+use eve_means_of_profit::status::{Notice, library_log, logfile};
 use eve_means_of_profit::{App, AppConfig, BeforeWindow, after_window, before_window};
 use mop_sde::HttpFetch;
 use mop_update::Version;
@@ -88,12 +88,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let data_dir = dirs.data_dir().to_path_buf();
     if let Ok((log, path)) = logfile::Log::open(&data_dir, system_clock()) {
         logfile::install(log);
+        library_log::listen();
         LOG_PATH.get_or_init(|| path);
     }
     logfile::write(
         "start",
         &start_line(VERSION, env::consts::OS, env::consts::ARCH),
     );
+    #[cfg(windows)]
+    log_windows_version();
     let mut kept_list = None;
     if let Err(error) = run(&data_dir, dirs.cache_dir(), &mut kept_list) {
         let text = failure_text(&*error, kept_list.as_deref());
@@ -131,6 +134,7 @@ fn run(
     cache_dir: &Path,
     kept_list: &mut Option<String>,
 ) -> Result<(), Box<dyn Error>> {
+    logfile::write("step", "checking the data folder for an update");
     let (before, update_lock) =
         before_window(data_dir, Version::parse(VERSION)?, Target::running());
     let (mut notices, first_start) = match before {
@@ -149,6 +153,7 @@ fn run(
             return Ok(());
         }
     };
+    logfile::write("step", "opening the logins");
     let eve = LiveEve::open(data_dir)?;
     *kept_list = eve.kept_list();
     let closing = eve.closing_switch();
@@ -176,20 +181,15 @@ fn run(
             .with_inner_size([1280.0, 800.0]),
         ..Default::default()
     };
+    logfile::write("step", "starting the window and graphics");
     eframe::run_native(
         "EVE Means of Profit",
         options,
         Box::new(move |cc| {
+            log_graphics(cc);
+            logfile::write("step", "creating the app");
             panic_on_purpose();
-            cc.egui_ctx.on_begin_pass(
-                "window open",
-                Arc::new(|ui: &mut egui::Ui| {
-                    // The second frame begins after the first one was drawn and the window shown.
-                    if ui.ctx().cumulative_frame_nr() > 0 {
-                        WINDOW_OPEN.store(true, Ordering::SeqCst);
-                    }
-                }),
-            );
+            watch_first_frame(&cc.egui_ctx);
             let mut app = match App::new(&cc.egui_ctx, config) {
                 Ok(app) => app,
                 Err(error) => {
@@ -224,6 +224,7 @@ fn run(
             }
             // The app is open and shows the notice itself, so a later failure must not repeat it.
             *kept_list = None;
+            logfile::write("step", "drawing the first frame");
             Ok(Box::new(app))
         }),
     )?;
@@ -231,6 +232,31 @@ fn run(
         end.run()?;
     }
     Ok(())
+}
+
+/// Writes into the log which graphics card and system draw the window.
+fn log_graphics(cc: &eframe::CreationContext<'_>) {
+    if let Some(state) = &cc.wgpu_render_state {
+        let card = state.adapter.get_info();
+        logfile::write(
+            "graphics",
+            &graphics_line(&card.name, &card.driver, &card.driver_info, card.backend),
+        );
+    }
+}
+
+/// Notes the first drawn frame: from then on the window is open and the start is over.
+fn watch_first_frame(ctx: &egui::Context) {
+    ctx.on_begin_pass(
+        "window open",
+        Arc::new(|ui: &mut egui::Ui| {
+            // The second frame begins after the first one was drawn and the window shown.
+            if ui.ctx().cumulative_frame_nr() > 0 && !WINDOW_OPEN.swap(true, Ordering::SeqCst) {
+                library_log::started();
+                logfile::write("step", "first frame drawn");
+            }
+        }),
+    );
 }
 
 /// The window icon shown in the title bar and taskbar, decoded from the bundled PNG.
@@ -251,6 +277,53 @@ fn window_icon() -> Result<egui::IconData, image::ImageError> {
 /// The line every start writes into its log: the app, its version, then the system it runs on.
 fn start_line(version: &str, os: &str, arch: &str) -> String {
     format!("EVE Means of Profit {version} started on {os} {arch}")
+}
+
+/// Writes which Windows this is: the start line only says `windows`.
+#[cfg(windows)]
+fn log_windows_version() {
+    let version = windows_version::OsVersion::current();
+    logfile::write(
+        "start",
+        &format!(
+            "Windows {}.{} build {}",
+            version.major, version.minor, version.build
+        ),
+    );
+}
+
+/// The line naming the graphics card the window draws with, its driver and the graphics system.
+/// A driver can leave its name or its version empty.
+fn graphics_line(
+    card: &str,
+    driver: &str,
+    driver_info: &str,
+    system: eframe::wgpu::Backend,
+) -> String {
+    use eframe::wgpu::Backend;
+
+    let system = match system {
+        Backend::Dx12 => "DirectX 12".to_owned(),
+        Backend::Vulkan => "Vulkan".to_owned(),
+        Backend::Gl => "OpenGL".to_owned(),
+        Backend::Metal => "Metal".to_owned(),
+        Backend::Noop | Backend::BrowserWebGpu => format!("{system:?}"),
+    };
+    let driver = [driver, driver_info]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let driver = if driver.is_empty() {
+        driver
+    } else {
+        format!("driver {driver}")
+    };
+    [card, &driver, &system]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The reason a start failed, as the player reads it in the message box: eframe's
@@ -377,7 +450,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        LOGIN_CLOSE_WAIT, failure_text, panic_text, start_command, start_line, window_icon,
+        LOGIN_CLOSE_WAIT, failure_text, graphics_line, panic_text, start_command, start_line,
+        window_icon,
     };
 
     #[test]
@@ -483,6 +557,53 @@ mod tests {
             start_line("0.1.0", "linux", "x86_64"),
             "EVE Means of Profit 0.1.0 started on linux x86_64"
         );
+    }
+
+    #[test]
+    fn graphics_line_names_the_card_the_driver_and_the_system() {
+        use eframe::wgpu::Backend;
+
+        assert_eq!(
+            graphics_line("GeForce RTX 3060", "NVIDIA", "551.23", Backend::Vulkan),
+            "GeForce RTX 3060, driver NVIDIA 551.23, Vulkan"
+        );
+        assert_eq!(
+            graphics_line("Basic Render Driver", "10.0.1", "", Backend::Dx12),
+            "Basic Render Driver, driver 10.0.1, DirectX 12"
+        );
+        assert_eq!(
+            graphics_line("llvmpipe", "", "4.5 Mesa", Backend::Gl),
+            "llvmpipe, driver 4.5 Mesa, OpenGL"
+        );
+        assert_eq!(
+            graphics_line("Apple M2", "", "", Backend::Metal),
+            "Apple M2, Metal"
+        );
+        assert_eq!(graphics_line("", "", "", Backend::Noop), "Noop");
+    }
+
+    #[test]
+    fn each_step_line_is_written_before_the_call_it_names() {
+        let source = include_str!("main.rs");
+        let code = source.split("#[cfg(test)]").next().expect("the program");
+        let at = |part: &str| {
+            assert_eq!(code.matches(part).count(), 1, "{part}");
+            code.find(part).expect("found once")
+        };
+        let order = [
+            at(r#""step", "checking the data folder for an update""#),
+            at("before_window(data_dir"),
+            at(r#""step", "opening the logins""#),
+            at("LiveEve::open("),
+            at(r#""step", "starting the window and graphics""#),
+            at("eframe::run_native("),
+            at(r#""step", "creating the app""#),
+            at("panic_on_purpose();"),
+            at(r#""step", "drawing the first frame""#),
+            at("Ok(Box::new(app))"),
+        ];
+        assert!(order.is_sorted(), "{order:?}");
+        assert!(at("WINDOW_OPEN.swap(true") < at(r#""step", "first frame drawn""#));
     }
 
     #[test]
