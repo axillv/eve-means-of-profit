@@ -85,8 +85,10 @@ impl EndSteps {
 }
 
 /// Starts the program the closed window asks for: a pending data-folder change wins over an update
-/// restart. The update restart flag is consumed too, so the next start does not restart again.
-/// The log is closed before the spawn so the next process can use `logs/` on every system.
+/// restart. The update restart flag is consumed too, so the next start does not restart again. If
+/// the folder restart's target is missing, an update restart still happens. The log is closed
+/// before the spawn so the next process can use `logs/` on every system, and reopened if the spawn
+/// fails so the error can be logged.
 type SpawnHook<'a> = &'a mut dyn FnMut(&Path) -> Result<(), Box<dyn Error>>;
 
 fn finish_restart(
@@ -95,22 +97,38 @@ fn finish_restart(
     target: Result<Target, mop_update::UpdateError>,
     spawn: SpawnHook<'_>,
 ) -> Result<bool, Box<dyn Error>> {
-    let update_restart = after_window(data_dir);
     let program = if data_folder::has_pending(config_dir) {
-        let target = match target {
-            Ok(target) => target,
-            Err(error) => return Err(Box::new(error)),
-        };
-        Some(target.program().to_path_buf())
+        match target {
+            Ok(target) => {
+                let program = target.program().to_path_buf();
+                // The folder restart wins, but the update note's restart flag is consumed too.
+                let _consumed_update_restart = after_window(data_dir);
+                program
+            }
+            Err(error) => match after_window(data_dir) {
+                Some(program) => program,
+                None => return Err(Box::new(error)),
+            },
+        }
     } else {
-        update_restart
-    };
-    let Some(program) = program else {
-        return Ok(false);
+        match after_window(data_dir) {
+            Some(program) => program,
+            None => return Ok(false),
+        }
     };
     logfile::close();
-    spawn(&program)?;
+    if let Err(error) = spawn(&program) {
+        reopen_log(data_dir);
+        return Err(error);
+    }
     Ok(true)
+}
+
+/// Reopens the global log after a failed spawn so the start error is still written.
+fn reopen_log(data_dir: &Path) {
+    if let Ok((log, _path)) = logfile::Log::open(data_dir, system_clock()) {
+        logfile::install(log);
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -469,10 +487,12 @@ mod tests {
     use std::ffi::OsString;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
     use std::time::Duration;
 
     use eve_means_of_profit::data_folder::{self, FolderChange};
     use eve_means_of_profit::session::eve::kept_list_text;
+    use eve_means_of_profit::status::logfile;
     use mop_esi::auth::Auth;
     use mop_esi::characters::ListProblem;
     use mop_esi::error::EsiError;
@@ -487,6 +507,8 @@ mod tests {
         LOGIN_CLOSE_WAIT, failure_text, finish_restart, start_command, start_line, window_icon,
     };
 
+    static LOG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn restart_note(program: &Path, restart: bool) -> Pending {
         Pending {
             from: Version::parse("0.1.0").expect("the version parses"),
@@ -499,6 +521,9 @@ mod tests {
 
     #[test]
     fn a_pending_folder_change_spawns_the_running_program_and_consumes_an_update_restart() {
+        let _guard = LOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = TempDir::new().expect("temp dir");
         let data = dir.path().join("data");
         let config = dir.path().join("config");
@@ -538,6 +563,9 @@ mod tests {
 
     #[test]
     fn an_update_restart_spawns_the_note_program_when_no_folder_change_is_pending() {
+        let _guard = LOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = TempDir::new().expect("temp dir");
         let data = dir.path().join("data");
         let config = dir.path().join("config");
@@ -565,6 +593,9 @@ mod tests {
 
     #[test]
     fn no_restart_flag_spawns_nothing_and_a_missing_target_fails_the_folder_restart() {
+        let _guard = LOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = TempDir::new().expect("temp dir");
         let data = dir.path().join("data");
         let config = dir.path().join("config");
@@ -602,6 +633,94 @@ mod tests {
         };
         assert!(!error.to_string().is_empty());
         assert!(spawned.is_empty(), "no program is spawned");
+    }
+
+    #[test]
+    fn a_missing_folder_target_still_runs_the_update_restart() {
+        let _guard = LOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = TempDir::new().expect("temp dir");
+        let data = dir.path().join("data");
+        let config = dir.path().join("config");
+        let update = data.join("update");
+        fs::create_dir_all(&update).expect("update folder");
+        pending::write(&update, &restart_note(Path::new("/opt/old.AppImage"), true))
+            .expect("update note");
+        data_folder::write_change(
+            &config,
+            &FolderChange::Move {
+                from: data.clone(),
+                to: dir.path().join("new-data"),
+            },
+        )
+        .expect("folder change");
+        let mut spawned: Vec<PathBuf> = Vec::new();
+        let mut spawn = |program: &Path| -> Result<(), Box<dyn std::error::Error>> {
+            spawned.push(program.to_path_buf());
+            Ok(())
+        };
+
+        let ran = finish_restart(
+            &data,
+            &config,
+            Err(mop_update::UpdateError::NotARelease),
+            &mut spawn,
+        )
+        .expect("the update restart still happens");
+
+        assert!(ran);
+        assert_eq!(spawned, vec![PathBuf::from("/opt/old.AppImage")]);
+        let left = pending::read(&update)
+            .expect("read update note")
+            .expect("note left");
+        assert!(!left.restart, "the update restart flag is consumed");
+        assert!(
+            data_folder::has_pending(&config),
+            "the folder change waits for the next start"
+        );
+    }
+
+    #[test]
+    fn a_failed_spawn_reopens_the_log_for_the_start_error() {
+        let _guard = LOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = TempDir::new().expect("temp dir");
+        let data = dir.path().join("data");
+        let config = dir.path().join("config");
+        fs::create_dir_all(&data).expect("data folder");
+        data_folder::write_change(
+            &config,
+            &FolderChange::Move {
+                from: data.clone(),
+                to: dir.path().join("new-data"),
+            },
+        )
+        .expect("folder change");
+        let (log, _path) = logfile::Log::open(&data, 1_765_450_923).expect("open log");
+        logfile::install(log);
+        let mut spawn = |_program: &Path| -> Result<(), Box<dyn std::error::Error>> {
+            Err(Box::new(std::io::Error::other("spawn failed")))
+        };
+
+        let result = finish_restart(
+            &data,
+            &config,
+            Ok(Target::Windows(PathBuf::from("C:/EVE/eve.exe"))),
+            &mut spawn,
+        );
+
+        let Err(error) = result else {
+            panic!("the spawn should fail");
+        };
+        logfile::write("error", &format!("Could not restart: {error}"));
+        logfile::close();
+        let text = logfile::kept_text(&data).expect("kept log");
+        assert!(
+            text.contains("Could not restart: spawn failed"),
+            "log text: {text}"
+        );
     }
 
     struct NoHttp;

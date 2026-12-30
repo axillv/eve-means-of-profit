@@ -7,9 +7,9 @@
 //! [`crate::request_folder_restart`]. The next start calls [`prepare_start`] before opening the log,
 //! database or session.
 
-use std::ffi::OsString;
-use std::fs;
-use std::io;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -49,6 +49,12 @@ const MOVE_FAILED_BEFORE_OLD: &str = ". The app still uses ";
 const USE_FAILED_PREFIX: &str = "Could not use the data folder ";
 /// The folder holding the app's own database, used to tell app data from other files.
 const USER_DB: &str = "user.sqlite";
+/// The suffix of the staging folder the move builds beside its destination.
+const STAGING_SUFFIX: &str = ".eve-mop-part";
+/// The file inside the staging folder that lists the top-level entries being moved.
+const MANIFEST_FILE: &str = ".eve-mop-manifest.json";
+/// The temporary name of the manifest while it is being written.
+const MANIFEST_TEMP_FILE: &str = ".eve-mop-manifest.tmp";
 /// How many extra times a move retries after a busy or permission error.
 const MOVE_RETRIES: u32 = 10;
 /// How long one retry waits for the old process to let go of its files.
@@ -274,16 +280,8 @@ pub fn has_pending(config_dir: &Path) -> bool {
 
 /// Checks a chosen destination against the current data folder and what it holds.
 pub fn check_destination(current: &Path, chosen: &Path) -> DestinationCheck {
-    if paths_equal(current, chosen) {
-        return DestinationCheck::Refused(SAME_FOLDER_NOTICE.to_owned());
-    }
-    let current_real = resolve_path(current);
-    let chosen_real = resolve_path(chosen);
-    if chosen_real.starts_with(&current_real) {
-        return DestinationCheck::Refused(INSIDE_FOLDER_NOTICE.to_owned());
-    }
-    if current_real.starts_with(&chosen_real) {
-        return DestinationCheck::Refused(CONTAINS_FOLDER_NOTICE.to_owned());
+    if let Some(notice) = unsafe_destination_notice(current, chosen) {
+        return DestinationCheck::Refused(notice);
     }
     match destination_contents(chosen) {
         Ok(DestinationContents::Missing | DestinationContents::Empty) => DestinationCheck::Move,
@@ -296,6 +294,22 @@ pub fn check_destination(current: &Path, chosen: &Path) -> DestinationCheck {
             chosen.display()
         )),
     }
+}
+
+/// The refusal for a destination related to the current folder, or `None` when they are separate.
+fn unsafe_destination_notice(current: &Path, chosen: &Path) -> Option<String> {
+    if paths_equal(current, chosen) {
+        return Some(SAME_FOLDER_NOTICE.to_owned());
+    }
+    let current_real = resolve_path(current);
+    let chosen_real = resolve_path(chosen);
+    if chosen_real.starts_with(&current_real) {
+        return Some(INSIDE_FOLDER_NOTICE.to_owned());
+    }
+    if current_real.starts_with(&chosen_real) {
+        return Some(CONTAINS_FOLDER_NOTICE.to_owned());
+    }
+    None
 }
 
 /// The folder `next_to_app` resolves to on this system, or `None` when it cannot be found.
@@ -381,15 +395,23 @@ fn prepare_start_with(
     let change = match read_change(config_dir) {
         Ok(change) => change,
         Err(error) => {
-            drop(clear_change(config_dir));
-            pending_notice = Some(Notice::error(format!(
-                "Could not read the pending data folder change: {error}."
-            )));
+            let mut message = format!("Could not read the pending data folder change: {error}.");
+            if let Err(clear_error) = clear_change(config_dir) {
+                message.push_str(&format!(" Could not clear it: {clear_error}."));
+            }
+            pending_notice = Some(Notice::error(message));
             None
         }
     };
     if let Some(change) = change {
-        return apply_change(config_dir, default_data_dir, &change, copy_file, sleep);
+        return apply_change(
+            config_dir,
+            default_data_dir,
+            &change,
+            probe,
+            copy_file,
+            sleep,
+        );
     }
     let chosen = chosen_folder(config_dir, default_data_dir);
     let mut notices = Vec::new();
@@ -422,79 +444,161 @@ fn apply_change(
     config_dir: &Path,
     default_data_dir: &Path,
     change: &FolderChange,
+    probe: &mut dyn FnMut(&Path) -> io::Result<()>,
     copy_file: &mut dyn FnMut(&Path, &Path) -> io::Result<u64>,
     sleep: &mut dyn FnMut(Duration),
 ) -> Start {
     match change {
         FolderChange::Move { from, to } => {
-            match move_data_with(
-                from,
-                to,
-                config_dir,
-                Some(default_data_dir),
-                copy_file,
-                sleep,
-            ) {
+            let from_is_dir = fs::metadata(from).is_ok_and(|metadata| metadata.is_dir());
+            if !from_is_dir {
+                let from_state = check_folder_with(from, probe);
+                let to_state = check_folder_with(to, probe);
+                if to_state == FolderState::Ready
+                    && to.join(USER_DB).is_file()
+                    && point_to(config_dir, to, Some(default_data_dir)).is_ok()
+                {
+                    let mut notices = vec![Notice::info(moved_notice(to))];
+                    clear_change_notice(config_dir, &mut notices);
+                    return Start::Open {
+                        data_dir: to.clone(),
+                        notices,
+                    };
+                }
+                return Start::Gate {
+                    folder: from.clone(),
+                    state: from_state,
+                    notices: Vec::new(),
+                };
+            }
+            let outcome = with_default_move_hooks(copy_file, sleep, |hooks| {
+                move_data_with_hooks(from, to, config_dir, Some(default_data_dir), hooks)
+            });
+            match outcome {
                 Ok(moved) => {
-                    drop(clear_change(config_dir));
+                    let mut notices = vec![Notice::info(moved_notice(to))];
+                    clear_change_notice(config_dir, &mut notices);
                     Start::Open {
                         data_dir: moved,
-                        notices: vec![Notice::info(moved_notice(to))],
+                        notices,
                     }
                 }
                 Err(error) => {
-                    drop(clear_change(config_dir));
+                    let mut notices = vec![Notice::error(move_failed_notice(
+                        to,
+                        from,
+                        &error.to_string(),
+                    ))];
+                    clear_change_notice(config_dir, &mut notices);
                     Start::Open {
                         data_dir: from.clone(),
-                        notices: vec![Notice::error(move_failed_notice(
-                            to,
-                            from,
-                            &error.to_string(),
-                        ))],
+                        notices,
                     }
                 }
             }
         }
-        FolderChange::Use { to } => apply_use(config_dir, default_data_dir, to),
+        FolderChange::Use { to } => apply_use(config_dir, default_data_dir, to, probe),
+    }
+}
+
+/// Clears the pending record for a start that has already settled a folder, noting any error.
+fn clear_change_notice(config_dir: &Path, notices: &mut Vec<Notice>) {
+    if let Err(error) = clear_change(config_dir) {
+        notices.push(Notice::error(format!(
+            "Could not clear the pending data folder change: {error}."
+        )));
     }
 }
 
 /// Switches the pointer to an existing app-data folder without moving or touching the old one.
-fn apply_use(config_dir: &Path, default_data_dir: &Path, to: &Path) -> Start {
+fn apply_use(
+    config_dir: &Path,
+    default_data_dir: &Path,
+    to: &Path,
+    probe: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Start {
+    let state = check_folder_with(to, probe);
+    if state != FolderState::Ready {
+        return Start::Gate {
+            folder: to.to_path_buf(),
+            state,
+            notices: Vec::new(),
+        };
+    }
     let old = chosen_folder(config_dir, default_data_dir);
     if !to.join(USER_DB).is_file() {
-        drop(clear_change(config_dir));
+        let mut notices = vec![Notice::error(use_failed_notice(
+            to,
+            "the folder does not hold app data",
+        ))];
+        clear_change_notice(config_dir, &mut notices);
         return Start::Open {
             data_dir: old,
-            notices: vec![Notice::error(use_failed_notice(
-                to,
-                "the folder does not hold app data",
-            ))],
+            notices,
         };
     }
     if let Err(error) = set_pointer(config_dir, default_data_dir, to) {
-        drop(clear_change(config_dir));
+        let mut notices = vec![Notice::error(use_failed_notice(to, &error.to_string()))];
+        clear_change_notice(config_dir, &mut notices);
         return Start::Open {
             data_dir: old,
-            notices: vec![Notice::error(use_failed_notice(to, &error.to_string()))],
+            notices,
         };
     }
-    drop(clear_change(config_dir));
+    let mut notices = vec![Notice::info(using_notice(to))];
+    clear_change_notice(config_dir, &mut notices);
     Start::Open {
         data_dir: to.to_path_buf(),
-        notices: vec![Notice::info(using_notice(to))],
+        notices,
     }
 }
 
+/// Hooks the move uses for copying, sleeping, renaming and deleting old entries.
+struct MoveHooks<'a> {
+    copy_file: &'a mut dyn FnMut(&Path, &Path) -> io::Result<u64>,
+    sleep: &'a mut dyn FnMut(Duration),
+    rename: &'a mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+    remove_old_file: &'a mut dyn FnMut(&Path) -> io::Result<()>,
+    remove_old_dir_all: &'a mut dyn FnMut(&Path) -> io::Result<()>,
+}
+
+/// Runs `run` with the real file-system operations as move hooks.
+fn with_default_move_hooks<R>(
+    copy_file: &mut dyn FnMut(&Path, &Path) -> io::Result<u64>,
+    sleep: &mut dyn FnMut(Duration),
+    run: impl FnOnce(&mut MoveHooks<'_>) -> R,
+) -> R {
+    let mut rename = |from: &Path, to: &Path| fs::rename(from, to);
+    let mut remove_old_file = |path: &Path| fs::remove_file(path);
+    let mut remove_old_dir_all = |path: &Path| fs::remove_dir_all(path);
+    let mut hooks = MoveHooks {
+        copy_file,
+        sleep,
+        rename: &mut rename,
+        remove_old_file: &mut remove_old_file,
+        remove_old_dir_all: &mut remove_old_dir_all,
+    };
+    run(&mut hooks)
+}
+
 /// Moves every entry of `from` to `to` and points the app at `to`, with rollback on failure.
-pub fn move_data(from: &Path, to: &Path, config_dir: &Path) -> io::Result<PathBuf> {
+/// `default_data_dir` is the default data folder when `to` may be that folder, so the pointer is
+/// cleared instead of written.
+pub fn move_data(
+    from: &Path,
+    to: &Path,
+    config_dir: &Path,
+    default_data_dir: Option<&Path>,
+) -> io::Result<PathBuf> {
+    let mut copy = |source: &Path, dest: &Path| fs::copy(source, dest);
+    let mut sleep = std::thread::sleep;
     move_data_with(
         from,
         to,
         config_dir,
-        None,
-        &mut |source: &Path, dest: &Path| fs::copy(source, dest),
-        &mut std::thread::sleep,
+        default_data_dir,
+        &mut copy,
+        &mut sleep,
     )
 }
 
@@ -507,12 +611,25 @@ fn move_data_with(
     copy_file: &mut dyn FnMut(&Path, &Path) -> io::Result<u64>,
     sleep: &mut dyn FnMut(Duration),
 ) -> io::Result<PathBuf> {
+    with_default_move_hooks(copy_file, sleep, |hooks| {
+        move_data_with_hooks(from, to, config_dir, default_data_dir, hooks)
+    })
+}
+
+/// [`move_data`] with all hooks passed in for tests.
+fn move_data_with_hooks(
+    from: &Path,
+    to: &Path,
+    config_dir: &Path,
+    default_data_dir: Option<&Path>,
+    hooks: &mut MoveHooks<'_>,
+) -> io::Result<PathBuf> {
     let mut attempt = 0_u32;
     loop {
-        match move_once(from, to, config_dir, default_data_dir, copy_file) {
+        match move_once(from, to, config_dir, default_data_dir, hooks) {
             Ok(moved) => return Ok(moved),
             Err(error) if attempt < MOVE_RETRIES && is_retryable(&error) => {
-                sleep(MOVE_RETRY_DELAY);
+                (hooks.sleep)(MOVE_RETRY_DELAY);
                 // `attempt` is below `MOVE_RETRIES` here, so adding one cannot overflow.
                 attempt = attempt.saturating_add(1);
             }
@@ -521,13 +638,13 @@ fn move_data_with(
     }
 }
 
-/// One move attempt: copy, verify, point, delete, with every failure undone.
+/// One move attempt: copy into staging, verify, commit, point, then delete the old folder.
 fn move_once(
     from: &Path,
     to: &Path,
     config_dir: &Path,
     default_data_dir: Option<&Path>,
-    copy_file: &mut dyn FnMut(&Path, &Path) -> io::Result<u64>,
+    hooks: &mut MoveHooks<'_>,
 ) -> io::Result<PathBuf> {
     let metadata = fs::metadata(from)?;
     if !metadata.is_dir() {
@@ -536,47 +653,60 @@ fn move_once(
             "the old data folder is not a folder",
         ));
     }
-    check_move_destination(from, to)?;
-    let existed = match fs::metadata(to) {
-        Ok(meta) if meta.is_dir() => true,
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                EMPTY_FOLDER_NOTICE,
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error),
-    };
-    let created_root = if existed {
-        None
-    } else {
-        create_destination(to)?
-    };
+    if let Some(notice) = unsafe_destination_notice(from, to) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, notice));
+    }
     let config_rel = config_relative_to_source(from, config_dir);
-    if let Err(error) = copy_into(from, to, &config_rel, copy_file) {
-        cleanup_destination(to, existed, created_root.as_deref());
-        return Err(error);
+    let staging = staging_folder(to)?;
+    if destination_matches_source(from, to, &config_rel)? {
+        if path_exists(&staging)? {
+            remove_path(&staging)?;
+        }
+        finish_recovered_move(from, to, config_dir, default_data_dir, &config_rel, hooks)?;
+        return Ok(to.to_path_buf());
     }
-    if let Err(error) = verify_copy(from, to, &config_rel) {
-        cleanup_destination(to, existed, created_root.as_deref());
-        return Err(error);
+    if path_exists(&staging)? {
+        recover_staging(to, &staging)?;
     }
+    check_move_destination(from, to)?;
+    let previous_pointer = read_pointer_bytes(config_dir)?;
+    let destination_existed = path_exists(to)?;
+    fs::create_dir_all(destination_parent(to))?;
+    fs::create_dir(&staging)?;
+    let entries = match prepare_staging(from, &staging, &config_rel, hooks) {
+        Ok(entries) => entries,
+        Err(error) => {
+            let cleanup = remove_staging(&staging);
+            return Err(combine_errors(error, cleanup));
+        }
+    };
+    commit_staging(to, &staging, &entries, hooks)?;
+    if let Err(error) = point_to(config_dir, to, default_data_dir) {
+        let restore = restore_pointer_bytes(config_dir, previous_pointer.as_deref());
+        let rollback = rollback_committed(to, &entries, !destination_existed);
+        let error = combine_errors(error, restore);
+        return Err(combine_errors(error, rollback));
+    }
+    delete_old_with_retries(from, &config_rel, hooks);
+    Ok(to.to_path_buf())
+}
+
+/// Finishes a move whose destination already holds a complete copy of the source.
+fn finish_recovered_move(
+    from: &Path,
+    to: &Path,
+    config_dir: &Path,
+    default_data_dir: Option<&Path>,
+    config_rel: &Option<PathBuf>,
+    hooks: &mut MoveHooks<'_>,
+) -> io::Result<()> {
     let previous_pointer = read_pointer_bytes(config_dir)?;
     if let Err(error) = point_to(config_dir, to, default_data_dir) {
-        restore_pointer_bytes(config_dir, previous_pointer.as_deref());
-        cleanup_destination(to, existed, created_root.as_deref());
-        return Err(error);
+        let restore = restore_pointer_bytes(config_dir, previous_pointer.as_deref());
+        return Err(combine_errors(error, restore));
     }
-    if let Err(error) = delete_old(from, &config_rel) {
-        drop(copy_into(to, from, &None, &mut |source, dest| {
-            fs::copy(source, dest)
-        }));
-        restore_pointer_bytes(config_dir, previous_pointer.as_deref());
-        cleanup_destination(to, existed, created_root.as_deref());
-        return Err(error);
-    }
-    Ok(to.to_path_buf())
+    delete_old_with_retries(from, config_rel, hooks);
+    Ok(())
 }
 
 /// Refuses a move destination the dialog rules refuse, as an IO error with the notice text.
@@ -633,6 +763,8 @@ fn copy_tree(
             copy_file(&from_path, &to_path)?;
         } else if file_type.is_symlink() {
             copy_symlink(&from_path, &to_path)?;
+        } else {
+            return Err(unsupported_entry(&from_path));
         }
     }
     Ok(())
@@ -647,7 +779,19 @@ fn copy_symlink(from_path: &Path, to_path: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        let metadata = fs::metadata(from_path)?;
+        let link = fs::symlink_metadata(from_path)?;
+        if !link.file_type().is_symlink() {
+            return Err(unsupported_entry(from_path));
+        }
+        let metadata = fs::metadata(from_path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot read the target of the link {}: {error}",
+                    from_path.display()
+                ),
+            )
+        })?;
         if metadata.is_dir() {
             std::os::windows::fs::symlink_dir(&target, to_path)
         } else {
@@ -663,7 +807,15 @@ fn copy_symlink(from_path: &Path, to_path: &Path) -> io::Result<()> {
     }
 }
 
-/// Checks that every file copied has the source's length.
+/// The error for a file entry the move cannot copy.
+fn unsupported_entry(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("cannot move the special file {}", path.display()),
+    )
+}
+
+/// Checks that every copied entry matches the source's type, bytes and link target.
 fn verify_copy(from: &Path, to: &Path, config_rel: &Option<PathBuf>) -> io::Result<()> {
     verify_tree(from, to, Path::new(""), config_rel.as_deref())
 }
@@ -679,29 +831,153 @@ fn verify_tree(src: &Path, dst: &Path, rel: &Path, config_rel: Option<&Path>) ->
         let to_path = dst.join(&name);
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
-            if !fs::metadata(&to_path).is_ok_and(|meta| meta.is_dir()) {
+            if !destination_metadata(&to_path)?.is_some_and(|meta| meta.is_dir()) {
                 return Err(copy_mismatch(&to_path));
             }
             verify_tree(&from_path, &to_path, &child_rel, config_rel)?;
         } else if file_type.is_file() {
+            let Some(copied) = destination_metadata(&to_path)? else {
+                return Err(copy_mismatch(&to_path));
+            };
             let source_len = fs::metadata(&from_path)?.len();
-            let copied = fs::metadata(&to_path)?;
-            if !copied.is_file() || copied.len() != source_len {
+            if !copied.is_file()
+                || copied.len() != source_len
+                || !files_equal(&from_path, &to_path)?
+            {
                 return Err(copy_mismatch(&to_path));
             }
-        } else if file_type.is_symlink() && fs::symlink_metadata(&to_path).is_err() {
-            return Err(copy_mismatch(&to_path));
+        } else if file_type.is_symlink() {
+            let Some(copied) = destination_metadata(&to_path)? else {
+                return Err(copy_mismatch(&to_path));
+            };
+            if !copied.file_type().is_symlink()
+                || fs::read_link(&from_path)? != fs::read_link(&to_path)?
+            {
+                return Err(copy_mismatch(&to_path));
+            }
+        } else {
+            return Err(unsupported_entry(&from_path));
         }
     }
     Ok(())
 }
 
-/// Deletes every entry of the old folder, skipping the pointer and pending files inside it.
-fn delete_old(from: &Path, config_rel: &Option<PathBuf>) -> io::Result<()> {
-    delete_tree(from, Path::new(""), config_rel.as_deref())
+/// The metadata of `path` itself, or `None` when it does not exist.
+fn destination_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
-fn delete_tree(dir: &Path, rel: &Path, config_rel: Option<&Path>) -> io::Result<()> {
+/// Whether `path` exists, counting a broken symbolic link.
+fn path_exists(path: &Path) -> io::Result<bool> {
+    Ok(destination_metadata(path)?.is_some())
+}
+
+/// Whether two regular files hold the same bytes, read in chunks.
+fn files_equal(first: &Path, second: &Path) -> io::Result<bool> {
+    let mut first_file = File::open(first)?;
+    let mut second_file = File::open(second)?;
+    let mut first_buffer = [0_u8; 8192];
+    let mut second_buffer = [0_u8; 8192];
+    loop {
+        let first_read = read_chunk(&mut first_file, &mut first_buffer)?;
+        let second_read = read_chunk(&mut second_file, &mut second_buffer)?;
+        if first_read != second_read {
+            return Ok(false);
+        }
+        if first_read == 0 {
+            return Ok(true);
+        }
+        if first_buffer.get(..first_read) != second_buffer.get(..second_read) {
+            return Ok(false);
+        }
+    }
+}
+
+/// Fills `buffer` as far as the file allows, returning the bytes read.
+fn read_chunk(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0_usize;
+    while filled < buffer.len() {
+        let Some(available) = buffer.get_mut(filled..) else {
+            break;
+        };
+        match file.read(available) {
+            Ok(0) => break,
+            Ok(read) => filled = filled.saturating_add(read),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+/// Whether `to` holds every entry of `from` with the same type, bytes and link target.
+fn destination_matches_source(
+    from: &Path,
+    to: &Path,
+    config_rel: &Option<PathBuf>,
+) -> io::Result<bool> {
+    match fs::metadata(to) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    tree_matches(from, to, Path::new(""), config_rel.as_deref())
+}
+
+fn tree_matches(src: &Path, dst: &Path, rel: &Path, config_rel: Option<&Path>) -> io::Result<bool> {
+    for entry in sorted_entries(src)? {
+        let name = entry.file_name();
+        let child_rel = rel.join(&name);
+        if is_config_file(&child_rel, config_rel) {
+            continue;
+        }
+        let from_path = entry.path();
+        let to_path = dst.join(&name);
+        let file_type = entry.file_type()?;
+        let Some(copied) = destination_metadata(&to_path)? else {
+            return Ok(false);
+        };
+        if file_type.is_dir() {
+            if !copied.is_dir() || !tree_matches(&from_path, &to_path, &child_rel, config_rel)? {
+                return Ok(false);
+            }
+        } else if file_type.is_file() {
+            if !copied.is_file() || !files_equal(&from_path, &to_path)? {
+                return Ok(false);
+            }
+        } else if file_type.is_symlink() {
+            if !copied.file_type().is_symlink()
+                || fs::read_link(&from_path)? != fs::read_link(&to_path)?
+            {
+                return Ok(false);
+            }
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Deletes every entry of the old folder, skipping the pointer and pending files inside it.
+fn delete_old(
+    from: &Path,
+    config_rel: &Option<PathBuf>,
+    hooks: &mut MoveHooks<'_>,
+) -> io::Result<()> {
+    delete_tree(from, Path::new(""), config_rel.as_deref(), hooks)
+}
+
+fn delete_tree(
+    dir: &Path,
+    rel: &Path,
+    config_rel: Option<&Path>,
+    hooks: &mut MoveHooks<'_>,
+) -> io::Result<()> {
     for entry in sorted_entries(dir)? {
         let name = entry.file_name();
         let child_rel = rel.join(&name);
@@ -711,7 +987,7 @@ fn delete_tree(dir: &Path, rel: &Path, config_rel: Option<&Path>) -> io::Result<
         let path = entry.path();
         let file_type = entry.file_type()?;
         if file_type.is_dir() && config_rel.is_some_and(|c| c.starts_with(&child_rel)) {
-            delete_tree(&path, &child_rel, config_rel)?;
+            delete_tree(&path, &child_rel, config_rel, hooks)?;
             if let Err(error) = fs::remove_dir(&path)
                 && error.kind() != io::ErrorKind::NotFound
                 && error.kind() != io::ErrorKind::DirectoryNotEmpty
@@ -719,12 +995,39 @@ fn delete_tree(dir: &Path, rel: &Path, config_rel: Option<&Path>) -> io::Result<
                 return Err(error);
             }
         } else if file_type.is_dir() {
-            fs::remove_dir_all(&path)?;
+            match (hooks.remove_old_dir_all)(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         } else {
-            fs::remove_file(&path)?;
+            match (hooks.remove_old_file)(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(())
+}
+
+/// Deletes the old folder after a complete committed copy, retrying busy errors and leaving any
+/// entries still locked as a harmless duplicate.
+fn delete_old_with_retries(from: &Path, config_rel: &Option<PathBuf>, hooks: &mut MoveHooks<'_>) {
+    let mut attempt = 0_u32;
+    loop {
+        match delete_old(from, config_rel, hooks) {
+            Ok(()) => return,
+            Err(error) => {
+                if attempt >= MOVE_RETRIES || !is_retryable(&error) {
+                    return;
+                }
+                (hooks.sleep)(MOVE_RETRY_DELAY);
+                // `attempt` is below `MOVE_RETRIES` here, so adding one cannot overflow.
+                attempt = attempt.saturating_add(1);
+            }
+        }
+    }
 }
 
 /// Points the app at `to`, or removes the pointer when `to` is the default folder.
@@ -741,32 +1044,340 @@ fn set_pointer(config_dir: &Path, default_data_dir: &Path, to: &Path) -> io::Res
     point_to(config_dir, to, Some(default_data_dir))
 }
 
-/// Creates `to` and returns the highest folder that did not exist before, for cleanup.
-fn create_destination(to: &Path) -> io::Result<Option<PathBuf>> {
-    let mut missing_root = None;
-    let mut current = to.to_path_buf();
-    while !current.exists() {
-        missing_root = Some(current.clone());
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        if parent.as_os_str().is_empty() {
-            break;
-        }
-        current = parent.to_path_buf();
-    }
-    fs::create_dir_all(to)?;
-    Ok(missing_root)
+/// Where the staging folder for `to` lives, beside `to` with a deterministic app-owned name.
+fn staging_folder(to: &Path) -> io::Result<PathBuf> {
+    let name = to.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the destination folder has no name",
+        )
+    })?;
+    let mut staging_name = OsString::from(".");
+    staging_name.push(name);
+    staging_name.push(STAGING_SUFFIX);
+    Ok(to.with_file_name(staging_name))
 }
 
-/// Removes everything the failed move copied into `to`, and `to` itself when it was created.
-fn cleanup_destination(to: &Path, existed: bool, created_root: Option<&Path>) {
-    if let Some(root) = created_root {
-        drop(remove_path(root));
-    } else if existed && let Ok(entries) = fs::read_dir(to) {
-        for entry in entries.flatten() {
-            drop(remove_path(&entry.path()));
+/// The parent folder of `to`, using `.` for a bare file name.
+fn destination_parent(to: &Path) -> PathBuf {
+    match to.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// The manifest path inside a staging folder.
+fn manifest_path(staging: &Path) -> PathBuf {
+    staging.join(MANIFEST_FILE)
+}
+
+/// Writes the top-level entry names the staging folder holds, before any commit starts.
+fn write_manifest(staging: &Path, entries: &[OsString]) -> io::Result<()> {
+    let names: Vec<&str> = entries
+        .iter()
+        .map(|name| {
+            name.to_str().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a moved entry name is not valid UTF-8",
+                )
+            })
+        })
+        .collect::<io::Result<_>>()?;
+    let text = serde_json::to_string(&names).map_err(io::Error::other)?;
+    let temporary = staging.join(MANIFEST_TEMP_FILE);
+    fs::write(&temporary, text)?;
+    if let Err(error) = fs::rename(&temporary, manifest_path(staging)) {
+        let cleanup = remove_file_if_present(&temporary);
+        return Err(combine_errors(error, cleanup));
+    }
+    Ok(())
+}
+
+/// Reads the top-level entry names from a staging folder's manifest; a missing one is empty.
+fn read_manifest(staging: &Path) -> io::Result<Vec<OsString>> {
+    let text = match fs::read_to_string(manifest_path(staging)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let names: Vec<String> = serde_json::from_str(&text)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut entries = Vec::with_capacity(names.len());
+    for name in names {
+        let mut parts = Path::new(&name).components();
+        let valid =
+            matches!(parts.next(), Some(std::path::Component::Normal(_))) && parts.next().is_none();
+        if !valid || name == POINTER_FILE || name == PENDING_FILE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the move manifest has an unsafe entry name",
+            ));
         }
+        entries.push(OsString::from(name));
+    }
+    Ok(entries)
+}
+
+/// The top-level names of `from` the move copies, in sorted order.
+fn top_level_entries(from: &Path, config_rel: &Option<PathBuf>) -> io::Result<Vec<OsString>> {
+    let mut names = Vec::new();
+    for entry in sorted_entries(from)? {
+        let name = entry.file_name();
+        let rel = PathBuf::from(&name);
+        if !is_config_file(&rel, config_rel.as_deref()) {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// Copies `from` into staging, verifies every byte and link, then writes the manifest.
+fn prepare_staging(
+    from: &Path,
+    staging: &Path,
+    config_rel: &Option<PathBuf>,
+    hooks: &mut MoveHooks<'_>,
+) -> io::Result<Vec<OsString>> {
+    copy_into(from, staging, config_rel, hooks.copy_file)?;
+    verify_copy(from, staging, config_rel)?;
+    let entries = top_level_entries(from, config_rel)?;
+    write_manifest(staging, &entries)?;
+    Ok(entries)
+}
+
+/// What a destination folder holds at the moment of commit.
+enum DestinationEntries {
+    Empty,
+    ConfigOnly,
+    Other,
+}
+
+/// Inspects a destination folder's entries, counting the app's config files as ignored.
+fn inspect_destination(to: &Path) -> io::Result<DestinationEntries> {
+    let mut has_entry = false;
+    for entry in fs::read_dir(to)? {
+        let entry = entry?;
+        if !is_destination_config_name(&entry.file_name()) {
+            return Ok(DestinationEntries::Other);
+        }
+        has_entry = true;
+    }
+    if has_entry {
+        Ok(DestinationEntries::ConfigOnly)
+    } else {
+        Ok(DestinationEntries::Empty)
+    }
+}
+
+/// Commits a prepared staging folder into `to`, cleaning staging on any failure.
+fn commit_staging(
+    to: &Path,
+    staging: &Path,
+    entries: &[OsString],
+    hooks: &mut MoveHooks<'_>,
+) -> io::Result<()> {
+    let to_exists = match fs::metadata(to) {
+        Ok(metadata) if metadata.is_dir() => true,
+        Ok(_) => {
+            let error = io::Error::new(io::ErrorKind::AlreadyExists, EMPTY_FOLDER_NOTICE);
+            return Err(combine_errors(error, remove_staging(staging)));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(combine_errors(error, remove_staging(staging))),
+    };
+    if !to_exists {
+        return commit_by_rename(to, staging, hooks);
+    }
+    match inspect_destination(to) {
+        Ok(DestinationEntries::Empty) => commit_existing_empty(to, staging, hooks),
+        Ok(DestinationEntries::ConfigOnly) => commit_entries(to, staging, entries, hooks),
+        Ok(DestinationEntries::Other) => {
+            let error = io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the destination folder changed during the move",
+            );
+            Err(combine_errors(error, remove_staging(staging)))
+        }
+        Err(error) => Err(combine_errors(error, remove_staging(staging))),
+    }
+}
+
+/// Commits into a missing destination with one folder rename.
+fn commit_by_rename(to: &Path, staging: &Path, hooks: &mut MoveHooks<'_>) -> io::Result<()> {
+    if let Err(error) = fs::remove_file(manifest_path(staging)) {
+        return Err(combine_errors(error, remove_staging(staging)));
+    }
+    rename_staging_into_place(to, staging, hooks)
+}
+
+/// Commits into an existing empty destination: remove the empty folder, then rename staging.
+fn commit_existing_empty(to: &Path, staging: &Path, hooks: &mut MoveHooks<'_>) -> io::Result<()> {
+    if let Err(error) = fs::remove_file(manifest_path(staging)) {
+        return Err(combine_errors(error, remove_staging(staging)));
+    }
+    match fs::remove_dir(to) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(combine_errors(error, remove_staging(staging))),
+    }
+    rename_staging_into_place(to, staging, hooks)
+}
+
+/// Renames staging to `to`, leaving any folder that appeared meanwhile untouched.
+fn rename_staging_into_place(
+    to: &Path,
+    staging: &Path,
+    hooks: &mut MoveHooks<'_>,
+) -> io::Result<()> {
+    match path_exists(to) {
+        Ok(true) => {
+            let error = io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the destination folder appeared before the move finished",
+            );
+            return Err(combine_errors(error, remove_staging(staging)));
+        }
+        Ok(false) => {}
+        Err(error) => return Err(combine_errors(error, remove_staging(staging))),
+    }
+    if let Err(error) = (hooks.rename)(staging, to) {
+        return Err(combine_errors(error, remove_staging(staging)));
+    }
+    Ok(())
+}
+
+/// Commits into an existing empty or config-only destination entry by entry.
+fn commit_entries(
+    to: &Path,
+    staging: &Path,
+    entries: &[OsString],
+    hooks: &mut MoveHooks<'_>,
+) -> io::Result<()> {
+    match destination_contents(to) {
+        Ok(DestinationContents::Empty) => {}
+        Ok(_) => {
+            let error = io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the destination folder changed during the move",
+            );
+            return Err(combine_errors(error, remove_staging(staging)));
+        }
+        Err(error) => return Err(combine_errors(error, remove_staging(staging))),
+    }
+    let mut moved: Vec<OsString> = Vec::new();
+    for name in entries {
+        let from_entry = staging.join(name);
+        let to_entry = to.join(name);
+        match path_exists(&to_entry) {
+            Ok(false) => {}
+            Ok(true) => {
+                let error = io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "the destination folder changed during the move",
+                );
+                return Err(rollback_entries_error(error, to, staging, &moved));
+            }
+            Err(error) => return Err(rollback_entries_error(error, to, staging, &moved)),
+        }
+        match (hooks.rename)(&from_entry, &to_entry) {
+            Ok(()) => moved.push(name.clone()),
+            Err(error) => return Err(rollback_entries_error(error, to, staging, &moved)),
+        }
+    }
+    if let Err(error) = fs::remove_file(manifest_path(staging)) {
+        return Err(rollback_entries_error(error, to, staging, entries));
+    }
+    match fs::remove_dir(staging) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(rollback_entries_error(error, to, staging, entries)),
+    }
+}
+
+/// Moves already-committed entries back into staging, removes staging, and keeps `primary`.
+fn rollback_entries_error(
+    primary: io::Error,
+    to: &Path,
+    staging: &Path,
+    moved: &[OsString],
+) -> io::Error {
+    let moved_back = move_entries_back(to, staging, moved);
+    let cleanup = remove_staging(staging);
+    let error = combine_errors(primary, moved_back);
+    combine_errors(error, cleanup)
+}
+
+fn move_entries_back(to: &Path, staging: &Path, moved: &[OsString]) -> io::Result<()> {
+    let mut first_error = None;
+    for name in moved.iter().rev() {
+        let from_path = to.join(name);
+        let back_path = staging.join(name);
+        if let Err(error) = fs::rename(&from_path, &back_path)
+            && error.kind() != io::ErrorKind::NotFound
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Removes the staging folder; a missing one is fine.
+fn remove_staging(staging: &Path) -> io::Result<()> {
+    remove_path(staging)
+}
+
+/// Rolls back a stale staging folder: removes only manifest entries from `to`, then staging.
+fn recover_staging(to: &Path, staging: &Path) -> io::Result<()> {
+    let entries = read_manifest(staging)?;
+    for name in entries.iter().rev() {
+        let destination = to.join(name);
+        if path_exists(&destination)? {
+            remove_path(&destination)?;
+        }
+    }
+    remove_staging(staging)
+}
+
+/// Removes only the committed manifest entries after a pointer update failure.
+fn rollback_committed(
+    to: &Path,
+    entries: &[OsString],
+    created_destination: bool,
+) -> io::Result<()> {
+    let mut first_error = None;
+    for name in entries.iter().rev() {
+        if let Err(error) = remove_path(&to.join(name))
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+    if created_destination
+        && let Err(error) = fs::remove_dir(to)
+        && error.kind() != io::ErrorKind::NotFound
+        && error.kind() != io::ErrorKind::DirectoryNotEmpty
+        && first_error.is_none()
+    {
+        first_error = Some(error);
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn combine_errors(primary: io::Error, cleanup: io::Result<()>) -> io::Error {
+    match cleanup {
+        Ok(()) => primary,
+        Err(error) => io::Error::new(
+            primary.kind(),
+            format!("{primary}; cleanup failed: {error}"),
+        ),
     }
 }
 
@@ -792,13 +1403,13 @@ fn read_pointer_bytes(config_dir: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-fn restore_pointer_bytes(config_dir: &Path, previous: Option<&[u8]>) {
+fn restore_pointer_bytes(config_dir: &Path, previous: Option<&[u8]>) -> io::Result<()> {
     let path = pointer_path(config_dir);
     if let Some(bytes) = previous {
-        drop(fs::create_dir_all(config_dir));
-        drop(fs::write(&path, bytes));
+        fs::create_dir_all(config_dir)?;
+        fs::write(&path, bytes)
     } else {
-        drop(remove_file_if_present(&path));
+        remove_file_if_present(&path)
     }
 }
 
@@ -878,8 +1489,16 @@ fn destination_contents(chosen: &Path) -> io::Result<DestinationContents> {
     if !metadata.is_dir() {
         return Ok(DestinationContents::OtherFiles);
     }
-    let mut entries = fs::read_dir(chosen)?;
-    if entries.next().is_none() {
+    let mut has_entry = false;
+    for entry in fs::read_dir(chosen)? {
+        let entry = entry?;
+        if is_destination_config_name(&entry.file_name()) {
+            continue;
+        }
+        has_entry = true;
+        break;
+    }
+    if !has_entry {
         return Ok(DestinationContents::Empty);
     }
     if chosen.join(USER_DB).is_file() {
@@ -887,6 +1506,11 @@ fn destination_contents(chosen: &Path) -> io::Result<DestinationContents> {
     } else {
         Ok(DestinationContents::OtherFiles)
     }
+}
+
+/// Whether `name` is one of the app's own config files at a destination root.
+fn is_destination_config_name(name: &OsStr) -> bool {
+    name == OsStr::new(POINTER_FILE) || name == OsStr::new(PENDING_FILE)
 }
 
 /// The system whose folder rule [`next_to_app_path`] applies.
@@ -916,8 +1540,24 @@ fn next_to_app_path(
 }
 
 fn check_folder_with(folder: &Path, probe: &mut dyn FnMut(&Path) -> io::Result<()>) -> FolderState {
-    let Ok(metadata) = fs::metadata(folder) else {
-        return FolderState::Missing;
+    let mut metadata = |path: &Path| fs::metadata(path);
+    check_folder_with_metadata(folder, &mut metadata, probe)
+}
+
+fn check_folder_with_metadata(
+    folder: &Path,
+    metadata: &mut dyn FnMut(&Path) -> io::Result<fs::Metadata>,
+    probe: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> FolderState {
+    let metadata = match metadata(folder) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            let kind = error.kind();
+            if kind == io::ErrorKind::NotFound || kind == io::ErrorKind::NotADirectory {
+                return FolderState::Missing;
+            }
+            return FolderState::ReadOnly;
+        }
     };
     if !metadata.is_dir() {
         return FolderState::Missing;
@@ -1041,14 +1681,22 @@ impl Gate {
         }
     }
 
-    /// Re-checks the folder through `check`; `Open` when it is now ready.
+    /// Re-checks the folder through `check`; `Open` when it is now ready, after writing the
+    /// pointer and clearing any pending record.
     pub fn try_again(&mut self, check: &mut dyn FnMut(&Path) -> FolderState) -> GateAction {
         self.state = check(&self.folder);
-        if self.state == FolderState::Ready {
-            self.error = None;
-            GateAction::Open(self.folder.clone())
-        } else {
-            GateAction::None
+        if self.state != FolderState::Ready {
+            return GateAction::None;
+        }
+        match self.save_pointer_and_clear_pending() {
+            Ok(()) => {
+                self.error = None;
+                GateAction::Open(self.folder.clone())
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not save the chosen folder: {error}"));
+                GateAction::None
+            }
         }
     }
 
@@ -1057,16 +1705,35 @@ impl Gate {
         let Some(folder) = pick() else {
             return GateAction::None;
         };
-        if let Err(error) = clear_change(&self.config_dir) {
-            self.error = Some(format!("Could not save the chosen folder: {error}"));
+        let state = check_folder(&folder);
+        if state != FolderState::Ready {
+            self.folder = folder;
+            self.state = state;
+            self.error = None;
             return GateAction::None;
         }
-        if let Err(error) = write_pointer(&self.config_dir, &folder) {
-            self.error = Some(format!("Could not save the chosen folder: {error}"));
-            return GateAction::None;
+        let previous_folder = self.folder.clone();
+        let previous_state = self.state;
+        self.folder = folder;
+        self.state = state;
+        match self.save_pointer_and_clear_pending() {
+            Ok(()) => {
+                self.error = None;
+                GateAction::Open(self.folder.clone())
+            }
+            Err(error) => {
+                self.folder = previous_folder;
+                self.state = previous_state;
+                self.error = Some(format!("Could not save the chosen folder: {error}"));
+                GateAction::None
+            }
         }
-        self.error = None;
-        GateAction::Open(folder)
+    }
+
+    /// Writes the pointer to the shown folder, then clears any pending record.
+    fn save_pointer_and_clear_pending(&self) -> io::Result<()> {
+        write_pointer(&self.config_dir, &self.folder)?;
+        clear_change(&self.config_dir)
     }
 
     /// The action for Quit: close without opening the app.
@@ -1166,7 +1833,9 @@ pub fn gate_view(ui: &mut Ui, style: &Style, gate: &Gate) -> GateRequest {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::BTreeMap;
+    use std::ffi::OsString;
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
@@ -1265,6 +1934,13 @@ mod tests {
         }
     }
 
+    fn copy_full(from: &Path, to: &Path) -> io::Result<()> {
+        fs::create_dir_all(to)?;
+        super::copy_into(from, to, &None, &mut |source: &Path, dest: &Path| {
+            fs::copy(source, dest)
+        })
+    }
+
     #[test]
     fn move_moves_every_entry_and_leaves_only_the_pointer_in_the_old_folder() {
         let tree = Tree::new();
@@ -1272,7 +1948,7 @@ mod tests {
         write_pointer(&tree.old, &tree.old).expect("pointer inside source");
         let before = Tree::snapshot(&tree.old);
 
-        let moved = move_data(&tree.old, &tree.new, &tree.old).expect("moves");
+        let moved = move_data(&tree.old, &tree.new, &tree.old, None).expect("moves");
         assert_eq!(moved, tree.new);
 
         for (rel, bytes) in &before {
@@ -1787,7 +2463,7 @@ mod tests {
 
     fn gate_harness(gate: Gate) -> Harness<'static, GateUi> {
         let style = Style::eve_dense();
-        let ready = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ready = std::rc::Rc::new(Cell::new(false));
         Harness::builder()
             .with_size(vec2(620.0, 260.0))
             .build_ui_state(
@@ -1855,6 +2531,7 @@ mod tests {
     #[test]
     fn gate_reports_a_pointer_write_failure_on_choose_folder() {
         let tree = Tree::new();
+        fs::create_dir_all(&tree.new).expect("picked folder");
         fs::remove_dir_all(&tree.config).expect("remove config dir");
         fs::write(&tree.config, b"a file where the config folder goes").expect("file");
         let mut gate = Gate::new(tree.config.clone(), tree.old.clone(), FolderState::Missing);
@@ -1885,5 +2562,960 @@ mod tests {
         assert_eq!(notices[0].level, Level::Notice);
         clear_pointer(&tree.config).expect("clear pointer");
         clear_change(&tree.config).expect("clear change");
+    }
+
+    #[test]
+    fn moving_back_to_the_default_folder_ignores_pointer_and_pending_files() {
+        let tree = Tree::new();
+        let default = tree.dir.path().join("default");
+        fs::create_dir_all(&default).expect("default");
+        tree.populate();
+        let before = Tree::snapshot(&tree.old);
+        write_pointer(&default, &tree.old).expect("pointer in default");
+        write_change(
+            &default,
+            &FolderChange::Move {
+                from: tree.old.clone(),
+                to: default.clone(),
+            },
+        )
+        .expect("pending in default");
+
+        assert_eq!(
+            check_destination(&tree.old, &default),
+            DestinationCheck::Move,
+            "the pointer and pending files are ignored at the destination"
+        );
+        let start = prepare_start(&default, &default);
+
+        assert_eq!(
+            start,
+            Start::Open {
+                data_dir: default.clone(),
+                notices: vec![Notice::info(moved_notice(&default))],
+            }
+        );
+        assert_eq!(Tree::snapshot(&default), before);
+        assert_eq!(fs::read_dir(&tree.old).expect("old").count(), 0);
+        assert_eq!(read_pointer(&default), None);
+        assert_eq!(read_change(&default).expect("read change"), None);
+        assert!(!super::staging_folder(&default).expect("staging").exists());
+    }
+
+    #[test]
+    fn delete_old_failure_is_retried_then_succeeds() {
+        let tree = Tree::new();
+        tree.populate();
+        write_pointer(&tree.config, &tree.old).expect("pointer");
+        let before = Tree::snapshot(&tree.old);
+        let fail = Cell::new(true);
+        let mut sleep_calls = 0_usize;
+        let mut copy = |source: &Path, dest: &Path| fs::copy(source, dest);
+        let mut sleep = |_: Duration| sleep_calls += 1;
+        let mut rename = |from: &Path, to: &Path| fs::rename(from, to);
+        let mut remove_file = |path: &Path| {
+            if fail.replace(false) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "busy"));
+            }
+            fs::remove_file(path)
+        };
+        let mut remove_dir_all = |path: &Path| {
+            if fail.replace(false) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "busy"));
+            }
+            fs::remove_dir_all(path)
+        };
+        let mut hooks = super::MoveHooks {
+            copy_file: &mut copy,
+            sleep: &mut sleep,
+            rename: &mut rename,
+            remove_old_file: &mut remove_file,
+            remove_old_dir_all: &mut remove_dir_all,
+        };
+
+        let moved =
+            super::move_data_with_hooks(&tree.old, &tree.new, &tree.config, None, &mut hooks)
+                .expect("moves after retry");
+
+        assert_eq!(moved, tree.new);
+        assert_eq!(sleep_calls, 1);
+        assert_eq!(Tree::snapshot(&tree.new), before);
+        assert_eq!(fs::read_dir(&tree.old).expect("old").count(), 0);
+        assert_eq!(read_pointer(&tree.config), Some(tree.new.clone()));
+    }
+
+    #[test]
+    fn permanent_delete_failure_keeps_the_new_copy_and_pointer_and_succeeds() {
+        let tree = Tree::new();
+        tree.populate();
+        write_pointer(&tree.config, &tree.old).expect("pointer");
+        let before = Tree::snapshot(&tree.old);
+        let mut sleep_calls = 0_usize;
+        let mut copy = |source: &Path, dest: &Path| fs::copy(source, dest);
+        let mut sleep = |_: Duration| sleep_calls += 1;
+        let mut rename = |from: &Path, to: &Path| fs::rename(from, to);
+        let mut remove_file = |_: &Path| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "still open",
+            ))
+        };
+        let mut remove_dir_all = |_: &Path| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "still open",
+            ))
+        };
+        let mut hooks = super::MoveHooks {
+            copy_file: &mut copy,
+            sleep: &mut sleep,
+            rename: &mut rename,
+            remove_old_file: &mut remove_file,
+            remove_old_dir_all: &mut remove_dir_all,
+        };
+
+        let moved =
+            super::move_data_with_hooks(&tree.old, &tree.new, &tree.config, None, &mut hooks)
+                .expect("the complete copy is kept");
+
+        assert_eq!(moved, tree.new);
+        assert_eq!(
+            sleep_calls,
+            usize::try_from(super::MOVE_RETRIES).expect("fits")
+        );
+        assert_eq!(Tree::snapshot(&tree.new), before);
+        assert_eq!(
+            Tree::snapshot(&tree.old),
+            before,
+            "the old copy is left alone"
+        );
+        assert_eq!(read_pointer(&tree.config), Some(tree.new.clone()));
+        assert!(!super::staging_folder(&tree.new).expect("staging").exists());
+    }
+
+    #[test]
+    fn an_interrupted_move_with_staging_recovers_on_the_next_start() {
+        let tree = Tree::new();
+        tree.populate();
+        let before = Tree::snapshot(&tree.old);
+        write_pointer(&tree.config, &tree.old).expect("pointer");
+        write_change(
+            &tree.config,
+            &FolderChange::Move {
+                from: tree.old.clone(),
+                to: tree.new.clone(),
+            },
+        )
+        .expect("pending");
+        let staging = super::staging_folder(&tree.new).expect("staging path");
+        fs::create_dir_all(&staging).expect("staging");
+        fs::write(staging.join("user.sqlite"), b"partial").expect("partial");
+        super::write_manifest(&staging, &[OsString::from("user.sqlite")]).expect("manifest");
+
+        let start = prepare_start(&tree.config, &tree.dir.path().join("default"));
+
+        assert_eq!(
+            start,
+            Start::Open {
+                data_dir: tree.new.clone(),
+                notices: vec![Notice::info(moved_notice(&tree.new))],
+            }
+        );
+        assert_eq!(Tree::snapshot(&tree.new), before);
+        assert_eq!(fs::read_dir(&tree.old).expect("old").count(), 0);
+        assert_eq!(read_pointer(&tree.config), Some(tree.new.clone()));
+        assert_eq!(read_change(&tree.config).expect("read change"), None);
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn stale_staging_and_partial_destination_are_rolled_back_and_retried() {
+        let tree = Tree::new();
+        let default = tree.dir.path().join("default");
+        fs::create_dir_all(&default).expect("default");
+        tree.populate();
+        let before = Tree::snapshot(&tree.old);
+        write_pointer(&default, &tree.old).expect("pointer");
+        write_change(
+            &default,
+            &FolderChange::Move {
+                from: tree.old.clone(),
+                to: default.clone(),
+            },
+        )
+        .expect("pending");
+        let staging = super::staging_folder(&default).expect("staging path");
+        fs::create_dir_all(staging.join("esi")).expect("staging esi");
+        super::write_manifest(
+            &staging,
+            &[OsString::from("esi"), OsString::from("user.sqlite")],
+        )
+        .expect("manifest");
+        fs::create_dir_all(default.join("esi")).expect("partial esi");
+        fs::write(default.join("user.sqlite"), b"user-bytes").expect("partial db");
+
+        let start = prepare_start(&default, &default);
+
+        assert_eq!(
+            start,
+            Start::Open {
+                data_dir: default.clone(),
+                notices: vec![Notice::info(moved_notice(&default))],
+            }
+        );
+        assert_eq!(Tree::snapshot(&default), before);
+        assert_eq!(fs::read_dir(&tree.old).expect("old").count(), 0);
+        assert_eq!(read_pointer(&default), None);
+        assert_eq!(read_change(&default).expect("read change"), None);
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn stale_staging_rollback_keeps_unrelated_destination_files() {
+        let tree = Tree::new();
+        let default = tree.dir.path().join("default");
+        fs::create_dir_all(&default).expect("default");
+        tree.populate();
+        let before = Tree::snapshot(&tree.old);
+        write_pointer(&default, &tree.old).expect("pointer");
+        write_change(
+            &default,
+            &FolderChange::Move {
+                from: tree.old.clone(),
+                to: default.clone(),
+            },
+        )
+        .expect("pending");
+        let staging = super::staging_folder(&default).expect("staging path");
+        fs::create_dir_all(&staging).expect("staging");
+        super::write_manifest(&staging, &[OsString::from("user.sqlite")]).expect("manifest");
+        fs::write(default.join("user.sqlite"), b"user-bytes").expect("partial db");
+        fs::write(default.join("keep.txt"), b"keep").expect("unrelated");
+
+        let start = prepare_start(&default, &default);
+
+        let expected = move_failed_notice(&default, &tree.old, "Choose an empty folder");
+        assert_eq!(
+            start,
+            Start::Open {
+                data_dir: tree.old.clone(),
+                notices: vec![Notice::error(expected)],
+            }
+        );
+        assert_eq!(Tree::snapshot(&tree.old), before);
+        assert_eq!(fs::read(default.join("keep.txt")).expect("keep"), b"keep");
+        assert!(!default.join("user.sqlite").exists());
+        assert!(!staging.exists());
+        assert_eq!(read_pointer(&default).as_deref(), Some(tree.old.as_path()));
+        assert_eq!(read_change(&default).expect("read change"), None);
+    }
+
+    #[test]
+    fn complete_destination_with_pending_record_finishes_without_recopying() {
+        let tree = Tree::new();
+        tree.populate();
+        copy_full(&tree.old, &tree.new).expect("complete copy");
+        let before = Tree::snapshot(&tree.new);
+        write_pointer(&tree.config, &tree.old).expect("pointer");
+        write_change(
+            &tree.config,
+            &FolderChange::Move {
+                from: tree.old.clone(),
+                to: tree.new.clone(),
+            },
+        )
+        .expect("pending");
+        let mut probe = |_: &Path| Ok(());
+        let mut copy_hook = |_: &Path, _: &Path| -> io::Result<u64> {
+            panic!("a complete destination is not copied again");
+        };
+        let mut sleep = |_: Duration| panic!("no retry is needed");
+
+        let start = prepare_start_with(
+            &tree.config,
+            &tree.dir.path().join("default"),
+            &mut probe,
+            &mut copy_hook,
+            &mut sleep,
+        );
+
+        assert_eq!(
+            start,
+            Start::Open {
+                data_dir: tree.new.clone(),
+                notices: vec![Notice::info(moved_notice(&tree.new))],
+            }
+        );
+        assert_eq!(Tree::snapshot(&tree.new), before);
+        assert_eq!(fs::read_dir(&tree.old).expect("old").count(), 0);
+        assert_eq!(read_pointer(&tree.config), Some(tree.new.clone()));
+        assert_eq!(read_change(&tree.config).expect("read change"), None);
+    }
+
+    #[test]
+    fn commit_failure_moves_entries_back_and_keeps_unrelated_file() {
+        let tree = Tree::new();
+        tree.populate();
+        fs::create_dir_all(&tree.new).expect("config-only destination");
+        fs::write(tree.new.join(super::POINTER_FILE), b"pointer").expect("dest pointer");
+        fs::write(tree.new.join(super::PENDING_FILE), b"pending").expect("dest pending");
+        write_pointer(&tree.config, &tree.old).expect("pointer");
+        let before = Tree::snapshot(&tree.old);
+        let new_for_hook = tree.new.clone();
+        let mut calls = 0_usize;
+        let mut copy = |source: &Path, dest: &Path| fs::copy(source, dest);
+        let mut sleep = |_: Duration| panic!("a plain failure does not retry");
+        let mut rename = |from: &Path, to: &Path| -> io::Result<()> {
+            calls += 1;
+            if calls == 1 {
+                fs::rename(from, to)?;
+                fs::write(new_for_hook.join("keep.txt"), b"keep")?;
+                Ok(())
+            } else {
+                Err(io::Error::other("commit failed"))
+            }
+        };
+        let mut remove_file = |path: &Path| fs::remove_file(path);
+        let mut remove_dir_all = |path: &Path| fs::remove_dir_all(path);
+        let mut hooks = super::MoveHooks {
+            copy_file: &mut copy,
+            sleep: &mut sleep,
+            rename: &mut rename,
+            remove_old_file: &mut remove_file,
+            remove_old_dir_all: &mut remove_dir_all,
+        };
+
+        let error =
+            super::move_data_with_hooks(&tree.old, &tree.new, &tree.config, None, &mut hooks)
+                .expect_err("commit fails");
+
+        assert_eq!(error.to_string(), "commit failed");
+        let mut names: Vec<String> = fs::read_dir(&tree.new)
+            .expect("new")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                super::PENDING_FILE.to_owned(),
+                super::POINTER_FILE.to_owned(),
+                "keep.txt".to_owned(),
+            ]
+        );
+        assert_eq!(fs::read(tree.new.join("keep.txt")).expect("keep"), b"keep");
+        assert_eq!(
+            fs::read(tree.new.join(super::POINTER_FILE)).expect("dest pointer"),
+            b"pointer"
+        );
+        assert_eq!(
+            fs::read(tree.new.join(super::PENDING_FILE)).expect("dest pending"),
+            b"pending"
+        );
+        assert_eq!(Tree::snapshot(&tree.old), before);
+        assert_eq!(read_pointer(&tree.config), Some(tree.old.clone()));
+        assert!(!super::staging_folder(&tree.new).expect("staging").exists());
+    }
+
+    #[test]
+    fn empty_destination_commit_failure_leaves_unrelated_file_and_no_app_files() {
+        let tree = Tree::new();
+        tree.populate();
+        fs::create_dir_all(&tree.new).expect("empty destination");
+        write_pointer(&tree.config, &tree.old).expect("pointer");
+        let before = Tree::snapshot(&tree.old);
+        let new_for_hook = tree.new.clone();
+        let mut calls = 0_usize;
+        let mut copy = |source: &Path, dest: &Path| fs::copy(source, dest);
+        let mut sleep = |_: Duration| panic!("a plain failure does not retry");
+        let mut rename = |_: &Path, _: &Path| -> io::Result<()> {
+            calls += 1;
+            fs::create_dir_all(&new_for_hook)?;
+            fs::write(new_for_hook.join("keep.txt"), b"keep")?;
+            Err(io::Error::other("commit failed"))
+        };
+        let mut remove_file = |path: &Path| fs::remove_file(path);
+        let mut remove_dir_all = |path: &Path| fs::remove_dir_all(path);
+        let mut hooks = super::MoveHooks {
+            copy_file: &mut copy,
+            sleep: &mut sleep,
+            rename: &mut rename,
+            remove_old_file: &mut remove_file,
+            remove_old_dir_all: &mut remove_dir_all,
+        };
+
+        let error =
+            super::move_data_with_hooks(&tree.old, &tree.new, &tree.config, None, &mut hooks)
+                .expect_err("commit fails");
+
+        assert_eq!(error.to_string(), "commit failed");
+        assert_eq!(calls, 1);
+        let names: Vec<String> = fs::read_dir(&tree.new)
+            .expect("new")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, vec!["keep.txt".to_owned()]);
+        assert_eq!(Tree::snapshot(&tree.old), before);
+        assert_eq!(read_pointer(&tree.config), Some(tree.old.clone()));
+        assert!(!super::staging_folder(&tree.new).expect("staging").exists());
+    }
+
+    #[test]
+    fn copy_failure_keeps_unrelated_destination_file_and_old_data() {
+        let tree = Tree::new();
+        tree.populate();
+        fs::create_dir_all(&tree.new).expect("empty destination");
+        write_pointer(&tree.config, &tree.old).expect("pointer");
+        let before = Tree::snapshot(&tree.old);
+        let new_for_hook = tree.new.clone();
+        let mut copy = |_: &Path, _: &Path| -> io::Result<u64> {
+            fs::write(new_for_hook.join("keep.txt"), b"keep")?;
+            Err(io::Error::other("disk full"))
+        };
+        let mut sleep = |_: Duration| panic!("a plain failure does not retry");
+
+        let error = move_data_with(
+            &tree.old,
+            &tree.new,
+            &tree.config,
+            None,
+            &mut copy,
+            &mut sleep,
+        )
+        .expect_err("copy fails");
+
+        assert_eq!(error.to_string(), "disk full");
+        let names: Vec<String> = fs::read_dir(&tree.new)
+            .expect("new")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, vec!["keep.txt".to_owned()]);
+        assert_eq!(Tree::snapshot(&tree.old), before);
+        assert_eq!(read_pointer(&tree.config), Some(tree.old.clone()));
+        assert!(!super::staging_folder(&tree.new).expect("staging").exists());
+    }
+
+    #[test]
+    fn pending_use_to_a_file_shows_the_gate_and_keeps_pending() {
+        let tree = Tree::new();
+        fs::create_dir_all(&tree.old).expect("old");
+        fs::write(tree.old.join("keep.txt"), b"old").expect("old file");
+        write_pointer(&tree.config, &tree.old).expect("pointer");
+        fs::write(&tree.new, b"not a folder").expect("file");
+        write_change(
+            &tree.config,
+            &FolderChange::Use {
+                to: tree.new.clone(),
+            },
+        )
+        .expect("pending");
+
+        let start = prepare_start(&tree.config, &tree.dir.path().join("default"));
+
+        assert_eq!(
+            start,
+            Start::Gate {
+                folder: tree.new.clone(),
+                state: FolderState::Missing,
+                notices: Vec::new(),
+            }
+        );
+        assert_eq!(read_pointer(&tree.config), Some(tree.old.clone()));
+        assert_eq!(
+            read_change(&tree.config).expect("read change"),
+            Some(FolderChange::Use {
+                to: tree.new.clone(),
+            })
+        );
+        assert_eq!(fs::read(tree.old.join("keep.txt")).expect("old"), b"old");
+    }
+
+    #[test]
+    fn pending_use_to_a_read_only_folder_shows_the_gate_and_keeps_pending() {
+        let tree = Tree::new();
+        fs::create_dir_all(&tree.old).expect("old");
+        fs::create_dir_all(&tree.new).expect("new");
+        fs::write(tree.new.join("user.sqlite"), b"existing").expect("db");
+        write_pointer(&tree.config, &tree.old).expect("pointer");
+        write_change(
+            &tree.config,
+            &FolderChange::Use {
+                to: tree.new.clone(),
+            },
+        )
+        .expect("pending");
+        let target = tree.new.clone();
+        let mut probe = |path: &Path| {
+            if path == target {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "no"))
+            } else {
+                Ok(())
+            }
+        };
+        let mut copy = |_: &Path, _: &Path| -> io::Result<u64> { panic!("no copy") };
+        let mut sleep = |_: Duration| panic!("no sleep");
+
+        let start = prepare_start_with(
+            &tree.config,
+            &tree.dir.path().join("default"),
+            &mut probe,
+            &mut copy,
+            &mut sleep,
+        );
+
+        assert_eq!(
+            start,
+            Start::Gate {
+                folder: tree.new.clone(),
+                state: FolderState::ReadOnly,
+                notices: Vec::new(),
+            }
+        );
+        assert_eq!(read_pointer(&tree.config), Some(tree.old.clone()));
+        assert_eq!(
+            read_change(&tree.config).expect("read change"),
+            Some(FolderChange::Use {
+                to: tree.new.clone(),
+            })
+        );
+    }
+
+    #[test]
+    fn gate_try_again_writes_pointer_and_clears_pending_when_ready() {
+        let tree = Tree::new();
+        fs::create_dir_all(&tree.new).expect("new");
+        write_change(
+            &tree.config,
+            &FolderChange::Use {
+                to: tree.new.clone(),
+            },
+        )
+        .expect("pending");
+        let mut gate = Gate::new(tree.config.clone(), tree.new.clone(), FolderState::Missing);
+
+        assert_eq!(
+            gate.try_again(&mut |_| FolderState::Missing),
+            GateAction::None
+        );
+        assert_eq!(
+            read_change(&tree.config).expect("read change"),
+            Some(FolderChange::Use {
+                to: tree.new.clone(),
+            })
+        );
+        assert_eq!(
+            gate.try_again(&mut |_| FolderState::Ready),
+            GateAction::Open(tree.new.clone())
+        );
+        assert_eq!(read_pointer(&tree.config), Some(tree.new.clone()));
+        assert_eq!(read_change(&tree.config).expect("read change"), None);
+    }
+
+    #[test]
+    fn gate_try_again_keeps_pending_when_the_pointer_cannot_be_written() {
+        let tree = Tree::new();
+        fs::create_dir_all(&tree.new).expect("new");
+        write_change(
+            &tree.config,
+            &FolderChange::Use {
+                to: tree.new.clone(),
+            },
+        )
+        .expect("pending");
+        fs::create_dir(super::pointer_path(&tree.config)).expect("block pointer");
+        let mut gate = Gate::new(tree.config.clone(), tree.new.clone(), FolderState::Missing);
+
+        let action = gate.try_again(&mut |_| FolderState::Ready);
+
+        assert_eq!(action, GateAction::None);
+        assert!(gate.error().is_some());
+        assert_eq!(
+            read_change(&tree.config).expect("read change"),
+            Some(FolderChange::Use {
+                to: tree.new.clone(),
+            })
+        );
+    }
+
+    #[test]
+    fn gate_choose_folder_with_a_non_directory_updates_the_gate_and_writes_nothing() {
+        let tree = Tree::new();
+        let picked = tree.dir.path().join("picked-file");
+        fs::write(&picked, b"not a folder").expect("file");
+        write_change(
+            &tree.config,
+            &FolderChange::Use {
+                to: tree.old.clone(),
+            },
+        )
+        .expect("pending");
+        let mut gate = Gate::new(tree.config.clone(), tree.old.clone(), FolderState::Missing);
+        let mut pick = || Some(picked.clone());
+
+        let action = gate.choose_folder(&mut pick);
+
+        assert_eq!(action, GateAction::None);
+        assert_eq!(gate.folder(), picked.as_path());
+        assert_eq!(gate.state(), FolderState::Missing);
+        assert_eq!(gate.message(), super::missing_message(&picked));
+        assert_eq!(gate.error(), None);
+        assert_eq!(read_pointer(&tree.config), None);
+        assert_eq!(
+            read_change(&tree.config).expect("read change"),
+            Some(FolderChange::Use {
+                to: tree.old.clone(),
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_choose_folder_with_a_read_only_unix_pick_shows_read_only_message() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if running_as_root() {
+            return;
+        }
+        let tree = Tree::new();
+        let picked = tree.dir.path().join("read-only");
+        fs::create_dir_all(&picked).expect("picked");
+        fs::set_permissions(&picked, fs::Permissions::from_mode(0o555)).expect("chmod");
+        let mut gate = Gate::new(tree.config.clone(), tree.old.clone(), FolderState::Missing);
+        let mut pick = || Some(picked.clone());
+
+        let action = gate.choose_folder(&mut pick);
+        fs::set_permissions(&picked, fs::Permissions::from_mode(0o755)).expect("chmod back");
+
+        assert_eq!(action, GateAction::None);
+        assert_eq!(gate.folder(), picked.as_path());
+        assert_eq!(gate.state(), FolderState::ReadOnly);
+        assert_eq!(gate.message(), super::read_only_message(&picked));
+        assert_eq!(read_pointer(&tree.config), None);
+        assert!(!super::pending_path(&tree.config).exists());
+    }
+
+    #[test]
+    fn gate_choose_folder_pointer_failure_keeps_pending() {
+        let tree = Tree::new();
+        fs::create_dir_all(&tree.new).expect("new");
+        write_change(
+            &tree.config,
+            &FolderChange::Use {
+                to: tree.old.clone(),
+            },
+        )
+        .expect("pending");
+        fs::create_dir(super::pointer_path(&tree.config)).expect("block pointer");
+        let mut gate = Gate::new(tree.config.clone(), tree.old.clone(), FolderState::Missing);
+        let mut pick = || Some(tree.new.clone());
+
+        let action = gate.choose_folder(&mut pick);
+
+        assert_eq!(action, GateAction::None);
+        assert!(gate.error().is_some());
+        assert_eq!(
+            read_change(&tree.config).expect("read change"),
+            Some(FolderChange::Use {
+                to: tree.old.clone(),
+            })
+        );
+    }
+
+    #[test]
+    fn pending_move_with_missing_source_uses_ready_destination_with_app_data() {
+        let tree = Tree::new();
+        fs::create_dir_all(&tree.new).expect("destination");
+        fs::write(tree.new.join("user.sqlite"), b"existing").expect("db");
+        write_pointer(&tree.config, &tree.old).expect("pointer");
+        write_change(
+            &tree.config,
+            &FolderChange::Move {
+                from: tree.old.clone(),
+                to: tree.new.clone(),
+            },
+        )
+        .expect("pending");
+
+        let start = prepare_start(&tree.config, &tree.dir.path().join("default"));
+
+        assert_eq!(
+            start,
+            Start::Open {
+                data_dir: tree.new.clone(),
+                notices: vec![Notice::info(moved_notice(&tree.new))],
+            }
+        );
+        assert_eq!(read_pointer(&tree.config), Some(tree.new.clone()));
+        assert_eq!(read_change(&tree.config).expect("read change"), None);
+        assert!(!tree.old.exists(), "the missing source is not created");
+        assert_eq!(
+            fs::read(tree.new.join("user.sqlite")).expect("db"),
+            b"existing"
+        );
+    }
+
+    #[test]
+    fn pending_move_with_missing_source_to_default_clears_the_pointer() {
+        let tree = Tree::new();
+        let default = tree.dir.path().join("default");
+        fs::create_dir_all(&default).expect("default");
+        fs::write(default.join("user.sqlite"), b"existing").expect("db");
+        write_pointer(&tree.config, &tree.old).expect("pointer");
+        write_change(
+            &tree.config,
+            &FolderChange::Move {
+                from: tree.old.clone(),
+                to: default.clone(),
+            },
+        )
+        .expect("pending");
+
+        let start = prepare_start(&tree.config, &default);
+
+        assert_eq!(
+            start,
+            Start::Open {
+                data_dir: default.clone(),
+                notices: vec![Notice::info(moved_notice(&default))],
+            }
+        );
+        assert_eq!(read_pointer(&tree.config), None);
+        assert_eq!(read_change(&tree.config).expect("read change"), None);
+        assert!(!tree.old.exists());
+    }
+
+    #[test]
+    fn pending_move_with_missing_source_without_data_shows_gate_and_keeps_pending() {
+        let tree = Tree::new();
+        write_pointer(&tree.config, &tree.old).expect("pointer");
+        write_change(
+            &tree.config,
+            &FolderChange::Move {
+                from: tree.old.clone(),
+                to: tree.new.clone(),
+            },
+        )
+        .expect("pending");
+
+        let start = prepare_start(&tree.config, &tree.dir.path().join("default"));
+
+        assert_eq!(
+            start,
+            Start::Gate {
+                folder: tree.old.clone(),
+                state: FolderState::Missing,
+                notices: Vec::new(),
+            }
+        );
+        assert!(!tree.old.exists(), "the missing source is not created");
+        assert_eq!(read_pointer(&tree.config), Some(tree.old.clone()));
+        assert_eq!(
+            read_change(&tree.config).expect("read change"),
+            Some(FolderChange::Move {
+                from: tree.old.clone(),
+                to: tree.new.clone(),
+            })
+        );
+        let mut gate = Gate::new(tree.config.clone(), tree.old.clone(), FolderState::Missing);
+        fs::create_dir_all(&tree.old).expect("source appears");
+        assert_eq!(
+            gate.try_again(&mut check_folder),
+            GateAction::Open(tree.old.clone())
+        );
+        assert_eq!(read_pointer(&tree.config), Some(tree.old.clone()));
+        assert_eq!(read_change(&tree.config).expect("read change"), None);
+    }
+
+    #[test]
+    fn same_length_wrong_bytes_fail_copy_verification() {
+        let tree = Tree::new();
+        tree.populate();
+        write_pointer(&tree.config, &tree.old).expect("pointer");
+        let before = Tree::snapshot(&tree.old);
+        let mut copy = |from: &Path, to: &Path| -> io::Result<u64> {
+            let len = fs::copy(from, to)?;
+            if from.file_name() == Some(std::ffi::OsStr::new("user.sqlite")) {
+                let size = usize::try_from(len).expect("fits");
+                fs::write(to, vec![b'X'; size])?;
+            }
+            Ok(len)
+        };
+        let mut sleep = |_: Duration| panic!("a mismatch is not retried");
+
+        let error = move_data_with(
+            &tree.old,
+            &tree.new,
+            &tree.config,
+            None,
+            &mut copy,
+            &mut sleep,
+        )
+        .expect_err("wrong bytes fail");
+
+        assert!(error.to_string().contains("did not match"), "{error}");
+        assert_eq!(Tree::snapshot(&tree.old), before);
+        assert!(!tree.new.exists());
+        assert_eq!(read_pointer(&tree.config), Some(tree.old.clone()));
+        assert!(!super::staging_folder(&tree.new).expect("staging").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_entry_is_copied_with_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let tree = Tree::new();
+        tree.populate();
+        symlink(Path::new("esi/characters.json"), tree.old.join("a-link")).expect("symlink");
+        write_pointer(&tree.config, &tree.old).expect("pointer");
+
+        let moved = move_data(&tree.old, &tree.new, &tree.config, None).expect("moves");
+
+        assert_eq!(moved, tree.new);
+        let link = tree.new.join("a-link");
+        assert!(
+            fs::symlink_metadata(&link)
+                .expect("link")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(&link).expect("target"),
+            PathBuf::from("esi/characters.json")
+        );
+        assert_eq!(fs::read(&link).expect("follows target"), b"chars");
+        assert_eq!(fs::read_dir(&tree.old).expect("old").count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_with_a_different_target_fails_verification() {
+        use std::os::unix::fs::symlink;
+
+        let tree = Tree::new();
+        tree.populate();
+        symlink(Path::new("esi/characters.json"), tree.old.join("a-link")).expect("symlink");
+        write_pointer(&tree.config, &tree.old).expect("pointer");
+        let before = Tree::snapshot(&tree.old);
+        let staging = super::staging_folder(&tree.new).expect("staging");
+        let staging_for_hook = staging.clone();
+        let mut changed = false;
+        let mut copy = |from: &Path, to: &Path| -> io::Result<u64> {
+            let len = fs::copy(from, to)?;
+            if !changed {
+                changed = true;
+                let link = staging_for_hook.join("a-link");
+                fs::remove_file(&link)?;
+                symlink(Path::new("target-other"), &link)?;
+            }
+            Ok(len)
+        };
+        let mut sleep = |_: Duration| panic!("a mismatch is not retried");
+
+        let error = move_data_with(
+            &tree.old,
+            &tree.new,
+            &tree.config,
+            None,
+            &mut copy,
+            &mut sleep,
+        )
+        .expect_err("different link target fails");
+
+        assert!(error.to_string().contains("did not match"), "{error}");
+        assert_eq!(Tree::snapshot(&tree.old), before);
+        assert!(!tree.new.exists());
+        assert_eq!(read_pointer(&tree.config), Some(tree.old.clone()));
+        assert!(!staging.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_special_file_fails_the_move_before_touching_the_old_folder() {
+        use std::os::unix::fs::FileTypeExt;
+        use std::os::unix::net::UnixListener;
+
+        let tree = Tree::new();
+        tree.populate();
+        let before = Tree::snapshot(&tree.old);
+        let _listener = UnixListener::bind(tree.old.join("socket")).expect("socket");
+        write_pointer(&tree.config, &tree.old).expect("pointer");
+
+        let error =
+            move_data(&tree.old, &tree.new, &tree.config, None).expect_err("special file fails");
+
+        assert!(error.to_string().contains("special file"), "{error}");
+        assert!(
+            fs::symlink_metadata(tree.old.join("socket"))
+                .expect("socket")
+                .file_type()
+                .is_socket()
+        );
+        for (rel, bytes) in &before {
+            let target = tree.old.join(rel);
+            match bytes {
+                Some(content) => {
+                    assert_eq!(&fs::read(&target).expect("old file"), content, "{rel}");
+                }
+                None => assert!(target.is_dir(), "{rel} is a directory"),
+            }
+        }
+        assert!(!tree.new.exists());
+        assert_eq!(read_pointer(&tree.config), Some(tree.old.clone()));
+        assert!(!super::staging_folder(&tree.new).expect("staging").exists());
+    }
+
+    #[test]
+    fn a_permission_error_checking_the_folder_is_reported_as_read_only() {
+        let folder = Path::new("/not/used");
+        let mut probe = |_: &Path| Ok(());
+        let mut denied = |_: &Path| Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
+        assert_eq!(
+            super::check_folder_with_metadata(folder, &mut denied, &mut probe),
+            FolderState::ReadOnly
+        );
+        let mut missing = |_: &Path| Err(io::Error::new(io::ErrorKind::NotFound, "gone"));
+        assert_eq!(
+            super::check_folder_with_metadata(folder, &mut missing, &mut probe),
+            FolderState::Missing
+        );
+        let mut not_dir = |_: &Path| Err(io::Error::new(io::ErrorKind::NotADirectory, "file"));
+        assert_eq!(
+            super::check_folder_with_metadata(folder, &mut not_dir, &mut probe),
+            FolderState::Missing
+        );
+    }
+
+    #[test]
+    fn move_data_to_the_default_folder_clears_the_pointer() {
+        let tree = Tree::new();
+        tree.populate();
+        let before = Tree::snapshot(&tree.old);
+        write_pointer(&tree.config, &tree.old).expect("pointer");
+
+        let moved = move_data(&tree.old, &tree.new, &tree.config, Some(&tree.new)).expect("moves");
+
+        assert_eq!(moved, tree.new);
+        assert_eq!(read_pointer(&tree.config), None);
+        assert_eq!(Tree::snapshot(&tree.new), before);
+        assert_eq!(fs::read_dir(&tree.old).expect("old").count(), 0);
     }
 }
