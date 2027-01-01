@@ -993,3 +993,29 @@ fn a_record_still_waiting_when_the_app_closes_is_written_once() {
         "the worker writes no second one"
     );
 }
+
+#[test]
+fn a_character_removed_while_its_record_waits_does_not_come_back() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    let release = hold_worker(&mut harness);
+    replace_wallet(&mut harness, 50_000);
+    harness.run_steps(1);
+    let shared = harness.state_mut().shared_mut();
+    shared.session.remove_character(MAIN);
+    shared
+        .store
+        .add_record(&Record {
+            character: CharacterKey::Id(MAIN),
+            at: NOW,
+            snapshot: Snapshot::Removed,
+        })
+        .expect("the removal is written");
+    drop(release);
+    wait_for_app(&mut harness);
+    let records = store_of(&dir.path().join("data"))
+        .records(0, NOW)
+        .expect("records read");
+    let last = records.last().expect("a record");
+    assert!(matches!(last.snapshot, Snapshot::Removed));
+}

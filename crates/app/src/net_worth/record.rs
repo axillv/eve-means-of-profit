@@ -319,6 +319,14 @@ impl Request {
             if others.contains(&id) && last.get(&CharacterKey::Id(id)) == Some(&snapshot) {
                 continue;
             }
+            // The window writes a removal at once, so it can be stored before a record that waited.
+            // Of two records of one second the later one counts: this one would bring the
+            // character back.
+            match removed_at(&mut store, id, now) {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(error) => errors.push(format!("Could not record net worth: {error}")),
+            }
             let record = Record {
                 character: CharacterKey::Id(id),
                 at: now,
@@ -383,6 +391,15 @@ impl Request {
             dir: self.dir,
         })
     }
+}
+
+/// Whether the character's removal is stored at the moment `at`.
+fn removed_at(store: &mut Store, id: u64, at: i64) -> mop_store::Result<bool> {
+    Ok(store.records(at, at)?.iter().any(|record| {
+        record.at == at
+            && record.character == CharacterKey::Id(id)
+            && matches!(record.snapshot, Snapshot::Removed)
+    }))
 }
 
 /// Which types are blueprints, each asked of the game data once.
