@@ -429,9 +429,8 @@ pub fn show(cx: &mut Shared, ctx: &Context, data: &mut PageData) {
     }
 }
 
-/// Saves the answer's books, histories and hub reads in one commit, then its route setting. A
-/// failing row write leaves none of this update's rows; a failing setting write keeps them. Either
-/// way the caller shows one notice. Items that failed this run keep their earlier saved entry, and
+/// Saves the answer's books, histories, hub reads and route setting in one commit. A failing write
+/// leaves nothing of this update, and the caller shows one notice. Items that failed this run keep their earlier saved entry, and
 /// their books are never written over.
 fn save(
     cx: &mut Shared,
@@ -458,18 +457,6 @@ fn save(
     }
     let from_region = done.from.region;
     let to_region = done.to.region;
-    cx.store.in_one_save(|store| -> Result<(), StoreError> {
-        for item in &done.items {
-            store.save_order_book(from_region, item.type_id, item.fetched_at, &item.source)?;
-            store.save_order_book(to_region, item.type_id, item.fetched_at, &item.destination)?;
-            store.save_day_history(item.type_id, to_region, &item.days)?;
-            store.save_day_history(item.type_id, from_region, &item.source_days)?;
-        }
-        if let Target::Hub(hub_id, _, _) = target {
-            save_reads(store, done, hub_id, from_id, to_id, characters, now)?;
-        }
-        Ok(())
-    })??;
     let mut items: Vec<TypeId> = done.items.iter().map(|item| item.type_id).collect();
     for (index, &type_id) in prior_items.iter().enumerate() {
         if kept.contains(&type_id) {
@@ -493,8 +480,19 @@ fn save(
         "items": saved.items,
         "kept": saved.kept,
     });
-    cx.store
-        .set_setting(&saved_key(target), &value.to_string())?;
+    cx.store.in_one_save(|store| -> Result<(), StoreError> {
+        for item in &done.items {
+            store.save_order_book(from_region, item.type_id, item.fetched_at, &item.source)?;
+            store.save_order_book(to_region, item.type_id, item.fetched_at, &item.destination)?;
+            store.save_day_history(item.type_id, to_region, &item.days)?;
+            store.save_day_history(item.type_id, from_region, &item.source_days)?;
+        }
+        if let Target::Hub(hub_id, _, _) = target {
+            save_reads(store, done, hub_id, from_id, to_id, characters, now)?;
+        }
+        // With the rows: the clean-up of old history keeps the days of the items on this list.
+        store.set_setting(&saved_key(target), &value.to_string())
+    })??;
     remember(cx, target, Some(saved.clone()));
     Ok(saved)
 }
@@ -2568,7 +2566,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_with_several_items_takes_one_commit_for_its_rows_and_one_for_its_list() {
+    fn an_answer_with_several_items_takes_one_commit_for_its_rows_and_its_list() {
         let mut env = env();
         let hub_id = stored_hub(&mut env.cx, JITA, AMARR);
         let hub = u64::try_from(hub_id).expect("a positive id");
@@ -2588,7 +2586,7 @@ mod tests {
         let before = commit_count(&env.cx);
         tick(&mut env.cx, &ctx);
 
-        assert_eq!(commit_count(&env.cx) - before, 2);
+        assert_eq!(commit_count(&env.cx) - before, 1);
         assert!(env.cx.notices.is_empty());
         assert_eq!(env.cx.store.order_books(FORGE).expect("books").len(), 3);
         assert_eq!(env.cx.store.order_books(DOMAIN).expect("books").len(), 3);
@@ -2666,6 +2664,40 @@ mod tests {
                 .expect("setting read"),
             None
         );
+    }
+
+    #[test]
+    fn a_refused_item_list_leaves_none_of_the_updates_rows() {
+        let mut env = env();
+        let hub_id = stored_hub(&mut env.cx, JITA, AMARR);
+        let ctx = Context::default();
+        let done = three_item_done(&env);
+        Connection::open(env._dir.path().join("user.sqlite"))
+            .expect("the store opens")
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON app_settings
+                 WHEN NEW.key LIKE 'markets.saved.%'
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            )
+            .expect("the list is refused");
+        send_answer(
+            &ctx,
+            Answer {
+                result: Ok(done),
+                target: Target::Hub(hub_id, JITA, AMARR),
+                from_id: JITA,
+                to_id: AMARR,
+                characters: vec![9001],
+                now: NOW,
+            },
+        );
+
+        tick(&mut env.cx, &ctx);
+
+        assert_eq!(env.cx.notices.len(), 1);
+        assert_eq!(env.cx.notices[0].level, Level::Error);
+        assert_eq!(env.cx.store.order_books(FORGE).expect("books"), Vec::new());
+        assert_eq!(env.cx.store.day_history_rows().expect("rows"), 0);
     }
 
     #[test]

@@ -916,7 +916,7 @@ fn leaving(handle: &Handle) -> Option<Pruning> {
     inner.pruning.clone()
 }
 
-/// Drops the rows of the next few items in one transaction. `false` when none may leave any more.
+/// Reads what leaves and drops the rows of the next few items. `false` when none may leave any more.
 fn prune_step(
     store: &mut Store,
     handle: &Handle,
@@ -931,11 +931,24 @@ fn prune_step(
         longer.items = kept_longer(store, going.today)?;
         longer.read_at = Some(read_at);
     }
+    drop_items(store, handle, going, longer, items)
+}
+
+/// Drops the rows of the next few items of `going` in one transaction, when nothing it was read
+/// from has changed. `false` when none are left.
+fn drop_items(
+    store: &mut Store,
+    handle: &Handle,
+    going: Pruning,
+    longer: &KeptLonger,
+    items: TypeId,
+) -> Result<bool, String> {
     let dropped = store
         .in_one_save(|store| -> Result<Option<Option<TypeId>>, String> {
             // The window may have changed the periods, asked the player or saved new items of a hub
             // since. Nothing more changes once this transaction has begun, so look again here.
-            if store.data_version() != read_at.0 || leaving(handle).as_ref() != Some(&going) {
+            let read_at = Some((store.data_version(), going.today));
+            if longer.read_at != read_at || leaving(handle).as_ref() != Some(&going) {
                 return Ok(None);
             }
             let first = store
@@ -963,6 +976,8 @@ fn prune_step(
     } else {
         inner.pruning = None;
         inner.pruned = Some((going.today, going.wanted));
+        // An earlier try that failed no longer matters.
+        inner.prune_failure = None;
         Ok(false)
     }
 }
@@ -3809,14 +3824,16 @@ mod tests {
         let mut cx = twenty_days(&dir, &ctx, &clock, 100);
         let release = block_worker(&cx);
         enable(&mut cx, &ctx, Arc::new(FakeHistory::new()));
-        let asked = Arc::new(Mutex::new(0));
-        let count = Arc::clone(&asked);
-        ctx.set_request_repaint_callback(move |info| {
-            if info.delay.is_zero() {
-                *lock(&count) += 1;
-            }
-        });
-        run_frames(&mut cx, &ctx, &clock, 10);
+        // Turning the import on asks for the first two frames.
+        let mut waits = Vec::new();
+        for _ in 0..10 {
+            clock.fetch_add(2, Ordering::SeqCst);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_| tick(&mut cx, &ctx));
+            output.textures_delta.clear();
+            let root = output.viewport_output.get(&egui::ViewportId::ROOT);
+            waits.push(root.expect("the window").repaint_delay);
+        }
+        let waits = waits.split_off(4);
 
         assert!(pruning(&ctx), "the old days are on their way out");
         assert_eq!(
@@ -3825,7 +3842,10 @@ mod tests {
             "the range is cut before the first day goes"
         );
         assert_eq!(cx.store.day_history_rows().expect("rows"), 2_000);
-        assert_eq!(*lock(&asked), 0, "no frame was asked for");
+        assert!(
+            waits.iter().all(|wait| *wait > Duration::from_secs(30)),
+            "only the idle check asks for a frame: {waits:?}"
+        );
 
         let revision = cx.store.revision();
         drop(release);
@@ -3844,7 +3864,9 @@ mod tests {
         run_frames(&mut cx, &ctx, &clock, 1);
         let mut during = 0;
         let mut longest = Duration::ZERO;
+        let deadline = Instant::now() + Duration::from_secs(120);
         while pruning(&ctx) {
+            assert!(Instant::now() < deadline, "the old days never left");
             let started = Instant::now();
             save_setting(&mut cx, "test.window_write", &during.to_string());
             longest = longest.max(started.elapsed());
@@ -3945,6 +3967,71 @@ mod tests {
         assert_eq!(cx.store.day_history_rows().expect("rows"), 1_870);
         let pruned = lock(&held.inner).pruned.clone().expect("done");
         assert_eq!(pruned.1.keep, BTreeMap::from([(10_000_002, 30)]));
+    }
+
+    #[test]
+    fn a_change_just_before_a_step_takes_the_lock_drops_nothing() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(LATE));
+        let ctx = Context::default();
+        let mut cx = twenty_days(&dir, &ctx, &clock, 100);
+        let held = handle(&ctx);
+        plan(&mut cx, &held).expect("a plan");
+        let mut worker = open_worker_store(&cx);
+        let read = |worker: &mut Store| {
+            let going = leaving(&held).expect("days to drop");
+            let longer = KeptLonger {
+                read_at: Some((worker.data_version(), going.today)),
+                items: kept_longer(worker, going.today).expect("items"),
+            };
+            (going, longer)
+        };
+        let all = |cx: &Shared| cx.store.day_history_rows().expect("rows");
+
+        // The window saves something, such as a hub's new items.
+        let (going, longer) = read(&mut worker);
+        save_setting(&mut cx, "test.window_write", "1");
+        assert_eq!(drop_items(&mut worker, &held, going, &longer, 9), Ok(true));
+        assert_eq!(all(&cx), 2_000, "the items are read again first");
+
+        // The player is asked about a deletion.
+        let (going, longer) = read(&mut worker);
+        hold(&ctx, LATE);
+        assert_eq!(drop_items(&mut worker, &held, going, &longer, 9), Ok(true));
+        assert_eq!(all(&cx), 2_000, "nothing leaves behind the question");
+        release(&ctx);
+
+        // Another period replaces the one that was read.
+        let (going, longer) = read(&mut worker);
+        start_prune(&held, &wanted(&[(10_000_002, 30)]), 400);
+        assert_eq!(drop_items(&mut worker, &held, going, &longer, 9), Ok(true));
+        assert_eq!(all(&cx), 2_000, "the shorter period no longer counts");
+
+        let (going, longer) = read(&mut worker);
+        start_prune(&held, &wanted(&[(10_000_002, 7)]), 400);
+        assert_eq!(drop_items(&mut worker, &held, going, &longer, 9), Ok(true));
+        let (going, longer) = read(&mut worker);
+        assert_eq!(drop_items(&mut worker, &held, going, &longer, 9), Ok(true));
+        assert_eq!(
+            all(&cx),
+            1_870,
+            "unchanged, items 34 to 43 lose 13 days each"
+        );
+    }
+
+    #[test]
+    fn a_prune_that_works_later_takes_the_earlier_failure_back() {
+        let dir = data_dir_with_domain();
+        let clock = Arc::new(AtomicI64::new(LATE));
+        let ctx = Context::default();
+        let mut cx = twenty_days(&dir, &ctx, &clock, 100);
+        let held = handle(&ctx);
+        plan(&mut cx, &held).expect("a plan");
+        lock(&held.inner).prune_failure = Some("an earlier try".to_owned());
+        let mut worker = open_worker_store(&cx);
+        prune_slice(&mut worker, &held, Duration::from_secs(60), &mut |_| {}).expect("a prune");
+        assert_eq!(cx.store.day_history_rows().expect("rows"), 700);
+        assert_eq!(lock(&held.inner).prune_failure, None);
     }
 
     #[test]
