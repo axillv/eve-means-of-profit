@@ -46,6 +46,84 @@ jobs:
         id: toolchain
         run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
 
+      # Windows only. The key names the commit so a main push saves a fresh cache;
+      # pull requests restore the newest cache with the same Cargo.lock and Rust version.
+      - name: Restore Cargo build cache
+        id: cache
+        if: runner.os == 'Windows'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-rust-1.100.1-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-rust-1.100.1
+            ${{ runner.os }}-cargo-
+
+      # Shows what the Windows runner has so slow builds can be explained.
+      - name: Log the runner's hardware
+        id: hardware
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+            Write-Host "CPU: $($cpu.Name)"
+            Write-Host "Cores: $($cpu.NumberOfCores), logical: $($cpu.NumberOfLogicalProcessors)"
+            $memory = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+            Write-Host "Memory: $([math]::Round($memory / 1GB, 1)) GB"
+          } catch {
+            Write-Host "CPU or memory: $($_.Exception.Message)"
+          }
+          try {
+            foreach ($name in 'ImageOS', 'ImageVersion', 'RUNNER_OS', 'RUNNER_ARCH', 'RUNNER_TEMP') {
+              $value = [Environment]::GetEnvironmentVariable($name)
+              if ($value) { Write-Host "$name=$value" } else { Write-Host "$name=(not set)" }
+            }
+          } catch {
+            Write-Host "Environment: $($_.Exception.Message)"
+          }
+          try {
+            foreach ($drive in 'C', 'D') {
+              $found = Get-PSDrive -Name $drive -ErrorAction SilentlyContinue
+              if ($found) {
+                Write-Host "Drive ${drive}: $([math]::Round($found.Free / 1GB, 1)) GB free"
+              } else {
+                Write-Host "Drive ${drive}: not present"
+              }
+            }
+          } catch {
+            Write-Host "Disk space: $($_.Exception.Message)"
+          }
+          try {
+            $folder = Join-Path $env:RUNNER_TEMP 'write-check'
+            New-Item -ItemType Directory -Force -Path $folder | Out-Null
+            $bytes = New-Object byte[] 4096
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            for ($i = 0; $i -lt 200; $i++) {
+              $file = [System.IO.File]::Create((Join-Path $folder "f$i"))
+              try {
+                $file.Write($bytes, 0, $bytes.Length)
+                $file.Flush($true)
+              } finally {
+                $file.Dispose()
+              }
+            }
+            $watch.Stop()
+            Write-Host "Write 200 files with fsync: $($watch.ElapsedMilliseconds) ms"
+          } catch {
+            Write-Host "Disk write: $($_.Exception.Message)"
+          } finally {
+            if ($env:RUNNER_TEMP) {
+              Remove-Item -Recurse -Force (Join-Path $env:RUNNER_TEMP 'write-check') -ErrorAction SilentlyContinue
+            }
+          }
+          exit 0
+
       # The tests create many small databases in the temporary folder. The runner's work disk
       # writes them about three times as fast as its system disk.
       - name: Keep temporary files on the faster disk on Windows
@@ -74,6 +152,17 @@ jobs:
         id: test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' && (steps.deps.outcome == 'success' || steps.deps.outcome == 'skipped') }}
         run: cargo test --workspace --locked --no-fail-fast
+
+      # Only main pushes save: pull request caches would use the repository cache quota and never help main.
+      - name: Save Cargo build cache
+        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - name: Upload picture differences
         if: ${{ failure() && steps.test.outcome == 'failure' }}

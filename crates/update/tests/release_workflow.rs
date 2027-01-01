@@ -479,6 +479,136 @@ mod gates {
           fi
           exit 1"#;
 
+    /// The Windows cache and hardware steps are present, Windows only and in order before Lint.
+    fn windows_cache_ok(checks: &str) -> bool {
+        let Some(restore) = step(checks, "Restore Cargo build cache") else {
+            return false;
+        };
+        let Some(save) = step(checks, "Save Cargo build cache") else {
+            return false;
+        };
+        let Some(hardware) = step(checks, "Log the runner's hardware") else {
+            return false;
+        };
+        let cache_path = "          path: |\n            ~/.cargo/registry\n            ~/.cargo/git\n            target\n";
+        for found in [restore, hardware] {
+            if !found
+                .lines()
+                .any(|line| line == "        if: runner.os == 'Windows'")
+            {
+                return false;
+            }
+        }
+        if !save.contains(
+            "        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'\n",
+        ) {
+            return false;
+        }
+        if restore.contains("fail-on-cache-miss: true") || restore.contains("lookup-only: true") {
+            return false;
+        }
+        if !restore.contains("uses: actions/cache/restore@v4\n")
+            || !restore.contains(cache_path)
+            || !restore.contains(
+                "key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-rust-1.100.1-${{ github.sha }}\n",
+            )
+            || !restore.contains(
+                "restore-keys: |\n            ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}-rust-1.100.1\n            ${{ runner.os }}-cargo-\n",
+            )
+        {
+            return false;
+        }
+        if !save.contains("uses: actions/cache/save@v4\n")
+            || !save.contains(cache_path)
+            || !save.contains("key: ${{ steps.cache.outputs.cache-primary-key }}\n")
+        {
+            return false;
+        }
+        for text in [
+            "        shell: pwsh\n",
+            "        timeout-minutes: 2\n",
+            "          $ErrorActionPreference = 'Stop'\n",
+            "Write-Host \"CPU: ",
+            "Write-Host \"Memory: ",
+            "Write-Host \"Write 200 files with fsync: ",
+            "          exit 0\n",
+        ] {
+            if !hardware.contains(text) {
+                return false;
+            }
+        }
+        let position = |name: &str| checks.find(&format!("      - name: {name}\n"));
+        match (
+            position("Install Rust toolchain"),
+            position("Restore Cargo build cache"),
+            position("Log the runner's hardware"),
+            position("Lint"),
+            position("Test"),
+            position("Save Cargo build cache"),
+            position("Upload picture differences"),
+        ) {
+            (
+                Some(toolchain),
+                Some(restore),
+                Some(hardware),
+                Some(lint),
+                Some(test),
+                Some(save),
+                Some(upload),
+            ) => {
+                toolchain < restore
+                    && restore < hardware
+                    && hardware < lint
+                    && test < save
+                    && save < upload
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn windows_caches_cargo_builds_and_logs_the_hardware_before_lint() {
+        let checks = job(CHECKS, "checks").expect("there is no checks job");
+        assert!(
+            windows_cache_ok(&checks),
+            "the Windows steps are missing or weakened"
+        );
+        for (from, to) in [
+            (
+                "        if: runner.os == 'Windows'\n        uses: actions/cache/restore@v4\n",
+                "        uses: actions/cache/restore@v4\n",
+            ),
+            (
+                "uses: actions/cache/restore@v4",
+                "uses: actions/cache/restore@v3",
+            ),
+            (
+                "uses: actions/cache/restore@v4\n",
+                "uses: actions/cache/restore@v4\n          fail-on-cache-miss: true\n",
+            ),
+            (
+                "uses: actions/cache/restore@v4\n",
+                "uses: actions/cache/restore@v4\n          lookup-only: true\n",
+            ),
+            ("            target\n", ""),
+            ("-${{ github.sha }}\n", "\n"),
+            (
+                "github.event_name == 'push' && github.ref == 'refs/heads/main' && ",
+                "",
+            ),
+            ("        shell: pwsh\n        timeout-minutes: 2\n", ""),
+            ("          exit 0\n", ""),
+        ] {
+            assert!(CHECKS.contains(from), "the checks have no {from}");
+            let changed =
+                job(&CHECKS.replacen(from, to, 1), "checks").expect("there is no checks job");
+            assert!(
+                !windows_cache_ok(&changed),
+                "a weakened Windows step still passes for {from}"
+            );
+        }
+    }
+
     /// Why these checks could pass although one of them failed, if they could.
     fn checks_gap(checks: &str, libraries: &str) -> Option<String> {
         for text in [checks, libraries] {
