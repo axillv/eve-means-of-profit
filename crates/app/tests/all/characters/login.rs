@@ -489,3 +489,32 @@ fn no_characters_says_how_to_add_one() {
     assert!(shown(&harness, "No characters yet."));
     assert!(!shown(&harness, "Add character"));
 }
+
+/// The page at rest for a picture: no pointer and no changed cell marked.
+fn rest(harness: &mut Harness<'_, App>) {
+    eve_means_of_profit::table::resort_all(&harness.ctx);
+    harness.remove_cursor();
+    frames(harness);
+}
+
+#[test]
+fn the_page_while_a_character_loads_matches_its_pictures() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    until(&mut harness, "the jEve card", |h| {
+        shown(h, "No jEve data file.")
+    });
+    harness.set_size(vec2(1280.0, 720.0));
+    eve.hold.store(true, Ordering::Relaxed);
+    harness.get_by_label("Update").click();
+    until(&mut harness, "the load", |_| {
+        !eve.log(|log| log.refreshed.is_empty())
+    });
+    rest(&mut harness);
+    crate::ui::picture(&mut harness, "characters-loading");
+    harness.set_size(vec2(840.0, 509.0));
+    rest(&mut harness);
+    crate::ui::picture(&mut harness, "characters-loading-zoomed");
+    eve.hold.store(false, Ordering::Relaxed);
+}
