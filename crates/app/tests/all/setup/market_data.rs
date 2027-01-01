@@ -478,6 +478,8 @@ fn the_download_waits_while_the_question_is_open() {
 
     crate::ui::pick(&mut harness, "Keep Domain", "30 days");
     settle_steps(&mut harness, &clock, 3);
+    // A request that left before the question opened is still on its way: count it too.
+    crate::ui::wait_for_app(&mut harness);
     let asked = requests.calls().len();
     for _ in 0..10 {
         clock.fetch_add(1, Ordering::SeqCst);

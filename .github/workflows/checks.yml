@@ -73,6 +73,10 @@ jobs:
       - name: Test
         id: test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' && (steps.deps.outcome == 'success' || steps.deps.outcome == 'skipped') }}
+        env:
+          # Keeps the graphics debug layers off. On Windows the Direct3D 12 one can end the
+          # whole test program (exit code 2173) while tests draw side by side.
+          WGPU_VALIDATION: "0"
         run: cargo test --workspace --locked --no-fail-fast
 
       - name: Upload picture differences
