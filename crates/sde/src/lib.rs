@@ -22,6 +22,7 @@ pub mod invention;
 pub mod map;
 pub mod query;
 pub mod schema;
+pub mod statements;
 pub mod stations;
 
 pub use error::SdeError;

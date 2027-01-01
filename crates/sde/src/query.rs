@@ -55,7 +55,8 @@ impl Sde {
         if !db.is_file() {
             return Err(SdeError::NotImported);
         }
-        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        crate::statements::count(&mut conn)?;
         let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version != SCHEMA_VERSION {
             return Err(SdeError::NotImported);

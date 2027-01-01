@@ -911,6 +911,7 @@ fn sqlite_data_version(conn: &Connection) -> u64 {
 
 fn open_connection(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
+    crate::statements::count(&mut conn)?;
     // Ask for the write lock when a transaction starts, so a save that begins after another
     // connection's save waits for it instead of failing once it has already read.
     conn.set_transaction_behavior(TransactionBehavior::Immediate);
