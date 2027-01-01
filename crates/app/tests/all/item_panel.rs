@@ -574,3 +574,4 @@ mod inspector;
 mod owned;
 mod plans;
 mod prices;
+mod size;
