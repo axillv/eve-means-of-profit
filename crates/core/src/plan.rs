@@ -298,6 +298,24 @@ fn depths(
     Ok(depth)
 }
 
+/// The units of each material `step` takes, in recipe order: exactly what [`plan_products`] adds to
+/// that material's need for it. So a material's need is these units over every step that takes it,
+/// plus the quantity asked for when it is also a product.
+pub fn step_materials(
+    step: &Step,
+    recipe: &Recipe,
+    modifier: Modifier,
+) -> Result<Vec<(TypeId, u64)>, PlanError> {
+    recipe
+        .materials
+        .iter()
+        .map(|(material, base)| {
+            let units = split_quantity(*base, step.jobs, modifier).map_err(industry)?;
+            Ok((*material, units))
+        })
+        .collect()
+}
+
 /// The step for a built type, and the demand it puts on each material.
 fn build_step(
     t: TypeId,
@@ -873,6 +891,47 @@ mod tests {
                 buy(37, 1, 13231, 0, 13231),
             ]
         );
+    }
+
+    /// Rifter 2 and R.A.M.- Robotics 150 share their minerals: what each takes adds up to the need.
+    #[test]
+    fn the_units_each_step_takes_add_up_to_every_need() {
+        let input = products_input(
+            &[(11481, 150), (587, 2)],
+            &[],
+            &[(11481, me10()), (587, me10())],
+            &[(34, 1000)],
+        );
+        let book = game_book();
+        let got = plan_products(&input, &book).expect("products plan");
+        let taken: Vec<Vec<(TypeId, u64)>> = got
+            .steps
+            .iter()
+            .map(|step| {
+                step_materials(
+                    step,
+                    book.get(step.type_id).expect("a recipe"),
+                    input.modifiers[&step.type_id],
+                )
+                .expect("fits")
+            })
+            .collect();
+        assert_eq!(
+            taken,
+            [
+                vec![(34, 57_600), (35, 10_800), (36, 4_500), (37, 900)],
+                vec![(34, 1_001), (35, 800), (36, 400), (37, 148), (38, 65)],
+            ]
+        );
+        for line in &got.buy {
+            let sum: u64 = taken
+                .iter()
+                .flatten()
+                .filter(|(material, _)| *material == line.type_id)
+                .map(|(_, units)| units)
+                .sum();
+            assert_eq!(sum, line.needed, "type {}", line.type_id);
+        }
     }
 
     #[test]

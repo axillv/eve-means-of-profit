@@ -496,3 +496,72 @@ fn the_stage_chip_says_what_it_means_and_who_set_it() {
         [STAGE, "Set by you. Automatic follows the game again."]
     );
 }
+
+/// A Rifter and R.A.M.- Robotics both take Tritanium, at material efficiency 0: each lists what it takes, and the two add up
+/// to the buy list's need.
+#[test]
+fn a_material_two_parts_take_shows_under_each_with_its_own_amount() {
+    let env = make_env(&standard_facilities());
+    let mut harness = start(&env);
+    harness.run();
+    hobgoblin_ii_plan(&mut harness);
+    let (rifter, robotics) = {
+        let shared = harness.state_mut().shared_mut();
+        let sde = shared.sde.as_ref().expect("the game data is loaded");
+        let id = |name| {
+            sde.find_exact(name)
+                .expect("the name searches")
+                .expect("in the fixture")
+        };
+        (id("Rifter"), id("R.A.M.- Robotics"))
+    };
+    {
+        let shared = harness.state_mut().shared_mut();
+        let plan = shared.store.plans().expect("the plans")[0].id;
+        shared
+            .store
+            .set_plan_products(
+                plan,
+                &[
+                    mop_core::plan::PlanProduct {
+                        type_id: rifter,
+                        quantity: 2,
+                    },
+                    mop_core::plan::PlanProduct {
+                        type_id: robotics,
+                        quantity: 150,
+                    },
+                ],
+                NOW,
+            )
+            .expect("the products are saved");
+    }
+    crate::ui::wait_for_app(&mut harness);
+    harness.run_steps(4);
+
+    // The Parts card is left of the Buy list.
+    let split = harness.get_by_label("Buy list").rect().min.x;
+    let rows_of = |text: &str| -> Vec<f32> {
+        harness
+            .query_all_by_label(text)
+            .map(|node| node.rect())
+            .filter(|rect| rect.min.x < split - 20.0)
+            .map(|rect| rect.center().y)
+            .collect()
+    };
+    let tritanium = rows_of("Tritanium");
+    assert_eq!(tritanium.len(), 2, "one row under each part: {tritanium:?}");
+    for (row_y, need) in tritanium.iter().zip(["64,000", "1,112"]) {
+        assert!(
+            rows_of(need).iter().any(|y| (y - row_y).abs() < 4.0),
+            "{need} on the row at {row_y}"
+        );
+    }
+    let total = row(&harness, Card::Buy, "Tritanium");
+    assert!(total.contains(&"65,112".to_owned()), "{total:?}");
+    let lines = hover(&mut harness, Card::Parts, "Tritanium", "Need");
+    has_all(
+        &lines,
+        &["65,112", "Rifter", "64,000", "R.A.M.- Robotics", "1,112"],
+    );
+}

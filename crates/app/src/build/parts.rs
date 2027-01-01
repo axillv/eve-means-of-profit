@@ -133,9 +133,11 @@ pub(crate) fn card(
     let style = look.style;
     let initial = (*filter).min(2);
     let active = Flag::new(initial);
-    let all = shown.parts.len();
-    let built = shown.parts.iter().filter(|row| row.built).count();
-    let by_you = shown.parts.iter().filter(|row| row.by_you).count();
+    // The tabs count types: one type can stand in several places of the tree.
+    let listed = once_each(&shown.parts);
+    let all = listed.len();
+    let built = listed.iter().filter(|row| row.built).count();
+    let by_you = listed.iter().filter(|row| row.by_you).count();
     ui.push_id(("build parts card", shown.id), |ui| {
         table_card(
             ui,
@@ -178,22 +180,33 @@ fn table_and_footer(
         .iter()
         .enumerate()
         .filter(|(index, _)| has_children(&shown.parts, *index) && Some(*index) != first_product)
-        .map(|(_, row)| u64::from(row.type_id))
+        .map(|(_, row)| row.key)
         .collect();
     let mut table_rows: Vec<TableRow> = Vec::new();
     let mut by_key: BTreeMap<u64, &PartRow> = BTreeMap::new();
-    for row in shown.parts.iter().filter(|row| match filter {
-        1 => row.built,
-        2 => row.by_you,
-        _ => true,
-    }) {
-        let key = u64::from(row.type_id);
-        by_key.insert(key, row);
-        let depth = if filter == 0 { row.depth } else { 0 };
+    // The tree shows every place; a filtered list shows each type once, with the plan's whole need.
+    let rows: Vec<&PartRow> = match filter {
+        1 => once_each(&shown.parts)
+            .into_iter()
+            .filter(|row| row.built)
+            .collect(),
+        2 => once_each(&shown.parts)
+            .into_iter()
+            .filter(|row| row.by_you)
+            .collect(),
+        _ => shown.parts.iter().collect(),
+    };
+    for row in rows {
+        by_key.insert(row.key, row);
+        let (depth, need) = if filter == 0 {
+            (row.depth, row.share)
+        } else {
+            (0, row.need)
+        };
         table_rows.push(TableRow {
-            key,
+            key: row.key,
             depth,
-            cells: cells(row),
+            cells: cells(row, need),
         });
     }
     // The folds stay through a refresh; the table starts with the first product open and every
@@ -221,7 +234,8 @@ fn table_and_footer(
             let Some(row) = by_key.get(&key).copied() else {
                 return false;
             };
-            draw_cell(ui, &ctx, row, column, &mut clicked, asked)
+            let need = if filter == 0 { row.share } else { row.need };
+            draw_cell(ui, &ctx, row, need, column, &mut clicked, asked)
         };
         let table = Table::new(table_id, &columns).fill().start(folded, None);
         let table = if filter == 0 {
@@ -282,6 +296,15 @@ pub(super) fn header_meanings(
     }
 }
 
+/// The first row of each type, in tree order.
+fn once_each(parts: &[PartRow]) -> Vec<&PartRow> {
+    let mut listed = BTreeSet::new();
+    parts
+        .iter()
+        .filter(|row| listed.insert(row.type_id))
+        .collect()
+}
+
 /// Whether a part row has children in the tree order.
 fn has_children(parts: &[PartRow], index: usize) -> bool {
     match (parts.get(index), parts.get(index + 1)) {
@@ -309,12 +332,12 @@ fn column(id: &'static str, label: &str, kind: ColumnKind, width: f32) -> Column
     }
 }
 
-fn cells(row: &PartRow) -> Vec<Cell> {
+fn cells(row: &PartRow, need: u64) -> Vec<Cell> {
     vec![
         Cell::text(row.name.as_str()),
         Cell::text(make_word(row.built)),
         Cell::text(reason_text(&row.why)),
-        Cell::int(i128::from(row.need), count_text(row.need)),
+        Cell::int(i128::from(need), count_text(need)),
     ]
 }
 
@@ -364,13 +387,14 @@ fn draw_cell(
     ui: &mut Ui,
     ctx: &Ctx<'_>,
     row: &PartRow,
+    need: u64,
     column: &'static str,
     clicked: &mut Option<TypeId>,
     asked: &mut Vec<Action>,
 ) -> bool {
     let look = ctx.look;
     let style = look.style;
-    let cell_id = Id::new(("build parts cell", row.type_id, column));
+    let cell_id = Id::new(("build parts cell", row.key, column));
     match column {
         "item" => {
             let response = ui.interact(ui.max_rect(), cell_id, Sense::click());
@@ -420,7 +444,7 @@ fn draw_cell(
             true
         }
         "need" => {
-            draw_text(ui, &count_text(row.need), style.text);
+            draw_text(ui, &count_text(need), style.text);
             let response = ui.interact(ui.max_rect(), cell_id, Sense::click());
             if response.clicked() {
                 *clicked = Some(row.type_id);
@@ -758,6 +782,7 @@ fn price_source(shown: &Shown, look: Look) -> String {
 fn need_receipt(row: &PartRow, look: Look) -> Receipt {
     let mut lines = Vec::new();
     push_line(&mut lines, "Need", count_text(row.need));
+    append_split(&mut lines, &row.split);
     if row.own > 0 {
         push_line(&mut lines, "Own", count_text(row.own));
     }
@@ -796,6 +821,35 @@ fn need_receipt(row: &PartRow, look: Look) -> Receipt {
         total_value: count_text(row.left),
         total_tone: NoteTone::Plain,
         source: format!("{}, {}", make_word(row.built), reason_text(&row.why)),
+    }
+}
+
+/// The most takers of a shared type a hover names.
+const NAMED_TAKERS: usize = 8;
+
+/// Who takes the need of a type that several parts use, most first.
+fn append_split(lines: &mut Vec<HoverLine>, split: &[(String, u64)]) {
+    for (name, units) in split.iter().take(NAMED_TAKERS) {
+        push_toned(
+            lines,
+            name.as_str(),
+            count_text(*units),
+            NoteTone::Mute,
+            true,
+        );
+    }
+    let rest = split.iter().skip(NAMED_TAKERS);
+    let more = rest.len();
+    if more > 0 {
+        // The parts of a need add up to it, so the sum stays in range.
+        let units = rest.fold(0_u64, |sum, (_, units)| sum.saturating_add(*units));
+        push_toned(
+            lines,
+            format!("{more} more"),
+            count_text(units),
+            NoteTone::Mute,
+            true,
+        );
     }
 }
 
