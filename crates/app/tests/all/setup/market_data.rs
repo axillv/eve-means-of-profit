@@ -137,6 +137,7 @@ fn the_market_data_section_matches_its_picture() {
 
     let mut harness = start_at(&folders, vec2(1280.0, 720.0));
     open_section(&mut harness, "Market data");
+    crate::ui::wait_for_app(&mut harness);
 
     assert!(
         shown(&harness, "Keep The Forge 1 year") && shown(&harness, "Keep Domain 30 days"),
@@ -778,11 +779,46 @@ fn a_regions_row_stays_inside_a_narrow_card() {
 }
 
 #[test]
+fn the_window_never_counts_the_stored_rows_itself() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    seed_sales_history(&folders);
+    // 30 days of these rows come to less than is stored.
+    save(&folders, KEY_ROWS_A_DAY, "10000002=10126,10000043=4936");
+    let mut harness = start_before_setup(&folders, vec2(1280.0, 1400.0));
+    // The worker is kept busy, so a count shown now could only be the window's own.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let queued = harness
+        .state_mut()
+        .shared_mut()
+        .worker
+        .run(Box::new(move || {
+            held.recv().expect("the test releases the worker");
+        }));
+    assert!(queued, "the worker runs");
+    // Setup opens on Market data.
+    click(&mut harness, Page::Setup.label());
+    harness.run_steps(3);
+
+    assert!(shown(&harness, "Disk space"));
+    assert!(!shown(&harness, "19.8 MB"), "no frame counts the rows");
+    assert!(
+        !shown(&harness, "18.9 MB"),
+        "At most waits for the stored size"
+    );
+
+    release.send(()).expect("the worker waits");
+    crate::ui::wait_for_app(&mut harness);
+    assert!(shown(&harness, "19.8 MB"), "the worker's count shows");
+}
+
+#[test]
 fn the_disk_space_card_shows_zero_when_nothing_is_stored() {
     let folders = Folders::new();
     with_amarr(&folders);
     let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
     open_section(&mut harness, "Market data");
+    crate::ui::wait_for_app(&mut harness);
 
     assert!(shown(&harness, "Disk space"));
     assert!(shown(&harness, "0 B"), "nothing stored is zero bytes");

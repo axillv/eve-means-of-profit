@@ -517,7 +517,13 @@ fn log_graphics(cc: &eframe::CreationContext<'_>) {
         let card = state.adapter.get_info();
         logfile::write(
             "graphics",
-            &graphics_line(&card.name, &card.driver, &card.driver_info, card.backend),
+            &graphics_line(
+                &card.name,
+                &card.driver,
+                &card.driver_info,
+                card.backend,
+                card.device_type,
+            ),
         );
     }
 }
@@ -569,15 +575,24 @@ fn log_windows_version() {
     );
 }
 
-/// The line naming the graphics card the window draws with, its driver and the graphics system.
-/// A driver can leave its name or its version empty.
+/// The line naming the graphics card the window draws with, its driver, the graphics system and the
+/// kind of device, which says when the processor does the drawing. A driver can leave its name or its version empty.
 fn graphics_line(
     card: &str,
     driver: &str,
     driver_info: &str,
     system: eframe::wgpu::Backend,
+    device: eframe::wgpu::DeviceType,
 ) -> String {
-    use eframe::wgpu::Backend;
+    use eframe::wgpu::{Backend, DeviceType};
+
+    let device = match device {
+        DeviceType::Cpu => "software drawing, no graphics card in use",
+        DeviceType::DiscreteGpu => "separate graphics card",
+        DeviceType::IntegratedGpu => "graphics built into the processor",
+        DeviceType::VirtualGpu => "virtual graphics card",
+        DeviceType::Other => "kind of graphics unknown",
+    };
 
     let system = match system {
         Backend::Dx12 => "DirectX 12".to_owned(),
@@ -596,7 +611,7 @@ fn graphics_line(
     } else {
         format!("driver {driver}")
     };
-    [card, &driver, &system]
+    [card, &driver, &system, device]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
@@ -1148,26 +1163,47 @@ mod tests {
     }
 
     #[test]
-    fn graphics_line_names_the_card_the_driver_and_the_system() {
-        use eframe::wgpu::Backend;
+    fn graphics_line_names_the_card_the_driver_the_system_and_the_kind() {
+        use eframe::wgpu::{Backend, DeviceType};
 
         assert_eq!(
-            graphics_line("GeForce RTX 3060", "NVIDIA", "551.23", Backend::Vulkan),
-            "GeForce RTX 3060, driver NVIDIA 551.23, Vulkan"
+            graphics_line(
+                "GeForce RTX 3060",
+                "NVIDIA",
+                "551.23",
+                Backend::Vulkan,
+                DeviceType::DiscreteGpu
+            ),
+            "GeForce RTX 3060, driver NVIDIA 551.23, Vulkan, separate graphics card"
         );
         assert_eq!(
-            graphics_line("Basic Render Driver", "10.0.1", "", Backend::Dx12),
-            "Basic Render Driver, driver 10.0.1, DirectX 12"
+            graphics_line("llvmpipe", "", "4.5 Mesa", Backend::Gl, DeviceType::Cpu),
+            "llvmpipe, driver 4.5 Mesa, OpenGL, software drawing, no graphics card in use"
         );
         assert_eq!(
-            graphics_line("llvmpipe", "", "4.5 Mesa", Backend::Gl),
-            "llvmpipe, driver 4.5 Mesa, OpenGL"
+            graphics_line(
+                "Basic Render Driver",
+                "10.0.1",
+                "",
+                Backend::Dx12,
+                DeviceType::VirtualGpu
+            ),
+            "Basic Render Driver, driver 10.0.1, DirectX 12, virtual graphics card"
         );
         assert_eq!(
-            graphics_line("Apple M2", "", "", Backend::Metal),
-            "Apple M2, Metal"
+            graphics_line(
+                "Apple M2",
+                "",
+                "",
+                Backend::Metal,
+                DeviceType::IntegratedGpu
+            ),
+            "Apple M2, Metal, graphics built into the processor"
         );
-        assert_eq!(graphics_line("", "", "", Backend::Noop), "Noop");
+        assert_eq!(
+            graphics_line("", "", "", Backend::Noop, DeviceType::Other),
+            "Noop, kind of graphics unknown"
+        );
     }
 
     #[test]
