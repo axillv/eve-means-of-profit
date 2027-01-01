@@ -62,7 +62,7 @@ use mop_sde::{
 };
 use mop_store::{Density, InterfaceSize, Settings, Store};
 use mop_update::github::{self, Check};
-use mop_update::install::{Target, install, remove_replaced};
+use mop_update::install::{Target, install, kept_fits, remove_replaced};
 use mop_update::release::{Platform, Release};
 use mop_update::{UpdateError, Version, flow, pending, verify};
 
@@ -595,6 +595,13 @@ fn before_window_waiting(
             let Some(note) = note else {
                 return (ordinary(&target), None);
             };
+            // The kept program may be the other Linux download, an AppImage beside a plain
+            // program. It must not overwrite this copy, so the note is not about this one.
+            if let (Ok(running_copy), Some(name)) = (&target, note.program.file_name())
+                && !kept_fits(&folder.join(flow::PREVIOUS_DIR), name, running_copy)
+            {
+                return stale_start(data_dir, &folder, &target, Some(&note));
+            }
             match roll_back(data_dir, &folder, target, &note) {
                 Ok(start) => (BeforeWindow::Exit { start }, lock),
                 Err(RollBackError::BeforeGoingBack(error) | RollBackError::BroughtBack(error)) => {
@@ -2149,6 +2156,7 @@ impl App {
                             }
                             self.installed = Some(build);
                             self.assets_page.game_data_changed();
+                            self.contracts_page.game_data_changed();
                             if update {
                                 self.shared.notices.push(Notice::info(format!(
                                     "Game data updated to build {build}."
@@ -2714,15 +2722,29 @@ fn install_version(
     update_dir: &Path,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), String> {
-    let platform = Platform::current()
-        .ok_or_else(|| "there is no build of the app for this system".to_owned())?;
+    if Platform::current().is_none() {
+        return Err("there is no build of the app for this system".to_owned());
+    }
     let target = Target::running().map_err(|error| error.to_string())?;
     let public_key = verify::release_key().map_err(|error| error.to_string())?;
+    install_over(fetch, release, &target, public_key, update_dir, progress)
+}
+
+/// [`install_version`] for a given copy of the app and key, so tests choose them. The file
+/// downloaded is the one that matches the copy: a plain Linux program and an AppImage differ.
+fn install_over(
+    fetch: &dyn Fetch,
+    release: &Release,
+    target: &Target,
+    public_key: &str,
+    update_dir: &Path,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<(), String> {
     let running = Version::parse(settings_window::VERSION).map_err(|error| error.to_string())?;
     let here = flow::Here {
         running,
-        platform,
-        target: &target,
+        platform: target.platform(),
+        target,
         public_key,
     };
     flow::install_release(fetch, release, &here, update_dir, progress)
@@ -3322,8 +3344,115 @@ mod tests {
         }
     }
 
+    /// A release download served from memory: the signature text and the archive.
+    struct SignedArchive {
+        signature: String,
+        archive: Vec<u8>,
+    }
+
+    impl Fetch for SignedArchive {
+        fn get_text(&self, _url: &str) -> Result<String, FetchError> {
+            Ok(self.signature.clone())
+        }
+
+        fn download(
+            &self,
+            _url: &str,
+            dest: &mut dyn Write,
+            progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
+        ) -> Result<u64, FetchError> {
+            dest.write_all(&self.archive)
+                .map_err(|error| FetchError::Network(error.to_string()))?;
+            let got = u64::try_from(self.archive.len())
+                .map_err(|error| FetchError::Network(error.to_string()))?;
+            match progress(got, None) {
+                ControlFlow::Break(()) => Err(FetchError::Cancelled),
+                ControlFlow::Continue(()) => Ok(got),
+            }
+        }
+    }
+
+    /// A release's Linux archive: its one folder holding the program.
+    fn linux_archive(version: &str, program: &[u8]) -> Vec<u8> {
+        let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(gzip);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(u64::try_from(program.len()).expect("a small program"));
+        header.set_mode(0o755);
+        tar.append_data(
+            &mut header,
+            format!("eve-means-of-profit-{version}-linux-x86_64/eve-means-of-profit"),
+            program,
+        )
+        .expect("the program is packed");
+        tar.into_inner()
+            .expect("the archive ends")
+            .finish()
+            .expect("the archive is compressed")
+    }
+
     #[test]
-    fn a_copy_that_is_not_a_release_file_fails_the_update_without_a_note() {
+    fn a_plain_linux_copy_updates_itself_from_the_archive_and_restarts_into_it() {
+        let dir = TempDir::new().expect("a temp folder");
+        let data = dir.path().to_path_buf();
+        let apps = data.join("apps");
+        fs::create_dir_all(&apps).expect("the apps folder");
+        let program = apps.join("eve-means-of-profit");
+        fs::write(&program, b"old").expect("the running program");
+
+        let name = "eve-means-of-profit-0.2.0-linux-x86_64.tar.gz";
+        let archive = linux_archive("0.2.0", b"new program");
+        let keys = minisign::KeyPair::generate_unencrypted_keypair().expect("a key pair");
+        let signature = minisign::sign(
+            Some(&keys.pk),
+            &keys.sk,
+            archive.as_slice(),
+            Some(&format!("eve-means-of-profit 0.2.0 {name}")),
+            None,
+        )
+        .expect("the archive is signed")
+        .into_string();
+        let mut newer = release("");
+        newer.assets = [name.to_owned(), format!("{name}.minisig")]
+            .into_iter()
+            .map(|name| mop_update::release::Asset {
+                size: u64::try_from(archive.len()).expect("a small archive"),
+                url: format!("https://example.invalid/{name}"),
+                name,
+            })
+            .collect();
+        let fake = SignedArchive { signature, archive };
+
+        install_over(
+            &fake,
+            &newer,
+            &Target::LinuxProgram(program.clone()),
+            &keys.pk.to_base64(),
+            &data.join("update"),
+            &mut |_done, _total| {},
+        )
+        .expect("the update installs");
+
+        assert_eq!(fs::read(&program).expect("the program"), b"new program");
+        assert_eq!(
+            fs::read(data.join("update/previous/eve-means-of-profit")).expect("the old one"),
+            b"old"
+        );
+        let mut written = pending::read(&data.join("update"))
+            .expect("the note reads")
+            .expect("a note is left");
+        assert_eq!(written, {
+            let mut expected = note(&program, pending::Stage::Installed, false);
+            expected.from = running_version();
+            expected
+        });
+        written.restart = true;
+        pending::write(&data.join("update"), &written).expect("the restart is asked");
+        assert_eq!(after_window(&data), Some(program));
+    }
+
+    #[test]
+    fn a_release_without_this_copys_file_fails_the_update_without_a_note() {
         let dir = TempDir::new().expect("a temp folder");
         let fake = FakeGithub::new(GithubAnswer::Text(NEWER));
         let (ctx, mut app) = app_with_fake(&dir, &fake);
@@ -3336,7 +3465,13 @@ mod tests {
             Some(Platform::Windows) => {
                 "the release has no file eve-means-of-profit-0.2.0-windows-x86_64.exe"
             }
-            Some(_) => "this copy was not started from a release file, so it cannot update itself",
+            // The same on Linux, where the test program is a plain one.
+            Some(Platform::LinuxAppImage | Platform::LinuxPlain) => {
+                "the release has no file eve-means-of-profit-0.2.0-linux-x86_64.tar.gz"
+            }
+            Some(Platform::MacApp) => {
+                "this copy was not started from a release file, so it cannot update itself"
+            }
             None => "there is no build of the app for this system",
         };
         assert_eq!(
@@ -6374,6 +6509,36 @@ mod tests {
                 "{point:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_plain_copy_never_rolls_back_to_a_kept_appimage() {
+        let (_dir, data, appimage) = update_folder_with_a_kept_program();
+        let update = data.join("update");
+        let plain = data.join("apps/eve-means-of-profit");
+        fs::write(&plain, b"plain").expect("the plain program");
+        // The AppImage updated itself, the new version never got its window up, and now the
+        // player runs a plain copy of the same version.
+        pending::write(&update, &note(&appimage, pending::Stage::Starting, false))
+            .expect("the note is written");
+
+        let (before, update_lock) = before_window(
+            &data,
+            update_version("0.2.0"),
+            Ok(Target::LinuxProgram(plain.clone())),
+        );
+
+        assert_eq!(
+            before,
+            BeforeWindow::Run {
+                notices: Vec::new(),
+                first_start: false,
+            }
+        );
+        assert!(update_lock.is_none());
+        assert_eq!(fs::read(&plain).expect("the plain program"), b"plain");
+        assert_eq!(fs::read(&appimage).expect("the AppImage"), b"new");
+        assert_eq!(pending::read(&update), Ok(None));
     }
 
     #[test]

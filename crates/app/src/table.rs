@@ -999,6 +999,8 @@ pub struct Table<'a> {
     older: Option<OlderColumns>,
     selected: Option<u64>,
     fit_rows: Option<usize>,
+    /// No room is kept under the rows of a short table.
+    tight: bool,
     icons: Option<Icon<'a>>,
     no_arrows: bool,
     own_arrows: bool,
@@ -1020,6 +1022,7 @@ impl<'a> Table<'a> {
             older: None,
             selected: None,
             fit_rows: None,
+            tight: false,
             icons: None,
             card: false,
             no_arrows: false,
@@ -1135,6 +1138,13 @@ impl<'a> Table<'a> {
     /// height the panel has left. A panel with a form under or over the table needs this.
     pub fn fit_rows(mut self, rows: usize) -> Self {
         self.fit_rows = Some(rows);
+        self
+    }
+
+    /// Ends the table right under its last row, where a short table otherwise keeps room for
+    /// about two rows.
+    pub fn tight(mut self) -> Self {
+        self.tight = true;
         self
     }
 
@@ -1353,7 +1363,11 @@ impl<'a> Table<'a> {
             .id_salt(self.id)
             .auto_shrink([false, false])
             // A card ends right under its rows, so one row leaves no empty strip.
-            .min_scrolled_height(if self.card { 0.0 } else { SCROLL_MIN })
+            .min_scrolled_height(if self.card || self.tight {
+                0.0
+            } else {
+                SCROLL_MIN
+            })
             .max_height(body)
             .show_viewport(ui, |ui, viewport| {
                 let view = span(viewport.min.y, viewport.height(), height, state.shown.len());

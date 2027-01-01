@@ -20,6 +20,7 @@ use mop_esi::places::{FIRST_STRUCTURE_ID, StructureNames};
 use mop_store::contracts::KeptContract;
 
 use super::data::CharacterContracts;
+use super::routes::Route;
 use crate::kit::character_filter::Pick;
 use crate::markets::short_station;
 use crate::wallet::model::Period;
@@ -29,6 +30,25 @@ const DAY: i64 = 86_400;
 /// An amount did not fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutOfRange;
+
+/// The two views of the page: couriers have their own columns, everything else is items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum View {
+    #[default]
+    Items,
+    Couriers,
+}
+
+impl View {
+    pub const ALL: [Self; 2] = [Self::Items, Self::Couriers];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Items => "Items",
+            Self::Couriers => "Couriers",
+        }
+    }
+}
 
 /// The lines the filter keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -137,7 +157,9 @@ pub enum Role {
     Sell,
     Buy,
     Auction,
-    Courier,
+    /// A courier the character made out and pays for.
+    Sent,
+    /// A courier the character carries.
     Hauling,
     Other,
 }
@@ -148,7 +170,7 @@ impl Role {
             Self::Sell => "Sell",
             Self::Buy => "Buy",
             Self::Auction => "Auction",
-            Self::Courier => "Courier",
+            Self::Sent => "Sent",
             Self::Hauling => "Hauling",
             Self::Other => "Other",
         }
@@ -207,6 +229,38 @@ pub struct Side {
     pub haul: Option<Volume>,
 }
 
+/// One place a contract names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Place {
+    /// The short name a cell shows; empty when the contract names no place.
+    pub label: String,
+    pub full: String,
+    /// What the cell's hover says, line by line; empty when it has none.
+    pub hover: Vec<String>,
+}
+
+/// What a courier contract holds besides its terms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Courier {
+    /// Where the goods go.
+    pub to: Place,
+    pub volume: Option<Volume>,
+    /// What the issuer pays; `None` when that is nothing.
+    pub reward: Option<Money>,
+    /// Both routes there; `None` when a system is not known, or the map is not loaded.
+    pub route: Option<Route>,
+    /// One of the two places has no known solar system, so jumps cannot be counted.
+    pub no_system: bool,
+    /// The reward over the shown jumps; `None` with no reward, no jumps or none to make.
+    pub per_jump: Option<Money>,
+}
+
+impl Courier {
+    pub fn jumps(&self) -> Option<u32> {
+        self.route.and_then(Route::jumps)
+    }
+}
+
 /// One contract as its character sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
@@ -230,10 +284,10 @@ pub struct Line {
     pub buyout: Option<Money>,
     /// The other side; `None` while its name is not known.
     pub with: Option<String>,
-    pub place: String,
-    pub place_full: String,
-    /// What the station cell's hover says, line by line; empty when it has none.
-    pub place_hover: Vec<String>,
+    /// Its station; for a courier, where the goods start.
+    pub place: Place,
+    /// Set for courier contracts only.
+    pub courier: Option<Courier>,
     /// Seconds until it expires, or until a courier is due.
     pub left: Option<i64>,
     pub issued: i64,
@@ -246,11 +300,19 @@ pub struct Line {
     pub counted: Money,
 }
 
+/// The lines of one view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Model {
+pub struct Listing {
+    /// The lines of the picked segment.
     pub lines: Vec<Line>,
     /// The lines of each segment, in the order of [`Segment::ALL`].
     pub counts: [usize; 5],
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Model {
+    pub items: Listing,
+    pub couriers: Listing,
     /// Net worth's Contracts and Contract collateral of the ticked characters.
     /// `None` when none of them has a contract list.
     pub on_contract: Option<Money>,
@@ -258,8 +320,17 @@ pub struct Model {
     pub sold: Money,
     pub bought: Money,
     /// Rewards paid for couriers sent, and earned for couriers carried.
-    pub couriers: Money,
-    pub hauling: Money,
+    pub paid: Money,
+    pub earned: Money,
+}
+
+impl Model {
+    pub fn listing(&self, view: View) -> &Listing {
+        match view {
+            View::Items => &self.items,
+            View::Couriers => &self.couriers,
+        }
+    }
 }
 
 pub struct Input<'a> {
@@ -278,6 +349,10 @@ pub struct Input<'a> {
     pub structures: &'a StructureNames,
     /// Whether net worth values the type at its own price; it leaves blueprints out.
     pub valued: &'a dyn Fn(TypeId) -> bool,
+    /// The solar system of a station or structure; `None` when EVE gives none.
+    pub system: &'a dyn Fn(i64) -> Option<u32>,
+    /// The routes from one system to another; `None` until the map is loaded.
+    pub route: &'a dyn Fn(u32, u32) -> Option<Route>,
 }
 
 /// Works out the page. Contracts that ended before the period are left out; the rest always show.
@@ -298,27 +373,56 @@ pub fn build(input: &Input<'_>) -> Result<Model, OutOfRange> {
         }
         let id = i64::try_from(character.listed.id).map_err(|_error| OutOfRange)?;
         for kept in &character.contracts {
-            let line = line(input, character, id, kept, &mut model)?;
-            let too_old = line
-                .ended
+            let contract = &kept.contract;
+            let issuer = contract.issuer_id == id;
+            let listed = kept.gone_at.is_none() && character.listed.listed_at.is_some();
+            let state = state(contract, listed, issuer, due(contract), input.now);
+            let ended = ended(contract, issuer, state, kept, input.now);
+            let counted = counted(input, character, id, kept)?;
+            if let Some(sum) = &mut model.on_contract {
+                *sum = plus(*sum, counted.0)?;
+            }
+            if let Some(sum) = &mut model.collateral {
+                *sum = plus(*sum, counted.1)?;
+            }
+            let too_old = ended
                 .zip(start)
                 .is_some_and(|(ended, start)| ended <= start);
             if too_old {
                 continue;
             }
+            let line = line(
+                input,
+                character,
+                kept,
+                Standing {
+                    issuer,
+                    state,
+                    ended,
+                    counted,
+                },
+            )?;
             let segment = line.state.segment();
-            for (count, of) in model.counts.iter_mut().zip(Segment::ALL) {
+            let listing = if line.courier.is_some() {
+                &mut model.couriers
+            } else {
+                &mut model.items
+            };
+            for (count, of) in listing.counts.iter_mut().zip(Segment::ALL) {
                 if of == Segment::All || of == segment {
                     // One per kept contract, far below usize::MAX.
                     *count = count.saturating_add(1);
                 }
             }
+            if input.segment == Segment::All || input.segment == segment {
+                listing.lines.push(line.clone());
+            }
             if line.state == State::Finished
                 && let Some(isk) = line.isk
             {
                 let sum = match line.role {
-                    Role::Courier => &mut model.couriers,
-                    Role::Hauling => &mut model.hauling,
+                    Role::Sent => &mut model.paid,
+                    Role::Hauling => &mut model.earned,
                     Role::Sell | Role::Buy | Role::Auction | Role::Other if isk > Money::ZERO => {
                         &mut model.sold
                     }
@@ -326,13 +430,16 @@ pub fn build(input: &Input<'_>) -> Result<Model, OutOfRange> {
                 };
                 *sum = plus(*sum, size(isk)?)?;
             }
-            if input.segment == Segment::All || input.segment == segment {
-                model.lines.push(line);
-            }
         }
     }
     // Open contracts first, the soonest to end at the top; ended ones with the latest first.
-    model.lines.sort_by_key(|line| {
+    order(&mut model.items.lines);
+    order(&mut model.couriers.lines);
+    Ok(model)
+}
+
+fn order(lines: &mut [Line]) {
+    lines.sort_by_key(|line| {
         let group = match line.state.segment() {
             Segment::Ended if line.state == State::Expired => 3,
             Segment::Ended => 4,
@@ -346,29 +453,59 @@ pub fn build(input: &Input<'_>) -> Result<Model, OutOfRange> {
         };
         (group, time, line.key)
     });
-    Ok(model)
+}
+
+/// What a kept contract is to its character before its row is built.
+#[derive(Clone, Copy)]
+struct Standing {
+    issuer: bool,
+    state: State,
+    ended: Option<i64>,
+    counted: (Money, Money),
+}
+
+/// When a contract ended, by the period and hover rules; `None` while it still runs.
+fn ended(
+    contract: &Contract,
+    issuer: bool,
+    state: State,
+    kept: &KeptContract,
+    now: i64,
+) -> Option<i64> {
+    match state {
+        State::Open | State::Offered | State::UnderWay | State::Overdue => None,
+        // Its goods are still out there, so it stays on the page whatever the period.
+        State::Expired if issuer => None,
+        State::Expired
+        | State::Finished
+        | State::Failed
+        | State::Rejected
+        | State::Cancelled
+        | State::Deleted
+        | State::Reversed
+        | State::Unlisted => Some(
+            contract
+                .completed
+                .unwrap_or_else(|| kept.gone_at.unwrap_or(contract.expires.min(now))),
+        ),
+    }
 }
 
 fn line(
     input: &Input<'_>,
     character: &CharacterContracts,
-    id: i64,
     kept: &KeptContract,
-    model: &mut Model,
+    standing: Standing,
 ) -> Result<Line, OutOfRange> {
     let contract = &kept.contract;
-    let issuer = contract.issuer_id == id;
+    let Standing {
+        issuer,
+        state,
+        ended,
+        counted,
+    } = standing;
     let role = role(contract, issuer);
     let due = due(contract);
-    let listed = kept.gone_at.is_none() && character.listed.listed_at.is_some();
-    let state = state(contract, listed, issuer, due, input.now);
-    let counted = counted(input, character, id, kept)?;
-    if let Some(sum) = &mut model.on_contract {
-        *sum = plus(*sum, counted.0)?;
-    }
-    if let Some(sum) = &mut model.collateral {
-        *sum = plus(*sum, counted.1)?;
-    }
     let items = items(input, contract)?;
     let (name, note, icon) = heading(contract, &items);
     let (give, get) = sides(contract, issuer, &items, &name);
@@ -390,24 +527,12 @@ fn line(
         | State::Reversed
         | State::Unlisted => None,
     };
-    let ended = match state {
-        State::Open | State::Offered | State::UnderWay | State::Overdue => None,
-        // Its goods are still out there, so it stays on the page whatever the period.
-        State::Expired if issuer => None,
-        State::Expired
-        | State::Finished
-        | State::Failed
-        | State::Rejected
-        | State::Cancelled
-        | State::Deleted
-        | State::Reversed
-        | State::Unlisted => Some(
-            contract
-                .completed
-                .unwrap_or_else(|| kept.gone_at.unwrap_or(contract.expires.min(input.now))),
-        ),
+    let courier = (contract.kind == ContractKind::Courier).then(|| courier(input, contract));
+    let station = match contract.start_location_id {
+        // An item contract names one place; the end stands in when EVE gave no start.
+        None if courier.is_none() => contract.end_location_id,
+        start => start,
     };
-    let (place, place_full, place_hover) = place(input, contract);
     Ok(Line {
         key: key(contract.contract_id, character.listed.id),
         name,
@@ -423,9 +548,8 @@ fn line(
         collateral: contract.collateral.filter(|amount| *amount > Money::ZERO),
         buyout: contract.buyout.filter(|amount| *amount > Money::ZERO),
         with: with(input, contract, issuer),
-        place,
-        place_full,
-        place_hover,
+        place: place(input, station),
+        courier,
         left,
         issued: contract.issued,
         expires: contract.expires,
@@ -448,7 +572,7 @@ fn key(contract: i64, character: u64) -> u64 {
 fn role(contract: &Contract, issuer: bool) -> Role {
     let offers_reward = contract.reward.is_some_and(|reward| reward > Money::ZERO);
     match contract.kind {
-        ContractKind::Courier if issuer => Role::Courier,
+        ContractKind::Courier if issuer => Role::Sent,
         ContractKind::Courier => Role::Hauling,
         ContractKind::Auction => Role::Auction,
         // The issuer of a reward buys the goods; the other side sells them.
@@ -662,54 +786,51 @@ fn with(input: &Input<'_>, contract: &Contract, issuer: bool) -> Option<String> 
     input.parties.get(&id).cloned()
 }
 
-fn place(input: &Input<'_>, contract: &Contract) -> (String, String, Vec<String>) {
-    let full = |id: i64| {
-        input
-            .places
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| id.to_string())
-    };
-    let short = |id: i64| {
-        input
-            .hubs
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| short_station(&full(id)))
-    };
-    let from = contract.start_location_id;
-    let to = contract
-        .end_location_id
-        .filter(|to| contract.kind == ContractKind::Courier && Some(*to) != from);
-    let (place, place_full) = match (from, to) {
-        (Some(from), Some(to)) => (
-            format!("{} to {}", short(from), short(to)),
-            format!("{} to {}", full(from), full(to)),
-        ),
-        (Some(at), None) | (None, Some(at)) => (short(at), full(at)),
-        (None, None) => (String::new(), String::new()),
-    };
-    let reasons: Vec<(i64, &'static str)> = [from, to]
-        .into_iter()
-        .flatten()
-        .filter_map(|id| structure_reason(input, id).map(|reason| (id, reason)))
-        .collect();
-    let mut hover = Vec::new();
-    if reasons.is_empty() {
-        if place != place_full {
-            hover.push(place_full.clone());
-        }
-    } else {
-        if from.is_some() && to.is_some() {
-            hover.push(place_full.clone());
-        }
-        for (id, reason) in reasons {
-            hover.push(format!("Structure {id}"));
-            hover.push(reason.to_owned());
-            hover.push("Name it in Settings > Structures.".to_owned());
-        }
+fn courier(input: &Input<'_>, contract: &Contract) -> Courier {
+    let reward = contract.reward.filter(|amount| *amount > Money::ZERO);
+    let from = contract.start_location_id.and_then(input.system);
+    let to = contract.end_location_id.and_then(input.system);
+    let route = from.zip(to).and_then(|(from, to)| (input.route)(from, to));
+    let per_jump = reward
+        .zip(route.and_then(Route::jumps))
+        .and_then(|(reward, jumps)| reward.checked_div_qty(u64::from(jumps)));
+    Courier {
+        to: place(input, contract.end_location_id),
+        volume: contract
+            .volume
+            .filter(|volume| volume.ten_thousandths() > 0),
+        reward,
+        route,
+        no_system: from.is_none() || to.is_none(),
+        per_jump,
     }
-    (place, place_full, hover)
+}
+
+/// The place with this id, with what its cell says on hover.
+fn place(input: &Input<'_>, id: Option<i64>) -> Place {
+    let Some(id) = id else {
+        return Place::default();
+    };
+    let full = input
+        .places
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| id.to_string());
+    let label = input
+        .hubs
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| short_station(&full));
+    let hover = match structure_reason(input, id) {
+        Some(reason) => vec![
+            format!("Structure {id}"),
+            reason.to_owned(),
+            "Name it in Settings > Structures.".to_owned(),
+        ],
+        None if label != full => vec![full.clone()],
+        None => Vec::new(),
+    };
+    Place { label, full, hover }
 }
 
 /// Why an unnamed structure's label is only its id: `None` for a named or non-structure place.
@@ -881,6 +1002,19 @@ mod tests {
         period: Period,
         structures: &StructureNames,
     ) -> Model {
+        built_routed(characters, pick, period, structures, &|_| None, &|_, _| {
+            None
+        })
+    }
+
+    fn built_routed(
+        characters: &[CharacterContracts],
+        pick: &Pick,
+        period: Period,
+        structures: &StructureNames,
+        system: &dyn Fn(i64) -> Option<u32>,
+        route: &dyn Fn(u32, u32) -> Option<Route>,
+    ) -> Model {
         let items = BTreeMap::from([
             (GILA, "Gila".to_owned()),
             (DRAKE, "Drake".to_owned()),
@@ -930,17 +1064,24 @@ mod tests {
             price: &price,
             structures,
             valued: &|type_id| type_id != BLUEPRINT,
+            system,
+            route,
         })
         .expect("builds")
     }
 
     fn one(contract: Contract) -> Line {
         let characters = [of(KESSA, "Kessa Dorn", vec![kept(contract)])];
-        built(&characters, &Pick::All, Period::All)
-            .lines
-            .into_iter()
-            .next()
-            .expect("one line")
+        let model = built(&characters, &Pick::All, Period::All);
+        only(model)
+    }
+
+    /// The one line of a model, whichever view it is in.
+    fn only(model: Model) -> Line {
+        let mut lines = model.items.lines;
+        lines.extend(model.couriers.lines);
+        assert_eq!(lines.len(), 1);
+        lines.remove(0)
     }
 
     #[test]
@@ -950,7 +1091,8 @@ mod tests {
         assert_eq!(line.isk, Some(isk_of("240,000,000.00")));
         assert_eq!((line.name.as_str(), line.note), ("Gila", Note::None));
         assert_eq!(line.with.as_deref(), Some("Public"));
-        assert_eq!(line.place, "Jita 4-4");
+        assert_eq!(line.place.label, "Jita 4-4");
+        assert_eq!(line.courier, None);
         assert_eq!(line.left.map(left_text).as_deref(), Some("12d 4h"));
         assert_eq!(line.counted, isk_of("240,000,000.00"));
         let given = line.give.item.expect("the Gila is given");
@@ -1081,9 +1223,13 @@ mod tests {
             ..courier(1, ContractStatus::InProgress)
         };
         let sent = one(under_way.clone());
-        assert_eq!((sent.role, sent.state), (Role::Courier, State::UnderWay));
+        assert_eq!((sent.role, sent.state), (Role::Sent, State::UnderWay));
         assert_eq!(sent.isk, Some(isk_of("-5,000,000.00")));
-        assert_eq!(sent.place, "Jita 4-4 to Amamake");
+        assert_eq!(sent.place.label, "Jita 4-4");
+        let terms = sent.courier.as_ref().expect("a courier's terms");
+        assert_eq!(terms.to.label, "Amamake");
+        assert_eq!(terms.reward, Some(isk_of("5,000,000.00")));
+        assert_eq!((terms.jumps(), terms.per_jump), (None, None));
         assert_eq!(sent.left, Some(2 * DAY));
         assert_eq!(sent.counted, isk_of("210,000,000.00"));
         let volume = Volume::from_ten_thousandths(101_000_000);
@@ -1266,10 +1412,11 @@ mod tests {
             Period::All,
             &structures,
         )
+        .items
         .lines
         .remove(0);
         assert_eq!(
-            line.place_hover,
+            line.place.hover,
             [
                 format!("Structure {REFUSED_FORT}"),
                 "No docking access, so EVE gives no name.".to_owned(),
@@ -1286,10 +1433,11 @@ mod tests {
             Period::All,
             &structures,
         )
+        .items
         .lines
         .remove(0);
         assert_eq!(
-            line.place_hover,
+            line.place.hover,
             [
                 format!("Structure {UNNAMED_FORT}"),
                 "EVE has given no name yet.".to_owned(),
@@ -1306,18 +1454,20 @@ mod tests {
             Period::All,
             &structures,
         )
+        .couriers
         .lines
         .remove(0);
         assert_eq!(
-            line.place_hover,
+            line.place.hover,
             [
-                format!(
-                    "Structure {REFUSED_FORT} (no access) to Amamake VI - Moon 2 - Expert Distribution"
-                ),
                 format!("Structure {REFUSED_FORT}"),
                 "No docking access, so EVE gives no name.".to_owned(),
                 "Name it in Settings > Structures.".to_owned(),
             ]
+        );
+        assert_eq!(
+            line.courier.expect("a courier").to.hover,
+            ["Amamake VI - Moon 2 - Expert Distribution"]
         );
     }
 
@@ -1340,7 +1490,7 @@ mod tests {
             &Pick::All,
             Period::Month,
         );
-        assert_eq!(model.lines[0].state, State::Unlisted);
+        assert_eq!(model.items.lines[0].state, State::Unlisted);
         assert_eq!(model.on_contract, Some(Money::ZERO));
     }
 
@@ -1354,8 +1504,8 @@ mod tests {
         kessa.listed.listed_at = None;
         let model = built(&[kessa], &Pick::All, Period::Month);
         assert_eq!((model.on_contract, model.collateral), (None, None));
-        assert_eq!(model.lines[0].state, State::Unlisted);
-        assert_eq!(model.lines[0].counted, Money::ZERO);
+        assert_eq!(model.items.lines[0].state, State::Unlisted);
+        assert_eq!(model.items.lines[0].counted, Money::ZERO);
     }
 
     #[test]
@@ -1381,9 +1531,10 @@ mod tests {
             ],
         )];
         let month = built(&characters, &Pick::All, Period::Month);
-        let states: Vec<State> = month.lines.iter().map(|line| line.state).collect();
+        let states: Vec<State> = month.items.lines.iter().map(|line| line.state).collect();
         assert_eq!(states, [State::Open, State::Expired, State::Finished]);
-        assert_eq!(month.counts, [3, 1, 0, 0, 2]);
+        assert_eq!(month.items.counts, [3, 1, 0, 0, 2]);
+        assert_eq!(month.couriers.counts, [0; 5]);
         assert_eq!(month.sold, isk_of("240,000,000.00"));
         assert_eq!(month.on_contract, Some(isk_of("480,000,000.00")));
         let all = built(&characters, &Pick::All, Period::All);
@@ -1419,8 +1570,8 @@ mod tests {
         ];
         let both = built(&characters, &Pick::All, Period::Month);
         assert_eq!(both.bought, isk_of("240,000,000.00"));
-        assert_eq!(both.couriers, isk_of("5,000,000.00"));
-        assert_eq!(both.hauling, isk_of("5,000,000.00"));
+        assert_eq!(both.paid, isk_of("5,000,000.00"));
+        assert_eq!(both.earned, isk_of("5,000,000.00"));
         assert_eq!(both.sold, Money::ZERO);
         assert_eq!(both.on_contract, Some(isk_of("5,000,000.00")));
         assert_eq!(both.collateral, Some(isk_of("210,000,000.00")));
@@ -1429,8 +1580,225 @@ mod tests {
             &Pick::Only([TAMO].into_iter().collect()),
             Period::Month,
         );
-        assert_eq!((tamo.lines.len(), tamo.couriers), (2, Money::ZERO));
+        assert_eq!((tamo.items.lines.len(), tamo.couriers.lines.len()), (1, 1));
+        assert_eq!(tamo.paid, Money::ZERO);
         assert_eq!(tamo.collateral, Some(Money::ZERO));
+    }
+
+    /// Couriers from Jita to the given stations, each paying the given reward.
+    fn couriers_to(ends: &[(i64, Option<&str>)]) -> Vec<KeptContract> {
+        (1..)
+            .zip(ends)
+            .map(|(id, (end, reward))| {
+                kept(Contract {
+                    end_location_id: Some(*end),
+                    reward: reward.map(isk_of),
+                    ..courier(id, ContractStatus::Outstanding)
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn jumps_are_by_high_security_where_there_is_such_a_route() {
+        // Station ids stand for their own system: 1 has both routes, 2 only the shortest, 3 is
+        // the start's own system, 4 has no system and 5 has no route.
+        const START: i64 = JITA;
+        let system = |id: i64| match id {
+            START | 3 => Some(100),
+            1 => Some(101),
+            2 => Some(102),
+            5 => Some(105),
+            _ => None,
+        };
+        let route = |from: u32, to: u32| {
+            assert_eq!(from, 100);
+            Some(match to {
+                101 => Route {
+                    high: Some(12),
+                    shortest: Some(11),
+                },
+                102 => Route {
+                    high: None,
+                    shortest: Some(16),
+                },
+                100 => Route {
+                    high: Some(0),
+                    shortest: Some(0),
+                },
+                _ => Route::default(),
+            })
+        };
+        let reward = Some("18,000,000.00");
+        let ends = [
+            (1, reward),
+            (2, reward),
+            (3, reward),
+            (4, reward),
+            (5, reward),
+        ];
+        let characters = [of(KESSA, "Kessa Dorn", couriers_to(&ends))];
+        let model = built_routed(
+            &characters,
+            &Pick::All,
+            Period::All,
+            &StructureNames::new(),
+            &system,
+            &route,
+        );
+        let mut found: Vec<(i64, bool, Option<u32>, Option<Money>)> = model
+            .couriers
+            .lines
+            .iter()
+            .map(|line| {
+                let terms = line.courier.as_ref().expect("a courier");
+                let end = terms.to.full.parse().expect("an unnamed place is its id");
+                (end, terms.no_system, terms.jumps(), terms.per_jump)
+            })
+            .collect();
+        found.sort_by_key(|row| row.0);
+        assert_eq!(
+            found,
+            [
+                (
+                    1,
+                    false,
+                    Some(12),
+                    Some(Money::from_ten_thousandths(15_000_000_000))
+                ),
+                (
+                    2,
+                    false,
+                    Some(16),
+                    Some(Money::from_ten_thousandths(11_250_000_000))
+                ),
+                (3, false, Some(0), None),
+                (4, true, None, None),
+                (5, false, None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn isk_per_jump_is_the_reward_over_the_jumps_rounded_once() {
+        let route = |_: u32, _: u32| {
+            Some(Route {
+                high: Some(34),
+                shortest: Some(11),
+            })
+        };
+        let ends = [
+            (AMAMAKE, Some("18,000,000.00")),
+            (AMAMAKE, Some("0.00")),
+            (AMAMAKE, None),
+        ];
+        let characters = [of(KESSA, "Kessa Dorn", couriers_to(&ends))];
+        let model = built_routed(
+            &characters,
+            &Pick::All,
+            Period::All,
+            &StructureNames::new(),
+            &|_| Some(100),
+            &route,
+        );
+        let mut per_jump: Vec<Option<i64>> = model
+            .couriers
+            .lines
+            .iter()
+            .map(|line| {
+                let terms = line.courier.as_ref().expect("a courier");
+                assert_eq!(terms.jumps(), Some(34));
+                terms.per_jump.map(Money::ten_thousandths)
+            })
+            .collect();
+        per_jump.sort_unstable();
+        assert_eq!(per_jump, [None, None, Some(5_294_117_647)]);
+    }
+
+    /// Covers the shared route cache across builds: the model asks its route lookup again each
+    /// time, and the cache counts and stores each ordered pair once.
+    #[test]
+    fn the_shared_route_cache_counts_a_pair_once_across_builds() {
+        let counted = std::cell::Cell::new(0);
+        let routes = std::cell::RefCell::new(crate::contracts::routes::Routes::default());
+        let route = |from: u32, to: u32| {
+            Some(routes.borrow_mut().get(from, to, || {
+                counted.set(counted.get() + 1);
+                Route::default()
+            }))
+        };
+        let system = |id: i64| Some(if id == JITA { 100 } else { 101 });
+        let ends = [(AMAMAKE, None), (AMAMAKE, None), (JITA, None)];
+        let characters = [of(KESSA, "Kessa Dorn", couriers_to(&ends))];
+        for _ in 0..2 {
+            built_routed(
+                &characters,
+                &Pick::All,
+                Period::All,
+                &StructureNames::new(),
+                &system,
+                &route,
+            );
+        }
+        assert_eq!(counted.get(), 2);
+    }
+
+    #[test]
+    fn only_couriers_inside_the_period_ask_for_systems_and_routes() {
+        const OLD_END: i64 = 7;
+        let old = Contract {
+            end_location_id: Some(OLD_END),
+            completed: Some(NOW - 31 * DAY),
+            ..courier(2, ContractStatus::Finished)
+        };
+        let current = Contract {
+            end_location_id: Some(AMAMAKE),
+            ..courier(1, ContractStatus::Outstanding)
+        };
+        let characters = [of(KESSA, "Kessa Dorn", vec![kept(old), kept(current)])];
+        let systems = std::cell::RefCell::new(Vec::new());
+        let system = |id: i64| {
+            systems.borrow_mut().push(id);
+            Some(if id == JITA { 100 } else { 101 })
+        };
+        let routes = std::cell::Cell::new(0);
+        let route = |from: u32, to: u32| {
+            assert_eq!((from, to), (100, 101));
+            routes.set(routes.get() + 1);
+            Some(Route {
+                high: Some(12),
+                shortest: Some(11),
+            })
+        };
+        let model = built_routed(
+            &characters,
+            &Pick::All,
+            Period::Month,
+            &StructureNames::new(),
+            &system,
+            &route,
+        );
+        assert_eq!(model.couriers.lines.len(), 1);
+        assert_eq!(routes.get(), 1);
+        let mut looked = systems.borrow().clone();
+        looked.sort_unstable();
+        assert_eq!(looked, [JITA, AMAMAKE]);
+    }
+
+    #[test]
+    fn each_contract_is_in_one_view_only() {
+        let mut contracts: Vec<KeptContract> = (1..=9)
+            .map(|id| kept(sale(id, ContractStatus::Outstanding)))
+            .collect();
+        contracts.extend((10..=13).map(|id| kept(courier(id, ContractStatus::Outstanding))));
+        let model = built(
+            &[of(KESSA, "Kessa Dorn", contracts)],
+            &Pick::All,
+            Period::All,
+        );
+        assert_eq!((model.items.counts[0], model.couriers.counts[0]), (9, 4));
+        assert!(model.items.lines.iter().all(|line| line.courier.is_none()));
+        assert_eq!(model.listing(View::Couriers).lines.len(), 4);
     }
 
     #[test]

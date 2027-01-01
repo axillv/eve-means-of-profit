@@ -25,6 +25,8 @@ pub struct Release {
 pub enum Platform {
     Windows,
     LinuxAppImage,
+    /// The plain Linux program, shipped in a `.tar.gz`.
+    LinuxPlain,
     MacApp,
 }
 
@@ -100,9 +102,15 @@ pub fn program_name(version: Version, platform: Platform) -> String {
     let suffix = match platform {
         Platform::Windows => "windows-x86_64.exe",
         Platform::LinuxAppImage => "linux-x86_64.AppImage",
+        Platform::LinuxPlain => return format!("{}.tar.gz", plain_folder(version)),
         Platform::MacApp => "macos-arm64.zip",
     };
     format!("eve-means-of-profit-{version}-{suffix}")
+}
+
+/// The plain Linux archive's name without `.tar.gz`, which is also the folder inside it.
+pub(crate) fn plain_folder(version: Version) -> String {
+    format!("eve-means-of-profit-{version}-linux-x86_64")
 }
 
 /// The signature file's name for a program file.
@@ -281,6 +289,10 @@ mod tests {
         assert_eq!(
             program_name(v, Platform::LinuxAppImage),
             "eve-means-of-profit-0.10.0-linux-x86_64.AppImage"
+        );
+        assert_eq!(
+            program_name(v, Platform::LinuxPlain),
+            "eve-means-of-profit-0.10.0-linux-x86_64.tar.gz"
         );
         assert_eq!(
             program_name(v, Platform::MacApp),

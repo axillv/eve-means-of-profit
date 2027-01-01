@@ -173,7 +173,7 @@ pub fn receipt(ui: &mut Ui, style: &Style, receipt: &Receipt<'_>) {
 }
 
 /// Draws a short hover list: the title, one row per line with its value against the right edge,
-/// then the source. It has no rule and no total.
+/// then the source when there is one. It has no rule and no total.
 pub fn list(ui: &mut Ui, style: &Style, title_text: &str, lines: &[(&str, &str)], source: &str) {
     let rows: Vec<DetailLine<'_>> = lines
         .iter()
@@ -198,12 +198,14 @@ pub fn list(ui: &mut Ui, style: &Style, title_text: &str, lines: &[(&str, &str)]
             for line in &rows {
                 row(ui, style, width, line, false);
             }
-            ui.add_space(space::XS);
-            ui.label(
-                RichText::new(source)
-                    .font(text::SMALL.font())
-                    .color(style.mute),
-            );
+            if !source.is_empty() {
+                ui.add_space(space::XS);
+                ui.label(
+                    RichText::new(source)
+                        .font(text::SMALL.font())
+                        .color(style.mute),
+                );
+            }
         });
 }
 

@@ -227,7 +227,8 @@ fn is_app_file(kind: AppDir, name: &OsStr) -> bool {
 }
 
 fn is_kept_program(name: &OsStr, program: Option<&OsStr>) -> bool {
-    if program == Some(name) {
+    // The plain mark travels with the kept program: without it a plain copy cannot go back.
+    if program == Some(name) || name == mop_update::install::KEPT_PLAIN {
         return true;
     }
     name.to_str().is_some_and(|name| {
@@ -762,6 +763,7 @@ mod tests {
             "update/previous/eve-means-of-profit.exe",
             "update/previous/EVE Means of Profit.app/Contents/MacOS/eve",
             "update/previous/renamed.AppImage",
+            "update/previous/kept-plain",
         ];
         let theirs = [
             "notes.txt",
