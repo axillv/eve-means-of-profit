@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use egui::{Id, Label, RichText, Ui};
+use egui::{Context, Id, Label, RichText, Ui};
 use mop_core::industry::TypeId;
 use mop_core::stock::{CharacterId, LocationId, resolve};
 use mop_esi::character_data::JobStatus;
@@ -43,8 +43,8 @@ const AROUND_ROWS: f32 = 320.0;
 const AROUND_JOBS: f32 = 50.0;
 
 pub(super) fn show(ui: &mut Ui, cx: &mut Shared, type_id: TypeId) {
-    let holdings = holdings(cx, type_id);
-    let running = running(cx, type_id);
+    let holdings = holdings(ui.ctx(), cx, type_id);
+    let running = running(ui.ctx(), cx, type_id);
     let pulled = pulled_height(ui);
     let (owned_rows, job_rows) = row_caps(
         ui.ctx().content_rect().height(),
@@ -210,11 +210,44 @@ fn totals(holdings: &[Holding]) -> Option<(u64, u64)> {
         })
 }
 
-/// The holdings of the item: one per character and place, from the stock the pages count.
-fn holdings(cx: &Shared, type_id: TypeId) -> Option<Vec<Holding>> {
-    let sde = cx.sde.as_ref();
-    let mut sums: BTreeMap<(CharacterId, LocationId), (u64, u64)> = BTreeMap::new();
-    for row in resolve(&cx.session.stock_characters()).assets {
+/// Units and counted units by character and place.
+type Sums = BTreeMap<(CharacterId, LocationId), (u64, u64)>;
+
+/// What was read for an item, kept while the item and the stock stay the same: adding up a large
+/// stock or reading every recipe again on each frame makes the whole app slow.
+#[derive(Clone)]
+struct Kept<T> {
+    key: (u64, TypeId),
+    value: T,
+}
+
+/// The value kept under `name` for this item and stock, else what `read` gives now.
+fn kept<T: Clone + Send + Sync + 'static>(
+    ctx: &Context,
+    cx: &Shared,
+    name: &'static str,
+    type_id: TypeId,
+    read: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let id = Id::new(name);
+    let key = (cx.session.stock_revision(), type_id);
+    let held = ctx.data(|data| data.get_temp::<Kept<T>>(id));
+    if let Some(held) = held.filter(|held| held.key == key) {
+        return Some(held.value);
+    }
+    let value = read()?;
+    let stored = Kept {
+        key,
+        value: value.clone(),
+    };
+    ctx.data_mut(|data| data.insert_temp(id, stored));
+    Some(value)
+}
+
+/// The units of the item by character and place, or `None` when a sum does not fit.
+fn sums(cx: &Shared, type_id: TypeId) -> Option<Sums> {
+    let mut sums = Sums::new();
+    for row in resolve(&cx.session.stock()).assets {
         if row.asset.type_id != type_id || row.asset.quantity == 0 {
             continue;
         }
@@ -224,6 +257,13 @@ fn holdings(cx: &Shared, type_id: TypeId) -> Option<Vec<Holding>> {
             sum.1 = sum.1.checked_add(row.asset.quantity)?;
         }
     }
+    Some(sums)
+}
+
+/// The holdings of the item: one per character and place, from the stock the pages count.
+fn holdings(ctx: &Context, cx: &Shared, type_id: TypeId) -> Option<Vec<Holding>> {
+    let sde = cx.sde.as_ref();
+    let sums = kept(ctx, cx, "item panel sums", type_id, || sums(cx, type_id))?;
     Some(
         sums.into_iter()
             .map(|((character, place), (units, counted))| Holding {
@@ -317,7 +357,7 @@ fn ends_text(end: i64, now: i64) -> String {
 }
 
 /// The running jobs for the item, or `None` when the recipe or a units count does not work out.
-fn running(cx: &Shared, type_id: TypeId) -> Option<Vec<Running>> {
+fn running(ctx: &Context, cx: &Shared, type_id: TypeId) -> Option<Vec<Running>> {
     let mut found = Vec::new();
     for character in cx.session.characters() {
         let Some(fetched) = cx
@@ -341,7 +381,9 @@ fn running(cx: &Shared, type_id: TypeId) -> Option<Vec<Running>> {
         return Some(Vec::new());
     }
     let sde = cx.sde.as_ref()?;
-    let output = sde.recipe_book().ok()?.get(type_id)?.output_per_run;
+    let output = kept(ctx, cx, "item panel output per run", type_id, || {
+        Some(sde.recipe_book().ok()?.get(type_id)?.output_per_run)
+    })?;
     found
         .into_iter()
         .map(|(owner, job)| {
