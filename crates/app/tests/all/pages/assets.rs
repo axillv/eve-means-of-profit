@@ -1300,7 +1300,7 @@ fn the_prices_chip_changes_the_values_and_saves_the_rule() {
 
     click(&mut harness, "Prices Forge sell 5%");
     click_role_label(&mut harness, Role::Button, "Forge buy max");
-    harness.run_steps(2);
+    crate::ui::wait_for_reads(&mut harness);
 
     for text in [
         "Prices Forge buy max",
