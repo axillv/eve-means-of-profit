@@ -139,6 +139,8 @@ pub(super) struct FakeEve {
     pub(super) skills_fail: Arc<AtomicBool>,
     /// What the next finished login returns, when not the default new Gamma.
     pub(super) finish_character: Option<Character>,
+    /// The fake's login fails because the PC clock is this many seconds ahead.
+    pub(super) clock_ahead: Option<u64>,
     pub(super) log: Arc<Mutex<Log>>,
 }
 
@@ -160,6 +162,7 @@ impl FakeEve {
             panics: false,
             skills_fail: Arc::new(AtomicBool::new(false)),
             finish_character: None,
+            clock_ahead: None,
             log: Arc::new(Mutex::new(Log::default())),
         }
     }
@@ -214,6 +217,9 @@ impl EveAccess for FakeEve {
     fn finish_login(&mut self, code: &str) -> Result<Character, EsiError> {
         if code != "the code" {
             return Err(EsiError::StateMismatch);
+        }
+        if let Some(seconds) = self.clock_ahead {
+            return Err(EsiError::ClockAhead { seconds });
         }
         Ok(self
             .finish_character

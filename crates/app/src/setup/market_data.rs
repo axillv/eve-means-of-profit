@@ -1,7 +1,8 @@
 //! The Market data section of the Settings page: the daily sales history's regions and keep
 //! period, the ages at which the Markets header marks data stale, and the disk room it takes. The
 //! store is read when the section opens, after its own changes, every ten seconds while it stays
-//! open and when a sales history run ends.
+//! open and when a sales history run ends. The stored rows are counted on the worker at the same
+//! moments, because that count reads the whole history.
 // Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
 #![cfg_attr(
     not(test),
@@ -13,6 +14,7 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui::{Align, Id, Label, Layout, RichText, Ui};
 use mop_sde::Sde;
@@ -66,6 +68,8 @@ const MAX_HISTORY_DAYS: i64 = 30;
 const READ_SECS: f64 = 0.5;
 /// The panel reads the store again after this many seconds, so new rows show up.
 const RELOAD_SECS: i64 = 10;
+/// What the page says when the worker cannot count the stored rows.
+const NOT_COUNTED: &str = "The background worker has stopped. Restart the app.";
 
 /// The period with all regions on. Before each region had its own, the period of them all.
 const KEY_KEEP_DAYS: &str = "market_data.keep_days";
@@ -343,6 +347,56 @@ pub(crate) struct Panel {
     /// The deletion the player is asked about.
     ask: Option<Ask>,
     was_running: bool,
+    rows: RowCount,
+}
+
+/// The stored sales history rows, as the worker last counted them. The number stays on the page
+/// while the next count runs.
+#[derive(Debug, Default)]
+struct RowCount {
+    /// `None` until the first count is back.
+    known: Option<Result<u64, String>>,
+    /// A count on the worker.
+    pending: Option<Receiver<Result<u64, String>>>,
+    /// The store was read again since the last count was asked for.
+    wanted: bool,
+}
+
+impl RowCount {
+    /// Takes a finished count and starts the wanted one. One that was already running when the
+    /// store changed may have missed the change, so it is followed by another.
+    fn update(&mut self, cx: &Shared) {
+        if let Some(pending) = &self.pending {
+            let count = match pending.try_recv() {
+                Ok(count) => Some(count),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(NOT_COUNTED.to_owned())),
+            };
+            if let Some(count) = count {
+                self.known = Some(count);
+                self.pending = None;
+            }
+        }
+        if !self.wanted || self.pending.is_some() {
+            return;
+        }
+        self.wanted = false;
+        let (done, pending) = mpsc::channel();
+        let path = cx.data_dir.join(crate::USER_DB);
+        let now = (cx.clock)();
+        let queued = cx.worker.run(Box::new(move || {
+            let count = Store::open(&path, now)
+                .and_then(|opened| opened.store.day_history_rows())
+                .map_err(|error| format!("Could not count the sales history: {error}"));
+            // The section may be gone by now; then nothing waits for the number.
+            drop(done.send(count));
+        }));
+        if queued {
+            self.pending = Some(pending);
+        } else {
+            self.known = Some(Err(NOT_COUNTED.to_owned()));
+        }
+    }
 }
 
 /// The unit a period is typed in.
@@ -433,7 +487,6 @@ struct Snapshot {
     data: MarketData,
     hubs: Vec<HubRegion>,
     extras: Vec<(u32, String)>,
-    rows: Result<u64, String>,
     at: i64,
 }
 
@@ -570,7 +623,9 @@ pub(crate) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
         });
     if stale {
         load_snapshot(panel, cx, now);
+        panel.rows.wanted = true;
     }
+    panel.rows.update(cx);
     let Some(snapshot) = panel.snapshot.clone() else {
         return;
     };
@@ -597,7 +652,7 @@ pub(crate) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     ui.add_space(space::M);
     age_card(ui, &style, panel, &snapshot, sep, &mut saves);
     ui.add_space(space::M);
-    disk_card(ui, &style, &snapshot);
+    disk_card(ui, &style, &snapshot, panel.rows.known.as_ref());
     if update_clicked {
         markets::history_import::request(ui.ctx());
     }
@@ -626,15 +681,10 @@ fn load_snapshot(panel: &mut Panel, cx: &mut Shared, now: i64) {
         .iter()
         .filter_map(|id| names.get(id).map(|name| (*id, name.clone())))
         .collect();
-    let rows = cx
-        .store
-        .day_history_rows()
-        .map_err(|error| error.to_string());
     panel.snapshot = Some(Snapshot {
         data,
         hubs,
         extras,
-        rows,
         at: now,
     });
 }
@@ -1221,11 +1271,19 @@ fn age_row(
 }
 
 /// The third card: the room the sales history takes now and the most these settings allow.
-fn disk_card(ui: &mut Ui, style: &Style, snapshot: &Snapshot) {
+fn disk_card(
+    ui: &mut Ui,
+    style: &Style,
+    snapshot: &Snapshot,
+    rows_held: Option<&Result<u64, String>>,
+) {
     let sep = numbers::style(ui.ctx()).separators;
     dialog_form_card(ui, style, "Disk space", |rows| {
-        rows.narrow("Now", |ui| match &snapshot.rows {
-            Ok(rows) => match rows.checked_mul(DAY_ROW_BYTES) {
+        rows.narrow("Now", |ui| match rows_held {
+            None => {
+                parts::mute(ui, style, fmt::MISSING);
+            }
+            Some(Ok(rows)) => match rows.checked_mul(DAY_ROW_BYTES) {
                 Some(bytes) => {
                     parts::value(ui, style, &parts::sized(&size_text(bytes), sep));
                 }
@@ -1233,7 +1291,7 @@ fn disk_card(ui: &mut Ui, style: &Style, snapshot: &Snapshot) {
                     parts::mute(ui, style, fmt::MISSING);
                 }
             },
-            Err(error) => {
+            Some(Err(error)) => {
                 ui.label(
                     RichText::new(error.as_str())
                         .font(text::BODY.font())
@@ -1242,12 +1300,11 @@ fn disk_card(ui: &mut Ui, style: &Style, snapshot: &Snapshot) {
             }
         });
         rows.narrow("At most", |ui| {
-            let now = snapshot
-                .rows
-                .as_ref()
-                .ok()
+            let now = rows_held
+                .and_then(|rows| rows.as_ref().ok())
                 .and_then(|rows| rows.checked_mul(DAY_ROW_BYTES));
-            let planned = planned_total(snapshot);
+            // Until the rows are counted, the stored size could be the larger one.
+            let planned = rows_held.and_then(|_| planned_total(snapshot));
             match planned.map(|future| now.map_or(future, |bytes| future.max(bytes))) {
                 Some(bytes) => {
                     parts::value(ui, style, &parts::sized(&size_text(bytes), sep));

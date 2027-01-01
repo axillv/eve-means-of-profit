@@ -167,7 +167,7 @@ fn a_carried_character_marks_the_day_with_older_data() {
 }
 
 /// The thirty-day chart with Alt's one record eight days before `NOW`: its data is stale.
-fn start_with_carried_alt(dir: &TempDir) -> Harness<'static, App> {
+fn start_with_carried_alt(dir: &TempDir) -> Window {
     let mut harness = start_with_characters(
         dir,
         Box::new(EmptyForge),

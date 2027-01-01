@@ -45,7 +45,7 @@ fn add_tables_scenario(store: &mut Store) {
 }
 
 /// Opens the page with Main and Alt in the login and the table scenario in the store.
-fn start_tables(data: &TempDir) -> Harness<'static, App> {
+fn start_tables(data: &TempDir) -> Window {
     let mut harness = start_with_characters(
         data,
         Box::new(EmptyForge),

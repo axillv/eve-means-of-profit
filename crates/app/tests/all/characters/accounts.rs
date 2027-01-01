@@ -729,6 +729,8 @@ fn accounts_are_read_once_until_the_store_changes() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
+    // The record of the start's refresh is saved by the worker, which changes the store.
+    crate::ui::wait_for_app(&mut harness);
     let reads = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&reads);
     set_account_read_hook(
@@ -771,6 +773,8 @@ fn accounts_that_cannot_be_read_show_the_error_line_and_retry_reads_again() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
     let mut harness = open(&env, &eve);
+    // The record of the start's refresh is saved by the worker, which changes the store.
+    crate::ui::wait_for_app(&mut harness);
     let reads = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&reads);
     set_account_read_hook(
