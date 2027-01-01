@@ -73,20 +73,16 @@ jobs:
       - name: Test
         id: test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' && (steps.deps.outcome == 'success' || steps.deps.outcome == 'skipped') }}
-        env:
-          # Keeps the graphics debug layers off. On Windows the Direct3D 12 one can end the
-          # whole test program (exit code 2173) while tests draw side by side.
-          WGPU_VALIDATION: "0"
         run: cargo test --workspace --locked --no-fail-fast
 
       # Temporary: on Windows, test programs have ended with a memory access error (0xc0000005)
-      # and no failed test. This runs them again under the debugger and prints where they stop.
+      # or exit code 2173 and no failed test. This runs them again under the debugger, which also
+      # shows the graphics layer's messages, and prints where they stop.
       - name: Show where a test program crashed
         if: ${{ failure() && runner.os == 'Windows' && steps.test.outcome == 'failure' }}
         shell: pwsh
         timeout-minutes: 30
         env:
-          WGPU_VALIDATION: "0"
           # The debugger would otherwise change how memory is laid out.
           _NO_DEBUG_HEAP: "1"
         run: |
@@ -100,12 +96,20 @@ jobs:
           foreach ($program in $programs) {
             foreach ($attempt in 1, 2) {
               $log = "$env:RUNNER_TEMP\$($program.BaseName).log"
-              & $cdb -G -y "$($program.DirectoryName);$online" `
+              # Without -G the debugger also stops when the program ends, so an exit that
+              # raises no exception still prints its stack.
+              & $cdb -y "$($program.DirectoryName);$online" `
                 -c "sxd av; g; .lastevent; .exr -1; r; k 60; ~*k 30; lm; q" $program.FullName *> $log
               $lines = @(Get-Content $log | Where-Object { $_ -notmatch '^(test |ModLoad)' })
-              $hit = $lines | Select-String -SimpleMatch 'second chance' -Context 0, 1500 | Select-Object -First 1
-              Write-Output "== $($program.Name), run $attempt, crashed: $([bool]$hit)"
+              $lines | Select-String -Pattern '(D3D12|DXGI) (ERROR|CORRUPTION)' |
+                Select-Object -First 40 | ForEach-Object { $_.Line }
+              # Exit code 0 is a pass and 65 (101) is an ordinary failed test.
+              $hit = $lines |
+                Select-String -Pattern 'second chance|Exit process .*, code (?!(0|65)\b)' -Context 60, 1500 |
+                Select-Object -First 1
+              Write-Output "== $($program.Name), run $attempt, ended badly: $([bool]$hit)"
               if ($hit) {
+                $hit.Context.PreContext
                 $hit.Line
                 $hit.Context.PostContext
                 break
