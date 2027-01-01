@@ -44,11 +44,26 @@ mod tests {
             pinned.contains("eve-means-of-profit-0.1.0-macos-arm64.zip"),
             "no macOS program named for version 0.1.0"
         );
+        let version = mop_update::Version::parse("0.1.0").expect("a version");
+        let asked =
+            mop_update::release::program_name(version, mop_update::release::Platform::LinuxPlain);
+        assert_eq!(asked, "eve-means-of-profit-0.1.0-linux-x86_64.tar.gz");
+        assert!(
+            pinned.contains(&asked),
+            "no plain Linux program named for version 0.1.0"
+        );
+        assert!(
+            pinned.contains("eve-means-of-profit-0.1.0-linux-x86_64/eve-means-of-profit\""),
+            "the program is not where the updater looks for it in the archive"
+        );
         let windows = format!("eve-means-of-profit-{VERSION}-windows-x86_64.exe");
         let linux = format!("eve-means-of-profit-{VERSION}-linux-x86_64.AppImage");
+        let plain = format!("eve-means-of-profit-{VERSION}-linux-x86_64.tar.gz");
         let macos = format!("eve-means-of-profit-{VERSION}-macos-arm64.zip");
         assert!(
-            text.contains(&windows) && text.contains(&linux) && text.contains(&macos),
+            [windows, linux, plain, macos]
+                .iter()
+                .all(|name| text.contains(name)),
             "the artifact names do not all take the version from the check job"
         );
     }
@@ -366,12 +381,32 @@ mod gates {
         }
     }
 
+    /// The whole step that packs the plain Linux program.
+    const PACK_PLAIN: &str = r#"        shell: bash
+        run: |
+          set -euo pipefail
+          folder="eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64"
+          mkdir "$folder"
+          cp target/release/eve-means-of-profit "$folder/eve-means-of-profit"
+          chmod 0755 "$folder/eve-means-of-profit"
+          tar -czf "eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.tar.gz" "$folder""#;
+
+    /// The whole upload of the Linux job, which is its last step.
+    const LINUX_UPLOAD: &str = r#"@v4
+        with:
+          name: eve-means-of-profit-linux-x86_64
+          path: |
+            eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage
+            eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.tar.gz"#;
+
     /// Why a program could be published without having been started, if it could.
     fn start_gap(release: &str) -> Option<String> {
         const VERSION: &str = "${{ needs.check.outputs.version }}";
-        for (name, script, program, body) in [
+        for (name, what, title, script, program, body) in [
             (
                 "windows",
+                "windows",
+                "Start the finished program",
                 "./.github/start-check.ps1",
                 format!("\"eve-means-of-profit-{VERSION}-windows-x86_64.exe\""),
                 r#"        timeout-minutes: 5
@@ -380,6 +415,8 @@ mod gates {
             ),
             (
                 "linux",
+                "linux",
+                "Start the finished program",
                 ".github/start-check.sh",
                 format!("\"./eve-means-of-profit-{VERSION}-linux-x86_64.AppImage\""),
                 r#"        timeout-minutes: 5
@@ -392,7 +429,26 @@ mod gates {
           COMMAND"#,
             ),
             (
+                "linux",
+                "linux plain",
+                "Start the finished plain program",
+                ".github/start-check.sh",
+                format!(
+                    "\"$RUNNER_TEMP/plain/eve-means-of-profit-{VERSION}-linux-x86_64/eve-means-of-profit\""
+                ),
+                r#"        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset APPIMAGE
+          mkdir "$RUNNER_TEMP/plain"
+          tar -xzf "eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/plain"
+          COMMAND"#,
+            ),
+            (
                 "macos",
+                "macos",
+                "Start the finished program",
                 ".github/start-check.sh",
                 "\"$RUNNER_TEMP/finished/EVE Means of Profit.app/Contents/MacOS/eve-means-of-profit\""
                     .to_owned(),
@@ -408,17 +464,27 @@ mod gates {
             let Some((before, _)) = build.split_once("- uses: actions/upload-artifact") else {
                 return Some(format!("{name} hands over no program"));
             };
-            let Some(start) = step(before, "Start the finished program") else {
-                return Some(format!("{name} does not start its program first"));
+            let Some(start) = step(before, title) else {
+                return Some(format!("{what} does not start its program first"));
             };
             if start.contains(" if: ") {
-                return Some(format!("{name} can skip the start"));
+                return Some(format!("{what} can skip the start"));
             }
             // The whole step, so nothing before or after the command can hide its result.
             let command = format!("{script} {program} \"{VERSION}\"");
             if start.trim_end() != body.replace("COMMAND", &command) {
-                return Some(format!("{name} does not start the finished program"));
+                return Some(format!("{what} does not start the finished program"));
             }
+        }
+        let linux = job(release, "linux").unwrap_or_default();
+        let (before, upload) = linux
+            .split_once("- uses: actions/upload-artifact")
+            .unwrap_or_default();
+        if step(before, "Pack the plain program").map(str::trim_end) != Some(PACK_PLAIN) {
+            return Some("linux does not pack the plain program".to_owned());
+        }
+        if upload.trim_end() != LINUX_UPLOAD {
+            return Some("linux does not hand over both programs".to_owned());
         }
         None
     }
@@ -446,6 +512,56 @@ mod gates {
                 "Contents/MacOS/eve-means-of-profit\" \"${{ needs.check.outputs.version }}\"",
                 "Contents/MacOS/eve-means-of-profit\" \"${{ needs.check.outputs.version }}\" || true",
                 "macos does not start the finished program",
+            ),
+            (
+                "      - name: Start the finished plain program\n",
+                "      - name: Unpack the plain program\n",
+                "linux plain does not start its program first",
+            ),
+            (
+                "      - name: Start the finished plain program\n",
+                "      - name: Start the finished plain program\n        if: false\n",
+                "linux plain can skip the start",
+            ),
+            (
+                ".github/start-check.sh \"$RUNNER_TEMP/plain",
+                "echo \"$RUNNER_TEMP/plain",
+                "linux plain does not start the finished program",
+            ),
+            (
+                "linux-x86_64/eve-means-of-profit\" \"${{ needs.check.outputs.version }}\"",
+                "linux-x86_64/eve-means-of-profit\" \"${{ needs.check.outputs.version }}\" || true",
+                "linux plain does not start the finished program",
+            ),
+            (
+                "\"$RUNNER_TEMP/plain/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64/eve-means-of-profit\"",
+                "target/release/eve-means-of-profit",
+                "linux plain does not start the finished program",
+            ),
+            (
+                "          unset APPIMAGE\n",
+                "          export APPIMAGE=set\n",
+                "linux plain does not start the finished program",
+            ),
+            (
+                "      - name: Pack the plain program\n",
+                "      - name: Pack something else\n",
+                "linux does not pack the plain program",
+            ),
+            (
+                "chmod 0755 \"$folder",
+                "chmod 0644 \"$folder",
+                "linux does not pack the plain program",
+            ),
+            (
+                "            eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.tar.gz\n",
+                "",
+                "linux does not hand over both programs",
+            ),
+            (
+                "            eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage\n",
+                "",
+                "linux does not hand over both programs",
             ),
         ] {
             assert!(RELEASE.contains(from), "the release file has no {from}");
@@ -1094,6 +1210,7 @@ mod signing {
         for file in [
             "eve-means-of-profit-0.1.0-windows-x86_64.exe",
             "eve-means-of-profit-0.1.0-linux-x86_64.AppImage",
+            "eve-means-of-profit-0.1.0-linux-x86_64.tar.gz",
             "eve-means-of-profit-0.1.0-macos-arm64.zip",
         ] {
             let expected = format!("-t \"{}\"", trusted_comment(v, file));
@@ -1118,6 +1235,18 @@ mod signing {
         assert!(
             text.contains("dist/eve-means-of-profit-0.1.0-linux-x86_64.AppImage.minisig"),
             "the Linux signature is not uploaded"
+        );
+        // The signing step names the archive too, so look only at what is uploaded.
+        let (_, uploaded) = text
+            .split_once("gh release create \"v0.1.0\"")
+            .expect("no release is created for v0.1.0");
+        assert!(
+            uploaded.contains("\"dist/eve-means-of-profit-0.1.0-linux-x86_64.tar.gz\""),
+            "the plain Linux program is not uploaded"
+        );
+        assert!(
+            uploaded.contains("\"dist/eve-means-of-profit-0.1.0-linux-x86_64.tar.gz.minisig\""),
+            "the plain Linux signature is not uploaded"
         );
         assert!(
             text.contains("dist/eve-means-of-profit-0.1.0-macos-arm64.zip"),

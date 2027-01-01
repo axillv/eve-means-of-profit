@@ -100,6 +100,8 @@ pub enum UpdateError {
     BadSignature,
     /// The signature is valid but names a different release.
     WrongRelease(String),
+    /// The downloaded archive does not hold the app's program as a release does.
+    BadArchive(String),
     /// This copy of the app was not started from a release file, so it cannot update itself.
     NotARelease,
     /// The app's folder is not writable, so the program cannot be replaced there.
@@ -149,6 +151,12 @@ impl fmt::Display for UpdateError {
             UpdateError::BadSignature => write!(f, "the download's signature does not match"),
             UpdateError::WrongRelease(comment) => {
                 write!(f, "the signature is for a different file: {comment}")
+            }
+            UpdateError::BadArchive(why) => {
+                write!(
+                    f,
+                    "the downloaded archive is not a release of the app: {why}"
+                )
             }
             UpdateError::NotARelease => write!(
                 f,
