@@ -602,15 +602,14 @@ fn unsafe_destination_notice(current: &Path, chosen: &Path) -> Option<String> {
 
 /// The folder `next_to_app` resolves to on this system, or `None` when it cannot be found.
 ///
-/// Windows: `<exe folder>/data`. Linux: the `APPIMAGE` file's folder when set, otherwise the
-/// running program's folder, then `data`. macOS: the `.app` bundle's folder, then
+/// Windows: `<exe folder>/data`. Linux: the folder of the program an update would replace (the
+/// AppImage, or the plain program), otherwise the running program's folder, then `data`. macOS: the `.app` bundle's folder, then
 /// `eve-means-of-profit-data`.
 pub fn next_to_app() -> Option<PathBuf> {
     let target_program = match Target::running() {
         Ok(target) => Some(target.program().to_path_buf()),
         Err(_) => None,
     };
-    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
     let system = if cfg!(windows) {
         AppPlatform::Windows
     } else if cfg!(target_os = "macos") {
@@ -620,9 +619,9 @@ pub fn next_to_app() -> Option<PathBuf> {
     };
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
-        Err(_) => appimage.clone()?,
+        Err(_) => target_program.clone()?,
     };
-    next_to_app_path(system, appimage.as_deref(), &exe, target_program.as_deref())
+    next_to_app_path(system, &exe, target_program.as_deref())
 }
 
 /// The current state of `folder`, using a real write probe. Never creates or changes files.
@@ -1175,14 +1174,13 @@ enum AppPlatform {
 
 fn next_to_app_path(
     platform: AppPlatform,
-    appimage: Option<&Path>,
     exe: &Path,
     target_program: Option<&Path>,
 ) -> Option<PathBuf> {
     match platform {
         AppPlatform::Windows => exe.parent().map(|folder| folder.join("data")),
         AppPlatform::Linux => {
-            let program = appimage.unwrap_or(exe);
+            let program = target_program.unwrap_or(exe);
             program.parent().map(|folder| folder.join("data"))
         }
         AppPlatform::Mac => target_program

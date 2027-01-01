@@ -187,6 +187,23 @@ mod tests {
     }
 
     #[test]
+    fn the_plain_archive_is_signed_under_its_own_name() {
+        let file = "eve-means-of-profit-0.2.0-linux-x86_64.tar.gz";
+        let comment = trusted_comment(version("0.2.0"), file);
+        assert_eq!(
+            comment,
+            "eve-means-of-profit 0.2.0 eve-means-of-profit-0.2.0-linux-x86_64.tar.gz"
+        );
+        let (key, signature) = signed(BYTES, &comment);
+        let expected = Expected {
+            version: version("0.2.0"),
+            file,
+            size: 11,
+        };
+        assert_eq!(check_file(BYTES, &signature, &key, &expected), Ok(()));
+    }
+
+    #[test]
     fn wrong_size_display_names_both_counts() {
         let error = UpdateError::WrongSize {
             expected: 12,
