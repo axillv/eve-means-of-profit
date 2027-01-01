@@ -600,10 +600,33 @@ fn a_refresh_that_ends_leaves_the_login_waiting_for_the_browser() {
     assert!(shown(&harness, BROWSER_LINE));
     assert!(disabled(&harness, LOGIN));
     assert!(disabled(&harness, "Update"));
+    // The other pages wait for a refresh, not for the browser.
+    assert!(!refreshing(&harness.ctx));
     eve.release.store(true, Ordering::Relaxed);
     until(&mut harness, "Gamma's row", |h| shown(h, "Gamma"));
     until(&mut harness, "Gamma's load", |h| !disabled(h, "Update"));
     assert_eq!(eve.log(|log| log.refreshed.clone()), vec![ALT, MAIN, GAMMA]);
+}
+
+#[test]
+fn a_login_at_the_browser_holds_up_no_refresh_of_another_page() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    harness.get_by_label(LOGIN).click();
+    until(&mut harness, "the browser line", |h| shown(h, BROWSER_LINE));
+    assert!(!refreshing(&harness.ctx));
+    harness.get_by_label("Refresh all").click();
+    until(&mut harness, "every load", |_| {
+        eve.log(|log| log.refreshed.len() == 2)
+    });
+    assert_eq!(eve.log(|log| log.refreshed.clone()), vec![ALT, MAIN]);
+    assert!(shown(&harness, BROWSER_LINE));
+    assert!(disabled(&harness, "Update"));
+    harness.get_by_label("Cancel").click();
+    until(&mut harness, "the end of the wait", |h| {
+        !shown(h, BROWSER_LINE) && !disabled(h, "Update")
+    });
 }
 
 /// A login clicked while `first` loads, which then finishes after `second` and before `third`.

@@ -554,7 +554,8 @@ pub fn refresh_all(cx: &mut Shared, ctx: &Context, explicit: bool) {
     }
     let held = handle(ctx);
     let mut inner = lock(&held.0);
-    if !inner.running() {
+    // A login waiting at the browser holds up no refresh: the two take turns at the logins.
+    if inner.job.is_none() {
         let ids: Vec<u64> = cx
             .session
             .characters()
@@ -612,11 +613,11 @@ pub enum JeveWallet {
     Importing,
 }
 
-/// Whether a character job or a login is running.
+/// Whether a character job is running. A login waiting at the browser is none.
 pub fn refreshing(ctx: &Context) -> bool {
     let held = handle(ctx);
     let inner = lock(&held.0);
-    inner.running()
+    inner.job.is_some()
 }
 
 /// The state of jEve's wallet history for the Wallet page; starts the folder listing once by itself.
@@ -845,7 +846,7 @@ const LOCK_POLL: Duration = Duration::from_millis(5);
 const LOCK_QUIET: Duration = Duration::from_millis(50);
 
 /// Makes one short call of a login. A running refresh lets it in after the character it is
-/// reading. `None` when the player cancels while it waits.
+/// reading. `None`, with nothing called, when the player has cancelled by the time it can go on.
 fn call_for_login<T>(
     eve: &Mutex<Box<dyn EveAccess>>,
     wanted: &AtomicBool,
@@ -873,6 +874,10 @@ fn call_for_login<T>(
         std::thread::sleep(LOCK_POLL);
     };
     wanted.store(false, Ordering::SeqCst);
+    // The cancel may have come in the same moment as the logins came free.
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     if said {
         send(Msg::LoginHeldUp(None));
     }

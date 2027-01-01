@@ -563,6 +563,7 @@ fn structure_ids(data: &CharacterData) -> Vec<i64> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Step, call_for_login};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1306,6 +1307,22 @@ mod tests {
                 .expect("read the journal")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_login_cancelled_by_the_time_it_gets_the_logins_makes_no_call() {
+        let eve: Mutex<Box<dyn EveAccess>> =
+            Mutex::new(Box::new(FakeEve::new(assets_and_wallet_fetched)));
+        let mut called = false;
+        let done = call_for_login(
+            &eve,
+            &AtomicBool::new(false),
+            &AtomicBool::new(true),
+            Step::Finish,
+            &|_| {},
+            |_| called = true,
+        );
+        assert!(done.is_none() && !called);
     }
 
     #[test]
