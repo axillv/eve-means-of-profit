@@ -313,3 +313,31 @@ fn running_job_row_for_pau() {
         "Main · Home Fort · 10 · in 2h"
     );
 }
+
+#[test]
+fn the_owned_rows_follow_a_new_stock_while_the_window_is_open() {
+    let env = env();
+    with_main(&env);
+    name_home_fort(&env);
+    let (mut harness, _) = start(
+        &env,
+        FakeEve {
+            characters: vec![character(MAIN, "Main")],
+            jeve: None,
+        },
+        Answer::Down,
+    );
+    loaded(&mut harness);
+    select(&mut harness, PAU);
+    assert!(on_row(&harness, "Total", &["160", "160"]));
+
+    let mut newer = main_data(995_000, NOW);
+    if let Some(held) = newer.assets.as_mut() {
+        held.data.assets.assets = vec![asset(1, PAU, JITA_4_4, 7, false)];
+    }
+    let session = &mut harness.state_mut().shared_mut().session;
+    session.replace(newer);
+    harness.run();
+
+    assert!(on_row(&harness, "Total", &["7", "7"]));
+}

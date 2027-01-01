@@ -109,6 +109,16 @@ jobs:
           ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 \
             ./appimagetool-x86_64.AppImage --runtime-file runtime-x86_64 \
             AppDir eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage
+      # The same program without the AppImage around it. The updater expects exactly this folder and file.
+      - name: Pack the plain program
+        shell: bash
+        run: |
+          set -euo pipefail
+          folder="eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64"
+          mkdir "$folder"
+          cp target/release/eve-means-of-profit "$folder/eve-means-of-profit"
+          chmod 0755 "$folder/eve-means-of-profit"
+          tar -czf "eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.tar.gz" "$folder"
       - name: Install what the start check needs
         run: |
           sudo apt-get update
@@ -123,10 +133,22 @@ jobs:
           set -euo pipefail
           chmod +x "eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage"
           .github/start-check.sh "./eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage" "${{ needs.check.outputs.version }}"
+      # The program as it comes out of the archive, not the one in target/.
+      - name: Start the finished plain program
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset APPIMAGE
+          mkdir "$RUNNER_TEMP/plain"
+          tar -xzf "eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/plain"
+          .github/start-check.sh "$RUNNER_TEMP/plain/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64/eve-means-of-profit" "${{ needs.check.outputs.version }}"
       - uses: actions/upload-artifact@v4
         with:
           name: eve-means-of-profit-linux-x86_64
-          path: eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage
+          path: |
+            eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage
+            eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.tar.gz
 
   macos:
     needs: check
@@ -179,6 +201,7 @@ jobs:
           trap 'rm -f "$key"' EXIT
           minisign -S -s "$key" -m "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe" -t "eve-means-of-profit ${{ needs.check.outputs.version }} eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe"
           minisign -S -s "$key" -m "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage" -t "eve-means-of-profit ${{ needs.check.outputs.version }} eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage"
+          minisign -S -s "$key" -m "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.tar.gz" -t "eve-means-of-profit ${{ needs.check.outputs.version }} eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.tar.gz"
           minisign -S -s "$key" -m "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip" -t "eve-means-of-profit ${{ needs.check.outputs.version }} eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip"
           rm -f "$key"
       - name: Publish the release
@@ -191,6 +214,8 @@ jobs:
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe.minisig" \
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage" \
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage.minisig" \
+            "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.tar.gz" \
+            "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.tar.gz.minisig" \
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip" \
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip.minisig" \
             --verify-tag --notes "" --repo "$GITHUB_REPOSITORY"

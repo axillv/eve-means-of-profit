@@ -4,7 +4,7 @@
 //! the chips with their popovers.
 
 use egui::accesskit::Role;
-use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2, Rect};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable, by};
 use eve_means_of_profit::App;
@@ -241,31 +241,22 @@ pub(crate) fn menu(harness: &mut Harness<'_, App>, card: Card, name: &str, items
     harness.run_steps(4);
 }
 
-/// Folds or unfolds the row of `type_id` in the parts of the plan on screen.
-pub(crate) fn fold(harness: &mut Harness<'_, App>, type_id: u32) {
-    let plan = harness.state().build_plan().expect("a plan on screen");
-    let table = Id::new(("build parts", plan));
-    eve_means_of_profit::table::toggle_row(&harness.ctx, table, u64::from(type_id));
+/// Folds or unfolds the row named `name` in the parts of the plan on screen, by its arrow. A name
+/// in several places takes the first.
+pub(crate) fn fold_name(harness: &mut Harness<'_, App>, name: &str) {
+    let row = cells(harness, Card::Parts, name);
+    let cell = row
+        .first()
+        .unwrap_or_else(|| panic!("no row {name:?} to fold"))
+        .0;
+    // The arrow stands left of the row's picture.
+    let arrow = egui::pos2(cell.min.x - ARROW_LEFT, cell.center().y);
+    press(harness, arrow, PointerButton::Primary);
     harness.run_steps(2);
 }
 
-/// Folds or unfolds the row named `name` in the parts of the plan on screen.
-pub(crate) fn fold_name(harness: &mut Harness<'_, App>, name: &str) {
-    let type_id = {
-        let shared = harness.state_mut().shared_mut();
-        let sde = shared.sde.as_ref().expect("the game data is loaded");
-        let ids = sde.search(name, 30).expect("the item search");
-        ids.into_iter()
-            .find(|id| {
-                sde.item(*id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|item| item.name == name)
-            })
-            .unwrap_or_else(|| panic!("no item named {name:?}"))
-    };
-    fold(harness, type_id);
-}
+/// From the left edge of a row's name to the middle of its fold arrow, in points.
+const ARROW_LEFT: f32 = 39.0;
 
 /// Unfolds the row named `parent` when `child` is not visible, and checks that it shows.
 pub(crate) fn unfold(harness: &mut Harness<'_, App>, parent: &str, child: &str) {

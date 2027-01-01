@@ -28,7 +28,7 @@ use super::invention::InventorSource;
 use super::prices::{self, Manual};
 use super::sources::Sources;
 use super::state::{self, Loaded, me_with, push_error, refresh_claims, type_name};
-use super::tree::{self, Line};
+use super::tree::{self, Line, Uses};
 use super::{stages, stock};
 use crate::Shared;
 use crate::claims::refresh_plan_reads;
@@ -149,6 +149,12 @@ pub(crate) struct PartInvention {
     reason = "independent facts of one row, each shown on its own"
 )]
 pub(crate) struct PartRow {
+    /// Names the row's place in the tree.
+    pub(crate) key: u64,
+    /// The units this place takes of `need`.
+    pub(crate) share: u64,
+    /// Who takes the type, most first, when more than one part or product does.
+    pub(crate) split: Arc<[(String, u64)]>,
     pub(crate) type_id: TypeId,
     pub(crate) name: String,
     pub(crate) depth: u32,
@@ -535,6 +541,8 @@ fn current_key(cx: &Shared, selected: Option<i64>) -> Key {
 /// One plan worked out: its steps, its costs and its buy list.
 pub(crate) struct Worked {
     pub(crate) plan: Plan,
+    /// The units of each material every built part takes.
+    pub(crate) uses: Uses,
     pub(crate) costs: Costs,
     pub(crate) bought: Bought,
 }
@@ -546,7 +554,7 @@ pub(crate) fn work(
     holding: Holding<'_>,
     cx: &mut Shared,
 ) -> Result<Worked, String> {
-    let plan = state::plan_loaded(loaded, sources, cx)?;
+    let (plan, uses) = state::plan_and_uses(loaded, sources, cx)?;
     let now = (cx.clock)();
     let costs = costs::compute(loaded, sources, &plan, holding, cx);
     let lines = costs::counted_lines(&costs.inventions);
@@ -561,6 +569,7 @@ pub(crate) fn work(
     )?;
     Ok(Worked {
         plan,
+        uses,
         costs,
         bought,
     })
@@ -882,16 +891,71 @@ fn part_rows(
         loaded.record.price_rule,
         worked.plan.steps.iter().map(|step| step.type_id),
     );
-    tree::tree(&worked.plan, &sources.recipes, &loaded.products)
-        .iter()
-        .map(|line| PartRow {
+    // Everything but the place is the type's own, so it is worked out once per type.
+    let mut types: BTreeMap<TypeId, PartRow> = BTreeMap::new();
+    let mut rows = Vec::new();
+    for line in tree::tree(
+        &worked.plan,
+        &worked.uses,
+        &sources.recipes,
+        &loaded.products,
+    ) {
+        let row = types.entry(line.type_id).or_insert_with(|| PartRow {
             spare_value: line
                 .step
                 .filter(|step| step.spare > 0)
                 .and_then(|step| spare_prices.get(&step.type_id)?.checked_mul_qty(step.spare)),
-            ..part_row(line, &linked, loaded, game, worked, cx)
+            split: split(line.type_id, loaded, worked, cx),
+            ..part_row(&line, &linked, loaded, game, worked, cx)
+        });
+        rows.push(PartRow {
+            key: line.key,
+            share: line.share,
+            depth: line.depth,
+            ..row.clone()
+        });
+    }
+    rows
+}
+
+/// Who takes `type_id` and how many of the plan's need: each built part that uses it, and the plan
+/// itself when it is a product. Most first; empty when only one takes it.
+fn split(
+    type_id: TypeId,
+    loaded: &Loaded,
+    worked: &Worked,
+    cx: &mut Shared,
+) -> Arc<[(String, u64)]> {
+    // The parts of a need add up to it, so the sums stay in range.
+    let mut takers: BTreeMap<TypeId, u64> = BTreeMap::new();
+    for (consumer, materials) in &worked.uses {
+        for &(material, units) in materials {
+            if material == type_id && units > 0 {
+                let sum = takers.entry(*consumer).or_insert(0);
+                *sum = sum.saturating_add(units);
+            }
+        }
+    }
+    let asked = loaded
+        .products
+        .iter()
+        .filter(|product| product.type_id == type_id)
+        .fold(0_u64, |sum, product| sum.saturating_add(product.quantity));
+    if takers.len() + usize::from(asked > 0) < 2 {
+        return Arc::from([]);
+    }
+    let mut split: Vec<(String, u64)> = takers
+        .into_iter()
+        .map(|(consumer, units)| {
+            let name = type_name(consumer, cx.sde.as_ref(), &mut cx.notices);
+            (name, units)
         })
-        .collect()
+        .collect();
+    if asked > 0 {
+        split.push(("Plan product".to_owned(), asked));
+    }
+    split.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Arc::from(split)
 }
 
 /// The units of the plan's linked jobs, by item: its parts' and its products'.
@@ -963,6 +1027,9 @@ fn part_row(
         }
     });
     PartRow {
+        key: line.key,
+        share: line.share,
+        split: Arc::from([]),
         type_id,
         name: type_name(type_id, cx.sde.as_ref(), &mut cx.notices),
         depth: line.depth,
@@ -1150,10 +1217,12 @@ fn ways(line: &Line<'_>, worked: &Worked) -> Ways {
 
 fn blueprints(parts: &[PartRow]) -> Vec<(TypeId, String, u8)> {
     let row = |part: &PartRow| Some((part.type_id, part.name.clone(), part.me?));
+    let mut listed = BTreeSet::new();
     parts
         .iter()
         .filter(|part| part.product)
         .chain(parts.iter().filter(|part| !part.product))
+        .filter(|part| listed.insert(part.type_id))
         .filter_map(row)
         .collect()
 }
@@ -1276,11 +1345,16 @@ pub(crate) fn count_text(value: u64) -> String {
 /// are left as they are.
 pub(crate) fn settle(loaded: &Loaded, sources: &Sources, cx: &mut Shared) -> BTreeSet<TypeId> {
     take_cheaper_sides(loaded, sources, Holding::Nothing, cx, |worked| {
-        tree::tree(&worked.plan, &sources.recipes, &loaded.products)
-            .iter()
-            .map(|line| line.type_id)
-            .filter(|type_id| !is_product(&loaded.products, *type_id))
-            .collect()
+        tree::tree(
+            &worked.plan,
+            &worked.uses,
+            &sources.recipes,
+            &loaded.products,
+        )
+        .iter()
+        .map(|line| line.type_id)
+        .filter(|type_id| !is_product(&loaded.products, *type_id))
+        .collect()
     })
 }
 

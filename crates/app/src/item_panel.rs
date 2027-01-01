@@ -40,10 +40,12 @@ pub fn inspector(ui: &mut Ui, cx: &mut Shared) {
         .data(|data| data.get_temp::<bool>(has_table(id)))
         .unwrap_or(false);
     let mut open = true;
+    // The window is as tall as what it holds: its tables have their own row limits, so all the
+    // screen's height is offered.
     Window::new("Item")
         .collapsible(false)
         .default_pos(pos2(840.0, 80.0))
-        .default_size(vec2(420.0, 640.0))
+        .default_size(vec2(480.0, f32::INFINITY))
         .open(&mut open)
         .show(ui.ctx(), |ui| {
             ui.horizontal(|ui| {
