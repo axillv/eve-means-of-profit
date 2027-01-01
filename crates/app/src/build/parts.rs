@@ -784,12 +784,7 @@ fn price_source(shown: &Shown, look: Look) -> String {
 /// The Need hover of a row: what it needs, what is owned, built and spare.
 fn need_receipt(row: &PartRow, look: Look) -> Receipt {
     let mut lines = Vec::new();
-    // A shared type's row shows one part's amount, so the whole is named as such.
-    let total = if row.split.is_empty() {
-        "Need"
-    } else {
-        "Whole plan"
-    };
+    let total = total_label(row.share, row.need, row.split.len());
     push_line(&mut lines, total, count_text(row.need));
     append_split(&mut lines, &row.split);
     if row.own > 0 {
@@ -830,6 +825,16 @@ fn need_receipt(row: &PartRow, look: Look) -> Receipt {
         total_value: count_text(row.left),
         total_tone: NoteTone::Plain,
         source: format!("{}, {}", make_word(row.built), reason_text(&row.why)),
+    }
+}
+
+/// What the Need hover calls the plan's need. A row that shows only some of it, or a type with
+/// several takers, says it is the whole.
+fn total_label(share: u64, need: u64, takers: usize) -> &'static str {
+    if share == need && takers == 0 {
+        "Need"
+    } else {
+        "Whole plan"
     }
 }
 
@@ -1085,6 +1090,14 @@ mod tests {
             }),
             ""
         );
+    }
+
+    #[test]
+    fn a_row_with_part_of_the_need_names_the_whole() {
+        assert_eq!(total_label(1_000, 1_000, 0), "Need");
+        // One type takes it, from two places: 555 here of 1,000.
+        assert_eq!(total_label(555, 1_000, 0), "Whole plan");
+        assert_eq!(total_label(1_000, 1_000, 2), "Whole plan");
     }
 
     #[test]
