@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread::{self, JoinHandle};
 
 use egui::{
     Align, Area, Color32, Context, CornerRadius, Id, Key, Label, Layout, Order, Rect, Response,
@@ -167,6 +169,7 @@ pub struct AssetsPage {
     store_inputs: StoreInputs,
     fact_reads: u64,
     facts_error: Option<String>,
+    reading: Option<Reading>,
     jeve_ids: BTreeSet<u64>,
     market_rows: bool,
     places: Option<Places>,
@@ -201,6 +204,7 @@ impl Default for AssetsPage {
             store_inputs: StoreInputs::default(),
             fact_reads: 0,
             facts_error: None,
+            reading: None,
             jeve_ids: BTreeSet::new(),
             market_rows: false,
             places: None,
@@ -219,6 +223,21 @@ impl AssetsPage {
     /// Reads the names and volumes again: another build of the game data is in.
     pub fn game_data_changed(&mut self) {
         self.facts_key = None;
+    }
+
+    /// Whether the facts are being read.
+    pub fn reading(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    /// Waits until a running read has closed the game data file, so the file can be replaced:
+    /// Windows refuses to rename over an open one.
+    pub fn close_game_data(&mut self) {
+        if let Some(reading) = self.reading.take() {
+            // A read that panicked has closed its file too.
+            drop(reading.thread.join());
+            self.facts_key = None;
+        }
     }
 }
 
@@ -279,6 +298,8 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut AssetsPage) {
         draw_setup(ui, cx, page, &mut actions);
         ui.add_space(space::M);
         draw_cards(ui, cx, page, &mut actions);
+    } else if page.facts_error.is_none() {
+        draw_blank_card(ui, &cx.style);
     }
     apply_actions(&ctx, cx, page, actions);
     name_dialog::show(&mut page.dialog, &ctx, cx);
@@ -395,26 +416,94 @@ fn refresh_facts(ctx: &Context, cx: &mut Shared, page: &mut AssetsPage) {
         has_sde: cx.sde.is_some(),
         store: page.store_inputs.clone(),
     };
-    if page.facts_key.as_ref() == Some(&key) {
+    take_facts(cx, page, &key);
+    // One read at a time: the running one asks for a frame when it ends, and that frame starts
+    // the next one when something has changed since.
+    if page.facts_key.as_ref() == Some(&key) || page.reading.is_some() {
         return;
     }
-    page.facts_key = Some(key);
+    page.facts_key = Some(key.clone());
     // The count rises by one per started facts read, far from the top of u64.
     page.fact_reads = page.fact_reads.saturating_add(1);
-    match data::read(cx, ctx) {
+    match start_read(ctx, cx, page.store_inputs.clone(), key) {
+        Ok(reading) => page.reading = Some(reading),
+        Err(error) => facts_failed(cx, page, format!("Could not read the assets: {error}")),
+    }
+}
+
+/// A read of the facts on its own thread. It does not wait for the worker, which one refresh of
+/// all characters keeps busy for as long as EVE takes to answer.
+struct Reading {
+    key: FactsKey,
+    jeve_ids: BTreeSet<u64>,
+    market_rows: bool,
+    answer: Receiver<Result<Facts, String>>,
+    thread: JoinHandle<()>,
+}
+
+fn start_read(
+    ctx: &Context,
+    cx: &Shared,
+    store: StoreInputs,
+    key: FactsKey,
+) -> std::io::Result<Reading> {
+    let inputs = data::inputs(cx, store);
+    let sde = cx.data_dir.join(crate::SDE_DB);
+    let (tx, answer) = mpsc::channel();
+    let repaint = ctx.clone();
+    let thread = thread::Builder::new()
+        .name("assets".to_owned())
+        .spawn(move || {
+            // The receiver is gone only when the app is closing.
+            drop(tx.send(data::open_and_read(inputs, &sde)));
+            repaint.request_repaint();
+        })?;
+    Ok(Reading {
+        key,
+        jeve_ids: jeve_ids(cx),
+        market_rows: !cx.market.held().rows.is_empty(),
+        answer,
+        thread,
+    })
+}
+
+/// Takes in the facts once they are read. Facts read for something that has changed since are
+/// dropped, and the ones on show stay until the next read ends.
+fn take_facts(cx: &mut Shared, page: &mut AssetsPage, key: &FactsKey) {
+    let answer = match page
+        .reading
+        .as_ref()
+        .map(|reading| reading.answer.try_recv())
+    {
+        None | Some(Err(TryRecvError::Empty)) => return,
+        Some(Ok(answer)) => answer,
+        Some(Err(TryRecvError::Disconnected)) => {
+            Err("Could not read the assets: the read stopped.".to_owned())
+        }
+    };
+    let Some(reading) = page.reading.take() else {
+        return;
+    };
+    if page.facts_key.as_ref() != Some(&reading.key) || reading.key != *key {
+        page.facts_key = None;
+        return;
+    }
+    match answer {
         Ok(facts) => {
             page.facts = Some(facts);
             // The count rises by one per read facts, far from the top of u64.
             page.facts_seq = page.facts_seq.saturating_add(1);
             page.facts_error = None;
-            page.jeve_ids = jeve_ids(cx);
-            page.market_rows = !cx.market.held().rows.is_empty();
+            page.jeve_ids = reading.jeve_ids;
+            page.market_rows = reading.market_rows;
         }
-        Err(detail) => {
-            page.facts_error = Some(detail.clone());
-            cx.notices.push(Notice::error(detail));
-        }
+        Err(detail) => facts_failed(cx, page, detail),
     }
+}
+
+fn facts_failed(cx: &mut Shared, page: &mut AssetsPage, detail: String) {
+    page.facts_error = Some(detail.clone());
+    cx.notices.push(Notice::error(detail));
 }
 
 fn jeve_ids(cx: &Shared) -> BTreeSet<u64> {
@@ -1932,6 +2021,12 @@ mod tests {
                         return;
                     }
                     show(ui, &mut state.shared, &mut state.page);
+                    // The next frame takes in what this one started to read.
+                    while let Some(reading) = state.page.reading.as_ref()
+                        && !reading.thread.is_finished()
+                    {
+                        thread::sleep(std::time::Duration::from_millis(1));
+                    }
                     crate::table::sync_sorts(&ui.ctx().clone(), &mut state.shared);
                 },
                 Bench {
@@ -2083,6 +2178,57 @@ mod tests {
             .find(|owner| owner.id == MAIN)
             .expect("Main");
         assert_eq!(main.short, "Mainny");
+    }
+
+    #[test]
+    fn an_answer_for_something_that_has_changed_since_is_dropped_and_read_again() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        set_two(&mut cx);
+        let mut harness = harness(cx);
+        let fixed = |harness: &mut Harness<'_, Bench>, price: &str| {
+            let price = Money::parse_isk(price).expect("a price");
+            harness
+                .state_mut()
+                .shared
+                .store
+                .set_price_rule(RuleTarget::Item(RAM), Some(RuleValue::Fixed(price)), NOW)
+                .expect("the rule saves");
+        };
+        let shown = |harness: &Harness<'_, Bench>| {
+            let facts = harness.state().page.facts.as_ref().expect("the facts");
+            facts.types[&RAM].price
+        };
+        assert_eq!(shown(&harness), None);
+
+        fixed(&mut harness, "10.00");
+        harness.run_steps(1);
+        assert!(harness.state().page.reading(), "the first price is read");
+        fixed(&mut harness, "20.00");
+        harness.run_steps(1);
+        assert_eq!(shown(&harness), None, "the old answer is not shown");
+        harness.run_steps(1);
+        assert_eq!(
+            shown(&harness),
+            Some(Money::parse_isk("20.00").expect("a price"))
+        );
+        assert_eq!(harness.state().page.fact_reads, 3);
+    }
+
+    #[test]
+    fn closing_the_game_data_ends_the_running_read_and_the_facts_are_read_again() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut cx = shared(&dir);
+        set_two(&mut cx);
+        let mut harness = harness(cx);
+        harness.state_mut().page.game_data_changed();
+        harness.run_steps(1);
+        assert!(harness.state().page.reading());
+        harness.state_mut().page.close_game_data();
+        assert!(!harness.state().page.reading());
+        harness.run_steps(2);
+        assert!(!harness.state().page.reading());
+        assert_eq!(harness.state().page.fact_reads, 3);
     }
 
     #[test]

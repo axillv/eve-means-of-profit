@@ -6,9 +6,9 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::io::Write;
-    use std::ops::ControlFlow;
+    use std::ops::{ControlFlow, Deref, DerefMut};
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::{Arc, Mutex, PoisonError, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -234,20 +234,46 @@ mod tests {
             .store
     }
 
+    /// The app's harness. A run also waits for the worker, which writes the records, and takes in
+    /// what it answered.
+    struct Window(Harness<'static, App>);
+
+    impl Window {
+        fn run(&mut self) {
+            self.0.run();
+            wait_for_worker(self.0.state_mut().shared_mut());
+            self.0.run();
+        }
+    }
+
+    impl Deref for Window {
+        type Target = Harness<'static, App>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl DerefMut for Window {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
     /// Opens the app with Main saved and the login given, and runs the frames that load it. The
     /// market answers with no rows, so no download is held, and the PLEX market fails every
     /// request, as on a machine with no network.
-    fn start(data: &TempDir) -> Harness<'static, App> {
+    fn start(data: &TempDir) -> Window {
         start_with(data, Box::new(EmptyForge))
     }
 
     /// As `start`, with no login character at start.
-    fn start_without_characters(data: &TempDir) -> Harness<'static, App> {
+    fn start_without_characters(data: &TempDir) -> Window {
         start_with_characters(data, Box::new(EmptyForge), Vec::new())
     }
 
     /// As `start`, with the market given.
-    fn start_with(data: &TempDir, forge: Box<dyn BytesHttp + Send>) -> Harness<'static, App> {
+    fn start_with(data: &TempDir, forge: Box<dyn BytesHttp + Send>) -> Window {
         start_with_characters(data, forge, vec![character(MAIN, "Main")])
     }
 
@@ -256,7 +282,7 @@ mod tests {
         data: &TempDir,
         forge: Box<dyn BytesHttp + Send>,
         characters: Vec<Character>,
-    ) -> Harness<'static, App> {
+    ) -> Window {
         start_at(data, forge, characters, NOW, None)
     }
 
@@ -267,7 +293,7 @@ mod tests {
         characters: Vec<Character>,
         now: i64,
         jeve_folder: Option<PathBuf>,
-    ) -> Harness<'static, App> {
+    ) -> Window {
         let root = data.path().join("data");
         let cache = data.path().join("cache");
         fs::create_dir_all(root.join("esi")).expect("the data folder");
@@ -323,7 +349,7 @@ mod tests {
             "the start-up read arrives"
         );
         wait_for_app(&mut harness);
-        harness
+        Window(harness)
     }
 
     fn fixture() -> PathBuf {

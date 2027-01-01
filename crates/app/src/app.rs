@@ -41,7 +41,6 @@ pub mod what_to_build;
 mod whats_new;
 pub mod worker;
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::ops::ControlFlow;
@@ -1208,10 +1207,7 @@ pub struct App {
     build_page: BuildPage,
     assets_page: AssetsPage,
     net_worth_page: NetWorthPage,
-    net_worth_seen: BTreeMap<u64, u64>,
-    net_worth_started: bool,
-    /// The net worth errors already shown since a record was last written.
-    net_worth_said: BTreeSet<String>,
+    net_worth_recorder: net_worth::record::Recorder,
     orders_page: OrdersPage,
     wallet_page: wallet::page::WalletPage,
     contracts_page: contracts::page::ContractsPage,
@@ -1393,9 +1389,7 @@ impl App {
             build_page: BuildPage::default(),
             assets_page: AssetsPage::default(),
             net_worth_page: NetWorthPage::default(),
-            net_worth_seen: BTreeMap::new(),
-            net_worth_started: false,
-            net_worth_said: BTreeSet::new(),
+            net_worth_recorder: net_worth::record::Recorder::default(),
             orders_page: OrdersPage::default(),
             wallet_page: wallet::page::WalletPage::default(),
             contracts_page: contracts::page::ContractsPage::default(),
@@ -1429,6 +1423,11 @@ impl App {
         } else if update_due(last_sde_check, now) {
             self.spawn_check(false);
         }
+    }
+
+    /// Whether a page is reading its data away from the window's thread and the worker.
+    pub fn reading(&self) -> bool {
+        self.assets_page.reading()
     }
 
     /// The state the pages and windows share, for code that drives the app from outside.
@@ -1977,12 +1976,7 @@ impl App {
         self.refresh_when_due();
         self.refresh_industry_when_due();
         self.check_version_when_due();
-        net_worth::record::tick(
-            &mut self.shared,
-            &mut self.net_worth_seen,
-            &mut self.net_worth_started,
-            &mut self.net_worth_said,
-        );
+        net_worth::record::tick(&mut self.shared, &mut self.net_worth_recorder, &self.ctx);
         for error in self.recorder.take_errors() {
             self.shared.notices.push(Notice::error(error));
         }
@@ -2137,6 +2131,7 @@ impl App {
                 // is already in place, because nothing was open.
                 let placed = if update {
                     self.shared.sde = None;
+                    self.assets_page.close_game_data();
                     install_sde(&self.sde_path)
                 } else {
                     Ok(())
@@ -2658,6 +2653,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.net_worth_recorder.finish();
         if self.close_handled {
             return;
         }
@@ -2759,6 +2755,7 @@ fn open_sde(path: &Path) -> Result<Option<Sde>, SdeError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::io::Write;
     use std::ops::ControlFlow;
     use std::sync::Condvar;

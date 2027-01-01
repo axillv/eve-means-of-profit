@@ -26,7 +26,7 @@ fn jeve_folder(data: &TempDir, tracker: Option<&str>) -> PathBuf {
 }
 
 /// Opens the harness at `HISTORY_NOW` with jEve's folder given.
-fn start_history(data: &TempDir, jeve_folder: Option<PathBuf>) -> Harness<'static, App> {
+fn start_history(data: &TempDir, jeve_folder: Option<PathBuf>) -> Window {
     start_at(
         data,
         Box::new(EmptyForge),

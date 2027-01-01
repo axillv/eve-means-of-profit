@@ -329,7 +329,7 @@ impl Session {
 }
 
 /// The game data's name for a station or a system id, or `None` when there is none.
-fn game_name(sde: &Sde, id: LocationId) -> Option<String> {
+pub(crate) fn game_name(sde: &Sde, id: LocationId) -> Option<String> {
     if (30_000_000..=32_999_999).contains(&id) {
         let system = u32::try_from(id).ok()?;
         return sde.system(system).ok().flatten().map(|system| system.name);

@@ -391,6 +391,7 @@ mod tests {
         });
         fetch_market(&mut harness);
         click(&mut harness, "Assets");
+        crate::ui::wait_for_reads(&mut harness);
         (harness, refreshes)
     }
 

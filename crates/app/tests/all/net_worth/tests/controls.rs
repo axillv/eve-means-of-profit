@@ -15,7 +15,7 @@ fn close_popover(harness: &mut Harness<'static, App>) {
 }
 
 /// Opens the page with Main's latest record and its price copy in the store.
-fn start_with_points(data: &TempDir) -> Harness<'static, App> {
+fn start_with_points(data: &TempDir) -> Window {
     let mut harness = start(data);
     {
         let store = &mut harness.state_mut().shared_mut().store;

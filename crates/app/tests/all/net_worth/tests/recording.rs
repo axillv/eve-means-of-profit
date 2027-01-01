@@ -908,3 +908,88 @@ fn a_plex_price_that_keeps_failing_is_said_once() {
         .sum::<u32>();
     assert_eq!(said, 1);
 }
+
+/// Keeps the worker busy, as a long refresh does, until the sender given back is dropped.
+fn hold_worker(harness: &mut Harness<'static, App>) -> mpsc::Sender<()> {
+    let (release, held) = mpsc::channel::<()>();
+    let queued = harness
+        .state_mut()
+        .shared_mut()
+        .worker
+        .run(Box::new(move || {
+            // Nothing is ever sent: this ends when the test drops the sender.
+            let _ended = held.recv();
+        }));
+    assert!(queued, "the worker runs");
+    release
+}
+
+fn replace_wallet(harness: &mut Harness<'static, App>, wallet: i64) {
+    harness
+        .state_mut()
+        .shared_mut()
+        .session
+        .replace(main_with_wallet(Money::from_ten_thousandths(wallet)));
+}
+
+/// The wallets of the stored records, in the order they were written.
+fn stored_wallets(dir: &TempDir) -> Vec<i64> {
+    store_of(&dir.path().join("data"))
+        .records(0, NOW)
+        .expect("records read")
+        .iter()
+        .map(|record| match &record.snapshot {
+            Snapshot::Seen(holdings) => holdings.wallet.expect("a wallet").ten_thousandths(),
+            Snapshot::Imported(_) | Snapshot::Removed => panic!("expected a seen record"),
+        })
+        .collect()
+}
+
+#[test]
+fn the_window_writes_no_record_itself_and_the_worker_writes_it_once() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    let release = hold_worker(&mut harness);
+    replace_wallet(&mut harness, 50_000);
+    harness.run_steps(5);
+    assert_eq!(stored_records(&dir), 0, "no frame writes the record");
+    drop(release);
+    wait_for_app(&mut harness);
+    assert_eq!(stored_wallets(&dir), [50_000]);
+}
+
+#[test]
+fn refreshes_that_follow_each_other_while_the_worker_is_busy_are_each_recorded_once() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    let release = hold_worker(&mut harness);
+    replace_wallet(&mut harness, 50_000);
+    harness.run_steps(1);
+    replace_wallet(&mut harness, 70_000);
+    harness.run_steps(1);
+    assert_eq!(stored_records(&dir), 0);
+    drop(release);
+    // This one arrives while the first two are being written.
+    replace_wallet(&mut harness, 90_000);
+    harness.run_steps(1);
+    wait_for_app(&mut harness);
+    assert_eq!(stored_wallets(&dir), [50_000, 70_000, 90_000]);
+}
+
+#[test]
+fn a_record_still_waiting_when_the_app_closes_is_written_once() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    let release = hold_worker(&mut harness);
+    replace_wallet(&mut harness, 50_000);
+    harness.run_steps(1);
+    eframe::App::on_exit(harness.state_mut());
+    assert_eq!(stored_wallets(&dir), [50_000]);
+    drop(release);
+    wait_for_app(&mut harness);
+    assert_eq!(
+        stored_wallets(&dir),
+        [50_000],
+        "the worker writes no second one"
+    );
+}

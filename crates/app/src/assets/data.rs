@@ -11,18 +11,21 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::Arc;
 
 use mop_core::industry::TypeId;
-use mop_core::stock::{LocationId, resolve};
-use mop_esi::places::{self, FIRST_STRUCTURE_ID};
+use mop_core::stock::{CharacterAssets, ItemId, LocationId, resolve};
+use mop_esi::places::{self, FIRST_STRUCTURE_ID, StructureNames};
 use mop_market::book::PriceRule;
 use mop_market::fuzzwork::Side;
 use mop_sde::{Sde, SdeError};
 use mop_store::settings::{RuleTarget, RuleValue};
 
 use crate::Shared;
-use crate::characters::short_names;
-use crate::session::Source;
+use crate::build::prices::Held;
+use crate::net_worth::data::pricer::TypeGroups;
+use crate::session::{Source, game_name};
 
 use super::model::{Facts, Geo, Owner, PlaceFacts, TypeFacts};
 use super::worth::Worth;
@@ -91,180 +94,173 @@ pub(super) fn store_inputs(cx: &mut Shared) -> Result<StoreInputs, String> {
     })
 }
 
-/// Builds the page's facts from the stock, the game data, the held market file, the price rules
-/// and the player's hubs.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one facts read: types, places, item names and the characters"
-)]
-pub(super) fn read(cx: &mut Shared, ctx: &egui::Context) -> Result<Facts, String> {
-    let now = (cx.clock)();
+/// Everything [`read`] needs besides the game data, copied so the read can run away from the
+/// window's thread.
+pub(super) struct Inputs {
+    now: i64,
+    stock: Arc<[CharacterAssets]>,
+    held: Arc<Held>,
+    store: StoreInputs,
+    structures: StructureNames,
+    /// The names the player gave containers and ships in EVE.
+    names: HashMap<ItemId, String>,
+    characters: Vec<Owner>,
+}
+
+/// Copies what the facts are built from, as it is now. `store` is what was last read from the
+/// store.
+pub(super) fn inputs(cx: &Shared, store: StoreInputs) -> Inputs {
     let stock = cx.session.stock();
-    let assets = resolve(&stock).assets;
-    let held = cx.market.held();
-    let (types, places, names, owners_raw) = {
-        let Some(sde) = cx.sde.as_ref() else {
-            return Err("Game data not loaded yet.".to_owned());
+    let mut names = HashMap::new();
+    for character in stock.iter() {
+        let Ok(id) = u64::try_from(character.character_id) else {
+            continue;
         };
-        let typed_names = cx
-            .store
-            .structure_names()
-            .map_err(|error| format!("Could not read the structure names: {error}"))?;
-        let hubs: BTreeMap<LocationId, String> = cx
-            .store
-            .hubs()
-            .map_err(|error| format!("Could not read the hubs: {error}"))?
-            .into_iter()
-            .map(|hub| (hub.to_station, hub.name))
-            .collect();
-
-        let type_ids: BTreeSet<TypeId> = assets.iter().map(|asset| asset.asset.type_id).collect();
-        let mut named = Vec::with_capacity(type_ids.len());
-        for type_id in type_ids {
-            let item = sde.item(type_id).map_err(|error| game_data_error(&error))?;
-            let facts = match item {
-                Some(item) => {
-                    let haul_volume = item.haul_volume();
-                    TypeFacts {
-                        name: item.name,
-                        valued: item.category_id != CATEGORY_BLUEPRINT,
-                        price: None,
-                        price_note: String::new(),
-                        forge_sell: None,
-                        forge_buy: None,
-                        sell_average: None,
-                        volume: item.volume,
-                        haul_volume,
-                    }
-                }
-                None => TypeFacts {
-                    name: type_id.to_string(),
-                    valued: true,
-                    price: None,
-                    price_note: String::new(),
-                    forge_sell: None,
-                    forge_buy: None,
-                    sell_average: None,
-                    volume: None,
-                    haul_volume: None,
-                },
-            };
-            named.push((type_id, facts));
+        if cx.session.source(id) != Some(Source::Login) {
+            continue;
         }
-        let valued: BTreeSet<TypeId> = named
-            .iter()
-            .filter(|(_, facts)| facts.valued)
-            .map(|(type_id, _)| *type_id)
-            .collect();
-        let worth = Worth::load(&cx.store, &held, sde, &valued, now)?;
-        let types: HashMap<TypeId, TypeFacts> = named
-            .into_iter()
-            .map(|(type_id, mut facts)| {
-                if facts.valued {
-                    facts.price = worth.price(type_id);
-                    facts.price_note = worth.price_note(type_id).unwrap_or_default().to_owned();
-                    facts.forge_sell = held.rows.get(&(type_id, Side::Sell)).map(|row| row.min);
-                    facts.forge_buy = held.rows.get(&(type_id, Side::Buy)).map(|row| row.max);
-                    facts.sell_average = held
-                        .rows
-                        .get(&(type_id, Side::Sell))
-                        .map(|row| row.weighted_average);
-                }
-                (type_id, facts)
-            })
-            .collect();
-
-        let place_ids: BTreeSet<LocationId> = assets.iter().map(|asset| asset.place).collect();
-        let mut place_rows = Vec::with_capacity(place_ids.len());
-        for &place in &place_ids {
-            let full = place_full(cx, sde, &typed_names, place);
-            let geo = geo_of(sde, &cx.session, place).map_err(|error| game_data_error(&error))?;
-            let short = if is_station(place) {
-                match hubs.get(&place) {
-                    Some(name) => name.clone(),
-                    None => crate::markets::short_station(&full),
-                }
-            } else {
-                full.clone()
-            };
-            place_rows.push((place, short, full, geo));
-        }
-        let mut labels: Vec<(String, String)> = place_rows
-            .iter()
-            .map(|(_, short, full, _)| (short.clone(), full.clone()))
-            .collect();
-        disambiguate_shorts(&mut labels);
-        let places: HashMap<LocationId, PlaceFacts> = place_rows
-            .into_iter()
-            .zip(labels)
-            .map(|((place, _, full, geo), (short, _))| (place, PlaceFacts { short, full, geo }))
-            .collect();
-
-        let mut names = HashMap::new();
-        for character in stock.iter() {
-            let Ok(id) = u64::try_from(character.character_id) else {
-                continue;
-            };
-            if cx.session.source(id) != Some(Source::Login) {
-                continue;
+        let Some(held) = cx
+            .session
+            .character_data(id)
+            .and_then(|data| data.assets.as_ref())
+        else {
+            continue;
+        };
+        for (item_id, name) in &held.data.names {
+            if name != "None" {
+                names.insert(*item_id, name.clone());
             }
-            let Some(held) = cx
+        }
+    }
+
+    let mut characters = Vec::with_capacity(stock.len());
+    for character in stock.iter() {
+        let id = u64::try_from(character.character_id).unwrap_or(u64::MAX);
+        let name = match cx.session.source(id) {
+            Some(Source::Login) => cx
                 .session
-                .character_data(id)
-                .and_then(|data| data.assets.as_ref())
-            else {
-                continue;
-            };
-            for (item_id, name) in &held.data.names {
-                if name != "None" {
-                    names.insert(*item_id, name.clone());
-                }
-            }
-        }
-
-        let mut owners_raw = Vec::with_capacity(stock.len());
-        for character in stock.iter() {
-            let id = u64::try_from(character.character_id).unwrap_or(u64::MAX);
-            let name = match cx.session.source(id) {
-                Some(Source::Login) => cx
-                    .session
-                    .characters()
+                .characters()
+                .iter()
+                .find(|saved| saved.id == id)
+                .map(|saved| saved.name.clone()),
+            Some(Source::Jeve) => cx.session.jeve().and_then(|jeve| {
+                jeve.characters
                     .iter()
-                    .find(|saved| saved.id == id)
-                    .map(|saved| saved.name.clone()),
-                Some(Source::Jeve) => cx.session.jeve().and_then(|jeve| {
-                    jeve.characters
-                        .iter()
-                        .find(|held| held.character_id == character.character_id)
-                        .map(|held| held.name.clone())
-                }),
-                None => None,
-            }
-            .unwrap_or_else(|| character.character_id.to_string());
-            owners_raw.push((id, name, character.updated));
+                    .find(|held| held.character_id == character.character_id)
+                    .map(|held| held.name.clone())
+            }),
+            None => None,
         }
-        (types, places, names, owners_raw)
-    };
-
-    let mut characters = Vec::with_capacity(owners_raw.len());
-    for (id, name, updated) in owners_raw {
-        let current = short_names::current(ctx, cx, id, &name);
-        let stored = cx
-            .store
-            .setting(&format!("character.short.{id}"))
-            .map_err(|error| format!("Could not read the short names: {error}"))?;
-        let short = match stored {
-            Some(saved) if !saved.is_empty() => saved,
-            _ if current == name => current,
+        .unwrap_or_else(|| character.character_id.to_string());
+        let short = match store.short_names.get(&character.character_id) {
+            Some(Some(saved)) if !saved.is_empty() => saved.clone(),
             _ => name.clone(),
         };
         characters.push(Owner {
             id,
             name,
             short,
-            updated,
+            updated: character.updated,
         });
     }
+    Inputs {
+        now: (cx.clock)(),
+        stock,
+        held: cx.market.held(),
+        store,
+        structures: cx.session.structures().clone(),
+        names,
+        characters,
+    }
+}
+
+/// Opens the game data at `sde` on a connection of its own, then builds the facts.
+pub(super) fn open_and_read(inputs: Inputs, sde: &Path) -> Result<Facts, String> {
+    let sde = Sde::open(sde).map_err(|error| game_data_error(&error))?;
+    read(inputs, &sde)
+}
+
+/// Builds the page's facts from the stock, the game data, the held market file, the price rules
+/// and the player's hubs.
+fn read(inputs: Inputs, sde: &Sde) -> Result<Facts, String> {
+    let Inputs {
+        now,
+        stock,
+        held,
+        store,
+        structures,
+        names,
+        characters,
+    } = inputs;
+    let assets = resolve(&stock).assets;
+
+    let type_ids: BTreeSet<TypeId> = assets.iter().map(|asset| asset.asset.type_id).collect();
+    let mut named = Vec::with_capacity(type_ids.len());
+    let mut groups = TypeGroups::new();
+    for type_id in type_ids {
+        let item = sde.item(type_id).map_err(|error| game_data_error(&error))?;
+        let facts = match item {
+            Some(item) => {
+                groups.insert(type_id, (item.group_id, item.category_id));
+                let haul_volume = item.haul_volume();
+                TypeFacts {
+                    name: item.name,
+                    valued: item.category_id != CATEGORY_BLUEPRINT,
+                    price: None,
+                    price_note: String::new(),
+                    forge_sell: None,
+                    forge_buy: None,
+                    sell_average: None,
+                    volume: item.volume,
+                    haul_volume,
+                }
+            }
+            None => TypeFacts {
+                name: type_id.to_string(),
+                valued: true,
+                price: None,
+                price_note: String::new(),
+                forge_sell: None,
+                forge_buy: None,
+                sell_average: None,
+                volume: None,
+                haul_volume: None,
+            },
+        };
+        named.push((type_id, facts));
+    }
+    let valued: BTreeSet<TypeId> = named
+        .iter()
+        .filter(|(_, facts)| facts.valued)
+        .map(|(type_id, _)| *type_id)
+        .collect();
+    let worth = Worth::new(
+        &held,
+        &store.rules,
+        store.value_price,
+        &groups,
+        &valued,
+        now,
+    );
+    let types: HashMap<TypeId, TypeFacts> = named
+        .into_iter()
+        .map(|(type_id, mut facts)| {
+            if facts.valued {
+                facts.price = worth.price(type_id);
+                facts.price_note = worth.price_note(type_id).unwrap_or_default().to_owned();
+                facts.forge_sell = held.rows.get(&(type_id, Side::Sell)).map(|row| row.min);
+                facts.forge_buy = held.rows.get(&(type_id, Side::Buy)).map(|row| row.max);
+                facts.sell_average = held
+                    .rows
+                    .get(&(type_id, Side::Sell))
+                    .map(|row| row.weighted_average);
+            }
+            (type_id, facts)
+        })
+        .collect();
+
+    let place_ids: BTreeSet<LocationId> = assets.iter().map(|asset| asset.place).collect();
+    let places = place_facts(sde, &store, &structures, &place_ids)?;
     Ok(Facts {
         assets,
         types,
@@ -272,6 +268,39 @@ pub(super) fn read(cx: &mut Shared, ctx: &egui::Context) -> Result<Facts, String
         names,
         characters,
     })
+}
+
+/// The names and the system of each place in `place_ids`.
+fn place_facts(
+    sde: &Sde,
+    store: &StoreInputs,
+    structures: &StructureNames,
+    place_ids: &BTreeSet<LocationId>,
+) -> Result<HashMap<LocationId, PlaceFacts>, String> {
+    let mut place_rows = Vec::with_capacity(place_ids.len());
+    for &place in place_ids {
+        let full = place_full(sde, &store.typed_names, structures, place);
+        let geo = geo_of(sde, structures, place).map_err(|error| game_data_error(&error))?;
+        let short = if is_station(place) {
+            match store.hubs.get(&place) {
+                Some(name) => name.clone(),
+                None => crate::markets::short_station(&full),
+            }
+        } else {
+            full.clone()
+        };
+        place_rows.push((place, short, full, geo));
+    }
+    let mut labels: Vec<(String, String)> = place_rows
+        .iter()
+        .map(|(_, short, full, _)| (short.clone(), full.clone()))
+        .collect();
+    disambiguate_shorts(&mut labels);
+    Ok(place_rows
+        .into_iter()
+        .zip(labels)
+        .map(|((place, _, full, geo), (short, _))| (place, PlaceFacts { short, full, geo }))
+        .collect())
 }
 
 /// Two places that would share a short label both use their full one.
@@ -290,16 +319,22 @@ fn disambiguate_shorts(labels: &mut [(String, String)]) {
 }
 
 /// The full label of a place: the typed name, EVE's name or the game data's name.
-fn place_full(cx: &Shared, sde: &Sde, typed: &BTreeMap<i64, String>, place: LocationId) -> String {
+fn place_full(
+    sde: &Sde,
+    typed: &BTreeMap<i64, String>,
+    structures: &StructureNames,
+    place: LocationId,
+) -> String {
     if place >= FIRST_STRUCTURE_ID {
         places::place_label(
             place,
             typed.get(&place).map(String::as_str),
             None,
-            cx.session.structures(),
+            structures,
         )
     } else {
-        cx.session.place_label(place, Some(sde))
+        let game_data = game_name(sde, place);
+        places::place_label(place, None, game_data.as_deref(), structures)
     }
 }
 
@@ -311,7 +346,7 @@ fn is_station(place: LocationId) -> bool {
 /// the structure's entry for a structure. `None` when the game data does not know its system.
 fn geo_of(
     sde: &Sde,
-    session: &crate::session::Session,
+    structures: &StructureNames,
     place: LocationId,
 ) -> Result<Option<Geo>, SdeError> {
     let system = if (FIRST_SYSTEM..=LAST_SYSTEM).contains(&place) {
@@ -319,10 +354,7 @@ fn geo_of(
     } else if is_station(place) {
         sde.station(place)?.map(|station| station.system_id)
     } else if place >= FIRST_STRUCTURE_ID {
-        session
-            .structures()
-            .get(&place)
-            .and_then(|entry| entry.system_id)
+        structures.get(&place).and_then(|entry| entry.system_id)
     } else {
         None
     };
@@ -372,7 +404,13 @@ mod tests {
     use crate::theme::Style;
     use crate::worker::Worker;
 
-    use super::{disambiguate_shorts, read};
+    use super::{disambiguate_shorts, inputs, open_and_read, store_inputs};
+    use crate::assets::model::Facts;
+
+    fn read(cx: &mut Shared, _ctx: &Context) -> Result<Facts, String> {
+        let store = store_inputs(cx)?;
+        open_and_read(inputs(cx, store), &cx.data_dir.join(crate::SDE_DB))
+    }
 
     const NOW: i64 = 1_000_000;
     const MAIN: u64 = 2_112_000_001;
