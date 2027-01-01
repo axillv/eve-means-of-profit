@@ -342,6 +342,14 @@ fn let_it_prune(harness: &mut Harness<'_, App>, clock: &Arc<AtomicI64>) {
         .state_mut()
         .import_sales_history_at_start(Arc::new(Everef::new()));
     settle_steps(harness, clock, 8);
+    wait_for_prune(harness, clock);
+}
+
+/// Steps until no day past its period is left. The worker drops them.
+fn wait_for_prune(harness: &mut Harness<'_, App>, clock: &Arc<AtomicI64>) {
+    settle_until(harness, clock, "the old days", |h| {
+        !history_import::pruning(&h.ctx)
+    });
 }
 
 #[test]
@@ -523,6 +531,7 @@ fn a_saved_period_that_cannot_be_read_drops_no_day() {
         click(&mut harness, Page::Setup.label());
         open_section(&mut harness, "Market data");
         settle_steps(&mut harness, &clock, 8);
+        wait_for_prune(&mut harness, &clock);
         assert_eq!(stored_days(&folders, 10_000_002), 300, "{key}, page open");
     }
 }
@@ -1518,6 +1527,7 @@ fn a_shorter_keep_prunes_old_days_and_moves_the_held_range() {
         .import_sales_history_at_start(Arc::new(fake));
 
     settle_steps(&mut harness, &clock, 20);
+    wait_for_prune(&mut harness, &clock);
 
     assert!(requests.calls().is_empty(), "nothing is downloaded");
     assert_eq!(held_part(&folders, KEY_HAVE_FROM).as_deref(), Some("310"));
