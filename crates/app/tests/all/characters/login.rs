@@ -181,6 +181,11 @@ fn a_wrong_pc_clock_at_login_says_what_to_set_right() {
         Some("Your PC clock is 1 hour ahead. Set it right, then log in again.")
     );
     assert_eq!(held.first().map(|n| n.level), Some(Level::Error));
+    // The picture needs the page at rest: the jEve file looked for and no changed cell marked.
+    until(&mut harness, "the jEve card", |h| {
+        shown(h, "No jEve data file.")
+    });
+    eve_means_of_profit::table::resort_all(&harness.ctx);
     frames(&mut harness);
     crate::ui::snapshot(&mut harness, "characters-wrong-clock");
 }
