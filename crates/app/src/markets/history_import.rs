@@ -42,9 +42,11 @@ const IDLE_GAP_SECS: i64 = 60;
 const RETRY_GAP_SECS: i64 = 3_600;
 /// How long one job drops rows before the worker's other jobs get their turn.
 const PRUNE_SLICE: Duration = Duration::from_secs(2);
-/// The fewest and most item ids one step covers. Each step is one transaction.
+/// The fewest and most item ids one step covers, and where the first starts. Each step is one
+/// transaction.
 const PRUNE_ITEMS_MIN: TypeId = 5;
-const PRUNE_ITEMS_MAX: TypeId = 40;
+const PRUNE_ITEMS_MAX: TypeId = 400;
+const PRUNE_ITEMS_START: TypeId = 40;
 /// The seconds one [`hold`] lasts without another.
 const HOLD_SECS: i64 = 2;
 /// The seconds in a whole UTC day.
@@ -184,6 +186,8 @@ struct Inner {
     pruning: Option<Pruning>,
     /// The job that drops them, while it waits for the worker or is on it.
     prune_job: Option<PruneStage>,
+    /// The item ids the next step covers, kept from one job to the next.
+    prune_items: TypeId,
     /// Why the last job that dropped rows stopped, until a later one drops them all.
     prune_failure: Option<String>,
     /// Until when nothing is fetched or dropped, while the player is asked about a deletion.
@@ -236,6 +240,7 @@ fn handle(ctx: &Context) -> Handle {
             pruned: None,
             pruning: None,
             prune_job: None,
+            prune_items: PRUNE_ITEMS_START,
             prune_failure: None,
             hold_until: None,
             last_planned: None,
@@ -872,20 +877,19 @@ fn prune_slice(
 ) -> Result<(), String> {
     let began = Instant::now();
     let mut longer = KeptLonger::default();
-    let mut items = PRUNE_ITEMS_MAX;
     loop {
         let started = Instant::now();
+        let items = lock(&handle.inner).prune_items;
         if !prune_step(store, handle, &mut longer, items)? || began.elapsed() >= slice {
             return Ok(());
         }
-        let took = started.elapsed();
-        items = next_items(items, took);
-        pause(took.clamp(SAVE_PAUSE_MIN, SAVE_PAUSE_MAX));
+        pause(started.elapsed().clamp(SAVE_PAUSE_MIN, SAVE_PAUSE_MAX));
     }
 }
 
-/// The item ids the next step covers, from how long this one took: a slow step halves them, not
-/// under the fewest; a quick one adds a quarter, not over the most.
+/// The item ids the next step covers, from how long this one's deletes took: slow ones halve them,
+/// not under the fewest; quick ones add a quarter, not over the most. The commit does not count: on
+/// a slow disk it takes as long for a few items, so smaller steps would only add commits.
 fn next_items(items: TypeId, took: Duration) -> TypeId {
     if took > Duration::from_millis(50) {
         items
@@ -939,6 +943,7 @@ fn drop_items(
     longer: &KeptLonger,
     items: TypeId,
 ) -> Result<bool, String> {
+    let mut deletes = Duration::ZERO;
     let dropped = store
         .in_one_save(|store| -> Result<Option<Option<TypeId>>, String> {
             // The window may have changed the periods, asked the player or saved new items of a hub
@@ -954,7 +959,9 @@ fn drop_items(
                 return Ok(Some(None));
             };
             let last = first.checked_add(items).unwrap_or(TypeId::MAX);
+            let started = Instant::now();
             prune_rows(store, &going, &longer.items, first..=last)?;
+            deletes = started.elapsed();
             Ok(Some(last.checked_add(1)))
         })
         .map_err(|error| save_error(&error))??;
@@ -967,6 +974,7 @@ fn drop_items(
         return Ok(true);
     }
     if let Some(next) = next {
+        inner.prune_items = next_items(items, deletes);
         inner.pruning = Some(Pruning { next, ..going });
         Ok(true)
     } else {
@@ -4047,7 +4055,7 @@ mod tests {
         assert_eq!(next_items(40, Duration::from_millis(51)), 20);
         assert_eq!(next_items(6, Duration::from_secs(1)), 5);
         assert_eq!(next_items(20, Duration::from_millis(24)), 25);
-        assert_eq!(next_items(40, Duration::from_millis(1)), 40);
+        assert_eq!(next_items(390, Duration::from_millis(1)), 400);
         assert_eq!(next_items(20, Duration::from_millis(50)), 20);
     }
 }
