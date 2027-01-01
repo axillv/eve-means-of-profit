@@ -31,6 +31,8 @@ pub enum EsiError {
     Server(u16),
     /// A token or key from EVE failed a check.
     BadToken(&'static str),
+    /// The PC clock is this far ahead, so a token EVE has just sent looks expired.
+    ClockAhead { seconds: u64 },
     /// A saved file is unreadable or has a version this app does not know.
     BadFile { path: PathBuf, reason: String },
     /// The character list on disk must stay as it is, so no login can be added. `reason` says why
@@ -111,6 +113,11 @@ impl fmt::Display for EsiError {
             Self::BadToken(check) => {
                 write!(f, "EVE sent a login token that failed the {check} check")
             }
+            Self::ClockAhead { seconds } => write!(
+                f,
+                "Your PC clock is {} ahead. Set it right, then log in again.",
+                duration_words(*seconds)
+            ),
             Self::BadFile { path, reason } => {
                 write!(f, "{} cannot be read: {reason}", path.display())
             }
@@ -151,3 +158,21 @@ impl fmt::Display for EsiError {
 }
 
 impl std::error::Error for EsiError {}
+
+/// Rounded to minutes under 90 of them, then to hours under 48, then to days.
+fn duration_words(seconds: u64) -> String {
+    // Cannot saturate: a clock difference comes from an i64, and u64 has room for half a day more.
+    let whole = |unit: u64| seconds.saturating_add(unit.div_euclid(2)).div_euclid(unit);
+    let (minutes, hours) = (whole(60), whole(3_600));
+    let (count, unit) = if minutes == 60 {
+        (1, "hour")
+    } else if minutes < 90 {
+        (minutes, "minute")
+    } else if hours < 48 {
+        (hours, "hour")
+    } else {
+        (whole(86_400), "day")
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural}")
+}

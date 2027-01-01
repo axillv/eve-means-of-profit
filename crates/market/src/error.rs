@@ -109,6 +109,7 @@ impl From<EsiError> for MarketError {
             | EsiError::LoginExpired
             | EsiError::Sso { .. }
             | EsiError::BadToken(_)
+            | EsiError::ClockAhead { .. }
             | EsiError::BadFile { .. }
             | EsiError::Keychain(_)
             | EsiError::NoKeychain

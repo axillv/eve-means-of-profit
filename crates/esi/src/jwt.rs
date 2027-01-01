@@ -126,6 +126,22 @@ pub fn verify(token: &str, keys: &Jwks, client_id: &str, now: i64) -> Result<Cla
     })
 }
 
+#[derive(Deserialize)]
+struct Issued {
+    iat: i64,
+}
+
+/// How far the PC clock is ahead of EVE's, going by the time EVE issued `token`. Only for a token
+/// EVE has just sent and [`verify`] refused for its expiry, which it does after the signature
+/// check. `None` when the token has no issue time, or `now` is within the leeway of it.
+pub(crate) fn seconds_ahead(token: &str, now: i64) -> Option<u64> {
+    let claims = token.split('.').nth(1)?;
+    let bytes = BASE64_URL_SAFE_NO_PAD.decode(claims).ok()?;
+    let issued = serde_json::from_slice::<Issued>(&bytes).ok()?.iat;
+    let ahead = now.checked_sub(issued).filter(|ahead| *ahead > LEEWAY)?;
+    u64::try_from(ahead).ok()
+}
+
 fn header(token: &str) -> Result<Header, EsiError> {
     let first = token.split('.').next().unwrap_or_default();
     let bytes = BASE64_URL_SAFE_NO_PAD
