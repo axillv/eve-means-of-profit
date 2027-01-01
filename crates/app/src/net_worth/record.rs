@@ -21,8 +21,8 @@ use mop_store::Store;
 use mop_store::price_history::PointPrices;
 
 use crate::Shared;
-use crate::session::Session;
-use crate::status::Notice;
+use crate::session::{Said, Session, lock_said};
+use crate::status::{Notice, logfile};
 
 /// The category of blueprints: their stacks are not valued.
 const CATEGORY_BLUEPRINT: u32 = 9;
@@ -495,6 +495,7 @@ fn copy_prices(shared: &mut Shared, now: i64, recorded: &[u64]) {
         rows,
         plex_http: Arc::clone(&shared.plex_http),
         notices: Arc::clone(&shared.copy_notices),
+        said: shared.session.said(),
         db: shared.data_dir.join(crate::USER_DB),
         dir: shared.data_dir.join("esi"),
     };
@@ -513,6 +514,8 @@ struct CopyJob {
     rows: BTreeMap<(TypeId, Side), SummaryRow>,
     plex_http: Arc<dyn Http + Send + Sync>,
     notices: Arc<Mutex<Vec<Notice>>>,
+    /// Whether PLEX's price failed the last time, to say it once.
+    said: Arc<Mutex<Said>>,
     /// The user database, opened again on the worker for the save.
     db: PathBuf,
     /// The shared ESI layer's folder, opened on the worker for PLEX's orders.
@@ -535,11 +538,17 @@ impl CopyJob {
             Err(error) => Err(MarketError::from(error)),
         };
         match found {
-            Ok(found) => self
-                .rows
-                .extend(found.into_iter().map(|(side, row)| ((PLEX, side), row))),
+            Ok(found) => {
+                if std::mem::take(&mut lock_said(&self.said).plex) {
+                    logfile::write("notice", "The PLEX price was fetched again.");
+                }
+                self.rows
+                    .extend(found.into_iter().map(|(side, row)| ((PLEX, side), row)));
+            }
             Err(error) => {
-                self.say(format!("Could not fetch the PLEX price: {error}"));
+                if !std::mem::replace(&mut lock_said(&self.said).plex, true) {
+                    self.say(format!("Could not fetch the PLEX price: {error}"));
+                }
                 if self.published_at.is_none() {
                     return;
                 }

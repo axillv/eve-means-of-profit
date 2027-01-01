@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mop_core::industry::TypeId;
 use mop_core::net_worth::{
-    CharacterKey, NetWorthError, Part, Point, Snapshot, daily, leave_out, long_carried, points,
+    CharacterKey, NetWorthError, Part, Point, Snapshot, daily, join_names, leave_out, long_carried,
+    points,
 };
 use mop_market::book::PriceRule;
 use mop_market::fuzzwork::{FORGE, Side, SummaryRow};
@@ -45,9 +46,15 @@ pub struct Loaded {
 /// `from`, and values each at its own moment's prices, rules and PLEX count. A hidden point is no
 /// point here, so its day shows the last point left on it, if any.
 ///
+/// A record that names a character in `known` counts as that character's.
+///
 /// A character in `left_out` is removed from a point only when its data there is at least
 /// 604,800 seconds old, so a fresher day still counts it. A price read that fails leaves `error`
 /// set and values every point with no copy, history, rules, groups or PLEX units.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the range, what is shown and whose records these are"
+)]
 pub fn load(
     store: &mut Store,
     sde: Option<&Sde>,
@@ -56,10 +63,12 @@ pub fn load(
     shown: &BTreeSet<Part>,
     show_plex: bool,
     left_out: &BTreeSet<CharacterKey>,
+    known: &BTreeMap<String, u64>,
 ) -> Result<Loaded, String> {
-    let records = store
+    let mut records = store
         .records(from, to)
         .map_err(|error| format!("Could not read net worth: {error}"))?;
+    join_names(&mut records, known);
     let hidden: BTreeSet<i64> = hidden_moments(store)?.into_iter().collect();
     let mut built = points(&records).points;
     // The removal of a character still counts at a hidden moment, but makes no point there.
@@ -157,13 +166,18 @@ fn hidden_moments(store: &Store) -> Result<Vec<i64>, String> {
 
 /// Reads every hidden point, newest first, each valued as the chart would show it if it alone were
 /// put back: at its own moment's prices, rules and PLEX count, with every part and the vault.
-pub fn load_hidden(store: &mut Store, sde: Option<&Sde>) -> Result<Vec<HiddenPoint>, String> {
+pub fn load_hidden(
+    store: &mut Store,
+    sde: Option<&Sde>,
+    known: &BTreeMap<String, u64>,
+) -> Result<Vec<HiddenPoint>, String> {
     let shown: BTreeSet<Part> = Part::ALL.into_iter().collect();
     let mut out = Vec::new();
     for at in hidden_moments(store)? {
-        let records = store
+        let mut records = store
             .hidden_point_records(at)
             .map_err(|error| format!("Could not read a removed point: {error}"))?;
+        join_names(&mut records, known);
         let Some(point) = points(&records)
             .points
             .into_iter()
@@ -418,7 +432,17 @@ mod tests {
 
     fn load_all(store: &mut Store) -> Loaded {
         let shown = Part::ALL.into_iter().collect();
-        load(store, None, 0, LATE + DAY, &shown, true, &BTreeSet::new()).expect("the points load")
+        load(
+            store,
+            None,
+            0,
+            LATE + DAY,
+            &shown,
+            true,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        )
+        .expect("the points load")
     }
 
     fn totals(loaded: &Loaded) -> Vec<(i64, Money)> {
@@ -468,6 +492,119 @@ mod tests {
         assert_eq!(load_all(&mut store), before);
     }
 
+    /// jEve's history names a character; the app's own records use its id.
+    #[test]
+    fn imported_history_by_name_is_not_counted_beside_the_apps_own_records() {
+        let (_dir, mut store) = open_store();
+        store
+            .import_records(&[Record {
+                character: CharacterKey::Name("Main".to_owned()),
+                at: EARLY - DAY,
+                snapshot: Snapshot::Imported(BTreeMap::from([(
+                    Part::Wallet,
+                    isk("900,000,000.00"),
+                )])),
+            }])
+            .expect("the import is written");
+        add(&mut store, 1, EARLY, "200,000,000.00", 0);
+
+        let known = BTreeMap::from([("Main".to_owned(), 1)]);
+        let shown = Part::ALL.into_iter().collect();
+        let none = BTreeSet::new();
+        let loaded = load(&mut store, None, 0, LATE + DAY, &shown, true, &none, &known)
+            .expect("the points load");
+        let last = loaded.points.last().expect("a point");
+        assert_eq!(
+            last.members.keys().collect::<Vec<_>>(),
+            [&CharacterKey::Id(1)]
+        );
+        assert_eq!(
+            totals(&loaded),
+            vec![
+                (EARLY - DAY, isk("900,000,000.00")),
+                (EARLY, isk("200,000,000.00")),
+            ]
+        );
+    }
+
+    fn import(store: &mut Store, name: &str, at: i64, wallet: &str) {
+        store
+            .import_records(&[Record {
+                character: CharacterKey::Name(name.to_owned()),
+                at,
+                snapshot: Snapshot::Imported(BTreeMap::from([(Part::Wallet, isk(wallet))])),
+            }])
+            .expect("the import is written");
+    }
+
+    fn load_known(store: &mut Store, from: i64) -> Loaded {
+        let known = BTreeMap::from([("Main".to_owned(), 1)]);
+        let shown = Part::ALL.into_iter().collect();
+        let to = LATE + 2 * DAY;
+        load(
+            store,
+            None,
+            from,
+            to,
+            &shown,
+            true,
+            &BTreeSet::new(),
+            &known,
+        )
+        .expect("the points load")
+    }
+
+    #[test]
+    fn a_removed_character_takes_its_history_by_name_with_it() {
+        let (_dir, mut store) = open_store();
+        import(&mut store, "Main", EARLY - DAY, "900,000,000.00");
+        // jEve kept writing after the app's first record, and after the removal.
+        import(&mut store, "Main", LATE + 60, "950,000,000.00");
+        add(&mut store, 1, EARLY, "200,000,000.00", 0);
+        store
+            .add_record(&Record {
+                character: CharacterKey::Id(1),
+                at: LATE,
+                snapshot: Snapshot::Removed,
+            })
+            .expect("the removal is written");
+        add(&mut store, 2, EARLY + DAY, "8,000,000.50", 0);
+
+        assert_eq!(
+            totals(&load_known(&mut store, 0)),
+            vec![
+                (EARLY - DAY, isk("900,000,000.00")),
+                (LATE, Money::ZERO),
+                (EARLY + DAY, isk("8,000,000.50")),
+            ]
+        );
+        // A range that starts after the removal holds none of the app's earlier records.
+        assert_eq!(
+            totals(&load_known(&mut store, LATE + 1)),
+            vec![(EARLY + DAY, isk("8,000,000.50"))]
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_no_known_character_stays_its_own_row() {
+        let (_dir, mut store) = open_store();
+        import(&mut store, "Old Alt", EARLY - DAY, "5,000,000.00");
+        import(&mut store, "Some Corporation", EARLY - DAY, "7,000,000.00");
+        add(&mut store, 1, EARLY, "200,000,000.00", 0);
+
+        let loaded = load_known(&mut store, 0);
+        let last = loaded.points.last().expect("a point");
+        assert_eq!(
+            last.members.keys().collect::<Vec<_>>(),
+            [
+                &CharacterKey::Id(1),
+                &CharacterKey::Name("Old Alt".to_owned()),
+                &CharacterKey::Name("Some Corporation".to_owned()),
+            ]
+        );
+        assert_eq!(last.total, isk("212,000,000.00"));
+    }
+
     #[test]
     fn a_day_whose_every_update_is_hidden_has_no_point() {
         let (_dir, mut store) = open_store();
@@ -489,10 +626,13 @@ mod tests {
         let (_dir, mut store) = open_store();
         spike(&mut store);
         let before = load_all(&mut store);
-        assert_eq!(load_hidden(&mut store, None).expect("none"), Vec::new());
+        assert_eq!(
+            load_hidden(&mut store, None, &BTreeMap::new()).expect("none"),
+            Vec::new()
+        );
         store.hide_point(EARLY - DAY, LATE).expect("hide");
         assert_eq!(
-            load_hidden(&mut store, None).expect("one"),
+            load_hidden(&mut store, None, &BTreeMap::new()).expect("one"),
             vec![HiddenPoint {
                 at: EARLY - DAY,
                 valued: Ok(before.points.first().expect("the first day").clone()),
@@ -501,7 +641,7 @@ mod tests {
         store.show_point(EARLY - DAY).expect("show");
         store.hide_point(LATE, LATE).expect("hide");
         assert_eq!(
-            load_hidden(&mut store, None).expect("one"),
+            load_hidden(&mut store, None, &BTreeMap::new()).expect("one"),
             vec![HiddenPoint {
                 at: LATE,
                 valued: Ok(before.points.get(1).expect("the second day").clone()),
@@ -516,7 +656,17 @@ mod tests {
         add(&mut store, 1, LATE, "100.00", 900_000_000_000_000);
         let shown = Part::ALL.into_iter().collect();
         assert!(
-            load(&mut store, None, 0, LATE, &shown, true, &BTreeSet::new()).is_err(),
+            load(
+                &mut store,
+                None,
+                0,
+                LATE,
+                &shown,
+                true,
+                &BTreeSet::new(),
+                &BTreeMap::new()
+            )
+            .is_err(),
             "the chart cannot add the point up"
         );
 
@@ -524,7 +674,7 @@ mod tests {
 
         assert_eq!(totals(&load_all(&mut store)), vec![(EARLY, isk("100.00"))]);
         assert_eq!(
-            load_hidden(&mut store, None).expect("one"),
+            load_hidden(&mut store, None, &BTreeMap::new()).expect("one"),
             vec![HiddenPoint {
                 at: LATE,
                 valued: Err(NetWorthError::Overflow),

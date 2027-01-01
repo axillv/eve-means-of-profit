@@ -15,10 +15,10 @@ use mop_store::StoreError;
 
 use crate::Shared;
 use crate::build::inputs::rule_name;
-use crate::net_worth::Range;
 use crate::net_worth::data::load::{Loaded, load};
 use crate::net_worth::data::pricer::PriceSource;
 use crate::net_worth::summary::{Since, Summary, SummaryError, summarise};
+use crate::net_worth::{Range, known_names};
 use crate::orders::rows::utc_text;
 use crate::rail::Page;
 use crate::status::Notice;
@@ -49,6 +49,8 @@ struct Cached {
     frame: u64,
     /// The login characters' `(id, revision)` when the lines were built.
     revisions: Vec<(u64, u64)>,
+    /// The session's stock revision then: it moves when jEve's characters arrive.
+    stock: u64,
     body: Body,
 }
 
@@ -99,9 +101,9 @@ pub fn body(ui: &mut Ui, cx: &mut Shared) -> Option<Page> {
     let hidden = cached
         .as_ref()
         .is_some_and(|cached| frame > cached.frame.saturating_add(1));
-    let due = cached
-        .as_ref()
-        .is_none_or(|cached| cached.revisions != revisions || hidden);
+    let due = cached.as_ref().is_none_or(|cached| {
+        cached.revisions != revisions || cached.stock != cx.session.stock_revision() || hidden
+    });
     let cached = match cached {
         Some(mut cached) if !due => {
             cached.frame = frame;
@@ -135,15 +137,20 @@ fn login_revisions(cx: &Shared) -> Vec<(u64, u64)> {
 fn reload(cx: &mut Shared, now: i64, frame: u64, revisions: Vec<(u64, u64)>) -> Cached {
     let (shown, price, plex) = read_settings(cx);
     let sde = cx.sde.as_ref();
-    let loaded = load(
-        &mut cx.store,
-        sde,
-        Range::Days30.from(now),
-        now,
-        &shown,
-        plex,
-        &BTreeSet::new(),
-    );
+    let loaded = known_names(&cx.store, &cx.session)
+        .map_err(|error| format!("Could not read net worth: {error}"))
+        .and_then(|known| {
+            load(
+                &mut cx.store,
+                sde,
+                Range::Days30.from(now),
+                now,
+                &shown,
+                plex,
+                &BTreeSet::new(),
+                &known,
+            )
+        });
     let body = match loaded {
         Err(text) => {
             cx.notices.push(Notice::error(text));
@@ -154,6 +161,7 @@ fn reload(cx: &mut Shared, now: i64, frame: u64, revisions: Vec<(u64, u64)>) -> 
     Cached {
         frame,
         revisions,
+        stock: cx.session.stock_revision(),
         body,
     }
 }

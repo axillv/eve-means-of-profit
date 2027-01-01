@@ -4,7 +4,7 @@
 
 pub mod eve;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
@@ -83,6 +83,25 @@ fn load_jeve(path: &Path) -> Result<Option<JeveData>, JeveError> {
     read_profile(path, &ReadOptions::default()).map(Some)
 }
 
+/// What work nobody asked for has already told the player, so it is said once and not again
+/// until it changes.
+#[derive(Debug, Default)]
+pub struct Said {
+    /// EVE asked to wait, and no refresh has worked since.
+    pub wait: bool,
+    /// What was last said about structure names that failed.
+    pub names: Option<String>,
+    /// The PLEX price failed, and none was fetched since.
+    pub plex: bool,
+    /// The Stockpiles page could not read the recipes, and has not read them since.
+    pub recipes: bool,
+}
+
+/// Locks what was said. A lock poisoned by a panicked job is still used.
+pub fn lock_said(said: &Mutex<Said>) -> MutexGuard<'_, Said> {
+    said.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The session: what the pages read. Held on the UI thread; the login behind it runs on the worker.
 pub struct Session {
     eve: Arc<Mutex<Box<dyn EveAccess>>>,
@@ -96,6 +115,7 @@ pub struct Session {
     stock: Arc<[CharacterAssets]>,
     sources: BTreeMap<u64, Source>,
     stock_revision: u64,
+    said: Arc<Mutex<Said>>,
 }
 
 impl Session {
@@ -112,6 +132,7 @@ impl Session {
             stock: Vec::new().into(),
             sources: BTreeMap::new(),
             stock_revision: 0,
+            said: Arc::default(),
         }
     }
 
@@ -138,6 +159,21 @@ impl Session {
     /// One login character's last data, when it has been saved.
     pub fn character_data(&self, character_id: u64) -> Option<&CharacterData> {
         self.data.get(&character_id)
+    }
+
+    /// What was already told, shared with the jobs on the worker.
+    pub fn said(&self) -> Arc<Mutex<Said>> {
+        Arc::clone(&self.said)
+    }
+
+    /// The item id of every asset a login character holds: a place with one of these ids is a
+    /// container or a ship, not a structure.
+    pub fn item_ids(&self) -> BTreeSet<i64> {
+        self.data
+            .values()
+            .filter_map(|data| data.assets.as_ref())
+            .flat_map(|held| held.data.assets.assets.iter().map(|asset| asset.item_id))
+            .collect()
     }
 
     /// jEve's profile, when one was read.
