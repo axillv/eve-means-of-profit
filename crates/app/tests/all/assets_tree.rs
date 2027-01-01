@@ -406,6 +406,7 @@ mod tests {
         });
         fetch_market(&mut harness);
         click(&mut harness, "Assets");
+        crate::ui::wait_for_reads(&mut harness);
         (harness, refreshes)
     }
 
@@ -823,6 +824,7 @@ mod tests {
             store_of(&env.data).structure_name(HOME_FORT).expect("read"),
             Some("Fort Bravo".to_owned())
         );
+        crate::ui::wait_for_reads(&mut harness);
         assert!(
             shown_in_places(&harness, "Fort Bravo"),
             "the row reads the new name"
@@ -844,6 +846,7 @@ mod tests {
             store_of(&env.data).structure_name(HOME_FORT).expect("read"),
             None
         );
+        crate::ui::wait_for_reads(&mut harness);
         assert!(
             shown_in_places(&harness, "Fort Alpha"),
             "EVE's name comes back"
@@ -934,6 +937,37 @@ mod tests {
             *counted.lock().unwrap_or_else(PoisonError::into_inner),
             counted_at_start
         );
+    }
+
+    #[test]
+    fn the_page_fills_while_a_long_refresh_keeps_the_worker_busy() {
+        let env = env();
+        let jeve = jeve_profile();
+        let (mut harness, _) = start(&env, &jeve, Vec::new(), CountingForge::all_rows());
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert!(
+            harness
+                .state_mut()
+                .shared_mut()
+                .worker
+                .run(Box::new(move || {
+                    // Nothing is ever sent: this ends when the test drops the sender.
+                    let _ended = held.recv();
+                }))
+        );
+        store_of(&env.data)
+            .set_structure_name(HOME_FORT, "Fort Bravo", NOW)
+            .expect("the name saves");
+        harness.state_mut().shared_mut().store.note_outside_saves();
+        harness.run_steps(1);
+        assert!(
+            harness.state().reading(),
+            "the frame starts a read and does not wait for it"
+        );
+        crate::ui::wait_for_reads(&mut harness);
+        open_places(&mut harness);
+        assert!(shown_in_places(&harness, "Fort Bravo"));
+        drop(release);
     }
 
     #[test]
