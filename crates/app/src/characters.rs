@@ -40,8 +40,8 @@ use mop_store::net_worth::Account;
 use crate::Shared;
 use crate::build::prices::age_text;
 use crate::session::eve::unsaved_text;
-use crate::session::{EveAccess, lock_eve, try_lock_eve, while_player_waits};
-use crate::status::Notice;
+use crate::session::{EveAccess, lock_eve, lock_said, try_lock_eve, while_player_waits};
+use crate::status::{Notice, logfile};
 use crate::theme::space;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,7 +199,7 @@ enum Msg {
     LoginEnded(Notice),
     LoggedIn(Character),
     Refreshed(Box<refresh::Outcome>),
-    RefreshDone(Option<Notice>),
+    RefreshDone(Box<refresh::Done>),
     Removed {
         id: u64,
         name: String,
@@ -218,6 +218,8 @@ struct Inner {
     rx: Receiver<Msg>,
     /// What the one running job is doing, such as `refreshing Main`.
     busy: Option<String>,
+    /// Whether the player asked for the running refresh, so that it answers in full.
+    pressed: bool,
     /// Set while the app waits for the browser's answer; the flag stops the wait.
     waiting: Option<Arc<AtomicBool>>,
     /// The character whose Remove… asks for a confirmation.
@@ -254,6 +256,7 @@ fn handle(ctx: &Context) -> Handle {
         tx,
         rx,
         busy: None,
+        pressed: false,
         waiting: None,
         confirm: None,
         permissions: None,
@@ -507,6 +510,9 @@ pub fn refresh_all(cx: &mut Shared, ctx: &Context, explicit: bool) {
             .map(|character| character.id)
             .collect();
         start_refresh(&mut inner, cx, ctx, &ids, explicit, explicit);
+    } else if explicit {
+        // A press while an automatic refresh runs is answered by that one.
+        inner.pressed = true;
     }
     if explicit {
         jeve::read_again(&mut inner, cx, ctx);
@@ -844,6 +850,17 @@ fn start_refresh(
         return;
     }
     targets.sort_by_key(|target| (target.name.to_lowercase(), target.name.clone()));
+    inner.pressed = pressed;
+    if pressed {
+        lock_said(&cx.session.said()).plex = false;
+    }
+    let mut others = cx.session.item_ids();
+    for target in &targets {
+        let assets = target.data.assets.iter();
+        for asset in assets.flat_map(|held| &held.data.assets.assets) {
+            others.remove(&asset.item_id);
+        }
+    }
     inner.busy = Some(match targets.as_slice() {
         [only] => format!("refreshing {}", only.name),
         _ => "refreshing the characters".to_owned(),
@@ -856,9 +873,18 @@ fn start_refresh(
     let ctx = ctx.clone();
     queue(inner, cx, move || {
         let run = || {
-            refresh::run(&eve, targets, names, &data_dir, now, retry_skills, &|msg| {
-                send(&tx, &ctx, msg);
-            });
+            refresh::run(
+                &eve,
+                targets,
+                names,
+                others,
+                &data_dir,
+                now,
+                retry_skills,
+                &|msg| {
+                    send(&tx, &ctx, msg);
+                },
+            );
         };
         if pressed {
             while_player_waits(&eve, run);
@@ -912,9 +938,9 @@ fn apply(inner: &mut Inner, cx: &mut Shared, ctx: &Context, msg: Msg) {
             start_refresh(inner, cx, ctx, &[id], false, true);
         }
         Msg::Refreshed(outcome) => apply_outcome(cx, *outcome),
-        Msg::RefreshDone(notice) => {
+        Msg::RefreshDone(done) => {
             inner.busy = None;
-            cx.notices.extend(notice);
+            finish_refresh(cx, *done, inner.pressed);
         }
         Msg::Removed { id, name, result } => {
             inner.busy = None;
@@ -926,6 +952,13 @@ fn apply(inner: &mut Inner, cx: &mut Shared, ctx: &Context, msg: Msg) {
                         at: (cx.clock)(),
                         snapshot: mop_core::net_worth::Snapshot::Removed,
                     };
+                    // jEve's history names the character, and the login no longer does.
+                    let key = format!("{}{id}", crate::net_worth::REMOVED_NAME_SETTING);
+                    if let Err(error) = cx.store.set_setting(&key, &name) {
+                        cx.notices.push(Notice::error(format!(
+                            "Could not save the settings: {error}"
+                        )));
+                    }
                     if let Err(error) = cx.store.add_record(&record) {
                         cx.notices.push(Notice::error(format!(
                             "Could not record net worth: {error}"
@@ -968,9 +1001,6 @@ fn apply_outcome(cx: &mut Shared, outcome: refresh::Outcome) {
     if let Some(data) = outcome.data {
         cx.session.replace(data);
     }
-    if let Some(names) = outcome.structures {
-        cx.session.set_structures(names);
-    }
     if let Some(login) = outcome.login {
         let held = cx
             .session
@@ -986,6 +1016,41 @@ fn apply_outcome(cx: &mut Shared, outcome: refresh::Outcome) {
         }
     }
     cx.notices.extend(outcome.notices);
+}
+
+/// Takes in the end of a refresh. What the player did not ask for is said once, and again only
+/// when it changes.
+fn finish_refresh(cx: &mut Shared, done: refresh::Done, pressed: bool) {
+    if let Some(names) = done.structures {
+        cx.session.set_structures(names);
+    }
+    let said = cx.session.said();
+    let mut said = lock_said(&said);
+    match done.wait {
+        Some(wait) => {
+            if pressed || !said.wait {
+                cx.notices.push(wait.notice());
+            }
+            said.wait = true;
+        }
+        None if done.fetched && said.wait => {
+            logfile::write("notice", "EVE answers again.");
+            said.wait = false;
+        }
+        None => {}
+    }
+    if let Some(naming) = done.names {
+        if let Some(message) = &naming.message
+            && (pressed || said.names.as_ref() != Some(message))
+        {
+            if let Some(reason) = &naming.reason {
+                logfile::write("notice", reason);
+            }
+            cx.notices.push(Notice::info(message.as_str()));
+        }
+        said.names = naming.message;
+    }
+    cx.notices.extend(done.nothing);
 }
 
 /// Test hook: makes the page forget its state, as if no panel had been shown yet. Jobs already

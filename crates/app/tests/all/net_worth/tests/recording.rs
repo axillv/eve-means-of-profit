@@ -354,11 +354,7 @@ fn without_game_data_nothing_is_recorded_and_blueprints_are_not_counted() {
     harness.run();
     assert_eq!(stored_records(&dir), 0);
     assert!(copies(&dir).is_empty());
-    assert!(
-        errors(&mut harness)
-            .iter()
-            .any(|text| text == "Could not record net worth: no game data is loaded")
-    );
+    assert!(errors(&mut harness).is_empty());
 }
 
 #[test]
@@ -374,11 +370,7 @@ fn a_change_that_arrives_without_game_data_is_recorded_once_the_data_loads() {
         .replace(main_data());
     harness.run();
     assert_eq!(stored_records(&dir), 0);
-    assert!(
-        errors(&mut harness)
-            .iter()
-            .any(|text| text == "Could not record net worth: no game data is loaded")
-    );
+    assert!(errors(&mut harness).is_empty());
     harness.state_mut().shared_mut().sde = Some(
         Sde::open(&dir.path().join("data").join("sde.sqlite")).expect("the game data opens"),
     );
@@ -891,4 +883,28 @@ fn fetched_empty_assets_and_jobs_are_known_zero_with_no_incomplete_hover() {
         hover(&mut harness, "–").is_empty(),
         "a known zero has no hover"
     );
+}
+
+#[test]
+fn a_plex_price_that_keeps_failing_is_said_once() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    let plex = FakePlex::page(503, None, "");
+    harness.state_mut().shared_mut().plex_http = Arc::new(plex.clone());
+    wait_for_no_request(&mut harness);
+    for data in [main_data(), main_holding_plex()] {
+        harness.state_mut().shared_mut().session.replace(data);
+        harness.run();
+        wait_for_no_request(&mut harness);
+    }
+    assert_eq!(plex.asked().len(), 2);
+    let said = harness
+        .state_mut()
+        .shared_mut()
+        .notices
+        .iter()
+        .filter(|notice| notice.text.starts_with("Could not fetch the PLEX price: "))
+        .map(|notice| notice.times())
+        .sum::<u32>();
+    assert_eq!(said, 1);
 }

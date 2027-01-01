@@ -26,6 +26,11 @@ const STRUCTURES_PATH: &str = "/universe/structures";
 const NAMED_AGE: i64 = 604_800;
 /// A refusal is asked again after a day.
 const REFUSED_AGE: i64 = 86_400;
+/// EVE counts each refusal toward an error limit of 100 a minute, which the wallet, asset and
+/// price reads share. After this many in one run, no further place is started.
+const MAX_REFUSALS: u32 = 20;
+/// No request is sent once EVE says fewer errors than this are left.
+const ERRORS_LEFT_FLOOR: u64 = 50;
 
 /// One structure's last check: the name EVE gave, its system, and whether every character was refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,10 +55,13 @@ pub struct NamingReport {
 enum Check {
     Entry(StructureEntry),
     Failed(EsiError),
+    /// Too few errors are left to ask on; the place stays as it was.
+    Stop,
 }
 
 /// Names the structures in `ids` that are due for a check, and saves `dir/places.json` when an entry changed.
-/// `ErrorLimited` stops the run at once; the entries already changed in it are still saved.
+/// `ErrorLimited` stops the run at once; the entries already changed in it are still saved. Many
+/// refusals also end the run, and the places not reached are left for the next one.
 pub fn name_structures(
     dir: &Path,
     names: &mut StructureNames,
@@ -79,6 +87,7 @@ pub fn name_structures(
     let mut seen = BTreeSet::new();
     let mut changed = false;
     let mut stopped = None;
+    let mut refusals = 0_u32;
     for &id in ids {
         if id < FIRST_STRUCTURE_ID || !seen.insert(id) {
             continue;
@@ -91,14 +100,26 @@ pub fn name_structures(
                 continue;
             }
         }
+        if refusals >= MAX_REFUSALS || errors_are_low(&layer) {
+            break;
+        }
         // Counts the places asked in one run, far from the top of usize.
         report.asked = report.asked.saturating_add(1);
-        match check(&mut layer, auth, &usable, id, names.get(&id), now) {
+        match check(
+            &mut layer,
+            auth,
+            &usable,
+            id,
+            names.get(&id),
+            now,
+            &mut refusals,
+        ) {
             Ok(Check::Entry(entry)) => {
                 names.insert(id, entry);
                 changed = true;
             }
             Ok(Check::Failed(error)) => report.failed.push((id, error)),
+            Ok(Check::Stop) => break,
             Err(error) => {
                 stopped = Some(error);
                 break;
@@ -111,6 +132,12 @@ pub fn name_structures(
         Some(error) => Err(error),
         None => saved.map(|()| report),
     }
+}
+
+fn errors_are_low(layer: &Layer<'_>) -> bool {
+    layer
+        .errors_left()
+        .is_some_and(|left| left < ERRORS_LEFT_FLOOR)
 }
 
 /// Whether a structure is asked again at `now`. An entry that holds no name and was not refused is always asked again.
@@ -132,7 +159,7 @@ fn is_due(entry: Option<&StructureEntry>, now: i64) -> Result<bool, EsiError> {
     Ok(now >= due_at)
 }
 
-/// Asks the characters in order until one gives the name. Every character refused gives a refused entry that keeps the old name. Any other failure is reported, and the entry stays as it was. `Err` only for `ErrorLimited`.
+/// Asks the characters in order until one gives the name. Every character refused gives a refused entry that keeps the old name. Any other failure is reported, and the entry stays as it was. A character whose login expired cannot be asked and is passed over, unless no character could be asked. `Err` only for `ErrorLimited`.
 fn check(
     layer: &mut Layer<'_>,
     auth: &mut Auth,
@@ -140,13 +167,23 @@ fn check(
     id: i64,
     previous: Option<&StructureEntry>,
     now: i64,
+    refusals: &mut u32,
 ) -> Result<Check, EsiError> {
     let path = format!("{STRUCTURES_PATH}/{id}");
     // The first failure that is not a refusal. No failure at all means every character was refused.
     let mut failure: Option<EsiError> = None;
+    let mut refused = false;
+    let mut expired = false;
     for &character in characters {
+        if errors_are_low(layer) {
+            return Ok(Check::Stop);
+        }
         let token = match auth.access_token(character, now) {
             Ok(token) => token,
+            Err(EsiError::LoginExpired) => {
+                expired = true;
+                continue;
+            }
             Err(error) => {
                 failure.get_or_insert(error);
                 continue;
@@ -168,11 +205,18 @@ fn check(
                 }
             },
             Err(error @ EsiError::ErrorLimited { .. }) => return Err(error),
-            Err(EsiError::Forbidden { .. } | EsiError::NotFound { .. }) => {}
+            Err(EsiError::Forbidden { .. } | EsiError::NotFound { .. }) => {
+                refused = true;
+                // Counts requests of one run, far from the top of u32.
+                *refusals = refusals.saturating_add(1);
+            }
             Err(error) => {
                 failure.get_or_insert(error);
             }
         }
+    }
+    if !refused && expired {
+        failure.get_or_insert(EsiError::LoginExpired);
     }
     Ok(match failure {
         None => Check::Entry(StructureEntry {

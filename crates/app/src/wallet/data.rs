@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use mop_core::money::Money;
-use mop_core::net_worth::{CharacterKey, Part};
+use mop_core::net_worth::{CharacterKey, Part, join_names, points};
 use mop_store::Store;
 use mop_store::hub_sales::Placement;
 use mop_store::wallet::{JournalRow, TransactionRow};
@@ -153,14 +153,16 @@ pub fn worth(cx: &mut Shared) -> Result<Worth, String> {
         .map_err(|error| format!("Could not read the value price: {error}"))?;
     let label = format!("Assets at {}", rule_name(rule));
     let now = (cx.clock)();
+    let known = crate::net_worth::known_names(&cx.store, &cx.session)
+        .map_err(|error| format!("Could not read net worth: {error}"))?;
     // The records of one moment carry each character's latest one before it.
-    let latest = cx
+    let mut records = cx
         .store
         .records(now, now)
-        .map_err(|error| format!("Could not read net worth: {error}"))?
-        .iter()
-        .map(|record| record.at)
-        .max();
+        .map_err(|error| format!("Could not read net worth: {error}"))?;
+    join_names(&mut records, &known);
+    // Not the newest record: imported history the app's own data wins over makes no point.
+    let latest = points(&records).points.last().map(|point| point.at);
     let mut newest = None;
     if let Some(from) = latest {
         let mut loaded = net_worth_load::load(
@@ -171,6 +173,7 @@ pub fn worth(cx: &mut Shared) -> Result<Worth, String> {
             &BTreeSet::from([Part::Assets]),
             false,
             &BTreeSet::new(),
+            &known,
         )?;
         if let Some(error) = loaded.error {
             return Err(error);
@@ -542,6 +545,41 @@ mod tests {
                 ]),
                 label: "Assets at Forge sell 5%".to_owned(),
             }
+        );
+    }
+
+    #[test]
+    fn imported_history_newer_than_the_apps_records_leaves_the_asset_worth() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut cx = shared(&dir);
+        cx.session.put_character(Character {
+            id: CHARACTER_A,
+            name: "Kessa Dorn".to_owned(),
+            scopes: BTreeSet::new(),
+            added_at: NOW,
+            login: Login::Ok,
+        });
+        let at = NOW - 120;
+        add_point(&mut cx, at, &[(CHARACTER_A, TYPE_A, 10)]);
+        cx.store
+            .save_point_prices(&point_copy(at, &[(TYPE_A, "100.00")]))
+            .expect("price copy");
+        cx.store
+            .import_records(&[Record {
+                character: CharacterKey::Name("Kessa Dorn".to_owned()),
+                at: NOW - 60,
+                snapshot: Snapshot::Imported(BTreeMap::from([(
+                    mop_core::net_worth::Part::Assets,
+                    isk("5.00"),
+                )])),
+            }])
+            .expect("the import is written");
+
+        let worth = worth(&mut cx).expect("worth");
+
+        assert_eq!(
+            worth.by_character,
+            BTreeMap::from([(CHARACTER_A, isk("1,000.00"))])
         );
     }
 

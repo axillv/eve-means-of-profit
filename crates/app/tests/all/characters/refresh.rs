@@ -435,3 +435,60 @@ fn a_wallet_no_longer_permitted_is_forgotten_and_net_worth_records_it_as_unknown
         .expect("Main has a file");
     assert!(file.wallet.is_none(), "a restart does not bring it back");
 }
+
+fn all_limited(data: &mut CharacterData) -> Results {
+    // The orders answer once before EVE asks to wait.
+    data.orders = Some(held(Vec::new(), NOW, None));
+    vec![
+        (Kind::Orders, Ok(Refreshed::Fetched)),
+        (
+            Kind::Assets,
+            Err(EsiError::ErrorLimited { reset_seconds: 42 }),
+        ),
+        (
+            Kind::Wallet,
+            Err(EsiError::RateLimited {
+                retry_after_seconds: 13,
+            }),
+        ),
+    ]
+}
+
+fn automatic_refresh(harness: &mut Harness<'_, App>) {
+    let ctx = harness.ctx.clone();
+    eve_means_of_profit::characters::refresh_all(harness.state_mut().shared_mut(), &ctx, false);
+    harness.step();
+    until(harness, "the automatic refresh", |h| !disabled(h, "Update"));
+}
+
+#[test]
+fn a_wait_is_one_message_and_automatic_refreshes_say_it_once() {
+    let env = env();
+    let eve = FakeEve::new(&env, all_limited);
+    let mut harness = open_raw(&env, &eve);
+    drop(settle_start(&mut harness));
+    let said = "Could not refresh 2 characters: EVE asks to wait 42 s.".to_owned();
+    assert_eq!(notices(&mut harness), vec![said.clone()]);
+
+    clear_notices(&mut harness);
+    automatic_refresh(&mut harness);
+    assert!(notices(&mut harness).is_empty());
+
+    // A refresh the player clicked always answers.
+    press_update(&mut harness);
+    assert_eq!(notices(&mut harness), vec![said]);
+}
+
+#[test]
+fn structure_names_that_failed_are_said_once_until_the_count_changes() {
+    let env = env();
+    let mut eve = FakeEve::new(&env, partial);
+    eve.failed_names = 1;
+    let mut harness = open(&env, &eve);
+    let said = "Could not get 1 structure names from EVE. The last names are kept.".to_owned();
+    clear_notices(&mut harness);
+    automatic_refresh(&mut harness);
+    assert!(notices(&mut harness).is_empty(), "said at the start");
+    press_update(&mut harness);
+    assert_eq!(notices(&mut harness), vec![said]);
+}

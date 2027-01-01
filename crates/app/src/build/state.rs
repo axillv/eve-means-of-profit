@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
+use std::sync::{Mutex, PoisonError};
 
 use mop_core::industry::{Activity, Modifier, RecipeBook, TypeId};
 use mop_core::invention::{Decryptor, invented_copy};
@@ -334,8 +335,18 @@ pub fn push_error(notices: &mut Vec<Notice>, text: String) {
     }
 }
 
+/// Whether this is the first failed lookup of `id` in this run. Names are looked up every frame,
+/// so a lookup that keeps failing would otherwise come back as soon as it is dismissed.
+fn first_failure(id: TypeId) -> bool {
+    static FAILED: Mutex<BTreeSet<TypeId>> = Mutex::new(BTreeSet::new());
+    FAILED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(id)
+}
+
 /// The name of a type in the game data, or `type <id>` when the data has no such type. A lookup
-/// that fails is reported to `notices` and also reads as `type <id>`.
+/// that fails is reported to `notices` once a run and also reads as `type <id>`.
 pub fn type_name(id: TypeId, sde: Option<&Sde>, notices: &mut Vec<Notice>) -> String {
     let Some(sde) = sde else {
         return format!("type {id}");
@@ -344,7 +355,9 @@ pub fn type_name(id: TypeId, sde: Option<&Sde>, notices: &mut Vec<Notice>) -> St
         Ok(Some(item)) => item.name,
         Ok(None) => format!("type {id}"),
         Err(error) => {
-            push_error(notices, format!("Could not read type {id}: {error}"));
+            if first_failure(id) {
+                push_error(notices, format!("Could not read type {id}: {error}"));
+            }
             format!("type {id}")
         }
     }
