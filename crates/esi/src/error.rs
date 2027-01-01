@@ -169,7 +169,8 @@ fn duration_words(seconds: u64) -> String {
     } else if minutes < 90 {
         (minutes, "minute")
     } else if hours < 48 {
-        (hours, "hour")
+        // 89 and a half minutes is past the minutes, and "1 hour" would step back.
+        (hours.max(2), "hour")
     } else {
         (whole(86_400), "day")
     };

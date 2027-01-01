@@ -133,7 +133,7 @@ struct Issued {
 
 /// How far the PC clock is ahead of EVE's, going by the time EVE issued `token`. Only for a token
 /// EVE has just sent and [`verify`] refused for its expiry, which it does after the signature
-/// check. `None` when the token has no issue time, or `now` is within the leeway of it.
+/// check. `None` when the token has no issue time, or `now` is no more than the leeway after it.
 pub(crate) fn seconds_ahead(token: &str, now: i64) -> Option<u64> {
     let claims = token.split('.').nth(1)?;
     let bytes = BASE64_URL_SAFE_NO_PAD.decode(claims).ok()?;

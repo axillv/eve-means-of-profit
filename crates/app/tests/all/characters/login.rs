@@ -181,6 +181,8 @@ fn a_wrong_pc_clock_at_login_says_what_to_set_right() {
         Some("Your PC clock is 1 hour ahead. Set it right, then log in again.")
     );
     assert_eq!(held.first().map(|n| n.level), Some(Level::Error));
+    frames(&mut harness);
+    crate::ui::snapshot(&mut harness, "characters-wrong-clock");
 }
 
 #[test]
