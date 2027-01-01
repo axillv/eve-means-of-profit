@@ -22,7 +22,11 @@ const PRODUCTS: u32 = 600;
 const ASSETS: u32 = 6_000;
 const SIZE: egui::Vec2 = vec2(1280.0, 800.0);
 const FRAMES: u16 = 200;
-const LIMIT_MS: f64 = 15.0;
+/// A page's frame may cost this many times the fixed work of [`Yardstick`]. A time in
+/// milliseconds would not hold: a shared test machine is several times slower than a fast PC. On
+/// an M4 this is about 15 ms. The slowest page takes 3 times the fixed work, and an Item window
+/// that adds up the stock on every frame takes over 35 times.
+const TIMES: f64 = 12.0;
 
 /// The pages that still run statements in a steady frame: the page, whether the Item window is
 /// open, and the statements one frame may run. Every other page may run none. Lower a number, or
@@ -431,6 +435,37 @@ impl BytesHttp for AllPrices {
     }
 }
 
+/// A fixed piece of plain work, timed after every frame. A slow or busy machine slows it and the
+/// frames together.
+struct Yardstick(Vec<String>);
+
+impl Yardstick {
+    fn new() -> Self {
+        Self(
+            (0..4_000_u32)
+                .map(|i| format!("Made-up Item {:05}", i * 7_919 % 4_000))
+                .collect(),
+        )
+    }
+
+    /// Copies and sorts the list. Returns the milliseconds it took.
+    fn time(&self) -> f64 {
+        let began = Instant::now();
+        let mut names = self.0.clone();
+        names.sort();
+        std::hint::black_box(names);
+        began.elapsed().as_secs_f64() * 1000.0
+    }
+}
+
+fn median(mut times: Vec<f64>) -> f64 {
+    times.sort_by(f64::total_cmp);
+    times
+        .get(times.len() / 2)
+        .copied()
+        .expect("something was timed")
+}
+
 /// Statements this thread, the window's thread in these tests, has run so far.
 fn statements() -> u64 {
     mop_store::statements::run_on_this_thread() + mop_sde::statements::run_on_this_thread()
@@ -500,8 +535,9 @@ impl Window {
     }
 
     /// Looks at what is on show: the statements run over [`FRAMES`] steady frames with the
-    /// pointer moving, and the median time of those frames.
-    fn measure(&mut self) -> (u64, f64) {
+    /// pointer moving, the median time of those frames, and the median time of the yardstick
+    /// between them.
+    fn measure(&mut self, yardstick: &Yardstick) -> (u64, f64, f64) {
         // Loads, and the frames that take their answers in, come first.
         crate::ui::wait_for_app(&mut self.harness);
         self.harness.ctx.disable_accesskit();
@@ -514,17 +550,14 @@ impl Window {
             self.hover();
         }
         let before = statements();
-        let mut times: Vec<f64> = (0..FRAMES).map(|_| self.hover()).collect();
+        let (times, fixed): (Vec<f64>, Vec<f64>) = (0..FRAMES)
+            .map(|_| (self.hover(), yardstick.time()))
+            .unzip();
         let run = statements() - before;
         self.draw(vec![egui::Event::PointerGone]);
         self.harness.ctx.enable_accesskit();
         self.harness.run_steps(2);
-        times.sort_by(f64::total_cmp);
-        let median = times
-            .get(usize::from(FRAMES / 2))
-            .copied()
-            .expect("frames were drawn");
-        (run, median)
+        (run, median(times), median(fixed))
     }
 }
 
@@ -536,6 +569,7 @@ fn every_page_stays_fast() {
     user_data(&env);
     let mut window = Window::open(&env);
 
+    let yardstick = Yardstick::new();
     let mut slow = Vec::new();
     let plain = Page::ALL.into_iter().map(|page| (page, None));
     let opened = WITH_WINDOW.into_iter().map(|page| (page, Some(FIRST_TYPE)));
@@ -546,7 +580,7 @@ fn every_page_stays_fast() {
             crate::build_ui::open_plan(&mut window.harness, "Plan 00");
         }
         window.harness.state_mut().shared_mut().selection.item = item;
-        let (run, median) = window.measure();
+        let (run, frame, fixed) = window.measure(&yardstick);
         let shows = |text: &str| window.harness.query_all_by_label(text).next().is_some();
         assert!(shows(shown_by(page)), "{} is not on show", page.label());
         assert_eq!(
@@ -570,9 +604,9 @@ fn every_page_stays_fast() {
                 page.label()
             ));
         }
-        if median >= LIMIT_MS {
+        if frame >= TIMES * fixed {
             slow.push(format!(
-                "{}{with}: a frame takes {median:.1} ms",
+                "{}{with}: a frame takes {frame:.1} ms, allowed {TIMES} times {fixed:.1} ms",
                 page.label()
             ));
         }
