@@ -530,6 +530,16 @@ fn a_material_two_parts_take_shows_under_each_with_its_own_amount() {
     {
         let shared = harness.state_mut().shared_mut();
         let plan = shared.store.plans().expect("the plans")[0].id;
+        let mut record = shared
+            .store
+            .plan(plan)
+            .expect("the plan reads")
+            .expect("the plan is there");
+        record.name = "Rifter and R.A.M.".to_owned();
+        shared
+            .store
+            .save_plan(&record, NOW)
+            .expect("the name is saved");
         shared
             .store
             .set_plan_products(
@@ -571,6 +581,7 @@ fn a_material_two_parts_take_shows_under_each_with_its_own_amount() {
     }
     let total = row(&harness, Card::Buy, "Tritanium");
     assert!(total.contains(&"65,112".to_owned()), "{total:?}");
+    crate::ui::snapshot(&mut harness, "build-parts-shared");
     let lines = hover(&mut harness, Card::Parts, "Tritanium", "Need");
     has_all(
         &lines,
