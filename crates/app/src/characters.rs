@@ -21,12 +21,13 @@ mod permissions;
 mod refresh;
 pub mod short_names;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use egui::{Context, Id, Key, Label, RichText, Sense, TextEdit, Ui};
 use mop_esi::auth::CLIENT_ID;
@@ -197,6 +198,8 @@ enum Msg {
     Notice(Notice),
     /// The login ended without a character; the notice says why, when it needs saying.
     LoginEnded(Notice),
+    /// The login waits for a load to end at this step, or no longer does.
+    LoginHeldUp(Option<Step>),
     LoggedIn(Character),
     Refreshed(Box<refresh::Outcome>),
     RefreshDone(Box<refresh::Done>),
@@ -213,15 +216,55 @@ enum Msg {
     },
 }
 
+/// What runs on the worker, one at a time. A login waits beside it, on a thread of its own.
+enum Job {
+    Refresh {
+        /// Such as `refreshing Main`.
+        what: String,
+        /// The names not read yet, the one being read first.
+        left: VecDeque<String>,
+    },
+    Remove(String),
+}
+
+impl Job {
+    fn text(&self) -> String {
+        match self {
+            Self::Refresh { what, .. } => what.clone(),
+            Self::Remove(name) => format!("removing {name}"),
+        }
+    }
+}
+
+/// The part of a login that needs the logins to itself for a moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Before the browser opens.
+    Browser,
+    /// After the browser's answer.
+    Finish,
+}
+
+/// A login on its way.
+struct LoginWait {
+    /// Set to stop it.
+    cancel: Arc<AtomicBool>,
+    /// The step that waits for a load to end.
+    held_up: Option<Step>,
+}
+
 struct Inner {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
-    /// What the one running job is doing, such as `refreshing Main`.
-    busy: Option<String>,
+    job: Option<Job>,
     /// Whether the player asked for the running refresh, so that it answers in full.
     pressed: bool,
-    /// Set while the app waits for the browser's answer; the flag stops the wait.
-    waiting: Option<Arc<AtomicBool>>,
+    /// Set from the click on the login button until the login ends.
+    waiting: Option<LoginWait>,
+    /// Set while a login wants the logins: a refresh lets it in before its next character.
+    login_wants: Arc<AtomicBool>,
+    /// The characters that logged in while a job ran, to refresh after it, in that order.
+    refresh_next: VecDeque<u64>,
     /// The character whose Remove… asks for a confirmation.
     confirm: Option<(u64, String)>,
     /// The Add character dialog, while it is open.
@@ -255,9 +298,11 @@ fn handle(ctx: &Context) -> Handle {
     let made = Handle(Arc::new(Mutex::new(Inner {
         tx,
         rx,
-        busy: None,
+        job: None,
         pressed: false,
         waiting: None,
+        login_wants: Arc::default(),
+        refresh_next: VecDeque::new(),
         confirm: None,
         permissions: None,
         keychain: None,
@@ -272,6 +317,13 @@ fn handle(ctx: &Context) -> Handle {
     })));
     ctx.data_mut(|data| data.insert_temp(id, made.clone()));
     made
+}
+
+impl Inner {
+    /// Whether anything runs that keeps Update and Remove off.
+    fn running(&self) -> bool {
+        self.job.is_some() || self.waiting.is_some()
+    }
 }
 
 fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
@@ -502,7 +554,7 @@ pub fn refresh_all(cx: &mut Shared, ctx: &Context, explicit: bool) {
     }
     let held = handle(ctx);
     let mut inner = lock(&held.0);
-    if inner.busy.is_none() {
+    if !inner.running() {
         let ids: Vec<u64> = cx
             .session
             .characters()
@@ -560,11 +612,11 @@ pub enum JeveWallet {
     Importing,
 }
 
-/// Whether a character job is running.
+/// Whether a character job or a login is running.
 pub fn refreshing(ctx: &Context) -> bool {
     let held = handle(ctx);
     let inner = lock(&held.0);
-    inner.busy.is_some()
+    inner.running()
 }
 
 /// The state of jEve's wallet history for the Wallet page; starts the folder listing once by itself.
@@ -690,11 +742,11 @@ fn ask_keychain(inner: &mut Inner, cx: &mut Shared, ctx: &Context) {
     });
 }
 
-/// Queues a job. When the worker has stopped, the player is told and `busy` is cleared.
+/// Queues a job. When the worker has stopped, the player is told and the job is dropped.
 fn queue(inner: &mut Inner, cx: &mut Shared, job: impl FnOnce() + Send + 'static) {
     if !cx.worker.run(Box::new(job)) {
-        inner.busy = None;
-        inner.waiting = None;
+        inner.job = None;
+        inner.refresh_next.clear();
         cx.notices.push(Notice::error(
             "The background worker has stopped. Restart the app.",
         ));
@@ -737,8 +789,8 @@ fn act(inner: &mut Inner, cx: &mut Shared, ctx: &Context, click: list::Click) {
         list::Click::Keep => inner.confirm = None,
         list::Click::ConfirmRemove => start_remove(inner, cx, ctx),
         list::Click::Cancel => {
-            if let Some(flag) = &inner.waiting {
-                flag.store(true, Ordering::Relaxed);
+            if let Some(waiting) = &inner.waiting {
+                waiting.cancel.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -754,8 +806,11 @@ fn name_of(cx: &Shared, id: u64) -> String {
 
 fn start_login(inner: &mut Inner, cx: &mut Shared, ctx: &Context, scopes: Vec<&'static str>) {
     let cancel = Arc::new(AtomicBool::new(false));
-    inner.waiting = Some(Arc::clone(&cancel));
-    inner.busy = Some("waiting for the EVE login".to_owned());
+    inner.waiting = Some(LoginWait {
+        cancel: Arc::clone(&cancel),
+        held_up: None,
+    });
+    let wanted = Arc::clone(&inner.login_wants);
     let eve = cx.session.eve();
     let tx = inner.tx.clone();
     let ctx = ctx.clone();
@@ -766,7 +821,9 @@ fn start_login(inner: &mut Inner, cx: &mut Shared, ctx: &Context, scopes: Vec<&'
         .name("eve-login".to_owned())
         .spawn(move || {
             let attempt = catch_unwind(AssertUnwindSafe(|| {
-                run_login(&eve, &open, &cancel, &scopes, &|msg| send(&tx, &ctx, msg))
+                run_login(&eve, &wanted, &open, &cancel, &scopes, &|msg| {
+                    send(&tx, &ctx, msg);
+                })
             }));
             let ended = attempt.unwrap_or_else(|_| {
                 Msg::LoginEnded(Notice::error(
@@ -776,11 +833,54 @@ fn start_login(inner: &mut Inner, cx: &mut Shared, ctx: &Context, scopes: Vec<&'
             send(&tx, &ctx, ended);
         });
     if let Err(error) = spawned {
-        inner.busy = None;
         inner.waiting = None;
         cx.notices
             .push(Notice::error(format!("Could not start the login: {error}")));
     }
+}
+
+/// How often a waiting login looks whether it can go on.
+const LOCK_POLL: Duration = Duration::from_millis(5);
+/// A wait shorter than this is not said: the page takes the logins for a moment every frame.
+const LOCK_QUIET: Duration = Duration::from_millis(50);
+
+/// Makes one short call of a login. A running refresh lets it in after the character it is
+/// reading. `None` when the player cancels while it waits.
+fn call_for_login<T>(
+    eve: &Mutex<Box<dyn EveAccess>>,
+    wanted: &AtomicBool,
+    cancel: &AtomicBool,
+    step: Step,
+    send: &dyn Fn(Msg),
+    call: impl FnOnce(&mut dyn EveAccess) -> T,
+) -> Option<T> {
+    wanted.store(true, Ordering::SeqCst);
+    let since = Instant::now();
+    let mut said = false;
+    // Looking again and again, not blocking, so that Cancel works during the wait.
+    let mut login = loop {
+        if let Some(login) = try_lock_eve(eve) {
+            break login;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            wanted.store(false, Ordering::SeqCst);
+            return None;
+        }
+        if !said && since.elapsed() >= LOCK_QUIET {
+            said = true;
+            send(Msg::LoginHeldUp(Some(step)));
+        }
+        std::thread::sleep(LOCK_POLL);
+    };
+    wanted.store(false, Ordering::SeqCst);
+    if said {
+        send(Msg::LoginHeldUp(None));
+    }
+    Some(call(&mut **login))
+}
+
+fn cancelled() -> Msg {
+    Msg::LoginEnded(Notice::info("Login cancelled."))
 }
 
 /// Begins the login, opens the browser, waits for the answer and completes the login. Returns
@@ -788,12 +888,17 @@ fn start_login(inner: &mut Inner, cx: &mut Shared, ctx: &Context, scopes: Vec<&'
 /// the way. The lock on the login is held only for `begin_login_with` and `finish_login`.
 fn run_login(
     eve: &Mutex<Box<dyn EveAccess>>,
+    wanted: &AtomicBool,
     open: &Opener,
     cancel: &AtomicBool,
     scopes: &[&'static str],
     send: &dyn Fn(Msg),
 ) -> Msg {
-    let begun = lock_eve(eve).begin_login_with(scopes);
+    let Some(begun) = call_for_login(eve, wanted, cancel, Step::Browser, send, |login| {
+        login.begin_login_with(scopes)
+    }) else {
+        return cancelled();
+    };
     let pending = match begun {
         Ok(pending) => pending,
         Err(text) => return Msg::LoginEnded(Notice::error(format!("Could not log in: {text}"))),
@@ -807,13 +912,17 @@ fn run_login(
     let code = match pending.wait(cancel) {
         Ok(code) => code,
         Err(EsiError::Cancelled) if cancel.load(Ordering::Relaxed) => {
-            return Msg::LoginEnded(Notice::info("Login cancelled."));
+            return cancelled();
         }
         Err(error) => {
             return Msg::LoginEnded(Notice::error(format!("Could not log in: {error}")));
         }
     };
-    let finished = lock_eve(eve).finish_login(&code);
+    let Some(finished) = call_for_login(eve, wanted, cancel, Step::Finish, send, |login| {
+        login.finish_login(&code)
+    }) else {
+        return cancelled();
+    };
     match finished {
         Ok(character) => Msg::LoggedIn(character),
         Err(error) => Msg::LoginEnded(Notice::error(format!("Could not log in: {error}"))),
@@ -853,10 +962,14 @@ fn start_refresh(inner: &mut Inner, cx: &mut Shared, ctx: &Context, ids: &[u64],
             others.remove(&asset.item_id);
         }
     }
-    inner.busy = Some(match targets.as_slice() {
-        [only] => format!("refreshing {}", only.name),
-        _ => "refreshing the characters".to_owned(),
+    inner.job = Some(Job::Refresh {
+        what: match targets.as_slice() {
+            [only] => format!("refreshing {}", only.name),
+            _ => "refreshing the characters".to_owned(),
+        },
+        left: targets.iter().map(|target| target.name.clone()).collect(),
     });
+    let wanted = Arc::clone(&inner.login_wants);
     let eve = cx.session.eve();
     let names: StructureNames = cx.session.structures().clone();
     let data_dir = cx.data_dir.clone();
@@ -865,7 +978,11 @@ fn start_refresh(inner: &mut Inner, cx: &mut Shared, ctx: &Context, ids: &[u64],
     let ctx = ctx.clone();
     queue(inner, cx, move || {
         let run = || {
-            refresh::run(&eve, targets, names, others, &data_dir, now, &|msg| {
+            let logins = refresh::Logins {
+                eve: &eve,
+                wanted: &wanted,
+            };
+            refresh::run(logins, targets, names, others, &data_dir, now, &|msg| {
                 send(&tx, &ctx, msg);
             });
         };
@@ -877,11 +994,25 @@ fn start_refresh(inner: &mut Inner, cx: &mut Shared, ctx: &Context, ids: &[u64],
     });
 }
 
+/// Refreshes the characters that logged in while a job ran, one job each.
+fn refresh_waiting(inner: &mut Inner, cx: &mut Shared, ctx: &Context) {
+    while inner.job.is_none() {
+        let Some(id) = inner.refresh_next.pop_front() else {
+            return;
+        };
+        start_refresh(inner, cx, ctx, &[id], false);
+    }
+}
+
 fn start_remove(inner: &mut Inner, cx: &mut Shared, ctx: &Context) {
+    // A removal never overlaps a job or a login.
+    if inner.running() {
+        return;
+    }
     let Some((id, name)) = inner.confirm.take() else {
         return;
     };
-    inner.busy = Some(format!("removing {name}"));
+    inner.job = Some(Job::Remove(name.clone()));
     let eve = cx.session.eve();
     let tx = inner.tx.clone();
     let ctx = ctx.clone();
@@ -909,24 +1040,36 @@ fn apply(inner: &mut Inner, cx: &mut Shared, ctx: &Context, msg: Msg) {
         }
         Msg::Notice(notice) => cx.notices.push(notice),
         Msg::LoginEnded(notice) => {
-            inner.busy = None;
             inner.waiting = None;
             cx.notices.push(notice);
         }
+        Msg::LoginHeldUp(step) => {
+            if let Some(waiting) = &mut inner.waiting {
+                waiting.held_up = step;
+            }
+        }
         Msg::LoggedIn(character) => {
-            inner.busy = None;
             inner.waiting = None;
             let id = character.id;
             cx.session.put_character(character);
-            start_refresh(inner, cx, ctx, &[id], false);
+            if !inner.refresh_next.contains(&id) {
+                inner.refresh_next.push_back(id);
+            }
+            refresh_waiting(inner, cx, ctx);
         }
-        Msg::Refreshed(outcome) => apply_outcome(cx, *outcome),
+        Msg::Refreshed(outcome) => {
+            if let Some(Job::Refresh { left, .. }) = &mut inner.job {
+                left.pop_front();
+            }
+            apply_outcome(cx, *outcome);
+        }
         Msg::RefreshDone(done) => {
-            inner.busy = None;
+            inner.job = None;
             finish_refresh(cx, *done, inner.pressed);
+            refresh_waiting(inner, cx, ctx);
         }
         Msg::Removed { id, name, result } => {
-            inner.busy = None;
+            inner.job = None;
             match result {
                 Ok(()) => {
                     cx.session.remove_character(id);
