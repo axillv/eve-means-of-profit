@@ -59,10 +59,8 @@ pub(super) fn hover_tooltip(ui: &Ui, salt: &'static str, rect: Rect, words: &str
         ui.id().with(salt),
         egui::PopupAnchor::Pointer,
     );
-    let shown = tooltip.show(|ui| {
+    // The tooltip asks for the frames it needs while it opens; the pointer moving asks for the rest.
+    tooltip.show(|ui| {
         ui.label(words);
     });
-    if shown.is_some() {
-        ui.ctx().request_repaint();
-    }
 }

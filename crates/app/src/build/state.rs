@@ -19,6 +19,7 @@ use mop_store::{FacilityRow, InventionChoice, PlanRecord, Store};
 
 use super::prices::Manual;
 use super::sources::Sources;
+use super::tree::Uses;
 use crate::Shared;
 use crate::claims::{linked_jobs, made_by_plan, running_jobs};
 use crate::session::Session;
@@ -127,6 +128,15 @@ pub(crate) fn save_switched(
 
 /// The plan `loaded` works out to. The error text says what the player has to do.
 pub(crate) fn plan_loaded(loaded: &Loaded, sources: &Sources, cx: &Shared) -> Result<Plan, String> {
+    plan_and_uses(loaded, sources, cx).map(|(plan, _)| plan)
+}
+
+/// As [`plan_loaded`], with the units of each material every built part takes.
+pub(crate) fn plan_and_uses(
+    loaded: &Loaded,
+    sources: &Sources,
+    cx: &Shared,
+) -> Result<(Plan, Uses), String> {
     let record = &loaded.record;
     let sde = cx.sde.as_ref().ok_or("the game data is not loaded yet")?;
     if loaded
@@ -147,8 +157,22 @@ pub(crate) fn plan_loaded(loaded: &Loaded, sources: &Sources, cx: &Shared) -> Re
         &loaded.copy_mes,
     )?;
     input.made = loaded.made.clone();
-    plan::plan_products(&input, &sources.recipes)
-        .map_err(|error| explain(&error, record, &sources.recipes))
+    let worked = plan::plan_products(&input, &sources.recipes)
+        .map_err(|error| explain(&error, record, &sources.recipes))?;
+    let mut uses = Uses::new();
+    for step in &worked.steps {
+        let Some((recipe, modifier)) = sources
+            .recipes
+            .get(step.type_id)
+            .zip(input.modifiers.get(&step.type_id))
+        else {
+            continue;
+        };
+        let materials = plan::step_materials(step, recipe, *modifier)
+            .map_err(|error| explain(&error, record, &sources.recipes))?;
+        uses.insert(step.type_id, materials);
+    }
+    Ok((worked, uses))
 }
 
 /// Brings the live claims and running jobs up to date with the login, the stock, the reserving
