@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Master logo for EVE Means of Profit. Edit this file, then run: python3 tools/make-icons.py -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 388">
+  <defs>
+    <g id="mark-icon" transform="translate(33 31) rotate(45) scale(.86) translate(-32 -33)">
+      <path stroke="#d2d0cb" stroke-width="8" stroke-linecap="round" d="M32 1V30"/>
+      <path fill="#d6a24a" d="M22 35C14 39 12 48 10 55C10 61 18 63 21 58C21 64 30 65 32 59C34 65 43 64 43 58C46 63 54 61 54 55C52 48 50 39 42 35Z"/>
+      <path fill="none" stroke="#131416" stroke-width="2.6" stroke-linecap="round" d="M27 39C26 47 22 51 21 58M37 39C38 47 42 51 43 58"/>
+      <rect x="19" y="27" width="26" height="10" rx="2" fill="#d2d0cb"/>
+    </g>
+    <g id="mark-small" transform="translate(16 17) rotate(45) scale(0.84) translate(-16 -16)">
+      <path stroke="#d2d0cb" stroke-width="5.5" stroke-linecap="round" d="M16 1V14"/>
+      <path fill="#d6a24a" d="M10 17L5 26Q5 30 9.5 29Q12.5 32 16 29Q19.5 32 22.5 29Q27 30 27 26L22 17Z"/>
+      <rect x="9" y="13" width="14" height="5.5" rx="1" fill="#d2d0cb"/>
+    </g>
+  </defs>
+  <rect width="400" height="388" fill="#131416"/>
+  <g transform="translate(96 128) rotate(66) scale(2.5) translate(-32 -38)"><path fill="none" stroke="#131416" stroke-width="10" stroke-linecap="round" d="M32 -68V40"/><path fill="none" stroke="#131416" stroke-width="5" stroke-linecap="round" d="M25 41C19 44 17 50 14 56C13 60 18 62 20.5 58C19 63 25 65 27 60C27 65 34 65 34.5 60C36 65 42 63 42 58C44 63 52 61 50 56C47 50 45 44 39 41Z"/><path fill="none" stroke="#131416" stroke-width="12" stroke-linecap="round" d="M24 38.5H40"/><path fill="none" stroke="#d2d0cb" stroke-width="5" stroke-linecap="round" d="M32 -68V38"/><path fill="#d6a24a" d="M25 41C19 44 17 50 14 56C13 60 18 62 20.5 58C19 63 25 65 27 60C27 65 34 65 34.5 60C36 65 42 63 42 58C44 63 52 61 50 56C47 50 45 44 39 41Z"/><path fill="none" stroke="#131416" stroke-width="1.3" stroke-linecap="round" d="M29 43C28 51 24 53 23 59"/><path fill="none" stroke="#131416" stroke-width="1.3" stroke-linecap="round" d="M35 43C36 51 40 53 41 59"/><rect x="22.5" y="35" width="19" height="7" rx="1.5" fill="#d2d0cb"/></g>
+  <g transform="translate(296 136) scale(0.3200)"><path fill="#d2d0cb" fill-rule="evenodd" transform="translate(0 0)" d="M0 0H56V22H22V39H50V61H22V78H56V100H0Z"/><path fill="#d2d0cb" fill-rule="evenodd" transform="translate(66 0)" d="M0 0H22L34 62L46 0H68L48 100H20Z"/><path fill="#d2d0cb" fill-rule="evenodd" transform="translate(144 0)" d="M0 0H56V22H22V39H50V61H22V78H56V100H0Z"/></g>
+  <g transform="translate(40 190) scale(0.5926)"><path fill="#d2d0cb" fill-rule="evenodd" transform="translate(0 0)" d="M0 100V0H22L40 30L58 0H80V100H58V40L40 68L22 40V100Z"/><path fill="#d2d0cb" fill-rule="evenodd" transform="translate(90 0)" d="M0 0H56V22H22V39H50V61H22V78H56V100H0Z"/><path fill="#d2d0cb" fill-rule="evenodd" transform="translate(156 0)" d="M0 100L20 0H48L68 100H46L42 78H26L22 100ZM30 58H38L34 30Z"/><path fill="#d2d0cb" fill-rule="evenodd" transform="translate(234 0)" d="M0 100V0H22L42 48V0H64V100H42L22 52V100Z"/><path fill="#d2d0cb" fill-rule="evenodd" transform="translate(308 0)" d="M14 0H60V22H22V39H46L60 53V86L46 100H0V78H38V61H14L0 47V14Z"/><path fill="#d2d0cb" fill-rule="evenodd" transform="translate(408 0)" d="M16 0H52L68 16V84L52 100H16L0 84V16ZM22 22V78H46V22Z"/><path fill="#d2d0cb" fill-rule="evenodd" transform="translate(486 0)" d="M0 0H54V22H22V40H48V62H22V100H0Z"/></g>
+  <g transform="translate(40 263.25925925925924) scale(0.8511)"><path fill="#d6a24a" fill-rule="evenodd" transform="translate(0 0)" d="M0 0H46L60 14V50L46 64H22V100H0ZM22 22V42H38V22Z"/><path fill="#d6a24a" fill-rule="evenodd" transform="translate(70 0)" d="M0 0H46L60 14V48L50 60L62 100H39L29 64H22V100H0ZM22 22V42H38V22Z"/><path fill="#d6a24a" fill-rule="evenodd" transform="translate(142 0)" d="M16 0H52L68 16V84L52 100H16L0 84V16ZM22 22V78H46V22Z"/><path fill="#d6a24a" fill-rule="evenodd" transform="translate(220 0)" d="M0 0H54V22H22V40H48V62H22V100H0Z"/><path fill="#d6a24a" fill-rule="evenodd" transform="translate(284 0)" d="M0 0H22V100H0Z"/><path fill="#d6a24a" fill-rule="evenodd" transform="translate(316 0)" d="M0 0H60V22H41V100H19V22H0Z"/></g>
+</svg>
