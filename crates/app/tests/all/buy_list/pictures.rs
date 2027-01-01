@@ -9,6 +9,8 @@ const HOBGOBLIN_II: u32 = 2_456;
 const RIFTER: u32 = 587;
 
 const NEED: &str = "How many items the plan takes in total, including any already owned.";
+const PART_NEED: &str =
+    "How many the part above takes, including any already owned. On a top row, the plan's total.";
 const MAKE: &str = "Whether to build this part or buy it. Click to switch, if it can be built. Right-click for the menu.";
 const REASON: &str =
     "The cheaper one wins, job fees and spare units included, unless it was set by hand.";
@@ -95,7 +97,7 @@ fn the_pictures_of_the_build_page_are_taken() {
         "Particle Accelerator Unit",
         "Need",
     );
-    has_all(&need, &[NEED, "Blueprint", "To build"]);
+    has_all(&need, &[PART_NEED, "Blueprint", "To build"]);
     crate::ui::picture(&mut harness, "build-hover-need");
     harness.remove_cursor();
     harness.run();

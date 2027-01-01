@@ -396,6 +396,8 @@ fn an_edit_is_saved_at_once(restarted: &mut Harness<'_, App>) {
 }
 
 const NEED: &str = "How many items the plan takes in total, including any already owned.";
+const PART_NEED: &str =
+    "How many the part above takes, including any already owned. On a top row, the plan's total.";
 const MAKE: &str = "Whether to build this part or buy it. Click to switch, if it can be built. Right-click for the menu.";
 const REASON: &str =
     "The cheaper one wins, job fees and spare units included, unless it was set by hand.";
@@ -411,10 +413,13 @@ fn need_make_and_reason_say_what_they_mean_before_their_numbers() {
     p3_plan(&mut harness);
 
     let need = hover(&mut harness, Card::Parts, "Tritanium", "Need");
-    has_all(&need, &[NEED, "4,307", "Own", "1,000", "To buy", "3,307"]);
+    has_all(
+        &need,
+        &[PART_NEED, "4,307", "Own", "1,000", "To buy", "3,307"],
+    );
     // The meaning sits directly above the receipt's first number.
     let meaning = harness
-        .query_all_by_label(NEED)
+        .query_all_by_label(PART_NEED)
         .map(|node| node.rect())
         .next()
         .unwrap_or_else(|| panic!("the meaning shows in {need:?}"));
@@ -461,7 +466,14 @@ fn the_column_headers_say_what_they_mean() {
             .map(|node| node.rect().center())
             .collect();
         assert_eq!(headers.len(), count, "{label}");
+        // The Parts card, left of the Buy list, counts what one part takes.
+        let split = harness.get_by_label("Buy list").rect().min.x;
         for at in headers {
+            let meaning = if label == "Need" && at.x < split {
+                PART_NEED
+            } else {
+                meaning
+            };
             harness.remove_cursor();
             harness.run_steps(3);
             assert_eq!(crate::ui::hover_at(&mut harness, at), [meaning], "{label}");

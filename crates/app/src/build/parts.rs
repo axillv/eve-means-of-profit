@@ -44,6 +44,9 @@ const TAG_RADIUS: u8 = 9;
 /// What Need counts, in both tables.
 pub(super) const NEED_MEANING: &str =
     "How many items the plan takes in total, including any already owned.";
+/// What Need counts in the Parts tree.
+const PART_NEED_MEANING: &str =
+    "How many the part above takes, including any already owned. On a top row, the plan's total.";
 /// What the Make column says.
 const MAKE_MEANING: &str = "Whether to build this part or buy it. Click to switch, if it can be built. Right-click for the menu.";
 /// What the Reason column says.
@@ -257,7 +260,7 @@ fn table_and_footer(
     let meanings = [
         ("make", MAKE_MEANING),
         ("reason", REASON_MEANING),
-        ("need", NEED_MEANING),
+        ("need", PART_NEED_MEANING),
     ];
     header_meanings(ui, &style, table_id, &columns, &meanings);
     if clicked.is_none()
@@ -449,8 +452,8 @@ fn draw_cell(
             if response.clicked() {
                 *clicked = Some(row.type_id);
             }
-            let response =
-                response.on_hover_ui(|ui| need_receipt(row, look).show(ui, &style, NEED_MEANING));
+            let response = response
+                .on_hover_ui(|ui| need_receipt(row, look).show(ui, &style, PART_NEED_MEANING));
             cell_menu(&response, ctx, row, asked);
             true
         }
@@ -781,7 +784,13 @@ fn price_source(shown: &Shown, look: Look) -> String {
 /// The Need hover of a row: what it needs, what is owned, built and spare.
 fn need_receipt(row: &PartRow, look: Look) -> Receipt {
     let mut lines = Vec::new();
-    push_line(&mut lines, "Need", count_text(row.need));
+    // A shared type's row shows one part's amount, so the whole is named as such.
+    let total = if row.split.is_empty() {
+        "Need"
+    } else {
+        "Whole plan"
+    };
+    push_line(&mut lines, total, count_text(row.need));
     append_split(&mut lines, &row.split);
     if row.own > 0 {
         push_line(&mut lines, "Own", count_text(row.own));
@@ -1008,6 +1017,7 @@ mod tests {
     fn a_meaning_is_short_and_does_not_repeat_its_label() {
         for (label, meaning) in [
             ("need", NEED_MEANING),
+            ("need", PART_NEED_MEANING),
             ("stage", crate::build::page::STAGE_MEANING),
             ("make", MAKE_MEANING),
             ("reason", REASON_MEANING),
