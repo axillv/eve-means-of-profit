@@ -25,6 +25,8 @@ pub struct Read {
     pub price_error: Option<String>,
     /// Every character with any record, ids first then names.
     pub characters: Vec<CharacterKey>,
+    /// The id of each known character's name, as the records were read with.
+    pub known: BTreeMap<String, u64>,
     /// The player's accounts, by name.
     pub accounts: Vec<Account>,
     /// The names of the last point's unpriced types; one the game data does not hold is absent.
@@ -94,6 +96,7 @@ pub fn read(
         hidden,
         price_error: loaded.error,
         characters,
+        known: known.clone(),
         accounts,
         names,
     })

@@ -89,8 +89,8 @@ fn load_jeve(path: &Path) -> Result<Option<JeveData>, JeveError> {
 pub struct Said {
     /// EVE asked to wait, and no refresh has worked since.
     pub wait: bool,
-    /// How many structure names failed the last time.
-    pub names_failed: usize,
+    /// What was last said about structure names that failed.
+    pub names: Option<String>,
     /// The PLEX price failed, and none was fetched since.
     pub plex: bool,
     /// The Stockpiles page could not read the recipes, and has not read them since.

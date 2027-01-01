@@ -87,8 +87,8 @@ pub(super) struct Done {
 
 /// How naming the structures went; not given when no place was asked or EVE asked to wait.
 pub(super) struct Naming {
-    /// The places asked that failed.
-    pub(super) failed: usize,
+    /// What to tell the player; none when every place asked answered.
+    pub(super) message: Option<String>,
     /// Why the first one failed, for the log.
     pub(super) reason: Option<String>,
 }
@@ -473,7 +473,7 @@ fn name_structures(
     if places.is_empty() {
         return (None, None);
     }
-    let naming = |failed, reason| Some(Naming { failed, reason });
+    let naming = |message, reason| Some(Naming { message, reason });
     match eve.name_structures(&mut names, places, now) {
         Ok(report) => {
             let mut failed = report.failed.iter().filter(|(_, e)| wait_of(e).is_none());
@@ -481,17 +481,27 @@ fn name_structures(
                 .next()
                 .map(|(id, error)| format!("structure {id}: {error}"));
             // Cannot saturate: one more than a count of entries in memory.
-            let count = reason
-                .as_ref()
-                .map_or(0, |_| failed.count().saturating_add(1));
-            (Some(names), naming(count, reason))
+            let message = reason.as_ref().map(|_| {
+                format!(
+                    "Could not get {} structure names from EVE. The last names are kept.",
+                    failed.count().saturating_add(1)
+                )
+            });
+            (Some(names), naming(message, reason))
         }
-        Err(EsiError::NoPermission { .. }) => (Some(names), naming(0, None)),
+        Err(EsiError::NoPermission { .. }) => (Some(names), naming(None, None)),
         Err(error) if wait_of(&error).is_some() => {
             logfile::write("notice", &format!("Structure names stopped: {error}"));
             (Some(names), None)
         }
-        Err(error) => (None, naming(places.len(), Some(error.to_string()))),
+        // How many places were asked is not known, so none are counted.
+        Err(error) => {
+            let message = "Could not get structure names from EVE. The last names are kept.";
+            (
+                None,
+                naming(Some(message.to_owned()), Some(error.to_string())),
+            )
+        }
     }
 }
 
@@ -844,6 +854,22 @@ mod tests {
         );
         assert!(names.is_some());
         assert!(naming.is_none());
+    }
+
+    #[test]
+    fn a_naming_call_that_failed_whole_counts_no_places() {
+        let mut eve = FakeEve::new(assets_fetched);
+        eve.naming = Some(EsiError::Network("offline".to_owned()));
+        let (_, naming) = name_structures(
+            &mut eve,
+            &[FIRST_STRUCTURE_ID],
+            StructureNames::new(),
+            1_000,
+        );
+        assert_eq!(
+            naming.and_then(|naming| naming.message).as_deref(),
+            Some("Could not get structure names from EVE. The last names are kept.")
+        );
     }
 
     #[test]

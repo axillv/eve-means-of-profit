@@ -36,7 +36,9 @@ use crate::net_worth::data::read::{self, Read};
 use crate::net_worth::model::{
     self, Band, ChangeResult, CharacterRow, HiddenRow, Input, Model, PartRow, Value,
 };
-use crate::net_worth::{CHARACTERS_SETTING, PLEX_SETTING, RANGE_SETTING, Range, known_names};
+use crate::net_worth::{
+    CHARACTERS_SETTING, PLEX_SETTING, RANGE_SETTING, Range, join_pick, known_names,
+};
 use crate::net_worth::{hidden, plot};
 use crate::rail::Page;
 use crate::session::{EveAccess, lock_eve};
@@ -206,6 +208,9 @@ pub fn show(ui: &mut Ui, cx: &mut Shared, page: &mut NetWorthPage) {
         start_read(page, cx, &ctx, key, now);
     }
     let sep = numbers::style(&ctx).separators;
+    if let Some(read) = page.read.as_ref() {
+        join_pick(&mut page.chars, &read.known);
+    }
     refresh_model(page, cx, now, sep);
     let refreshing = characters::refreshing(&ctx);
     let age = age_text(cx, page, now);
@@ -592,8 +597,9 @@ fn read_names(cx: &Shared) -> Result<BTreeMap<String, u64>, String> {
         .map_err(|error| format!("Could not read the character names: {error}"))
 }
 
-/// The names of characters from the login first, then jEve's own.
-fn display_names(cx: &Shared) -> BTreeMap<u64, String> {
+/// The names of characters from the login first, then jEve's own, then those the records were
+/// read with, which holds the removed characters.
+fn display_names(cx: &Shared, read: Option<&Read>) -> BTreeMap<u64, String> {
     let mut names = BTreeMap::new();
     for character in cx.session.characters() {
         names.insert(character.id, character.name.clone());
@@ -606,6 +612,9 @@ fn display_names(cx: &Shared) -> BTreeMap<u64, String> {
                 names.insert(id, held.name.clone());
             }
         }
+    }
+    for (name, &id) in read.iter().flat_map(|read| &read.known) {
+        names.entry(id).or_insert_with(|| name.clone());
     }
     names
 }
@@ -638,7 +647,7 @@ fn refresh_model(page: &mut NetWorthPage, cx: &mut Shared, now: i64, sep: Separa
     if page.model_key.as_ref() == Some(&key) {
         return;
     }
-    let names = display_names(cx);
+    let names = display_names(cx, Some(read));
     // The points keep the words of what they were read for until the next ones are in.
     let (range, price) = page.read_for.unwrap_or((page.range, page.price));
     let price = rule_name(price);
@@ -1287,7 +1296,7 @@ fn character_entries(
             character_total(read, &key, shown, sep),
         ));
     }
-    let names = display_names(cx);
+    let names = display_names(cx, read);
     let Some(read) = read else {
         return out;
     };

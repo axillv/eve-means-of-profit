@@ -1020,16 +1020,15 @@ fn finish_refresh(cx: &mut Shared, done: refresh::Done, pressed: bool) {
         None => {}
     }
     if let Some(naming) = done.names {
-        if naming.failed > 0 && (pressed || said.names_failed != naming.failed) {
+        if let Some(message) = &naming.message
+            && (pressed || said.names.as_ref() != Some(message))
+        {
             if let Some(reason) = &naming.reason {
                 logfile::write("notice", reason);
             }
-            cx.notices.push(Notice::info(format!(
-                "Could not get {} structure names from EVE. The last names are kept.",
-                naming.failed
-            )));
+            cx.notices.push(Notice::info(message.as_str()));
         }
-        said.names_failed = naming.failed;
+        said.names = naming.message;
     }
     cx.notices.extend(done.nothing);
 }

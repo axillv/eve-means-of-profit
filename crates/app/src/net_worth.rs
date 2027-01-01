@@ -13,8 +13,10 @@ pub use page::NetWorthPage;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mop_core::net_worth::CharacterKey;
 use mop_store::{Store, StoreError};
 
+use crate::kit::character_filter::Pick;
 use crate::session::Session;
 
 /// Followed by a character id: the name of a character removed from the app.
@@ -184,6 +186,18 @@ mod tests {
     }
 }
 
+/// A pick saved before a name was joined to its character holds the name's own filter id: that
+/// id stands for the character from now on.
+fn join_pick(pick: &mut Pick, known: &BTreeMap<String, u64>) {
+    if let Pick::Only(ids) = pick {
+        for (name, &id) in known {
+            if ids.remove(&model::filter_id(&CharacterKey::Name(name.clone()))) {
+                ids.insert(id);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod known_names_tests {
     use mop_core::stock::CharacterAssets;
@@ -244,5 +258,15 @@ mod known_names_tests {
                 ("Main".to_owned(), 1),
             ])
         );
+    }
+
+    #[test]
+    fn a_ticked_name_stays_ticked_once_it_is_its_character() {
+        let hauler = model::filter_id(&CharacterKey::Name("Hauler".to_owned()));
+        let other = model::filter_id(&CharacterKey::Name("Old Alt".to_owned()));
+        let mut pick = Pick::Only(BTreeSet::from([1, hauler, other]));
+        let known = BTreeMap::from([("Hauler".to_owned(), 2), ("Main".to_owned(), 1)]);
+        join_pick(&mut pick, &known);
+        assert_eq!(pick, Pick::Only(BTreeSet::from([1, 2, other])));
     }
 }
