@@ -1,5 +1,6 @@
 //! Refresh on the worker: one character after another, in name order.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -16,7 +17,7 @@ use mop_store::{Store, StoreError};
 use super::Msg;
 use crate::build::prices::age_text;
 use crate::session::{EveAccess, lock_eve};
-use crate::status::Notice;
+use crate::status::{Notice, logfile};
 
 /// A character to refresh, with a copy of the data it holds.
 pub(super) struct Target {
@@ -30,8 +31,10 @@ pub(super) struct Outcome {
     pub(super) id: u64,
     /// The new data, when at least one kind was fetched or dropped.
     pub(super) data: Option<CharacterData>,
-    /// The structure names after naming, when naming ran and EVE answered.
-    pub(super) structures: Option<StructureNames>,
+    /// The ids of the places the character's data names that may be structures.
+    pub(super) places: Vec<i64>,
+    /// The item ids of the character's assets.
+    pub(super) items: Vec<i64>,
     pub(super) notices: Vec<Notice>,
     /// The login state to show: expired after a refused kind, otherwise what the login says.
     pub(super) login: Option<Login>,
@@ -43,14 +46,61 @@ struct Tally {
     asked: usize,
     not_yet: usize,
     soonest: Option<i64>,
+    /// Whether at least one kind was fetched.
+    fetched: bool,
+    /// The longest wait EVE asked this character for, in seconds.
+    limited: Option<u64>,
+}
+
+/// The wait EVE asked for in a refresh, over all its characters.
+pub(super) struct Wait {
+    seconds: u64,
+    characters: usize,
+    /// The first character that met it.
+    name: String,
+}
+
+impl Wait {
+    pub(super) fn notice(&self) -> Notice {
+        let who = match self.characters {
+            1 => self.name.clone(),
+            count => format!("{count} characters"),
+        };
+        Notice::error(format!(
+            "Could not refresh {who}: EVE asks to wait {} s.",
+            self.seconds
+        ))
+    }
+}
+
+/// What a whole refresh leaves for the page, after the characters' own outcomes.
+pub(super) struct Done {
+    /// Said when nothing was due.
+    pub(super) nothing: Option<Notice>,
+    pub(super) wait: Option<Wait>,
+    /// Whether at least one kind of one character was fetched.
+    pub(super) fetched: bool,
+    /// The structure names after naming, when naming ran and EVE answered.
+    pub(super) structures: Option<StructureNames>,
+    pub(super) names: Option<Naming>,
+}
+
+/// How naming the structures went; not given when no place was asked or EVE asked to wait.
+pub(super) struct Naming {
+    /// The places asked that failed.
+    pub(super) failed: usize,
+    /// Why the first one failed, for the log.
+    pub(super) reason: Option<String>,
 }
 
 /// Refreshes `targets` in the order given. Sends one [`Msg::Refreshed`] per character, then
-/// [`Msg::RefreshDone`].
+/// names the structures of them all and sends [`Msg::RefreshDone`]. `others` are the item ids of
+/// the characters not refreshed, whose containers may hold items of these.
 pub(super) fn run(
     eve: &Mutex<Box<dyn EveAccess>>,
     targets: Vec<Target>,
-    mut names: StructureNames,
+    names: StructureNames,
+    others: BTreeSet<i64>,
     data_dir: &Path,
     now: i64,
     send: &dyn Fn(Msg),
@@ -65,11 +115,28 @@ pub(super) fn run(
         }
     };
     let mut all = Tally::default();
+    let mut wait: Option<Wait> = None;
+    let mut places = BTreeSet::new();
+    let mut items = others;
     for target in targets {
+        let name = target.name.clone();
         let (outcome, tally) = {
             let mut login = lock_eve(eve);
-            refresh_one(&mut **login, target, &names, now, &mut store)
+            refresh_one(&mut **login, target, now, &mut store)
         };
+        all.fetched |= tally.fetched;
+        if let Some(seconds) = tally.limited {
+            let wait = wait.get_or_insert(Wait {
+                seconds,
+                characters: 0,
+                name,
+            });
+            wait.seconds = wait.seconds.max(seconds);
+            // Cannot saturate: at most one per target.
+            wait.characters = wait.characters.saturating_add(1);
+        }
+        places.extend(outcome.places.iter().copied());
+        items.extend(outcome.items.iter().copied());
         // Cannot saturate: both counts are at most targets times five kinds, far below usize::MAX.
         all.asked = all.asked.saturating_add(tally.asked);
         // Cannot saturate: not_yet is never more than asked, which is bounded as above.
@@ -78,9 +145,6 @@ pub(super) fn run(
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        if let Some(named) = &outcome.structures {
-            names = named.clone();
-        }
         send(Msg::Refreshed(Box::new(outcome)));
     }
     let nothing = match all.soonest {
@@ -94,7 +158,33 @@ pub(super) fn run(
         }
         Some(_) | None => None,
     };
-    send(Msg::RefreshDone(nothing));
+    // An item inside a container or a ship has that item's id as its place.
+    let places: Vec<i64> = places.difference(&items).copied().collect();
+    let (structures, names) = {
+        let mut login = lock_eve(eve);
+        name_structures(&mut **login, &places, names, now)
+    };
+    send(Msg::RefreshDone(Box::new(Done {
+        nothing,
+        wait,
+        fetched: all.fetched,
+        structures,
+        names,
+    })));
+}
+
+/// The wait in `error`, when EVE asks for one.
+fn wait_of(error: &EsiError) -> Option<u64> {
+    if let EsiError::ErrorLimited { reset_seconds } = error {
+        Some(*reset_seconds)
+    } else if let EsiError::RateLimited {
+        retry_after_seconds,
+    } = error
+    {
+        Some(*retry_after_seconds)
+    } else {
+        None
+    }
 }
 
 fn kind_name(kind: Kind) -> &'static str {
@@ -220,7 +310,6 @@ fn drop_kind(data: &mut CharacterData, kind: Kind) -> bool {
 fn refresh_one(
     eve: &mut dyn EveAccess,
     target: Target,
-    structures: &StructureNames,
     now: i64,
     store: &mut Option<Store>,
 ) -> (Outcome, Tally) {
@@ -231,7 +320,6 @@ fn refresh_one(
     let mut fetched = false;
     let mut dropped = false;
     let mut expired = false;
-    let mut limited: Option<u64> = None;
     for (kind, result) in results {
         match result {
             Err(EsiError::NoPermission { .. }) => dropped |= drop_kind(&mut data, kind),
@@ -249,11 +337,16 @@ fn refresh_one(
                                 )));
                             }
                             if kind == Kind::Wallet
-                                && let Err(text) = save_wallet_history(eve, store, id, now)
+                                && let Err((wait, text)) = save_wallet_history(eve, store, id, now)
                             {
-                                notices.push(Notice::error(format!(
-                                    "Could not save the wallet history of {name}: {text}"
-                                )));
+                                match wait {
+                                    Some(seconds) => {
+                                        tally.limited = tally.limited.max(Some(seconds));
+                                    }
+                                    None => notices.push(Notice::error(format!(
+                                        "Could not save the wallet history of {name}: {text}"
+                                    ))),
+                                }
                             }
                         }
                     }
@@ -264,21 +357,16 @@ fn refresh_one(
                             Some(tally.soonest.map_or(until, |soonest| soonest.min(until)));
                     }
                     Err(EsiError::LoginExpired) => expired = true,
-                    Err(EsiError::ErrorLimited { reset_seconds }) => {
-                        limited = limited.or(Some(reset_seconds));
-                    }
-                    Err(error) => notices.push(Notice::error(format!(
-                        "Could not refresh {name} {}: {error}",
-                        kind_name(kind)
-                    ))),
+                    Err(error) => match wait_of(&error) {
+                        Some(seconds) => tally.limited = tally.limited.max(Some(seconds)),
+                        None => notices.push(Notice::error(format!(
+                            "Could not refresh {name} {}: {error}",
+                            kind_name(kind)
+                        ))),
+                    },
                 }
             }
         }
-    }
-    if let Some(seconds) = limited {
-        notices.push(Notice::error(format!(
-            "Could not refresh {name}: EVE asks to wait {seconds} s."
-        )));
     }
     if expired {
         notices.push(Notice::error(format!(
@@ -291,7 +379,12 @@ fn refresh_one(
             "Could not save the data of {name}: {error}"
         )));
     }
-    let named = name_structures(eve, &data, structures, now, &mut notices);
+    tally.fetched = fetched;
+    let places = structure_ids(&data);
+    let items = data.assets.as_ref().map_or_else(Vec::new, |held| {
+        let assets = held.data.assets.assets.iter();
+        assets.map(|asset| asset.item_id).collect()
+    });
     let login = if expired {
         Some(Login::Expired)
     } else {
@@ -303,7 +396,8 @@ fn refresh_one(
     let outcome = Outcome {
         id,
         data: changed.then_some(data),
-        structures: named,
+        places,
+        items,
         notices,
         login,
     };
@@ -317,18 +411,18 @@ fn save_wallet_history(
     store: &mut Store,
     character_id: u64,
     now: i64,
-) -> Result<(), String> {
+) -> Result<(), (Option<u64>, String)> {
     let (journal, transactions) = eve
         .read_wallet_history(character_id, now)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| (wait_of(&error), error.to_string()))?;
     let journal_rows: Vec<JournalRow> = journal.into_iter().map(journal_row).collect();
     let transaction_rows: Vec<TransactionRow> = transactions.iter().map(transaction_row).collect();
     store
         .save_journal(character_id, now, &journal_rows)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| (None, error.to_string()))?;
     store
         .save_transactions(character_id, now, &transaction_rows)
-        .map_err(|error| error.to_string())
+        .map_err(|error| (None, error.to_string()))
 }
 
 /// One wallet journal entry from EVE as the store keeps it.
@@ -367,31 +461,38 @@ fn transaction_row(transaction: &WalletTransaction) -> TransactionRow {
     }
 }
 
-/// Names the structures the data mentions. Failures become one notice; the names that did arrive
-/// are kept, and a call that failed whole keeps the last names.
+/// Names the structures among `places` that are due. The names that did arrive are kept, and a
+/// call that failed whole keeps the last names. EVE's wait is not counted as a failed name: the
+/// refresh says it itself.
 fn name_structures(
     eve: &mut dyn EveAccess,
-    data: &CharacterData,
-    structures: &StructureNames,
+    places: &[i64],
+    mut names: StructureNames,
     now: i64,
-    notices: &mut Vec<Notice>,
-) -> Option<StructureNames> {
-    let ids = structure_ids(data);
-    if ids.is_empty() {
-        return None;
+) -> (Option<StructureNames>, Option<Naming>) {
+    if places.is_empty() {
+        return (None, None);
     }
-    let mut names = structures.clone();
-    let (failed, kept) = match eve.name_structures(&mut names, &ids, now) {
-        Ok(report) => (report.failed.len(), Some(names)),
-        Err(EsiError::NoPermission { .. }) => (0, Some(names)),
-        Err(_) => (ids.len(), None),
-    };
-    if failed > 0 {
-        notices.push(Notice::info(format!(
-            "Could not get {failed} structure names from EVE. The last names are kept."
-        )));
+    let naming = |failed, reason| Some(Naming { failed, reason });
+    match eve.name_structures(&mut names, places, now) {
+        Ok(report) => {
+            let mut failed = report.failed.iter().filter(|(_, e)| wait_of(e).is_none());
+            let reason = failed
+                .next()
+                .map(|(id, error)| format!("structure {id}: {error}"));
+            // Cannot saturate: one more than a count of entries in memory.
+            let count = reason
+                .as_ref()
+                .map_or(0, |_| failed.count().saturating_add(1));
+            (Some(names), naming(count, reason))
+        }
+        Err(EsiError::NoPermission { .. }) => (Some(names), naming(0, None)),
+        Err(error) if wait_of(&error).is_some() => {
+            logfile::write("notice", &format!("Structure names stopped: {error}"));
+            (Some(names), None)
+        }
+        Err(error) => (None, naming(places.len(), Some(error.to_string()))),
     }
-    kept
 }
 
 /// The structure ids in a character's assets, orders, jobs and contracts, sorted and without repeats.
@@ -430,8 +531,8 @@ fn structure_ids(data: &CharacterData) -> Vec<i64> {
 mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, PoisonError};
 
     use mop_core::contracts::{
         Availability, Contract, ContractItems, ContractKind, ContractStatus,
@@ -730,6 +831,67 @@ mod tests {
         );
     }
 
+    /// An item inside a container or a ship has that item's id as its place.
+    #[test]
+    fn a_wait_while_naming_counts_no_failed_names() {
+        let mut eve = FakeEve::new(assets_fetched);
+        eve.naming = Some(EsiError::ErrorLimited { reset_seconds: 30 });
+        let (names, naming) = name_structures(
+            &mut eve,
+            &[FIRST_STRUCTURE_ID],
+            StructureNames::new(),
+            1_000,
+        );
+        assert!(names.is_some());
+        assert!(naming.is_none());
+    }
+
+    #[test]
+    fn own_containers_and_ships_are_not_asked_as_structures() {
+        const CONTAINER: i64 = FIRST_STRUCTURE_ID + 500;
+        const SHIP: i64 = FIRST_STRUCTURE_ID + 501;
+        const FORT: i64 = FIRST_STRUCTURE_ID + 7;
+        let dir = TempDir::new().expect("a temp folder");
+        let fake = FakeEve::new(|data| {
+            let assets = vec![
+                asset(CONTAINER, 34, 1, FORT, Some("Hangar"), true),
+                asset(900, 34, 10, CONTAINER, None, false),
+                asset(901, 34, 10, SHIP, None, false),
+            ];
+            let mut held = assets_data().assets;
+            if let Some(held) = &mut held {
+                held.data.assets.assets = assets;
+                // The ship is in the other character's list.
+                if data.character_id != CHARACTER {
+                    held.data.assets.assets =
+                        vec![asset(SHIP, 34, 1, STATION, Some("Hangar"), true)];
+                }
+            }
+            data.assets = held;
+            vec![(Kind::Assets, Ok(Refreshed::Fetched))]
+        });
+        let asked = Arc::clone(&fake.asked);
+        let eve: Mutex<Box<dyn EveAccess>> = Mutex::new(Box::new(fake));
+        let second = Target {
+            id: CHARACTER + 1,
+            name: "Alt".to_owned(),
+            data: CharacterData::new(CHARACTER + 1),
+        };
+        run(
+            &eve,
+            vec![target(), second],
+            StructureNames::new(),
+            BTreeSet::new(),
+            dir.path(),
+            1_000,
+            &|_| {},
+        );
+        assert_eq!(
+            *asked.lock().unwrap_or_else(PoisonError::into_inner),
+            [FORT]
+        );
+    }
+
     #[test]
     fn fetched_contracts_are_kept_and_name_their_structures() {
         let (_dir, mut store) = open_temp();
@@ -798,6 +960,9 @@ mod tests {
     type History = Result<(Vec<JournalEntry>, Vec<WalletTransaction>), EsiError>;
 
     struct FakeEve {
+        asked: Arc<Mutex<Vec<i64>>>,
+        /// When set, naming fails whole with this.
+        naming: Option<EsiError>,
         script: fn(&mut CharacterData) -> Results,
         history: Option<History>,
         history_calls: Arc<AtomicUsize>,
@@ -806,6 +971,8 @@ mod tests {
     impl FakeEve {
         fn new(script: fn(&mut CharacterData) -> Results) -> Self {
             Self {
+                asked: Arc::default(),
+                naming: None,
                 script,
                 history: None,
                 history_calls: Arc::new(AtomicUsize::new(0)),
@@ -855,9 +1022,16 @@ mod tests {
         fn name_structures(
             &mut self,
             _names: &mut StructureNames,
-            _ids: &[i64],
+            ids: &[i64],
             _now: i64,
         ) -> Result<NamingReport, EsiError> {
+            self.asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(ids);
+            if let Some(error) = self.naming.take() {
+                return Err(error);
+            }
             Ok(NamingReport {
                 asked: 0,
                 failed: Vec::new(),
@@ -985,7 +1159,7 @@ mod tests {
         let mut eve =
             FakeEve::new(wallet_fetched).with_history(Ok((vec![first, second], vec![trade])));
         let mut slot = Some(store);
-        refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        refresh_one(&mut eve, target(), 1_000, &mut slot);
         let mut store = slot.expect("the store stayed open");
         let kept = store
             .journal(CHARACTER)
@@ -1009,25 +1183,13 @@ mod tests {
         let (second, _) = journal_pair(9_000_000_002);
         let mut first_eve =
             FakeEve::new(wallet_fetched).with_history(Ok((vec![first, second], Vec::new())));
-        refresh_one(
-            &mut first_eve,
-            target(),
-            &StructureNames::new(),
-            1_000,
-            &mut slot,
-        );
+        refresh_one(&mut first_eve, target(), 1_000, &mut slot);
         let (first_again, _) = journal_pair(9_000_000_001);
         let (second_again, _) = journal_pair(9_000_000_002);
         let (new, new_row) = journal_pair(9_000_000_003);
         let mut second_eve = FakeEve::new(wallet_fetched)
             .with_history(Ok((vec![first_again, second_again, new], Vec::new())));
-        refresh_one(
-            &mut second_eve,
-            target(),
-            &StructureNames::new(),
-            2_000,
-            &mut slot,
-        );
+        refresh_one(&mut second_eve, target(), 2_000, &mut slot);
         let mut store = slot.expect("the store stayed open");
         let kept = store
             .journal(CHARACTER)
@@ -1045,7 +1207,7 @@ mod tests {
         let mut eve = FakeEve::new(wallet_not_yet).with_history(Ok((vec![entry], Vec::new())));
         let calls = Arc::clone(&eve.history_calls);
         let mut slot = Some(store);
-        refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        refresh_one(&mut eve, target(), 1_000, &mut slot);
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
@@ -1066,8 +1228,7 @@ mod tests {
         let mut eve =
             FakeEve::new(assets_and_wallet_fetched).with_history(Err(EsiError::LoginExpired));
         let mut slot = Some(store);
-        let (outcome, _) =
-            refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        let (outcome, _) = refresh_one(&mut eve, target(), 1_000, &mut slot);
         let history_notices = outcome
             .notices
             .iter()
@@ -1103,6 +1264,7 @@ mod tests {
             &eve,
             vec![target()],
             StructureNames::new(),
+            BTreeSet::new(),
             dir.path(),
             1_000,
             &|msg| seen.borrow_mut().push(msg),
@@ -1128,8 +1290,7 @@ mod tests {
         let (_dir, store) = open_temp();
         let mut slot = Some(store);
         let mut eve = FakeEve::new(assets_fetched);
-        let (outcome, _) =
-            refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        let (outcome, _) = refresh_one(&mut eve, target(), 1_000, &mut slot);
         assert_eq!(outcome.login, None);
     }
 
@@ -1141,8 +1302,7 @@ mod tests {
         let (_dir, store) = open_temp();
         let mut slot = Some(store);
         let mut eve = FakeEve::new(login_expired);
-        let (outcome, _) =
-            refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        let (outcome, _) = refresh_one(&mut eve, target(), 1_000, &mut slot);
         assert_eq!(outcome.login, Some(Login::Expired));
     }
 
@@ -1157,6 +1317,7 @@ mod tests {
             &eve,
             vec![target()],
             StructureNames::new(),
+            BTreeSet::new(),
             dir.path(),
             1_000,
             &|msg| seen.borrow_mut().push(msg),
@@ -1190,8 +1351,7 @@ mod tests {
         let (_dir, store) = open_temp();
         let mut slot = Some(store);
         let mut eve = FakeEve::new(refused);
-        let (outcome, tally) =
-            refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        let (outcome, tally) = refresh_one(&mut eve, target(), 1_000, &mut slot);
         assert!(outcome.notices.is_empty());
         assert_eq!(tally.asked, 0);
         assert_eq!(tally.not_yet, 0);
@@ -1221,8 +1381,7 @@ mod tests {
         let (_dir, store) = open_temp();
         let mut slot = Some(store);
         let mut eve = FakeEve::new(two_permitted);
-        let (outcome, tally) =
-            refresh_one(&mut eve, target(), &StructureNames::new(), 1_000, &mut slot);
+        let (outcome, tally) = refresh_one(&mut eve, target(), 1_000, &mut slot);
         assert!(outcome.notices.is_empty());
         assert_eq!(tally.asked, 2);
         assert_eq!(tally.not_yet, 2);
@@ -1235,13 +1394,14 @@ mod tests {
             &eve,
             vec![target()],
             StructureNames::new(),
+            BTreeSet::new(),
             dir.path(),
             1_000,
             &|msg| seen.borrow_mut().push(msg),
         );
         let done = seen.borrow().iter().find_map(|msg| {
-            if let Msg::RefreshDone(notice) = msg {
-                Some(notice.clone())
+            if let Msg::RefreshDone(done) = msg {
+                Some(done.nothing.clone())
             } else {
                 None
             }
@@ -1289,13 +1449,14 @@ mod tests {
             &eve,
             vec![target()],
             StructureNames::new(),
+            BTreeSet::new(),
             dir.path(),
             1_000,
             &|msg| seen.borrow_mut().push(msg),
         );
         let done = seen.borrow().iter().find_map(|msg| {
-            if let Msg::RefreshDone(notice) = msg {
-                Some(notice.clone())
+            if let Msg::RefreshDone(done) = msg {
+                Some(done.nothing.clone())
             } else {
                 None
             }
@@ -1361,20 +1522,13 @@ mod tests {
         let (outcome, _) = refresh_one(
             &mut FakeEve::new(|_| refuse(Kind::Contracts)),
             contracts,
-            &StructureNames::new(),
             1_000,
             &mut None,
         );
         assert_eq!(outcome.data.expect("the changed data").contracts, None);
         for (script, expected) in cases {
             let mut eve = FakeEve::new(script);
-            let (outcome, _) = refresh_one(
-                &mut eve,
-                full_target(),
-                &StructureNames::new(),
-                1_000,
-                &mut None,
-            );
+            let (outcome, _) = refresh_one(&mut eve, full_target(), 1_000, &mut None);
             let data = outcome.data.expect("the changed data");
             assert_eq!(kinds_held(&data), expected);
         }
@@ -1401,13 +1555,7 @@ mod tests {
         ];
         for script in scripts {
             let mut eve = FakeEve::new(script);
-            let (outcome, _) = refresh_one(
-                &mut eve,
-                full_target(),
-                &StructureNames::new(),
-                1_000,
-                &mut None,
-            );
+            let (outcome, _) = refresh_one(&mut eve, full_target(), 1_000, &mut None);
             assert!(
                 outcome.data.is_none(),
                 "nothing changed, so the page keeps what it holds"

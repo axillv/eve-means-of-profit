@@ -388,6 +388,46 @@ mod tests {
         assert_eq!(names, before);
     }
 
+    /// EVE counts every refusal toward the error limit that the other reads share.
+    #[test]
+    fn a_run_stops_asking_long_before_the_error_limit() {
+        let mut setup = setup();
+        let mut names = StructureNames::new();
+        let ids: Vec<i64> = (0..30).map(|n| STRUCTURE + n).collect();
+        run(&mut setup, &mut names, &ids, NOW).expect("run");
+        // 20 refusals end the run: 10 places of two characters each.
+        assert_eq!(setup.fake.esi_calls().len(), 20);
+        assert_eq!(names.len(), 10);
+        // The places not reached are asked by the next run.
+        run(&mut setup, &mut names, &ids, NOW).expect("next run");
+        assert_eq!(setup.fake.esi_calls().len(), 40);
+        assert_eq!(names.len(), 20);
+    }
+
+    #[test]
+    fn no_request_is_sent_once_few_errors_are_left() {
+        let mut setup = setup();
+        let left = reply(403, &[("x-esi-error-limit-remain", "49")], "");
+        setup.fake.answer(CHARACTER_A, left);
+        let mut names = StructureNames::new();
+        run(&mut setup, &mut names, &[STRUCTURE, OTHER_STRUCTURE], NOW).expect("run");
+        assert_eq!(setup.fake.esi_calls().len(), 1);
+        // The place was not asked of every character, so nothing is known about it.
+        assert!(names.is_empty());
+    }
+
+    #[test]
+    fn a_character_with_an_expired_login_does_not_keep_a_refused_place_open() {
+        let mut setup = setup();
+        FileStore::new(setup.dir.path())
+            .delete(u64::try_from(CHARACTER_B).expect("character id"))
+            .expect("the login is gone");
+        let mut names = StructureNames::new();
+        let report = run(&mut setup, &mut names, &[STRUCTURE], NOW).expect("run");
+        assert!(report.failed.is_empty());
+        assert!(names.get(&STRUCTURE).is_some_and(|entry| entry.refused));
+    }
+
     #[test]
     fn stations_systems_and_duplicates_are_not_asked() {
         let mut setup = setup();

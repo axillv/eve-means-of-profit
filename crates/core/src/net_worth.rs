@@ -138,7 +138,7 @@ pub struct Record {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Points {
     pub points: Vec<Point>,
-    /// Imported records at or after the character's first seen record; the app's own data wins.
+    /// Imported records at or after the character's first record of the app's own; that data wins.
     pub ignored_imported: usize,
 }
 
@@ -169,11 +169,31 @@ impl Point {
     }
 }
 
+/// Gives a record that names its character the id that name belongs to. jEve's history names
+/// characters, the app's own records use ids. A name that is not in `known` stays its own row.
+pub fn join_names(records: &mut [Record], known: &BTreeMap<String, u64>) {
+    for record in records {
+        record.character = joined(&record.character, known);
+    }
+}
+
+/// `key` as [`join_names`] reads it.
+pub fn joined(key: &CharacterKey, known: &BTreeMap<String, u64>) -> CharacterKey {
+    match key {
+        CharacterKey::Name(name) => known
+            .get(name)
+            .map_or_else(|| key.clone(), |&id| CharacterKey::Id(id)),
+        CharacterKey::Id(_) => key.clone(),
+    }
+}
+
 /// Builds the chart points from records in any order.
 pub fn points(records: &[Record]) -> Points {
     let mut first_seen: BTreeMap<&CharacterKey, i64> = BTreeMap::new();
     for record in records {
-        if matches!(record.snapshot, Snapshot::Seen(_)) {
+        // A removal is the app's own record too: a short date range can hold it without any of
+        // the records seen before it.
+        if matches!(record.snapshot, Snapshot::Seen(_) | Snapshot::Removed) {
             first_seen
                 .entry(&record.character)
                 .and_modify(|at| *at = (*at).min(record.at))

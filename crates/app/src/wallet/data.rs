@@ -163,6 +163,8 @@ pub fn worth(cx: &mut Shared) -> Result<Worth, String> {
         .max();
     let mut newest = None;
     if let Some(from) = latest {
+        let known = crate::net_worth::known_names(&cx.store, &cx.session)
+            .map_err(|error| format!("Could not read net worth: {error}"))?;
         let mut loaded = net_worth_load::load(
             &mut cx.store,
             cx.sde.as_ref(),
@@ -171,6 +173,7 @@ pub fn worth(cx: &mut Shared) -> Result<Worth, String> {
             &BTreeSet::from([Part::Assets]),
             false,
             &BTreeSet::new(),
+            &known,
         )?;
         if let Some(error) = loaded.error {
             return Err(error);

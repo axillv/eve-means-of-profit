@@ -36,7 +36,7 @@ use crate::net_worth::data::read::{self, Read};
 use crate::net_worth::model::{
     self, Band, ChangeResult, CharacterRow, HiddenRow, Input, Model, PartRow, Value,
 };
-use crate::net_worth::{CHARACTERS_SETTING, PLEX_SETTING, RANGE_SETTING, Range};
+use crate::net_worth::{CHARACTERS_SETTING, PLEX_SETTING, RANGE_SETTING, Range, known_names};
 use crate::net_worth::{hidden, plot};
 use crate::rail::Page;
 use crate::session::{EveAccess, lock_eve};
@@ -75,6 +75,8 @@ struct ReadKey {
     price: PriceRule,
     store: u64,
     login: Vec<(u64, u64)>,
+    /// The session's stock revision: it moves when jEve's characters arrive.
+    stock: u64,
     minute: i64,
 }
 
@@ -410,6 +412,7 @@ fn read_key(cx: &Shared, page: &NetWorthPage, now: i64) -> ReadKey {
             .iter()
             .map(|character| (character.id, cx.session.revision(character.id)))
             .collect(),
+        stock: cx.session.stock_revision(),
         minute: now.div_euclid(60),
     }
 }
@@ -418,10 +421,11 @@ fn start_read(page: &mut NetWorthPage, cx: &mut Shared, ctx: &Context, key: Read
     let user_db = cx.data_dir.join(crate::USER_DB);
     let sde_path = cx.data_dir.join(crate::SDE_DB);
     let from = range_start(page.range, now);
+    let known = read_names(cx);
     let (tx, rx) = mpsc::channel();
     let repaint = ctx.clone();
     let job = Box::new(move || {
-        let result = read::read(&user_db, &sde_path, from, now);
+        let result = known.and_then(|known| read::read(&user_db, &sde_path, from, now, &known));
         drop(tx.send(result));
         repaint.request_repaint();
     });
@@ -532,6 +536,7 @@ fn run_import(
     from: i64,
     now: i64,
     key: ReadKey,
+    known: Result<BTreeMap<String, u64>, String>,
 ) -> ImportAnswer {
     let Some(profiles) = lock_eve(eve).jeve_folder() else {
         return ImportAnswer::NoHistory;
@@ -552,7 +557,7 @@ fn run_import(
         Ok(report) => report,
         Err(error) => return import_failed(&error),
     };
-    let read = Box::new(read::read(user_db, sde_path, from, now));
+    let read = Box::new(known.and_then(|known| read::read(user_db, sde_path, from, now, &known)));
     ImportAnswer::Imported { report, read, key }
 }
 
@@ -565,10 +570,11 @@ fn start_import(page: &mut NetWorthPage, cx: &mut Shared, ctx: &Context, now: i6
     let user_db = cx.data_dir.join(crate::USER_DB);
     let sde_path = cx.data_dir.join(crate::SDE_DB);
     let eve = cx.session.eve();
+    let known = read_names(cx);
     let (tx, rx) = mpsc::channel();
     let repaint = ctx.clone();
     let job = Box::new(move || {
-        let answer = run_import(&eve, &user_db, &sde_path, from, now, key);
+        let answer = run_import(&eve, &user_db, &sde_path, from, now, key, known);
         drop(tx.send(answer));
         repaint.request_repaint();
     });
@@ -578,6 +584,12 @@ fn start_import(page: &mut NetWorthPage, cx: &mut Shared, ctx: &Context, now: i6
         cx.notices
             .push(Notice::error("jEve history failed to import."));
     }
+}
+
+/// The known characters' names for a read on the worker.
+fn read_names(cx: &Shared) -> Result<BTreeMap<String, u64>, String> {
+    known_names(&cx.store, &cx.session)
+        .map_err(|error| format!("Could not read the character names: {error}"))
 }
 
 /// The names of characters from the login first, then jEve's own.
