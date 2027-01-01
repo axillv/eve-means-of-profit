@@ -184,7 +184,7 @@ struct Inner {
     pruning: Option<Pruning>,
     /// The job that drops them, while it waits for the worker or is on it.
     prune_job: Option<PruneStage>,
-    /// Why the last job that dropped rows stopped, until no run is going and it is shown.
+    /// Why the last job that dropped rows stopped, until a later one drops them all.
     prune_failure: Option<String>,
     /// Until when nothing is fetched or dropped, while the player is asked about a deletion.
     hold_until: Option<i64>,
@@ -275,9 +275,13 @@ pub fn progress(ctx: &Context) -> Option<(usize, usize)> {
     }
 }
 
-/// The last run's failure text, until a later day is saved.
+/// The last run's failure text, until a later day is saved. Without one and while no run is going,
+/// why old days could not be dropped, until they are.
 pub fn failure(ctx: &Context) -> Option<String> {
-    lock(&handle(ctx).inner).failure.clone()
+    let held = handle(ctx);
+    let inner = lock(&held.inner);
+    let prune = inner.prune_failure.as_ref().filter(|_| !inner.running);
+    inner.failure.as_ref().or(prune).cloned()
 }
 
 /// Poses a run's progress for the status line's tests.
@@ -374,20 +378,12 @@ fn tick_step(cx: &mut Shared, ctx: &Context, held: &Handle) {
         ctx.request_repaint_after(Duration::from_secs(1));
         return;
     }
-    let (busy, running, prune_failure) = {
+    let (busy, running) = {
         let mut inner = lock(&held.inner);
         // A passed hold is taken away here, as the worker has no clock to compare it with.
         inner.hold_until = None;
-        let failure = if inner.busy || inner.running {
-            None
-        } else {
-            inner.prune_failure.take()
-        };
-        (inner.busy, inner.running, failure)
+        (inner.busy, inner.running)
     };
-    if prune_failure.is_some() {
-        end_run(held, now, prune_failure);
-    }
     if busy {
         wake_later(ctx, held, now);
         return;
@@ -4020,21 +4016,6 @@ mod tests {
     }
 
     #[test]
-    fn a_prune_that_works_later_takes_the_earlier_failure_back() {
-        let dir = data_dir_with_domain();
-        let clock = Arc::new(AtomicI64::new(LATE));
-        let ctx = Context::default();
-        let mut cx = twenty_days(&dir, &ctx, &clock, 100);
-        let held = handle(&ctx);
-        plan(&mut cx, &held).expect("a plan");
-        lock(&held.inner).prune_failure = Some("an earlier try".to_owned());
-        let mut worker = open_worker_store(&cx);
-        prune_slice(&mut worker, &held, Duration::from_secs(60), &mut |_| {}).expect("a prune");
-        assert_eq!(cx.store.day_history_rows().expect("rows"), 700);
-        assert_eq!(lock(&held.inner).prune_failure, None);
-    }
-
-    #[test]
     fn a_failed_prune_is_told_and_tried_again() {
         let dir = data_dir_with_domain();
         let clock = Arc::new(AtomicI64::new(LATE));
@@ -4058,6 +4039,7 @@ mod tests {
         edit("DELETE FROM market_history WHERE type_id = 9999999999");
         settle_prune(&mut cx, &ctx, &clock);
         assert_eq!(cx.store.day_history_rows().expect("rows"), 700);
+        assert_eq!(failure(&ctx), None, "the retry worked");
     }
 
     #[test]

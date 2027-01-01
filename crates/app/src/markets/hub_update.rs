@@ -430,8 +430,8 @@ pub fn show(cx: &mut Shared, ctx: &Context, data: &mut PageData) {
 }
 
 /// Saves the answer's books, histories, hub reads and route setting in one commit. A failing write
-/// leaves nothing of this update, and the caller shows one notice. Items that failed this run keep their earlier saved entry, and
-/// their books are never written over.
+/// leaves nothing of this update, and the caller shows one notice. Items that failed this run keep
+/// their earlier saved entry, and their books are never written over.
 fn save(
     cx: &mut Shared,
     done: &Done,
