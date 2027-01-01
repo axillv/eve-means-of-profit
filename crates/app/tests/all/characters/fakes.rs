@@ -134,6 +134,8 @@ pub(super) struct FakeEve {
     pub(super) cancels_alone: bool,
     /// The fake's wait for the browser panics.
     pub(super) panics: bool,
+    /// The fake's login fails because the PC clock is this many seconds ahead.
+    pub(super) clock_ahead: Option<u64>,
     pub(super) log: Arc<Mutex<Log>>,
 }
 
@@ -155,6 +157,7 @@ impl FakeEve {
             next_logins: Arc::default(),
             cancels_alone: false,
             panics: false,
+            clock_ahead: None,
             log: Arc::new(Mutex::new(Log::default())),
         }
     }
@@ -225,6 +228,9 @@ impl EveAccess for FakeEve {
     fn finish_login(&mut self, code: &str) -> Result<Character, EsiError> {
         if code != "the code" {
             return Err(EsiError::StateMismatch);
+        }
+        if let Some(seconds) = self.clock_ahead {
+            return Err(EsiError::ClockAhead { seconds });
         }
         let mut next = self
             .next_logins

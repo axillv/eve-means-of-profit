@@ -930,6 +930,10 @@ fn run_login(
     };
     match finished {
         Ok(character) => Msg::LoggedIn(character),
+        // The text is whole by itself: it says what to do.
+        Err(error @ EsiError::ClockAhead { .. }) => {
+            Msg::LoginEnded(Notice::error(error.to_string()))
+        }
         Err(error) => Msg::LoginEnded(Notice::error(format!("Could not log in: {error}"))),
     }
 }

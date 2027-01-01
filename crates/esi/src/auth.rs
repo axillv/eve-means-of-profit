@@ -186,7 +186,13 @@ impl Auth {
             start.pkce.verifier(),
             now,
         )?;
-        let claims = self.verify(tokens.access.as_str(), now)?;
+        let access = tokens.access.as_str();
+        let claims = match self.verify(access, now) {
+            // EVE sent this token a moment ago, so it is the PC clock that is wrong.
+            Err(error @ EsiError::BadToken("expiry")) => Err(jwt::seconds_ahead(access, now)
+                .map_or(error, |seconds| EsiError::ClockAhead { seconds })),
+            result => result,
+        }?;
         self.ask_again();
         // A refused save must not stop the login: the key is kept to retry and to renew with.
         self.save_key(claims.character_id, tokens.refresh, now);
