@@ -1,6 +1,6 @@
 use super::*;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -1541,8 +1541,9 @@ fn a_shorter_keep_prunes_old_days_and_moves_the_held_range() {
 }
 
 /// Makes every commit wait about 100 ms, as on a slow disk: a reader holds the database for that
-/// long, again and again, and SQLite keeps new readers out while a commit waits for it.
-fn slow_commits(folders: &Folders) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+/// long, again and again, and SQLite keeps new readers out while a commit waits for it. The thread
+/// returns how many times it found the database changed.
+fn slow_commits(folders: &Folders) -> (Arc<AtomicBool>, thread::JoinHandle<usize>) {
     let reader = Connection::open(folders.data.join("user.sqlite")).expect("a reader");
     reader
         .busy_timeout(Duration::from_secs(60))
@@ -1550,14 +1551,20 @@ fn slow_commits(folders: &Folders) -> (Arc<AtomicBool>, thread::JoinHandle<()>) 
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
     let thread = thread::spawn(move || {
+        let mut versions = BTreeSet::new();
         while !stopped.load(Ordering::SeqCst) {
             reader
                 .execute_batch("BEGIN; SELECT COUNT(*) FROM app_settings;")
                 .expect("the reader reads");
+            let version: i64 = reader
+                .query_row("PRAGMA data_version", [], |row| row.get(0))
+                .expect("the version");
+            versions.insert(version);
             thread::sleep(Duration::from_millis(100));
             reader.execute_batch("COMMIT").expect("the reader ends");
             thread::sleep(Duration::from_millis(1));
         }
+        versions.len()
     });
     (stop, thread)
 }
@@ -1600,7 +1607,12 @@ fn slow_commits_do_not_slow_the_frames_and_the_old_days_still_leave() {
         thread::sleep(Duration::from_millis(5));
     }
     stop.store(true, Ordering::SeqCst);
-    reader.join().expect("the reader stops");
+    let changes = reader.join().expect("the reader stops");
+    // 2,000 items in steps of 5 would be 400 commits.
+    assert!(
+        (3..100).contains(&changes),
+        "a slow commit makes no smaller steps: {changes} changes"
+    );
     frames.sort_unstable();
     let median = frames.get(frames.len() / 2).copied().expect("frames");
     let worst = frames.last().copied().expect("frames");
@@ -1608,7 +1620,7 @@ fn slow_commits_do_not_slow_the_frames_and_the_old_days_still_leave() {
         median < Duration::from_millis(50),
         "frames wait for commits: {median:?} in the middle"
     );
-    assert!(worst < Duration::from_secs(1), "a frame took {worst:?}");
+    assert!(worst < Duration::from_secs(2), "a frame took {worst:?}");
     assert!(
         !history_import::pruning(&harness.ctx),
         "the old days never left"

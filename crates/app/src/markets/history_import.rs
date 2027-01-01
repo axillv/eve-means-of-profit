@@ -42,10 +42,10 @@ const IDLE_GAP_SECS: i64 = 60;
 const RETRY_GAP_SECS: i64 = 3_600;
 /// How long one job drops rows before the worker's other jobs get their turn.
 const PRUNE_SLICE: Duration = Duration::from_secs(2);
-/// The fewest and most item ids one step covers, and where the first starts. Each step is one
+/// The fewest and most item ids one step covers, and where each pass starts. Each step is one
 /// transaction.
 const PRUNE_ITEMS_MIN: TypeId = 5;
-const PRUNE_ITEMS_MAX: TypeId = 400;
+const PRUNE_ITEMS_MAX: TypeId = 200;
 const PRUNE_ITEMS_START: TypeId = 40;
 /// The seconds one [`hold`] lasts without another.
 const HOLD_SECS: i64 = 2;
@@ -186,7 +186,7 @@ struct Inner {
     pruning: Option<Pruning>,
     /// The job that drops them, while it waits for the worker or is on it.
     prune_job: Option<PruneStage>,
-    /// The item ids the next step covers, kept from one job to the next.
+    /// The item ids the next step covers, kept from one job to the next of the same pass.
     prune_items: TypeId,
     /// Why the last job that dropped rows stopped, until a later one drops them all.
     prune_failure: Option<String>,
@@ -790,6 +790,8 @@ fn start_prune(handle: &Handle, wanted: &Wanted, today: i64) {
     }
     let mut inner = lock(&handle.inner);
     inner.pruned = None;
+    // A light pass leaves a large step, which could hold the write lock long in a heavy one.
+    inner.prune_items = PRUNE_ITEMS_START;
     inner.pruning = Some(Pruning {
         wanted: wanted.clone(),
         today,
@@ -3180,12 +3182,17 @@ mod tests {
         lock(&held.inner).pruned = Some((400, year.clone()));
         start_prune(&held, &year, 400);
         assert!(lock(&held.inner).pruning.is_none(), "done today");
+        lock(&held.inner).prune_items = PRUNE_ITEMS_MAX;
         start_prune(&held, &month, 400);
         // The player takes it back while the days are still leaving.
         start_prune(&held, &year, 400);
         let inner = lock(&held.inner);
         let going = inner.pruning.as_ref().expect("a new pass");
         assert_eq!(going.wanted, year);
+        assert_eq!(
+            inner.prune_items, PRUNE_ITEMS_START,
+            "each pass starts small"
+        );
     }
 
     #[test]
@@ -4055,7 +4062,7 @@ mod tests {
         assert_eq!(next_items(40, Duration::from_millis(51)), 20);
         assert_eq!(next_items(6, Duration::from_secs(1)), 5);
         assert_eq!(next_items(20, Duration::from_millis(24)), 25);
-        assert_eq!(next_items(390, Duration::from_millis(1)), 400);
+        assert_eq!(next_items(190, Duration::from_millis(1)), 200);
         assert_eq!(next_items(20, Duration::from_millis(50)), 20);
     }
 }
