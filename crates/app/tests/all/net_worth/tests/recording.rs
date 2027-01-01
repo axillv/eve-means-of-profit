@@ -884,3 +884,27 @@ fn fetched_empty_assets_and_jobs_are_known_zero_with_no_incomplete_hover() {
         "a known zero has no hover"
     );
 }
+
+#[test]
+fn a_plex_price_that_keeps_failing_is_said_once() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    let plex = FakePlex::page(503, None, "");
+    harness.state_mut().shared_mut().plex_http = Arc::new(plex.clone());
+    wait_for_no_request(&mut harness);
+    for data in [main_data(), main_holding_plex()] {
+        harness.state_mut().shared_mut().session.replace(data);
+        harness.run();
+        wait_for_no_request(&mut harness);
+    }
+    assert_eq!(plex.asked().len(), 2);
+    let said = harness
+        .state_mut()
+        .shared_mut()
+        .notices
+        .iter()
+        .filter(|notice| notice.text.starts_with("Could not fetch the PLEX price: "))
+        .map(|notice| notice.times())
+        .sum::<u32>();
+    assert_eq!(said, 1);
+}

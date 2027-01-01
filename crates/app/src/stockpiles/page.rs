@@ -31,6 +31,7 @@ use crate::kit::frame::{self, FooterButton, FooterClicks, Header, Pair, ValueTon
 use crate::kit::marks::{self, State as MarkState, Tone};
 use crate::kit::notes::{self, DetailLine, DetailReceipt, ValueTone as NoteTone};
 use crate::kit::numbers;
+use crate::session::lock_said;
 use crate::status::Notice;
 use crate::table::Table;
 use crate::table::model::{Cell, Column, ColumnKind, Direction, Row as TableRow, SortKey};
@@ -108,12 +109,18 @@ pub(crate) fn show(page: &mut StockpilesPage, ui: &mut Ui, cx: &mut Shared) {
 
     let recipes = match cx.sde.as_ref() {
         Some(sde) => match page.recipes(sde) {
-            Ok(recipes) => Some(recipes),
+            Ok(recipes) => {
+                lock_said(&cx.session.said()).recipes = false;
+                Some(recipes)
+            }
             Err(error) => {
-                push_error(
-                    &mut cx.notices,
-                    format!("Could not read the recipes: {error}"),
-                );
+                // Drawn every frame: said once, so that Dismiss removes it.
+                if !std::mem::replace(&mut lock_said(&cx.session.said()).recipes, true) {
+                    push_error(
+                        &mut cx.notices,
+                        format!("Could not read the recipes: {error}"),
+                    );
+                }
                 None
             }
         },
