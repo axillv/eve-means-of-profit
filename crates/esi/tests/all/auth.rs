@@ -552,6 +552,109 @@ mod tests {
         assert_eq!(single.name, "Test Pilot");
     }
 
+    /// EVE's time when it issued the tokens of the clock tests.
+    const ISSUED: i64 = EXPIRES - 1_199;
+
+    fn issued_claims(id: u64) -> Value {
+        let mut claims = standard(&format!("CHARACTER:EVE:{id}"));
+        claims["iat"] = json!(ISSUED);
+        claims
+    }
+
+    fn login_at(token: &str, now: i64) -> (Setup, Result<Character, EsiError>) {
+        let mut setup = setup(vec![token_reply(token, "R2"), jwks_reply()]);
+        seed_character(setup.dir.path(), "ok");
+        setup.store.seed(CHARACTER, "R1");
+        let result = setup.auth.finish_login(&start(), "code", now);
+        (setup, result)
+    }
+
+    #[test]
+    fn a_login_with_the_pc_clock_ahead_says_how_far() {
+        let token = sign(Key::Rs, &issued_claims(CHARACTER));
+        let cases = [
+            (3_420, "57 minutes"),
+            (3_600, "1 hour"),
+            (3_629, "1 hour"),
+            (3_630, "61 minutes"),
+            (5_369, "89 minutes"),
+            (5_370, "2 hours"),
+            (5_400, "2 hours"),
+            (170_999, "47 hours"),
+            (171_000, "2 days"),
+            (259_200, "3 days"),
+        ];
+        for (ahead, amount) in cases {
+            let (setup, result) = login_at(&token, ISSUED + ahead);
+            let error = result.expect_err("the token looks expired");
+            assert_eq!(
+                error.to_string(),
+                format!("Your PC clock is {amount} ahead. Set it right, then log in again."),
+                "{ahead} s"
+            );
+            // The saved login is left as it was.
+            assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R1"));
+            let rows = read_rows(setup.dir.path());
+            assert_eq!(rows["characters"].as_array().map(Vec::len), Some(1));
+            assert_eq!(rows["characters"][0]["login"], "ok");
+        }
+    }
+
+    #[test]
+    fn a_login_with_a_right_pc_clock_works() {
+        let token = sign(Key::Rs, &issued_claims(CHARACTER));
+        let (setup, result) = login_at(&token, ISSUED + 2);
+        assert_eq!(result.expect("login").login, Login::Ok);
+        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("R2"));
+    }
+
+    #[test]
+    fn an_expired_token_without_an_issue_time_fails_the_expiry_check() {
+        let (_setup, result) = login_at(&character_token(), ISSUED + 3_600);
+        assert!(matches!(result, Err(EsiError::BadToken("expiry"))));
+    }
+
+    #[test]
+    fn a_forged_token_fails_its_check_before_any_clock_text() {
+        let forged = sign(Key::RsOther, &issued_claims(CHARACTER));
+        let (_setup, result) = login_at(&forged, ISSUED + 3_600);
+        assert!(matches!(result, Err(EsiError::BadToken("signature"))));
+
+        let mut claims = issued_claims(CHARACTER);
+        claims["aud"] = json!(["other-app", "EVE Online"]);
+        let (_setup, result) = login_at(&sign(Key::Rs, &claims), ISSUED + 3_600);
+        assert!(matches!(result, Err(EsiError::BadToken("audience"))));
+    }
+
+    #[test]
+    fn renewals_work_with_the_pc_clock_ahead_and_keep_every_login() {
+        let mut setup = setup(vec![
+            token_reply(&sign(Key::Rs, &issued_claims(CHARACTER)), "A1"),
+            jwks_reply(),
+            token_reply(&sign(Key::Rs, &issued_claims(OTHER)), "B1"),
+            token_reply(&sign(Key::Rs, &issued_claims(CHARACTER)), "A2"),
+            token_reply(&sign(Key::Rs, &issued_claims(OTHER)), "B2"),
+        ]);
+        for code in ["a", "b"] {
+            setup
+                .auth
+                .finish_login(&start(), code, ISSUED)
+                .expect("login with a right clock");
+        }
+
+        // The clock then runs an hour ahead. A renewal does not compare EVE's token with it.
+        for id in [CHARACTER, OTHER] {
+            setup
+                .auth
+                .access_token(id, ISSUED + 3_600)
+                .expect("renewed");
+        }
+        assert_eq!(setup.store.holds(CHARACTER).as_deref(), Some("A2"));
+        assert_eq!(setup.store.holds(OTHER).as_deref(), Some("B2"));
+        let logins: Vec<Login> = setup.auth.characters().iter().map(|c| c.login).collect();
+        assert_eq!(logins, [Login::Ok, Login::Ok]);
+    }
+
     #[test]
     fn es256_tokens_are_accepted() {
         let keys = Jwks::parse(JWKS).expect("keys");
