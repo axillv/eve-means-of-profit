@@ -1303,7 +1303,8 @@ fn disk_card(
             let now = rows_held
                 .and_then(|rows| rows.as_ref().ok())
                 .and_then(|rows| rows.checked_mul(DAY_ROW_BYTES));
-            let planned = planned_total(snapshot);
+            // Until the rows are counted, the stored size could be the larger one.
+            let planned = rows_held.and_then(|_| planned_total(snapshot));
             match planned.map(|future| now.map_or(future, |bytes| future.max(bytes))) {
                 Some(bytes) => {
                     parts::value(ui, style, &parts::sized(&size_text(bytes), sep));

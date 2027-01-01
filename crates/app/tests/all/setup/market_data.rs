@@ -783,6 +783,8 @@ fn the_window_never_counts_the_stored_rows_itself() {
     let folders = Folders::new();
     with_amarr(&folders);
     seed_sales_history(&folders);
+    // 30 days of these rows come to less than is stored.
+    save(&folders, KEY_ROWS_A_DAY, "10000002=10126,10000043=4936");
     let mut harness = start_before_setup(&folders, vec2(1280.0, 1400.0));
     // The worker is kept busy, so a count shown now could only be the window's own.
     let (release, held) = std::sync::mpsc::channel::<()>();
@@ -800,6 +802,10 @@ fn the_window_never_counts_the_stored_rows_itself() {
 
     assert!(shown(&harness, "Disk space"));
     assert!(!shown(&harness, "19.8 MB"), "no frame counts the rows");
+    assert!(
+        !shown(&harness, "18.9 MB"),
+        "At most waits for the stored size"
+    );
 
     release.send(()).expect("the worker waits");
     crate::ui::wait_for_app(&mut harness);
