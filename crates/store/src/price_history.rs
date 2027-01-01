@@ -446,8 +446,8 @@ impl Store {
     /// Runs `work` inside one write transaction that starts at once, and commits it when `work`
     /// returns `Ok`. A failure in `work` or in the commit rolls the transaction back. Methods that
     /// open a transaction of their own cannot be used inside. Those that open none or only a
-    /// savepoint can: the settings, forgetting a region's history, saving an order book, a day
-    /// history or a hub read, and reading a hub and its sales.
+    /// savepoint can: the settings, forgetting a region's history, dropping old days, saving an
+    /// order book, a day history or a hub read, and reading a hub and its sales.
     pub fn in_one_save<T, E>(
         &mut self,
         work: impl FnOnce(&mut Store) -> std::result::Result<T, E>,
@@ -945,7 +945,7 @@ impl Store {
         types: RangeInclusive<TypeId>,
     ) -> Result<u64> {
         let changes = self.conn.total_changes();
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         let only = prepare_prune(&tx, area, before_day, longer)?;
         let removed = tx.execute(
             &format!("DELETE FROM market_history WHERE type_id BETWEEN ?3 AND ?4 AND {DROPPED}"),
@@ -2417,6 +2417,31 @@ mod tests {
         assert_eq!(removed, 4);
         assert_eq!(days_of(&store, 34, FORGE_REGION), [104]);
         assert_eq!(days_of(&store, 35, FORGE_REGION).len(), 5);
+    }
+
+    #[test]
+    fn prunes_in_one_save_go_together_or_not_at_all() {
+        let (_dir, _path, mut store) = open_temp();
+        three_regions(&mut store);
+        let prune = |store: &mut Store| -> Result<u64> {
+            let none = BTreeMap::new();
+            let one = store.prune_region_history(FORGE_REGION, 103, &none, 0..=TypeId::MAX)?;
+            let others = store.prune_other_regions(&[FORGE_REGION], 104, &none, 0..=TypeId::MAX)?;
+            Ok(one + others)
+        };
+        let revision = store.revision();
+
+        let failed = store.in_one_save(|store| {
+            prune(store)?;
+            Err::<(), _>(StoreError::NotFound)
+        });
+        assert!(matches!(failed, Ok(Err(StoreError::NotFound))));
+        assert_eq!(store.day_history_rows().expect("rows"), 30);
+
+        let removed = store.in_one_save(prune).expect("commit").expect("prune");
+        assert_eq!(removed, 6 + 16);
+        assert_eq!(store.day_history_rows().expect("rows"), 8);
+        assert_eq!(store.revision(), revision, "no page shows what left");
     }
 
     #[test]
