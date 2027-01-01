@@ -70,6 +70,18 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' && (steps.deps.outcome == 'success' || steps.deps.outcome == 'skipped') }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # Temporary: a Windows test program has ended with a memory access error (0xc0000005)
+      # and no failed test. These steps keep a dump of it and print where it stopped.
+      - name: Keep crash dumps
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $reporting = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting'
+          New-Item -Path "$reporting\LocalDumps" -Force | Out-Null
+          Set-ItemProperty -Path $reporting -Name Disabled -Type DWord -Value 0
+          Set-ItemProperty -Path "$reporting\LocalDumps" -Name DumpFolder -Type ExpandString -Value "$env:RUNNER_TEMP\dumps"
+          Set-ItemProperty -Path "$reporting\LocalDumps" -Name DumpType -Type DWord -Value 1
+
       - name: Test
         id: test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.toolchain.outcome == 'success' && (steps.deps.outcome == 'success' || steps.deps.outcome == 'skipped') }}
@@ -78,6 +90,29 @@ jobs:
           # whole test program (exit code 2173) while tests draw side by side.
           WGPU_VALIDATION: "0"
         run: cargo test --workspace --locked --no-fail-fast
+
+      - name: Show where a test program crashed
+        if: ${{ failure() && runner.os == 'Windows' && steps.test.outcome == 'failure' }}
+        shell: pwsh
+        run: |
+          $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+          $dumps = @(Get-ChildItem "$env:RUNNER_TEMP\dumps\*.dmp" -ErrorAction SilentlyContinue)
+          Write-Output "dumps: $($dumps.Count), debugger found: $(Test-Path $cdb)"
+          if (Test-Path $cdb) {
+            foreach ($dump in $dumps) {
+              Write-Output "== $($dump.Name)"
+              & $cdb -z $dump.FullName -y "$PWD\target\debug\deps" -c ".ecxr; k 80; ~*k 40; lm; q"
+            }
+          }
+
+      - name: Upload crash dumps
+        if: ${{ failure() && runner.os == 'Windows' && steps.test.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: crash-dumps
+          path: ${{ runner.temp }}/dumps/*.dmp
+          if-no-files-found: ignore
+          retention-days: 3
 
       - name: Upload picture differences
         if: ${{ failure() && steps.test.outcome == 'failure' }}
