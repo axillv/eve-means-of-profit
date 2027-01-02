@@ -19,14 +19,14 @@ pub struct Sde {
     /// Every item asked for so far, `None` for one the database does not hold. The database never
     /// changes while it is open (an update is a new file and a new handle), so these stay right.
     items: RefCell<HashMap<TypeId, Option<Item>>>,
+    /// The item reads that reached the database.
+    #[cfg(test)]
+    item_reads: std::cell::Cell<u64>,
     /// The build, once it has been read.
     build: OnceCell<SdeBuild>,
     /// Every system and station name asked for so far, kept like the items.
     pub(crate) systems: RefCell<HashMap<u32, Option<SolarSystem>>>,
     pub(crate) station_names: RefCell<HashMap<i64, Option<String>>>,
-    /// The item reads that reached the database.
-    #[cfg(test)]
-    item_reads: std::cell::Cell<u64>,
 }
 
 /// The build the database was imported from.
@@ -70,16 +70,16 @@ impl Sde {
         Ok(Self {
             conn,
             items: RefCell::default(),
+            #[cfg(test)]
+            item_reads: std::cell::Cell::new(0),
             build: OnceCell::new(),
             systems: RefCell::default(),
             station_names: RefCell::default(),
-            #[cfg(test)]
-            item_reads: std::cell::Cell::new(0),
         })
     }
 
-    /// The build this database holds. The database is read the first time only.
     pub fn build(&self) -> Result<SdeBuild, SdeError> {
+        // The database is read the first time only.
         if let Some(build) = self.build.get() {
             return Ok(build.clone());
         }
