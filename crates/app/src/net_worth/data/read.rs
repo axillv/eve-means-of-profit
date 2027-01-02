@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use mop_core::industry::TypeId;
-use mop_core::net_worth::{CharacterKey, Part};
+use mop_core::net_worth::{CharacterKey, Part, joined};
 use mop_sde::query::Sde;
 use mop_store::Store;
 use mop_store::net_worth::Account;
@@ -25,6 +25,8 @@ pub struct Read {
     pub price_error: Option<String>,
     /// Every character with any record, ids first then names.
     pub characters: Vec<CharacterKey>,
+    /// The id of each known character's name, as the records were read with.
+    pub known: BTreeMap<String, u64>,
     /// The player's accounts, by name.
     pub accounts: Vec<Account>,
     /// The names of the last point's unpriced types; one the game data does not hold is absent.
@@ -34,8 +36,15 @@ pub struct Read {
 /// Reads the net worth range from `from` to `now` with its own connections.
 ///
 /// The store opens as the Wallet page's history read does. The game data is opened only when its
-/// file exists, and a failed open is an error. Every part is shown and the PLEX vault counts.
-pub fn read(user_db: &Path, sde_path: &Path, from: i64, now: i64) -> Result<Read, String> {
+/// file exists, and a failed open is an error. Every part is shown and the PLEX vault counts. A
+/// record that names a character in `known` counts as that character's.
+pub fn read(
+    user_db: &Path,
+    sde_path: &Path,
+    from: i64,
+    now: i64,
+    known: &BTreeMap<String, u64>,
+) -> Result<Read, String> {
     let mut store = Store::open(user_db, now)
         .map_err(|error| format!("Could not open the store: {error}"))?
         .store;
@@ -56,11 +65,17 @@ pub fn read(user_db: &Path, sde_path: &Path, from: i64, now: i64) -> Result<Read
         &shown,
         true,
         &BTreeSet::new(),
+        known,
     )?;
-    let hidden = load_hidden(&mut store, sde.as_ref())?;
-    let characters = store
+    let hidden = load_hidden(&mut store, sde.as_ref(), known)?;
+    let characters: Vec<CharacterKey> = store
         .net_worth_characters()
-        .map_err(|error| format!("Could not read the net worth characters: {error}"))?;
+        .map_err(|error| format!("Could not read the net worth characters: {error}"))?
+        .iter()
+        .map(|key| joined(key, known))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let accounts = store
         .accounts()
         .map_err(|error| format!("Could not read the accounts: {error}"))?;
@@ -81,6 +96,7 @@ pub fn read(user_db: &Path, sde_path: &Path, from: i64, now: i64) -> Result<Read
         hidden,
         price_error: loaded.error,
         characters,
+        known: known.clone(),
         accounts,
         names,
     })

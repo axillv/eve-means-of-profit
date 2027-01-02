@@ -15,7 +15,9 @@ use crate::migrate::Store;
 use crate::plans::SellMode;
 use crate::settings::{bad_value, clear_setting_in, read_setting, write_setting};
 use crate::trade_routes::{DEFAULT_FROM_STATION, DEFAULT_TO_STATION};
-use crate::{bad_code, clean_name, ensure_free, from_stored, id_names, missing_reference};
+use crate::{
+    bad_code, clean_name, ensure_free, from_stored, id_names, missing_reference, to_stored_u64,
+};
 
 const TABLE: &str = "hubs";
 const STOCK: &str = "hub_stock_items";
@@ -77,6 +79,8 @@ pub enum Hauling {
 pub struct Hub {
     pub id: i64,
     pub name: String,
+    /// The character whose fees the hub uses; `None` means Best skilled.
+    pub seller: Option<u64>,
     pub from_station: i64,
     pub to_station: i64,
     pub buy_style: BuyStyle,
@@ -110,6 +114,7 @@ impl Default for Hub {
         Self {
             id: 0,
             name: String::new(),
+            seller: None,
             from_station: DEFAULT_FROM_STATION,
             to_station: DEFAULT_TO_STATION,
             buy_style: BuyStyle::SellOrders,
@@ -258,13 +263,14 @@ struct RawHub {
     own_minimum: Option<i64>,
     own_max_m3: Option<i64>,
     own_max_collateral: Option<i64>,
+    seller: Option<i64>,
 }
 
 const HUB_COLUMNS: &str = "id, name, from_station, to_station, buy_style, sell_style, fill_days, \
     buy_structure_fee, sell_structure_fee, stock_days, max_per_item, min_sold_day, rate_mode, \
     price_mode, top_n, cargo_m3, budget, outbid, undercut, hauling, service, own_per_m3, \
     own_per_jump, own_per_contract, own_collateral_ppm, own_minimum, own_max_m3, \
-    own_max_collateral";
+    own_max_collateral, seller";
 
 fn raw_hub(row: &Row<'_>) -> rusqlite::Result<RawHub> {
     Ok(RawHub {
@@ -296,6 +302,7 @@ fn raw_hub(row: &Row<'_>) -> rusqlite::Result<RawHub> {
         own_minimum: row.get(25)?,
         own_max_m3: row.get(26)?,
         own_max_collateral: row.get(27)?,
+        seller: row.get(28)?,
     })
 }
 
@@ -338,9 +345,14 @@ impl RawHub {
                 from_stored::<u32>(value, TABLE, id, "own_collateral_ppm").map(Rate::from_ppm)
             })
             .transpose()?;
+        let seller = self
+            .seller
+            .map(|value| from_stored::<u64>(value, TABLE, id, "seller"))
+            .transpose()?;
         Ok(Hub {
             id,
             name: self.name,
+            seller,
             from_station: self.from_station,
             to_station: self.to_station,
             buy_style,
@@ -370,6 +382,16 @@ impl RawHub {
                 max_collateral: self.own_max_collateral.map(Money::from_ten_thousandths),
             },
         })
+    }
+}
+
+fn seller_value(seller: Option<u64>) -> Result<Option<i64>> {
+    match seller {
+        None => Ok(None),
+        Some(0) => Err(StoreError::BadData(
+            "hub: seller 0 is not a character".to_owned(),
+        )),
+        Some(id) => Ok(Some(to_stored_u64(id)?)),
     }
 }
 
@@ -458,15 +480,16 @@ impl Store {
             name,
             ..Hub::default()
         };
+        let seller = seller_value(hub.seller)?;
         tx.execute(
             "INSERT INTO hubs \
                 (name, from_station, to_station, buy_style, sell_style, fill_days, \
                     buy_structure_fee, sell_structure_fee, stock_days, max_per_item, \
                     min_sold_day, rate_mode, price_mode, top_n, cargo_m3, budget, outbid, \
                     undercut, hauling, service, own_per_m3, own_per_jump, own_per_contract, \
-                    own_collateral_ppm, own_minimum, own_max_m3, own_max_collateral) \
+                    own_collateral_ppm, own_minimum, own_max_m3, own_max_collateral, seller) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-                    ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+                    ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
             params![
                 hub.name,
                 hub.from_station,
@@ -495,6 +518,7 @@ impl Store {
                 hub.own_rates.minimum.map(Money::ten_thousandths),
                 hub.own_rates.max_m3.map(Volume::ten_thousandths),
                 hub.own_rates.max_collateral.map(Money::ten_thousandths),
+                seller,
             ],
         )
         .map_err(missing_reference)?;
@@ -506,6 +530,7 @@ impl Store {
     /// Saves every setting of an existing hub.
     pub fn save_hub(&mut self, hub: &Hub) -> Result<()> {
         let name = clean_name(&hub.name)?;
+        let seller = seller_value(hub.seller)?;
         let tx = self.conn.transaction()?;
         let taken = id_names(&tx, "SELECT id, name FROM hubs", [])?;
         ensure_free(&taken, &name, Some(hub.id))?;
@@ -518,8 +543,8 @@ impl Store {
                     cargo_m3 = ?15, budget = ?16, outbid = ?17, undercut = ?18, hauling = ?19, \
                     service = ?20, own_per_m3 = ?21, own_per_jump = ?22, \
                     own_per_contract = ?23, own_collateral_ppm = ?24, own_minimum = ?25, \
-                    own_max_m3 = ?26, own_max_collateral = ?27 \
-                 WHERE id = ?28",
+                    own_max_m3 = ?26, own_max_collateral = ?27, seller = ?28 \
+                 WHERE id = ?29",
                 params![
                     name,
                     hub.from_station,
@@ -548,6 +573,7 @@ impl Store {
                     hub.own_rates.minimum.map(Money::ten_thousandths),
                     hub.own_rates.max_m3.map(Volume::ten_thousandths),
                     hub.own_rates.max_collateral.map(Money::ten_thousandths),
+                    seller,
                     hub.id,
                 ],
             )
@@ -902,6 +928,7 @@ mod tests {
         assert_eq!(read.undercut, Reach::Market);
         assert_eq!(read.hauling, Hauling::NotCounted);
         assert_eq!(read.service, None);
+        assert_eq!(read.seller, None);
         assert_eq!(read.own_rates, RateCard::default());
         assert!(matches!(
             store.add_hub(" jita to amarr "),
@@ -930,6 +957,7 @@ mod tests {
         let hub = Hub {
             id,
             name: "Main".to_owned(),
+            seller: Some(90_000_001),
             from_station: DEFAULT_TO_STATION,
             to_station: DEFAULT_FROM_STATION,
             buy_style: BuyStyle::BuyOrder,
@@ -988,6 +1016,27 @@ mod tests {
             }),
             Err(StoreError::NotFound)
         ));
+    }
+
+    #[test]
+    fn the_seller_defaults_none_saves_and_clears() {
+        let (_dir, _path, mut store) = open_temp();
+        let id = store.add_hub("Main").expect("add");
+        let mut hub = store.hub(id).expect("read");
+        assert_eq!(hub.seller, None);
+
+        hub.seller = Some(90_000_001);
+        store.save_hub(&hub).expect("save seller");
+        assert_eq!(store.hub(id).expect("read").seller, Some(90_000_001));
+        assert_eq!(store.hubs().expect("list")[0].seller, Some(90_000_001));
+
+        hub.seller = None;
+        store.save_hub(&hub).expect("clear seller");
+        assert_eq!(store.hub(id).expect("read").seller, None);
+
+        hub.seller = Some(0);
+        assert!(matches!(store.save_hub(&hub), Err(StoreError::BadData(_))));
+        assert_eq!(store.hub(id).expect("read").seller, None);
     }
 
     #[test]

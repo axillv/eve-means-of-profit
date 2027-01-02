@@ -249,9 +249,24 @@ mod tests {
         )
     }
 
+    /// A gzipped tar holding `bytes` as one file called `name`.
+    fn tar_gz(name: &str, bytes: &[u8]) -> Vec<u8> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o755);
+        header.set_size(bytes.len() as u64);
+        builder.append_data(&mut header, name, bytes).unwrap();
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
     fn release_of(version_text: &str, bytes: &[u8]) -> Release {
+        release_for(version_text, Platform::LinuxAppImage, bytes)
+    }
+
+    fn release_for(version_text: &str, platform: Platform, bytes: &[u8]) -> Release {
         let version = version(version_text);
-        let file = program_name(version, Platform::LinuxAppImage);
+        let file = program_name(version, platform);
         Release {
             version,
             notes: String::new(),
@@ -331,6 +346,61 @@ mod tests {
                 from: version("0.1.0"),
                 to: version("0.2.0"),
                 program: app.program,
+                stage: Stage::Installed,
+                restart: false,
+            }))
+        );
+        let mut names: Vec<String> = fs::read_dir(&update)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["pending.txt".to_owned(), PREVIOUS_DIR.to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_plain_program_updates_from_its_archive() {
+        let app = App::new();
+        let program = app.program.with_file_name("eve-means-of-profit");
+        fs::rename(&app.program, &program).unwrap();
+        let folder = "eve-means-of-profit-0.2.0-linux-x86_64";
+        let archive = program_name(version("0.2.0"), Platform::LinuxPlain);
+        let body = tar_gz(&format!("{folder}/eve-means-of-profit"), BYTES);
+        let (key, signature) = signed(&body, &trusted_comment(version("0.2.0"), &archive));
+        let fetch = FakeFetch::new(signature, &body);
+        let target = Target::LinuxProgram(program.clone());
+        let release = release_for("0.2.0", Platform::LinuxPlain, &body);
+        let here = Here {
+            running: version("0.1.0"),
+            platform: target.platform(),
+            target: &target,
+            public_key: &key,
+        };
+        let update = app.update_dir();
+
+        let result = install_release(&fetch, &release, &here, &update, &mut |_done, _total| {});
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(fs::read(&program).unwrap(), BYTES);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&program).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+        assert_eq!(
+            fs::read(update.join(PREVIOUS_DIR).join("eve-means-of-profit")).unwrap(),
+            b"old"
+        );
+        assert_eq!(
+            pending::read(&update),
+            Ok(Some(Pending {
+                from: version("0.1.0"),
+                to: version("0.2.0"),
+                program,
                 stage: Stage::Installed,
                 restart: false,
             }))

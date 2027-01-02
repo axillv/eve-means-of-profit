@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use egui::{Id, RichText, Ui};
+use egui::{Id, RichText, ScrollArea, Ui};
 use mop_core::industry::TypeId;
 use mop_core::plan::{Plan, PlanProduct};
 use mop_store::{PlanRecord, PlanSummary};
@@ -11,6 +11,9 @@ use mop_store::{PlanRecord, PlanSummary};
 use super::grouped;
 use crate::Shared;
 use crate::build::state::{plan_for, plan_with_products, report};
+
+/// A screen lower than this, in points, shows fewer plan lines before they scroll.
+const SHORT_SCREEN: f32 = 600.0;
 
 /// The text of one plan line, and how it is drawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,14 +77,26 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Shared, type_id: TypeId) {
     if lines.is_empty() {
         ui.label(RichText::new("No saved plan uses it.").color(cx.style.mute));
     }
-    for line in lines {
-        let colour = if line.muted {
-            cx.style.mute
-        } else {
-            cx.style.text
-        };
-        ui.label(RichText::new(line.text).color(colour));
-    }
+    // Many plans scroll, so the window stays on the screen.
+    let tallest = if ui.ctx().content_rect().height() < SHORT_SCREEN {
+        66.0
+    } else {
+        132.0
+    };
+    ScrollArea::vertical()
+        .id_salt("item panel plan lines")
+        .max_height(tallest)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for line in lines {
+                let colour = if line.muted {
+                    cx.style.mute
+                } else {
+                    cx.style.text
+                };
+                ui.label(RichText::new(line.text).color(colour));
+            }
+        });
 }
 
 /// One line per saved plan that uses the item. A plan that does not work out is listed too, in mute.

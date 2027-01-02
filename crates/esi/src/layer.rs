@@ -82,6 +82,8 @@ pub struct Layer<'a> {
     path: PathBuf,
     state: State,
     dirty: bool,
+    /// The errors EVE still allows in this window, from the last answer that said so.
+    errors_left: Option<u64>,
 }
 
 impl<'a> Layer<'a> {
@@ -108,7 +110,13 @@ impl<'a> Layer<'a> {
             path,
             state,
             dirty: false,
+            errors_left: None,
         })
+    }
+
+    /// The errors EVE still allows in this window, when its last answer to this layer said so.
+    pub(crate) fn errors_left(&self) -> Option<u64> {
+        self.errors_left
     }
 
     /// GET `path`. Pauses are checked before a fresh cache entry; no clock is read.
@@ -290,6 +298,7 @@ impl<'a> Layer<'a> {
         let response = self.http.send(request)?;
         let reset = wait_header(&response.headers, "x-esi-error-limit-reset");
         let remain = number_header(&response.headers, "x-esi-error-limit-remain");
+        self.errors_left = remain.or(self.errors_left);
         if response.status == 420 || remain.is_some_and(|left| left < ERROR_MARGIN) {
             self.state.stopped_until =
                 Some(pause_until(now, reset, route, "x-esi-error-limit-reset")?);

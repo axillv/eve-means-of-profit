@@ -1,7 +1,7 @@
 //! What a plan is costed from besides its own record: the saved facilities, freight services and
 //! skills, and the prices held. Read once each time the page is worked out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use mop_core::freight::{Packing, RateCard};
@@ -14,6 +14,7 @@ use mop_store::{FacilityCosts, FacilityRow, PlanRecord, RouteRow, ServiceRow, St
 
 use super::buy_list::{Bought, contract_line};
 use super::data::{FacilityOption, FreightChoice, Game, ServiceOption};
+use super::invention::InventorData;
 use super::prices::Held;
 use super::state::{push_error, type_name};
 use crate::Shared;
@@ -40,7 +41,7 @@ pub(crate) struct Sources {
     pub(crate) held: Arc<Held>,
     pub(crate) adjusted: BTreeMap<TypeId, Money>,
     pub(crate) rule: AttemptRule,
-    pub(crate) skills: BTreeMap<TypeId, u8>,
+    pub(crate) inventors: InventorData,
 }
 
 /// The value read, or its default with one notice that says what could not be read.
@@ -84,11 +85,52 @@ impl Sources {
                 AttemptRule::Expected
             }
         };
-        let skills = read(
+        let typed = read(
             cx.store.invention_skills(),
             "the invention skills",
             &mut cx.notices,
         );
+        let default = read(
+            cx.store.default_inventor(),
+            "the default inventor",
+            &mut cx.notices,
+        );
+        let reads = read(
+            cx.store.character_reads(),
+            "the characters",
+            &mut cx.notices,
+        );
+        let stored_names: BTreeMap<u64, String> = reads
+            .into_iter()
+            .map(|(id, read)| (id, read.name))
+            .collect();
+        let logged_in: Vec<(u64, String)> = cx
+            .session
+            .characters()
+            .iter()
+            .map(|character| (character.id, character.name.clone()))
+            .collect();
+        let mut ids: BTreeSet<u64> = logged_in.iter().map(|(id, _)| *id).collect();
+        ids.extend(stored_names.keys().copied());
+        let mut character_skills = BTreeMap::new();
+        for id in ids {
+            match cx.store.character_skills(id) {
+                Ok(skills) => {
+                    character_skills.insert(id, skills);
+                }
+                Err(error) => push_error(
+                    &mut cx.notices,
+                    format!("Could not read the characters' invention skills: {error}"),
+                ),
+            }
+        }
+        let inventors = InventorData {
+            default,
+            logged_in,
+            stored_names,
+            character_skills,
+            typed,
+        };
         Self {
             recipes: Arc::clone(&game.recipes),
             facilities,
@@ -98,7 +140,7 @@ impl Sources {
             held: cx.market.held(),
             adjusted: cx.industry.adjusted_prices(),
             rule,
-            skills,
+            inventors,
         }
     }
 

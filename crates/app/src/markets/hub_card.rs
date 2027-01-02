@@ -111,6 +111,8 @@ pub struct Card<'a> {
     pub net: Option<Money>,
     /// Fees of these days that could not be tied to one station.
     pub unmatched_fees: Option<Money>,
+    /// The seller's skills block shown in the 7d fees hover, when known.
+    pub fee_skills: Option<&'a str>,
     /// The fee bill: each fee's label and amount.
     pub fee_bill: &'a [(&'a str, Money)],
     /// Each character's share of the numbers.
@@ -324,6 +326,12 @@ pub fn number_hover(number: Number, card: &Card<'_>, sep: Separators) -> String 
         let value = short(unmatched, sep);
         text.push_str(&format!("\n\nNot tied to a market: {value}"));
     }
+    if number == Number::Fees
+        && let Some(skills) = card.fee_skills
+    {
+        text.push_str("\n\n");
+        text.push_str(skills);
+    }
     if number == Number::Fees && !card.fee_bill.is_empty() {
         text.push_str("\n\nFee bill");
         for &(label, amount) in card.fee_bill {
@@ -395,6 +403,7 @@ mod tests {
             fees: Some(whole_isk(4_100_000)),
             net: Some(whole_isk(182_300_000)),
             unmatched_fees: None,
+            fee_skills: None,
             fee_bill: &[],
             characters: &[],
             buy: "Sell orders",
@@ -584,6 +593,37 @@ mod tests {
         harness.get_by_label("Sell into buy orders").click();
         harness.run_steps(2);
         assert_eq!(action.get(), Action::Sell);
+    }
+
+    #[test]
+    fn the_fees_hover_adds_the_seller_skills_before_the_fee_bill() {
+        let mut card = sample_card();
+        let skills = "Skills: Kessa Dorn (Best skilled)\n\
+            Accounting V, Broker Relations V\n\
+            Amarr Empire 2.00, Emperor Family 0.00";
+        card.fee_skills = Some(skills);
+        let characters = [CharacterShare {
+            name: "Kessa Dorn",
+            sales: Some(whole_isk(3_200_000)),
+            fees: Some(whole_isk(3_200_000)),
+            net: None,
+        }];
+        let bill = [("Sales tax", whole_isk(2_700_000))];
+        card.characters = &characters;
+        card.fee_bill = &bill;
+        assert_eq!(
+            number_hover(Number::Fees, &card, Separators::CommaDot),
+            "7d fees by character\nKessa Dorn: 3.2M\n\n\
+             Skills: Kessa Dorn (Best skilled)\n\
+             Accounting V, Broker Relations V\n\
+             Amarr Empire 2.00, Emperor Family 0.00\n\n\
+             Fee bill\nSales tax: 2.7M"
+        );
+        assert_eq!(
+            number_hover(Number::Sales, &card, Separators::CommaDot),
+            "7d sales by character\nKessa Dorn: 3.2M",
+            "the skills are only on the 7d fees hover"
+        );
     }
 
     #[test]

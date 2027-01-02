@@ -1,10 +1,13 @@
 //! Records what each character holds when its data has changed, and the Forge prices of those
 //! items at that moment, so the net worth chart can value the past.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use egui::Context;
 use mop_core::contracts::{self, Contract, ContractList, ReadTimes};
 use mop_core::industry::{Activity, RecipeBook, TypeId};
 use mop_core::money::Money;
@@ -21,118 +24,413 @@ use mop_store::Store;
 use mop_store::price_history::PointPrices;
 
 use crate::Shared;
-use crate::session::Session;
-use crate::status::Notice;
+use crate::build::prices::Held;
+use crate::session::{Said, Session, lock_said};
+use crate::status::{Notice, logfile};
 
 /// The category of blueprints: their stacks are not valued.
 const CATEGORY_BLUEPRINT: u32 = 9;
 const TOO_LARGE: &str = "the sum is too large";
 
-/// Records the holdings of each character whose data changed since the last call, then copies the
-/// prices of the items of the latest point. The first call only fills `seen`, the revisions of the
-/// characters seen so far. `started` is kept apart from `seen`: a first call that sees no
-/// characters still counts as the first call, so the characters that appear later are recorded.
-pub fn tick(shared: &mut Shared, seen: &mut BTreeMap<u64, u64>, started: &mut bool) {
+/// How long a change that could not be read for waits before it is tried again. Each try ends
+/// with a new frame, so without a wait a broken file would keep the app busy.
+const RETRY_AFTER: u64 = 10;
+
+/// What the window remembers between frames about the records it asked for.
+pub struct Recorder {
+    /// The revision of each character a record was last asked for.
+    seen: BTreeMap<u64, u64>,
+    /// Kept apart from `seen`: a first call that sees no characters still counts as the first
+    /// call, so the characters that appear later are recorded.
+    started: bool,
+    /// The errors already shown since a record was last written: a change that could not be
+    /// recorded is tried again, and its error is said once.
+    said: BTreeSet<String>,
+    /// When a change last had to be left for another try.
+    failed_at: Option<i64>,
+    queue: Arc<Queue>,
+    answers: Receiver<Answer>,
+    answers_tx: Sender<Answer>,
+}
+
+impl Default for Recorder {
+    fn default() -> Self {
+        let (answers_tx, answers) = mpsc::channel();
+        Self {
+            seen: BTreeMap::new(),
+            started: false,
+            said: BTreeSet::new(),
+            failed_at: None,
+            queue: Arc::default(),
+            answers,
+            answers_tx,
+        }
+    }
+}
+
+impl Recorder {
+    /// Writes the records that still wait for the worker, before the program ends. Waits for one
+    /// that is being written. Their prices are not copied, which would ask EVE for PLEX's.
+    pub fn finish(&self) {
+        while let Some((answer, _)) = self.queue.write_next() {
+            for error in &answer.errors {
+                logfile::write("error", error);
+            }
+        }
+    }
+
+    /// Takes in what the worker answered about the records written since the last frame.
+    fn take_answers(&mut self, shared: &mut Shared) {
+        for answer in self.answers.try_iter() {
+            for error in answer.errors {
+                say(&mut shared.notices, &mut self.said, error);
+            }
+            if answer.recorded {
+                self.said.clear();
+                // The pages read the store again when its revision rises, which another
+                // connection's save does not do by itself.
+                shared.store.note_outside_saves();
+            }
+            for (id, revision) in answer.again {
+                self.failed_at = Some((shared.clock)());
+                // A newer change of the character has its own record.
+                if self.seen.get(&id) == Some(&revision) {
+                    self.seen.remove(&id);
+                }
+            }
+        }
+    }
+}
+
+/// Asks the worker to record the holdings of each character whose data changed since the last
+/// call, then to copy the prices of the items of the latest point. The data is copied here, so a
+/// record holds what was known at its own moment however long the worker is busy. The first call
+/// only fills the revisions seen so far.
+pub fn tick(shared: &mut Shared, recorder: &mut Recorder, ctx: &Context) {
     // The price-copy jobs run on the worker and leave their errors here; each of them asks for
     // a repaint, so the next frame shows them.
     let pending: Vec<Notice> = std::mem::take(&mut *lock(&shared.copy_notices));
     shared.notices.extend(pending);
-    let first = !*started;
-    *started = true;
-    let ids: Vec<u64> = shared.session.characters().iter().map(|c| c.id).collect();
-    let mut changed = Vec::new();
-    let mut revisions = Vec::new();
-    for id in ids {
-        let revision = shared.session.revision(id);
-        if seen.get(&id) != Some(&revision) {
-            changed.push(id);
-        }
-        revisions.push((id, revision));
+    recorder.take_answers(shared);
+    let first = !recorder.started;
+    recorder.started = true;
+    // Without game data nothing can be valued, and blueprints would be counted as items. Nothing
+    // is said and `seen` is left as it was, so the change is recorded once the data loads. Where
+    // the data cannot be had, the download or the open already told the player.
+    if shared.sde.is_none() {
+        return;
     }
+    let revisions: Vec<(u64, u64)> = shared
+        .session
+        .characters()
+        .iter()
+        .map(|character| (character.id, shared.session.revision(character.id)))
+        .collect();
+    let changed: Vec<(u64, u64)> = revisions
+        .iter()
+        .filter(|(id, revision)| recorder.seen.get(id) != Some(revision))
+        .copied()
+        .collect();
     if first || changed.is_empty() {
-        seen.extend(revisions);
+        recorder.seen.extend(revisions);
         return;
     }
     let now = (shared.clock)();
-    // Without game data nothing can be valued: no record is written, and blueprints are never
-    // counted as items. `seen` is left as it was, so the change is recorded once the data loads.
-    let Some(sde) = shared.sde.as_ref() else {
-        shared.notices.push(Notice::error(
-            "Could not record net worth: no game data is loaded",
-        ));
+    if recorder
+        .failed_at
+        .is_some_and(|at| now.abs_diff(at) < RETRY_AFTER)
+    {
         return;
-    };
-    // A failed SDE read is an error, not an empty recipe book: nothing is recorded from it, and
-    // `seen` is left as it was.
-    let recipes = match sde.recipe_book() {
-        Ok(recipes) => recipes,
-        Err(error) => {
-            shared.notices.push(Notice::error(format!(
-                "Could not record net worth: {error}"
-            )));
-            return;
+    }
+    recorder.failed_at = None;
+    recorder.seen.extend(revisions);
+    lock(&recorder.queue.waiting).push_back(Request {
+        at: now,
+        changed,
+        characters: held_data(&shared.session),
+        market: shared.market.held(),
+        sde: shared.data_dir.join(crate::SDE_DB),
+        db: shared.data_dir.join(crate::USER_DB),
+        dir: shared.data_dir.join("esi"),
+        plex_http: Arc::clone(&shared.plex_http),
+        notices: Arc::clone(&shared.copy_notices),
+        said: shared.session.said(),
+    });
+    let queue = Arc::clone(&recorder.queue);
+    let answers = recorder.answers_tx.clone();
+    let repaint = ctx.clone();
+    let queued = shared.worker.run(Box::new(move || {
+        // One job per request. It finds none when the app is closing and wrote it itself.
+        if let Some((answer, copy)) = queue.write_next() {
+            // The receiver is gone only when the app is closing.
+            drop(answers.send(answer));
+            repaint.request_repaint();
+            if let Some(copy) = copy {
+                copy.run();
+            }
         }
-    };
-    // The refresh goes through from here on, so the revisions are taken as seen.
-    seen.extend(revisions);
-    let others = sharing(&shared.session, &changed);
-    // What the other sides of a changed contract were last recorded with, to record them again
-    // only when the newer copy changes that.
-    let last: BTreeMap<CharacterKey, Snapshot> = if others.is_empty() {
-        BTreeMap::new()
-    } else {
-        match shared.store.records(now, now) {
-            Ok(records) => records
-                .into_iter()
-                .map(|record| (record.character, record.snapshot))
-                .collect(),
+    }));
+    if !queued {
+        shared.notices.push(Notice::error(
+            "The background worker has stopped. Restart the app.",
+        ));
+        // What the player held is never lost, even if this frame has to write it.
+        while let Some((answer, _)) = recorder.queue.write_next() {
+            drop(recorder.answers_tx.send(answer));
+        }
+        recorder.take_answers(shared);
+    }
+}
+
+/// The records asked for and not written yet, oldest first.
+#[derive(Default)]
+struct Queue {
+    waiting: Mutex<VecDeque<Request>>,
+    /// Held while a record is taken and written, so the closing app waits for it and records are
+    /// written in the order they were asked for.
+    writing: Mutex<()>,
+}
+
+impl Queue {
+    /// Writes the oldest waiting record. `None` when none waits.
+    fn write_next(&self) -> Option<(Answer, Option<CopyJob>)> {
+        let _writing = lock(&self.writing);
+        let request = lock(&self.waiting).pop_front()?;
+        Some(request.write())
+    }
+}
+
+/// What came of one request.
+struct Answer {
+    errors: Vec<String>,
+    /// Whether any record was written.
+    recorded: bool,
+    /// The changes to ask for again, with their revisions: nothing could be read for them.
+    again: Vec<(u64, u64)>,
+}
+
+/// One login character's last data, in the order of the login.
+struct CharacterHeld {
+    id: u64,
+    data: Option<CharacterData>,
+}
+
+fn held_data(session: &Session) -> Vec<CharacterHeld> {
+    session
+        .characters()
+        .iter()
+        .map(|character| CharacterHeld {
+            id: character.id,
+            data: session.character_data(character.id).cloned(),
+        })
+        .collect()
+}
+
+fn data_of(characters: &[CharacterHeld], id: u64) -> Option<&CharacterData> {
+    characters
+        .iter()
+        .find(|held| held.id == id)
+        .and_then(|held| held.data.as_ref())
+}
+
+/// The data of one change, as it was at that moment, and where to record it.
+struct Request {
+    at: i64,
+    /// The changed characters with the revisions of their data.
+    changed: Vec<(u64, u64)>,
+    characters: Vec<CharacterHeld>,
+    market: Arc<Held>,
+    sde: PathBuf,
+    db: PathBuf,
+    dir: PathBuf,
+    plex_http: Arc<dyn Http + Send + Sync>,
+    notices: Arc<Mutex<Vec<Notice>>>,
+    said: Arc<Mutex<Said>>,
+}
+
+impl Request {
+    /// Opens the game data and the user database on connections of their own. A failed read is an
+    /// error, not an empty recipe book: nothing is recorded from it.
+    fn open(&self) -> Result<(Sde, RecipeBook, Store), String> {
+        let sde = Sde::open(&self.sde).map_err(|error| error.to_string())?;
+        let recipes = sde.recipe_book().map_err(|error| error.to_string())?;
+        let store = Store::open(&self.db, self.at)
+            .map_err(|error| error.to_string())?
+            .store;
+        Ok((sde, recipes, store))
+    }
+
+    /// Writes one record for each changed character and each other side of a changed contract.
+    /// Gives the price copy to make when any was written.
+    fn write(self) -> (Answer, Option<CopyJob>) {
+        let (sde, recipes, mut store) = match self.open() {
+            Ok(opened) => opened,
             Err(error) => {
-                shared.notices.push(Notice::error(format!(
-                    "Could not record net worth: {error}"
-                )));
-                BTreeMap::new()
+                let answer = Answer {
+                    errors: vec![format!("Could not record net worth: {error}")],
+                    recorded: false,
+                    again: self.changed,
+                };
+                return (answer, None);
             }
-        }
-    };
-    let mut recorded = Vec::new();
-    for id in changed.iter().chain(&others).copied() {
-        let list = own_contracts(&shared.session, id);
-        let data = shared.session.character_data(id);
-        let snapshot = match holdings(data, list.as_deref(), sde, &recipes) {
-            Ok(Some((holdings, missing_recipe))) => {
-                if missing_recipe {
-                    shared.notices.push(Notice::error(concat!(
-                        "Could not record net worth: a job's product has no recipe ",
-                        "for its activity in the game data, so the job adds nothing",
-                    )));
+        };
+        let kinds = Kinds::new(&sde);
+        let now = self.at;
+        let mut errors = Vec::new();
+        let changed: Vec<u64> = self.changed.iter().map(|(id, _)| *id).collect();
+        let others = sharing(&self.characters, &changed);
+        // What the other sides of a changed contract were last recorded with, to record them
+        // again only when the newer copy changes that.
+        let last: BTreeMap<CharacterKey, Snapshot> = if others.is_empty() {
+            BTreeMap::new()
+        } else {
+            match store.records(now, now) {
+                Ok(records) => records
+                    .into_iter()
+                    .map(|record| (record.character, record.snapshot))
+                    .collect(),
+                Err(error) => {
+                    errors.push(format!("Could not record net worth: {error}"));
+                    BTreeMap::new()
                 }
-                Snapshot::Seen(holdings)
             }
-            Ok(None) => continue,
-            Err(message) => {
-                shared.notices.push(Notice::error(format!(
-                    "Could not record net worth: {message}"
-                )));
+        };
+        let mut recorded = Vec::new();
+        for id in changed.iter().chain(&others).copied() {
+            let list = own_contracts(&self.characters, id);
+            let data = data_of(&self.characters, id);
+            let snapshot = match holdings(data, list.as_deref(), &kinds, &recipes) {
+                Ok(Some((holdings, missing_recipe))) => {
+                    if missing_recipe {
+                        let text = concat!(
+                            "Could not record net worth: a job's product has no recipe ",
+                            "for its activity in the game data, so the job adds nothing",
+                        );
+                        errors.push(text.to_owned());
+                    }
+                    Snapshot::Seen(holdings)
+                }
+                Ok(None) => continue,
+                Err(message) => {
+                    errors.push(format!("Could not record net worth: {message}"));
+                    continue;
+                }
+            };
+            if others.contains(&id) && last.get(&CharacterKey::Id(id)) == Some(&snapshot) {
                 continue;
             }
-        };
-        if others.contains(&id) && last.get(&CharacterKey::Id(id)) == Some(&snapshot) {
-            continue;
+            // The window writes a removal at once, so it can be stored before a record that waited.
+            // Of two records of one second the later one counts: this one would bring the
+            // character back.
+            match removed_at(&mut store, id, now) {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(error) => errors.push(format!("Could not record net worth: {error}")),
+            }
+            let record = Record {
+                character: CharacterKey::Id(id),
+                at: now,
+                snapshot,
+            };
+            match store.add_record(&record) {
+                Ok(_) => recorded.push(id),
+                Err(error) => errors.push(format!("Could not record net worth: {error}")),
+            }
         }
-        let record = Record {
-            character: CharacterKey::Id(id),
-            at: now,
-            snapshot,
+        let answer = Answer {
+            errors,
+            recorded: !recorded.is_empty(),
+            again: Vec::new(),
         };
-        match shared.store.add_record(&record) {
-            Ok(_) => recorded.push(id),
-            Err(error) => shared.notices.push(Notice::error(format!(
-                "Could not record net worth: {error}"
-            ))),
+        let copy = if recorded.is_empty() {
+            None
+        } else {
+            self.price_copy(&mut store, &recorded)
+        };
+        (answer, copy)
+    }
+
+    /// The held prices of the assets, the job outputs and the orders' items at this moment, to
+    /// save with PLEX's price of the same moment.
+    fn price_copy(self, store: &mut Store, recorded: &[u64]) -> Option<CopyJob> {
+        let mut rows: BTreeMap<(TypeId, Side), SummaryRow> = BTreeMap::new();
+        // Without a held download the copy holds the fetched PLEX price alone, so no file row is
+        // read and nothing of the file's types is needed.
+        if self.market.published_at.is_some() {
+            let mut types = match latest_types(store, self.at) {
+                Ok(types) => types,
+                Err(error) => {
+                    lock(&self.notices).push(Notice::error(format!(
+                        "Could not save the prices of this point: {error}"
+                    )));
+                    return None;
+                }
+            };
+            for id in recorded {
+                let orders = data_of(&self.characters, *id).and_then(|data| data.orders.as_ref());
+                if let Some(orders) = orders {
+                    types.extend(orders.data.iter().map(|order| order.type_id));
+                }
+            }
+            rows = self
+                .market
+                .rows
+                .iter()
+                .filter(|((type_id, _), _)| types.contains(type_id))
+                .map(|(key, row)| (*key, row.clone()))
+                .collect();
+        }
+        Some(CopyJob {
+            at: self.at,
+            published_at: self.market.published_at,
+            rows,
+            plex_http: self.plex_http,
+            notices: self.notices,
+            said: self.said,
+            db: self.db,
+            dir: self.dir,
+        })
+    }
+}
+
+/// Whether the character's removal is stored at the moment `at`.
+fn removed_at(store: &mut Store, id: u64, at: i64) -> mop_store::Result<bool> {
+    Ok(store.records(at, at)?.iter().any(|record| {
+        record.at == at
+            && record.character == CharacterKey::Id(id)
+            && matches!(record.snapshot, Snapshot::Removed)
+    }))
+}
+
+/// Which types are blueprints, each asked of the game data once.
+struct Kinds<'a> {
+    sde: &'a Sde,
+    known: RefCell<HashMap<TypeId, bool>>,
+}
+
+impl<'a> Kinds<'a> {
+    fn new(sde: &'a Sde) -> Self {
+        Self {
+            sde,
+            known: RefCell::default(),
         }
     }
-    if !recorded.is_empty() {
-        copy_prices(shared, now, &recorded);
+
+    fn is_blueprint(&self, type_id: TypeId) -> Result<bool, String> {
+        if let Some(known) = self.known.borrow().get(&type_id) {
+            return Ok(*known);
+        }
+        let blueprint = is_blueprint(type_id, self.sde)?;
+        self.known.borrow_mut().insert(type_id, blueprint);
+        Ok(blueprint)
+    }
+}
+
+/// Shows an error, which also writes it to the log, unless it was said already.
+fn say(notices: &mut Vec<Notice>, said: &mut BTreeSet<String>, text: String) {
+    if !said.contains(&text) {
+        notices.push(Notice::error(&text));
+        said.insert(text);
     }
 }
 
@@ -157,9 +455,13 @@ pub(crate) fn contract_lists(session: &Session) -> Vec<ContractList<'_>> {
 
 /// A character's contracts, each brought up to the newest copy any own character holds, with the
 /// ones made after its own list was.
-fn own_contracts(session: &Session, id: u64) -> Option<Vec<Contract>> {
-    let list = contract_list(session.character_data(id))?;
-    let newest = contracts::newest(contract_lists(session));
+fn own_contracts(characters: &[CharacterHeld], id: u64) -> Option<Vec<Contract>> {
+    let list = contract_list(data_of(characters, id))?;
+    let newest = contracts::newest(
+        characters
+            .iter()
+            .filter_map(|held| contract_list(held.data.as_ref())),
+    );
     Some(contracts::up_to_date(
         list,
         i64::try_from(id).ok()?,
@@ -168,24 +470,23 @@ fn own_contracts(session: &Session, id: u64) -> Option<Vec<Contract>> {
 }
 
 /// The characters whose contracts a changed character's newer list brings up to date.
-fn sharing(session: &Session, changed: &[u64]) -> Vec<u64> {
+fn sharing(characters: &[CharacterHeld], changed: &[u64]) -> Vec<u64> {
     let newest = contracts::newest(
         changed
             .iter()
-            .filter_map(|id| contract_list(session.character_data(*id))),
+            .filter_map(|id| contract_list(data_of(characters, *id))),
     );
-    session
-        .characters()
+    characters
         .iter()
-        .map(|character| character.id)
-        .filter(|id| !changed.contains(id))
-        .filter(|id| {
-            contract_list(session.character_data(*id))
-                .zip(i64::try_from(*id).ok())
+        .filter(|held| !changed.contains(&held.id))
+        .filter(|held| {
+            contract_list(held.data.as_ref())
+                .zip(i64::try_from(held.id).ok())
                 .is_some_and(|(list, character)| {
                     contracts::up_to_date(list, character, &newest) != list.contracts
                 })
         })
+        .map(|held| held.id)
         .collect()
 }
 
@@ -194,7 +495,7 @@ fn sharing(session: &Session, changed: &[u64]) -> Vec<u64> {
 fn holdings(
     data: Option<&CharacterData>,
     contracts: Option<&[Contract]>,
-    sde: &Sde,
+    kinds: &Kinds<'_>,
     recipes: &RecipeBook,
 ) -> Result<Option<(Holdings, bool)>, String> {
     let Some(data) = data else {
@@ -202,7 +503,7 @@ fn holdings(
     };
     let orders = data.orders.as_ref().map(|fetched| fetched.data.as_slice());
     let mut assets = match data.assets.as_ref() {
-        Some(fetched) => Some(asset_units(&fetched.data.assets.assets, sde)?),
+        Some(fetched) => Some(asset_units(&fetched.data.assets.assets, kinds)?),
         None => None,
     };
     let (jobs_output, missing_recipe) = match data.jobs.as_ref() {
@@ -217,7 +518,7 @@ fn holdings(
         Some(list) => Some(contract_holdings(
             data,
             list,
-            sde,
+            kinds,
             assets.as_mut(),
             wallet.as_mut(),
         )?),
@@ -252,7 +553,7 @@ pub(crate) fn read_times(data: Option<&CharacterData>) -> ReadTimes {
 fn contract_holdings(
     data: &CharacterData,
     list: &[Contract],
-    sde: &Sde,
+    kinds: &Kinds<'_>,
     assets: Option<&mut BTreeMap<TypeId, u64>>,
     wallet: Option<&mut Money>,
 ) -> Result<ContractHoldings, String> {
@@ -270,7 +571,7 @@ fn contract_holdings(
         *wallet = sum.max(Money::ZERO);
     }
     if let Some(assets) = assets {
-        for (type_id, units) in without_blueprints(counted.received, sde)? {
+        for (type_id, units) in without_blueprints(counted.received, kinds)? {
             let held = assets.entry(type_id).or_insert(0);
             *held = held
                 .checked_add(units)
@@ -291,18 +592,18 @@ fn contract_holdings(
     }
     Ok(ContractHoldings {
         isk: counted.isk,
-        items: without_blueprints(counted.items, sde)?,
+        items: without_blueprints(counted.items, kinds)?,
         collateral: counted.collateral,
     })
 }
 
 fn without_blueprints(
     units: BTreeMap<TypeId, u64>,
-    sde: &Sde,
+    kinds: &Kinds<'_>,
 ) -> Result<BTreeMap<TypeId, u64>, String> {
     let mut kept = BTreeMap::new();
     for (type_id, count) in units {
-        if !is_blueprint(type_id, sde)? {
+        if !kinds.is_blueprint(type_id)? {
             kept.insert(type_id, count);
         }
     }
@@ -311,10 +612,10 @@ fn without_blueprints(
 
 /// The units held by type, blueprints left out. A failed SDE lookup is an error, since the
 /// blueprint check would otherwise be wrong.
-fn asset_units(assets: &[Asset], sde: &Sde) -> Result<BTreeMap<TypeId, u64>, String> {
+fn asset_units(assets: &[Asset], kinds: &Kinds<'_>) -> Result<BTreeMap<TypeId, u64>, String> {
     let mut units: BTreeMap<TypeId, u64> = BTreeMap::new();
     for asset in assets {
-        if is_blueprint(asset.type_id, sde)? {
+        if kinds.is_blueprint(asset.type_id)? {
             continue;
         }
         let total = units.entry(asset.type_id).or_insert(0);
@@ -431,57 +732,6 @@ fn latest_types(store: &mut Store, now: i64) -> Result<BTreeSet<TypeId>, String>
     Ok(types)
 }
 
-/// Saves the held prices of the assets, the job outputs and the orders' items at `now`, with
-/// PLEX's price of the same moment, on the worker. One job per frame that wrote records: the job
-/// asks the global PLEX market and writes the copy through its own connection to the user
-/// database, so neither the request nor the write holds up a frame.
-fn copy_prices(shared: &mut Shared, now: i64, recorded: &[u64]) {
-    let held = shared.market.held();
-    let mut rows: BTreeMap<(TypeId, Side), SummaryRow> = BTreeMap::new();
-    // Without a held download the copy holds the fetched PLEX price alone, so no file row is
-    // read and nothing of the file's types is needed.
-    if held.published_at.is_some() {
-        let mut types = match latest_types(&mut shared.store, now) {
-            Ok(types) => types,
-            Err(error) => {
-                shared.notices.push(Notice::error(format!(
-                    "Could not save the prices of this point: {error}"
-                )));
-                return;
-            }
-        };
-        for id in recorded {
-            let orders = shared
-                .session
-                .character_data(*id)
-                .and_then(|data| data.orders.as_ref());
-            if let Some(orders) = orders {
-                types.extend(orders.data.iter().map(|order| order.type_id));
-            }
-        }
-        rows = held
-            .rows
-            .iter()
-            .filter(|((type_id, _), _)| types.contains(type_id))
-            .map(|(key, row)| (*key, row.clone()))
-            .collect();
-    }
-    let job = CopyJob {
-        at: now,
-        published_at: held.published_at,
-        rows,
-        plex_http: Arc::clone(&shared.plex_http),
-        notices: Arc::clone(&shared.copy_notices),
-        db: shared.data_dir.join(crate::USER_DB),
-        dir: shared.data_dir.join("esi"),
-    };
-    if !shared.worker.run(Box::new(move || job.run())) {
-        shared.notices.push(Notice::error(
-            "The background worker has stopped. Restart the app.",
-        ));
-    }
-}
-
 /// One price copy to save on the worker: the rows of the held download (none when no download is
 /// held) and the client to ask for PLEX's price with.
 struct CopyJob {
@@ -490,6 +740,8 @@ struct CopyJob {
     rows: BTreeMap<(TypeId, Side), SummaryRow>,
     plex_http: Arc<dyn Http + Send + Sync>,
     notices: Arc<Mutex<Vec<Notice>>>,
+    /// Whether PLEX's price failed the last time, to say it once.
+    said: Arc<Mutex<Said>>,
     /// The user database, opened again on the worker for the save.
     db: PathBuf,
     /// The shared ESI layer's folder, opened on the worker for PLEX's orders.
@@ -512,11 +764,17 @@ impl CopyJob {
             Err(error) => Err(MarketError::from(error)),
         };
         match found {
-            Ok(found) => self
-                .rows
-                .extend(found.into_iter().map(|(side, row)| ((PLEX, side), row))),
+            Ok(found) => {
+                if std::mem::take(&mut lock_said(&self.said).plex) {
+                    logfile::write("notice", "The PLEX price was fetched again.");
+                }
+                self.rows
+                    .extend(found.into_iter().map(|(side, row)| ((PLEX, side), row)));
+            }
             Err(error) => {
-                self.say(format!("Could not fetch the PLEX price: {error}"));
+                if !std::mem::replace(&mut lock_said(&self.said).plex, true) {
+                    self.say(format!("Could not fetch the PLEX price: {error}"));
+                }
                 if self.published_at.is_none() {
                     return;
                 }
@@ -546,10 +804,9 @@ impl CopyJob {
     }
 }
 
-/// Locks the queue of notices the price-copy jobs leave. A lock poisoned by a panicked job is
-/// still used.
-fn lock(notices: &Mutex<Vec<Notice>>) -> MutexGuard<'_, Vec<Notice>> {
-    notices.lock().unwrap_or_else(PoisonError::into_inner)
+/// Locks what the window and the worker share. A lock poisoned by a panicked job is still used.
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -559,7 +816,7 @@ mod tests {
     use std::ops::ControlFlow;
     use std::path::Path;
     use std::sync::atomic::{AtomicI64, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, mpsc};
 
     use egui::Context;
     use mop_core::money::Money;
@@ -585,7 +842,33 @@ mod tests {
     use crate::theme::Style;
     use crate::worker::Worker;
 
-    use super::tick;
+    use super::Recorder;
+
+    /// One frame, and the worker's answer to it taken in.
+    fn tick(
+        shared: &mut Shared,
+        seen: &mut BTreeMap<u64, u64>,
+        started: &mut bool,
+        said: &mut BTreeSet<String>,
+    ) {
+        let ctx = Context::default();
+        let mut recorder = Recorder {
+            seen: std::mem::take(seen),
+            started: *started,
+            said: std::mem::take(said),
+            ..Recorder::default()
+        };
+        super::tick(shared, &mut recorder, &ctx);
+        let (done, wait) = mpsc::channel();
+        assert!(shared.worker.run(Box::new(move || {
+            done.send(()).expect("the test waits for the marker");
+        })));
+        wait.recv().expect("the worker reaches the marker");
+        recorder.take_answers(shared);
+        *seen = recorder.seen;
+        *started = recorder.started;
+        *said = recorder.said;
+    }
 
     const NOW: i64 = 1_000_000_000;
     const MAIN: u64 = 2_112_000_001;
@@ -749,15 +1032,15 @@ mod tests {
         let mut shared = shared(&dir, Arc::clone(&clock));
         let mut seen = BTreeMap::new();
         let mut started = false;
-        tick(&mut shared, &mut seen, &mut started);
+        tick(&mut shared, &mut seen, &mut started, &mut BTreeSet::new());
 
         shared.session.put_character(character(MAIN));
-        tick(&mut shared, &mut seen, &mut started);
+        tick(&mut shared, &mut seen, &mut started, &mut BTreeSet::new());
         assert_eq!(shared.store.records(0, 100).expect("records read").len(), 0);
 
         clock.store(20, Ordering::SeqCst);
         shared.session.replace(wallet_data("100.00"));
-        tick(&mut shared, &mut seen, &mut started);
+        tick(&mut shared, &mut seen, &mut started, &mut BTreeSet::new());
         let records = shared.store.records(0, 100).expect("records read");
         assert_eq!(records.len(), 1);
         match &records[0].snapshot {
@@ -777,10 +1060,10 @@ mod tests {
             .expect("the removal record is written");
         clock.store(40, Ordering::SeqCst);
         shared.session.put_character(character(MAIN));
-        tick(&mut shared, &mut seen, &mut started);
+        tick(&mut shared, &mut seen, &mut started, &mut BTreeSet::new());
         clock.store(50, Ordering::SeqCst);
         shared.session.replace(wallet_data("120.00"));
-        tick(&mut shared, &mut seen, &mut started);
+        tick(&mut shared, &mut seen, &mut started, &mut BTreeSet::new());
         let records = shared.store.records(0, 100).expect("records read");
         assert_eq!(records.len(), 3);
         assert!(matches!(records[1].snapshot, Snapshot::Removed));
@@ -788,5 +1071,45 @@ mod tests {
             Snapshot::Seen(holdings) => assert_eq!(holdings.wallet, Some(isk("120.00"))),
             Snapshot::Imported(_) | Snapshot::Removed => panic!("expected a seen record"),
         }
+    }
+
+    #[test]
+    fn a_failing_recipe_book_is_said_once_and_the_point_is_recorded_after() {
+        let dir = TempDir::new().expect("a temp folder");
+        let mut shared = shared(&dir, Arc::new(AtomicI64::new(10)));
+        let mut seen = BTreeMap::new();
+        let mut started = false;
+        let mut said = BTreeSet::new();
+        tick(&mut shared, &mut seen, &mut started, &mut said);
+        let game_data = rusqlite::Connection::open(dir.path().join("data").join("sde.sqlite"))
+            .expect("the game data opens");
+        game_data
+            .execute_batch("ALTER TABLE recipes RENAME TO recipes_away")
+            .expect("the recipes are moved away");
+        shared.session.put_character(character(MAIN));
+        shared.session.replace(wallet_data("100.00"));
+
+        for _ in 0..100 {
+            tick(&mut shared, &mut seen, &mut started, &mut said);
+        }
+        assert_eq!(shared.notices.len(), 1);
+        assert!(
+            shared.notices[0]
+                .text
+                .starts_with("Could not record net worth: ")
+        );
+        assert_eq!(shared.notices[0].times(), 1);
+        assert_eq!(shared.store.records(0, 100).expect("records read").len(), 0);
+
+        game_data
+            .execute_batch("ALTER TABLE recipes_away RENAME TO recipes")
+            .expect("the recipes are back");
+        tick(&mut shared, &mut seen, &mut started, &mut said);
+        assert_eq!(shared.store.records(0, 100).expect("records read").len(), 1);
+        assert_eq!(shared.notices.len(), 1);
+        assert!(
+            said.is_empty(),
+            "a written record lets the error be said again"
+        );
     }
 }

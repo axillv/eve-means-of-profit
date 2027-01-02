@@ -76,7 +76,13 @@ fn a_small_window_keeps_every_data_button_inside_its_card() {
     let mut harness = start_at(&folders, size);
     harness.state_mut().shared_mut().data_dir = PathBuf::from("/data/eve-means-of-profit");
     open_section(&mut harness, "Data and logs");
-    for label in ["Change folder", "Save log file", "Copy path"] {
+    for label in [
+        "Change folder",
+        "Open folder",
+        "Copy path",
+        "Open log folder",
+        "Save log file",
+    ] {
         reveal_nth(&mut harness, label, 0);
         let rect = harness.get_by_label(label).rect();
         assert!(rect.right() <= size.x - 32.0, "{label} ends at {rect:?}");

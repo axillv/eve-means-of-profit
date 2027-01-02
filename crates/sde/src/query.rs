@@ -1,6 +1,7 @@
 //! Queries against an imported database: items, names, search and recipes.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use mop_core::industry::{Recipe, RecipeBook, TypeId};
@@ -14,6 +15,12 @@ use crate::schema::{SCHEMA_VERSION, activity_from_name};
 /// An open, read-only view of an imported database.
 pub struct Sde {
     pub(crate) conn: Connection,
+    /// Every item asked for so far, `None` for one the database does not hold. The database never
+    /// changes while it is open (an update is a new file and a new handle), so these stay right.
+    items: RefCell<HashMap<TypeId, Option<Item>>>,
+    /// The item reads that reached the database.
+    #[cfg(test)]
+    item_reads: std::cell::Cell<u64>,
 }
 
 /// The build the database was imported from.
@@ -53,7 +60,12 @@ impl Sde {
         if version != SCHEMA_VERSION {
             return Err(SdeError::NotImported);
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            items: RefCell::default(),
+            #[cfg(test)]
+            item_reads: std::cell::Cell::new(0),
+        })
     }
 
     pub fn build(&self) -> Result<SdeBuild, SdeError> {
@@ -68,7 +80,19 @@ impl Sde {
         Ok(build)
     }
 
+    /// The item `id`. The database is read the first time only; a failed read is not kept.
     pub fn item(&self, id: TypeId) -> Result<Option<Item>, SdeError> {
+        if let Some(item) = self.items.borrow().get(&id) {
+            return Ok(item.clone());
+        }
+        let item = self.read_item(id)?;
+        self.items.borrow_mut().insert(id, item.clone());
+        Ok(item)
+    }
+
+    fn read_item(&self, id: TypeId) -> Result<Option<Item>, SdeError> {
+        #[cfg(test)]
+        self.item_reads.set(self.item_reads.get() + 1);
         let item = self
             .conn
             .query_row(
@@ -350,4 +374,70 @@ fn later_word_starts_with(lower: &str, needle: &str) -> bool {
                 .and_then(|next| lower.get(next..))
                 .is_some_and(|rest| rest.starts_with(needle))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::Sde;
+    use crate::import::import;
+
+    const TRITANIUM: u32 = 34;
+    const NO_ITEM: u32 = 999_999_999;
+
+    fn fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sde-3607705")
+    }
+
+    #[test]
+    fn a_thousand_lookups_of_one_item_read_the_database_once() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let db = dir.path().join("sde.sqlite");
+        import(&fixture(), &db).expect("the fixture imports");
+        let sde = Sde::open(&db).expect("the game data opens");
+
+        for _ in 0..1_000 {
+            let item = sde.item(TRITANIUM).expect("the item reads");
+            assert_eq!(item.map(|item| item.name).as_deref(), Some("Tritanium"));
+        }
+        assert_eq!(sde.item_reads.get(), 1);
+
+        for _ in 0..1_000 {
+            assert_eq!(sde.item(NO_ITEM).expect("the read works"), None);
+        }
+        assert_eq!(sde.item_reads.get(), 2, "a missing item is kept too");
+    }
+
+    #[test]
+    fn a_second_import_is_read_by_the_handle_opened_after_it() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let source = dir.path().join("source");
+        fs::create_dir(&source).expect("a source folder");
+        for entry in fs::read_dir(fixture()).expect("the fixture") {
+            let entry = entry.expect("a file");
+            fs::copy(entry.path(), source.join(entry.file_name())).expect("the file copies");
+        }
+        let db = dir.path().join("sde.sqlite");
+        import(&source, &db).expect("the first import");
+        let old = Sde::open(&db).expect("the game data opens");
+        let name = |sde: &Sde| {
+            sde.item(TRITANIUM)
+                .expect("the item reads")
+                .map(|item| item.name)
+        };
+        assert_eq!(name(&old).as_deref(), Some("Tritanium"));
+        // The app closes its handle before the new file goes in.
+        drop(old);
+
+        let types = source.join("types.jsonl");
+        let text = fs::read_to_string(&types).expect("the types");
+        assert!(text.contains("\"Tritanium\""));
+        fs::write(&types, text.replace("\"Tritanium\"", "\"Tritanium II\"")).expect("the change");
+        import(&source, &db).expect("the second import");
+
+        let new = Sde::open(&db).expect("the game data opens again");
+        assert_eq!(name(&new).as_deref(), Some("Tritanium II"));
+    }
 }

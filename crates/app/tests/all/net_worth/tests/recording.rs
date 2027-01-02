@@ -354,11 +354,7 @@ fn without_game_data_nothing_is_recorded_and_blueprints_are_not_counted() {
     harness.run();
     assert_eq!(stored_records(&dir), 0);
     assert!(copies(&dir).is_empty());
-    assert!(
-        errors(&mut harness)
-            .iter()
-            .any(|text| text == "Could not record net worth: no game data is loaded")
-    );
+    assert!(errors(&mut harness).is_empty());
 }
 
 #[test]
@@ -374,11 +370,7 @@ fn a_change_that_arrives_without_game_data_is_recorded_once_the_data_loads() {
         .replace(main_data());
     harness.run();
     assert_eq!(stored_records(&dir), 0);
-    assert!(
-        errors(&mut harness)
-            .iter()
-            .any(|text| text == "Could not record net worth: no game data is loaded")
-    );
+    assert!(errors(&mut harness).is_empty());
     harness.state_mut().shared_mut().sde = Some(
         Sde::open(&dir.path().join("data").join("sde.sqlite")).expect("the game data opens"),
     );
@@ -891,4 +883,139 @@ fn fetched_empty_assets_and_jobs_are_known_zero_with_no_incomplete_hover() {
         hover(&mut harness, "–").is_empty(),
         "a known zero has no hover"
     );
+}
+
+#[test]
+fn a_plex_price_that_keeps_failing_is_said_once() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    let plex = FakePlex::page(503, None, "");
+    harness.state_mut().shared_mut().plex_http = Arc::new(plex.clone());
+    wait_for_no_request(&mut harness);
+    for data in [main_data(), main_holding_plex()] {
+        harness.state_mut().shared_mut().session.replace(data);
+        harness.run();
+        wait_for_no_request(&mut harness);
+    }
+    assert_eq!(plex.asked().len(), 2);
+    let said = harness
+        .state_mut()
+        .shared_mut()
+        .notices
+        .iter()
+        .filter(|notice| notice.text.starts_with("Could not fetch the PLEX price: "))
+        .map(|notice| notice.times())
+        .sum::<u32>();
+    assert_eq!(said, 1);
+}
+
+/// Keeps the worker busy, as a long refresh does, until the sender given back is dropped.
+fn hold_worker(harness: &mut Harness<'static, App>) -> mpsc::Sender<()> {
+    let (release, held) = mpsc::channel::<()>();
+    let queued = harness
+        .state_mut()
+        .shared_mut()
+        .worker
+        .run(Box::new(move || {
+            // Nothing is ever sent: this ends when the test drops the sender.
+            let _ended = held.recv();
+        }));
+    assert!(queued, "the worker runs");
+    release
+}
+
+fn replace_wallet(harness: &mut Harness<'static, App>, wallet: i64) {
+    harness
+        .state_mut()
+        .shared_mut()
+        .session
+        .replace(main_with_wallet(Money::from_ten_thousandths(wallet)));
+}
+
+/// The wallets of the stored records, in the order they were written.
+fn stored_wallets(dir: &TempDir) -> Vec<i64> {
+    store_of(&dir.path().join("data"))
+        .records(0, NOW)
+        .expect("records read")
+        .iter()
+        .map(|record| match &record.snapshot {
+            Snapshot::Seen(holdings) => holdings.wallet.expect("a wallet").ten_thousandths(),
+            Snapshot::Imported(_) | Snapshot::Removed => panic!("expected a seen record"),
+        })
+        .collect()
+}
+
+#[test]
+fn the_window_writes_no_record_itself_and_the_worker_writes_it_once() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    let release = hold_worker(&mut harness);
+    replace_wallet(&mut harness, 50_000);
+    harness.run_steps(5);
+    assert_eq!(stored_records(&dir), 0, "no frame writes the record");
+    drop(release);
+    wait_for_app(&mut harness);
+    assert_eq!(stored_wallets(&dir), [50_000]);
+}
+
+#[test]
+fn refreshes_that_follow_each_other_while_the_worker_is_busy_are_each_recorded_once() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    let release = hold_worker(&mut harness);
+    replace_wallet(&mut harness, 50_000);
+    harness.run_steps(1);
+    replace_wallet(&mut harness, 70_000);
+    harness.run_steps(1);
+    assert_eq!(stored_records(&dir), 0);
+    drop(release);
+    // This one arrives while the first two are being written.
+    replace_wallet(&mut harness, 90_000);
+    harness.run_steps(1);
+    wait_for_app(&mut harness);
+    assert_eq!(stored_wallets(&dir), [50_000, 70_000, 90_000]);
+}
+
+#[test]
+fn a_record_still_waiting_when_the_app_closes_is_written_once() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    let release = hold_worker(&mut harness);
+    replace_wallet(&mut harness, 50_000);
+    harness.run_steps(1);
+    eframe::App::on_exit(harness.state_mut());
+    assert_eq!(stored_wallets(&dir), [50_000]);
+    drop(release);
+    wait_for_app(&mut harness);
+    assert_eq!(
+        stored_wallets(&dir),
+        [50_000],
+        "the worker writes no second one"
+    );
+}
+
+#[test]
+fn a_character_removed_while_its_record_waits_does_not_come_back() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    let release = hold_worker(&mut harness);
+    replace_wallet(&mut harness, 50_000);
+    harness.run_steps(1);
+    let shared = harness.state_mut().shared_mut();
+    shared.session.remove_character(MAIN);
+    shared
+        .store
+        .add_record(&Record {
+            character: CharacterKey::Id(MAIN),
+            at: NOW,
+            snapshot: Snapshot::Removed,
+        })
+        .expect("the removal is written");
+    drop(release);
+    wait_for_app(&mut harness);
+    let records = store_of(&dir.path().join("data"))
+        .records(0, NOW)
+        .expect("records read");
+    let last = records.last().expect("a record");
+    assert!(matches!(last.snapshot, Snapshot::Removed));
 }

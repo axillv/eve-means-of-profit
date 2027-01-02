@@ -74,6 +74,7 @@ jobs:
           trap 'rm -f "$key"' EXIT
           minisign -S -s "$key" -m "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe" -t "eve-means-of-profit ${{ needs.check.outputs.version }} eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe"
           minisign -S -s "$key" -m "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage" -t "eve-means-of-profit ${{ needs.check.outputs.version }} eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage"
+          minisign -S -s "$key" -m "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.tar.gz" -t "eve-means-of-profit ${{ needs.check.outputs.version }} eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.tar.gz"
           minisign -S -s "$key" -m "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip" -t "eve-means-of-profit ${{ needs.check.outputs.version }} eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip"
           rm -f "$key"
       - name: Publish the release
@@ -86,6 +87,8 @@ jobs:
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-windows-x86_64.exe.minisig" \
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage" \
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.AppImage.minisig" \
+            "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.tar.gz" \
+            "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-linux-x86_64.tar.gz.minisig" \
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip" \
             "dist/eve-means-of-profit-${{ needs.check.outputs.version }}-macos-arm64.zip.minisig" \
             --verify-tag --notes "" --repo "$GITHUB_REPOSITORY"

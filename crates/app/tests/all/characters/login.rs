@@ -115,6 +115,27 @@ fn the_login_button_opens_the_browser_and_adds_the_character_that_logs_in() {
 }
 
 #[test]
+fn a_new_login_clears_a_failed_skills_try_and_reads_skills_again() {
+    let env = env();
+    let mut eve = FakeEve::new(&env, all_not_yet);
+    eve.skills_fail.store(true, Ordering::Relaxed);
+    eve.finish_character = Some(character(MAIN, "Main", Login::Ok));
+    let mut harness = open(&env, &eve);
+    // The start-up refresh failed skills for Main and Alt and recorded its try.
+    eve.skills_fail.store(false, Ordering::Relaxed);
+
+    harness.get_by_label(LOGIN).click();
+    until(&mut harness, "the waiting text", |h| {
+        shown(h, "Waiting for the EVE login in the browser.")
+    });
+    eve.release.store(true, Ordering::Relaxed);
+    until(&mut harness, "the skills read after logging in", |_| {
+        !eve.log(|log| log.skills_reads.is_empty())
+    });
+    assert_eq!(eve.log(|log| log.skills_reads.clone()), vec![MAIN]);
+}
+
+#[test]
 fn a_first_login_asks_for_exactly_the_default_scopes_in_order() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
@@ -164,6 +185,30 @@ fn a_login_that_cannot_start_is_an_error() {
         Some("Could not log in: This build has no EVE login yet.")
     );
     assert_eq!(held.first().map(|n| n.level), Some(Level::Error));
+}
+
+#[test]
+fn a_wrong_pc_clock_at_login_says_what_to_set_right() {
+    let env = env();
+    let mut eve = FakeEve::new(&env, partial);
+    eve.clock_ahead = Some(3_600);
+    let mut harness = open(&env, &eve);
+    harness.get_by_label(LOGIN).click();
+    eve.release.store(true, Ordering::Relaxed);
+    until_notice(&mut harness);
+    let held = &harness.state_mut().shared_mut().notices;
+    assert_eq!(
+        held.first().map(|n| n.text.as_str()),
+        Some("Your PC clock is 1 hour ahead. Set it right, then log in again.")
+    );
+    assert_eq!(held.first().map(|n| n.level), Some(Level::Error));
+    // The picture needs the page at rest: the jEve file looked for and no changed cell marked.
+    until(&mut harness, "the jEve card", |h| {
+        shown(h, "No jEve data file.")
+    });
+    eve_means_of_profit::table::resort_all(&harness.ctx);
+    frames(&mut harness);
+    crate::ui::snapshot(&mut harness, "characters-wrong-clock");
 }
 
 #[test]

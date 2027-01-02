@@ -1,5 +1,6 @@
-//! The plan as a tree: every step and every bought type once, under the consumer nearest the
-//! products. A built type's children are its materials in recipe order.
+//! The plan as a tree: the products, and under each built part all of its own materials in recipe
+//! order, each with the units that part takes. A type shared by several parts shows under every one,
+//! and the shares add up to the plan's need.
 // Plain sums, `as` and `/` are refused here, so that a number that does not fit cannot show a wrong amount.
 #![cfg_attr(
     not(test),
@@ -11,6 +12,7 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use mop_core::industry::{Activity, Recipe, RecipeBook, TypeId};
 use mop_core::make_or_buy::{Choice, Decision, Reason};
@@ -19,20 +21,28 @@ use mop_core::plan::{BuyLine, Plan, PlanProduct, Step};
 
 use super::data::Why;
 
-/// One type of the chain, with its step or its bought line.
+/// The units of each material every built type takes, in recipe order.
+pub(crate) type Uses = BTreeMap<TypeId, Vec<(TypeId, u64)>>;
+
+/// One place of the tree: a type, with its step or its bought line.
 pub(crate) struct Line<'a> {
     pub(crate) type_id: TypeId,
+    /// Names this place: the same while the parts above it stay the same.
+    pub(crate) key: u64,
+    /// The units this place takes of the type's need.
+    pub(crate) share: u64,
     pub(crate) depth: u32,
     pub(crate) step: Option<&'a Step>,
     pub(crate) buy: Option<&'a BuyLine>,
     pub(crate) recipe: Option<&'a Recipe>,
 }
 
-/// The chain as a tree, in the order the rows show: each product at depth 0 in the page's order,
-/// then its children in recipe order. A type is drawn once: a product is never drawn as a child,
-/// and any other type already drawn is skipped.
+/// The chain as a tree, in the order the rows show: each product at depth 0 in the page's order with
+/// its whole need, then under each built part its materials with what that part takes. A product is
+/// drawn with its own materials only at depth 0.
 pub(crate) fn tree<'a>(
     plan: &'a Plan,
+    uses: &Uses,
     recipes: &'a RecipeBook,
     products: &[PlanProduct],
 ) -> Vec<Line<'a>> {
@@ -40,116 +50,105 @@ pub(crate) fn tree<'a>(
         plan.steps.iter().map(|step| (step.type_id, step)).collect();
     let buys: BTreeMap<TypeId, &BuyLine> =
         plan.buy.iter().map(|line| (line.type_id, line)).collect();
-    let owners = owners(&plan.steps, recipes);
-    let children = children(&plan.steps, recipes, &owners);
-    let product_ids: BTreeSet<TypeId> = products.iter().map(|product| product.type_id).collect();
-    let mut lines = Vec::new();
-    let mut drawn = BTreeSet::new();
-    let context = Tree {
+    let mut tree = Tree {
         steps,
         buys,
-        children,
+        uses,
         recipes,
+        products: products.iter().map(|product| product.type_id).collect(),
+        taken: BTreeMap::new(),
+        lines: Vec::new(),
     };
+    let mut drawn = BTreeSet::new();
     for product in products {
-        walk(
-            product.type_id,
-            0,
-            &context,
-            &product_ids,
-            &mut drawn,
-            &mut lines,
-        );
+        if drawn.insert(product.type_id) {
+            let need = tree.need(product.type_id);
+            tree.walk(product.type_id, 0, u64::from(product.type_id), need);
+        }
     }
-    lines
+    tree.lines
 }
 
-struct Tree<'a> {
+struct Tree<'a, 'u> {
     steps: BTreeMap<TypeId, &'a Step>,
     buys: BTreeMap<TypeId, &'a BuyLine>,
-    children: BTreeMap<TypeId, Vec<TypeId>>,
+    uses: &'u Uses,
     recipes: &'a RecipeBook,
+    products: BTreeSet<TypeId>,
+    /// The units of each built type's need that its places drawn so far stand for.
+    taken: BTreeMap<TypeId, u64>,
+    lines: Vec<Line<'a>>,
 }
 
-/// The consumer each material is shown under: the built type with the lowest (depth, type id).
-/// A built type that makes nothing consumes none of its materials, so its rows are not its own:
-/// a material another step makes is shown under that step.
-fn owners(steps: &[Step], recipes: &RecipeBook) -> BTreeMap<TypeId, TypeId> {
-    let mut best: BTreeMap<TypeId, (u32, TypeId)> = BTreeMap::new();
-    for step in steps {
-        if step.to_build == 0 {
-            continue;
+impl Tree<'_, '_> {
+    fn need(&self, type_id: TypeId) -> u64 {
+        match (self.steps.get(&type_id), self.buys.get(&type_id)) {
+            (Some(step), _) => step.needed,
+            (None, Some(line)) => line.needed,
+            (None, None) => 0,
         }
-        let Some(recipe) = recipes.get(step.type_id) else {
-            continue;
+    }
+
+    /// Draws one place and, under a built part, what this place of it takes. A plan has no loops, so
+    /// this ends.
+    fn walk(&mut self, type_id: TypeId, depth: u32, key: u64, share: u64) {
+        let step = self.steps.get(&type_id).copied();
+        self.lines.push(Line {
+            type_id,
+            key,
+            share,
+            depth,
+            step,
+            buy: self.buys.get(&type_id).copied(),
+            recipe: self.recipes.get(type_id),
+        });
+        if depth > 0 && self.products.contains(&type_id) {
+            return;
+        }
+        let Some(step) = step.filter(|step| step.to_build > 0) else {
+            return;
         };
-        let key = (step.depth, step.type_id);
-        for (material, _) in &recipe.materials {
-            best.entry(*material)
-                .and_modify(|kept| {
-                    if key < *kept {
-                        *kept = key;
-                    }
-                })
-                .or_insert(key);
-        }
-    }
-    best.into_iter()
-        .map(|(material, (_, consumer))| (material, consumer))
-        .collect()
-}
-
-/// The materials each built type shows, in recipe order. A built type that makes nothing shows
-/// none of its materials.
-fn children(
-    steps: &[Step],
-    recipes: &RecipeBook,
-    owners: &BTreeMap<TypeId, TypeId>,
-) -> BTreeMap<TypeId, Vec<TypeId>> {
-    let mut children: BTreeMap<TypeId, Vec<TypeId>> = BTreeMap::new();
-    for step in steps {
-        if step.to_build == 0 {
-            continue;
-        }
-        let Some(recipe) = recipes.get(step.type_id) else {
-            continue;
+        let uses = self.uses;
+        let Some(materials) = uses.get(&type_id) else {
+            return;
         };
-        let shown = children.entry(step.type_id).or_default();
-        for (material, _) in &recipe.materials {
-            if owners.get(material) == Some(&step.type_id) && !shown.contains(material) {
-                shown.push(*material);
-            }
+        let before = self.taken.get(&type_id).copied().unwrap_or(0);
+        // The places of a type take its need between them, so this cannot pass the need.
+        let after = before.saturating_add(share);
+        self.taken.insert(type_id, after);
+        for &(material, units) in materials {
+            let part = portion(units, after, step.needed).saturating_sub(portion(
+                units,
+                before,
+                step.needed,
+            ));
+            // Each level is a distinct type, far fewer than u32::MAX.
+            self.walk(
+                material,
+                depth.saturating_add(1),
+                child(key, material),
+                part,
+            );
         }
     }
-    children
 }
 
-fn walk<'a>(
-    type_id: TypeId,
-    depth: u32,
-    tree: &Tree<'a>,
-    products: &BTreeSet<TypeId>,
-    drawn: &mut BTreeSet<TypeId>,
-    out: &mut Vec<Line<'a>>,
-) {
-    if !drawn.insert(type_id) {
-        return;
-    }
-    let recipes = tree.recipes;
-    out.push(Line {
-        type_id,
-        depth,
-        step: tree.steps.get(&type_id).copied(),
-        buy: tree.buys.get(&type_id).copied(),
-        recipe: recipes.get(type_id),
-    });
-    for child in tree.children.get(&type_id).into_iter().flatten() {
-        if products.contains(child) {
-            continue;
-        }
-        // Each level is a distinct product, far fewer than u32::MAX.
-        walk(*child, depth.saturating_add(1), tree, products, drawn, out);
-    }
+/// `units × taken / need`, rounded down: what the first `taken` units of `need` take of `units`.
+/// Differences of it over consecutive places add up to `units` exactly. `taken` is at most `need`,
+/// so the result is at most `units` and fits; a need of zero has nothing to share.
+fn portion(units: u64, taken: u64, need: u64) -> u64 {
+    u128::from(units)
+        .checked_mul(u128::from(taken.min(need)))
+        .and_then(|product| product.checked_div(u128::from(need)))
+        .and_then(|portion| u64::try_from(portion).ok())
+        .unwrap_or(0)
+}
+
+/// The key of the place of `type_id` under the place `parent`.
+fn child(parent: u64, type_id: TypeId) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (parent, type_id).hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The build set with the app's choice taken on every one of `rows`, or `None` when every row
@@ -373,37 +372,111 @@ mod tests {
     }
 
     #[test]
-    fn products_are_roots_and_shared_materials_show_once() {
+    fn every_part_lists_its_own_materials_with_what_it_takes() {
         let plan = products_plan();
         let book = game_book();
-        let lines = tree(&plan, &book, &products());
-        let types: Vec<TypeId> = lines.iter().map(|line| line.type_id).collect();
-        // The shared materials sit under the lowest (depth, type id) consumer, the Rifter.
-        assert_eq!(types, [ROBOTICS, 38, RIFTER, 34, 35, 36, 37]);
-
-        assert_eq!(lines[0].depth, 0);
-        assert!(lines[0].step.is_some());
-        assert_eq!(lines[1].depth, 1);
-        assert_eq!(lines[2].depth, 0);
-        assert!(lines[2].step.is_some());
-        assert!(lines[3..].iter().all(|line| line.depth == 1));
-
-        assert_eq!(types.iter().filter(|&&type_id| type_id == 34).count(), 1);
-        let tritanium = lines
+        let uses = Uses::from([
+            (
+                ROBOTICS,
+                vec![(34, 1_001), (35, 800), (36, 400), (37, 148), (38, 65)],
+            ),
+            (
+                RIFTER,
+                vec![(34, 57_600), (35, 10_800), (36, 4_500), (37, 900)],
+            ),
+        ]);
+        let lines = tree(&plan, &uses, &book, &products());
+        let places: Vec<(TypeId, u32, u64)> = lines
             .iter()
-            .find(|line| line.type_id == 34)
-            .expect("the Tritanium line");
-        let buy = tritanium.buy.expect("a bought line");
+            .map(|line| (line.type_id, line.depth, line.share))
+            .collect();
         assert_eq!(
-            (buy.needed, buy.from_stock, buy.to_buy),
+            places,
+            [
+                (ROBOTICS, 0, 150),
+                (34, 1, 1_001),
+                (35, 1, 800),
+                (36, 1, 400),
+                (37, 1, 148),
+                (38, 1, 65),
+                (RIFTER, 0, 2),
+                (34, 1, 57_600),
+                (35, 1, 10_800),
+                (36, 1, 4_500),
+                (37, 1, 900),
+            ]
+        );
+        for (type_id, need) in [(34, 58_601), (35, 11_600), (36, 4_900), (37, 1_048)] {
+            let shares: u64 = lines
+                .iter()
+                .filter(|line| line.type_id == type_id)
+                .map(|line| line.share)
+                .sum();
+            assert_eq!(shares, need, "type {type_id}");
+        }
+        // The step and the bought line stay the type's own, with the whole plan's numbers.
+        assert!(lines[0].step.is_some() && lines[6].step.is_some());
+        let tritanium = lines[1].buy.expect("a bought line");
+        assert_eq!(
+            (tritanium.needed, tritanium.from_stock, tritanium.to_buy),
             (58_601, 1_000, 57_601)
         );
-        for type_id in [35, 36, 37, 38] {
-            assert_eq!(
-                lines.iter().filter(|line| line.type_id == type_id).count(),
-                1
-            );
-        }
+        assert_eq!(lines.iter().filter(|line| line.type_id == 38).count(), 1);
+        let keys: BTreeSet<u64> = lines.iter().map(|line| line.key).collect();
+        assert_eq!(keys.len(), lines.len(), "every place has its own key");
+    }
+
+    /// Two parts take 5 and 4 of a shared built part, whose materials do not divide by 9.
+    #[test]
+    fn a_shared_built_part_splits_its_materials_to_the_exact_unit() {
+        const ENGINE: TypeId = 21_009;
+        const CLUSTER: TypeId = 21_013;
+        const FIBER: TypeId = 57_453;
+        const POLYMER: TypeId = 16_671;
+        const SOLVENT: TypeId = 57_459;
+        const GOO: TypeId = 16_633;
+        let plan = Plan {
+            steps: vec![
+                step(ENGINE, 0, 5, 0, 5, 5, 0),
+                step(CLUSTER, 0, 4, 0, 4, 4, 0),
+                step(FIBER, 1, 900, 0, 900, 5, 100),
+                step(POLYMER, 2, 1_000, 0, 1_000, 5, 0),
+            ],
+            buy: vec![buy(SOLVENT, 2, 5, 0, 5), buy(GOO, 3, 7, 0, 7)],
+            unused_stock: Vec::new(),
+        };
+        let uses = Uses::from([
+            (ENGINE, vec![(FIBER, 500)]),
+            (CLUSTER, vec![(FIBER, 400)]),
+            (FIBER, vec![(POLYMER, 1_000), (SOLVENT, 5)]),
+            (POLYMER, vec![(GOO, 7)]),
+        ]);
+        let products = [
+            PlanProduct {
+                type_id: ENGINE,
+                quantity: 5,
+            },
+            PlanProduct {
+                type_id: CLUSTER,
+                quantity: 4,
+            },
+        ];
+        let book = game_book();
+        let lines = tree(&plan, &uses, &book, &products);
+        let shares = |type_id| -> Vec<u64> {
+            lines
+                .iter()
+                .filter(|line| line.type_id == type_id)
+                .map(|line| line.share)
+                .collect()
+        };
+        assert_eq!(shares(FIBER), [500, 400]);
+        assert_eq!(shares(POLYMER), [555, 445]);
+        assert_eq!(shares(SOLVENT), [2, 3]);
+        // The polymer's own two places split its 7 units the same way.
+        assert_eq!(shares(GOO), [3, 4]);
+        assert_eq!(portion(u64::MAX, u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(portion(5, 0, 0), 0);
     }
 
     #[test]
@@ -427,13 +500,25 @@ mod tests {
             },
         ];
         let book = game_book();
-        let lines = tree(&plan, &book, &products);
-        let types: Vec<TypeId> = lines.iter().map(|line| line.type_id).collect();
-        assert_eq!(types, [HOBGOBLIN_II, ROBOTICS, 34, 35, 36, 37, 38]);
-        assert_eq!(lines[1].depth, 0);
+        let uses = Uses::from([
+            (HOBGOBLIN_II, vec![(ROBOTICS, 10)]),
+            (ROBOTICS, vec![(34, 1_001), (35, 800)]),
+        ]);
+        let lines = tree(&plan, &uses, &book, &products);
+        let places: Vec<(TypeId, u32)> = lines
+            .iter()
+            .map(|line| (line.type_id, line.depth))
+            .collect();
+        // Under the Hobgoblin the product Robotics shows without its materials.
         assert_eq!(
-            types.iter().filter(|&&type_id| type_id == ROBOTICS).count(),
-            1
+            places,
+            [
+                (HOBGOBLIN_II, 0),
+                (ROBOTICS, 1),
+                (ROBOTICS, 0),
+                (34, 1),
+                (35, 1),
+            ]
         );
     }
 
@@ -442,8 +527,13 @@ mod tests {
         let mut plan = products_plan();
         plan.steps.remove(0);
         let book = game_book();
+        let uses = Uses::from([(
+            ROBOTICS,
+            vec![(34, 1_001), (35, 800), (36, 400), (37, 148), (38, 65)],
+        )]);
         let lines = tree(
             &plan,
+            &uses,
             &book,
             &[PlanProduct {
                 type_id: ROBOTICS,

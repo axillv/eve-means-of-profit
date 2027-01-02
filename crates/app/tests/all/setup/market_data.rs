@@ -1,8 +1,8 @@
 use super::*;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -137,6 +137,7 @@ fn the_market_data_section_matches_its_picture() {
 
     let mut harness = start_at(&folders, vec2(1280.0, 720.0));
     open_section(&mut harness, "Market data");
+    crate::ui::wait_for_app(&mut harness);
 
     assert!(
         shown(&harness, "Keep The Forge 1 year") && shown(&harness, "Keep Domain 30 days"),
@@ -180,6 +181,8 @@ fn the_market_data_section_matches_its_picture() {
     assert!(shown(&harness, "Amarr VIII"), "its station shows");
     assert!(shown(&harness, "+ Region"), "the add region button shows");
 
+    // The sales history rows are counted on the worker.
+    crate::ui::wait_for_app(&mut harness);
     harness.remove_cursor();
     harness.run();
     crate::ui::picture(&mut harness, "settings-market-data");
@@ -281,6 +284,8 @@ fn a_shorter_period_asks_before_it_deletes() {
         "nothing changes before the answer"
     );
     harness.state_mut().shared_mut().notices.clear();
+    // The sales history rows are counted on the worker.
+    crate::ui::wait_for_app(&mut harness);
     harness.remove_cursor();
     harness.run();
     crate::ui::picture(&mut harness, "settings-market-data-delete");
@@ -342,6 +347,14 @@ fn let_it_prune(harness: &mut Harness<'_, App>, clock: &Arc<AtomicI64>) {
         .state_mut()
         .import_sales_history_at_start(Arc::new(Everef::new()));
     settle_steps(harness, clock, 8);
+    wait_for_prune(harness, clock);
+}
+
+/// Steps until no day past its period is left. The worker drops them.
+fn wait_for_prune(harness: &mut Harness<'_, App>, clock: &Arc<AtomicI64>) {
+    settle_until(harness, clock, "the old days", |h| {
+        !history_import::pruning(&h.ctx)
+    });
 }
 
 #[test]
@@ -478,6 +491,9 @@ fn the_download_waits_while_the_question_is_open() {
 
     crate::ui::pick(&mut harness, "Keep Domain", "30 days");
     settle_steps(&mut harness, &clock, 3);
+    // The 2 s steps above last as long as the hold, so a request can leave in them and
+    // still be on its way: count it too.
+    crate::ui::wait_for_app(&mut harness);
     let asked = requests.calls().len();
     for _ in 0..10 {
         clock.fetch_add(1, Ordering::SeqCst);
@@ -523,6 +539,7 @@ fn a_saved_period_that_cannot_be_read_drops_no_day() {
         click(&mut harness, Page::Setup.label());
         open_section(&mut harness, "Market data");
         settle_steps(&mut harness, &clock, 8);
+        wait_for_prune(&mut harness, &clock);
         assert_eq!(stored_days(&folders, 10_000_002), 300, "{key}, page open");
     }
 }
@@ -607,6 +624,8 @@ fn a_typed_period_saves_in_its_unit_and_refuses_what_is_out_of_range() {
         Some("10000002=30,10000043=180"),
         "30 days show as 1 month, so the 6 is months"
     );
+    // The sales history rows are counted on the worker.
+    crate::ui::wait_for_app(&mut harness);
     harness.remove_cursor();
     harness.run();
     crate::ui::picture(&mut harness, "settings-market-data-typed");
@@ -778,11 +797,46 @@ fn a_regions_row_stays_inside_a_narrow_card() {
 }
 
 #[test]
+fn the_window_never_counts_the_stored_rows_itself() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    seed_sales_history(&folders);
+    // 30 days of these rows come to less than is stored.
+    save(&folders, KEY_ROWS_A_DAY, "10000002=10126,10000043=4936");
+    let mut harness = start_before_setup(&folders, vec2(1280.0, 1400.0));
+    // The worker is kept busy, so a count shown now could only be the window's own.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let queued = harness
+        .state_mut()
+        .shared_mut()
+        .worker
+        .run(Box::new(move || {
+            held.recv().expect("the test releases the worker");
+        }));
+    assert!(queued, "the worker runs");
+    // Setup opens on Market data.
+    click(&mut harness, Page::Setup.label());
+    harness.run_steps(3);
+
+    assert!(shown(&harness, "Disk space"));
+    assert!(!shown(&harness, "19.8 MB"), "no frame counts the rows");
+    assert!(
+        !shown(&harness, "18.9 MB"),
+        "At most waits for the stored size"
+    );
+
+    release.send(()).expect("the worker waits");
+    crate::ui::wait_for_app(&mut harness);
+    assert!(shown(&harness, "19.8 MB"), "the worker's count shows");
+}
+
+#[test]
 fn the_disk_space_card_shows_zero_when_nothing_is_stored() {
     let folders = Folders::new();
     with_amarr(&folders);
     let mut harness = start_at(&folders, vec2(1280.0, 1400.0));
     open_section(&mut harness, "Market data");
+    crate::ui::wait_for_app(&mut harness);
 
     assert!(shown(&harness, "Disk space"));
     assert!(shown(&harness, "0 B"), "nothing stored is zero bytes");
@@ -1518,6 +1572,7 @@ fn a_shorter_keep_prunes_old_days_and_moves_the_held_range() {
         .import_sales_history_at_start(Arc::new(fake));
 
     settle_steps(&mut harness, &clock, 20);
+    wait_for_prune(&mut harness, &clock);
 
     assert!(requests.calls().is_empty(), "nothing is downloaded");
     assert_eq!(held_part(&folders, KEY_HAVE_FROM).as_deref(), Some("310"));
@@ -1528,6 +1583,94 @@ fn a_shorter_keep_prunes_old_days_and_moves_the_held_range() {
         .expect("the rows");
     assert_eq!(kept.len(), 1, "only the day inside the window stays");
     assert_eq!(kept.first().map(|day| day.day), Some(399));
+}
+
+/// Makes every commit wait about 100 ms, as on a slow disk: a reader holds the database for that
+/// long, again and again, and SQLite keeps new readers out while a commit waits for it. The thread
+/// returns how many times it found the database changed.
+fn slow_commits(folders: &Folders) -> (Arc<AtomicBool>, thread::JoinHandle<usize>) {
+    let reader = Connection::open(folders.data.join("user.sqlite")).expect("a reader");
+    reader
+        .busy_timeout(Duration::from_secs(60))
+        .expect("the reader waits");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
+    let thread = thread::spawn(move || {
+        let mut versions = BTreeSet::new();
+        while !stopped.load(Ordering::SeqCst) {
+            reader
+                .execute_batch("BEGIN; SELECT COUNT(*) FROM app_settings;")
+                .expect("the reader reads");
+            let version: i64 = reader
+                .query_row("PRAGMA data_version", [], |row| row.get(0))
+                .expect("the version");
+            versions.insert(version);
+            thread::sleep(Duration::from_millis(100));
+            reader.execute_batch("COMMIT").expect("the reader ends");
+            thread::sleep(Duration::from_millis(1));
+        }
+        versions.len()
+    });
+    (stop, thread)
+}
+
+#[test]
+fn slow_commits_do_not_slow_the_frames_and_the_old_days_still_leave() {
+    let folders = Folders::new();
+    with_amarr(&folders);
+    save(&folders, KEY_KEEP_DAYS, "7");
+    save(&folders, KEY_KEEP_REGIONS, "10000002=7,10000043=7");
+    save(&folders, KEY_HELD, "10000002:380:399,10000043:380:399");
+    let rows: Vec<_> = (380..400)
+        .flat_map(|day| (34..2_034).map(move |id| (id, history_day(day))))
+        .collect();
+    folders
+        .store()
+        .add_day_history(10_000_002, &rows)
+        .expect("the days save");
+    let clock = Arc::new(AtomicI64::new(LATE));
+    let mut harness = import_harness(&folders, &clock);
+    // Build looks at the store's data version in every frame.
+    click(&mut harness, Page::Build.label());
+    harness.run_steps(5);
+    let (stop, reader) = slow_commits(&folders);
+    harness
+        .state_mut()
+        .import_sales_history_at_start(Arc::new(Everef::new()));
+    harness.run_steps(1);
+    assert!(
+        history_import::pruning(&harness.ctx),
+        "old days are leaving"
+    );
+
+    let began = Instant::now();
+    let mut frames = Vec::new();
+    while history_import::pruning(&harness.ctx) && began.elapsed() < Duration::from_secs(100) {
+        let started = Instant::now();
+        harness.run_steps(1);
+        frames.push(started.elapsed());
+        thread::sleep(Duration::from_millis(5));
+    }
+    stop.store(true, Ordering::SeqCst);
+    let changes = reader.join().expect("the reader stops");
+    // 2,000 items in steps of 5 would be 400 commits.
+    assert!(
+        (3..100).contains(&changes),
+        "a slow commit makes no smaller steps: {changes} changes"
+    );
+    frames.sort_unstable();
+    let median = frames.get(frames.len() / 2).copied().expect("frames");
+    let worst = frames.last().copied().expect("frames");
+    assert!(
+        median < Duration::from_millis(50),
+        "frames wait for commits: {median:?} in the middle"
+    );
+    assert!(worst < Duration::from_secs(2), "a frame took {worst:?}");
+    assert!(
+        !history_import::pruning(&harness.ctx),
+        "the old days never left"
+    );
+    assert_eq!(folders.store().day_history_rows().expect("rows"), 14_000);
 }
 
 #[test]

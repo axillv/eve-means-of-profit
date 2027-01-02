@@ -11,6 +11,47 @@ pub mod today;
 
 pub use page::NetWorthPage;
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use mop_core::net_worth::CharacterKey;
+use mop_store::{Store, StoreError};
+
+use crate::kit::character_filter::Pick;
+use crate::session::Session;
+
+/// Followed by a character id: the name of a character removed from the app.
+pub(crate) const REMOVED_NAME_SETTING: &str = "net_worth_name.";
+
+/// The id each known character's name belongs to: the login characters, jEve's and those removed
+/// from the app. A name that two ids carry belongs to neither.
+pub fn known_names(store: &Store, session: &Session) -> Result<BTreeMap<String, u64>, StoreError> {
+    let mut ids: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    let mut add = |name: &str, id: u64| {
+        ids.entry(name.to_owned()).or_default().insert(id);
+    };
+    for character in session.characters() {
+        add(&character.name, character.id);
+    }
+    for held in session.jeve().iter().flat_map(|jeve| &jeve.characters) {
+        if let Ok(id) = u64::try_from(held.character_id) {
+            add(&held.name, id);
+        }
+    }
+    for (key, name) in store.settings_starting(REMOVED_NAME_SETTING)? {
+        let id = key.strip_prefix(REMOVED_NAME_SETTING);
+        if let Some(id) = id.and_then(|id| id.parse().ok()) {
+            add(&name, id);
+        }
+    }
+    Ok(ids
+        .into_iter()
+        .filter_map(|(name, ids)| match (ids.first(), ids.len()) {
+            (Some(&id), 1) => Some((name, id)),
+            _ => None,
+        })
+        .collect())
+}
+
 /// The setting holding the chart's range code.
 const RANGE_SETTING: &str = "net_worth.range";
 /// The setting holding whether the PLEX vault counts: `1` or `0`.
@@ -142,5 +183,90 @@ mod tests {
         assert_eq!(CHARACTERS_SETTING, "net_worth.characters");
         assert_eq!(Range::Days30.days(), Some(30));
         assert_eq!(Range::All.days(), None);
+    }
+}
+
+/// A pick saved before a name was joined to its character holds the name's own filter id: that
+/// id stands for the character from now on.
+fn join_pick(pick: &mut Pick, known: &BTreeMap<String, u64>) {
+    if let Pick::Only(ids) = pick {
+        for (name, &id) in known {
+            if ids.remove(&model::filter_id(&CharacterKey::Name(name.clone()))) {
+                ids.insert(id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod known_names_tests {
+    use mop_core::stock::CharacterAssets;
+    use mop_esi::characters::{Character, Login};
+    use mop_jeve::{JeveCharacter, JeveData};
+
+    use super::*;
+    use crate::session::NoEve;
+
+    #[test]
+    fn login_jeve_and_removed_characters_are_known_and_a_shared_name_is_not() {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let mut store = Store::open(&dir.path().join("user.sqlite"), 1_000)
+            .expect("the store opens")
+            .store;
+        store
+            .set_setting(&format!("{REMOVED_NAME_SETTING}3"), "Gone")
+            .expect("the name is saved");
+        // Two ids under one name: neither may take the history.
+        store
+            .set_setting(&format!("{REMOVED_NAME_SETTING}4"), "Twin")
+            .expect("the name is saved");
+        let mut session = Session::new(Box::new(NoEve));
+        for (id, name) in [(1, "Main"), (5, "Twin")] {
+            session.put_character(Character {
+                id,
+                name: name.to_owned(),
+                scopes: BTreeSet::new(),
+                added_at: 0,
+                login: Login::Ok,
+            });
+        }
+        let jeve = |id: i64, name: &str| JeveCharacter {
+            character_id: id,
+            name: name.to_owned(),
+            shown: true,
+            login_expired: false,
+            assets_updated: None,
+            assets: CharacterAssets {
+                character_id: id,
+                updated: None,
+                assets: Vec::new(),
+            },
+            blueprints: Vec::new(),
+        };
+        session.set_jeve(Some(JeveData {
+            characters: vec![jeve(1, "Main"), jeve(2, "Hauler")],
+            skipped_corporations: 0,
+            orphan_rows: 0,
+            unnamed_rows: 0,
+        }));
+
+        assert_eq!(
+            known_names(&store, &session).expect("the names read"),
+            BTreeMap::from([
+                ("Gone".to_owned(), 3),
+                ("Hauler".to_owned(), 2),
+                ("Main".to_owned(), 1),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_ticked_name_stays_ticked_once_it_is_its_character() {
+        let hauler = model::filter_id(&CharacterKey::Name("Hauler".to_owned()));
+        let other = model::filter_id(&CharacterKey::Name("Old Alt".to_owned()));
+        let mut pick = Pick::Only(BTreeSet::from([1, hauler, other]));
+        let known = BTreeMap::from([("Hauler".to_owned(), 2), ("Main".to_owned(), 1)]);
+        join_pick(&mut pick, &known);
+        assert_eq!(pick, Pick::Only(BTreeSet::from([1, 2, other])));
     }
 }

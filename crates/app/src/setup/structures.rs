@@ -172,7 +172,8 @@ fn load(panel: &mut Panel, cx: &mut Shared) {
             panel.error = None;
             let old_saved = std::mem::take(&mut panel.saved);
             cx.session.set_typed_names(typed.clone());
-            panel.places = places_of(cx.session.structures(), &typed, cx.sde.as_ref());
+            let own = cx.session.item_ids();
+            panel.places = places_of(cx.session.structures(), &typed, &own, cx.sde.as_ref());
             for (id, name) in &typed {
                 match panel.fields.get_mut(id) {
                     Some(field) => {
@@ -381,9 +382,16 @@ fn save_name(panel: &mut Panel, cx: &mut Shared, id: i64, text: &str) {
 fn places_of(
     structures: &StructureNames,
     typed: &BTreeMap<i64, String>,
+    own: &BTreeSet<i64>,
     sde: Option<&Sde>,
 ) -> Vec<Place> {
-    let ids: BTreeSet<i64> = structures.keys().chain(typed.keys()).copied().collect();
+    // Earlier versions asked EVE to name own containers and ships; those were refused, have no
+    // name, and are no structures.
+    let checked = structures
+        .iter()
+        .filter(|(id, entry)| entry.name.is_some() || !own.contains(id))
+        .map(|(id, _)| id);
+    let ids: BTreeSet<i64> = checked.chain(typed.keys()).copied().collect();
     let mut places: Vec<Place> = ids
         .into_iter()
         .map(|id| {

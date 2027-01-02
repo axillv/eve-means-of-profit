@@ -12,7 +12,8 @@
 
 use egui::{
     Align, Color32, Context, CornerRadius, Frame, Id, Layout, Modal, Rect, Response, RichText,
-    Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType, pos2, vec2,
+    Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType, Window, pos2,
+    vec2,
 };
 
 use super::frame::{Pair, PairHover, pairs_with_hover, pairs_with_hovers};
@@ -321,6 +322,9 @@ pub fn object_card(
 pub const DIALOG_WIDTH: f32 = 940.0;
 /// The width of a dialog that only asks a question, in points.
 const QUESTION_WIDTH: f32 = 420.0;
+
+/// The smallest a resizable window can be made, in points.
+const SMALLEST_WINDOW: Vec2 = vec2(360.0, 240.0);
 
 /// The label column of a form card's narrow rows, in points.
 pub const NARROW_LABEL: f32 = 130.0;
@@ -697,7 +701,6 @@ fn dialog_of(
     left: impl FnOnce(&mut Ui),
     right: impl FnOnce(&mut Ui),
 ) -> bool {
-    const BORDER: f32 = 1.0;
     let chrome = 2.0 * BORDER + height::CARD_HEADER + 2.0 * space::L + height::CARD_FOOTER;
     let screen = ctx.content_rect();
     let max_panel = (screen.height() - 2.0 * space::M).max(0.0);
@@ -705,59 +708,13 @@ fn dialog_of(
     let mut close = false;
     Modal::new(id)
         .backdrop_color(Color32::from_rgba_unmultiplied(8, 9, 10, 158))
-        .frame(
-            Frame::new()
-                .fill(style.bg)
-                .stroke(Stroke::new(BORDER, style.tick))
-                .corner_radius(CornerRadius::same(style.radius))
-                .inner_margin(0.0)
-                .shadow(Shadow {
-                    offset: [0, 12],
-                    blur: 40,
-                    spread: 0,
-                    color: Color32::from_black_alpha(153),
-                }),
-        )
+        .frame(dialog_frame(style))
         .show(ctx, |ui| {
             // On a small or zoomed window the dialog is as wide as the screen allows.
             let width = full_width.min(screen.width() - 2.0 * space::M);
             ui.set_width(width - 2.0 * BORDER);
             ui.spacing_mut().item_spacing.y = 0.0;
-            let (rect, _) = ui.allocate_exact_size(
-                vec2(ui.available_width(), height::CARD_HEADER),
-                Sense::hover(),
-            );
-            ui.painter().rect_filled(
-                rect,
-                CornerRadius {
-                    nw: style.radius,
-                    ne: style.radius,
-                    sw: 0,
-                    se: 0,
-                },
-                style.panel,
-            );
-            ui.painter().hline(
-                rect.left()..=rect.right(),
-                rect.bottom() - 0.5,
-                Stroke::new(1.0, style.line),
-            );
-            {
-                let mut row = ui.new_child(
-                    UiBuilder::new()
-                        .max_rect(row_rect(rect, 1.0))
-                        .layout(Layout::left_to_right(Align::Center)),
-                );
-                row.spacing_mut().item_spacing = Vec2::ZERO;
-                row.label(
-                    RichText::new(title)
-                        .font(text::TITLE.font())
-                        .color(style.text),
-                );
-                row.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    close = close_button(ui, style, "Close").clicked();
-                });
-            }
+            close = title_row(ui, style, title);
             Frame::new()
                 .inner_margin(vec2(space::L, space::L))
                 .show(ui, |ui| {
@@ -769,6 +726,119 @@ fn dialog_of(
                         .show(ui, body);
                 });
             dialog_footer(ui, style, left, right);
+        });
+    close
+}
+
+/// The width of a dialog's outline.
+const BORDER: f32 = 1.0;
+
+/// The frame of a dialog window: its fill, outline and shadow.
+fn dialog_frame(style: &Style) -> Frame {
+    Frame::new()
+        .fill(style.bg)
+        .stroke(Stroke::new(BORDER, style.tick))
+        .corner_radius(CornerRadius::same(style.radius))
+        .inner_margin(0.0)
+        .shadow(Shadow {
+            offset: [0, 12],
+            blur: 40,
+            spread: 0,
+            color: Color32::from_black_alpha(153),
+        })
+}
+
+/// The title row of a dialog window, in the panel colour, with its close box. Returns whether
+/// the close box was clicked.
+fn title_row(ui: &mut Ui, style: &Style, title: &str) -> bool {
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), height::CARD_HEADER),
+        Sense::hover(),
+    );
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius {
+            nw: style.radius,
+            ne: style.radius,
+            sw: 0,
+            se: 0,
+        },
+        style.panel,
+    );
+    ui.painter().hline(
+        rect.left()..=rect.right(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, style.line),
+    );
+    let mut close = false;
+    let mut row = ui.new_child(
+        UiBuilder::new()
+            .max_rect(row_rect(rect, 1.0))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    row.spacing_mut().item_spacing = Vec2::ZERO;
+    row.label(
+        RichText::new(title)
+            .font(text::TITLE.font())
+            .color(style.text),
+    );
+    row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        close = close_button(ui, style, "Close").clicked();
+    });
+    close
+}
+
+/// Draws a window in the [`dialog`]'s look that the player can move and resize, without a
+/// backdrop. It opens `size` points large in the middle of the screen and is never larger than
+/// the screen. The body fills it and scrolls; the footer stays in view. Returns whether the close
+/// box was clicked.
+pub fn sized_window(
+    ctx: &Context,
+    style: &Style,
+    id: Id,
+    title: &str,
+    size: Vec2,
+    body: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui),
+) -> bool {
+    let screen = ctx.content_rect();
+    let largest = vec2(
+        (screen.width() - 2.0 * space::M).max(0.0),
+        (screen.height() - 2.0 * space::M).max(0.0),
+    );
+    let size = size.min(largest);
+    let corner = pos2(
+        screen.center().x - size.x / 2.0,
+        screen.center().y - size.y / 2.0,
+    );
+    let mut close = false;
+    Window::new(title)
+        .id(id)
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(true)
+        .default_size(size)
+        .min_size(SMALLEST_WINDOW.min(largest))
+        .max_size(largest)
+        .default_pos(corner)
+        .frame(dialog_frame(style))
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            close = title_row(ui, style, title);
+            let room = (ui.available_height() - height::CARD_FOOTER).max(0.0);
+            let inside = (room - 2.0 * space::L).max(0.0);
+            Frame::new()
+                .inner_margin(vec2(space::L, space::L))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(id)
+                        .animated(false)
+                        .min_scrolled_height(inside)
+                        .max_height(inside)
+                        .auto_shrink([false, false])
+                        .show(ui, body);
+                });
+            dialog_footer(ui, style, |_| {}, right);
         });
     close
 }

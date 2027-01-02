@@ -8,16 +8,18 @@ use mop_core::fees::BrokerFee;
 use mop_core::industry::TypeId;
 use mop_core::money::{Money, Rate};
 use mop_core::restock::{RestockItem, earns_margin};
+use mop_core::stock::CharacterId;
 use mop_core::trade_route::Order;
 use mop_core::volume::Volume;
-use mop_store::FeeSettings;
+use mop_sde::Sde;
 use mop_store::hubs::{BuyStyle, Hub};
 use mop_store::orders::OwnOrder;
 use mop_store::plans::SellMode;
+use mop_store::{FeeSettings, Store, StoreError};
 
 use crate::kit::presets::{Choice, Presets};
 
-use super::books::{Book, buy_broker, fee_up, sales_rate, sell_broker};
+use super::books::{self, Book, StationFees, buy_broker, fee_up, sales_rate, sell_broker};
 use super::buy_style;
 use super::data::{PageData, PageHub};
 use super::freight::Freight;
@@ -34,6 +36,82 @@ pub enum Stand {
     Median(Money),
     /// No median either: nothing was tested.
     NoPrice,
+}
+
+/// One route's fee profiles: what is paid at the source for a buy order and at the destination
+/// for a sale, each with the skills and standings source that supplied it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeeProfile {
+    pub buy: StationFees,
+    pub sell: StationFees,
+}
+
+impl Default for FeeProfile {
+    fn default() -> Self {
+        Self::from_settings(FeeSettings::default())
+    }
+}
+
+impl FeeProfile {
+    /// Both ends with one typed profile and no station names, as unit tests build them.
+    pub fn from_settings(settings: FeeSettings) -> Self {
+        let station = StationFees::from_settings(settings);
+        Self {
+            buy: station.clone(),
+            sell: station,
+        }
+    }
+
+    /// The destination's selling profile.
+    pub fn sell_settings(&self) -> &FeeSettings {
+        &self.sell.settings
+    }
+
+    /// The source's buying profile.
+    pub fn buy_settings(&self) -> &FeeSettings {
+        &self.buy.settings
+    }
+}
+
+/// Resolves the buy and sell fee profiles for a route with the chosen seller.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one route's both stations, seller, coverage, logged-in list, typed fallback and game data"
+)]
+pub fn resolve_profile(
+    store: &mut Store,
+    sde: Option<&Sde>,
+    from_station: i64,
+    to_station: i64,
+    seller: Option<u64>,
+    covered: &BTreeSet<CharacterId>,
+    logged_in: &[(u64, String)],
+    legacy: FeeSettings,
+) -> Result<FeeProfile, StoreError> {
+    let sell = books::station_fees(store, sde, to_station, seller, covered, logged_in, legacy)?;
+    let mut buy = match &sell.source {
+        mop_store::FeeSource::Character { id, .. } => books::station_fees(
+            store,
+            sde,
+            from_station,
+            Some(*id),
+            &BTreeSet::new(),
+            logged_in,
+            legacy,
+        )?,
+        mop_store::FeeSource::Typed => books::station_fees(
+            store,
+            sde,
+            from_station,
+            None,
+            &BTreeSet::new(),
+            &[],
+            legacy,
+        )?,
+    };
+    // Both ends use one seller; the source's broker fee is that seller's at the source station.
+    buy.named = sell.named;
+    Ok(FeeProfile { buy, sell })
 }
 
 /// Owned values worked out from one load of the page data.
@@ -58,8 +136,8 @@ pub struct PageInputs {
     pub to: String,
     /// The destination's region name, or an empty string when it is not known.
     pub region: String,
-    /// The fee settings the values were worked out with.
-    pub fees: FeeSettings,
+    /// The fee profiles the values were worked out with.
+    pub fees: FeeProfile,
     /// The hold size the run uses.
     pub cargo: Volume,
     /// The budget the run uses, when it has one.
@@ -111,10 +189,23 @@ pub struct Places {
     pub region: String,
 }
 
-/// Works out the owned values of one load of the page data.
+/// Works out the owned values of one load of the page data with the typed profile at both ends.
 pub fn build(
     data: &PageData,
     fees: &FeeSettings,
+    places: &Places,
+    names: impl Fn(TypeId) -> String,
+    characters: &[(u64, String)],
+    freight: &Freight,
+) -> PageInputs {
+    let profile = FeeProfile::from_settings(*fees);
+    build_with_profile(data, &profile, places, names, characters, freight)
+}
+
+/// Works out the owned values of one load of the page data.
+pub fn build_with_profile(
+    data: &PageData,
+    fees: &FeeProfile,
     places: &Places,
     names: impl Fn(TypeId) -> String,
     characters: &[(u64, String)],
@@ -133,9 +224,9 @@ pub fn build(
             PageHub::Saved(_) => (default_hub.from_station, default_hub.to_station),
         },
     };
-    let tax = sales_rate(fees);
-    let buy_fee = buy_broker(hub_option, from_station, fees);
-    let sell_fee = sell_broker(hub_option, to_station, fees);
+    let tax = sales_rate(fees.sell_settings());
+    let buy_fee = buy_broker(hub_option, from_station, fees.buy_settings());
+    let sell_fee = sell_broker(hub_option, to_station, fees.sell_settings());
 
     let StockItems {
         items,
@@ -179,7 +270,7 @@ pub fn build(
         from: places.from.clone(),
         to: places.to.clone(),
         region: places.region.clone(),
-        fees: *fees,
+        fees: fees.clone(),
         cargo,
         budget,
         freight: freight.clone(),
@@ -811,7 +902,7 @@ mod tests {
             ),
             ("Jita 4-4", "Amarr 8-8", "Domain")
         );
-        assert_eq!(inputs.fees, FeeSettings::default());
+        assert_eq!(inputs.fees, FeeProfile::default());
     }
 
     #[test]
@@ -1199,6 +1290,52 @@ mod tests {
     }
 
     #[test]
+    fn one_billion_sale_tax_difference_is_41_25_million() {
+        let mut data = PageData::default();
+        data.stock = BTreeSet::from([34]);
+        let mut priced = book(34);
+        priced.unit_volume = volume(1);
+        priced.sell = vec![order(isk("1.00"), 10)];
+        priced.buy = vec![order(isk("1,000,000,000.00"), 100)];
+        data.books = vec![priced];
+        data.details.insert(34, detail(Some(70)));
+        data.hub = Some(Hub::default());
+        let profile = |accounting: u8| FeeProfile {
+            buy: StationFees::from_settings(FeeSettings {
+                accounting,
+                ..FeeSettings::default()
+            }),
+            sell: StationFees::from_settings(FeeSettings {
+                accounting,
+                ..FeeSettings::default()
+            }),
+        };
+        let high = build_with_profile(
+            &data,
+            &profile(5),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
+        let low = build_with_profile(
+            &data,
+            &profile(0),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
+        assert_eq!(high.items[0].unit_profit, isk("966,249,999.00"));
+        assert_eq!(low.items[0].unit_profit, isk("924,999,999.00"));
+        let difference = high.items[0]
+            .unit_profit
+            .checked_sub(low.items[0].unit_profit)
+            .expect("the tax difference");
+        assert_eq!(difference, isk("41,250,000.00"));
+    }
+
+    #[test]
     fn restock_unit_profit_when_listing_uses_the_structure_fee_and_scc() {
         // Listing at 10,000,000 ISK in a 5% + 0.5% structure pays 550,000, not 300,000:
         // 10,000,000 - 750,000 tax - 550,000 fee - 8,000,000 cost = 700,000.
@@ -1283,6 +1420,48 @@ mod tests {
             card,
             jumps: 0,
         }
+    }
+
+    #[test]
+    fn margin_and_profit_use_the_named_sellers_fees() {
+        // Accounting 5 leaves 3.375% tax on the 1,000,000 ISK sale, so 966,250 net. A 5% margin
+        // keeps 50,000, so 916,250 is the dearest price that passes. Without skills the tax is
+        // 7.5% and the dearest passing price is 875,000.
+        let asks = [
+            ("875,000.00", 10),
+            ("900,000.00", 10),
+            ("916,250.00", 10),
+            ("916,250.0001", 10),
+        ];
+        let data = margin_data(&asks, 50_000);
+        let typed = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
+        let seller = StationFees {
+            source: mop_store::FeeSource::Character {
+                id: 90_000_001,
+                name: "Seller".to_owned(),
+            },
+            named: true,
+            ..StationFees::from_settings(FeeSettings {
+                accounting: 5,
+                ..FeeSettings::default()
+            })
+        };
+        let fees = FeeProfile {
+            buy: StationFees::default(),
+            sell: seller,
+        };
+        let named = build_with_profile(&data, &fees, &places(), name, &[], &Freight::NotCounted);
+        assert_eq!(typed.items[0].margin_units, Some(10));
+        assert_eq!(typed.items[0].unit_profit, isk("50,000.00"));
+        assert_eq!(named.items[0].margin_units, Some(30));
+        assert_eq!(named.items[0].unit_profit, isk("91,250.00"));
     }
 
     #[test]
@@ -1480,5 +1659,121 @@ mod tests {
         assert_eq!(margin_units_of(&data, &Freight::NotCounted), Some(0));
         data.margin = Some(Rate::from_ppm(0));
         assert_eq!(margin_units_of(&data, &Freight::NotCounted), None);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one self-contained setup of a store, game data station, two characters and the resolved profile"
+    )]
+    fn best_skilled_buy_side_uses_the_same_seller_at_the_source_station() {
+        use std::path::Path;
+
+        use mop_core::fees::{Standing, npc_broker_rate};
+        use mop_store::{CharacterStanding, FeeSource, StandingKind, Store};
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let mut store = Store::open(&dir.path().join("user.sqlite"), 1_000)
+            .expect("the store opens")
+            .store;
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../sde/tests/fixtures/sde-3607705");
+        let db = dir.path().join("sde.sqlite");
+        mop_sde::import(&source, &db).expect("the fixture imports");
+        let conn = rusqlite::Connection::open(&db).expect("the game data opens");
+        conn.execute(
+            "INSERT INTO stations (id, name, system_id, owner_id, faction_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                60_008_494_i64,
+                "Amarr VIII (Oris) - Emperor Family Academy",
+                30_002_187_i64,
+                1_000_061_i64,
+                500_003_i64
+            ],
+        )
+        .expect("the Amarr station is named");
+        drop(conn);
+        let sde = Sde::open(&db).expect("the fixture opens");
+
+        let kessa_skills = BTreeMap::from([(16_622_u32, 5), (3_446, 5)]);
+        store
+            .save_character_skills(90_000_011, "Kessa Dorn", &kessa_skills, 1_000)
+            .expect("Kessa skills");
+        store
+            .save_character_standings(
+                90_000_011,
+                "Kessa Dorn",
+                &[CharacterStanding {
+                    from: StandingKind::Faction,
+                    from_id: 500_003,
+                    standing: Standing::from_hundredths(200).expect("standing"),
+                }],
+                1_000,
+            )
+            .expect("Kessa standings");
+        store
+            .save_character_skills(90_000_012, "Tamo Rhul", &kessa_skills, 1_000)
+            .expect("Tamo skills");
+        store
+            .save_character_standings(
+                90_000_012,
+                "Tamo Rhul",
+                &[
+                    CharacterStanding {
+                        from: StandingKind::Faction,
+                        from_id: 500_001,
+                        standing: Standing::from_hundredths(523).expect("standing"),
+                    },
+                    CharacterStanding {
+                        from: StandingKind::NpcCorp,
+                        from_id: 1_000_035,
+                        standing: Standing::from_hundredths(610).expect("standing"),
+                    },
+                ],
+                1_000,
+            )
+            .expect("Tamo standings");
+
+        let profile = resolve_profile(
+            &mut store,
+            Some(&sde),
+            60_003_760,
+            60_008_494,
+            None,
+            &BTreeSet::new(),
+            &[
+                (90_000_012, "Tamo Rhul".to_owned()),
+                (90_000_011, "Kessa Dorn".to_owned()),
+            ],
+            FeeSettings::default(),
+        )
+        .expect("the profile");
+        let kessa = FeeSource::Character {
+            id: 90_000_011,
+            name: "Kessa Dorn".to_owned(),
+        };
+        assert_eq!(profile.sell.source, kessa);
+        assert_eq!(profile.sell.settings.accounting, 5);
+        assert_eq!(sales_rate(profile.sell_settings()), Rate::from_ppm(33_750));
+        assert_eq!(
+            books::broker_rate(profile.sell_settings()),
+            Rate::from_ppm(14_400)
+        );
+        assert_eq!(profile.buy.source, kessa);
+        assert_eq!(
+            books::broker_rate(profile.buy_settings()),
+            Rate::from_ppm(15_000),
+            "the source uses Kessa's Jita fee, not Tamo's better 1.2211%"
+        );
+        assert_eq!(
+            npc_broker_rate(
+                5,
+                Standing::from_hundredths(523).expect("standing"),
+                Standing::from_hundredths(610).expect("standing"),
+            )
+            .expect("rate"),
+            Rate::from_ppm(12_211)
+        );
     }
 }

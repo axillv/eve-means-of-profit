@@ -153,6 +153,8 @@ fn the_item_panel_matches_its_snapshot() {
         .expect("a rail entry")
         .click();
     harness.run();
+    crate::ui::wait_for_reads(&mut harness);
     select(&mut harness, PAU);
+    crate::ui::settle_images(&mut harness);
     harness.snapshot("item-pau");
 }

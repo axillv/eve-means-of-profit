@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
+use std::sync::{Mutex, PoisonError};
 
 use mop_core::industry::{Activity, Modifier, RecipeBook, TypeId};
 use mop_core::invention::{Decryptor, invented_copy};
@@ -14,10 +15,11 @@ use mop_core::stock::resolve;
 use mop_esi::character_data::CharacterData;
 use mop_sde::{Facility, Sde, Security};
 use mop_store::reservations::PlanStock;
-use mop_store::{FacilityRow, InventionChoice, PlanRecord, Store};
+use mop_store::{FacilityRow, InventionChoice, PlanInventor, PlanRecord, Store};
 
 use super::prices::Manual;
 use super::sources::Sources;
+use super::tree::Uses;
 use crate::Shared;
 use crate::claims::{linked_jobs, made_by_plan, running_jobs};
 use crate::session::Session;
@@ -35,6 +37,8 @@ pub(crate) struct Loaded {
     pub(crate) stock: PlanStock,
     /// The invention choices that differ from the default, by T2 part.
     pub(crate) invention: BTreeMap<TypeId, InventionChoice>,
+    /// The per-item inventor rows of the plan; an absent part follows the app default.
+    pub(crate) plan_inventors: BTreeMap<TypeId, PlanInventor>,
     /// The ME of the invented copy of each part whose choice names a decryptor.
     pub(crate) copy_mes: BTreeMap<TypeId, u8>,
     /// The prices typed for this plan.
@@ -71,6 +75,7 @@ fn read_plan(id: i64, cx: &mut Shared) -> mop_store::Result<Option<Loaded>> {
     let products = cx.store.plan_products(id)?;
     let stock = cx.store.plan_stock(id)?;
     let invention = cx.store.plan_invention(id)?;
+    let plan_inventors = cx.store.plan_inventors(id)?;
     let typed = cx
         .store
         .manual_prices(id)?
@@ -93,6 +98,7 @@ fn read_plan(id: i64, cx: &mut Shared) -> mop_store::Result<Option<Loaded>> {
         products,
         stock,
         invention,
+        plan_inventors,
         copy_mes,
         typed,
         made: BTreeMap::new(),
@@ -126,6 +132,15 @@ pub(crate) fn save_switched(
 
 /// The plan `loaded` works out to. The error text says what the player has to do.
 pub(crate) fn plan_loaded(loaded: &Loaded, sources: &Sources, cx: &Shared) -> Result<Plan, String> {
+    plan_and_uses(loaded, sources, cx).map(|(plan, _)| plan)
+}
+
+/// As [`plan_loaded`], with the units of each material every built part takes.
+pub(crate) fn plan_and_uses(
+    loaded: &Loaded,
+    sources: &Sources,
+    cx: &Shared,
+) -> Result<(Plan, Uses), String> {
     let record = &loaded.record;
     let sde = cx.sde.as_ref().ok_or("the game data is not loaded yet")?;
     if loaded
@@ -146,8 +161,22 @@ pub(crate) fn plan_loaded(loaded: &Loaded, sources: &Sources, cx: &Shared) -> Re
         &loaded.copy_mes,
     )?;
     input.made = loaded.made.clone();
-    plan::plan_products(&input, &sources.recipes)
-        .map_err(|error| explain(&error, record, &sources.recipes))
+    let worked = plan::plan_products(&input, &sources.recipes)
+        .map_err(|error| explain(&error, record, &sources.recipes))?;
+    let mut uses = Uses::new();
+    for step in &worked.steps {
+        let Some((recipe, modifier)) = sources
+            .recipes
+            .get(step.type_id)
+            .zip(input.modifiers.get(&step.type_id))
+        else {
+            continue;
+        };
+        let materials = plan::step_materials(step, recipe, *modifier)
+            .map_err(|error| explain(&error, record, &sources.recipes))?;
+        uses.insert(step.type_id, materials);
+    }
+    Ok((worked, uses))
 }
 
 /// Brings the live claims and running jobs up to date with the login, the stock, the reserving
@@ -330,8 +359,18 @@ pub fn push_error(notices: &mut Vec<Notice>, text: String) {
     }
 }
 
+/// Whether this is the first failed lookup of `id` in this run. Names are looked up every frame,
+/// so a lookup that keeps failing would otherwise come back as soon as it is dismissed.
+fn first_failure(id: TypeId) -> bool {
+    static FAILED: Mutex<BTreeSet<TypeId>> = Mutex::new(BTreeSet::new());
+    FAILED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(id)
+}
+
 /// The name of a type in the game data, or `type <id>` when the data has no such type. A lookup
-/// that fails is reported to `notices` and also reads as `type <id>`.
+/// that fails is reported to `notices` once a run and also reads as `type <id>`.
 pub fn type_name(id: TypeId, sde: Option<&Sde>, notices: &mut Vec<Notice>) -> String {
     let Some(sde) = sde else {
         return format!("type {id}");
@@ -340,7 +379,9 @@ pub fn type_name(id: TypeId, sde: Option<&Sde>, notices: &mut Vec<Notice>) -> St
         Ok(Some(item)) => item.name,
         Ok(None) => format!("type {id}"),
         Err(error) => {
-            push_error(notices, format!("Could not read type {id}: {error}"));
+            if first_failure(id) {
+                push_error(notices, format!("Could not read type {id}: {error}"));
+            }
             format!("type {id}")
         }
     }

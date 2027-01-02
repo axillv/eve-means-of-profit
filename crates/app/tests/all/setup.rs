@@ -116,6 +116,18 @@ fn start(folders: &Folders) -> Harness<'static, App> {
 }
 
 fn start_at(folders: &Folders, size: egui::Vec2) -> Harness<'static, App> {
+    let mut harness = start_before_setup(folders, size);
+    click(&mut harness, Page::Setup.label());
+    assert!(shown(&harness, "Prices"), "the section list shows");
+    assert!(
+        shown(&harness, MARKET_DATA_OPENS),
+        "Market data opens first"
+    );
+    harness
+}
+
+/// The app with its start-up done and Setup not yet opened.
+fn start_before_setup(folders: &Folders, size: egui::Vec2) -> Harness<'static, App> {
     let config = AppConfig {
         data_dir: folders.data.clone(),
         cache_dir: folders.cache.clone(),
@@ -127,12 +139,6 @@ fn start_at(folders: &Folders, size: egui::Vec2) -> Harness<'static, App> {
     let mut harness = crate::ui::start_app(size, config);
     crate::ui::wait_for_app(&mut harness);
     harness.run_steps(2);
-    click(&mut harness, Page::Setup.label());
-    assert!(shown(&harness, "Prices"), "the section list shows");
-    assert!(
-        shown(&harness, MARKET_DATA_OPENS),
-        "Market data opens first"
-    );
     harness
 }
 

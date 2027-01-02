@@ -39,6 +39,7 @@ fn the_snapshots_for_the_owner_are_taken() {
             .is_some()
     });
     settle(&mut harness);
+    crate::ui::settle_images(&mut harness);
     harness.snapshot("shell-first-run");
     release
         .send(())
@@ -67,6 +68,7 @@ fn the_snapshots_for_the_owner_are_taken() {
     );
     harness.remove_cursor();
     harness.run();
+    crate::ui::settle_images(&mut harness);
     harness.snapshot("shell-settings");
 }
 
@@ -82,6 +84,7 @@ fn the_error_snapshot_is_taken_on_the_status_line() {
     });
     settle(&mut harness);
     assert!(shown(&harness, "Dismiss"));
+    crate::ui::settle_images(&mut harness);
     harness.snapshot("shell-status-error");
 }
 

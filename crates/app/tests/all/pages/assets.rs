@@ -1042,6 +1042,10 @@ fn assets_place_picture_shows_the_keepstar_and_the_unpriced_hover() {
 
     let at = pair_value_pos(&harness, "Unpriced");
     let tip = crate::ui::hover_at(&mut harness, at);
+    assert!(
+        !tip.iter().any(String::is_empty),
+        "no empty line in the hover: {tip:?}"
+    );
     for line in [
         "Unpriced",
         "50MN Abyssal Microwarpdrive",
@@ -1296,7 +1300,7 @@ fn the_prices_chip_changes_the_values_and_saves_the_rule() {
 
     click(&mut harness, "Prices Forge sell 5%");
     click_role_label(&mut harness, Role::Button, "Forge buy max");
-    harness.run_steps(2);
+    crate::ui::wait_for_reads(&mut harness);
 
     for text in [
         "Prices Forge buy max",
