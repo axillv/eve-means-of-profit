@@ -12,14 +12,15 @@ use mop_core::money::Money;
 use mop_core::plan::{Plan, PlanProduct};
 use mop_core::volume::Volume;
 use mop_market::book::PriceRule;
-use mop_sde::invention::{InventionActivity, InventionProduct, split_skills};
+use mop_sde::invention::{InventionActivity, InventionProduct};
 use mop_sde::{Facility, Sde, Security};
 use mop_store::{FacilityRow, InventionChoice, PlanRecord};
 
 use super::buy_list;
 use super::data::is_product;
 use super::invention::{
-    InventionInput, InventionLine, Numbers, fee_per_attempt, invention_numbers, skills_for,
+    InventionInput, InventionLine, Numbers, ResolvedInventor, fee_per_attempt, invention_numbers,
+    resolve_inventor,
 };
 use super::prices;
 use super::sources::Sources;
@@ -53,15 +54,21 @@ pub(crate) enum InventionShown {
     },
 }
 
+/// One T2 part of the plan: how many runs it makes and who invents it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InventionItem {
+    pub(crate) type_id: TypeId,
+    pub(crate) runs: u64,
+    pub(crate) inventor: ResolvedInventor,
+}
+
 /// The invention of every T2 part the plan builds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Inventions {
     /// The shown numbers of each part, or why it has none.
     pub(crate) parts: BTreeMap<TypeId, InventionShown>,
-    /// A shown part has a skill with no saved level. A level of 0 that was typed is saved.
-    pub(crate) skills_unset: bool,
-    /// The skills the shown parts need, by id and name.
-    pub(crate) skills: Vec<(TypeId, String)>,
+    /// Every built T2 part in type id order, with its inventor.
+    pub(crate) items: Vec<InventionItem>,
     /// How many attempts the plan buys.
     pub(crate) rule: AttemptRule,
     /// What each part without a price for its attempts still needs bought.
@@ -74,8 +81,7 @@ impl Default for Inventions {
     fn default() -> Self {
         Self {
             parts: BTreeMap::new(),
-            skills_unset: false,
-            skills: Vec::new(),
+            items: Vec::new(),
             rule: AttemptRule::Expected,
             unpriced: Vec::new(),
             left_out: Vec::new(),
@@ -162,6 +168,7 @@ struct Part {
     product: InventionProduct,
     choice: InventionChoice,
     decryptor: Option<Decryptor>,
+    inventor: ResolvedInventor,
 }
 
 /// What the cost code worked out for one plan.
@@ -359,18 +366,8 @@ fn invention_lines(
     let rule = sources.rule;
     let sde = cx.sde.as_ref().ok_or("the game data is not loaded yet")?;
     let parts = part_sources(plan, loaded, sources, sde);
-    let mut skills = Vec::new();
-    for skill in parts.iter().flat_map(|part| &part.activity.skills) {
-        if !skills.iter().any(|(listed, _)| *listed == skill.type_id) {
-            skills.push((skill.type_id, skill.name.clone()));
-        }
-    }
     let mut inventions = Inventions {
         rule,
-        skills_unset: parts
-            .iter()
-            .any(|part| skills_missing(&part.activity, &sources.skills)),
-        skills,
         ..Inventions::default()
     };
     let mut types = BTreeSet::new();
@@ -406,6 +403,11 @@ fn invention_lines(
                 }
             }
         }
+        inventions.items.push(InventionItem {
+            type_id: part.type_id,
+            runs: part.runs,
+            inventor: part.inventor.clone(),
+        });
         inventions.parts.insert(part.type_id, shown);
     }
     Ok(inventions)
@@ -454,6 +456,12 @@ fn part_sources(plan: &Plan, loaded: &Loaded, sources: &Sources, sde: &Sde) -> V
             Some(id) if choice.invent => sde.decryptor(id).unwrap_or_default(),
             _ => None,
         };
+        let inventor = resolve_inventor(
+            &activity,
+            &product,
+            loaded.plan_inventors.get(&type_id).copied(),
+            &sources.inventors,
+        );
         parts.insert(
             type_id,
             Part {
@@ -463,19 +471,11 @@ fn part_sources(plan: &Plan, loaded: &Loaded, sources: &Sources, sde: &Sde) -> V
                 product,
                 choice,
                 decryptor,
+                inventor,
             },
         );
     }
     parts.into_values().collect()
-}
-
-/// Whether any of an activity's three skills has no saved level. A typed 0 is a saved level.
-fn skills_missing(activity: &InventionActivity, saved: &BTreeMap<TypeId, u8>) -> bool {
-    split_skills(activity).is_some_and(|(one, two, encryption)| {
-        [one, two, encryption]
-            .iter()
-            .any(|type_id| !saved.contains_key(type_id))
-    })
 }
 
 /// One part's shown invention, or why it has none.
@@ -483,7 +483,7 @@ fn shown_part(part: &Part, setup: &PartSetup<'_>, cx: &mut Shared) -> InventionS
     if !part.choice.invent {
         return InventionShown::Not;
     }
-    let skills = skills_for(&part.activity, &setup.sources.skills);
+    let skills = part.inventor.skills;
     if skills.is_none() {
         return InventionShown::Unavailable(SKILLS_UNUSABLE.to_owned());
     }
@@ -543,7 +543,7 @@ fn unpriced_line(part: &Part, setup: &PartSetup<'_>) -> Option<InventionLine> {
         product: &part.product,
         t2_runs: part.runs,
         choice: part.choice,
-        skills: skills_for(&part.activity, &setup.sources.skills),
+        skills: part.inventor.skills,
         rule: setup.rule,
         datacores: &datacores,
         decryptor: part.decryptor.as_ref(),
@@ -1027,6 +1027,7 @@ mod tests {
             ],
             stock: PlanStock::Pasted,
             invention: BTreeMap::new(),
+            plan_inventors: BTreeMap::new(),
             copy_mes: BTreeMap::new(),
             typed: BTreeMap::new(),
             made: BTreeMap::new(),
@@ -1261,15 +1262,41 @@ mod tests {
     }
 
     #[test]
-    fn missing_skill_levels_are_told_apart_from_typed_zeros() {
+    fn a_named_character_with_own_skills_wins_over_the_typed_fallback() {
+        use crate::build::invention::InventorData;
+        use mop_store::DefaultInventor;
         let activity = activity();
-        let partial = BTreeMap::from([(11453, 4), (11446, 4)]);
-        assert!(skills_missing(&activity, &partial));
-        let typed_zero = BTreeMap::from([(11453, 4), (11446, 4), (23121, 0)]);
-        assert!(!skills_missing(&activity, &typed_zero));
+        let product = product();
+        let data = InventorData {
+            default: DefaultInventor::Character(7),
+            logged_in: Vec::new(),
+            stored_names: BTreeMap::from([(7, "Tamo Rhul".to_owned())]),
+            character_skills: BTreeMap::from([(
+                7,
+                BTreeMap::from([(11453, 4), (11446, 4), (23121, 4)]),
+            )]),
+            typed: BTreeMap::from([(11453, 0), (11446, 0), (23121, 0)]),
+        };
+        let inventor = resolve_inventor(&activity, &product, None, &data);
+        assert_eq!(inventor.source.label(), "Default inventor");
+        assert_eq!(inventor.label(), "Tamo Rhul");
+        assert_eq!(
+            inventor.levels,
+            vec![
+                ("Gallente Starship Engineering".to_owned(), 4),
+                ("Mechanical Engineering".to_owned(), 4),
+                ("Gallente Encryption Methods".to_owned(), 4),
+            ]
+        );
         let mut unsplittable = activity;
         unsplittable.skills.pop();
-        assert!(!skills_missing(&unsplittable, &BTreeMap::new()));
+        let typed = resolve_inventor(&unsplittable, &product, None, &data);
+        assert_eq!(
+            typed.source,
+            super::super::invention::InventorSource::DefaultInventor
+        );
+        assert!(typed.skills.is_none());
+        assert!(typed.levels.is_empty());
     }
 
     #[test]
@@ -1305,7 +1332,7 @@ mod tests {
     fn inventions_default_to_no_parts_and_the_expected_rule() {
         let inventions = Inventions::default();
         assert!(inventions.parts.is_empty());
-        assert!(!inventions.skills_unset);
+        assert!(inventions.items.is_empty());
         assert_eq!(inventions.rule, AttemptRule::Expected);
     }
 

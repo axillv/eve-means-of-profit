@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use egui::{Context, Id, Ui};
+use mop_core::stock::CharacterId;
 use mop_esi::characters::Login;
 use mop_store::FeeSettings;
 use mop_store::hubs::{BuyStyle, Hub, PriceMode};
@@ -373,7 +374,44 @@ pub fn show(ui: &mut Ui, cx: &mut Shared) {
                 page.built_fees
             }
         };
-        let inputs = build_inputs(cx, &mut page.data, &fees);
+        let (from_station, to_station) =
+            route_stations(&page.data).unwrap_or((DEFAULT_FROM_STATION, DEFAULT_TO_STATION));
+        let (seller, covered) = match &page.data.hub {
+            Some(hub) => (
+                hub.seller,
+                page.data
+                    .characters
+                    .iter()
+                    .filter_map(|id| i64::try_from(*id).ok())
+                    .collect::<BTreeSet<CharacterId>>(),
+            ),
+            None => (None, BTreeSet::new()),
+        };
+        let logged_in: Vec<(u64, String)> = cx
+            .session
+            .characters()
+            .iter()
+            .map(|character| (character.id, character.name.clone()))
+            .collect();
+        let profile = match inputs::resolve_profile(
+            &mut cx.store,
+            cx.sde.as_ref(),
+            from_station,
+            to_station,
+            seller,
+            &covered,
+            &logged_in,
+            fees,
+        ) {
+            Ok(profile) => profile,
+            Err(error) => {
+                cx.notices.push(Notice::error(format!(
+                    "Could not read the fee settings: {error}"
+                )));
+                inputs::FeeProfile::from_settings(fees)
+            }
+        };
+        let inputs = build_inputs(cx, &mut page.data, &profile);
         page.inputs = inputs;
         page.built_fees = fees;
         page.built_revision = Some(revision);
@@ -408,7 +446,7 @@ fn active_hub(data: &PageData) -> Option<Hub> {
 }
 
 /// Works out the view inputs from the loaded page data once per revision.
-fn build_inputs(cx: &mut Shared, data: &mut PageData, fees: &FeeSettings) -> PageInputs {
+fn build_inputs(cx: &mut Shared, data: &mut PageData, fees: &inputs::FeeProfile) -> PageInputs {
     let (from_station, to_station) =
         route_stations(data).unwrap_or((DEFAULT_FROM_STATION, DEFAULT_TO_STATION));
     let from_full = cx.session.place_label(from_station, cx.sde.as_ref());
@@ -434,7 +472,7 @@ fn build_inputs(cx: &mut Shared, data: &mut PageData, fees: &FeeSettings) -> Pag
         .collect();
     let sde = cx.sde.as_ref();
     let name_notices = std::cell::RefCell::new(Vec::new());
-    let inputs = inputs::build(
+    let inputs = inputs::build_with_profile(
         data,
         fees,
         &places,
@@ -915,6 +953,7 @@ fn draw_saved_setup(ui: &mut Ui, cx: &mut Shared, page: &mut Page, hub: Hub) {
     let action = {
         let cargo_exact = hub_card::cargo_exact(hub.cargo, ui.ctx());
         let budget_exact = hub_card::budget_exact(hub.budget, ui.ctx());
+        let fee_skills = page.inputs.fees.sell.hub_skills_text();
         let card = Card {
             name: &hub.name,
             source: &source,
@@ -922,6 +961,7 @@ fn draw_saved_setup(ui: &mut Ui, cx: &mut Shared, page: &mut Page, hub: Hub) {
             fees: page.data.sales.fees,
             net: page.data.sales.net,
             unmatched_fees: page.data.sales.unmatched_fees,
+            fee_skills: Some(fee_skills.as_str()),
             fee_bill: &[],
             characters: &shares,
             buy,
@@ -1471,11 +1511,14 @@ mod tests {
             )
             .expect("the system is named");
             db.execute(
-                "INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, ?3)",
+                "INSERT INTO stations (id, name, system_id, owner_id, faction_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     AMARR,
                     "Amarr VIII (FromOris) - Emperor Family Academy",
-                    i64::from(AMARR_SYSTEM)
+                    i64::from(AMARR_SYSTEM),
+                    1_000_061_i64,
+                    500_003_i64
                 ],
             )
             .expect("the station is named");
@@ -3566,6 +3609,60 @@ mod tests {
         }
         harness.run_steps(2);
         assert!(harness.query_by_label("Edit services").is_none());
+    }
+
+    #[test]
+    fn an_unsaved_pair_uses_the_best_skilled_logged_in_character() {
+        use mop_core::fees::Standing;
+        use mop_esi::characters::{Character, Login};
+        use mop_store::{CharacterStanding, StandingKind};
+
+        let env = env();
+        let mut shared = shared(&env);
+        seed_pair_with_source_bid(&mut shared);
+        for (id, name, accounting, broker) in [
+            (9001_u64, "Kessa Dorn", 5_u8, 5_u8),
+            (9002_u64, "Tamo Rhul", 0_u8, 0_u8),
+        ] {
+            shared.session.put_character(Character {
+                id,
+                name: name.to_owned(),
+                scopes: BTreeSet::new(),
+                added_at: NOW,
+                login: Login::Ok,
+            });
+            shared
+                .store
+                .save_character_skills(
+                    id,
+                    name,
+                    &BTreeMap::from([(16_622_u32, accounting), (3_446_u32, broker)]),
+                    NOW,
+                )
+                .expect("skills");
+            let standings = [CharacterStanding {
+                from: StandingKind::Faction,
+                from_id: 500_003,
+                standing: Standing::from_hundredths(200).expect("standing"),
+            }];
+            shared
+                .store
+                .save_character_standings(id, name, if id == 9001 { &standings } else { &[] }, NOW)
+                .expect("standings");
+        }
+        let mut harness = harness(shared);
+        harness.run_steps(2);
+        with_page(&harness.ctx, |page| {
+            let fees = &page.inputs.fees.sell;
+            assert_eq!(fees.settings.accounting, 5);
+            assert_eq!(fees.source_label(), "Best skilled");
+            assert_eq!(
+                fees.skill_line().as_deref(),
+                Some(
+                    "Kessa Dorn: Accounting V, Broker Relations V, Amarr Empire 2.00, Emperor Family 0.00"
+                )
+            );
+        });
     }
 
     #[test]

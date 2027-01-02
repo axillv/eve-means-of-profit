@@ -31,14 +31,14 @@ mod tests {
     use eve_means_of_profit::theme::Style;
     use eve_means_of_profit::worker::Worker;
     use eve_means_of_profit::{App, AppConfig};
-    use mop_core::fees::relist_fee;
-    use mop_core::money::Money;
+    use mop_core::fees::{Standing, relist_fee};
+    use mop_core::money::{Money, Rate};
     use mop_core::price_step::one_step_under;
     use mop_esi::character_data::{CharacterData, Fetched, Kind, Order, Refreshed};
     use mop_esi::characters::{Character, Login};
     use mop_esi::error::EsiError;
     use mop_esi::http::{Http, HttpRequest, HttpResponse};
-    use mop_esi::places::{NamingReport, StructureNames};
+    use mop_esi::places::{FIRST_STRUCTURE_ID, NamingReport, StructureNames};
     use mop_esi::skills::{CharacterSkills, NpcStanding};
     use mop_market::book::{Order as BookOrder, Range};
     use mop_market::error::MarketError;
@@ -47,7 +47,7 @@ mod tests {
     use mop_store::hub_sales::Placement;
     use mop_store::hubs::Reach;
     use mop_store::wallet::JournalRow;
-    use mop_store::{Density, FeeSettings, Store};
+    use mop_store::{CharacterStanding, Density, FeeSettings, StandingKind, Store};
     use rusqlite::Connection;
     use tempfile::TempDir;
 
@@ -435,6 +435,95 @@ mod tests {
             context_id_type: None,
             description: format!("line {id}"),
         }
+    }
+
+    fn standing(hundredths: i16) -> Standing {
+        Standing::from_hundredths(hundredths).expect("a standing")
+    }
+
+    /// Seeds one character's fee skills and standings with a fresh read time.
+    fn seed_fees(
+        store: &mut Store,
+        id: u64,
+        name: &str,
+        skills: &[(u32, u8)],
+        standings: &[(StandingKind, u32, i16)],
+    ) {
+        let levels: BTreeMap<u32, u8> = skills.iter().copied().collect();
+        store
+            .save_character_skills(id, name, &levels, NOW - 240)
+            .expect("the skills save");
+        let entries: Vec<CharacterStanding> = standings
+            .iter()
+            .map(|&(from, from_id, hundredths)| CharacterStanding {
+                from,
+                from_id,
+                standing: standing(hundredths),
+            })
+            .collect();
+        store
+            .save_character_standings(id, name, &entries, NOW - 240)
+            .expect("the standings save");
+    }
+
+    /// Kessa Dorn's fee skills and standings at Jita 4-4.
+    fn seed_kessa_fees(store: &mut Store) {
+        seed_fees(
+            store,
+            KESSA,
+            "Kessa Dorn",
+            &[(16_622, 5), (3_446, 5)],
+            &[
+                (StandingKind::Faction, 500_001, 523),
+                (StandingKind::NpcCorp, 1_000_035, 610),
+            ],
+        );
+    }
+
+    /// Tamo Rhul's fee skills and empty standings.
+    fn seed_tamo_fees(store: &mut Store) {
+        seed_fees(store, TAMO, "Tamo Rhul", &[(16_622, 0), (3_446, 0)], &[]);
+    }
+
+    /// The two rival sells ahead of the Tritanium order at Jita 4-4: 140 units at 1,079,000.00.
+    fn tritanium_rivals(location_id: i64) -> [BookOrder; 2] {
+        [
+            book_order(
+                900,
+                TRITANIUM,
+                location_id,
+                JITA_SYSTEM,
+                false,
+                "1,079,000.00",
+                100,
+            ),
+            book_order(
+                901,
+                TRITANIUM,
+                location_id,
+                JITA_SYSTEM,
+                false,
+                "1,079,000.00",
+                40,
+            ),
+        ]
+    }
+
+    fn receipt_value<'a>(tip: &'a [String], label: &str) -> Option<&'a str> {
+        let at = tip.iter().position(|text| text == label)?;
+        tip.get(at + 1).map(String::as_str)
+    }
+
+    fn hover_nth(harness: &mut Harness<'_, Bench>, label: &str, index: usize) -> Vec<String> {
+        harness.remove_cursor();
+        harness.run_steps(2);
+        let center = harness
+            .get_all_by_label(label)
+            .nth(index)
+            .unwrap_or_else(|| panic!("no row {index} labelled {label:?}"))
+            .rect()
+            .center();
+        crate::ui::hover_at(harness, center)
     }
 
     /// The picture's two characters: 1.12B sales and 51,181,560.27 in broker and tax fees.
@@ -1698,6 +1787,266 @@ mod tests {
         assert_eq!(
             tip.get(fee_at + 1).map(String::as_str),
             Some(expected_text.as_str())
+        );
+    }
+
+    #[test]
+    fn orders_use_each_characters_broker_fee_and_relist_fee() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let characters = vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")];
+        let eve = FakeEve::new(characters.clone(), Arc::clone(&log));
+        let mut shared = page_shared(&env, eve, Arc::new(NoHttp));
+        set_characters(
+            &mut shared,
+            characters,
+            vec![
+                data_with(
+                    KESSA,
+                    vec![order(
+                        1,
+                        TRITANIUM,
+                        false,
+                        "1,089,000.00",
+                        (22, 300),
+                        NOW + 61 * DAY,
+                    )],
+                    NOW - 240,
+                ),
+                data_with(
+                    TAMO,
+                    vec![order(
+                        2,
+                        TRITANIUM,
+                        false,
+                        "1,089,000.00",
+                        (22, 300),
+                        NOW + 61 * DAY,
+                    )],
+                    NOW - 240,
+                ),
+            ],
+        );
+        seed_kessa_fees(&mut shared.store);
+        seed_tamo_fees(&mut shared.store);
+        shared
+            .store
+            .set_setting("orders.relist_levels", &format!("{KESSA}:5,{TAMO}:0"))
+            .expect("the levels save");
+        shared
+            .store
+            .save_order_book(FORGE, TRITANIUM, NOW - 240, &tritanium_rivals(JITA))
+            .expect("the book saves");
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+
+        let kessa = hover_nth(&mut harness, "Tritanium", 0);
+        assert_eq!(receipt_value(&kessa, "Broker fee"), Some("1.2211%"));
+        assert_eq!(receipt_value(&kessa, "Relist fee"), Some("57,919.22"));
+        assert_eq!(receipt_value(&kessa, "First place"), Some("1,078,000.00"));
+        assert_eq!(receipt_value(&kessa, "Units ahead"), Some("140"));
+        let broker_at = kessa
+            .iter()
+            .position(|text| text == "Broker fee")
+            .expect("the Broker fee line");
+        let relist_at = kessa
+            .iter()
+            .position(|text| text == "Relist fee")
+            .expect("the Relist fee line");
+        assert!(broker_at < relist_at, "Broker fee comes before Relist fee");
+
+        let tamo = hover_nth(&mut harness, "Tritanium", 1);
+        assert_eq!(receipt_value(&tamo, "Broker fee"), Some("3.00%"));
+        assert_eq!(receipt_value(&tamo, "Relist fee"), Some("355,740.00"));
+    }
+
+    #[test]
+    fn structure_orders_keep_the_structure_and_own_broker_fees() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let with_fee = FIRST_STRUCTURE_ID + 7;
+        let without_fee = FIRST_STRUCTURE_ID + 8;
+        let eve = FakeEve::new(vec![character(KESSA, "Kessa Dorn")], Arc::clone(&log));
+        let mut shared = page_shared(&env, eve, Arc::new(NoHttp));
+        let mut first = order(
+            1,
+            TRITANIUM,
+            false,
+            "1,089,000.00",
+            (22, 300),
+            NOW + 61 * DAY,
+        );
+        first.location_id = with_fee;
+        let mut second = order(
+            2,
+            TRITANIUM,
+            false,
+            "1,089,000.00",
+            (22, 300),
+            NOW + 61 * DAY,
+        );
+        second.location_id = without_fee;
+        set_characters(
+            &mut shared,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(KESSA, vec![first, second], NOW - 240)],
+        );
+        seed_kessa_fees(&mut shared.store);
+        shared
+            .store
+            .save_fee_settings(&FeeSettings {
+                broker_override: Some(Rate::from_ppm(10_000)),
+                ..FeeSettings::default()
+            })
+            .expect("the own broker fee saves");
+        shared
+            .store
+            .set_setting("orders.relist_levels", &format!("{KESSA}:5"))
+            .expect("the level saves");
+        let hub_id = shared.store.add_hub("Structure").expect("the hub adds");
+        let mut hub = shared.store.hub(hub_id).expect("the hub reads");
+        hub.from_station = with_fee;
+        hub.to_station = with_fee;
+        hub.sell_structure_fee = Some(Rate::parse_percent("5").expect("a rate"));
+        shared.store.save_hub(&hub).expect("the hub saves");
+        let mut rivals = tritanium_rivals(with_fee).to_vec();
+        let mut other = tritanium_rivals(without_fee).to_vec();
+        for rival in &mut other {
+            rival.order_id = rival.order_id.saturating_add(10);
+        }
+        rivals.extend(other);
+        shared
+            .store
+            .save_order_book(FORGE, TRITANIUM, NOW - 240, &rivals)
+            .expect("the book saves");
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+
+        let structure = hover_nth(&mut harness, "Tritanium", 0);
+        assert_eq!(receipt_value(&structure, "Broker fee"), Some("5.50%"));
+        assert_eq!(receipt_value(&structure, "Relist fee"), Some("260,876.00"));
+
+        let own = hover_nth(&mut harness, "Tritanium", 1);
+        assert_eq!(receipt_value(&own, "Broker fee"), Some("1.00%"));
+        assert_eq!(receipt_value(&own, "Relist fee"), Some("47,432.00"));
+    }
+
+    #[test]
+    fn orders_with_missing_character_values_fall_back_to_typed_fees() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let eve = FakeEve::new(vec![character(KESSA, "Kessa Dorn")], Arc::clone(&log));
+        let mut shared = page_shared(&env, eve, Arc::new(NoHttp));
+        set_characters(
+            &mut shared,
+            vec![character(KESSA, "Kessa Dorn")],
+            vec![data_with(
+                KESSA,
+                vec![order(
+                    1,
+                    TRITANIUM,
+                    false,
+                    "1,089,000.00",
+                    (22, 300),
+                    NOW + 61 * DAY,
+                )],
+                NOW - 240,
+            )],
+        );
+        shared
+            .store
+            .save_fee_settings(&FeeSettings {
+                broker_override: Some(Rate::from_ppm(10_000)),
+                ..FeeSettings::default()
+            })
+            .expect("the typed fee saves");
+        shared
+            .store
+            .set_setting("orders.relist_levels", &format!("{KESSA}:5"))
+            .expect("the level saves");
+        shared
+            .store
+            .save_order_book(FORGE, TRITANIUM, NOW - 240, &tritanium_rivals(JITA))
+            .expect("the book saves");
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+
+        let tip = hover(&mut harness, "Tritanium");
+        assert_eq!(receipt_value(&tip, "Broker fee"), Some("1.00%"));
+        assert_eq!(receipt_value(&tip, "Relist fee"), Some("47,432.00"));
+    }
+
+    #[test]
+    fn advanced_broker_relations_stays_per_order_character() {
+        let env = env();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let characters = vec![character(KESSA, "Kessa Dorn"), character(TAMO, "Tamo Rhul")];
+        let eve = FakeEve::new(characters.clone(), Arc::clone(&log));
+        let mut shared = page_shared(&env, eve, Arc::new(NoHttp));
+        set_characters(
+            &mut shared,
+            characters,
+            vec![
+                data_with(
+                    KESSA,
+                    vec![order(
+                        1,
+                        TRITANIUM,
+                        false,
+                        "1,089,000.00",
+                        (22, 300),
+                        NOW + 61 * DAY,
+                    )],
+                    NOW - 240,
+                ),
+                data_with(
+                    TAMO,
+                    vec![order(
+                        2,
+                        TRITANIUM,
+                        false,
+                        "1,089,000.00",
+                        (22, 300),
+                        NOW + 61 * DAY,
+                    )],
+                    NOW - 240,
+                ),
+            ],
+        );
+        seed_tamo_fees(&mut shared.store);
+        seed_fees(
+            &mut shared.store,
+            KESSA,
+            "Kessa Dorn",
+            &[(16_622, 0), (3_446, 0)],
+            &[],
+        );
+        let levels = format!("{KESSA}:5,{TAMO}:0");
+        shared
+            .store
+            .set_setting("orders.relist_levels", &levels)
+            .expect("the levels save");
+        shared
+            .store
+            .save_order_book(FORGE, TRITANIUM, NOW - 240, &tritanium_rivals(JITA))
+            .expect("the book saves");
+        let mut harness = page_harness(shared);
+        settle(&mut harness);
+
+        let kessa = hover_nth(&mut harness, "Tritanium", 0);
+        assert_eq!(receipt_value(&kessa, "Broker fee"), Some("3.00%"));
+        assert_eq!(receipt_value(&kessa, "Relist fee"), Some("142,296.00"));
+        let tamo = hover_nth(&mut harness, "Tritanium", 1);
+        assert_eq!(receipt_value(&tamo, "Broker fee"), Some("3.00%"));
+        assert_eq!(receipt_value(&tamo, "Relist fee"), Some("355,740.00"));
+        assert_eq!(
+            harness
+                .state()
+                .shared
+                .store
+                .setting("orders.relist_levels")
+                .expect("the setting reads"),
+            Some(levels)
         );
     }
 

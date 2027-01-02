@@ -20,10 +20,11 @@ use mop_sde::Sde;
 use mop_sde::map::StarMap;
 use mop_store::plans::PlanStage;
 use mop_store::reservations::PlanStock;
-use mop_store::{InventionChoice, PlanRecord, PlanSummary};
+use mop_store::{DefaultInventor, InventionChoice, PlanInventor, PlanRecord, PlanSummary};
 
 use super::buy_list::{self, Bought};
 use super::costs::{self, Costs, Holding, InventionShown};
+use super::invention::InventorSource;
 use super::prices::{self, Manual};
 use super::sources::Sources;
 use super::state::{self, Loaded, me_with, push_error, refresh_claims, type_name};
@@ -251,13 +252,37 @@ pub(crate) struct FreightChoice {
     pub(crate) top_up: bool,
 }
 
+/// One T2 item of the plan's Skills popover: who invents it and the chance that uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct T2ItemChoice {
+    pub(crate) type_id: TypeId,
+    pub(crate) name: String,
+    /// The runs the plan builds of it, shown as ×count.
+    pub(crate) quantity: u64,
+    /// The inventor's name, or `Typed` when the Typed fallback skills are used.
+    pub(crate) inventor: String,
+    /// The character whose own skills apply, when one does.
+    pub(crate) character_id: Option<u64>,
+    /// Where the inventor came from.
+    pub(crate) source: InventorSource,
+    /// The plan item's own inventor row, `None` when it follows the app default.
+    pub(crate) picked: Option<PlanInventor>,
+    /// The chance per attempt with a percent sign, or `None` when it cannot be worked out.
+    pub(crate) chance: Option<String>,
+    /// The three invention skills in science1, science2, encryption order and their levels.
+    pub(crate) levels: Vec<(String, u8)>,
+}
+
 /// What the Skills chip shows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SkillsChoice {
-    /// The invention skills the plan's parts use, with their saved level.
-    pub(crate) needed: Vec<(String, Option<u8>)>,
-    /// The character the saved levels were read from.
-    pub(crate) read_from: Option<String>,
+    /// Every T2 part the plan builds, in type id order.
+    pub(crate) items: Vec<T2ItemChoice>,
+    /// The app's default inventor, for the picker's Default inventor detail.
+    pub(crate) default_inventor: DefaultInventor,
+    /// The default inventor as the picker shows it.
+    pub(crate) default_detail: String,
+    /// The named characters the picker offers, already marked `(not logged in)` when needed.
     pub(crate) characters: Vec<(u64, String)>,
 }
 
@@ -592,7 +617,7 @@ fn show_plan(
         reactions: record.reactions,
         freight: sources.freight_choice(record, None, cx),
         stock: stock::choice(loaded, cx),
-        skills: skills_choice(None, sources, cx),
+        skills: skills_choice(None, &loaded.plan_inventors, sources, cx),
         blueprints: Vec::new(),
     };
     let worked = match work(loaded, sources, Holding::Plan, cx) {
@@ -621,7 +646,7 @@ fn show_plan(
     shown.invention_fees = fees_figure(&worked.costs, cx).map(|fees| fees.or_none(any_fee));
     shown.freight = sources.freight_choice(record, Some(&worked.bought), cx);
     shown.stock.set_unused(&worked.plan.unused_stock, cx);
-    shown.skills = skills_choice(Some(&worked.costs), sources, cx);
+    shown.skills = skills_choice(Some(&worked.costs), &loaded.plan_inventors, sources, cx);
     let (rows, totals) = buy_rows(worked.bought);
     shown.buy = rows;
     shown.buy_totals = totals;
@@ -1234,34 +1259,71 @@ fn buy_rows(bought: Bought) -> (Vec<BuyRow>, BuyTotals) {
     (rows, totals)
 }
 
-fn skills_choice(costs: Option<&Costs>, sources: &Sources, cx: &mut Shared) -> SkillsChoice {
-    let needed = costs.map_or_else(Vec::new, |costs| {
-        costs
-            .inventions
-            .skills
-            .iter()
-            .map(|(type_id, name)| (name.clone(), sources.skills.get(type_id).copied()))
-            .collect()
-    });
-    let read_from = match cx.store.setting(super::SKILLS_FROM) {
-        Ok(name) => name,
-        Err(error) => {
-            push_error(
-                &mut cx.notices,
-                format!("Could not read the settings: {error}"),
-            );
-            None
+fn skills_choice(
+    costs: Option<&Costs>,
+    plan_inventors: &BTreeMap<TypeId, PlanInventor>,
+    sources: &Sources,
+    cx: &mut Shared,
+) -> SkillsChoice {
+    let inventors = &sources.inventors;
+    let mut items = Vec::new();
+    if let Some(costs) = costs {
+        for item in &costs.inventions.items {
+            let name = type_name(item.type_id, cx.sde.as_ref(), &mut cx.notices);
+            let chance = match costs.inventions.parts.get(&item.type_id) {
+                Some(InventionShown::Counted { numbers, .. }) => {
+                    Some(format!("{}%", numbers.chance.percent_string()))
+                }
+                Some(InventionShown::Not | InventionShown::Unavailable(_)) | None => None,
+            };
+            items.push(T2ItemChoice {
+                type_id: item.type_id,
+                name,
+                quantity: item.runs,
+                inventor: item.inventor.label(),
+                character_id: item.inventor.character.as_ref().map(|(id, _)| *id),
+                source: item.inventor.source,
+                picked: plan_inventors.get(&item.type_id).copied(),
+                chance,
+                levels: item.inventor.levels.clone(),
+            });
         }
+    }
+    let mut characters: Vec<(u64, String)> = Vec::new();
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    for (id, name) in &inventors.logged_in {
+        seen.insert(*id);
+        characters.push((*id, name.clone()));
+    }
+    for id in inventors.stored_names.keys() {
+        if seen.insert(*id) {
+            characters.push((*id, inventors.picker_name(*id)));
+        }
+    }
+    let mut referenced: Vec<u64> = plan_inventors
+        .values()
+        .filter_map(|choice| match choice {
+            PlanInventor::Character(id) => Some(*id),
+            PlanInventor::BestSkilled => None,
+        })
+        .collect();
+    if let DefaultInventor::Character(id) = inventors.default {
+        referenced.push(id);
+    }
+    for id in referenced {
+        if seen.insert(id) {
+            characters.push((id, inventors.picker_name(id)));
+        }
+    }
+    let default_detail = match inventors.default {
+        DefaultInventor::BestSkilled => "Best skilled".to_owned(),
+        DefaultInventor::Character(id) => inventors.name(id),
     };
     SkillsChoice {
-        needed,
-        read_from,
-        characters: cx
-            .session
-            .characters()
-            .iter()
-            .map(|character| (character.id, character.name.clone()))
-            .collect(),
+        items,
+        default_inventor: inventors.default,
+        default_detail,
+        characters,
     }
 }
 

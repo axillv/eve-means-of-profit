@@ -21,11 +21,11 @@ use mop_market::history::{History, HistoryDay};
 use mop_sde::RouteKind;
 use mop_sde::Sde;
 use mop_sde::map::StarMap;
-use mop_store::FeeSettings;
 use mop_store::hubs::{BuyStyle, Hub, PriceMode};
 
 use crate::build::buy_list::too_soon_notice;
 use crate::markets::books::{self, Book, BookDetail};
+use crate::markets::inputs::FeeProfile;
 use crate::markets::week_sales::{self, WeekSales};
 use crate::session::{EveAccess, lock_eve, while_player_waits};
 
@@ -38,7 +38,7 @@ pub struct Request {
     pub price_mode: PriceMode,
     pub cargo: Volume,
     pub budget: Option<Money>,
-    pub fees: FeeSettings,
+    pub fees: FeeProfile,
     pub top_n: usize,
     pub hidden: BTreeSet<TypeId>,
     pub stock: BTreeSet<TypeId>,
@@ -462,9 +462,9 @@ fn rank(
     to_quotes: Option<&BTreeMap<TypeId, StructureQuote>>,
 ) -> Vec<(TypeId, Volume)> {
     let hub = request.hub.as_ref();
-    let buy_fee = books::buy_broker(hub, request.from, &request.fees);
-    let list_fee = books::sell_broker(hub, request.to, &request.fees);
-    let tax = books::sales_rate(&request.fees);
+    let buy_fee = books::buy_broker(hub, request.from, request.fees.buy_settings());
+    let list_fee = books::sell_broker(hub, request.to, request.fees.sell_settings());
+    let tax = books::sales_rate(request.fees.sell_settings());
     let mut found: Vec<(TypeId, Money, Volume)> = Vec::new();
     for type_id in source_candidates(request, summary, from_quotes) {
         if sales.is_some_and(|week| !week.sells(type_id, request.min_sold_per_day)) {
@@ -1402,7 +1402,7 @@ mod tests {
             price_mode: PriceMode::SellNow,
             cargo: Volume::from_ten_thousandths(10_000_000),
             budget: None,
-            fees: FeeSettings::default(),
+            fees: FeeProfile::from_settings(FeeSettings::default()),
             top_n: 50,
             hidden: BTreeSet::new(),
             stock: BTreeSet::new(),

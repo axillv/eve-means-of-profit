@@ -172,15 +172,15 @@ fn pair_top_n(ctx: &Context) -> u32 {
     crate::markets::explore_view::pair_top_n(ctx)
 }
 
-/// Builds the job's request from the hub or pair on screen.
-fn build_request(
+/// The fee profiles of the route on screen for the active hub's seller or the Best skilled
+/// logged-in character of an unsaved pair.
+fn request_fees(
     cx: &mut Shared,
-    ctx: &Context,
     data: &PageData,
-) -> Option<(Target, i64, i64, Request)> {
-    let (from_id, to_id) = route_ids(data)?;
-    let target = target_of(data);
-    let fees = match cx.store.fee_settings() {
+    from_id: i64,
+    to_id: i64,
+) -> Option<super::inputs::FeeProfile> {
+    let legacy = match cx.store.fee_settings() {
         Ok(fees) => fees,
         Err(error) => {
             cx.notices.push(Notice::error(format!(
@@ -189,6 +189,51 @@ fn build_request(
             return None;
         }
     };
+    let (seller, covered) = match active_hub(data) {
+        Some(hub) => (
+            hub.seller,
+            data.characters
+                .iter()
+                .filter_map(|id| i64::try_from(*id).ok())
+                .collect::<BTreeSet<i64>>(),
+        ),
+        None => (None, BTreeSet::new()),
+    };
+    let logged_in: Vec<(u64, String)> = cx
+        .session
+        .characters()
+        .iter()
+        .map(|character| (character.id, character.name.clone()))
+        .collect();
+    match super::inputs::resolve_profile(
+        &mut cx.store,
+        cx.sde.as_ref(),
+        from_id,
+        to_id,
+        seller,
+        &covered,
+        &logged_in,
+        legacy,
+    ) {
+        Ok(profile) => Some(profile),
+        Err(error) => {
+            cx.notices.push(Notice::error(format!(
+                "Could not read the fee settings: {error}"
+            )));
+            Some(super::inputs::FeeProfile::from_settings(legacy))
+        }
+    }
+}
+
+/// Builds the job's request from the hub or pair on screen.
+fn build_request(
+    cx: &mut Shared,
+    ctx: &Context,
+    data: &PageData,
+) -> Option<(Target, i64, i64, Request)> {
+    let (from_id, to_id) = route_ids(data)?;
+    let target = target_of(data);
+    let fees = request_fees(cx, data, from_id, to_id)?;
     let (from, to, buy_style, price_mode, cargo, budget, top_n, hidden, stock, characters, hub) =
         match active_hub(data) {
             Some(hub) => {

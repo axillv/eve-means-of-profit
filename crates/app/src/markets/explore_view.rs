@@ -17,7 +17,6 @@ use mop_core::profit::SellMode as RouteSellMode;
 use mop_core::restock::{self, DEFAULT_STOCK_DAYS, Sold};
 use mop_core::trade_route::{Order, RouteInput, RouteRow, receipt as route_receipt};
 use mop_core::volume::Volume;
-use mop_store::FeeSettings;
 use mop_store::hubs::{BuyStyle, PriceMode, RateMode};
 use mop_store::orders::OwnOrder;
 use mop_store::plans::SellMode;
@@ -42,6 +41,7 @@ use super::flags::{self, Tag};
 use super::footer;
 use super::freight::Freight;
 use super::hover::{self, FreightPart, HoverData, ProfitInput, ProfitReceipt};
+use super::inputs::FeeProfile;
 use super::sell_ways::{self, Comparison};
 
 /// Days in a week: the sales history is kept by the week and shown by the day.
@@ -56,7 +56,7 @@ pub struct Inputs<'a> {
     pub hub_name: &'a str,
     pub region_name: &'a str,
     pub source_name: &'a str,
-    pub fees: &'a FeeSettings,
+    pub fees: &'a FeeProfile,
     pub cargo: Volume,
     pub budget: Option<Money>,
     pub freight: &'a Freight,
@@ -189,7 +189,7 @@ struct CacheKey {
     hub_name: String,
     region_name: String,
     source_name: String,
-    fees: FeeSettings,
+    fees: FeeProfile,
     cargo: Volume,
     budget: Option<Money>,
     freight: Freight,
@@ -205,7 +205,7 @@ impl CacheKey {
             hub_name: inputs.hub_name.to_owned(),
             region_name: inputs.region_name.to_owned(),
             source_name: inputs.source_name.to_owned(),
-            fees: *inputs.fees,
+            fees: inputs.fees.clone(),
             cargo: inputs.cargo,
             budget: inputs.budget,
             freight: inputs.freight.clone(),
@@ -598,11 +598,11 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
     let hub = data.hub.as_ref();
     let (from_station, to_station) = stations(data);
     let fees = RouteFees {
-        buy: books::buy_broker(hub, from_station, inputs.fees),
-        sell: books::sell_broker(hub, to_station, inputs.fees),
+        buy: books::buy_broker(hub, from_station, inputs.fees.buy_settings()),
+        sell: books::sell_broker(hub, to_station, inputs.fees.sell_settings()),
     };
     let fill_days = hub.and_then(|hub| hub.fill_days);
-    let tax = books::sales_rate(inputs.fees);
+    let tax = books::sales_rate(inputs.fees.sell_settings());
     let limits = Limits {
         spike: data.settings.spike,
         dip: data.settings.dip,
@@ -737,7 +737,7 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
         {
             tags.push(tag);
         }
-        if let Some(tag) = books::bid_tag(book, hub, to_station, inputs.fees) {
+        if let Some(tag) = books::bid_tag(book, hub, to_station, inputs.fees.sell_settings()) {
             tags.push(tag);
         }
         let source_quote = Quote {
@@ -801,7 +801,7 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             tax,
             fees,
         );
-        let profit_source = format!("{source_label}, ESI");
+        let profit_source = format!("{}\n{source_label}, ESI", inputs.fees.sell.receipt_source());
         let meta = ItemMeta {
             type_id: book.type_id,
             name: name.clone(),
@@ -1333,7 +1333,8 @@ fn draw_item_cell(
             let item_sales = data.sales.items.get(&meta.type_id);
             let character_sales: &[(&str, Option<Money>)] = &[];
             let (_, to_station) = stations(data);
-            let sell_fee = books::sell_broker(data.hub.as_ref(), to_station, inputs.fees);
+            let sell_fee =
+                books::sell_broker(data.hub.as_ref(), to_station, inputs.fees.sell_settings());
             name_response.on_hover_ui(|ui| {
                 let hover = HoverData {
                     title: &meta.name,
@@ -1513,7 +1514,7 @@ mod tests {
     use mop_sde::{Fetch, FetchError};
     use mop_store::hub_sales::ItemSales;
     use mop_store::hubs::{BuyStyle, Hub, PriceMode};
-    use mop_store::{Density, Store};
+    use mop_store::{Density, FeeSettings, Store};
     use tempfile::TempDir;
 
     use super::books::BookDetail;
@@ -1618,7 +1619,7 @@ mod tests {
         data.books = vec![book(34)];
         data.details = BTreeMap::from([(34, detail(Some(100_000)))]);
         let names: BTreeMap<TypeId, String> = BTreeMap::from([(34, "Tritanium".to_owned())]);
-        let fees = explore_fees();
+        let fees = FeeProfile::from_settings(explore_fees());
         let freight = Freight::NotCounted;
         let inputs = Inputs {
             names: &names,
@@ -1657,8 +1658,8 @@ mod tests {
             cargo: inputs.cargo,
             budget: inputs.budget,
             hub_price: HubPrice::SellNow,
-            list_fee: BrokerFee::Npc(books::broker_rate(&fees)),
-            tax: books::sales_rate(&fees),
+            list_fee: BrokerFee::Npc(books::broker_rate(fees.sell_settings())),
+            tax: books::sales_rate(fees.sell_settings()),
             min_margin: Rate::from_ppm(0),
             jumps: inputs.freight.jumps(),
             freight: None,
@@ -1691,8 +1692,8 @@ mod tests {
             cargo: inputs.cargo,
             budget: inputs.budget,
             hub_price: HubPrice::List,
-            list_fee: BrokerFee::Npc(books::broker_rate(&fees)),
-            tax: books::sales_rate(&fees),
+            list_fee: BrokerFee::Npc(books::broker_rate(fees.sell_settings())),
+            tax: books::sales_rate(fees.sell_settings()),
             min_margin: Rate::from_ppm(0),
             jumps: inputs.freight.jumps(),
             freight: None,
@@ -1816,7 +1817,7 @@ mod tests {
             ),
         ];
         let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
-        let fees = explore_fees();
+        let fees = FeeProfile::from_settings(explore_fees());
         let freight = Freight::NotCounted;
         let inputs = Inputs {
             names: &names,
@@ -1889,7 +1890,7 @@ mod tests {
         data.details = details;
         let names: BTreeMap<TypeId, String> =
             (34..=39).map(|id| (id, format!("Item {id}"))).collect();
-        let fees = explore_fees();
+        let fees = FeeProfile::from_settings(explore_fees());
         let freight = Freight::NotCounted;
         let inputs = Inputs {
             names: &names,
@@ -2002,7 +2003,7 @@ mod tests {
         shared: Shared,
         data: PageData,
         names: BTreeMap<TypeId, String>,
-        fees: FeeSettings,
+        fees: FeeProfile,
         cargo: Volume,
         source_name: String,
         character_id: Option<u64>,
@@ -2077,7 +2078,7 @@ mod tests {
             shared,
             data,
             names: BTreeMap::from([(34, "Tritanium".to_owned())]),
-            fees: explore_fees(),
+            fees: FeeProfile::from_settings(explore_fees()),
             cargo: Volume::from_ten_thousandths(1_000_000),
             source_name: "Heimatar".to_owned(),
             character_id: None,
@@ -2137,7 +2138,7 @@ mod tests {
             shared: unsaved_shared,
             data,
             names: BTreeMap::new(),
-            fees: explore_fees(),
+            fees: FeeProfile::from_settings(explore_fees()),
             cargo: Volume::from_ten_thousandths(1_000_000),
             source_name: "Heimatar".to_owned(),
             character_id: None,
@@ -2180,7 +2181,7 @@ mod tests {
             shared,
             data,
             names: BTreeMap::from([(34, "Tritanium".to_owned())]),
-            fees: explore_fees(),
+            fees: FeeProfile::from_settings(explore_fees()),
             cargo: Volume::from_ten_thousandths(1_000_000),
             source_name: "Heimatar".to_owned(),
             character_id: None,
@@ -2222,7 +2223,7 @@ mod tests {
         );
         let names: BTreeMap<TypeId, String> =
             BTreeMap::from([(34, "Tritanium".to_owned()), (35, "Pyerite".to_owned())]);
-        let fees = explore_fees();
+        let fees = FeeProfile::from_settings(explore_fees());
         let freight = Freight::NotCounted;
         let inputs = Inputs {
             names: &names,
@@ -2255,8 +2256,8 @@ mod tests {
             vec![35]
         );
         let route_fees = RouteFees {
-            buy: books::buy_broker(data.hub.as_ref(), stations(&data).0, &fees),
-            sell: books::sell_broker(data.hub.as_ref(), stations(&data).1, &fees),
+            buy: books::buy_broker(data.hub.as_ref(), stations(&data).0, fees.buy_settings()),
+            sell: books::sell_broker(data.hub.as_ref(), stations(&data).1, fees.sell_settings()),
         };
         let PriceAttempt::Priced(receipt) = price_book(
             &data.books[1],
@@ -2265,7 +2266,7 @@ mod tests {
             PriceMode::SellNow,
             route_fees,
             data.hub.as_ref().and_then(|hub| hub.fill_days),
-            books::sales_rate(&fees),
+            books::sales_rate(fees.sell_settings()),
             wanted_units(
                 &data,
                 data.books[1].type_id,
@@ -2295,7 +2296,7 @@ mod tests {
             shared,
             data,
             names: BTreeMap::from([(34, "Zeta".to_owned()), (35, "Alpha".to_owned())]),
-            fees: explore_fees(),
+            fees: FeeProfile::from_settings(explore_fees()),
             cargo: Volume::from_ten_thousandths(1_000_000),
             source_name: "Heimatar".to_owned(),
             character_id: None,
@@ -2422,7 +2423,7 @@ mod tests {
                 shared,
                 data,
                 names,
-                fees: explore_fees(),
+                fees: FeeProfile::from_settings(explore_fees()),
                 cargo: Volume::from_ten_thousandths(1_000_000),
                 source_name: "Heimatar".to_owned(),
                 character_id: None,
@@ -2482,7 +2483,7 @@ mod tests {
             shared,
             data,
             names: BTreeMap::from([(34, "Tritanium".to_owned())]),
-            fees: explore_fees(),
+            fees: FeeProfile::from_settings(explore_fees()),
             cargo: Volume::from_ten_thousandths(1_000_000),
             source_name: "Heimatar".to_owned(),
             character_id: Some(9001),
@@ -2544,7 +2545,7 @@ mod tests {
         data.books = vec![hobgoblin];
         data.details = BTreeMap::from([(587, detail(Some(70)))]);
         let names = BTreeMap::from([(587, "Hobgoblin II".to_owned())]);
-        let fees = explore_fees();
+        let fees = FeeProfile::from_settings(explore_fees());
         let card = RateCard {
             per_m3: Some(isk("300.00")),
             per_jump: Some(isk("50,000.00")),
@@ -2623,7 +2624,7 @@ mod tests {
         data.books = vec![hobgoblin];
         data.details = BTreeMap::from([(587, detail(Some(70)))]);
         let names = BTreeMap::from([(587, "Hobgoblin II".to_owned())]);
-        let fees = explore_fees();
+        let fees = FeeProfile::from_settings(explore_fees());
         let card = RateCard {
             per_m3: Some(isk("300.00")),
             collateral: Some(Rate::parse_percent("1").expect("a rate")),
@@ -2728,7 +2729,7 @@ mod tests {
         data.books = vec![book(34)];
         data.details = BTreeMap::from([(34, detail(Some(100_000)))]);
         let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
-        let fees = explore_fees();
+        let fees = FeeProfile::from_settings(explore_fees());
         let myself = Freight::Myself;
         let not_counted = Freight::NotCounted;
         let with_me = build(
@@ -2802,11 +2803,11 @@ mod tests {
             card,
             jumps: 0,
         };
-        let fees = FeeSettings {
+        let fees = FeeProfile::from_settings(FeeSettings {
             accounting: 5,
             broker_override: Some(Rate::parse_percent("1").expect("a broker rate")),
             ..FeeSettings::default()
-        };
+        });
         for list in [false, true] {
             let mut data = PageData::default();
             data.any_sell_mode = if list {
@@ -2912,7 +2913,7 @@ mod tests {
         data.books = vec![tritanium];
         data.details = BTreeMap::from([(34, detail(Some(70)))]);
         let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
-        let fees = explore_fees();
+        let fees = FeeProfile::from_settings(explore_fees());
         let card = RateCard {
             per_m3: Some(isk("2.00")),
             ..RateCard::default()
@@ -2992,7 +2993,7 @@ mod tests {
         data.books = vec![hobgoblin];
         data.details = BTreeMap::from([(587, detail(Some(70)))]);
         let names = BTreeMap::from([(587, "Hobgoblin II".to_owned())]);
-        let fees = explore_fees();
+        let fees = FeeProfile::from_settings(explore_fees());
         let card = RateCard {
             max_m3: Some(Volume::parse_decimal("1").expect("a volume")),
             ..RateCard::default()
@@ -3026,7 +3027,7 @@ mod tests {
     fn buy_order_rows_take_source_sales_a_day_times_fill_days() {
         // 1,000 units sold a day at the source: one day offers 1,000 units, 7 days 7,000.
         let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
-        let fees = explore_fees();
+        let fees = FeeProfile::from_settings(explore_fees());
         let freight = Freight::NotCounted;
         let inputs = Inputs {
             names: &names,
@@ -3095,7 +3096,7 @@ mod tests {
             ..Hub::default()
         });
         let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
-        let fees = explore_fees();
+        let fees = FeeProfile::from_settings(explore_fees());
         let freight = Freight::NotCounted;
         let inputs = Inputs {
             names: &names,
@@ -3131,6 +3132,54 @@ mod tests {
     }
 
     #[test]
+    fn explore_profit_source_names_the_seller_and_best_skilled() {
+        let mut data = PageData::default();
+        data.books = vec![book(34)];
+        data.details = BTreeMap::from([(34, detail(Some(100_000)))]);
+        let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
+        let settings = FeeSettings {
+            accounting: 5,
+            broker_relations: 5,
+            faction_standing: mop_core::fees::Standing::from_hundredths(200).expect("a standing"),
+            ..FeeSettings::default()
+        };
+        let sell = books::StationFees {
+            settings,
+            source: mop_store::FeeSource::Character {
+                id: 90_000_011,
+                name: "Kessa Dorn".to_owned(),
+            },
+            named: false,
+            structure: false,
+            corporation: Some("Emperor Family".to_owned()),
+            faction: Some("Amarr Empire".to_owned()),
+        };
+        let fees = FeeProfile {
+            buy: sell.clone(),
+            sell,
+        };
+        let freight = Freight::NotCounted;
+        let inputs = Inputs {
+            names: &names,
+            hub_name: "Amamake",
+            region_name: "Heimatar",
+            source_name: "Jita",
+            fees: &fees,
+            cargo: Volume::from_ten_thousandths(1_000_000),
+            budget: None,
+            freight: &freight,
+            character_id: None,
+            left_out: 0,
+        };
+        let built = build(&data, &inputs, base_config(), Separators::CommaDot);
+        assert_eq!(built.failed, 0);
+        assert_eq!(
+            built.items[0].profit_source,
+            "Kessa Dorn: Accounting V, Broker Relations V, Amarr Empire 2.00, Emperor Family 0.00\nBest skilled\nJita sell, ESI"
+        );
+    }
+
+    #[test]
     fn explore_source_buy_order_uses_the_structure_fee_and_scc() {
         // Placing a 10,000,000 ISK bid at a 5% + 0.5% structure pays 550,000 broker and SCC.
         let mut data = PageData::default();
@@ -3152,7 +3201,7 @@ mod tests {
             ..Hub::default()
         });
         let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
-        let fees = explore_fees();
+        let fees = FeeProfile::from_settings(explore_fees());
         let freight = Freight::NotCounted;
         let inputs = Inputs {
             names: &names,

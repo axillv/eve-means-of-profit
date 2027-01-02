@@ -3,16 +3,17 @@
 use std::collections::BTreeSet;
 
 use egui::{Align, Area, Id, Key, Layout, Modifiers, Order, Rect, RichText, Ui, pos2, vec2};
+use mop_core::fees::{BrokerFee, broker_charge, sales_tax};
 use mop_core::freight::RateCard;
 use mop_core::money::{Money, Rate};
 use mop_core::stock::CharacterId;
 use mop_core::volume::Volume;
 use mop_esi::places::FIRST_STRUCTURE_ID;
-use mop_store::Store;
 use mop_store::hubs::{BuyStyle, Hauling, Hub, Reach};
 use mop_store::plans::SellMode;
+use mop_store::{FeeSettings, Store};
 
-use super::books::{broker_rate, sales_rate};
+use super::books::{self, StationFees, broker_rate, sales_rate};
 use super::buy_style;
 use super::footer;
 use super::freight::{self, Freight};
@@ -21,6 +22,7 @@ use crate::Shared;
 use crate::kit::cards::{FormRows, dialog, dialog_form_card, dialog_form_card_with};
 use crate::kit::controls::{self, FIELD_WIDTH};
 use crate::kit::fmt::{self, Separators};
+use crate::kit::notes::{self, DetailLine, DetailReceipt, ValueTone};
 use crate::kit::numbers;
 use crate::kit::{ButtonKind, add_button, add_small_button};
 use crate::setup::freight::{parse_isk, parse_m3, parse_percent};
@@ -52,6 +54,31 @@ struct Place {
 enum PlaceSide {
     From,
     To,
+}
+
+/// Whether the Hub card's seller dropdown is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SellerMenu {
+    #[default]
+    Closed,
+    Open,
+}
+
+impl SellerMenu {
+    fn is_open(self) -> bool {
+        matches!(self, Self::Open)
+    }
+
+    fn toggle(&mut self) {
+        *self = match self {
+            Self::Closed => Self::Open,
+            Self::Open => Self::Closed,
+        };
+    }
+
+    fn close(&mut self) {
+        *self = Self::Closed;
+    }
 }
 
 #[derive(Debug)]
@@ -96,8 +123,13 @@ struct Editor {
     service_open: bool,
     service_popup_rect: Rect,
     place_popup: PlacePopup,
-    broker_fee: String,
-    sales_tax: String,
+    seller: Option<u64>,
+    seller_open: SellerMenu,
+    seller_anchor: Rect,
+    seller_popup_rect: Rect,
+    seller_choices: Vec<(Option<u64>, String)>,
+    fee_key: Option<FeeKey>,
+    fee_view: Option<StationFees>,
     all: bool,
     picked: BTreeSet<CharacterId>,
     confirm_delete: bool,
@@ -112,6 +144,28 @@ struct PreviewCache {
     choice: Option<PreviewChoice>,
     sep: Option<Separators>,
     totals: Option<footer::Totals>,
+}
+
+/// The values the Selling card's fee rows were last worked out from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FeeKey {
+    seller: Option<u64>,
+    station: i64,
+    all: bool,
+    picked: BTreeSet<CharacterId>,
+    logged_in: Vec<(u64, String)>,
+    revision: u64,
+}
+
+/// One fee receipt's text, ready for the hover card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FeeReceipt {
+    sales_label: String,
+    sales_value: String,
+    broker_label: String,
+    broker_value: String,
+    total_value: String,
+    source: String,
 }
 
 /// The freight choice an unsaved edit asks the preview to count.
@@ -150,7 +204,7 @@ impl HubSettings {
         let sde = cx.sde.as_ref();
         let from_name = cx.session.place_label(hub.from_station, sde);
         let to_name = cx.session.place_label(hub.to_station, sde);
-        let (broker_fee, sales_tax) = fee_labels(cx);
+        let seller_choices = seller_options(cx, hub.seller);
         let mut editor = Editor {
             sep: Separators::default(),
             name: hub.name.clone(),
@@ -212,8 +266,13 @@ impl HubSettings {
                 rect: Rect::NOTHING,
                 anchors: [Rect::NOTHING; 2],
             },
-            broker_fee,
-            sales_tax,
+            seller: hub.seller,
+            seller_open: SellerMenu::Closed,
+            seller_anchor: Rect::NOTHING,
+            seller_popup_rect: Rect::NOTHING,
+            seller_choices,
+            fee_key: None,
+            fee_view: None,
             all: characters.is_empty(),
             picked: characters.clone(),
             confirm_delete: false,
@@ -337,18 +396,142 @@ fn volume_text(volume: Volume) -> String {
     }
 }
 
-fn fee_labels(cx: &mut Shared) -> (String, String) {
-    match cx.store.fee_settings() {
-        Ok(fees) => (
-            format!("{}%", buy_style::percent_two(broker_rate(&fees))),
-            format!("{}%", buy_style::percent_two(sales_rate(&fees))),
-        ),
+fn seller_options(cx: &mut Shared, selected: Option<u64>) -> Vec<(Option<u64>, String)> {
+    let mut options = vec![(None, "Best skilled".to_owned())];
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    for character in cx.session.characters() {
+        seen.insert(character.id);
+        options.push((Some(character.id), character.name.clone()));
+    }
+    match cx.store.character_reads() {
+        Ok(reads) => {
+            for (id, read) in reads {
+                if !seen.contains(&id) {
+                    seen.insert(id);
+                    options.push((Some(id), format!("{} (not logged in)", read.name)));
+                }
+            }
+        }
+        Err(error) => cx.notices.push(Notice::error(format!(
+            "Could not read the characters' skills: {error}"
+        ))),
+    }
+    if let Some(id) = selected
+        && !seen.contains(&id)
+    {
+        let name = cx
+            .store
+            .character_read(id)
+            .ok()
+            .flatten()
+            .map_or_else(|| format!("Character {id}"), |read| read.name);
+        options.push((Some(id), format!("{name} (not logged in)")));
+    }
+    options
+}
+
+fn logged_in(cx: &Shared) -> Vec<(u64, String)> {
+    cx.session
+        .characters()
+        .iter()
+        .map(|character| (character.id, character.name.clone()))
+        .collect()
+}
+
+/// Resolves the selling fee rows' profile when the seller, destination, characters or store changed.
+fn ensure_fee_view(ed: &mut Editor, cx: &mut Shared) {
+    let logged = logged_in(cx);
+    let covered = if ed.all {
+        BTreeSet::new()
+    } else {
+        ed.picked.clone()
+    };
+    let key = FeeKey {
+        seller: ed.seller,
+        station: ed.to.id,
+        all: ed.all,
+        picked: ed.picked.clone(),
+        logged_in: logged.clone(),
+        revision: cx.store.revision(),
+    };
+    if ed.fee_key.as_ref() == Some(&key) && ed.fee_view.is_some() {
+        return;
+    }
+    let legacy = match cx.store.fee_settings() {
+        Ok(fees) => fees,
         Err(error) => {
             cx.notices.push(Notice::error(format!(
                 "Could not read the fee settings: {error}"
             )));
-            ("—".to_owned(), "—".to_owned())
+            if ed.fee_view.is_some() {
+                ed.fee_key = Some(key);
+                return;
+            }
+            FeeSettings::default()
         }
+    };
+    let view = books::station_fees(
+        &mut cx.store,
+        cx.sde.as_ref(),
+        ed.to.id,
+        ed.seller,
+        &covered,
+        &logged,
+        legacy,
+    )
+    .unwrap_or_else(|error| {
+        cx.notices.push(Notice::error(format!(
+            "Could not read the fee settings: {error}"
+        )));
+        StationFees::from_settings(legacy)
+    });
+    ed.fee_view = Some(view);
+    ed.fee_key = Some(key);
+}
+
+/// One billion ISK, the sale value the fee receipt shows.
+fn one_billion() -> Money {
+    Money::from_ten_thousandths(10_000_000_000_000)
+}
+
+/// An amount in millions with two decimals, as the fee receipt writes it: `33.75M`, `105.00M`.
+fn million_text(amount: Money) -> String {
+    let raw = i128::from(amount.ten_thousandths());
+    let Some(cents) = raw
+        .checked_add(50_000_000)
+        .and_then(|value| value.checked_div(100_000_000))
+    else {
+        return "—".to_owned();
+    };
+    let whole = cents.checked_div(100).unwrap_or(0);
+    let part = cents.checked_rem(100).unwrap_or(0);
+    format!("{whole}.{part:02}M")
+}
+
+/// The 1B ISK fee receipt of one resolved seller at an NPC station.
+fn fee_receipt(view: &StationFees) -> FeeReceipt {
+    let fee = BrokerFee::Npc(broker_rate(&view.settings));
+    fee_receipt_for(view, fee)
+}
+
+/// The 1B ISK fee receipt of one resolved seller with the broker fee the sale pays.
+fn fee_receipt_for(view: &StationFees, fee: BrokerFee) -> FeeReceipt {
+    let tax_rate = sales_rate(&view.settings);
+    let broker_rate = books::broker_percent(fee);
+    let sale = one_billion();
+    let tax = sales_tax(sale, tax_rate).unwrap_or(Money::ZERO);
+    let broker = broker_charge(sale, fee)
+        .ok()
+        .and_then(|charge| charge.total())
+        .unwrap_or(Money::ZERO);
+    let total = tax.checked_add(broker).unwrap_or(Money::ZERO);
+    FeeReceipt {
+        sales_label: format!("Sales tax {}", books::percent_text(tax_rate)),
+        sales_value: million_text(tax),
+        broker_label: format!("Broker fee {}", books::percent_text(broker_rate)),
+        broker_value: million_text(broker),
+        total_value: million_text(total),
+        source: view.receipt_source(),
     }
 }
 
@@ -423,7 +606,7 @@ fn draw_cards(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor, shown: &[footer::Sh
             ui.add_space(space::M);
             buying_card(ui, &style, ed);
             ui.add_space(space::M);
-            selling_card(ui, &style, ed);
+            selling_card(ui, cx, ed);
             ui.add_space(space::M);
             freight_card(ui, cx, ed, shown);
             ui.add_space(space::M);
@@ -441,7 +624,7 @@ fn draw_cards(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor, shown: &[footer::Sh
         left.add_space(space::M);
         buying_card(left, &style, ed);
         left.add_space(space::M);
-        selling_card(left, &style, ed);
+        selling_card(left, cx, ed);
         freight_card(right, cx, ed, shown);
         right.add_space(space::M);
         limits_card(right, &style, ed);
@@ -556,9 +739,148 @@ fn read_only_row(rows: &mut FormRows<'_>, style: &Style, label: &str, value: &st
     });
 }
 
+fn fee_receipt_hover(ui: &mut Ui, style: &Style, receipt: &FeeReceipt) {
+    let lines = [
+        DetailLine {
+            label: receipt.sales_label.as_str(),
+            value: receipt.sales_value.as_str(),
+            tone: ValueTone::Plain,
+            indent: false,
+        },
+        DetailLine {
+            label: receipt.broker_label.as_str(),
+            value: receipt.broker_value.as_str(),
+            tone: ValueTone::Plain,
+            indent: false,
+        },
+    ];
+    let total = DetailLine {
+        label: "Total",
+        value: receipt.total_value.as_str(),
+        tone: ValueTone::Plain,
+        indent: false,
+    };
+    notes::detailed_receipt(
+        ui,
+        style,
+        &DetailReceipt {
+            title: "Fee receipt",
+            subtitle: Some("1B ISK"),
+            lines: &lines,
+            total,
+            source: receipt.source.as_str(),
+        },
+    );
+}
+
+fn read_only_row_hover(
+    rows: &mut FormRows<'_>,
+    style: &Style,
+    label: &str,
+    value: &str,
+    receipt: Option<&FeeReceipt>,
+) {
+    rows.narrow(label, |ui| {
+        ui.label(
+            RichText::new(value)
+                .font(text::BODY.font())
+                .color(style.text),
+        );
+        if let Some(receipt) = receipt {
+            let row = ui.interact(
+                ui.max_rect(),
+                ui.id().with(("fee receipt row", label)),
+                egui::Sense::hover(),
+            );
+            row.on_hover_ui(|ui| fee_receipt_hover(ui, style, receipt));
+        }
+    });
+}
+
+fn seller_dropdown(rows: &mut FormRows<'_>, style: &Style, ed: &mut Editor) -> bool {
+    let mut clicked = false;
+    rows.narrow("Seller", |ui| {
+        let label = ed
+            .seller_choices
+            .iter()
+            .find(|(id, _)| *id == ed.seller)
+            .map_or_else(
+                || match ed.seller {
+                    Some(id) => format!("Character {id}"),
+                    None => "Best skilled".to_owned(),
+                },
+                |(_, name)| name.clone(),
+            );
+        let width = ui.available_width();
+        let accessible = format!("Seller {label}");
+        let response = controls::dropdown_field(
+            ui,
+            style,
+            &accessible,
+            &label,
+            width,
+            ed.seller_open.is_open(),
+        )
+        .on_hover_text("Whose skills and standings set this hub's tax and broker fee.");
+        ed.seller_anchor = response.rect;
+        clicked = response.clicked();
+    });
+    clicked
+}
+
+fn seller_popup(ui: &mut Ui, style: &Style, ed: &mut Editor, clicked: bool) {
+    if clicked {
+        ed.seller_open.toggle();
+    }
+    if !ed.seller_open.is_open() {
+        return;
+    }
+    if !clicked {
+        let clicked = ui.input(|input| input.pointer.primary_clicked());
+        let at = ui.input(|input| input.pointer.interact_pos());
+        if clicked
+            && at.is_some_and(|at| {
+                !ed.seller_anchor.contains(at) && !ed.seller_popup_rect.contains(at)
+            })
+        {
+            ed.seller_open.close();
+        }
+    }
+    if !ed.seller_open.is_open() {
+        return;
+    }
+    let choices = ed.seller_choices.clone();
+    let selected = ed.seller;
+    let anchor = ed.seller_anchor;
+    let mut picked: Option<Option<u64>> = None;
+    let shown = Area::new(Id::new("hub settings seller popup"))
+        .order(Order::Foreground)
+        .fixed_pos(pos2(anchor.left(), anchor.bottom() + space::XS))
+        .show(ui.ctx(), |ui| {
+            crate::kit::sheet_body(ui, style, vec2(space::XS, space::XS), |ui| {
+                ui.set_width(anchor.width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (value, label) in choices {
+                    if ui
+                        .selectable_label(selected == value, label.as_str())
+                        .clicked()
+                    {
+                        picked = Some(value);
+                    }
+                }
+            });
+        });
+    ed.seller_popup_rect = shown.response.rect;
+    if let Some(value) = picked {
+        ed.seller = value;
+        ed.seller_open.close();
+    }
+}
+
 fn hub_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
     let style = cx.style;
     let mut place_changed = false;
+    let mut seller_clicked = false;
     dialog_form_card(ui, &style, "Hub", |rows| {
         rows.narrow("Name", |ui| {
             let width = ui.available_width();
@@ -621,7 +943,9 @@ fn hub_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
                 });
             }
         }
+        seller_clicked = seller_dropdown(rows, &style, ed);
     });
+    seller_popup(ui, &style, ed, seller_clicked);
     if place_changed {
         refresh_route(ed, cx, true);
     }
@@ -672,15 +996,31 @@ fn buying_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
     });
 }
 
-fn selling_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
-    dialog_form_card(ui, style, "Selling", |rows| {
+fn selling_card(ui: &mut Ui, cx: &mut Shared, ed: &mut Editor) {
+    let style = cx.style;
+    ensure_fee_view(ed, cx);
+    let view = ed.fee_view.clone().unwrap_or_default();
+    let structure = ed.to.id >= FIRST_STRUCTURE_ID;
+    let receipt = if structure {
+        let fee = parse_percent("Structure broker fee", &ed.sell_fee)
+            .ok()
+            .flatten()
+            .map(BrokerFee::structure)
+            .unwrap_or_else(|| BrokerFee::Npc(broker_rate(&view.settings)));
+        Some(fee_receipt_for(&view, fee))
+    } else {
+        Some(fee_receipt(&view))
+    };
+    let broker_text = books::percent_text(broker_rate(&view.settings));
+    let tax_text = books::percent_text(sales_rate(&view.settings));
+    dialog_form_card(ui, &style, "Selling", |rows| {
         rows.narrow("Sell to", |ui| {
             let selected = match ed.sell_style {
                 SellMode::SellOrder => 0,
                 SellMode::BuyOrders => 1,
             };
             if let Some(index) =
-                controls::choices(ui, style, &["List sell orders", "Buy orders"], selected)
+                controls::choices(ui, &style, &["List sell orders", "Buy orders"], selected)
             {
                 ed.sell_style = if index == 0 {
                     SellMode::SellOrder
@@ -694,7 +1034,7 @@ fn selling_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
                 Reach::Market => 0,
                 Reach::Region => 1,
             };
-            if let Some(index) = controls::choices(ui, style, &["Market", "Region"], selected) {
+            if let Some(index) = controls::choices(ui, &style, &["Market", "Region"], selected) {
                 ed.undercut = if index == 0 {
                     Reach::Market
                 } else {
@@ -702,18 +1042,18 @@ fn selling_card(ui: &mut Ui, style: &Style, ed: &mut Editor) {
                 };
             }
         });
-        if ed.to.id >= FIRST_STRUCTURE_ID {
+        if structure {
             text_row(
                 rows,
-                style,
+                &style,
                 "Structure broker fee",
                 &mut ed.sell_fee,
                 Some("%"),
             );
         } else {
-            read_only_row(rows, style, "Broker fee", ed.broker_fee.as_str());
+            read_only_row_hover(rows, &style, "Broker fee", &broker_text, receipt.as_ref());
         }
-        read_only_row(rows, style, "Sales tax", ed.sales_tax.as_str());
+        read_only_row_hover(rows, &style, "Sales tax", &tax_text, receipt.as_ref());
     });
 }
 
@@ -1306,6 +1646,7 @@ fn build(editor: &Editor) -> Result<(Hub, BTreeSet<CharacterId>), String> {
     hub.max_per_item = max_per_item;
     hub.min_sold_per_day = min_sold_per_day;
     hub.top_n = top_n;
+    hub.seller = editor.seller;
     hub.outbid = editor.outbid;
     hub.undercut = editor.undercut;
     hub.hauling = editor.hauling;
@@ -1482,6 +1823,8 @@ mod tests {
     const AMARR_NAME: &str = "Amarr VIII (FromOris) - Emperor Family Academy";
     const OTHER_STATION: i64 = 60_008_500;
     const OTHER_NAME: &str = "Rens VI - Moon 8 - Brutor Tribe Treasury";
+    const DODIXIE_STATION: i64 = 60_001_216;
+    const DODIXIE_NAME: &str = "Dodixie IX - Moon 20 - Federation Navy Assembly Plant";
     const JITA_SYSTEM: u32 = 30_000_142;
     const AMARR_SYSTEM: u32 = 30_002_187;
     const JITA_STATION_NAME: &str = "Jita IV - Moon 4 - Caldari Navy Assembly Plant";
@@ -2365,8 +2708,15 @@ mod tests {
         mop_sde::import(&source, &db).expect("the fixture imports");
         let conn = Connection::open(&db).expect("the game data opens");
         conn.execute(
-            "INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, ?3)",
-            params![AMARR_STATION, AMARR_NAME, i64::from(AMARR_SYSTEM)],
+            "INSERT INTO stations (id, name, system_id, owner_id, faction_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                AMARR_STATION,
+                AMARR_NAME,
+                i64::from(AMARR_SYSTEM),
+                1_000_061_i64,
+                500_003_i64
+            ],
         )
         .expect("the station is named");
         conn.execute(
@@ -2374,6 +2724,18 @@ mod tests {
             params![OTHER_STATION, OTHER_NAME, i64::from(JITA_SYSTEM)],
         )
         .expect("the other station is named");
+        conn.execute(
+            "INSERT INTO stations (id, name, system_id, owner_id, faction_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                DODIXIE_STATION,
+                DODIXIE_NAME,
+                i64::from(JITA_SYSTEM),
+                1_000_120_i64,
+                500_004_i64
+            ],
+        )
+        .expect("the Dodixie station is named");
         drop(conn);
         Sde::open(&db).expect("the fixture opens")
     }
@@ -3499,5 +3861,465 @@ mod tests {
             crate::empty::take(&harness.ctx),
             Some(crate::rail::Page::Setup)
         ));
+    }
+
+    fn labels<S>(harness: &Harness<'_, S>) -> Vec<String> {
+        harness
+            .root()
+            .children_recursive()
+            .filter_map(|node| {
+                let node = node.accesskit_node();
+                node.label().or_else(|| node.value())
+            })
+            .collect()
+    }
+
+    fn new_labels(before: &[String], now: &[String]) -> Vec<String> {
+        let count = |list: &[String], label: &str| {
+            list.iter().filter(|text| text.as_str() == label).count()
+        };
+        let mut found = Vec::new();
+        for label in now {
+            if count(now, label) > count(before, label) && !found.contains(label) {
+                found.push(label.clone());
+            }
+        }
+        found
+    }
+
+    fn hover_tip<S>(harness: &mut Harness<'_, S>, label: &str) -> Vec<String> {
+        harness.get_by_label(label).scroll_to_me();
+        harness.run();
+        let at = harness.get_by_label(label).rect().center();
+        let before = labels(harness);
+        harness.hover_at(at);
+        for _ in 0..8 {
+            harness.run_steps(1);
+            let now = labels(harness);
+            if !new_labels(&before, &now).is_empty() {
+                harness.run_steps(1);
+                let now = labels(harness);
+                return new_labels(&before, &now);
+            }
+        }
+        Vec::new()
+    }
+
+    fn save_trader(
+        shared: &mut Shared,
+        id: u64,
+        name: &str,
+        accounting: u8,
+        broker_relations: u8,
+        standings: &[(mop_store::StandingKind, u32, i16)],
+    ) {
+        let skills = std::collections::BTreeMap::from([
+            (16_622_u32, accounting),
+            (3_446_u32, broker_relations),
+        ]);
+        shared
+            .store
+            .save_character_skills(id, name, &skills, NOW)
+            .expect("skills");
+        let entries: Vec<mop_store::CharacterStanding> = standings
+            .iter()
+            .map(
+                |&(from, from_id, hundredths)| mop_store::CharacterStanding {
+                    from,
+                    from_id,
+                    standing: mop_core::fees::Standing::from_hundredths(hundredths)
+                        .expect("standing"),
+                },
+            )
+            .collect();
+        shared
+            .store
+            .save_character_standings(id, name, &entries, NOW)
+            .expect("standings");
+    }
+
+    fn station_hub(from: i64, to: i64, seller: Option<u64>) -> Hub {
+        Hub {
+            name: "Trade".to_owned(),
+            seller,
+            from_station: from,
+            to_station: to,
+            buy_structure_fee: None,
+            sell_structure_fee: None,
+            hauling: Hauling::NotCounted,
+            ..Hub::default()
+        }
+    }
+
+    const KESSA: u64 = 90_000_011;
+    const TAMO: u64 = 90_000_012;
+    const OLD_PILOT: u64 = 90_000_013;
+
+    #[test]
+    fn seller_best_skilled_and_named_show_rates_the_receipt_and_save() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.sde = Some(amarr_sde(&dir));
+        shared.session.put_character(character(KESSA, "Kessa Dorn"));
+        shared.session.put_character(character(TAMO, "Tamo Rhul"));
+        save_trader(
+            &mut shared,
+            KESSA,
+            "Kessa Dorn",
+            5,
+            5,
+            &[
+                (mop_store::StandingKind::Faction, 500_001, 523),
+                (mop_store::StandingKind::NpcCorp, 1_000_035, 610),
+                (mop_store::StandingKind::Faction, 500_003, 200),
+                (mop_store::StandingKind::NpcCorp, 1_000_061, 0),
+            ],
+        );
+        save_trader(&mut shared, TAMO, "Tamo Rhul", 0, 0, &[]);
+        let old = std::collections::BTreeMap::from([(16_622_u32, 4)]);
+        shared
+            .store
+            .save_character_skills(OLD_PILOT, "Old Pilot", &old, NOW)
+            .expect("stored pilot");
+        let hub = station_hub(AMARR_STATION, STATION, None);
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        let mut hub = hub;
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+
+        assert!(harness.query_by_label("1.2211%").is_some());
+        assert!(harness.query_by_label("3.375%").is_some());
+        let tips = hover_tip(&mut harness, "Seller Best skilled");
+        assert!(
+            tips.iter()
+                .any(|tip| tip == "Whose skills and standings set this hub's tax and broker fee."),
+            "the seller tooltip shows: {tips:?}"
+        );
+        harness.remove_cursor();
+        harness.run_steps(1);
+        let tips = hover_tip(&mut harness, "Broker fee");
+        for wanted in [
+            "Fee receipt",
+            "1B ISK",
+            "Sales tax 3.375%",
+            "33.75M",
+            "Broker fee 1.2211%",
+            "12.21M",
+            "Total",
+            "45.96M",
+            "Kessa Dorn: Accounting V, Broker Relations V, Caldari State 5.23, Caldari Navy 6.10\nBest skilled",
+        ] {
+            assert!(
+                tips.iter().any(|tip| tip == wanted),
+                "the receipt shows {wanted:?}: {tips:?}"
+            );
+        }
+        harness.remove_cursor();
+        harness.run_steps(1);
+
+        click(&mut harness, "Seller Best skilled");
+        assert!(harness.query_by_label("Kessa Dorn").is_some());
+        assert!(harness.query_by_label("Tamo Rhul").is_some());
+        assert!(
+            harness
+                .query_by_label("Old Pilot (not logged in)")
+                .is_some(),
+            "a stored character without a login shows not logged in"
+        );
+        click(&mut harness, "Tamo Rhul");
+        assert!(harness.query_by_label("3.00%").is_some());
+        assert!(harness.query_by_label("7.5%").is_some());
+        let tips = hover_tip(&mut harness, "Broker fee");
+        for wanted in [
+            "Fee receipt",
+            "Sales tax 7.5%",
+            "75.00M",
+            "Broker fee 3.00%",
+            "30.00M",
+            "Total",
+            "105.00M",
+            "Tamo Rhul: Accounting 0, Broker Relations 0, Caldari State 0.00, Caldari Navy 0.00\nNamed seller",
+        ] {
+            assert!(
+                tips.iter().any(|tip| tip == wanted),
+                "the named receipt shows {wanted:?}: {tips:?}"
+            );
+        }
+        click(&mut harness, "Save");
+        let saved = harness.state_mut().cx.store.hub(id).expect("the hub");
+        assert_eq!(saved.seller, Some(TAMO));
+    }
+
+    #[test]
+    fn changing_destination_updates_the_seller_rates_and_receipt() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.sde = Some(amarr_sde(&dir));
+        shared.session.put_character(character(KESSA, "Kessa Dorn"));
+        save_trader(
+            &mut shared,
+            KESSA,
+            "Kessa Dorn",
+            5,
+            5,
+            &[
+                (mop_store::StandingKind::Faction, 500_001, 523),
+                (mop_store::StandingKind::NpcCorp, 1_000_035, 610),
+                (mop_store::StandingKind::Faction, 500_003, 200),
+                (mop_store::StandingKind::NpcCorp, 1_000_061, 0),
+            ],
+        );
+        let hub = station_hub(AMARR_STATION, STATION, None);
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        assert!(harness.query_by_label("1.2211%").is_some());
+
+        let editor = harness
+            .state_mut()
+            .settings
+            .editor
+            .as_mut()
+            .expect("an editor");
+        editor.to.id = AMARR_STATION;
+        editor.to.name = AMARR_NAME.to_owned();
+        harness.run_steps(2);
+        assert!(harness.query_by_label("1.44%").is_some());
+        assert!(harness.query_by_label("3.375%").is_some());
+        let tips = hover_tip(&mut harness, "Broker fee");
+        for wanted in [
+            "Broker fee 1.44%",
+            "14.40M",
+            "Kessa Dorn: Accounting V, Broker Relations V, Amarr Empire 2.00, Emperor Family 0.00\nBest skilled",
+        ] {
+            assert!(
+                tips.iter().any(|tip| tip == wanted),
+                "the Amarr receipt shows {wanted:?}: {tips:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_characters_falls_back_to_the_typed_fee_receipt() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.sde = Some(amarr_sde(&dir));
+        let hub = station_hub(AMARR_STATION, STATION, None);
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        let mut hub = hub;
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        assert!(harness.query_by_label("3.00%").is_some());
+        assert!(harness.query_by_label("7.5%").is_some());
+        let tips = hover_tip(&mut harness, "Broker fee");
+        for wanted in [
+            "Sales tax 7.5%",
+            "75.00M",
+            "Broker fee 3.00%",
+            "30.00M",
+            "Total",
+            "105.00M",
+            "Typed",
+        ] {
+            assert!(
+                tips.iter().any(|tip| tip == wanted),
+                "the typed receipt shows {wanted:?}: {tips:?}"
+            );
+        }
+        assert!(
+            !tips.iter().any(|tip| tip.contains("Kessa")),
+            "no character stands in for typed settings: {tips:?}"
+        );
+    }
+
+    #[test]
+    fn a_structure_keeps_its_own_broker_row_without_character_standings() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.session.put_character(character(KESSA, "Kessa Dorn"));
+        save_trader(&mut shared, KESSA, "Kessa Dorn", 5, 5, &[]);
+        let fees = mop_store::FeeSettings {
+            accounting: 5,
+            broker_override: Some(Rate::parse_percent("1.5").expect("a rate")),
+            ..mop_store::FeeSettings::default()
+        };
+        shared
+            .store
+            .save_fee_settings(&fees)
+            .expect("typed settings");
+        let hub = station_hub(STATION, STRUCT_B, None);
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        let mut hub = hub;
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let harness = start(shared, settings);
+        assert_eq!(
+            harness
+                .query_all_by_label("Structure broker fee")
+                .filter(|node| node.accesskit_node().role() == Role::TextInput)
+                .count(),
+            1
+        );
+        assert!(
+            harness.query_all_by_label("Broker fee").next().is_none(),
+            "a structure keeps its structure broker fee row instead of the NPC broker row"
+        );
+        assert!(
+            harness.query_by_label("3.375%").is_some(),
+            "sales tax still comes from the stored profile at a structure"
+        );
+    }
+
+    #[test]
+    fn a_structure_uses_the_named_sellers_accounting_and_shows_a_sales_tax_receipt() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.session.put_character(character(KESSA, "Kessa Dorn"));
+        save_trader(&mut shared, KESSA, "Kessa Dorn", 5, 5, &[]);
+        let hub = station_hub(STATION, STRUCT_B, Some(KESSA));
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        let mut hub = hub;
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        assert!(harness.query_by_label("3.375%").is_some());
+        assert!(harness.query_by_label("7.5%").is_none());
+        let tips = hover_tip(&mut harness, "Sales tax");
+        for wanted in [
+            "Fee receipt",
+            "1B ISK",
+            "Sales tax 3.375%",
+            "33.75M",
+            "Kessa Dorn: Accounting V\nStructure broker fee typed\nNamed seller",
+        ] {
+            assert!(
+                tips.iter().any(|tip| tip == wanted),
+                "the structure receipt shows {wanted:?}: {tips:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_structure_best_skilled_ignores_an_unread_character() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.session.put_character(character(TAMO, "Tamo Rhul"));
+        shared.session.put_character(character(KESSA, "Kessa Dorn"));
+        save_trader(&mut shared, KESSA, "Kessa Dorn", 5, 5, &[]);
+        let hub = station_hub(STATION, STRUCT_B, None);
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        let mut hub = hub;
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        assert!(harness.query_by_label("3.375%").is_some());
+        let tips = hover_tip(&mut harness, "Sales tax");
+        assert!(
+            tips.iter().any(|tip| {
+                tip == "Kessa Dorn: Accounting V\nStructure broker fee typed\nBest skilled"
+            }),
+            "the best-skilled structure receipt shows Kessa: {tips:?}"
+        );
+        assert!(
+            !tips.iter().any(|tip| tip.contains("Broker Relations")),
+            "the structure receipt must not state a false Broker Relations skill: {tips:?}"
+        );
+        assert!(
+            !tips.iter().any(|tip| tip.contains("Tamo")),
+            "an unread Tamo must not win with Typed values: {tips:?}"
+        );
+    }
+
+    #[test]
+    fn best_skilled_at_an_npc_station_ignores_an_unread_character_and_keeps_read_standings() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.sde = Some(amarr_sde(&dir));
+        shared.session.put_character(character(TAMO, "Tamo Rhul"));
+        shared.session.put_character(character(KESSA, "Kessa Dorn"));
+        save_trader(
+            &mut shared,
+            KESSA,
+            "Kessa Dorn",
+            4,
+            5,
+            &[
+                (mop_store::StandingKind::Faction, 500_003, 200),
+                (mop_store::StandingKind::NpcCorp, 1_000_061, 0),
+            ],
+        );
+        shared
+            .store
+            .save_fee_settings(&mop_store::FeeSettings {
+                accounting: 5,
+                broker_relations: 5,
+                faction_standing: mop_core::fees::Standing::from_hundredths(523).expect("standing"),
+                corporation_standing: mop_core::fees::Standing::from_hundredths(610)
+                    .expect("standing"),
+                broker_override: None,
+            })
+            .expect("typed settings");
+        let hub = station_hub(STATION, AMARR_STATION, None);
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        let mut hub = hub;
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        assert!(harness.query_by_label("4.2%").is_some());
+        assert!(harness.query_by_label("1.44%").is_some());
+        let tips = hover_tip(&mut harness, "Broker fee");
+        for wanted in [
+            "Sales tax 4.2%",
+            "42.00M",
+            "Broker fee 1.44%",
+            "14.40M",
+            "Kessa Dorn: Accounting IV, Broker Relations V, Amarr Empire 2.00, Emperor Family 0.00\nBest skilled",
+        ] {
+            assert!(
+                tips.iter().any(|tip| tip == wanted),
+                "the Amarr receipt shows {wanted:?}: {tips:?}"
+            );
+        }
+        assert!(
+            !tips.iter().any(|tip| tip.contains("Tamo")),
+            "an unread Tamo must not win with Typed values: {tips:?}"
+        );
+    }
+
+    #[test]
+    fn hub_receipt_names_the_station_owner_and_faction_from_the_game_data() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.sde = Some(amarr_sde(&dir));
+        shared.session.put_character(character(KESSA, "Kessa Dorn"));
+        save_trader(&mut shared, KESSA, "Kessa Dorn", 5, 5, &[]);
+        let hub = station_hub(STATION, DODIXIE_STATION, None);
+        let id = stored_hub(&mut shared, hub.clone(), &BTreeSet::new());
+        let mut hub = hub;
+        hub.id = id;
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let mut harness = start(shared, settings);
+        let tips = hover_tip(&mut harness, "Broker fee");
+        assert!(
+            tips.iter().any(|tip| {
+                tip == "Kessa Dorn: Accounting V, Broker Relations V, Gallente Federation 0.00, Federation Navy 0.00\nBest skilled"
+            }),
+            "the Dodixie receipt names its owner and faction: {tips:?}"
+        );
+        assert!(
+            !tips.iter().any(|tip| {
+                tip.contains("Corporation 1000120") || tip.contains("Faction 500004")
+            }),
+            "no numeric station owner stands in for the names: {tips:?}"
+        );
     }
 }

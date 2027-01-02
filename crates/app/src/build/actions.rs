@@ -20,7 +20,7 @@ use mop_core::stock::{Places, StockScope};
 use mop_market::book::PriceRule;
 use mop_store::plans::PlanStage;
 use mop_store::reservations::PlanStock;
-use mop_store::{InventionChoice, PlanRecord, StoreError};
+use mop_store::{InventionChoice, PlanInventor, PlanRecord, StoreError};
 
 use super::data::{Game, first_record, plan_types, settle, settle_entered};
 use super::sources::Sources;
@@ -51,6 +51,10 @@ pub(crate) enum Action {
     /// Brings back the sides the last Reset replaced.
     UndoReset,
     /// Reads the invention skills of a character.
+    #[expect(
+        dead_code,
+        reason = "the Build page chooses inventors; reading skills lives in Settings"
+    )]
     ReadSkills(u64),
     OpenSettings(SetupPanel),
     /// Shows an item in the item panel.
@@ -78,6 +82,8 @@ pub(crate) enum Change {
     Make(TypeId, bool),
     Me(TypeId, u8),
     Invention(TypeId, InventionChoice),
+    /// Sets a T2 part's inventor, or clears its row to follow the app default.
+    Inventor(TypeId, Option<PlanInventor>),
     /// Takes the cheaper side on every row.
     Reset,
     /// Types a price for an item of the buy list, or goes back to the market's.
@@ -97,6 +103,7 @@ pub(crate) fn change(id: i64, change: Change, game: &Game, cx: &mut Shared) {
         },
         Change::Reserve(on) => cx.store.set_reserve(id, on),
         Change::Invention(part, choice) => cx.store.set_plan_invention(id, part, choice),
+        Change::Inventor(part, inventor) => cx.store.set_plan_inventor(id, part, inventor),
         Change::Price(type_id, Some(price)) => cx.store.set_manual_price(id, type_id, price, now),
         Change::Price(type_id, None) => cx.store.clear_manual_price(id, type_id),
         Change::AddProduct(type_id) => products(id, cx, |list| {

@@ -4,15 +4,17 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Mutex;
 
+use mop_core::fees::Standing;
 use mop_esi::character_data::{CharacterData, JobStatus, Kind, Refreshed};
 use mop_esi::characters::Login;
 use mop_esi::error::EsiError;
 use mop_esi::places::{FIRST_STRUCTURE_ID, StructureNames};
+use mop_esi::skills::{NpcStanding, StandingFrom};
 use mop_esi::wallet::{JournalEntry, WalletTransaction};
 use mop_store::changes::{AssetRow, JobRow, OrderRow};
 use mop_store::hub_sales::Placement;
 use mop_store::wallet::{JournalRow, TransactionRow};
-use mop_store::{Store, StoreError};
+use mop_store::{CharacterStanding, StandingKind, Store, StoreError};
 
 use super::Msg;
 use crate::build::prices::age_text;
@@ -36,6 +38,8 @@ pub(super) struct Outcome {
     /// The item ids of the character's assets.
     pub(super) items: Vec<i64>,
     pub(super) notices: Vec<Notice>,
+    /// Whether skills or standings were saved for this character in the user database.
+    pub(super) skills_changed: bool,
     /// The login state to show: expired after a refused kind, otherwise what the login says.
     pub(super) login: Option<Login>,
 }
@@ -96,6 +100,10 @@ pub(super) struct Naming {
 /// Refreshes `targets` in the order given. Sends one [`Msg::Refreshed`] per character, then
 /// names the structures of them all and sends [`Msg::RefreshDone`]. `others` are the item ids of
 /// the characters not refreshed, whose containers may hold items of these.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one refresh: its login, characters, other items, folder, time, skills retry and reply"
+)]
 pub(super) fn run(
     eve: &Mutex<Box<dyn EveAccess>>,
     targets: Vec<Target>,
@@ -103,6 +111,7 @@ pub(super) fn run(
     others: BTreeSet<i64>,
     data_dir: &Path,
     now: i64,
+    retry_skills: bool,
     send: &dyn Fn(Msg),
 ) {
     let mut store = match Store::open(&data_dir.join(crate::USER_DB), now) {
@@ -114,6 +123,16 @@ pub(super) fn run(
             None
         }
     };
+    if retry_skills && let Some(store) = store.as_mut() {
+        for target in &targets {
+            if let Err(error) = store.clear_character_skills_attempt(target.id) {
+                send(Msg::Notice(Notice::error(format!(
+                    "Could not read {}: {error}",
+                    target.name
+                ))));
+            }
+        }
+    }
     let mut all = Tally::default();
     let mut wait: Option<Wait> = None;
     let mut places = BTreeSet::new();
@@ -373,6 +392,11 @@ fn refresh_one(
             "Could not refresh {name}: login expired, log in again."
         )));
     }
+    let skills_changed = if let Some(store) = store.as_mut() {
+        refresh_skills(eve, store, id, &name, now, expired, &mut notices)
+    } else {
+        false
+    };
     let changed = fetched || dropped;
     if changed && let Err(error) = eve.save_character(&data) {
         notices.push(Notice::error(format!(
@@ -399,9 +423,116 @@ fn refresh_one(
         places,
         items,
         notices,
+        skills_changed,
         login,
     };
     (outcome, tally)
+}
+
+/// Reads a character's skills and standings from EVE and keeps them when the stored copy is due.
+/// The attempt is recorded first so a failure or refusal is retried at most once a day, and the
+/// last good values stay. Returns whether any values were saved.
+fn refresh_skills(
+    eve: &mut dyn EveAccess,
+    store: &mut Store,
+    character_id: u64,
+    name: &str,
+    now: i64,
+    login_expired: bool,
+    notices: &mut Vec<Notice>,
+) -> bool {
+    let due = match store.skills_standings_due(character_id, now) {
+        Ok(due) => due,
+        Err(error) => {
+            notices.push(Notice::error(format!("Could not read {name}: {error}")));
+            return false;
+        }
+    };
+    if !due {
+        return false;
+    }
+    if let Err(error) = store.note_character_skills_attempt(character_id, name, now) {
+        notices.push(Notice::error(format!("Could not read {name}: {error}")));
+        return false;
+    }
+    if login_expired {
+        return false;
+    }
+    let (skills, standings) = match eve.read_skills_and_standings(character_id, now) {
+        Ok(read) => read,
+        Err(error) => {
+            if is_refusal(&error) {
+                notices.push(Notice::info(skills_read_error(name, &error)));
+            } else {
+                notices.push(Notice::error(skills_read_error(name, &error)));
+            }
+            return false;
+        }
+    };
+    let standings = match store_standings(standings) {
+        Ok(standings) => standings,
+        Err(error) => {
+            notices.push(Notice::error(format!(
+                "Could not save the standings of {name}: {error}"
+            )));
+            return false;
+        }
+    };
+    let mut saved = false;
+    match store.save_character_skills(character_id, name, &skills.levels, now) {
+        Ok(()) => saved = true,
+        Err(error) => notices.push(Notice::error(format!(
+            "Could not save the skills of {name}: {error}"
+        ))),
+    }
+    match store.save_character_standings(character_id, name, &standings, now) {
+        Ok(()) => saved = true,
+        Err(error) => notices.push(Notice::error(format!(
+            "Could not save the standings of {name}: {error}"
+        ))),
+    }
+    saved
+}
+
+/// Whether EVE refused the read because the permission is missing or the login is revoked.
+fn is_refusal(error: &EsiError) -> bool {
+    matches!(
+        error,
+        EsiError::Server(403)
+            | EsiError::Denied(_)
+            | EsiError::NoPermission { .. }
+            | EsiError::Forbidden { .. }
+    )
+}
+
+/// One read failure as the notice the player sees. A missing permission says how to allow it.
+fn skills_read_error(name: &str, error: &EsiError) -> String {
+    if is_refusal(error) {
+        format!("Could not read {name}: EVE refused. Log in again and allow skills and standings.")
+    } else {
+        format!("Could not read {name}: {error}")
+    }
+}
+
+/// EVE's standings as the store keeps them.
+fn store_standings(standings: Vec<NpcStanding>) -> Result<Vec<CharacterStanding>, String> {
+    standings
+        .into_iter()
+        .map(|entry| {
+            let from = match entry.from {
+                StandingFrom::Agent => StandingKind::Agent,
+                StandingFrom::NpcCorp => StandingKind::NpcCorp,
+                StandingFrom::Faction => StandingKind::Faction,
+            };
+            let standing = Standing::from_hundredths(entry.hundredths)
+                .map_err(|error| format!("a standing is out of range: {error}"))?;
+            Ok(CharacterStanding {
+                from,
+                from_id: entry.from_id,
+                standing,
+            })
+        })
+        .collect()
 }
 
 /// Reads a character's wallet journal and market transactions from EVE and keeps them. Only new
@@ -547,16 +678,19 @@ mod tests {
     use mop_core::contracts::{
         Availability, Contract, ContractItems, ContractKind, ContractStatus,
     };
+    use mop_core::fees::Standing;
     use mop_core::money::Money;
     use mop_core::stock::{Asset, CharacterAssets};
     use mop_esi::character_data::{Fetched, Job, JobStatus, Order, OwnedAssets};
     use mop_esi::characters::Character;
     use mop_esi::places::NamingReport;
+    use mop_esi::skills::{CharacterSkills, NpcStanding, StandingFrom};
     use mop_store::changes::{ChangeRow, Event, Kind as ChangeKind};
     use tempfile::TempDir;
 
     use super::*;
     use crate::session::PendingLogin;
+    use crate::status::Level;
 
     const CHARACTER: u64 = 90_000_001;
     const STATION: i64 = 60_003_760;
@@ -910,6 +1044,7 @@ mod tests {
             BTreeSet::new(),
             dir.path(),
             1_000,
+            false,
             &|_| {},
         );
         assert_eq!(
@@ -984,6 +1119,8 @@ mod tests {
 
     type Results = Vec<(Kind, Result<Refreshed, EsiError>)>;
     type History = Result<(Vec<JournalEntry>, Vec<WalletTransaction>), EsiError>;
+    type SkillsRead =
+        Box<dyn Fn(u64) -> Result<(CharacterSkills, Vec<NpcStanding>), EsiError> + Send>;
 
     struct FakeEve {
         asked: Arc<Mutex<Vec<i64>>>,
@@ -992,6 +1129,8 @@ mod tests {
         script: fn(&mut CharacterData) -> Results,
         history: Option<History>,
         history_calls: Arc<AtomicUsize>,
+        skills: Option<SkillsRead>,
+        skills_calls: Arc<Mutex<Vec<u64>>>,
     }
 
     impl FakeEve {
@@ -1002,11 +1141,21 @@ mod tests {
                 script,
                 history: None,
                 history_calls: Arc::new(AtomicUsize::new(0)),
+                skills: None,
+                skills_calls: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
         fn with_history(mut self, history: History) -> Self {
             self.history = Some(history);
+            self
+        }
+
+        fn with_skills(
+            mut self,
+            read: impl Fn(u64) -> Result<(CharacterSkills, Vec<NpcStanding>), EsiError> + Send + 'static,
+        ) -> Self {
+            self.skills = Some(Box::new(read));
             self
         }
     }
@@ -1034,6 +1183,27 @@ mod tests {
 
         fn refresh_all(&mut self, data: &mut CharacterData, _now: i64) -> Results {
             (self.script)(data)
+        }
+
+        fn read_skills_and_standings(
+            &mut self,
+            character_id: u64,
+            _now: i64,
+        ) -> Result<(CharacterSkills, Vec<NpcStanding>), EsiError> {
+            self.skills_calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(character_id);
+            match &self.skills {
+                Some(read) => read(character_id),
+                None => Ok((
+                    CharacterSkills {
+                        levels: BTreeMap::new(),
+                        total_sp: 0,
+                    },
+                    Vec::new(),
+                )),
+            }
         }
 
         fn read_wallet_history(
@@ -1293,6 +1463,7 @@ mod tests {
             BTreeSet::new(),
             dir.path(),
             1_000,
+            false,
             &|msg| seen.borrow_mut().push(msg),
         );
         let mut store = Store::open(&dir.path().join(crate::USER_DB), 1_000)
@@ -1346,6 +1517,7 @@ mod tests {
             BTreeSet::new(),
             dir.path(),
             1_000,
+            false,
             &|msg| seen.borrow_mut().push(msg),
         );
         let notices = seen
@@ -1423,6 +1595,7 @@ mod tests {
             BTreeSet::new(),
             dir.path(),
             1_000,
+            false,
             &|msg| seen.borrow_mut().push(msg),
         );
         let done = seen.borrow().iter().find_map(|msg| {
@@ -1478,6 +1651,7 @@ mod tests {
             BTreeSet::new(),
             dir.path(),
             1_000,
+            false,
             &|msg| seen.borrow_mut().push(msg),
         );
         let done = seen.borrow().iter().find_map(|msg| {
@@ -1587,5 +1761,341 @@ mod tests {
                 "nothing changed, so the page keeps what it holds"
             );
         }
+    }
+
+    const OTHER: u64 = 90_000_002;
+
+    fn other_target() -> Target {
+        Target {
+            id: OTHER,
+            name: "Alt".to_owned(),
+            data: CharacterData::new(OTHER),
+        }
+    }
+
+    fn skills(levels: &[(u32, u8)]) -> CharacterSkills {
+        CharacterSkills {
+            levels: levels.iter().copied().collect(),
+            total_sp: 21_000_000,
+        }
+    }
+
+    fn npc_standing(from: StandingFrom, from_id: u32, hundredths: i16) -> NpcStanding {
+        NpcStanding {
+            from_id,
+            from,
+            hundredths,
+        }
+    }
+
+    fn seed_values(store: &mut Store, id: u64, name: &str, now: i64) {
+        store
+            .save_character_skills(id, name, &BTreeMap::from([(16_622, 4)]), now)
+            .expect("old skills");
+        store
+            .save_character_standings(
+                id,
+                name,
+                &[CharacterStanding {
+                    from: StandingKind::Faction,
+                    from_id: 500_001,
+                    standing: Standing::from_hundredths(523).expect("standing"),
+                }],
+                now,
+            )
+            .expect("old standings");
+    }
+
+    #[test]
+    fn a_due_read_saves_each_characters_skills_and_standings_separately() {
+        let (_dir, store) = open_temp();
+        let mut eve = FakeEve::new(|_| Vec::new()).with_skills(|id| match id {
+            CHARACTER => Ok((
+                skills(&[(16_622, 5), (3_446, 4)]),
+                vec![npc_standing(StandingFrom::Faction, 500_001, 523)],
+            )),
+            OTHER => Ok((
+                skills(&[(16_622, 2)]),
+                vec![npc_standing(StandingFrom::NpcCorp, 1_000_035, -126)],
+            )),
+            other => Err(EsiError::UnknownCharacter(other)),
+        });
+        let calls = Arc::clone(&eve.skills_calls);
+        let mut slot = Some(store);
+        let (first, _) = refresh_one(&mut eve, target(), 2_000, &mut slot);
+        let (second, _) = refresh_one(&mut eve, other_target(), 2_000, &mut slot);
+        assert!(first.notices.is_empty());
+        assert!(second.notices.is_empty());
+        assert_eq!(*calls.lock().expect("calls"), vec![CHARACTER, OTHER]);
+
+        let mut store = slot.expect("the store stayed open");
+        assert_eq!(
+            store.character_skills(CHARACTER).expect("character skills"),
+            BTreeMap::from([(16_622, 5), (3_446, 4)])
+        );
+        assert_eq!(
+            store
+                .character_standings(CHARACTER)
+                .expect("character standings"),
+            vec![CharacterStanding {
+                from: StandingKind::Faction,
+                from_id: 500_001,
+                standing: Standing::from_hundredths(523).expect("standing"),
+            }]
+        );
+        assert_eq!(
+            store.character_skills(OTHER).expect("other skills"),
+            BTreeMap::from([(16_622, 2)])
+        );
+        assert_eq!(
+            store.character_standings(OTHER).expect("other standings"),
+            vec![CharacterStanding {
+                from: StandingKind::NpcCorp,
+                from_id: 1_000_035,
+                standing: Standing::from_hundredths(-126).expect("standing"),
+            }]
+        );
+        let read = store
+            .character_read(CHARACTER)
+            .expect("read")
+            .expect("record");
+        assert_eq!(read.name, "Main");
+        assert_eq!(
+            (read.skills_at, read.standings_at),
+            (Some(2_000), Some(2_000))
+        );
+        let other = store.character_read(OTHER).expect("read").expect("record");
+        assert_eq!(other.name, "Alt");
+        assert_eq!(
+            (other.skills_at, other.standings_at),
+            (Some(2_000), Some(2_000))
+        );
+
+        let mut slot = Some(store);
+        let (again, _) = refresh_one(&mut eve, target(), 2_000, &mut slot);
+        assert!(again.notices.is_empty());
+        assert_eq!(
+            calls.lock().expect("calls").len(),
+            2,
+            "the same run must not read the character again"
+        );
+    }
+
+    #[test]
+    fn a_read_within_a_day_is_skipped() {
+        let (_dir, mut store) = open_temp();
+        seed_values(&mut store, CHARACTER, "Main", 1_000);
+        let eve = FakeEve::new(|_| Vec::new());
+        let calls = Arc::clone(&eve.skills_calls);
+        let mut eve = eve;
+        let mut slot = Some(store);
+        let (outcome, _) = refresh_one(&mut eve, target(), 1_000 + 86_399, &mut slot);
+        assert!(outcome.notices.is_empty());
+        assert!(calls.lock().expect("calls").is_empty());
+        let mut store = slot.expect("store");
+        assert_eq!(
+            store.character_skills(CHARACTER).expect("skills"),
+            BTreeMap::from([(16_622, 4)])
+        );
+        let read = store
+            .character_read(CHARACTER)
+            .expect("read")
+            .expect("record");
+        assert_eq!(read.skills_at, Some(1_000));
+    }
+
+    #[test]
+    fn a_refused_read_keeps_the_last_values_and_shows_the_refusal_notice() {
+        let errors: [fn() -> EsiError; 4] = [
+            || EsiError::Server(403),
+            || EsiError::Denied("missing permission".to_owned()),
+            || EsiError::NoPermission {
+                permission: "Skills",
+            },
+            || EsiError::Forbidden {
+                route: "/characters/90_000_001/skills".to_owned(),
+            },
+        ];
+        for error in errors {
+            let (_dir, mut store) = open_temp();
+            seed_values(&mut store, CHARACTER, "Main", 1_000);
+            let mut eve = FakeEve::new(|_| Vec::new()).with_skills(move |_| Err(error()));
+            let mut slot = Some(store);
+            let (outcome, _) = refresh_one(&mut eve, target(), 1_000 + 86_400, &mut slot);
+            assert!(
+                outcome.notices.iter().any(|notice| {
+                    notice.text
+                        == "Could not read Main: EVE refused. Log in again and allow skills and standings."
+                }),
+                "{:?}",
+                outcome.notices
+            );
+            let mut store = slot.expect("store");
+            assert_eq!(
+                store.character_skills(CHARACTER).expect("skills"),
+                BTreeMap::from([(16_622, 4)])
+            );
+            assert_eq!(
+                store.character_standings(CHARACTER).expect("standings"),
+                vec![CharacterStanding {
+                    from: StandingKind::Faction,
+                    from_id: 500_001,
+                    standing: Standing::from_hundredths(523).expect("standing"),
+                }]
+            );
+            let read = store
+                .character_read(CHARACTER)
+                .expect("read")
+                .expect("record");
+            assert_eq!(
+                (read.skills_at, read.standings_at),
+                (Some(1_000), Some(1_000))
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_read_is_tried_once_a_day_and_keeps_one_quiet_notice() {
+        let (_dir, mut store) = open_temp();
+        seed_values(&mut store, CHARACTER, "Main", 1_000);
+        let mut eve = FakeEve::new(|_| Vec::new()).with_skills(|_| {
+            Err(EsiError::NoPermission {
+                permission: "Standings",
+            })
+        });
+        let calls = Arc::clone(&eve.skills_calls);
+        let mut slot = Some(store);
+        let first_at = 1_000 + 86_400;
+        let (first, _) = refresh_one(&mut eve, target(), first_at, &mut slot);
+        assert_eq!(first.notices.len(), 1);
+        assert_eq!(first.notices[0].level, Level::Notice);
+        assert_eq!(
+            first.notices[0].text,
+            "Could not read Main: EVE refused. Log in again and allow skills and standings."
+        );
+        assert_eq!(*calls.lock().expect("calls"), vec![CHARACTER]);
+
+        let (same_day, _) = refresh_one(&mut eve, target(), first_at + 3_600, &mut slot);
+        assert!(same_day.notices.is_empty());
+        assert_eq!(calls.lock().expect("calls").len(), 1);
+
+        let mut store = slot.expect("store");
+        let read = store
+            .character_read(CHARACTER)
+            .expect("read")
+            .expect("record");
+        assert_eq!(read.attempt_at, Some(first_at));
+        assert_eq!(read.skills_at, Some(1_000));
+        assert_eq!(
+            store.character_skills(CHARACTER).expect("skills"),
+            BTreeMap::from([(16_622, 4)])
+        );
+        let mut slot = Some(store);
+
+        let next_at = first_at + 86_400;
+        let (next_day, _) = refresh_one(&mut eve, target(), next_at, &mut slot);
+        assert_eq!(next_day.notices.len(), 1);
+        assert_eq!(calls.lock().expect("calls").len(), 2);
+        let mut store = slot.expect("store");
+        assert_eq!(
+            store
+                .character_read(CHARACTER)
+                .expect("read")
+                .expect("record")
+                .attempt_at,
+            Some(next_at)
+        );
+    }
+
+    #[test]
+    fn an_expired_login_records_the_attempt_without_a_second_skills_notice() {
+        fn login_expired(_data: &mut CharacterData) -> Results {
+            vec![(Kind::Assets, Err(EsiError::LoginExpired))]
+        }
+        let (_dir, mut store) = open_temp();
+        seed_values(&mut store, CHARACTER, "Main", 1_000);
+        let mut eve = FakeEve::new(login_expired).with_skills(|_| Err(EsiError::LoginExpired));
+        let calls = Arc::clone(&eve.skills_calls);
+        let mut slot = Some(store);
+        let now = 1_000 + 86_400;
+        let (outcome, _) = refresh_one(&mut eve, target(), now, &mut slot);
+        let texts: Vec<&str> = outcome
+            .notices
+            .iter()
+            .map(|notice| notice.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["Could not refresh Main: login expired, log in again."]
+        );
+        assert!(
+            calls.lock().expect("calls").is_empty(),
+            "an expired login must not try the skills read"
+        );
+        let mut store = slot.expect("store");
+        let read = store
+            .character_read(CHARACTER)
+            .expect("read")
+            .expect("record");
+        assert_eq!(read.attempt_at, Some(now));
+        assert_eq!(read.skills_at, Some(1_000));
+    }
+
+    #[test]
+    fn a_refused_read_keeps_other_kinds_and_other_characters_reads() {
+        let (_dir, mut store) = open_temp();
+        seed_values(&mut store, CHARACTER, "Main", 1_000);
+        let mut eve = FakeEve::new(assets_fetched).with_skills(|id| {
+            if id == CHARACTER {
+                Err(EsiError::Server(403))
+            } else {
+                Ok((
+                    skills(&[(16_622, 5)]),
+                    vec![npc_standing(StandingFrom::Faction, 500_001, 200)],
+                ))
+            }
+        });
+        let mut slot = Some(store);
+        let (outcome, _) = refresh_one(&mut eve, target(), 1_000 + 86_400, &mut slot);
+        assert!(outcome.data.is_some(), "the assets kind is kept");
+        assert!(outcome.notices.iter().any(|notice| {
+            notice.text
+                == "Could not read Main: EVE refused. Log in again and allow skills and standings."
+        }));
+
+        let (other, _) = refresh_one(&mut eve, other_target(), 1_000 + 86_400, &mut slot);
+        assert!(
+            !other
+                .notices
+                .iter()
+                .any(|notice| notice.text.starts_with("Could not read Alt:")),
+            "{:?}",
+            other.notices
+        );
+        let mut store = slot.expect("store");
+        assert_eq!(
+            store.character_skills(CHARACTER).expect("main skills"),
+            BTreeMap::from([(16_622, 4)])
+        );
+        assert_eq!(
+            store.character_skills(OTHER).expect("alt skills"),
+            BTreeMap::from([(16_622, 5)])
+        );
+        assert_eq!(
+            store
+                .character_read(CHARACTER)
+                .expect("read")
+                .expect("record")
+                .skills_at,
+            Some(1_000)
+        );
+        assert_eq!(
+            store
+                .character_read(OTHER)
+                .expect("read")
+                .expect("record")
+                .skills_at,
+            Some(1_000 + 86_400)
+        );
     }
 }

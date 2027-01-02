@@ -22,11 +22,10 @@ use mop_core::restock::{
     CapReason, DaysLeft, RestockItem, RestockRow, RestockSettings, SalesRate, Sold, chosen_sold,
     restock,
 };
-use mop_store::FeeSettings;
 use mop_store::hubs::{BuyStyle, Hub, RateMode};
 use mop_store::plans::SellMode;
 
-use super::books::{self, Book, broker_percent, buy_broker, sales_rate, sell_broker};
+use super::books::{self, Book, StationFees, broker_percent, buy_broker, sales_rate, sell_broker};
 use super::buy_style;
 use super::data::PageData;
 use super::flags::{self, Tag};
@@ -35,7 +34,7 @@ use super::freight::Freight;
 use super::hover::{
     self, BrokerLine, FreightPart, HoverData, ProfitInput, ProfitReceipt, Restock as HoverRestock,
 };
-use super::inputs::StockValue;
+use super::inputs::{FeeProfile, StockValue};
 use super::sell_ways::{self, Comparison, RowWays, WayMap, Ways};
 use crate::Shared;
 use crate::kit::cards::table_card;
@@ -63,7 +62,7 @@ pub struct Inputs<'a> {
     pub items: &'a [RestockItem],
     pub names: &'a BTreeMap<TypeId, String>,
     pub region_name: &'a str,
-    pub fees: &'a FeeSettings,
+    pub fees: &'a FeeProfile,
     pub character_id: Option<u64>,
     pub unknown_profit: &'a BTreeSet<TypeId>,
     pub left_out: usize,
@@ -219,7 +218,7 @@ fn cap_label(cap: Option<CapReason>, source_name: &str) -> String {
 }
 
 /// The tags of one row: supply, then the hub bid, then price moves when a book is held.
-fn tags_for(data: &PageData, hub: &Hub, fees: &FeeSettings, type_id: TypeId) -> Vec<Tag> {
+fn tags_for(data: &PageData, hub: &Hub, fees: &FeeProfile, type_id: TypeId) -> Vec<Tag> {
     let mut tags = Vec::new();
     let reads = data.reads.get(&type_id).map_or(&[][..], Vec::as_slice);
     if let Some(tag) = flags::supply(reads) {
@@ -228,7 +227,7 @@ fn tags_for(data: &PageData, hub: &Hub, fees: &FeeSettings, type_id: TypeId) -> 
     let Some(book) = book_of(data, type_id) else {
         return tags;
     };
-    if let Some(tag) = books::bid_tag(book, Some(hub), hub.to_station, fees) {
+    if let Some(tag) = books::bid_tag(book, Some(hub), hub.to_station, fees.sell_settings()) {
         tags.push(tag);
     }
     let source_quote = match lowest_sell(book) {
@@ -292,13 +291,13 @@ fn order_hint(buy_now: Money, order: Money, fee: BrokerFee, days: DaysLeft) -> O
 fn row_order_hint(
     data: &PageData,
     hub: &Hub,
-    fees: &FeeSettings,
+    fees: &FeeProfile,
     row: &RestockRow,
 ) -> Option<String> {
     let book = book_of(data, row.type_id)?;
     let buy_now = lowest_sell(book)?;
     let order = buy_style::bid(book)?;
-    let fee = buy_broker(Some(hub), hub.from_station, fees);
+    let fee = buy_broker(Some(hub), hub.from_station, fees.buy_settings());
     order_hint(buy_now, order, fee, row.days_left)
 }
 
@@ -385,7 +384,8 @@ fn lines_from_named(
             },
             chosen: hub.sell_style,
         });
-        let profit_source = receipt_source(data, type_id, style, source_name, now);
+        let profit_source =
+            receipt_source(data, type_id, style, source_name, now, &inputs.fees.sell);
         let sale = restock_sale(
             data,
             hub,
@@ -424,20 +424,22 @@ fn lines_from_named(
     lines
 }
 
-/// The small source and age line of a Restock row's profit receipt.
+/// The small source and age line of a Restock row's profit receipt, with the seller's skills above.
 fn receipt_source(
     data: &PageData,
     type_id: TypeId,
     style: BuyStyle,
     source_name: &str,
     now: Option<i64>,
+    seller: &StationFees,
 ) -> String {
     let base = format!(
         "{}, ESI",
         hover::source_label(source_name, style == BuyStyle::BuyOrder)
     );
     let fetched_at = book_of(data, type_id).map(|book| book.fetched_at);
-    hover::source_text(&base, fetched_at, now)
+    let source_line = hover::source_text(&base, fetched_at, now);
+    format!("{}\n{source_line}", seller.receipt_source())
 }
 
 /// One Restock row's sale worked out once from the goods' average paid price and freight there.
@@ -468,9 +470,9 @@ fn restock_sale(
 ) -> Option<RestockSale> {
     let book = book_of(data, row.type_id)?;
     let value = inputs.values.get(&row.type_id)?;
-    let tax = sales_rate(inputs.fees);
-    let sell_fee = sell_broker(Some(hub), hub.to_station, inputs.fees);
-    let buy_fee = buy_broker(Some(hub), hub.from_station, inputs.fees);
+    let tax = sales_rate(inputs.fees.sell_settings());
+    let sell_fee = sell_broker(Some(hub), hub.to_station, inputs.fees.sell_settings());
+    let buy_fee = buy_broker(Some(hub), hub.from_station, inputs.fees.buy_settings());
     let buy_order = style == BuyStyle::BuyOrder;
     // With nobody selling at the source there is no price to pay, so there is no profit to show.
     if !buy_order && book.sell.is_empty() {
@@ -576,7 +578,7 @@ fn restock_receipt(
     let source_label = hover::source_label(source_name, sale.buy_order);
     Some(hover::profit_receipt(&ProfitInput {
         price: side.price?,
-        tax_rate: sales_rate(inputs.fees),
+        tax_rate: sales_rate(inputs.fees.sell_settings()),
         tax: side.tax?,
         sale_broker,
         source_label: &source_label,
@@ -1028,7 +1030,7 @@ fn hover_row(
         character_sales: &[],
         region_name: inputs.region_name,
         tags: &line.tags,
-        sell_fee: sell_broker(Some(hub), hub.to_station, inputs.fees),
+        sell_fee: sell_broker(Some(hub), hub.to_station, inputs.fees.sell_settings()),
         profit_sell_now,
         profit_list,
         sell_list,
@@ -1388,7 +1390,7 @@ mod tests {
     use mop_market::error::MarketError;
     use mop_market::fuzzwork::{BytesHttp, BytesResponse};
     use mop_sde::{Fetch, FetchError};
-    use mop_store::{Density, Store};
+    use mop_store::{Density, FeeSettings, Store};
     use tempfile::TempDir;
 
     use super::*;
@@ -1496,7 +1498,7 @@ mod tests {
             (9, "Nine".to_owned()),
             (8, "Eight".to_owned()),
         ]);
-        let fees = FeeSettings::default();
+        let fees = FeeProfile::from_settings(FeeSettings::default());
         let unknown_profit = BTreeSet::new();
         let freight = Freight::NotCounted;
         let values = BTreeMap::new();
@@ -1557,7 +1559,7 @@ mod tests {
         let data = PageData::default();
         let items = [an_item(34, 20)];
         let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
-        let fees = FeeSettings::default();
+        let fees = FeeProfile::from_settings(FeeSettings::default());
         let unknown_profit = BTreeSet::new();
         let freight = Freight::NotCounted;
         let values = BTreeMap::new();
@@ -1796,7 +1798,7 @@ mod tests {
         items: Vec<RestockItem>,
         names: BTreeMap<TypeId, String>,
         region: String,
-        fees: FeeSettings,
+        fees: FeeProfile,
         character_id: Option<u64>,
         unknown_profit: BTreeSet<TypeId>,
         left_out: usize,
@@ -1870,7 +1872,7 @@ mod tests {
             items,
             names,
             region: "The Forge".to_owned(),
-            fees: FeeSettings::default(),
+            fees: FeeProfile::default(),
             character_id: None,
             unknown_profit: BTreeSet::new(),
             left_out: 0,
@@ -1916,7 +1918,7 @@ mod tests {
             items,
             names,
             region: "The Forge".to_owned(),
-            fees: FeeSettings::default(),
+            fees: FeeProfile::default(),
             character_id: None,
             unknown_profit: BTreeSet::new(),
             left_out: 0,
