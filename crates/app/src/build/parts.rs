@@ -45,8 +45,7 @@ const TAG_RADIUS: u8 = 9;
 pub(super) const NEED_MEANING: &str =
     "How many items the plan takes in total, including any already owned.";
 /// What Need counts in the Parts tree.
-const PART_NEED_MEANING: &str =
-    "How many the part above takes, including any already owned. On a top row, the plan's total.";
+const PART_NEED_MEANING: &str = "How many items the part above takes, including any already owned. On a top row, the plan's total.";
 /// What the Make column says.
 const MAKE_MEANING: &str = "Whether to build this part or buy it. Click to switch, if it can be built. Right-click for the menu.";
 /// What the Reason column says.
@@ -1026,13 +1025,20 @@ mod tests {
             ("stage", crate::build::page::STAGE_MEANING),
             ("make", MAKE_MEANING),
             ("reason", REASON_MEANING),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            crate::build::page::STAGE_CHOICES
+                .iter()
+                .map(|(label, _, meaning)| (*label, *meaning)),
+        ) {
             let words: Vec<String> = meaning
                 .split_whitespace()
                 .map(|word| word.trim_matches(['.', ',']).to_lowercase())
                 .collect();
             assert!(words.len() <= 25, "{label}: {} words", words.len());
-            assert!(!words.iter().any(|word| word == label), "{label}");
+            let label = label.to_lowercase();
+            assert!(!words.contains(&label), "{label}");
         }
     }
 

@@ -9,8 +9,7 @@ const HOBGOBLIN_II: u32 = 2_456;
 const RIFTER: u32 = 587;
 
 const NEED: &str = "How many items the plan takes in total, including any already owned.";
-const PART_NEED: &str =
-    "How many the part above takes, including any already owned. On a top row, the plan's total.";
+const PART_NEED: &str = "How many items the part above takes, including any already owned. On a top row, the plan's total.";
 const MAKE: &str = "Whether to build this part or buy it. Click to switch, if it can be built. Right-click for the menu.";
 const REASON: &str =
     "The cheaper one wins, job fees and spare units included, unless it was set by hand.";
@@ -117,6 +116,24 @@ fn the_pictures_of_the_build_page_are_taken() {
     let stage = build_ui::hover_text(&mut harness, &chip);
     assert_eq!(stage, [STAGE, "Follows your stock, jobs and orders."]);
     crate::ui::picture(&mut harness, "build-hover-stage");
+    harness.remove_cursor();
+    harness.run();
+
+    harness.get_by_label(&chip).click();
+    harness.run_steps(3);
+    // The popover is drawn last.
+    let row = harness
+        .query_all_by_label("Building")
+        .last()
+        .expect("the Building choice")
+        .rect()
+        .center();
+    assert_eq!(
+        crate::ui::hover_at(&mut harness, row),
+        ["A running job is linked to this plan."]
+    );
+    crate::ui::picture(&mut harness, "build-hover-stage-choice");
+    close(&mut harness);
     harness.remove_cursor();
     harness.run();
 
