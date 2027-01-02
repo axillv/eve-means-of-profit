@@ -3,10 +3,13 @@
 //! is refused untouched. A file whose stored layout is not step 1's (an earlier test build) is set
 //! aside and a new file starts.
 
+use std::cell::Cell;
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use mop_core::industry::TypeId;
 use rusqlite::{
@@ -14,6 +17,7 @@ use rusqlite::{
 };
 
 use crate::error::{Result, StoreError};
+use crate::plans::PlanSummary;
 
 /// Step 1 of the user database layout: the whole database as it is today. Steps are added at the
 /// end of [`STEPS`] and never edited once released; step 1 may still change until the first
@@ -758,6 +762,32 @@ pub struct Store {
     pub(crate) outside_saves: u64,
     /// The data version to keep giving while another connection is saving, if held.
     pub(crate) held_data_version: Option<u64>,
+    /// What was last read, so that asking again with nothing new runs no statement.
+    pub(crate) seen: Seen,
+}
+
+/// A file's time of change and length.
+type Stamp = (SystemTime, u64);
+
+/// What a [`Store`] keeps of its last reads.
+#[derive(Debug)]
+pub(crate) struct Seen {
+    /// Moves with every save this program makes to the file.
+    saves: Arc<AtomicU64>,
+    /// The save count, the file's stamp and the data version read at them.
+    version: Cell<Option<(u64, Option<Stamp>, u64)>>,
+    /// The plan list, under the change count and data version it was read at.
+    pub(crate) plans: Option<((u64, u64), Vec<PlanSummary>)>,
+}
+
+impl Seen {
+    fn of(conn: &Connection) -> Self {
+        Self {
+            saves: crate::statements::saves_to(conn),
+            version: Cell::new(None),
+            plans: None,
+        }
+    }
 }
 
 /// The store, and what happened to the file that was there before.
@@ -796,14 +826,37 @@ impl Store {
         if let Some(held) = self.held_data_version {
             return held;
         }
-        sqlite_data_version(&self.conn)
+        self.latest_data_version()
+    }
+
+    /// The data version whatever is held. SQLite is asked only when this program has saved to the
+    /// file since the last time, or the file's time of change or length moved, which is how a
+    /// write from outside shows.
+    pub(crate) fn latest_data_version(&self) -> u64 {
+        // Both are read first, so a save that finishes meanwhile is asked about next time.
+        let saves = self.seen.saves.load(Ordering::Acquire);
+        let stamp = self.conn.path().and_then(file_stamp);
+        if let Some((saves_then, stamp_then, version)) = self.seen.version.get()
+            && saves_then == saves
+            && stamp_then == stamp
+        {
+            return version;
+        }
+        // A failed read is not kept.
+        let Some(version) = sqlite_data_version(&self.conn) else {
+            return 0;
+        };
+        self.seen.version.set(Some((saves, stamp, version)));
+        version
     }
 
     /// Holds [`Store::data_version`] at its value from now until `hold` is false, or lets it follow
     /// SQLite's again.
     pub fn hold_data_version(&mut self, hold: bool) {
         match (hold, self.held_data_version) {
-            (true, None) => self.held_data_version = Some(sqlite_data_version(&self.conn)),
+            (true, None) => {
+                self.held_data_version = Some(sqlite_data_version(&self.conn).unwrap_or(0));
+            }
             (false, _) => self.held_data_version = None,
             (true, Some(_)) => {}
         }
@@ -940,10 +993,18 @@ fn exists_with_content(path: &Path) -> Result<bool> {
     }
 }
 
+/// The stamp of the file at `path`, read without opening it: closing a second handle to a database
+/// would drop the locks this program holds on it.
+fn file_stamp(path: &str) -> Option<Stamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
 /// SQLite's data version for one connection, the value [`Store::data_version`] reports.
-fn sqlite_data_version(conn: &Connection) -> u64 {
+fn sqlite_data_version(conn: &Connection) -> Option<u64> {
     conn.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
-        .map_or(0, |value| u64::try_from(value).unwrap_or(0))
+        .ok()
+        .and_then(|value| u64::try_from(value).ok())
 }
 
 fn open_connection(path: &Path) -> Result<Connection> {
@@ -970,8 +1031,10 @@ fn open_with(path: &Path, now: i64, steps: &[Step]) -> Result<OpenedStore> {
             started_fresh: None,
         });
     }
+    let conn = open_connection(path)?;
     let mut store = Store {
-        conn: open_connection(path)?,
+        seen: Seen::of(&conn),
+        conn,
         quiet_changes: 0,
         outside_saves: 0,
         held_data_version: None,
@@ -1033,6 +1096,7 @@ fn upgrade(path: &Path, now: i64, steps: &[Step], read_step: u32) -> Result<Open
         tx.rollback()?;
         return Ok(OpenedStore {
             store: Store {
+                seen: Seen::of(&conn),
                 conn,
                 quiet_changes: 0,
                 outside_saves: 0,
@@ -1053,6 +1117,7 @@ fn upgrade(path: &Path, now: i64, steps: &[Step], read_step: u32) -> Result<Open
     tx.commit()?;
     Ok(OpenedStore {
         store: Store {
+            seen: Seen::of(&conn),
             conn,
             quiet_changes: 0,
             outside_saves: 0,
@@ -1169,6 +1234,7 @@ fn create_layout(path: &Path, now: i64, steps: &[Step]) -> Result<Store> {
     )?;
     tx.commit()?;
     Ok(Store {
+        seen: Seen::of(&conn),
         conn,
         quiet_changes: 0,
         outside_saves: 0,

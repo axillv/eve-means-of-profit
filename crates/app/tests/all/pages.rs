@@ -8,6 +8,7 @@
 mod assets;
 mod build;
 mod contracts;
+mod fresh;
 mod jobs;
 mod login;
 mod markets;

@@ -527,15 +527,23 @@ impl Sde {
     }
 
     /// The English names of the stations with these ids. An id that is not a station is left out.
+    /// Each id is read the first time only; a failed read is not kept.
     pub fn station_names(&self, ids: &[i64]) -> Result<BTreeMap<i64, String>, SdeError> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT name FROM stations WHERE id = ?1")?;
         let mut names = BTreeMap::new();
+        let mut kept = self.station_names.borrow_mut();
         for &id in ids {
-            let name: Option<String> = statement
-                .query_row(params![id], |row| row.get(0))
-                .optional()?;
+            let name = match kept.get(&id) {
+                Some(name) => name.clone(),
+                None => {
+                    let name: Option<String> = self
+                        .conn
+                        .prepare_cached("SELECT name FROM stations WHERE id = ?1")?
+                        .query_row(params![id], |row| row.get(0))
+                        .optional()?;
+                    kept.insert(id, name.clone());
+                    name
+                }
+            };
             if let Some(name) = name {
                 names.insert(id, name);
             }

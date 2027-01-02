@@ -114,8 +114,12 @@ fn is_high_sec(security_millionths: i32) -> bool {
 }
 
 impl Sde {
-    /// The system with this id, or `None` when there is none.
+    /// The system with this id, or `None` when there is none. The database is read the first time
+    /// only; a failed read is not kept.
     pub fn system(&self, id: u32) -> Result<Option<SolarSystem>, SdeError> {
+        if let Some(system) = self.systems.borrow().get(&id) {
+            return Ok(system.clone());
+        }
         let system = self
             .conn
             .query_row(
@@ -134,6 +138,7 @@ impl Sde {
                 },
             )
             .optional()?;
+        self.systems.borrow_mut().insert(id, system.clone());
         Ok(system)
     }
 

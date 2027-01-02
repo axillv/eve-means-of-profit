@@ -1,6 +1,6 @@
 //! Queries against an imported database: items, names, search and recipes.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -10,6 +10,7 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 
 use crate::error::SdeError;
+use crate::map::SolarSystem;
 use crate::schema::{SCHEMA_VERSION, activity_from_name};
 
 /// An open, read-only view of an imported database.
@@ -18,6 +19,11 @@ pub struct Sde {
     /// Every item asked for so far, `None` for one the database does not hold. The database never
     /// changes while it is open (an update is a new file and a new handle), so these stay right.
     items: RefCell<HashMap<TypeId, Option<Item>>>,
+    /// The build, once it has been read.
+    build: OnceCell<SdeBuild>,
+    /// Every system and station name asked for so far, kept like the items.
+    pub(crate) systems: RefCell<HashMap<u32, Option<SolarSystem>>>,
+    pub(crate) station_names: RefCell<HashMap<i64, Option<String>>>,
     /// The item reads that reached the database.
     #[cfg(test)]
     item_reads: std::cell::Cell<u64>,
@@ -64,12 +70,19 @@ impl Sde {
         Ok(Self {
             conn,
             items: RefCell::default(),
+            build: OnceCell::new(),
+            systems: RefCell::default(),
+            station_names: RefCell::default(),
             #[cfg(test)]
             item_reads: std::cell::Cell::new(0),
         })
     }
 
+    /// The build this database holds. The database is read the first time only.
     pub fn build(&self) -> Result<SdeBuild, SdeError> {
+        if let Some(build) = self.build.get() {
+            return Ok(build.clone());
+        }
         let build =
             self.conn
                 .query_row("SELECT build_number, release_date FROM meta", [], |row| {
@@ -78,7 +91,7 @@ impl Sde {
                         release_date: row.get(1)?,
                     })
                 })?;
-        Ok(build)
+        Ok(self.build.get_or_init(|| build).clone())
     }
 
     /// The item `id`. The database is read the first time only; a failed read is not kept.

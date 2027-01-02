@@ -1,5 +1,5 @@
 //! Keeps the pages fast, on made-up data large enough to show a cost: three characters with
-//! 6,000 assets each.
+//! 6,000 assets each. No page may run a database statement in a steady frame.
 //!
 //! Frames are drawn with [`egui::Context::run_ui`] and tessellated, as the window draws them. The
 //! harness is only used to start the app and to click: its own frames also build the
@@ -27,22 +27,6 @@ const FRAMES: u16 = 200;
 /// an M4 this is about 15 ms. The slowest page takes 3 times the fixed work, and an Item window
 /// that adds up the stock on every frame takes over 35 times.
 const TIMES: f64 = 12.0;
-
-/// The pages that still run statements in a steady frame: the page, whether the Item window is
-/// open, and the statements one frame may run. Every other page may run none. Lower a number, or
-/// remove its line, when the page stops; never raise one.
-const KNOWN: [(Page, bool, u64); 6] = [
-    // The list of plans, read twice.
-    (Page::Today, false, 6),
-    // The store's data version and the game data's build. The Item window adds a station's name
-    // and the list of plans.
-    (Page::Build, false, 2),
-    (Page::Build, true, 6),
-    (Page::Stockpiles, false, 3),
-    (Page::Stockpiles, true, 7),
-    // A station's name and the list of plans, for the Item window.
-    (Page::Assets, true, 4),
-];
 
 fn money(value: i64) -> Money {
     Money::from_ten_thousandths(value)
@@ -589,18 +573,14 @@ fn every_page_stays_fast() {
             "{}: the Item window",
             page.label()
         );
-        let allowed = KNOWN
-            .iter()
-            .find(|(known, open, _)| *known == page && *open == item.is_some())
-            .map_or(0, |(_, _, each)| each * u64::from(FRAMES));
         let with = if item.is_some() {
             " with the Item window"
         } else {
             ""
         };
-        if run > allowed {
+        if run > 0 {
             slow.push(format!(
-                "{}{with}: {run} database statements in {FRAMES} frames, {allowed} allowed",
+                "{}{with}: {run} database statements in {FRAMES} frames, none allowed",
                 page.label()
             ));
         }

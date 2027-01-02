@@ -516,8 +516,21 @@ impl Store {
         Ok(plan)
     }
 
-    /// All plans, in list order: by position, then id.
+    /// All plans, in list order: by position, then id. The list is kept and read again only
+    /// after a write here or a commit by another store of the same file.
     pub fn plans(&mut self) -> Result<Vec<PlanSummary>> {
+        let at = (self.conn.total_changes(), self.latest_data_version());
+        if let Some((read_at, plans)) = &self.seen.plans
+            && *read_at == at
+        {
+            return Ok(plans.clone());
+        }
+        let plans = self.read_plan_list()?;
+        self.seen.plans = Some((at, plans.clone()));
+        Ok(plans)
+    }
+
+    fn read_plan_list(&mut self) -> Result<Vec<PlanSummary>> {
         let tx = self.read_tx()?;
         let raw = {
             let mut stmt = tx.prepare(
