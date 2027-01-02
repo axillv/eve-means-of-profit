@@ -17,6 +17,7 @@
 
 pub mod blueprints;
 pub mod changes;
+pub mod character_skills;
 pub mod contracts;
 pub mod costs;
 pub mod error;
@@ -42,11 +43,12 @@ pub mod wallet;
 
 use rusqlite::Transaction;
 
-pub use costs::{FacilityCosts, FeeSettings};
+pub use character_skills::{CharacterRead, CharacterStanding, StandingKind};
+pub use costs::{FacilityCosts, FeeSettings, FeeSource, ResolvedFees};
 pub use error::{Result, StoreError};
 pub use facilities::FacilityRow;
 pub use freight::{RouteRow, ServiceRow};
-pub use invention::InventionChoice;
+pub use invention::{DefaultInventor, InventionChoice, PlanInventor};
 pub use migrate::{OpenedStore, Store, copy_database};
 pub use net_worth::{ImportReport, NetWorthSettings, PriceHistory};
 pub use order_books::OrderBook;

@@ -25,9 +25,13 @@ use egui::{
     WidgetInfo, WidgetType, pos2, vec2,
 };
 
+use std::collections::BTreeMap;
+
+use mop_core::fees::Standing;
+use mop_core::industry::TypeId;
 use mop_esi::error::EsiError;
 use mop_esi::skills::{CharacterSkills, NpcStanding};
-use mop_store::StoreError;
+use mop_store::{CharacterStanding, StandingKind, StoreError};
 
 use crate::Shared;
 use crate::kit::cards::FormRows;
@@ -39,24 +43,117 @@ use crate::settings_window;
 use crate::status::Notice;
 use crate::theme::{Style, height, space, text};
 
-const NO_CHARACTER: &str = "No characters";
 const READING: &str = "Reading";
 const REFUSED: &str = "EVE refused. Log in again and allow skills and standings.";
+/// Accounting and Broker Relations are the two skills the fee fields edit.
+pub(super) const ACCOUNTING: TypeId = 16_622;
+pub(super) const BROKER_RELATIONS: TypeId = 3_446;
+/// The Caldari State faction and Caldari Navy corporation of the Typed fallback standings.
+const CALDARI_STATE: u32 = 500_001;
+const CALDARI_NAVY: u32 = 1_000_035;
+
+/// The Typed fallback standings copied to a character with no values of its own yet: its faction
+/// and corporation values for the Caldari fallback and for every faction and NPC corporation in
+/// the game data, so a station outside Jita keeps the same numbers as the Typed fallback.
+pub(super) fn typed_standings(cx: &mut Shared) -> Result<Vec<CharacterStanding>, String> {
+    let typed = cx.store.fee_settings().map_err(|error| error.to_string())?;
+    let mut standings = Vec::new();
+    put_standing(
+        &mut standings,
+        StandingKind::Faction,
+        CALDARI_STATE,
+        typed.faction_standing,
+    );
+    put_standing(
+        &mut standings,
+        StandingKind::NpcCorp,
+        CALDARI_NAVY,
+        typed.corporation_standing,
+    );
+    if let Some(sde) = cx.sde.as_ref() {
+        if let Ok(ids) = sde.faction_ids() {
+            for id in ids {
+                put_standing(
+                    &mut standings,
+                    StandingKind::Faction,
+                    id,
+                    typed.faction_standing,
+                );
+            }
+        }
+        if let Ok(ids) = sde.npc_corporation_ids() {
+            for id in ids {
+                put_standing(
+                    &mut standings,
+                    StandingKind::NpcCorp,
+                    id,
+                    typed.corporation_standing,
+                );
+            }
+        }
+    }
+    Ok(standings)
+}
+
+fn put_standing(
+    standings: &mut Vec<CharacterStanding>,
+    from: StandingKind,
+    from_id: u32,
+    standing: Standing,
+) {
+    if let Some(entry) = standings
+        .iter_mut()
+        .find(|entry| entry.from == from && entry.from_id == from_id)
+    {
+        entry.standing = standing;
+    } else {
+        standings.push(CharacterStanding {
+            from,
+            from_id,
+            standing,
+        });
+    }
+}
+
+/// The full profile shown at the moment a character gets its first own value: Typed fee skills,
+/// standings and invention levels. The caller then applies the one field the player changed.
+pub(super) fn initial_character_profile(
+    cx: &mut Shared,
+) -> Result<(BTreeMap<TypeId, u8>, Vec<CharacterStanding>), String> {
+    let typed = cx.store.fee_settings().map_err(|error| error.to_string())?;
+    let mut skills = cx
+        .store
+        .invention_skills()
+        .map_err(|error| error.to_string())?;
+    if let Some(sde) = cx.sde.as_ref()
+        && let Ok(list) = sde.invention_skills()
+    {
+        for skill in list {
+            skills.entry(skill.type_id).or_insert(0);
+        }
+    }
+    skills.insert(ACCOUNTING, typed.accounting);
+    skills.insert(BROKER_RELATIONS, typed.broker_relations);
+    let standings = typed_standings(cx)?;
+    Ok((skills, standings))
+}
 
 /// What one read answers: the character's skills and standings, or why they could not be read.
 pub(super) type ReadResult = Result<(CharacterSkills, Vec<NpcStanding>), EsiError>;
 /// The channel a read's answer comes back on.
 pub(super) type ReadChannel = Arc<Mutex<Receiver<ReadResult>>>;
 
-/// The read a panel waits for: the character's name and the channel the worker answers on.
+/// The read a panel waits for: the character's id and name, and the channel the worker answers on.
 #[derive(Debug, Clone)]
 pub(crate) struct Reading {
+    character: u64,
     name: String,
     result: ReadChannel,
 }
 
 /// A good read's answer: the character it read, and the skills and standings it found.
 pub(super) struct ReadAnswer {
+    pub(super) character: u64,
     pub(super) name: String,
     pub(super) skills: CharacterSkills,
     pub(super) standings: Vec<NpcStanding>,
@@ -382,34 +479,37 @@ pub(super) fn read_row(
         .iter()
         .map(|character| (character.id, character.name.clone()))
         .collect();
-    let known = character.is_some_and(|id| characters.iter().any(|(held, _)| *held == id));
-    if !known {
+    if let Some(id) = *character
+        && !characters.iter().any(|(held, _)| *held == id)
+    {
         *character = characters.first().map(|(id, _)| *id);
     }
     let style = cx.style;
     rows.narrow("Character", |ui| {
         let busy = reading.is_some();
-        let enabled = !characters.is_empty();
+        let enabled = character.is_some() && !characters.is_empty();
         parts::from_right(ui, |ui| {
             let words = if busy { READING } else { "Read skills" };
             let clicked = ui
                 .add_enabled_ui(enabled && !busy, |ui| parts::small(ui, &style, words))
                 .inner;
             let field_width = ui.available_width();
-            let picked = ui
-                .add_enabled_ui(enabled, |ui| {
-                    parts::dropdown(
-                        ui,
-                        &style,
-                        "Character",
-                        field_width,
-                        *character,
-                        NO_CHARACTER,
-                        &characters,
-                    )
-                })
-                .inner;
-            if picked.is_some() {
+            let mut options: Vec<(Option<u64>, String)> = characters
+                .iter()
+                .map(|(id, name)| (Some(*id), name.clone()))
+                .collect();
+            options.push((None, "Typed".to_owned()));
+            let picked = parts::dropdown_with_hover(
+                ui,
+                &style,
+                "Character",
+                field_width,
+                Some(*character),
+                "Typed",
+                &options,
+                "Whose saved values this section shows and edits.",
+            );
+            if let Some(picked) = picked {
                 *character = picked;
             }
             if clicked {
@@ -452,6 +552,7 @@ fn start_read(
     let now = (cx.clock)();
     let (tx, rx) = mpsc::channel();
     *reading = Some(Reading {
+        character: id,
         name,
         result: Arc::new(Mutex::new(rx)),
     });
@@ -496,7 +597,13 @@ pub(crate) fn take_invention_skills(reading: &mut Option<Reading>, cx: &mut Shar
 /// The notice for a read that failed. EVE's refusal tells the player to log in again and allow
 /// skills and standings; anything else shows the error itself.
 fn read_error(name: &str, error: &EsiError) -> String {
-    if matches!(error, EsiError::Server(403) | EsiError::Denied(_)) {
+    if matches!(
+        error,
+        EsiError::Server(403)
+            | EsiError::Denied(_)
+            | EsiError::NoPermission { .. }
+            | EsiError::Forbidden { .. }
+    ) {
         format!("Could not read {name}: {REFUSED}")
     } else {
         format!("Could not read {name}: {error}")
@@ -514,10 +621,12 @@ pub(super) fn take_read(reading: &mut Option<Reading>, cx: &mut Shared) -> Optio
         .try_recv();
     match received {
         Ok(result) => {
+            let character = held.character;
             let name = held.name.clone();
             *reading = None;
             match result {
                 Ok((skills, standings)) => Some(ReadAnswer {
+                    character,
                     name,
                     skills,
                     standings,
@@ -592,6 +701,7 @@ mod tests {
     use crate::worker::Worker;
 
     const NOW: i64 = 1_000_000;
+    const ANA: u64 = 90_000_001;
 
     /// The network, never reached: these tests never start a read.
     struct NoFetch;
@@ -653,6 +763,7 @@ mod tests {
     /// `rx` as the read Ana Tester is waiting on.
     fn waiting_on(rx: mpsc::Receiver<ReadResult>) -> Reading {
         Reading {
+            character: ANA,
             name: "Ana Tester".to_owned(),
             result: Arc::new(Mutex::new(rx)),
         }
@@ -689,6 +800,7 @@ mod tests {
             .expect("the answer is sent");
 
         let answer = take_read(&mut reading, &mut cx).expect("the answer is returned");
+        assert_eq!(answer.character, ANA);
         assert_eq!(answer.name, "Ana Tester");
         assert_eq!(answer.skills, skills);
         assert_eq!(answer.standings, standings);
@@ -735,14 +847,21 @@ mod tests {
 
     #[test]
     fn a_refused_read_says_to_log_in_again() {
-        assert_eq!(
-            read_error("Ana Tester", &EsiError::Server(403)),
-            "Could not read Ana Tester: EVE refused. Log in again and allow skills and standings."
-        );
-        assert_eq!(
-            read_error("Ana Tester", &EsiError::Denied("no scope".to_owned())),
-            "Could not read Ana Tester: EVE refused. Log in again and allow skills and standings."
-        );
+        for error in [
+            EsiError::Server(403),
+            EsiError::Denied("no scope".to_owned()),
+            EsiError::NoPermission {
+                permission: "skills",
+            },
+            EsiError::Forbidden {
+                route: "/characters/90/skills".to_owned(),
+            },
+        ] {
+            assert_eq!(
+                read_error("Ana Tester", &error),
+                "Could not read Ana Tester: EVE refused. Log in again and allow skills and standings."
+            );
+        }
     }
 
     #[test]
