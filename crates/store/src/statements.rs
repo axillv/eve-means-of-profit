@@ -108,6 +108,34 @@ mod tests {
         assert_ne!(window.data_version(), version);
     }
 
+    /// A file's time and length can stay the same across a save, where the clock behind the time
+    /// is coarse. The save is counted, so it shows anyway.
+    #[test]
+    fn a_save_shows_when_the_files_time_and_length_stay() {
+        let dir = TempDir::new().expect("a temp folder");
+        let path = dir.path().join("user.sqlite");
+        let mut job = Store::open(&path, 1_000).expect("opens").store;
+        job.set_setting("a.test", "1").expect("the setting saves");
+        let window = Store::open(&path, 1_000).expect("opens").store;
+        let version = window.data_version();
+        let before = std::fs::metadata(&path).expect("the file");
+        let modified = before.modified().expect("a time");
+
+        job.set_setting("a.test", "2").expect("the setting saves");
+        // No save is going, so closing this second handle drops no lock.
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("the file opens")
+            .set_modified(modified)
+            .expect("the old time");
+        let after = std::fs::metadata(&path).expect("the file");
+        assert_eq!(after.modified().expect("a time"), modified);
+        assert_eq!(after.len(), before.len());
+
+        assert_ne!(window.data_version(), version);
+    }
+
     #[test]
     fn a_save_to_another_file_asks_nothing() {
         let dir = TempDir::new().expect("a temp folder");

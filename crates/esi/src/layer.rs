@@ -148,7 +148,8 @@ struct Held(Arc<Mutex<Disk>>);
 
 impl Drop for Held {
     fn drop(&mut self) {
-        // Only cached answers can still be waiting here, and those are asked for again.
+        // There is no caller to tell. Cached answers are asked for again, and a pause whose write
+        // failed was already reported by the request that received it.
         drop(locked(&self.0).write_waiting());
     }
 }
