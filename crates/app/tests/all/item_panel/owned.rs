@@ -334,7 +334,7 @@ fn a_running_job_follows_new_game_data_while_the_window_is_open() {
     // A game data update: the run now gives 3 units, and the file is opened again.
     let path = env.data.join("sde.sqlite");
     harness.state_mut().shared_mut().sde = None;
-    rusqlite::Connection::open(&path)
+    Connection::open(&path)
         .expect("the game data opens")
         .execute(
             "UPDATE recipes SET output_per_run = 3 WHERE product_id = ?1",

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mop_core::freight::RateCard;
 use mop_core::industry::TypeId;
+use mop_core::money::Rate;
 use mop_store::Store;
 use mop_store::hub_reads::HubRead;
 use mop_store::hub_sales::Sales;
@@ -75,6 +76,8 @@ pub struct PageData {
     pub item_styles: BTreeMap<TypeId, BuyStyle>,
     /// Saved sell choices of the loaded hub's items.
     pub item_sells: BTreeMap<TypeId, SellMode>,
+    /// The loaded hub's least margin for Restock; `None` for no limit or an unsaved pair.
+    pub margin: Option<Rate>,
     /// Sell choices made on an unsaved pair during this run.
     pub any_item_sells: BTreeMap<TypeId, SellMode>,
     pub characters: BTreeSet<u64>,
@@ -114,6 +117,7 @@ impl Default for PageData {
             hidden: BTreeSet::new(),
             item_styles: BTreeMap::new(),
             item_sells: BTreeMap::new(),
+            margin: None,
             any_item_sells: BTreeMap::new(),
             characters: BTreeSet::new(),
             settings,
@@ -154,6 +158,7 @@ struct HubSnapshot {
     hidden: BTreeSet<TypeId>,
     item_styles: BTreeMap<TypeId, BuyStyle>,
     item_sells: BTreeMap<TypeId, SellMode>,
+    margin: Option<Rate>,
     characters: BTreeSet<u64>,
 }
 
@@ -196,6 +201,7 @@ impl PageData {
                 self.hidden = loaded.snapshot.hidden;
                 self.item_styles = loaded.snapshot.item_styles;
                 self.item_sells = loaded.snapshot.item_sells;
+                self.margin = loaded.snapshot.margin;
                 self.characters = loaded.snapshot.characters;
                 self.settings = loaded.settings;
                 self.cargo_pick = loaded.cargo_pick;
@@ -226,6 +232,7 @@ impl PageData {
         self.hidden.clear();
         self.item_styles.clear();
         self.item_sells.clear();
+        self.margin = None;
         self.characters.clear();
         self.cargo_pick = self.settings.cargo.chosen;
         self.budget_pick = None;
@@ -374,6 +381,7 @@ fn load(
                 hidden: BTreeSet::new(),
                 item_styles: BTreeMap::new(),
                 item_sells: BTreeMap::new(),
+                margin: None,
                 characters: all.iter().copied().collect(),
             },
             from_station,
@@ -435,6 +443,9 @@ fn saved_snapshot(store: &mut Store, hub: &Hub, all: &[u64]) -> Result<HubSnapsh
     let item_sells = store
         .hub_item_sells(hub.id)
         .map_err(|error| error.to_string())?;
+    let margin = store
+        .hub_margin(hub.id)
+        .map_err(|error| error.to_string())?;
     let chosen = store
         .hub_characters(hub.id)
         .map_err(|error| error.to_string())?;
@@ -451,6 +462,7 @@ fn saved_snapshot(store: &mut Store, hub: &Hub, all: &[u64]) -> Result<HubSnapsh
         hidden,
         item_styles,
         item_sells,
+        margin,
         characters,
     })
 }

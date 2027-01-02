@@ -832,6 +832,7 @@ fn build(data: &PageData, inputs: &Inputs<'_>, config: Config, sep: Separators) 
             cost: cost_total,
             profit,
             profit_before_freight: chosen_side.before_freight,
+            no_sale_price: false,
             order_price,
             placed: data.source_orders.buys.contains_key(&book.type_id),
         };
@@ -1723,6 +1724,7 @@ mod tests {
             unit_cost: isk("4.00"),
             unit_profit: Money::ZERO,
             unit_volume: book.unit_volume,
+            margin_units: None,
         };
         let settings = restock::RestockSettings {
             rate: match hub.rate_mode {

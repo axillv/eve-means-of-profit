@@ -131,6 +131,10 @@ pub(super) struct FakeEve {
     pub(super) failed_names: usize,
     /// While set, `refresh_all` waits.
     pub(super) hold: Arc<AtomicBool>,
+    /// `refresh_all` and `remove` wait while the character's id is in here.
+    pub(super) held_ids: Arc<Mutex<BTreeSet<u64>>>,
+    /// The characters the next logins give, first first; Gamma once they are used up.
+    pub(super) next_logins: Arc<Mutex<Vec<Character>>>,
     /// The fake's login ends with `Cancelled` at once, though the player did not cancel.
     pub(super) cancels_alone: bool,
     /// The fake's wait for the browser panics.
@@ -158,6 +162,8 @@ impl FakeEve {
             renew_login_on_refresh: Arc::new(AtomicBool::new(false)),
             failed_names: 0,
             hold: Arc::new(AtomicBool::new(false)),
+            held_ids: Arc::default(),
+            next_logins: Arc::default(),
             cancels_alone: false,
             panics: false,
             skills_fail: Arc::new(AtomicBool::new(false)),
@@ -173,6 +179,22 @@ impl FakeEve {
 
     pub(super) fn write(&self, change: impl FnOnce(&mut Log)) {
         change(&mut self.log.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    pub(super) fn hold_on(&self, id: u64) {
+        self.held_ids.lock().expect("the held ids").insert(id);
+    }
+
+    pub(super) fn let_go(&self, id: u64) {
+        self.held_ids.lock().expect("the held ids").remove(&id);
+    }
+
+    fn wait_while_held(&self, id: u64) {
+        while self.hold.load(Ordering::Relaxed)
+            || self.held_ids.lock().expect("the held ids").contains(&id)
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -221,10 +243,17 @@ impl EveAccess for FakeEve {
         if let Some(seconds) = self.clock_ahead {
             return Err(EsiError::ClockAhead { seconds });
         }
-        Ok(self
-            .finish_character
-            .clone()
-            .unwrap_or_else(|| character(GAMMA, "Gamma", Login::Ok)))
+        let mut next = self
+            .next_logins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(if next.is_empty() {
+            self.finish_character
+                .clone()
+                .unwrap_or_else(|| character(GAMMA, "Gamma", Login::Ok))
+        } else {
+            next.remove(0)
+        })
     }
 
     fn let_keychain_ask(&mut self, may: bool) {
@@ -241,9 +270,7 @@ impl EveAccess for FakeEve {
             log.refreshed.push(data.character_id);
             log.could_ask.push(log.may_ask);
         });
-        while self.hold.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(5));
-        }
+        self.wait_while_held(data.character_id);
         let results = (self.script)(data);
         if self.renew_login_on_refresh.load(Ordering::Relaxed)
             && results.iter().any(|(_, result)| result.is_ok())
@@ -315,6 +342,7 @@ impl EveAccess for FakeEve {
 
     fn remove(&mut self, character_id: u64) -> Result<(), EsiError> {
         self.write(|log| log.removed.push(character_id));
+        self.wait_while_held(character_id);
         self.characters.retain(|held| held.id != character_id);
         Ok(())
     }

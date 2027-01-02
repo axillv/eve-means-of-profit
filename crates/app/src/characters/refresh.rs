@@ -2,7 +2,10 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
 
 use mop_core::fees::Standing;
 use mop_esi::character_data::{CharacterData, JobStatus, Kind, Refreshed};
@@ -97,6 +100,13 @@ pub(super) struct Naming {
     pub(super) reason: Option<String>,
 }
 
+/// The logins a refresh reads with, and the flag a login sets when it wants them in between.
+#[derive(Clone, Copy)]
+pub(super) struct Logins<'a> {
+    pub(super) eve: &'a Mutex<Box<dyn EveAccess>>,
+    pub(super) wanted: &'a AtomicBool,
+}
+
 /// Refreshes `targets` in the order given. Sends one [`Msg::Refreshed`] per character, then
 /// names the structures of them all and sends [`Msg::RefreshDone`]. `others` are the item ids of
 /// the characters not refreshed, whose containers may hold items of these.
@@ -105,7 +115,7 @@ pub(super) struct Naming {
     reason = "one refresh: its login, characters, other items, folder, time, skills retry and reply"
 )]
 pub(super) fn run(
-    eve: &Mutex<Box<dyn EveAccess>>,
+    logins: Logins<'_>,
     targets: Vec<Target>,
     names: StructureNames,
     others: BTreeSet<i64>,
@@ -114,6 +124,7 @@ pub(super) fn run(
     retry_skills: bool,
     send: &dyn Fn(Msg),
 ) -> bool {
+    let Logins { eve, wanted } = logins;
     let mut store = match Store::open(&data_dir.join(crate::USER_DB), now) {
         Ok(opened) => Some(opened.store),
         Err(error) => {
@@ -139,9 +150,16 @@ pub(super) fn run(
     let mut items = others;
     for target in targets {
         let name = target.name.clone();
-        let (outcome, tally) = {
+        let_login_in(wanted);
+        let tally = {
             let mut login = lock_eve(eve);
-            refresh_one(&mut **login, target, now, &mut store)
+            let (outcome, tally) = refresh_one(&mut **login, target, now, &mut store);
+            places.extend(outcome.places.iter().copied());
+            items.extend(outcome.items.iter().copied());
+            // Sent before the lock is let go: a login that follows must not be overtaken by
+            // what this character's login looked like before it.
+            send(Msg::Refreshed(Box::new(outcome)));
+            tally
         };
         all.fetched |= tally.fetched;
         if let Some(seconds) = tally.limited {
@@ -154,8 +172,6 @@ pub(super) fn run(
             // Cannot saturate: at most one per target.
             wait.characters = wait.characters.saturating_add(1);
         }
-        places.extend(outcome.places.iter().copied());
-        items.extend(outcome.items.iter().copied());
         // Cannot saturate: both counts are at most targets times five kinds, far below usize::MAX.
         all.asked = all.asked.saturating_add(tally.asked);
         // Cannot saturate: not_yet is never more than asked, which is bounded as above.
@@ -164,7 +180,6 @@ pub(super) fn run(
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        send(Msg::Refreshed(Box::new(outcome)));
     }
     let nothing = match all.soonest {
         Some(until) if all.asked > 0 && all.not_yet == all.asked => {
@@ -179,6 +194,7 @@ pub(super) fn run(
     };
     // An item inside a container or a ship has that item's id as its place.
     let places: Vec<i64> = places.difference(&items).copied().collect();
+    let_login_in(wanted);
     let (structures, names) = {
         let mut login = lock_eve(eve);
         name_structures(&mut **login, &places, names, now)
@@ -197,7 +213,7 @@ pub(super) fn run(
 /// Reads the skills of the characters a press asked about while the refresh ran. The refresh went
 /// by the tries already recorded, so those are forgotten. Only what is still due is asked.
 pub(super) fn skills_again(
-    eve: &Mutex<Box<dyn EveAccess>>,
+    logins: Logins<'_>,
     asked: &Mutex<Vec<(u64, String)>>,
     data_dir: &Path,
     now: i64,
@@ -226,8 +242,9 @@ pub(super) fn skills_again(
             continue;
         }
         let mut limited = None;
+        let_login_in(logins.wanted);
         {
-            let mut login = lock_eve(eve);
+            let mut login = lock_eve(logins.eve);
             saved |= refresh_skills(
                 &mut **login,
                 &mut store,
@@ -252,6 +269,14 @@ pub(super) fn skills_again(
     }
     notices.extend(wait.map(|wait| wait.notice()));
     send(Msg::SkillsRead { saved, notices });
+}
+
+/// Waits while a login wants the logins, so that it gets them after the character just read and
+/// not after them all: a thread that locks again at once would keep the lock to itself.
+fn let_login_in(login_wants: &AtomicBool) {
+    while login_wants.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// The wait in `error`, when EVE asks for one.
@@ -421,9 +446,7 @@ fn refresh_one(
                                 && let Err((wait, text)) = save_wallet_history(eve, store, id, now)
                             {
                                 match wait {
-                                    Some(seconds) => {
-                                        tally.limited = tally.limited.max(Some(seconds));
-                                    }
+                                    Some(_) => tally.limited = tally.limited.max(wait),
                                     None => notices.push(Notice::error(format!(
                                         "Could not save the wallet history of {name}: {text}"
                                     ))),
@@ -454,20 +477,10 @@ fn refresh_one(
             "Could not refresh {name}: login expired, log in again."
         )));
     }
-    let skills_changed = if let Some(store) = store.as_mut() {
-        refresh_skills(
-            eve,
-            store,
-            id,
-            &name,
-            now,
-            expired,
-            &mut tally.limited,
-            &mut notices,
-        )
-    } else {
-        false
-    };
+    let limited = &mut tally.limited;
+    let skills_changed = store.as_mut().is_some_and(|store| {
+        refresh_skills(eve, store, id, &name, now, expired, limited, &mut notices)
+    });
     let changed = fetched || dropped;
     if changed && let Err(error) = eve.save_character(&data) {
         notices.push(Notice::error(format!(
@@ -752,6 +765,7 @@ fn structure_ids(data: &CharacterData) -> Vec<i64> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Step, call_for_login};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1120,7 +1134,10 @@ mod tests {
             data: CharacterData::new(CHARACTER + 1),
         };
         run(
-            &eve,
+            Logins {
+                eve: &eve,
+                wanted: &AtomicBool::default(),
+            },
             vec![target(), second],
             StructureNames::new(),
             BTreeSet::new(),
@@ -1549,7 +1566,10 @@ mod tests {
         };
         let seen = RefCell::new(Vec::new());
         run(
-            &eve,
+            Logins {
+                eve: &eve,
+                wanted: &AtomicBool::default(),
+            },
             vec![target(), second],
             StructureNames::new(),
             BTreeSet::new(),
@@ -1560,10 +1580,11 @@ mod tests {
         );
         let mut said = Vec::new();
         for msg in seen.into_inner() {
-            match msg {
-                Msg::Refreshed(outcome) => said.extend(outcome.notices),
-                Msg::RefreshDone(done) => said.extend(done.wait.map(|wait| wait.notice())),
-                _ => {}
+            if let Msg::Refreshed(outcome) = &msg {
+                said.extend(outcome.notices.iter().cloned());
+            }
+            if let Msg::RefreshDone(done) = &msg {
+                said.extend(done.wait.as_ref().map(Wait::notice));
             }
         }
         assert_eq!(
@@ -1581,12 +1602,31 @@ mod tests {
     }
 
     #[test]
+    fn a_login_cancelled_by_the_time_it_gets_the_logins_makes_no_call() {
+        let eve: Mutex<Box<dyn EveAccess>> =
+            Mutex::new(Box::new(FakeEve::new(assets_and_wallet_fetched)));
+        let mut called = false;
+        let done = call_for_login(
+            &eve,
+            &AtomicBool::new(false),
+            &AtomicBool::new(true),
+            Step::Finish,
+            &|_| {},
+            |_| called = true,
+        );
+        assert!(done.is_none() && !called);
+    }
+
+    #[test]
     fn run_opens_the_user_database_once_and_records_each_refresh() {
         let dir = TempDir::new().expect("a temp folder");
         let eve: Mutex<Box<dyn EveAccess>> = Mutex::new(Box::new(FakeEve::new(assets_fetched)));
         let seen = RefCell::new(Vec::new());
         run(
-            &eve,
+            Logins {
+                eve: &eve,
+                wanted: &AtomicBool::default(),
+            },
             vec![target()],
             StructureNames::new(),
             BTreeSet::new(),
@@ -1640,7 +1680,10 @@ mod tests {
         let eve: Mutex<Box<dyn EveAccess>> = Mutex::new(Box::new(FakeEve::new(assets_fetched)));
         let seen = RefCell::new(Vec::new());
         run(
-            &eve,
+            Logins {
+                eve: &eve,
+                wanted: &AtomicBool::default(),
+            },
             vec![target()],
             StructureNames::new(),
             BTreeSet::new(),
@@ -1718,7 +1761,10 @@ mod tests {
         let eve: Mutex<Box<dyn EveAccess>> = Mutex::new(Box::new(FakeEve::new(two_permitted)));
         let seen = RefCell::new(Vec::new());
         run(
-            &eve,
+            Logins {
+                eve: &eve,
+                wanted: &AtomicBool::default(),
+            },
             vec![target()],
             StructureNames::new(),
             BTreeSet::new(),
@@ -1774,7 +1820,10 @@ mod tests {
         let eve: Mutex<Box<dyn EveAccess>> = Mutex::new(Box::new(FakeEve::new(all_refused)));
         let seen = RefCell::new(Vec::new());
         run(
-            &eve,
+            Logins {
+                eve: &eve,
+                wanted: &AtomicBool::default(),
+            },
             vec![target()],
             StructureNames::new(),
             BTreeSet::new(),
