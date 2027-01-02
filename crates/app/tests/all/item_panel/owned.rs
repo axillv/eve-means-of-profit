@@ -315,6 +315,39 @@ fn running_job_row_for_pau() {
 }
 
 #[test]
+fn a_running_job_follows_new_game_data_while_the_window_is_open() {
+    let env = env();
+    with_main(&env);
+    name_home_fort(&env);
+    let (mut harness, _) = start(
+        &env,
+        FakeEve {
+            characters: vec![character(MAIN, "Main")],
+            jeve: None,
+        },
+        Answer::Down,
+    );
+    loaded(&mut harness);
+    select(&mut harness, PAU);
+    assert!(on_row(&harness, "Home Fort", &["10", "in 2h"]));
+
+    // A game data update: the run now gives 3 units, and the file is opened again.
+    let path = env.data.join("sde.sqlite");
+    harness.state_mut().shared_mut().sde = None;
+    rusqlite::Connection::open(&path)
+        .expect("the game data opens")
+        .execute(
+            "UPDATE recipes SET output_per_run = 3 WHERE product_id = ?1",
+            [PAU],
+        )
+        .expect("the recipe changes");
+    harness.state_mut().shared_mut().sde = Some(Sde::open(&path).expect("the game data opens"));
+    harness.run();
+
+    assert!(on_row(&harness, "Home Fort", &["30", "in 2h"]));
+}
+
+#[test]
 fn the_owned_rows_follow_a_new_stock_while_the_window_is_open() {
     let env = env();
     with_main(&env);
