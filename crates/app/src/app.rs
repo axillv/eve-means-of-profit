@@ -2087,7 +2087,8 @@ impl App {
                         Notice::info(format!("Game data build {} is available.", latest.number))
                             .with_action(Action::Update {
                                 build: latest.number,
-                            }),
+                            })
+                            .in_view(),
                     );
                 }
             }
@@ -2158,9 +2159,10 @@ impl App {
                             self.assets_page.game_data_changed();
                             self.contracts_page.game_data_changed();
                             if update {
-                                self.shared.notices.push(Notice::info(format!(
-                                    "Game data updated to build {build}."
-                                )));
+                                self.shared.notices.push(
+                                    Notice::info(format!("Game data updated to build {build}."))
+                                        .in_view(),
+                                );
                             } else {
                                 // A player who played before needs no welcome: a new version
                                 // that reads other game data downloads it again.
@@ -2273,7 +2275,8 @@ impl App {
                     "Version {} is installed. Restart to use it.",
                     running.version
                 ))
-                .with_action(Action::RestartForUpdate),
+                .with_action(Action::RestartForUpdate)
+                .in_view(),
             ),
             Err(text) => self.shared.notices.push(Notice::error(format!(
                 "Could not update to {}: {text}",
@@ -2549,7 +2552,7 @@ impl App {
                     }
                     self.shared
                         .notices
-                        .push(Notice::info(text).with_action(Action::WhatsNew));
+                        .push(Notice::info(text).with_action(Action::WhatsNew).in_view());
                 }
                 if !repeat && !failed {
                     self.versions.whats_new_due = Some(release.version);
@@ -2558,17 +2561,21 @@ impl App {
             }
             Ok(Check::UpToDate { .. } | Check::NoRelease) => {
                 if manual {
-                    self.shared.notices.push(Notice::info(format!(
-                        "You have the newest version, {}.",
-                        settings_window::VERSION
-                    )));
+                    self.shared.notices.push(
+                        Notice::info(format!(
+                            "You have the newest version, {}.",
+                            settings_window::VERSION
+                        ))
+                        .in_view(),
+                    );
                 }
             }
             Err(error) => {
                 if manual {
-                    self.shared.notices.push(Notice::error(format!(
-                        "Could not check for a new version: {error}"
-                    )));
+                    self.shared.notices.push(
+                        Notice::error(format!("Could not check for a new version: {error}"))
+                            .in_view(),
+                    );
                 }
             }
         }

@@ -1188,6 +1188,19 @@ fn item_menu(ui: &mut Ui, line: &Line, pending_style: &mut Option<(TypeId, BuySt
     }
 }
 
+/// Opens the menu on a right-click over a hover-only widget, so the table row keeps its hover fill.
+fn right_click_menu(ui: &Ui, response: &egui::Response, menu: impl FnOnce(&mut Ui)) {
+    let clicked = ui.rect_contains_pointer(response.rect)
+        && ui.input(|input| input.pointer.button_clicked(egui::PointerButton::Secondary));
+    let popup = egui::Popup::context_menu(response);
+    let popup = if clicked {
+        popup.open_memory(Some(egui::SetOpenCommand::Bool(true)))
+    } else {
+        popup
+    };
+    popup.show(menu);
+}
+
 /// The Item cell: the name, its tags, the hover receipt and the buy-style menu.
 fn item_cell(
     ui: &mut Ui,
@@ -1208,7 +1221,7 @@ fn item_cell(
     } else {
         name
     };
-    name.context_menu(|ui| item_menu(ui, line, pending_style));
+    right_click_menu(ui, &name, |ui| item_menu(ui, line, pending_style));
     for tag in &line.tags {
         let hover = match tag.word {
             "Spike" | "Dip" => price_lines(data, line.row.type_id),
@@ -1216,7 +1229,7 @@ fn item_cell(
         };
         let response = marks::tag(ui, style, tag.word, tag.tone)
             .on_hover_text(hover.unwrap_or_else(|| tag.hover.clone()));
-        response.context_menu(|ui| item_menu(ui, line, pending_style));
+        right_click_menu(ui, &response, |ui| item_menu(ui, line, pending_style));
     }
 }
 
@@ -2929,5 +2942,34 @@ mod tests {
         harness.get_by_label("Buy orders 1").click();
         harness.run_steps(2);
         assert!(harness.query_by_label("Open next in game").is_some());
+    }
+
+    #[test]
+    fn right_click_on_an_item_name_changes_its_buy_style() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let bench = saved_bench(
+            &dir,
+            vec![an_item(34, 20)],
+            BTreeMap::from([(34, "Tritanium".to_owned())]),
+        );
+        let hub = bench.data.hub.as_ref().expect("a hub").id;
+        let mut harness = restock_harness(vec2(1076.0, 400.0), bench);
+        harness.get_by_label("Tritanium").click_secondary();
+        harness.run_steps(2);
+        assert!(
+            harness.query_by_label("Buy with a buy order").is_some(),
+            "the right-click menu on the item name opens"
+        );
+        harness.get_by_label("Buy with a buy order").click();
+        harness.run_steps(2);
+        assert_eq!(
+            harness
+                .state_mut()
+                .cx
+                .store
+                .hub_item_style(hub, 34)
+                .expect("the style reads"),
+            BuyStyle::BuyOrder
+        );
     }
 }

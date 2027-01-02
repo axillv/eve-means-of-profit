@@ -10,7 +10,7 @@
     )
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mop_core::freight::Packing;
 use mop_core::industry::TypeId;
@@ -125,7 +125,9 @@ pub(crate) fn change(id: i64, change: Change, game: &Game, cx: &mut Shared) {
             for product in list.iter_mut().filter(|product| product.type_id == type_id) {
                 product.quantity = quantity;
             }
-        }),
+        })
+        // The typed quantity is no longer the stockpile's shortfall, so its counted jobs come off.
+        .and_then(|()| drop_counted_jobs_of_product(id, type_id, cx)),
         // The last product stays: a plan without one has nothing to work out.
         Change::RemoveProduct(type_id) => products(id, cx, |list| {
             if list.len() > 1 {
@@ -186,6 +188,39 @@ pub(crate) fn change(id: i64, change: Change, game: &Game, cx: &mut Shared) {
     if let Err(error) = saved {
         report(cx, format!("Could not save the plan: {error}"));
     }
+}
+
+/// Drops the counted jobs of `plan` that make `type_id`, keeping the jobs of its other products
+/// and any counted id not found in the characters' job data.
+fn drop_counted_jobs_of_product(
+    plan: i64,
+    type_id: TypeId,
+    cx: &mut Shared,
+) -> mop_store::Result<()> {
+    let counted = crate::claims::counted_jobs(&cx.store, plan)?;
+    if counted.is_empty() {
+        return Ok(());
+    }
+    let mut products_by_job = BTreeMap::new();
+    for character in cx.session.characters() {
+        let Some(jobs) = cx
+            .session
+            .character_data(character.id)
+            .and_then(|data| data.jobs.as_ref())
+        else {
+            continue;
+        };
+        for job in &jobs.data {
+            if let Some(product) = job.product_type_id {
+                products_by_job.insert(job.job_id, product);
+            }
+        }
+    }
+    let kept = counted
+        .into_iter()
+        .filter(|job_id| products_by_job.get(job_id) != Some(&type_id))
+        .collect();
+    crate::claims::save_counted_jobs(&mut cx.store, plan, &kept)
 }
 
 /// The side of every part of a plan, to bring back after a Reset.

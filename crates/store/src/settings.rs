@@ -232,7 +232,8 @@ const KEY_INTERFACE_SIZE: &str = "interface_size";
 const KEY_RAIL_ICONS_ONLY: &str = "rail_icons_only";
 const KEY_LAST_SDE_CHECK: &str = "last_sde_check";
 const MAX_KEY_LEN: usize = 64;
-const MAX_VALUE_LEN: usize = 4_096;
+/// One value can hold a hub's saved item list, which grows past 4 KiB at a few hundred items.
+const MAX_VALUE_LEN: usize = 1_048_576;
 
 fn density_code(density: Density) -> i64 {
     match density {
