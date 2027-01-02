@@ -1,6 +1,7 @@
 //! The Structures card: every structure the app knows, its EVE name and the name the player
 //! typed. A typed name shows everywhere a place is shown; clearing it brings EVE's name back.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{
@@ -14,10 +15,13 @@ use super::parts;
 use crate::Shared;
 use crate::build::prices::age_text;
 use crate::empty;
+use crate::kit::cards::table_card;
+use crate::kit::controls::clearable_search_input;
 use crate::kit::fmt;
 use crate::kit::frame::{Pair, ValueTone, pairs};
 use crate::kit::notes;
 use crate::kit::numbers;
+use crate::kit::{ButtonKind, add_button};
 use crate::rail::Page;
 use crate::table::Table;
 use crate::table::model::{Cell, Column, ColumnKind, Row};
@@ -25,6 +29,11 @@ use crate::theme::{Style, height, space, text};
 
 const WHY: &str = "No structures yet.";
 const CHARACTERS: &str = "Characters";
+const SEARCH_HINT: &str = "Search structures";
+/// The width of the structures search field, in points.
+const SEARCH_WIDTH: f32 = 240.0;
+/// The height of the row shown when the search matches no structure, in points.
+const NO_MATCH_HEIGHT: f32 = 64.0;
 /// The section reads the structures again after this many seconds.
 const RELOAD_SECS: i64 = 10;
 /// The most structure rows the table shows before it scrolls.
@@ -59,6 +68,8 @@ pub(super) struct Panel {
     saved: BTreeMap<i64, String>,
     places: Vec<Place>,
     fields: BTreeMap<i64, Field>,
+    /// What the player typed in the search field; kept while the app is open.
+    search: String,
     error: Option<String>,
 }
 
@@ -106,32 +117,63 @@ pub(super) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
 
     let sep = numbers::style(ui.ctx()).separators;
     let density = cx.density;
-    let rows: Vec<Row> = panel
-        .places
-        .iter()
-        .map(|place| place_row(place, now))
-        .collect();
     let columns = columns();
+    let search = RefCell::new(std::mem::take(&mut panel.search));
     let mut action = None;
-    {
-        let places = &panel.places;
-        let saved = &panel.saved;
-        let fields = &mut panel.fields;
-        parts::button_card(ui, &style, "Structures", None, |ui| {
-            let mut draw_cell = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
-                match column {
-                    "name" => name_cell(ui, &style, key, places, saved, fields, &mut action),
-                    "access" => access_cell(ui, &style, places, key),
-                    _ => false,
+    table_card(
+        ui,
+        &style,
+        |ui| {
+            ui.label(
+                RichText::new("Structures")
+                    .font(text::TITLE.font())
+                    .color(style.text),
+            );
+            let mut query = search.borrow_mut();
+            clearable_search_input(ui, &style, &mut query, SEARCH_HINT, SEARCH_WIDTH, true);
+        },
+        |_| {},
+        |ui| {
+            let query = search.borrow().trim().to_lowercase();
+            let filtering = !query.is_empty();
+            let saved_now = filtering && save_hidden_names(panel, cx, &query);
+            let visible: Vec<&Place> = panel
+                .places
+                .iter()
+                .filter(|place| !filtering || matches_place(place, &panel.saved, &query))
+                .collect();
+            let total = panel.places.len();
+            let shown = visible.len();
+            let rows: Vec<Row> = visible.iter().map(|place| place_row(place, now)).collect();
+            if shown == 0 {
+                if no_match(ui, &style) {
+                    search.borrow_mut().clear();
+                    ui.ctx().request_repaint();
                 }
-            };
-            Table::new(Id::new(super::SetupPanel::Structures.title()), &columns)
-                .in_card()
-                .fit_rows(TABLE_ROWS)
-                .show_with(ui, &style, density, &rows, None, &mut draw_cell);
-            footer(ui, &style, places.len(), sep);
-        });
-    }
+            } else {
+                let places = &panel.places;
+                let saved = &panel.saved;
+                let fields = &mut panel.fields;
+                let mut draw_cell = |ui: &mut Ui, key: u64, column: &'static str| -> bool {
+                    match column {
+                        "name" => name_cell(ui, &style, key, places, saved, fields, &mut action),
+                        "access" => access_cell(ui, &style, places, key),
+                        _ => false,
+                    }
+                };
+                Table::new(Id::new(super::SetupPanel::Structures.title()), &columns)
+                    .in_card()
+                    .fit_rows(TABLE_ROWS)
+                    .show_with(ui, &style, density, &rows, None, &mut draw_cell);
+            }
+            footer(ui, &style, shown, total, filtering, sep);
+            if saved_now {
+                // The names changed: repaint now, so every page shows the new name at once.
+                ui.ctx().request_repaint();
+            }
+        },
+    );
+    panel.search = search.into_inner();
     if let Some(action) = action {
         let Action::Save { id, text } = action;
         save_name(panel, cx, id, &text);
@@ -140,8 +182,85 @@ pub(super) fn show(panel: &mut Panel, ui: &mut Ui, cx: &mut Shared) {
     }
 }
 
+/// Saves the typed names of rows the search is about to hide, and clears their focus. Returns
+/// whether any name was saved.
+fn save_hidden_names(panel: &mut Panel, cx: &mut Shared, query: &str) -> bool {
+    let mut pending = Vec::new();
+    {
+        let Panel {
+            places,
+            saved,
+            fields,
+            ..
+        } = &mut *panel;
+        for place in places.iter() {
+            if matches_place(place, saved, query) {
+                continue;
+            }
+            let should_save = fields.get(&place.id).is_some_and(|field| {
+                field.error.is_none()
+                    && field.text.trim() != saved.get(&place.id).map_or("", String::as_str)
+            });
+            let Some(field) = fields.get_mut(&place.id) else {
+                continue;
+            };
+            if should_save {
+                pending.push((place.id, field.text.clone()));
+            }
+            field.focused = false;
+        }
+    }
+    let saved = !pending.is_empty();
+    for (id, text) in pending {
+        save_name(panel, cx, id, &text);
+    }
+    saved
+}
+
+/// Whether `place` matches the lowercase `query` in its EVE name, saved typed name or system.
+fn matches_place(place: &Place, saved: &BTreeMap<i64, String>, query: &str) -> bool {
+    let saved_name = saved.get(&place.id).map_or("", String::as_str);
+    let system = place.system.as_deref().unwrap_or("");
+    [place.structure.as_str(), saved_name, system]
+        .iter()
+        .any(|field| field.to_lowercase().contains(query))
+}
+
+/// The row shown when the search matches nothing, with a Clear button beside it. Returns whether
+/// Clear was clicked.
+fn no_match(ui: &mut Ui, style: &Style) -> bool {
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), NO_MATCH_HEIGHT), Sense::hover());
+    let inner = rect.shrink2(vec2(space::L, 0.0));
+    let mut row = ui.new_child(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = space::M;
+    row.label(
+        RichText::new("No structures match.")
+            .font(text::BODY.font())
+            .color(style.mute),
+    );
+    let clicked = add_button(&mut row, style, "Clear", ButtonKind::Plain).clicked();
+    ui.painter().hline(
+        rect.left()..=rect.right(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, style.line),
+    );
+    clicked
+}
+
 /// The footer pair: the word Structures and how many rows the table lists.
-fn footer(ui: &mut Ui, style: &Style, count: usize, sep: fmt::Separators) {
+fn footer(
+    ui: &mut Ui,
+    style: &Style,
+    shown: usize,
+    total: usize,
+    filtering: bool,
+    sep: fmt::Separators,
+) {
     let (rect, _) = ui.allocate_exact_size(
         vec2(ui.available_width(), height::CARD_FOOTER),
         Sense::hover(),
@@ -152,13 +271,18 @@ fn footer(ui: &mut Ui, style: &Style, count: usize, sep: fmt::Separators) {
             .max_rect(inner)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    let count = fmt::field(&count.to_string(), sep);
+    let total = fmt::field(&total.to_string(), sep);
+    let value = if filtering {
+        format!("{} of {}", fmt::field(&shown.to_string(), sep), total)
+    } else {
+        total
+    };
     pairs(
         &mut row,
         style,
         &[Pair {
             label: "Structures",
-            value: &count,
+            value: &value,
             tone: ValueTone::Plain,
         }],
     );
