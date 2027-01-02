@@ -365,7 +365,9 @@ fn failed_structure(
     request
         .wanted
         .iter()
-        .filter(|item| (item.region, item.type_id) == pair)
+        .filter(|item| {
+            (item.region, item.type_id) == pair && u64::from(item.region) != GLOBAL_PLEX_REGION
+        })
         .any(|item| {
             matches!(
                 structures.get(&item.location_id),
@@ -381,6 +383,9 @@ fn add_read_structures(
     type_id: TypeId,
     structures: &BTreeMap<i64, StructureState>,
 ) {
+    if u64::from(region) == GLOBAL_PLEX_REGION {
+        return;
+    }
     let mut seen: BTreeSet<u64> = orders.iter().map(|order| order.order_id).collect();
     for state in structures.values() {
         let StructureState::Read {
@@ -1072,6 +1077,47 @@ mod tests {
         assert!(outcome.refused.is_empty());
         assert!(eve.info_calls().is_empty());
         assert!(eve.order_calls().is_empty());
+        let keys = BTreeSet::from([(region, plex)]);
+        let books = load(&env.user_db, &env.books_file, NOW, &keys)
+            .expect("the books load")
+            .books;
+        let held = &books[&(region, plex)][0].orders;
+        assert_eq!(held.len(), 1);
+        assert_eq!(
+            held[0].price,
+            Money::parse_isk("5166000.00").expect("a price")
+        );
+    }
+
+    #[test]
+    fn a_plex_order_keeps_its_price_when_a_structure_at_the_same_place_fails() {
+        let env = env();
+        let region = u32::try_from(GLOBAL_PLEX_REGION).expect("a region id");
+        let plex = mop_market::plex::PLEX;
+        let esi = EsiFake::new(BTreeMap::from([(
+            (region, plex),
+            Reply::orders(&[esi_order(
+                1,
+                plex,
+                JITA,
+                JITA_SYSTEM,
+                true,
+                "5166000.00",
+                110,
+            )]),
+        )]));
+        let eve = EveFake::default();
+        eve.set_info(111, STRUCTURE, Err("down".to_owned()));
+        let asked = request(
+            &env,
+            vec![
+                wanted(plex, region, STRUCTURE, 111),
+                wanted(TRITANIUM, FORGE, STRUCTURE, 111),
+            ],
+        );
+        let outcome = update(&asked, &esi, &login(&eve)).expect("the update answers");
+        assert_eq!((outcome.read, outcome.stopped), (1, None));
+        assert_eq!(outcome.skipped, BTreeSet::from([TRITANIUM]));
         let keys = BTreeSet::from([(region, plex)]);
         let books = load(&env.user_db, &env.books_file, NOW, &keys)
             .expect("the books load")
