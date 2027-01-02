@@ -396,8 +396,7 @@ fn an_edit_is_saved_at_once(restarted: &mut Harness<'_, App>) {
 }
 
 const NEED: &str = "How many items the plan takes in total, including any already owned.";
-const PART_NEED: &str =
-    "How many the part above takes, including any already owned. On a top row, the plan's total.";
+const PART_NEED: &str = "How many items the part above takes, including any already owned. On a top row, the plan's total.";
 const MAKE: &str = "Whether to build this part or buy it. Click to switch, if it can be built. Right-click for the menu.";
 const REASON: &str =
     "The cheaper one wins, job fees and spare units included, unless it was set by hand.";
@@ -450,6 +449,46 @@ fn need_make_and_reason_say_what_they_mean_before_their_numbers() {
         [PRODUCT]
     );
     assert_eq!(hover(&mut harness, Card::Buy, "Tritanium", "Need"), [NEED]);
+}
+
+#[test]
+fn every_stage_choice_says_what_it_means() {
+    let env = make_env(&standard_facilities());
+    let mut harness = start(&env);
+    harness.run();
+    p3_plan(&mut harness);
+    let chip = format!("Stage {}", chip_value(&harness, "Stage"));
+    harness.get_by_label(&chip).click();
+    harness.run_steps(3);
+    let choices = [
+        (
+            "Automatic",
+            "Stock, running jobs and sell orders decide. It never goes back.",
+        ),
+        ("Planned", "No materials in stock and no job linked yet."),
+        (
+            "Buying",
+            "Some materials are in stock. No job is linked yet.",
+        ),
+        ("Building", "A running job is linked to this plan."),
+        ("Done", "Stock holds the full amount of every product."),
+        (
+            "Sold",
+            "A product has a live sell order, after the plan reached Done.",
+        ),
+    ];
+    for (label, meaning) in choices {
+        harness.remove_cursor();
+        harness.run_steps(3);
+        // The popover is drawn last.
+        let row = harness
+            .query_all_by_label(label)
+            .last()
+            .unwrap_or_else(|| panic!("no choice {label:?}"))
+            .rect()
+            .center();
+        assert_eq!(crate::ui::hover_at(&mut harness, row), [meaning], "{label}");
+    }
 }
 
 #[test]

@@ -3,6 +3,7 @@
 
 use egui::{Align, Id, Layout, RichText, ScrollArea, Ui, vec2};
 use mop_core::money::Money;
+use mop_store::plans::PlanStage;
 
 use super::actions::{self, Action};
 use super::data::{Economics, Figure, PageData, Shown};
@@ -454,17 +455,42 @@ pub(crate) fn shorten(lines: &[String]) -> Vec<String> {
 /// What the Stage chip says.
 pub(super) const STAGE_MEANING: &str = "How far along the plan is, from Planned to Sold. Updates by itself and never goes back. Click to set it by hand.";
 
+/// The Stage chip's choices: the name, what it picks and what it means.
+pub(super) const STAGE_CHOICES: [(&str, Option<PlanStage>, &str); 6] = [
+    (
+        "Automatic",
+        None,
+        "Stock, running jobs and sell orders decide. It never goes back.",
+    ),
+    (
+        "Planned",
+        Some(PlanStage::Planned),
+        "No materials in stock and no job linked yet.",
+    ),
+    (
+        "Buying",
+        Some(PlanStage::Buying),
+        "Some materials are in stock. No job is linked yet.",
+    ),
+    (
+        "Building",
+        Some(PlanStage::Building),
+        "A running job is linked to this plan.",
+    ),
+    (
+        "Done",
+        Some(PlanStage::Done),
+        "Stock holds the full amount of every product.",
+    ),
+    (
+        "Sold",
+        Some(PlanStage::Sold),
+        "A product has a live sell order, after the plan reached Done.",
+    ),
+];
+
 /// The Stage chip: the stage the game shows, or the one the player picked.
 fn stage_chip(ui: &mut Ui, look: &Look, shown: &Shown, open: &mut Open, asked: &mut Vec<Action>) {
-    use mop_store::plans::PlanStage;
-    const STAGES: [(&str, Option<PlanStage>); 6] = [
-        ("Automatic", None),
-        ("Planned", Some(PlanStage::Planned)),
-        ("Buying", Some(PlanStage::Buying)),
-        ("Building", Some(PlanStage::Building)),
-        ("Done", Some(PlanStage::Done)),
-        ("Sold", Some(PlanStage::Sold)),
-    ];
     let look_of = Chip {
         label: "Stage",
         value: shown.stage.label(),
@@ -480,9 +506,14 @@ fn stage_chip(ui: &mut Ui, look: &Look, shown: &Shown, open: &mut Open, asked: &
         crate::theme::width::POPOVER,
         |ui| {
             let mut picked = None;
-            for (label, stage) in STAGES {
+            for (label, stage, meaning) in STAGE_CHOICES {
                 let marked = stage == shown.stage_override;
-                if popover::option_row(ui, &look.style, label, "", marked).clicked() {
+                let row = popover::option_row(ui, &look.style, label, "", marked);
+                // Beside the list, so that it covers no other choice.
+                let mut tooltip = egui::Tooltip::for_enabled(&row);
+                tooltip.popup = tooltip.popup.align(egui::RectAlign::RIGHT_START);
+                tooltip.show(|ui| notes::explanation(ui, &look.style, meaning, None));
+                if row.clicked() {
                     picked = Some(stage);
                 }
             }

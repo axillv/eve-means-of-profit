@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mop_core::industry::{Recipe, RecipeBook, TypeId};
 use mop_core::volume::Volume;
@@ -18,10 +19,15 @@ pub struct Sde {
     /// Every item asked for so far, `None` for one the database does not hold. The database never
     /// changes while it is open (an update is a new file and a new handle), so these stay right.
     items: RefCell<HashMap<TypeId, Option<Item>>>,
+    /// See [`Sde::opened`].
+    opened: u64,
     /// The item reads that reached the database.
     #[cfg(test)]
     item_reads: std::cell::Cell<u64>,
 }
+
+/// How many times game data was opened since the program started.
+static OPENED: AtomicU64 = AtomicU64::new(0);
 
 /// The build the database was imported from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,9 +70,16 @@ impl Sde {
         Ok(Self {
             conn,
             items: RefCell::default(),
+            opened: OPENED.fetch_add(1, Ordering::Relaxed),
             #[cfg(test)]
             item_reads: std::cell::Cell::new(0),
         })
+    }
+
+    /// A number no earlier open had, so a value kept from another handle can be told apart
+    /// without reading the database.
+    pub fn opened(&self) -> u64 {
+        self.opened
     }
 
     pub fn build(&self) -> Result<SdeBuild, SdeError> {

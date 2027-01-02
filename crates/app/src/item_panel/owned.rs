@@ -7,6 +7,7 @@ use egui::{Context, Id, Label, RichText, Ui};
 use mop_core::industry::TypeId;
 use mop_core::stock::{CharacterId, LocationId, resolve};
 use mop_esi::character_data::JobStatus;
+use mop_sde::Sde;
 
 use super::grouped;
 use crate::Shared;
@@ -217,11 +218,11 @@ type Sums = BTreeMap<(CharacterId, LocationId), (u64, u64)>;
 /// stock or reading every recipe again on each frame makes the whole app slow.
 #[derive(Clone)]
 struct Kept<T> {
-    key: (u64, TypeId),
+    key: (u64, Option<u64>, TypeId),
     value: T,
 }
 
-/// The value kept under `name` for this item and stock, else what `read` gives now.
+/// The value kept under `name` for this item, stock and game data, else what `read` gives now.
 fn kept<T: Clone + Send + Sync + 'static>(
     ctx: &Context,
     cx: &Shared,
@@ -230,7 +231,8 @@ fn kept<T: Clone + Send + Sync + 'static>(
     read: impl FnOnce() -> Option<T>,
 ) -> Option<T> {
     let id = Id::new(name);
-    let key = (cx.session.stock_revision(), type_id);
+    let game_data = cx.sde.as_ref().map(Sde::opened);
+    let key = (cx.session.stock_revision(), game_data, type_id);
     let held = ctx.data(|data| data.get_temp::<Kept<T>>(id));
     if let Some(held) = held.filter(|held| held.key == key) {
         return Some(held.value);

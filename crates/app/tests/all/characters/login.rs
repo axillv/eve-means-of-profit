@@ -164,6 +164,51 @@ fn a_login_queued_behind_a_load_asks_for_its_skills_again_and_for_no_one_elses()
 }
 
 #[test]
+fn a_login_and_an_update_press_during_the_automatic_refresh_both_ask_for_skills_again() {
+    let env = env();
+    let mut eve = FakeEve::new(&env, all_not_yet);
+    eve.characters = vec![
+        character(MAIN, "Main", Login::Ok),
+        character(ALT, "Alt", Login::Ok),
+    ];
+    {
+        // All three skills reads failed earlier today.
+        let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+            .expect("the store opens")
+            .store;
+        for (id, name) in [(ALT, "Alt"), (MAIN, "Main"), (GAMMA, "Gamma")] {
+            store
+                .note_character_skills_attempt(id, name, NOW)
+                .expect("the attempt is kept");
+        }
+    }
+    eve.hold_on(ALT);
+    let mut harness = open_raw(&env, &eve);
+    until(&mut harness, "the automatic refresh", |_| {
+        eve.log(|log| log.refreshed.contains(&ALT))
+    });
+    frames(&mut harness);
+
+    let ctx = harness.ctx.clone();
+    eve_means_of_profit::characters::refresh_all(harness.state_mut().shared_mut(), &ctx, true);
+    harness.get_by_label(LOGIN).click();
+    until(&mut harness, "the wait for Alt", |h| {
+        shown(h, &browser_after("Alt"))
+    });
+    eve.release.store(true, Ordering::Relaxed);
+    eve.let_go(ALT);
+    until(&mut harness, "all three skills reads", |h| {
+        eve.log(|log| log.skills_reads.len()) == 3 && !disabled(h, "Update")
+    });
+
+    assert_eq!(
+        eve.log(|log| log.skills_reads.clone()),
+        vec![ALT, MAIN, GAMMA]
+    );
+    assert_eq!(eve.log(|log| log.refreshed.clone()), vec![ALT, MAIN, GAMMA]);
+}
+
+#[test]
 fn a_first_login_asks_for_exactly_the_default_scopes_in_order() {
     let env = env();
     let eve = FakeEve::new(&env, partial);

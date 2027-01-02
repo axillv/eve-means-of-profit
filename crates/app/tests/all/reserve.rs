@@ -463,6 +463,9 @@ fn need_hover(harness: &mut Harness<'_, App>, name: &str) -> Vec<(String, String
             lines.push((group[0].1.clone(), group[group.len() - 1].1.clone()));
         }
     }
+    // The hover is shut again, so that the next row is not read through it.
+    harness.hover_at(pos2(0.0, 0.0));
+    harness.run_steps(3);
     lines
 }
 

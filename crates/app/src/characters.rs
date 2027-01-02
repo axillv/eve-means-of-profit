@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use egui::{Context, Id, Key, Label, RichText, Sense, TextEdit, Ui};
 use mop_esi::auth::CLIENT_ID;
 use mop_esi::character_data::CharacterData;
-use mop_esi::characters::Character;
+use mop_esi::characters::{Character, Login};
 use mop_esi::error::EsiError;
 use mop_esi::places::StructureNames;
 use mop_jeve::JeveData;
@@ -203,6 +203,11 @@ enum Msg {
     LoggedIn(Character),
     Refreshed(Box<refresh::Outcome>),
     RefreshDone(Box<refresh::Done>),
+    /// The skills read again for a press made while a refresh ran.
+    SkillsRead {
+        saved: bool,
+        notices: Vec<Notice>,
+    },
     Removed {
         id: u64,
         name: String,
@@ -259,6 +264,9 @@ struct Inner {
     job: Option<Job>,
     /// Whether the player asked for the running refresh, so that it answers in full.
     pressed: bool,
+    /// The characters a press during the running refresh asks about: their skills are read again
+    /// after it.
+    skills_again: Arc<Mutex<Vec<(u64, String)>>>,
     /// Set from the click on the login button until the login ends.
     waiting: Option<LoginWait>,
     /// Set while a login wants the logins: a refresh lets it in before its next character.
@@ -300,6 +308,7 @@ fn handle(ctx: &Context) -> Handle {
         rx,
         job: None,
         pressed: false,
+        skills_again: Arc::default(),
         waiting: None,
         login_wants: Arc::default(),
         refresh_next: VecDeque::new(),
@@ -564,8 +573,20 @@ pub fn refresh_all(cx: &mut Shared, ctx: &Context, explicit: bool) {
             .collect();
         start_refresh(&mut inner, cx, ctx, &ids, explicit, explicit);
     } else if explicit {
-        // A press while an automatic refresh runs is answered by that one.
+        // A press while an automatic refresh runs is answered by that one, and the skills reads
+        // that failed are tried again after it.
         inner.pressed = true;
+        let asked = cx
+            .session
+            .characters()
+            .iter()
+            .filter(|character| character.login != Login::Expired)
+            .map(|character| (character.id, character.name.clone()))
+            .collect();
+        *inner
+            .skills_again
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = asked;
     }
     if explicit {
         jeve::read_again(&mut inner, cx, ctx);
@@ -993,13 +1014,16 @@ fn start_refresh(
     let now = (cx.clock)();
     let tx = inner.tx.clone();
     let ctx = ctx.clone();
+    inner.skills_again = Arc::default();
+    let asked = Arc::clone(&inner.skills_again);
     queue(inner, cx, move || {
         let run = || {
             let logins = refresh::Logins {
                 eve: &eve,
                 wanted: &wanted,
             };
-            refresh::run(
+            let reply = |msg| send(&tx, &ctx, msg);
+            let ran = refresh::run(
                 logins,
                 targets,
                 names,
@@ -1007,10 +1031,9 @@ fn start_refresh(
                 &data_dir,
                 now,
                 retry_skills,
-                &|msg| {
-                    send(&tx, &ctx, msg);
-                },
+                &reply,
             );
+            refresh::skills_again(logins, &asked, &ran, &data_dir, now, &reply);
         };
         if pressed {
             while_player_waits(&eve, run);
@@ -1090,6 +1113,12 @@ fn apply(inner: &mut Inner, cx: &mut Shared, ctx: &Context, msg: Msg) {
                 left.pop_front();
             }
             apply_outcome(cx, *outcome);
+        }
+        Msg::SkillsRead { saved, notices } => {
+            if saved {
+                cx.store.note_outside_saves();
+            }
+            cx.notices.extend(notices);
         }
         Msg::RefreshDone(done) => {
             inner.job = None;

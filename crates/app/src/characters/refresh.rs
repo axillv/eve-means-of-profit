@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -57,6 +57,16 @@ struct Tally {
     fetched: bool,
     /// The longest wait EVE asked this character for, in seconds.
     limited: Option<u64>,
+    /// Whether the skills are settled for this refresh: read, tried, or the login is expired.
+    skills_done: bool,
+}
+
+/// What a refresh leaves for the skills read that a press asked for while it ran.
+pub(super) struct Ran {
+    /// Whether the refresh has said that EVE asks to wait.
+    waited: bool,
+    /// The characters whose skills are settled, so that they are not asked a second time.
+    skills_done: BTreeSet<u64>,
 }
 
 /// The wait EVE asked for in a refresh, over all its characters.
@@ -123,7 +133,7 @@ pub(super) fn run(
     now: i64,
     retry_skills: bool,
     send: &dyn Fn(Msg),
-) {
+) -> Ran {
     let Logins { eve, wanted } = logins;
     let mut store = match Store::open(&data_dir.join(crate::USER_DB), now) {
         Ok(opened) => Some(opened.store),
@@ -146,10 +156,12 @@ pub(super) fn run(
     }
     let mut all = Tally::default();
     let mut wait: Option<Wait> = None;
+    let mut skills_done = BTreeSet::new();
     let mut places = BTreeSet::new();
     let mut items = others;
     for target in targets {
         let name = target.name.clone();
+        let id = target.id;
         let_login_in(wanted);
         let tally = {
             let mut login = lock_eve(eve);
@@ -162,6 +174,9 @@ pub(super) fn run(
             tally
         };
         all.fetched |= tally.fetched;
+        if tally.skills_done {
+            skills_done.insert(id);
+        }
         if let Some(seconds) = tally.limited {
             let wait = wait.get_or_insert(Wait {
                 seconds,
@@ -199,6 +214,7 @@ pub(super) fn run(
         let mut login = lock_eve(eve);
         name_structures(&mut **login, &places, names, now)
     };
+    let waited = wait.is_some();
     send(Msg::RefreshDone(Box::new(Done {
         nothing,
         wait,
@@ -206,6 +222,77 @@ pub(super) fn run(
         structures,
         names,
     })));
+    Ran {
+        waited,
+        skills_done,
+    }
+}
+
+/// Reads the skills of the characters a press asked about while the refresh ran. The refresh went
+/// by the tries already recorded, so those are forgotten. Only what is still due is asked, and
+/// nothing the refresh has settled itself.
+pub(super) fn skills_again(
+    logins: Logins<'_>,
+    asked: &Mutex<Vec<(u64, String)>>,
+    ran: &Ran,
+    data_dir: &Path,
+    now: i64,
+    send: &dyn Fn(Msg),
+) {
+    let mut asked = std::mem::take(&mut *asked.lock().unwrap_or_else(PoisonError::into_inner));
+    asked.retain(|(id, _)| !ran.skills_done.contains(id));
+    if asked.is_empty() {
+        return;
+    }
+    asked.sort_by_key(|(_, name)| (name.to_lowercase(), name.clone()));
+    let mut store = match Store::open(&data_dir.join(crate::USER_DB), now) {
+        Ok(opened) => opened.store,
+        Err(error) => {
+            send(Msg::Notice(Notice::error(format!(
+                "Could not open the user database: {error}"
+            ))));
+            return;
+        }
+    };
+    let mut saved = false;
+    let mut notices = Vec::new();
+    let mut wait: Option<Wait> = None;
+    for (id, name) in asked {
+        if let Err(error) = store.clear_character_skills_attempt(id) {
+            notices.push(Notice::error(format!("Could not read {name}: {error}")));
+            continue;
+        }
+        let mut tally = Tally::default();
+        let_login_in(logins.wanted);
+        {
+            let mut login = lock_eve(logins.eve);
+            saved |= refresh_skills(
+                &mut **login,
+                &mut store,
+                id,
+                &name,
+                now,
+                false,
+                &mut tally,
+                &mut notices,
+            );
+        }
+        if let Some(seconds) = tally.limited {
+            let wait = wait.get_or_insert(Wait {
+                seconds,
+                characters: 0,
+                name,
+            });
+            wait.seconds = wait.seconds.max(seconds);
+            // Cannot saturate: at most one per character asked.
+            wait.characters = wait.characters.saturating_add(1);
+        }
+    }
+    // One message for all: the refresh may have said it already.
+    if !ran.waited {
+        notices.extend(wait.map(|wait| wait.notice()));
+    }
+    send(Msg::SkillsRead { saved, notices });
 }
 
 /// Waits while a login wants the logins, so that it gets them after the character just read and
@@ -383,9 +470,7 @@ fn refresh_one(
                                 && let Err((wait, text)) = save_wallet_history(eve, store, id, now)
                             {
                                 match wait {
-                                    Some(seconds) => {
-                                        tally.limited = tally.limited.max(Some(seconds));
-                                    }
+                                    Some(_) => tally.limited = tally.limited.max(wait),
                                     None => notices.push(Notice::error(format!(
                                         "Could not save the wallet history of {name}: {text}"
                                     ))),
@@ -412,15 +497,23 @@ fn refresh_one(
         }
     }
     if expired {
+        tally.skills_done = true;
         notices.push(Notice::error(format!(
             "Could not refresh {name}: login expired, log in again."
         )));
     }
-    let skills_changed = if let Some(store) = store.as_mut() {
-        refresh_skills(eve, store, id, &name, now, expired, &mut notices)
-    } else {
-        false
-    };
+    let skills_changed = store.as_mut().is_some_and(|store| {
+        refresh_skills(
+            eve,
+            store,
+            id,
+            &name,
+            now,
+            expired,
+            &mut tally,
+            &mut notices,
+        )
+    });
     let changed = fetched || dropped;
     if changed && let Err(error) = eve.save_character(&data) {
         notices.push(Notice::error(format!(
@@ -455,7 +548,12 @@ fn refresh_one(
 
 /// Reads a character's skills and standings from EVE and keeps them when the stored copy is due.
 /// The attempt is recorded first so a failure or refusal is retried at most once a day, and the
-/// last good values stay. Returns whether any values were saved.
+/// last good values stay. EVE's wait is no failure: it joins the tally, and the attempt is
+/// forgotten so the next refresh asks again. Returns whether any values were saved.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one read: its login, store, character, time, login state and the two replies"
+)]
 fn refresh_skills(
     eve: &mut dyn EveAccess,
     store: &mut Store,
@@ -463,6 +561,7 @@ fn refresh_skills(
     name: &str,
     now: i64,
     login_expired: bool,
+    tally: &mut Tally,
     notices: &mut Vec<Notice>,
 ) -> bool {
     let due = match store.skills_standings_due(character_id, now) {
@@ -479,13 +578,19 @@ fn refresh_skills(
         notices.push(Notice::error(format!("Could not read {name}: {error}")));
         return false;
     }
+    tally.skills_done = true;
     if login_expired {
         return false;
     }
     let (skills, standings) = match eve.read_skills_and_standings(character_id, now) {
         Ok(read) => read,
         Err(error) => {
-            if is_refusal(&error) {
+            if let Some(seconds) = wait_of(&error) {
+                tally.limited = tally.limited.max(Some(seconds));
+                if let Err(error) = store.clear_character_skills_attempt(character_id) {
+                    notices.push(Notice::error(format!("Could not read {name}: {error}")));
+                }
+            } else if is_refusal(&error) {
                 notices.push(Notice::info(skills_read_error(name, &error)));
             } else {
                 notices.push(Notice::error(skills_read_error(name, &error)));
@@ -1477,6 +1582,57 @@ mod tests {
                 .expect("read the journal")
                 .is_none()
         );
+    }
+
+    /// EVE's wait is no failed read: one line for every character, and each is read again at the
+    /// next refresh.
+    #[test]
+    fn a_wait_during_the_skills_read_is_said_once_and_uses_up_no_try() {
+        let dir = TempDir::new().expect("a temp folder");
+        let eve: Mutex<Box<dyn EveAccess>> =
+            Mutex::new(Box::new(FakeEve::new(assets_fetched).with_skills(|_| {
+                Err(EsiError::ErrorLimited { reset_seconds: 30 })
+            })));
+        let second = Target {
+            id: CHARACTER + 1,
+            name: "Alt".to_owned(),
+            data: CharacterData::new(CHARACTER + 1),
+        };
+        let seen = RefCell::new(Vec::new());
+        run(
+            Logins {
+                eve: &eve,
+                wanted: &AtomicBool::default(),
+            },
+            vec![target(), second],
+            StructureNames::new(),
+            BTreeSet::new(),
+            dir.path(),
+            1_000,
+            false,
+            &|msg| seen.borrow_mut().push(msg),
+        );
+        let mut said = Vec::new();
+        for msg in seen.into_inner() {
+            if let Msg::Refreshed(outcome) = &msg {
+                said.extend(outcome.notices.iter().cloned());
+            }
+            if let Msg::RefreshDone(done) = &msg {
+                said.extend(done.wait.as_ref().map(Wait::notice));
+            }
+        }
+        assert_eq!(
+            said,
+            [Notice::error(
+                "Could not refresh 2 characters: EVE asks to wait 30 s."
+            )]
+        );
+        let mut store = Store::open(&dir.path().join(crate::USER_DB), 1_000)
+            .expect("the store opens")
+            .store;
+        for id in [CHARACTER, CHARACTER + 1] {
+            assert!(store.skills_standings_due(id, 1_000).expect("due"), "{id}");
+        }
     }
 
     #[test]

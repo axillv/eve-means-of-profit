@@ -5319,6 +5319,26 @@ mod tests {
         assert_eq!(pending::read(&update), Ok(None));
     }
 
+    /// Waits until no one holds the update lock. Another test that starts a program holds a copy
+    /// of every open file, the lock included, until that program runs, and the next start would
+    /// then see another copy of the app.
+    fn wait_for_free_lock(update: &Path) {
+        let started = Instant::now();
+        loop {
+            match lock_update(update) {
+                // Unlocked by name: a copy of this handle would otherwise keep it.
+                LockAttempt::Held(lock) => return lock._file.unlock().expect("the lock is let go"),
+                LockAttempt::NotHeld => return,
+                LockAttempt::WouldBlock => {}
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the lock stays held"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn a_failed_first_start_is_rolled_back_and_the_old_version_says_so() {
         let (_dir, data, program) = update_folder_with_a_kept_program();
@@ -5362,6 +5382,7 @@ mod tests {
         assert_eq!(rolled_back.stage, pending::Stage::RolledBack);
         assert!(!rolled_back.restart);
 
+        wait_for_free_lock(&update);
         assert_eq!(
             before_window(
                 &data,
@@ -6330,6 +6351,7 @@ mod tests {
         assert!(!live_journal.exists());
 
         fs::remove_dir_all(&temporary).expect("the obstacle is gone");
+        wait_for_free_lock(&state.update);
         let (before, update_lock) = before_window(
             &state.data,
             update_version("0.1.0"),
@@ -6581,6 +6603,7 @@ mod tests {
         );
 
         fs::remove_dir_all(&live).expect("the obstacle is gone");
+        wait_for_free_lock(&state.update);
         let (before, update_lock) = before_window(
             &state.data,
             update_version("0.2.0"),

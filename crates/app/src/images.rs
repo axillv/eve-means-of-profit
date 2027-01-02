@@ -399,7 +399,7 @@ pub fn ready(ctx: &Context, picture: Picture) -> bool {
 enum FetchStart {
     /// A thread was started for the picture.
     Started,
-    /// A thread is already fetching the picture.
+    /// A thread is already fetching the picture, or has just kept it: the next frame reads it.
     Pending,
     /// The picture failed this run, or no fetch could be started.
     Failed,
@@ -421,6 +421,11 @@ fn start_fetch(
             return FetchStart::Failed;
         }
         if state.pending.contains(&picture) {
+            return FetchStart::Pending;
+        }
+        // The caller looked for the file before this lock, and a fetch may have ended since.
+        if cached(&path).is_some() {
+            ctx.request_repaint();
             return FetchStart::Pending;
         }
         state.pending.insert(picture);
@@ -1288,6 +1293,26 @@ mod tests {
                 .size();
         });
         assert_eq!(size, vec2(270.0, 45.0));
+    }
+
+    /// A fetch can end between the caller's look for the kept file and the lock.
+    #[test]
+    fn a_picture_kept_since_the_caller_looked_is_not_fetched_again() {
+        let dir = tempdir().expect("a temporary folder");
+        let ctx = Context::default();
+        let net = Arc::new(skin_net(""));
+        let fetch: Arc<dyn Fetch> = Arc::clone(&net) as Arc<dyn Fetch>;
+        init(&ctx, dir.path(), fetch);
+        let picture = Picture::Skin(2555);
+        let path = cache_path(dir.path(), picture);
+        assert!(keep(&path, &red_png()));
+        let state = state(&ctx).expect("the pictures are set up");
+
+        let started = start_fetch(&ctx, &state, picture, path);
+
+        assert!(!matches!(started, FetchStart::Started));
+        assert!(!is_fetching(&ctx));
+        assert!(net.calls().is_empty());
     }
 
     #[test]
