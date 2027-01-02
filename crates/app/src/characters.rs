@@ -1023,7 +1023,7 @@ fn start_refresh(
                 wanted: &wanted,
             };
             let reply = |msg| send(&tx, &ctx, msg);
-            let waited = refresh::run(
+            let ran = refresh::run(
                 logins,
                 targets,
                 names,
@@ -1033,10 +1033,7 @@ fn start_refresh(
                 retry_skills,
                 &reply,
             );
-            // After a wait the skills are still untried, and the next refresh reads them.
-            if !waited {
-                refresh::skills_again(logins, &asked, &data_dir, now, &reply);
-            }
+            refresh::skills_again(logins, &asked, &ran, &data_dir, now, &reply);
         };
         if pressed {
             while_player_waits(&eve, run);

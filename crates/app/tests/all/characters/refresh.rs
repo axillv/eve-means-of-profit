@@ -279,6 +279,84 @@ fn a_press_during_the_automatic_refresh_retries_a_failed_skills_read() {
     assert_eq!(eve.log(|log| log.refreshed.clone()), vec![ALT, MAIN]);
 }
 
+/// Presses Update while the automatic refresh loads its first character, and runs until the
+/// worker has done all that follows. Main and Alt are both logged in. With `failed_before`, both
+/// skills reads failed earlier today.
+fn press_during_the_automatic_refresh(
+    env: &Env,
+    script: Script,
+    failed_before: bool,
+    skills_fail: bool,
+) -> (Harness<'static, App>, FakeEve) {
+    let mut eve = FakeEve::new(env, script);
+    eve.characters = vec![
+        character(MAIN, "Main", Login::Ok),
+        character(ALT, "Alt", Login::Ok),
+    ];
+    eve.skills_fail.store(skills_fail, Ordering::Relaxed);
+    if failed_before {
+        let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+            .expect("the store opens")
+            .store;
+        for (id, name) in [(ALT, "Alt"), (MAIN, "Main")] {
+            store
+                .note_character_skills_attempt(id, name, NOW)
+                .expect("the attempt is kept");
+        }
+    }
+    eve.hold.store(true, Ordering::Relaxed);
+    let mut harness = open_raw(env, &eve);
+    until(&mut harness, "the automatic refresh", |_| {
+        eve.log(|log| log.refreshed.len()) == 1
+    });
+    let ctx = harness.ctx.clone();
+    eve_means_of_profit::characters::refresh_all(harness.state_mut().shared_mut(), &ctx, true);
+    let (sent, done) = std::sync::mpsc::channel();
+    let worker = &harness.state_mut().shared_mut().worker;
+    assert!(worker.run(Box::new(move || sent.send(()).expect("the test waits"))));
+    eve.hold.store(false, Ordering::Relaxed);
+    until(&mut harness, "the worker", |_| done.try_recv().is_ok());
+    frames(&mut harness);
+    (harness, eve)
+}
+
+#[test]
+fn a_press_asks_no_second_time_for_skills_this_refresh_has_tried() {
+    let env = env();
+    let (_harness, eve) = press_during_the_automatic_refresh(&env, all_not_yet, false, true);
+    assert_eq!(eve.log(|log| log.skills_reads.clone()), vec![ALT, MAIN]);
+}
+
+#[test]
+fn a_press_is_not_lost_when_eve_asks_one_read_to_wait() {
+    fn assets_wait(_data: &mut CharacterData) -> Results {
+        vec![(
+            Kind::Assets,
+            Err(EsiError::RateLimited {
+                retry_after_seconds: 13,
+            }),
+        )]
+    }
+    let env = env();
+    let (mut harness, eve) = press_during_the_automatic_refresh(&env, assets_wait, true, false);
+    assert_eq!(eve.log(|log| log.skills_reads.clone()), vec![ALT, MAIN]);
+    let waits = notices(&mut harness)
+        .into_iter()
+        .filter(|text| text.contains("EVE asks to wait"))
+        .count();
+    assert_eq!(waits, 1);
+}
+
+#[test]
+fn a_press_asks_for_no_skills_of_a_login_found_expired() {
+    fn expired(_data: &mut CharacterData) -> Results {
+        vec![(Kind::Assets, Err(EsiError::LoginExpired))]
+    }
+    let env = env();
+    let (_harness, eve) = press_during_the_automatic_refresh(&env, expired, true, false);
+    assert!(eve.log(|log| log.skills_reads.is_empty()));
+}
+
 #[test]
 fn refresh_all_with_nothing_due_replaces_nothing_and_says_when() {
     let env = env();
