@@ -1942,6 +1942,76 @@ mod tests {
     }
 
     #[test]
+    fn typing_one_products_quantity_keeps_the_other_products_counted_jobs() {
+        let dir = TempDir::new().expect("a temp folder");
+        let (mut cx, mut data, mut selected) = drones(&dir);
+        let id = selected.expect("a plan is selected");
+        actions::change(id, Change::AddProduct(RIFTER), &data.game, &mut cx);
+        actions::change(id, Change::Quantity(RIFTER, 9), &data.game, &mut cx);
+        let job = |job_id, product: TypeId, runs| mop_esi::character_data::Job {
+            job_id,
+            activity_id: 1,
+            blueprint_type_id: 1,
+            product_type_id: Some(product),
+            runs,
+            status: mop_esi::character_data::JobStatus::Active,
+            start: 0,
+            end: NOW + 1_000,
+            completed: None,
+            facility_id: 0,
+            station_id: 0,
+            output_location_id: 60_003_760,
+            installer_id: MAIN,
+            cost: None,
+            licensed_runs: None,
+        };
+        let main = u64::try_from(MAIN).expect("an id that fits");
+        let mut held = cx
+            .session
+            .character_data(main)
+            .expect("Main's data")
+            .clone();
+        held.jobs = Some(mop_esi::character_data::Fetched {
+            data: vec![job(501, HOBGOBLIN_I, 3), job(502, RIFTER, 5)],
+            fetched_at: NOW,
+            last_modified: None,
+            expires: None,
+        });
+        cx.session.replace(held);
+        cx.store.assign_job(501, id, NOW).expect("job 501 links");
+        cx.store.assign_job(502, id, NOW).expect("job 502 links");
+        let counted = BTreeSet::from([501, 502, 999]);
+        crate::claims::save_counted_jobs(&mut cx.store, id, &counted).expect("jobs saved");
+
+        actions::change(id, Change::Quantity(RIFTER, 12), &data.game, &mut cx);
+        data.ensure(&mut selected, &mut cx);
+
+        assert_eq!(
+            crate::claims::counted_jobs(&cx.store, id).expect("the jobs read"),
+            BTreeSet::from([501, 999]),
+            "only the typed product's counted job goes; an id not found stays"
+        );
+        let shown = data.shown.as_ref().expect("the plan is shown");
+        let product = |type_id| {
+            shown
+                .products
+                .iter()
+                .find(|product| product.type_id == type_id)
+                .expect("the product")
+        };
+        assert_eq!(
+            (product(RIFTER).quantity, product(RIFTER).made),
+            (12, 5),
+            "the typed product takes its linked job off"
+        );
+        assert_eq!(
+            (product(HOBGOBLIN_I).quantity, product(HOBGOBLIN_I).made),
+            (10, 0),
+            "the other product's linked job stays counted"
+        );
+    }
+
+    #[test]
     fn the_first_facility_settles_a_plan_nobody_changed() {
         let dir = TempDir::new().expect("a temp folder");
         let (mut cx, mut data, mut selected) = drones(&dir);
