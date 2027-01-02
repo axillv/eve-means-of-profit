@@ -45,7 +45,7 @@ const PRUNE_SLICE: Duration = Duration::from_secs(2);
 /// The fewest and most item ids one step covers, and where each pass starts. Each step is one
 /// transaction.
 const PRUNE_ITEMS_MIN: TypeId = 5;
-const PRUNE_ITEMS_MAX: TypeId = 200;
+const PRUNE_ITEMS_MAX: TypeId = 1_000;
 const PRUNE_ITEMS_START: TypeId = 40;
 /// The seconds one [`hold`] lasts without another.
 const HOLD_SECS: i64 = 2;
@@ -53,7 +53,7 @@ const HOLD_SECS: i64 = 2;
 const DAY_SECS: i64 = 86_400;
 /// The fewest and most rows one save transaction writes, and where each run starts.
 const SAVE_ROWS_MIN: usize = 100;
-const SAVE_ROWS_MAX: usize = 500;
+const SAVE_ROWS_MAX: usize = 2_000;
 const SAVE_ROWS_START: usize = 500;
 /// The shortest and longest pause between two save chunks: SQLite waits by polling, so without the
 /// pause a write from the window could wait very long.
@@ -3677,7 +3677,8 @@ mod tests {
         assert_eq!(next_rows(500, Duration::from_millis(101)), 250);
         assert_eq!(next_rows(100, Duration::from_millis(900)), 100);
         assert_eq!(next_rows(100, Duration::from_millis(10)), 125);
-        assert_eq!(next_rows(450, Duration::from_millis(10)), 500);
+        assert_eq!(next_rows(450, Duration::from_millis(10)), 562);
+        assert_eq!(next_rows(1_900, Duration::from_millis(10)), 2_000);
         assert_eq!(next_rows(200, Duration::from_millis(50)), 200);
         assert_eq!(next_rows(200, Duration::from_millis(100)), 200);
     }
@@ -4062,7 +4063,7 @@ mod tests {
         assert_eq!(next_items(40, Duration::from_millis(51)), 20);
         assert_eq!(next_items(6, Duration::from_secs(1)), 5);
         assert_eq!(next_items(20, Duration::from_millis(24)), 25);
-        assert_eq!(next_items(190, Duration::from_millis(1)), 200);
+        assert_eq!(next_items(900, Duration::from_millis(1)), 1_000);
         assert_eq!(next_items(20, Duration::from_millis(50)), 20);
     }
 }
