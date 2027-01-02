@@ -156,11 +156,6 @@ pub fn running_jobs(
     let mut messages = Vec::new();
     for data in characters {
         let Some(jobs) = &data.jobs else { continue };
-        let jobs_read_at = jobs.last_modified.unwrap_or(jobs.fetched_at);
-        let assets_read_at = data
-            .assets
-            .as_ref()
-            .map(|assets| assets.last_modified.unwrap_or(assets.fetched_at));
         for job in &jobs.data {
             if !PRODUCTION.contains(&job.activity_id) || !is_running(job.status) {
                 continue;
@@ -171,23 +166,6 @@ pub fn running_jobs(
             let Some(recipe) = recipes.get(product) else {
                 continue;
             };
-            // Job data older than the hangar can still say Active for a job that ended before the
-            // hangar copy was made, where its units are already counted. Skip it only when that
-            // hangar copy holds its units at the delivery place; a Ready job not yet delivered
-            // still counts.
-            let stale = assets_read_at.is_some_and(|read_at| {
-                jobs_read_at < read_at && job.completed.unwrap_or(job.end) <= read_at
-            });
-            if stale {
-                let place = job_place(job, assets);
-                let held = units_at(data.character_id, place, product, assets);
-                if u64::from(job.runs)
-                    .checked_mul(recipe.output_per_run)
-                    .is_some_and(|units| held >= units)
-                {
-                    continue;
-                }
-            }
             match counted_job(data.character_id, job, product, recipe, assets) {
                 Some(counted) => running.push(counted),
                 None => messages.push(format!("Job {} is too large to count.", job.job_id)),
@@ -549,58 +527,6 @@ mod tests {
             ]
         );
         assert!(messages.is_empty());
-    }
-
-    #[test]
-    fn a_stale_running_job_after_the_hangar_was_read_is_not_counted_twice() {
-        let mut jobs = vec![job(501, 1, Some(2454), 5, JobStatus::Active, P1)];
-        jobs[0].end = 200;
-        let mut main = character(MAIN, jobs);
-        main.jobs.as_mut().expect("jobs").fetched_at = 100;
-        main.assets = Some(Fetched {
-            data: mop_esi::character_data::OwnedAssets {
-                assets: mop_core::stock::CharacterAssets {
-                    character_id: MAIN_ID,
-                    updated: Some(300),
-                    assets: Vec::new(),
-                },
-                names: BTreeMap::new(),
-            },
-            fetched_at: 300,
-            last_modified: Some(300),
-            expires: None,
-        });
-        let delivered = [ResolvedAsset {
-            character_id: MAIN_ID,
-            asset: Asset {
-                item_id: 3,
-                type_id: 2454,
-                location_id: P1,
-                flag: Some("Hangar".to_string()),
-                quantity: 5,
-                singleton: false,
-            },
-            place: P1,
-            counts_as_stock: true,
-        }];
-        let (running, _) = running_jobs(&[&main], &delivered, &recipes(1));
-        assert!(
-            running.is_empty(),
-            "the job ended before the hangar copy, which holds its units"
-        );
-        let (running, _) = running_jobs(&[&main], &[], &recipes(1));
-        assert_eq!(
-            running,
-            vec![run(501, MAIN_ID, 2454, 5, P1)],
-            "a hangar copy without those units still counts a Ready job"
-        );
-        main.jobs.as_mut().expect("jobs").fetched_at = 400;
-        let (running, _) = running_jobs(&[&main], &delivered, &recipes(1));
-        assert_eq!(
-            running,
-            vec![run(501, MAIN_ID, 2454, 5, P1)],
-            "job data newer than the hangar still counts a running job"
-        );
     }
 
     #[test]
