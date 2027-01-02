@@ -2662,6 +2662,9 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         self.net_worth_recorder.finish();
+        if let Err(error) = mop_esi::layer::save_open_layers() {
+            status::logfile::write("warning", &format!("Could not save EVE's answers: {error}"));
+        }
         if self.close_handled {
             return;
         }

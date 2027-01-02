@@ -242,12 +242,14 @@ mod tests {
         assert!(!has_header(&script.calls()[0], "If-None-Match", ETAG));
         assert!(has_header(&script.calls()[1], "If-None-Match", ETAG));
         assert!(body_is(&dir, FIXTURE));
-        assert_eq!(page_one_last_modified(&dir), Some(T0 + 300));
 
         let again = fetch(&mut layer, T0 + 599).expect("still fresh");
         assert!(again.from_cache);
         assert_eq!(again.orders.len(), 57);
         assert_eq!(script.calls().len(), 2);
+
+        drop(layer);
+        assert_eq!(page_one_last_modified(&dir), Some(T0 + 300));
     }
 
     #[test]
@@ -350,6 +352,7 @@ mod tests {
         assert_eq!(script.calls().len(), 3);
         assert_head(&script.calls()[2], 1);
         assert!(body_is(&dir, FIXTURE));
+        drop(layer);
         assert_eq!(page_one_last_modified(&dir), Some(T0 + 430));
     }
 

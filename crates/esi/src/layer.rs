@@ -1,11 +1,18 @@
 //! One ESI layer every caller can share: conditional requests, paging, a disk cache and EVE's pauses.
-//! Times are Unix seconds passed in by the caller; this module never reads the clock.
+//! Times are Unix seconds passed in by the caller. The only clock read here spaces out the writes
+//! of the state file.
+//!
+//! The file holds the whole state, so it is not written after every answer. A pause EVE asked for
+//! is written at once. Cached answers are written at most every [`SAVE_EVERY`], when the layer is
+//! dropped and by [`save_open_layers`], so a crash loses at most some answers, which are asked for
+//! again.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,6 +29,15 @@ const STATE_VERSION: u32 = 1;
 const ERROR_MARGIN: u64 = 10;
 const DEFAULT_WAIT_SECONDS: u64 = 60;
 const BODY_IN_ERROR: usize = 80;
+/// How long a cached answer may wait before the state file is written.
+const SAVE_EVERY: Duration = Duration::from_secs(5);
+/// How long an expired answer is still kept, so that its `ETag` can be sent.
+const KEEP_EXPIRED_SECONDS: i64 = 7 * 86_400;
+
+/// The state of every layer that is open, for [`save_open_layers`].
+static OPEN: Mutex<Vec<Weak<Mutex<Disk>>>> = Mutex::new(Vec::new());
+/// Held while a state file is written: two writers would share one temporary file.
+static WRITING: Mutex<()> = Mutex::new(());
 
 /// The state kept on disk: cached answers and the pauses EVE asked for.
 #[derive(Serialize, Deserialize)]
@@ -76,12 +92,91 @@ struct Fetch {
     store: Option<Cached>,
 }
 
+/// A layer's state and what of it the file does not have yet.
+struct Disk {
+    path: PathBuf,
+    state: State,
+    pause_waiting: bool,
+    answers_waiting: bool,
+    written_at: Option<Instant>,
+    /// The latest time a caller passed in: how old an answer is counted from here.
+    now: i64,
+}
+
+impl Disk {
+    /// Writes if a pause is waiting, or if answers are and the last write is old enough.
+    fn write_due(&mut self) -> Result<(), EsiError> {
+        let old = self.written_at.is_none_or(|at| at.elapsed() >= SAVE_EVERY);
+        if self.pause_waiting || (self.answers_waiting && old) {
+            self.write()?;
+        }
+        Ok(())
+    }
+
+    /// Writes whatever the file does not have yet.
+    fn write_waiting(&mut self) -> Result<(), EsiError> {
+        if self.pause_waiting || self.answers_waiting {
+            self.write()?;
+        }
+        Ok(())
+    }
+
+    /// Writes the whole state with an atomic rename, without the answers that are long expired.
+    fn write(&mut self) -> Result<(), EsiError> {
+        let now = self.now;
+        self.state.entries.retain(|_, entry| {
+            entry
+                .expires
+                .and_then(|expires| expires.checked_add(KEEP_EXPIRED_SECONDS))
+                .is_none_or(|until| now < until)
+        });
+        let bytes = serde_json::to_vec(&self.state)
+            .map_err(|error| EsiError::bad_file(&self.path, error.to_string()))?;
+        let writing = locked(&WRITING);
+        write_atomic(&self.path, &bytes, false)?;
+        drop(writing);
+        self.pause_waiting = false;
+        self.answers_waiting = false;
+        self.written_at = Some(Instant::now());
+        Ok(())
+    }
+}
+
+/// One layer's hold on its state: what is still waiting is written when it goes. A `Drop` on
+/// [`Layer`] itself would keep its network borrowed to the end of the caller's scope.
+struct Held(Arc<Mutex<Disk>>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // Only cached answers can still be waiting here, and those are asked for again.
+        drop(locked(&self.0).write_waiting());
+    }
+}
+
+/// A lock poisoned by a panicked job is still used.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Writes what the open layers have not written yet, for the app's close: a layer on another
+/// thread is not dropped when the process ends.
+///
+/// # Errors
+/// A state file cannot be written. The other layers are still written.
+pub fn save_open_layers() -> Result<(), EsiError> {
+    let open: Vec<_> = locked(&OPEN).iter().filter_map(Weak::upgrade).collect();
+    let mut result = Ok(());
+    for disk in open {
+        let written = locked(&disk).write_waiting();
+        result = result.and(written);
+    }
+    result
+}
+
 /// The shared ESI layer: one agent behind `Http`, one state file, one set of pauses.
 pub struct Layer<'a> {
     http: &'a dyn Http,
-    path: PathBuf,
-    state: State,
-    dirty: bool,
+    disk: Held,
     /// The errors EVE still allows in this window, from the last answer that said so.
     errors_left: Option<u64>,
 }
@@ -105,13 +200,33 @@ impl<'a> Layer<'a> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => State::default(),
             Err(error) => return Err(EsiError::bad_file(&path, error.to_string())),
         };
-        Ok(Layer {
-            http,
+        let disk = Arc::new(Mutex::new(Disk {
             path,
             state,
-            dirty: false,
+            pause_waiting: false,
+            answers_waiting: false,
+            written_at: None,
+            now: 0,
+        }));
+        let mut open = locked(&OPEN);
+        open.retain(|each| each.strong_count() > 0);
+        open.push(Arc::downgrade(&disk));
+        drop(open);
+        Ok(Layer {
+            http,
+            disk: Held(disk),
             errors_left: None,
         })
+    }
+
+    fn disk(&self) -> MutexGuard<'_, Disk> {
+        locked(&self.disk.0)
+    }
+
+    fn store(&mut self, path: String, entry: Cached) {
+        let mut disk = self.disk();
+        disk.state.entries.insert(path, entry);
+        disk.answers_waiting = true;
     }
 
     /// The errors EVE still allows in this window, when its last answer to this layer said so.
@@ -131,8 +246,7 @@ impl<'a> Layer<'a> {
         if let Ok(fetch) = &mut fetched
             && let Some(entry) = fetch.store.take()
         {
-            self.state.entries.insert(path.to_owned(), entry);
-            self.dirty = true;
+            self.store(path.to_owned(), entry);
         }
         self.save()?;
         fetched.map(|fetch| fetch.answer)
@@ -180,8 +294,7 @@ impl<'a> Layer<'a> {
                 if let Ok(fetch) = &mut first
                     && let Some(entry) = fetch.store.take()
                 {
-                    self.state.entries.insert(first_path, entry);
-                    self.dirty = true;
+                    self.store(first_path, entry);
                 }
                 self.save()?;
                 let mut answers = vec![first?.answer];
@@ -217,10 +330,11 @@ impl<'a> Layer<'a> {
     }
 
     /// Forgets a stored path and every page stored under it (`path?page=N`, `path&page=N`), so the
-    /// next read asks ESI. Writes nothing itself; the next request saves the state.
+    /// next read asks ESI. Writes nothing itself.
     pub fn forget(&mut self, path: &str) {
-        self.state.entries.retain(|key, _| !paged_under(key, path));
-        self.dirty = true;
+        let mut disk = self.disk();
+        disk.state.entries.retain(|key, _| !paged_under(key, path));
+        disk.answers_waiting = true;
     }
 
     /// Pauses, then a fresh cache entry, then one request. Does not write the state file.
@@ -239,6 +353,7 @@ impl<'a> Layer<'a> {
             });
         }
         let etag = self
+            .disk()
             .state
             .entries
             .get(path)
@@ -249,12 +364,14 @@ impl<'a> Layer<'a> {
     }
 
     fn check_pauses(&self, now: i64, group: &str) -> Result<(), EsiError> {
-        if let Some(until) = self.state.stopped_until.filter(|until| now < *until) {
+        let mut disk = self.disk();
+        disk.now = disk.now.max(now);
+        if let Some(until) = disk.state.stopped_until.filter(|until| now < *until) {
             return Err(EsiError::ErrorLimited {
                 reset_seconds: wait(until, now),
             });
         }
-        if let Some(until) = self
+        if let Some(until) = disk
             .state
             .group_until
             .get(group)
@@ -270,7 +387,8 @@ impl<'a> Layer<'a> {
 
     /// An entry is fresh while EVE says it has not expired.
     fn cached(&self, now: i64, path: &str) -> Option<Answer> {
-        let entry = self.state.entries.get(path)?;
+        let disk = self.disk();
+        let entry = disk.state.entries.get(path)?;
         if !entry.expires.is_some_and(|expires| now < expires) {
             return None;
         }
@@ -300,17 +418,17 @@ impl<'a> Layer<'a> {
         let remain = number_header(&response.headers, "x-esi-error-limit-remain");
         self.errors_left = remain.or(self.errors_left);
         if response.status == 420 || remain.is_some_and(|left| left < ERROR_MARGIN) {
-            self.state.stopped_until =
-                Some(pause_until(now, reset, route, "x-esi-error-limit-reset")?);
-            self.dirty = true;
+            let until = pause_until(now, reset, route, "x-esi-error-limit-reset")?;
+            let mut disk = self.disk();
+            disk.state.stopped_until = Some(until);
+            disk.pause_waiting = true;
         }
         if response.status == 429 {
             let retry = wait_header(&response.headers, "retry-after");
-            self.state.group_until.insert(
-                group.to_owned(),
-                pause_until(now, retry, route, "retry-after")?,
-            );
-            self.dirty = true;
+            let until = pause_until(now, retry, route, "retry-after")?;
+            let mut disk = self.disk();
+            disk.state.group_until.insert(group.to_owned(), until);
+            disk.pause_waiting = true;
         }
         Ok(response)
     }
@@ -375,7 +493,8 @@ impl<'a> Layer<'a> {
     /// A 304 keeps the stored body and pages, taking only the dates EVE sent again.
     fn not_modified(&self, response: &HttpResponse, path: &str) -> Result<Fetch, EsiError> {
         let route = route_of(path);
-        let old = self
+        let disk = self.disk();
+        let old = disk
             .state
             .entries
             .get(path)
@@ -410,16 +529,9 @@ impl<'a> Layer<'a> {
         })
     }
 
-    /// Writes the whole state with an atomic rename, only when something changed.
+    /// Writes the state file when it is due: see [`Disk::write_due`].
     fn save(&mut self) -> Result<(), EsiError> {
-        if !self.dirty {
-            return Ok(());
-        }
-        let bytes = serde_json::to_vec(&self.state)
-            .map_err(|error| EsiError::bad_file(&self.path, error.to_string()))?;
-        write_atomic(&self.path, &bytes, false)?;
-        self.dirty = false;
-        Ok(())
+        self.disk().write_due()
     }
 }
 
@@ -582,16 +694,10 @@ fn preview(body: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-    use std::time::Duration;
 
     use super::*;
 
     const NOW: i64 = 1_800_000_000;
-
-    fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-        mutex.lock().unwrap_or_else(PoisonError::into_inner)
-    }
 
     /// Answers from a queue and records every request. No network and no clock.
     #[derive(Clone, Default)]
@@ -894,6 +1000,92 @@ mod tests {
         assert!(kept.from_cache);
         assert_eq!(kept.body, serde_json::json!({"body": "B"}));
         assert_eq!(locked(&http.calls).len(), 2);
+    }
+
+    /// One test, because [`save_open_layers`] writes the layers of every test running beside it.
+    #[test]
+    fn answers_wait_and_a_pause_does_not() {
+        let dir = tempfile::tempdir().expect("dir");
+        let expires = http_date(NOW + 600);
+        let http = fake(vec![
+            reply(200, &[("expires", &expires)], r#"{"n":1}"#),
+            reply(200, &[("expires", &expires)], r#"{"n":2}"#),
+            reply(429, &[("retry-after", "30")], ""),
+        ]);
+        let mut layer = Layer::open(dir.path(), &http).expect("open");
+        layer.get(NOW, "/one", None, "alpha").expect("one");
+        layer.get(NOW, "/two", None, "alpha").expect("two");
+        assert!(on_disk(dir.path())["entries"]["/one"].is_object());
+        assert!(on_disk(dir.path())["entries"]["/two"].is_null());
+
+        layer
+            .get(NOW, "/three", None, "alpha")
+            .expect_err("group limited");
+        assert_eq!(on_disk(dir.path())["group_until"]["alpha"], NOW + 30);
+        assert!(on_disk(dir.path())["entries"]["/two"].is_object());
+        drop(layer);
+
+        let dir = tempfile::tempdir().expect("dir");
+        let expires = http_date(NOW + 600);
+        let http = fake(
+            (1..=4)
+                .map(|n| reply(200, &[("expires", &expires)], &format!(r#"{{"n":{n}}}"#)))
+                .collect(),
+        );
+        let mut layer = Layer::open(dir.path(), &http).expect("open");
+        let stored = |path: &str| on_disk(dir.path())["entries"][path].is_object();
+        layer.get(NOW, "/one", None, "alpha").expect("one");
+        layer.get(NOW, "/two", None, "alpha").expect("two");
+        assert!(!stored("/two"));
+
+        save_open_layers().expect("saved for the close");
+        assert!(stored("/two"));
+
+        layer.get(NOW, "/three", None, "alpha").expect("three");
+        assert!(!stored("/three"));
+        layer.disk().written_at = Instant::now().checked_sub(SAVE_EVERY);
+        layer.get(NOW, "/three", None, "alpha").expect("cached");
+        assert!(stored("/three"));
+
+        layer.get(NOW, "/four", None, "alpha").expect("four");
+        assert!(!stored("/four"));
+        drop(layer);
+        assert!(stored("/four"));
+    }
+
+    #[test]
+    fn a_long_expired_answer_is_dropped_and_a_recent_one_keeps_its_etag() {
+        let dir = tempfile::tempdir().expect("dir");
+        let soon = http_date(NOW + 60);
+        let later = http_date(NOW + 2 * KEEP_EXPIRED_SECONDS);
+        let http = fake(vec![
+            reply(200, &[("etag", "\"old\""), ("expires", &soon)], "{}"),
+            reply(200, &[("expires", &later)], "{}"),
+        ]);
+        let mut layer = Layer::open(dir.path(), &http).expect("open");
+        layer.get(NOW, "/old", None, "alpha").expect("old");
+        drop(layer);
+
+        let mut layer = Layer::open(dir.path(), &http).expect("reopen");
+        layer
+            .get(NOW + 60 + KEEP_EXPIRED_SECONDS - 1, "/new", None, "alpha")
+            .expect("new");
+        drop(layer);
+        assert_eq!(on_disk(dir.path())["entries"]["/old"]["etag"], "\"old\"");
+
+        let mut layer = Layer::open(dir.path(), &http).expect("reopen");
+        layer.forget("/none");
+        layer
+            .get(NOW + 60 + KEEP_EXPIRED_SECONDS, "/new", None, "alpha")
+            .expect("cached");
+        drop(layer);
+        assert!(on_disk(dir.path())["entries"]["/old"].is_null());
+        assert!(on_disk(dir.path())["entries"]["/new"].is_object());
+    }
+
+    fn on_disk(dir: &Path) -> Value {
+        let bytes = fs::read(dir.join("esi-http.json")).expect("state");
+        serde_json::from_slice(&bytes).expect("json")
     }
 
     #[test]
