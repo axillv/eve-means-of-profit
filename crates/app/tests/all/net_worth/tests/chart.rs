@@ -106,6 +106,102 @@ fn has_older(labels: &[String]) -> bool {
         .any(|entry| entry.lines().any(|line| line.starts_with("Older data:")))
 }
 
+/// `value / top` from 0 to 1 in whole steps, with no float cast.
+fn fraction(value: i64, top: i64) -> f32 {
+    if top <= 0 {
+        return 0.0;
+    }
+    let steps = i128::from(value.max(0)) * 10_000 / i128::from(top);
+    let steps = u16::try_from(steps.min(10_000)).unwrap_or(10_000);
+    f32::from(steps) / 10_000.0
+}
+
+/// Adds Main's wallet-only records, each `days_ago` days before `NOW`.
+fn add_wallets(store: &mut Store, records: &[(i64, &str)]) {
+    for &(days_ago, wallet) in records {
+        store
+            .add_record(&load_record(
+                MAIN,
+                NOW - days_ago * 86_400,
+                load_seen(Some(wallet), &[], None, None, &[]),
+            ))
+            .expect("a wallet record is written");
+    }
+}
+
+/// Adds Main's imported jEve records, each `days_ago` days before `NOW`.
+fn add_imported(store: &mut Store, records: &[(i64, &[(Part, &str)])]) {
+    let records: Vec<Record> = records
+        .iter()
+        .map(|&(days_ago, parts)| {
+            load_record(
+                MAIN,
+                NOW - days_ago * 86_400,
+                Snapshot::Imported(
+                    parts
+                        .iter()
+                        .map(|&(part, amount)| (part, isk(amount)))
+                        .collect(),
+                ),
+            )
+        })
+        .collect();
+    let report = store
+        .import_records(&records)
+        .expect("the imported records are written");
+    assert_eq!(report.added, records.len());
+}
+
+/// The chart's plot rect, with the pointer removed and the chart drawn.
+fn clear_hover(harness: &mut Harness<'static, App>) -> egui::Rect {
+    wait_chart(harness);
+    harness.remove_cursor();
+    harness.run();
+    harness
+        .query_all_by_label("Net worth chart")
+        .next()
+        .expect("the chart")
+        .rect()
+}
+
+/// The x of the day `days_ago` days before `NOW`, on a plot from `oldest` to `newest` days ago.
+fn day_x(plot: egui::Rect, oldest: i64, newest: i64, days_ago: i64) -> f32 {
+    plot.min.x + plot.width() * fraction(oldest - days_ago, oldest - newest)
+}
+
+/// Whether the harness draws a circle of `radius`.
+fn draws_circle(harness: &Harness<'static, App>, radius: f32) -> bool {
+    fn collect(shape: &egui::Shape, radius: f32, out: &mut bool) {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect(shape, radius, out);
+                }
+            }
+            egui::Shape::Circle(circle) => {
+                if (circle.radius - radius).abs() < 0.01 {
+                    *out = true;
+                }
+            }
+            egui::Shape::Noop
+            | egui::Shape::Ellipse(_)
+            | egui::Shape::LineSegment { .. }
+            | egui::Shape::Path(_)
+            | egui::Shape::Rect(_)
+            | egui::Shape::Mesh(_)
+            | egui::Shape::QuadraticBezier(_)
+            | egui::Shape::CubicBezier(_)
+            | egui::Shape::Text(_)
+            | egui::Shape::Callback(_) => {}
+        }
+    }
+    let mut found = false;
+    for clipped in &harness.output().shapes {
+        collect(&clipped.shape, radius, &mut found);
+    }
+    found
+}
+
 #[test]
 fn the_thirty_day_chart_draws_its_stack_and_names_the_day_on_hover() {
     let dir = TempDir::new().expect("a temp folder");
@@ -311,4 +407,195 @@ fn a_lone_point_draws_a_chart_and_an_empty_store_draws_none() {
         shown(h, "No net worth history yet.")
     });
     assert!(!shown(&empty_harness, "Net worth chart"));
+}
+
+#[test]
+fn a_gap_hover_shows_no_record_the_missing_days_and_both_totals() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    add_wallets(
+        &mut harness.state_mut().shared_mut().store,
+        &[(20, "7,150,000,000.10"), (4, "8,050,000,000.20")],
+    );
+    open_net_worth(&mut harness);
+    let plot = clear_hover(&mut harness);
+    let tip = hover_at(&mut harness, pos2(plot.center().x, plot.center().y));
+    for text in [
+        "No record",
+        "21 Aug to 4 Sep",
+        "20 Aug",
+        "7,150,000,000.10",
+        "5 Sep",
+        "8,050,000,000.20",
+        "The dashed line is not a value",
+    ] {
+        assert!(has_line(&tip, text), "missing {text:?} in {tip:?}");
+    }
+    assert!(!has_line(&tip, "Total"), "{tip:?}");
+    assert!(!has_line(&tip, "Net worth"), "{tip:?}");
+}
+
+#[test]
+fn hover_right_at_each_record_of_a_gap_shows_its_total() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    add_wallets(
+        &mut harness.state_mut().shared_mut().store,
+        &[(20, "7,150,000,000.10"), (4, "8,050,000,000.20")],
+    );
+    open_net_worth(&mut harness);
+
+    let plot = clear_hover(&mut harness);
+    let before = hover_at(&mut harness, pos2(plot.min.x + 1.0, plot.center().y));
+    assert!(has_line(&before, "Total"), "{before:?}");
+    assert!(has_line(&before, "7,150,000,000.10"), "{before:?}");
+    assert!(!has_line(&before, "No record"), "{before:?}");
+
+    let plot = clear_hover(&mut harness);
+    let after = hover_at(&mut harness, pos2(plot.max.x - 1.0, plot.center().y));
+    assert!(has_line(&after, "Total"), "{after:?}");
+    assert!(has_line(&after, "8,050,000,000.20"), "{after:?}");
+    assert!(!has_line(&after, "No record"), "{after:?}");
+}
+
+#[test]
+fn right_click_in_a_gap_offers_no_remove_point_but_right_click_on_a_record_does() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    add_wallets(
+        &mut harness.state_mut().shared_mut().store,
+        &[(20, "7,150,000,000.10"), (4, "8,050,000,000.20")],
+    );
+    open_net_worth(&mut harness);
+    let plot = clear_hover(&mut harness);
+
+    crate::build_ui::press(
+        &mut harness,
+        pos2(plot.center().x, plot.center().y),
+        egui::PointerButton::Secondary,
+    );
+    harness.run_steps(3);
+    assert!(!shown(&harness, "Remove point"));
+
+    crate::build_ui::press(
+        &mut harness,
+        pos2(plot.min.x + 1.0, plot.center().y),
+        egui::PointerButton::Secondary,
+    );
+    harness.run_steps(3);
+    assert!(shown(&harness, "Remove point"));
+
+    // A right click inside the gap closes the menu that was open.
+    crate::build_ui::press(
+        &mut harness,
+        pos2(plot.max.x - 40.0, plot.center().y),
+        egui::PointerButton::Secondary,
+    );
+    harness.run_steps(3);
+    assert!(!shown(&harness, "Remove point"));
+
+    crate::build_ui::press(
+        &mut harness,
+        pos2(plot.max.x - 1.0, plot.center().y),
+        egui::PointerButton::Secondary,
+    );
+    harness.run_steps(3);
+    assert!(shown(&harness, "Remove point"));
+}
+
+#[test]
+fn two_gaps_either_side_of_a_lone_record_show_their_own_records_and_the_dot() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    add_wallets(
+        &mut harness.state_mut().shared_mut().store,
+        &[
+            (29, "7,000,000,000.00"),
+            (17, "7,500,000,000.00"),
+            (5, "8,000,000,000.00"),
+        ],
+    );
+    open_net_worth(&mut harness);
+    let plot = clear_hover(&mut harness);
+
+    let first = hover_at(&mut harness, pos2(day_x(plot, 29, 5, 23), plot.center().y));
+    for text in [
+        "No record",
+        "12 Aug to 22 Aug",
+        "11 Aug",
+        "7,000,000,000.00",
+        "23 Aug",
+        "7,500,000,000.00",
+    ] {
+        assert!(has_line(&first, text), "missing {text:?} in {first:?}");
+    }
+
+    let plot = clear_hover(&mut harness);
+    let second = hover_at(&mut harness, pos2(day_x(plot, 29, 5, 11), plot.center().y));
+    for text in [
+        "No record",
+        "24 Aug to 3 Sep",
+        "23 Aug",
+        "7,500,000,000.00",
+        "4 Sep",
+        "8,000,000,000.00",
+    ] {
+        assert!(has_line(&second, text), "missing {text:?} in {second:?}");
+    }
+
+    let plot = clear_hover(&mut harness);
+    let middle = hover_at(&mut harness, pos2(day_x(plot, 29, 5, 17), plot.center().y));
+    assert!(has_line(&middle, "Total"), "{middle:?}");
+    assert!(has_line(&middle, "23 Aug"), "{middle:?}");
+    assert!(has_line(&middle, "7,500,000,000.00"), "{middle:?}");
+    assert!(!has_line(&middle, "No record"), "{middle:?}");
+    assert!(draws_circle(&harness, 3.0), "the lone record has its dot");
+}
+
+#[test]
+fn a_gap_hover_keeps_an_absent_part_and_writes_a_negative_total_with_a_minus() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    add_imported(
+        &mut harness.state_mut().shared_mut().store,
+        &[
+            (
+                20,
+                &[
+                    (Part::Assets, "100,000,000.00"),
+                    (Part::Contracts, "-150,000,000.00"),
+                ],
+            ),
+            (4, &[(Part::Assets, "250,000,000.00")]),
+        ],
+    );
+    open_net_worth(&mut harness);
+    let plot = clear_hover(&mut harness);
+    let tip = hover_at(&mut harness, pos2(plot.center().x, plot.center().y));
+    for text in [
+        "No record",
+        "21 Aug to 4 Sep",
+        "20 Aug",
+        "−50,000,000.00",
+        "5 Sep",
+        "250,000,000.00",
+    ] {
+        assert!(has_line(&tip, text), "missing {text:?} in {tip:?}");
+    }
+    assert!(!has_line(&tip, "Total"), "{tip:?}");
+}
+
+#[test]
+fn one_record_hover_is_normal_and_shows_no_gap() {
+    let dir = TempDir::new().expect("a temp folder");
+    let mut harness = start(&dir);
+    add_wallets(
+        &mut harness.state_mut().shared_mut().store,
+        &[(0, "2,450,000.00")],
+    );
+    open_net_worth(&mut harness);
+    let tip = hover_chart(&mut harness);
+    assert!(has_line(&tip, "Total"), "{tip:?}");
+    assert!(has_line(&tip, "2,450,000.00"), "{tip:?}");
+    assert!(!has_line(&tip, "No record"), "{tip:?}");
 }

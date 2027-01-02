@@ -175,6 +175,18 @@ pub fn receipt(ui: &mut Ui, style: &Style, receipt: &Receipt<'_>) {
 /// Draws a short hover list: the title, one row per line with its value against the right edge,
 /// then the source when there is one. It has no rule and no total.
 pub fn list(ui: &mut Ui, style: &Style, title_text: &str, lines: &[(&str, &str)], source: &str) {
+    list_with_subtitle(ui, style, title_text, None, lines, source);
+}
+
+/// Like [`list`], with a muted subtitle after the title.
+pub fn list_with_subtitle(
+    ui: &mut Ui,
+    style: &Style,
+    title_text: &str,
+    subtitle: Option<&str>,
+    lines: &[(&str, &str)],
+    source: &str,
+) {
     let rows: Vec<DetailLine<'_>> = lines
         .iter()
         .map(|(label, value)| DetailLine {
@@ -188,12 +200,24 @@ pub fn list(ui: &mut Ui, style: &Style, title_text: &str, lines: &[(&str, &str)]
         .inner_margin(margin(space::M, space::S))
         .show(ui, |ui| {
             let mut width = RECEIPT_WIDTH;
+            let title_width =
+                super::text_galley(ui, title_text, style.text, body_semibold().font(), false)
+                    .size()
+                    .x;
+            width = width.max(title_width);
+            if let Some(subtitle) = subtitle {
+                let subtitle_width =
+                    super::text_galley(ui, subtitle, style.mute, text::BODY.font(), false)
+                        .size()
+                        .x;
+                width = width.max(title_width + space::S + subtitle_width);
+            }
             for line in &rows {
                 width = width.max(line_width(ui, style, line, false));
             }
             ui.set_min_width(width);
             ui.spacing_mut().item_spacing.y = 0.0;
-            title(ui, style, title_text, None);
+            title(ui, style, title_text, subtitle);
             ui.add_space(space::S);
             for line in &rows {
                 row(ui, style, width, line, false);
