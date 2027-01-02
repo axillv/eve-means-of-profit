@@ -755,6 +755,11 @@ mod tests {
 
         type_search(&mut harness, "perimeter");
         assert_eq!(search_text(&harness), "perimeter");
+        let tip = crate::ui::hover(&mut harness, "Clear search");
+        assert!(
+            tip.iter().any(|line| line == "Clear"),
+            "the clear mark says Clear, got {tip:?}"
+        );
         click(&mut harness, "Clear search");
         assert_eq!(search_text(&harness), "", "the x empties the search");
         assert!(shown(&harness, "4"));
@@ -821,6 +826,33 @@ mod tests {
             field_text(&harness, "Home Fort"),
             "Home Raitaru",
             "the second Escape puts the saved name back"
+        );
+    }
+
+    #[test]
+    fn escape_in_an_empty_search_field_restores_a_refused_name() {
+        let folders = Folders::new();
+        folders.write_picture_places();
+        folders.type_names();
+        let mut harness = start(&folders);
+        open_section(&mut harness, "Structures");
+        let too_long = "a".repeat(101);
+
+        replace_into(&mut harness, "Home Fort", &too_long);
+        press(&mut harness, Key::Enter, 1);
+        assert_eq!(
+            field_text(&harness, "Home Fort"),
+            too_long,
+            "the refused name stays in its field"
+        );
+
+        click_search(&mut harness);
+        assert_eq!(search_text(&harness), "", "the search field is empty");
+        press(&mut harness, Key::Escape, 1);
+        assert_eq!(
+            field_text(&harness, "Home Fort"),
+            "Home Raitaru",
+            "Escape in the empty search field restores the saved name"
         );
     }
 

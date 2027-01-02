@@ -220,8 +220,8 @@ pub fn search_input(
 }
 
 /// Draws a search field like [`search_input`] with an x at its right end while it holds text.
-/// Clicking the x empties the field and leaves the cursor in it. Escape in a focused field empties
-/// it and is consumed, so nothing else reacts to the key.
+/// Clicking the x empties the field and leaves the cursor in it. Escape in a focused field that
+/// holds text empties it and is consumed, so nothing else reacts to the key.
 pub fn clearable_search_input(
     ui: &mut Ui,
     style: &Style,
@@ -345,10 +345,9 @@ fn input_field(
                 response.request_focus();
             }
         }
-        let has_keyboard = response.has_focus() || response.lost_focus();
-        if has_keyboard
+        if !text.is_empty()
+            && (response.has_focus() || response.lost_focus())
             && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
-            && !text.is_empty()
         {
             text.clear();
             response.mark_changed();
