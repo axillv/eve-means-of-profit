@@ -12,7 +12,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use egui::accesskit::Role;
-    use egui::{Key, Modifiers, vec2};
+    use egui::{Event, Key, Modifiers, MouseWheelUnit, TouchPhase, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
     use eve_means_of_profit::rail::Page;
@@ -29,6 +29,19 @@ mod tests {
     const REFUSED: i64 = 1_035_466_617_999;
     const STAGING: i64 = 1_035_466_618_000;
     const PERIMETER_POST: i64 = 1_035_466_618_001;
+    const BLEAK_FORGE: i64 = 1_035_466_617_950;
+    const SCIENCE_LAB: i64 = 1_035_466_617_951;
+    const ASSEMBLY_YARD: i64 = 1_035_466_617_952;
+    const REFINING_PLANT: i64 = 1_035_466_617_953;
+    const TRADE_HUB: i64 = 1_035_466_617_954;
+    const MOON_DRILL: i64 = 1_035_466_617_955;
+    const DEFENSE_LINE: i64 = 1_035_466_617_956;
+    const RESEARCH_LAB: i64 = 1_035_466_617_957;
+    const STORAGE_DEPOT: i64 = 1_035_466_617_958;
+    const FACTORY_FLOOR: i64 = 1_035_466_617_959;
+    const SHIPYARD_ROW: i64 = 1_035_466_617_960;
+    const RESEARCH_TOWER: i64 = 1_035_466_617_961;
+    const REFINERY_OUTPOST: i64 = 1_035_466_617_962;
     const WHY: &str = "No structures yet.";
     const CHARACTERS: &str = "Characters";
 
@@ -119,6 +132,43 @@ mod tests {
                 .set_structure_name(HOME_FORT, "Home Raitaru", NOW)
                 .unwrap();
             store.set_structure_name(STAGING, "Staging", NOW).unwrap();
+        }
+
+        /// Fourteen structures in the fixture's systems, one of them refused by EVE.
+        fn write_fourteen_places(&self) {
+            let text = format!(
+                "{{\"version\":1,\"structures\":{{\
+                 \"{BLEAK_FORGE}\":{{\"name\":\"Jita - Bleak Forge\",\"system_id\":30000142,\"refused\":false,\"checked_at\":990000}},\
+                 \"{SCIENCE_LAB}\":{{\"name\":\"Perimeter - Science Lab\",\"system_id\":30000144,\"refused\":false,\"checked_at\":992800}},\
+                 \"{ASSEMBLY_YARD}\":{{\"name\":\"New Caldari - Assembly Yard\",\"system_id\":30000145,\"refused\":false,\"checked_at\":993000}},\
+                 \"{REFINING_PLANT}\":{{\"name\":\"Urlen - Refining Plant\",\"system_id\":30000139,\"refused\":false,\"checked_at\":994000}},\
+                 \"{TRADE_HUB}\":{{\"name\":\"Maurasi - Trade Hub\",\"system_id\":30000140,\"refused\":false,\"checked_at\":995000}},\
+                 \"{MOON_DRILL}\":{{\"name\":\"Jita - Moon Drill\",\"system_id\":30000142,\"refused\":false,\"checked_at\":996000}},\
+                 \"{DEFENSE_LINE}\":{{\"name\":\"Perimeter - Defense Line\",\"system_id\":30000144,\"refused\":false,\"checked_at\":996500}},\
+                 \"{RESEARCH_LAB}\":{{\"name\":\"New Caldari - Research Lab\",\"system_id\":30000145,\"refused\":false,\"checked_at\":997000}},\
+                 \"{STORAGE_DEPOT}\":{{\"name\":\"Urlen - Storage Depot\",\"system_id\":30000139,\"refused\":false,\"checked_at\":997500}},\
+                 \"{FACTORY_FLOOR}\":{{\"name\":\"Maurasi - Factory Floor\",\"system_id\":30000140,\"refused\":false,\"checked_at\":998000}},\
+                 \"{SHIPYARD_ROW}\":{{\"name\":\"Jita - Shipyard Row\",\"system_id\":30000142,\"refused\":false,\"checked_at\":998200}},\
+                 \"{RESEARCH_TOWER}\":{{\"name\":\"Perimeter - Research Tower\",\"system_id\":30000144,\"refused\":false,\"checked_at\":998400}},\
+                 \"{REFINERY_OUTPOST}\":{{\"name\":\"Urlen - Refinery Outpost\",\"system_id\":30000139,\"refused\":false,\"checked_at\":998600}},\
+                 \"{REFUSED}\":{{\"name\":null,\"system_id\":null,\"refused\":true,\"checked_at\":999000}}}}}}"
+            );
+            fs::create_dir_all(self.data.join("esi")).unwrap();
+            fs::write(self.data.join("esi").join("places.json"), text).unwrap();
+        }
+
+        /// Typed names for five of the fourteen structures.
+        fn type_fourteen_names(&self) {
+            let mut store = self.store();
+            for (id, name) in [
+                (MOON_DRILL, "Jita Moon Yard"),
+                (REFINING_PLANT, "Urlen Refinery"),
+                (TRADE_HUB, "Maurasi Hub"),
+                (RESEARCH_LAB, "Caldari Research"),
+                (SHIPYARD_ROW, "Jita Shipyard"),
+            ] {
+                store.set_structure_name(id, name, NOW).unwrap();
+            }
         }
     }
 
@@ -245,6 +295,50 @@ mod tests {
 
     fn field_text(harness: &Harness<'_, App>, eve: &str) -> String {
         field_node(harness, eve)
+            .accesskit_node()
+            .value()
+            .unwrap_or_default()
+    }
+
+    /// The search field in the Structures card header, found by its accessible name.
+    fn search_node<'h>(harness: &'h Harness<'_, App>) -> egui_kittest::Node<'h> {
+        harness
+            .query_all_by(|node| {
+                node.role() == Role::TextInput
+                    && node.label().as_deref() == Some("Search structures")
+            })
+            .next()
+            .expect("the structures search field")
+    }
+
+    fn click_search(harness: &mut Harness<'_, App>) {
+        search_node(harness).scroll_to_me();
+        harness.run_steps(2);
+        search_node(harness).hover();
+        harness.run_steps(2);
+        search_node(harness).click();
+        harness.run_steps(2);
+    }
+
+    fn type_search(harness: &mut Harness<'_, App>, text: &str) {
+        click_search(harness);
+        search_node(harness).type_text(text);
+        harness.run_steps(3);
+    }
+
+    fn replace_search(harness: &mut Harness<'_, App>, text: &str) {
+        click_search(harness);
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        harness.key_press(Key::Backspace);
+        harness.run_steps(2);
+        if !text.is_empty() {
+            search_node(harness).type_text(text);
+        }
+        harness.run_steps(3);
+    }
+
+    fn search_text(harness: &Harness<'_, App>) -> String {
+        search_node(harness)
             .accesskit_node()
             .value()
             .unwrap_or_default()
@@ -526,6 +620,10 @@ mod tests {
             .query_all_by(|node| node.role() == Role::TextInput)
             .count();
         assert_eq!(fields, 0, "no name fields show without structures");
+        assert!(
+            !shown(&harness, "Search structures"),
+            "no search field shows without structures"
+        );
         assert!(!shown(&harness, "0"), "no footer count shows");
     }
 
@@ -575,6 +673,280 @@ mod tests {
             shown(&harness, "jEve data"),
             "Characters opens from the empty state"
         );
+    }
+
+    #[test]
+    fn the_search_matches_eve_names_typed_names_and_systems_in_any_case() {
+        let folders = Folders::new();
+        folders.write_picture_places();
+        folders.type_names();
+        let mut harness = start(&folders);
+        open_section(&mut harness, "Structures");
+
+        type_search(&mut harness, "home fort");
+        assert!(shown(&harness, "Home Fort"), "the EVE name matches");
+        assert!(!shown(&harness, "Perimeter Post"), "other rows are hidden");
+        assert!(
+            shown(&harness, "1 of 4"),
+            "the footer shows the filtered count"
+        );
+
+        replace_search(&mut harness, "HOME RAITARU");
+        assert!(shown(&harness, "Home Fort"), "the saved typed name matches");
+        assert!(!shown(&harness, "Perimeter Post"));
+        assert!(shown(&harness, "1 of 4"));
+
+        replace_search(&mut harness, "pErImEtEr");
+        assert!(shown(&harness, "Perimeter Post"), "the system matches");
+        assert!(!shown(&harness, "Home Fort"));
+        assert!(shown(&harness, "1 of 4"));
+    }
+
+    #[test]
+    fn the_footer_shows_the_filtered_count_until_the_search_is_cleared() {
+        let folders = Folders::new();
+        folders.write_picture_places();
+        folders.type_names();
+        let mut harness = start(&folders);
+        open_section(&mut harness, "Structures");
+
+        type_search(&mut harness, "TA");
+        assert!(shown(&harness, "2 of 4"), "two rows match");
+        assert!(shown(&harness, "Home Fort"));
+        assert!(shown(&harness, "Structure 1035466618000"));
+        assert!(!shown(&harness, "Perimeter Post"));
+
+        press(&mut harness, Key::Escape, 1);
+        assert_eq!(search_text(&harness), "");
+        assert!(shown(&harness, "4"), "the plain count returns");
+        assert!(!shown(&harness, "2 of 4"));
+    }
+
+    #[test]
+    fn a_search_with_no_matches_says_so_and_clear_brings_the_rows_back() {
+        let folders = Folders::new();
+        folders.write_picture_places();
+        folders.type_names();
+        let mut harness = start(&folders);
+        open_section(&mut harness, "Structures");
+
+        type_search(&mut harness, "dodixie");
+        assert!(shown(&harness, "No structures match."));
+        assert!(shown(&harness, "0 of 4"));
+        assert!(!shown(&harness, "Home Fort"), "no row shows");
+        assert!(!shown(&harness, "Structure"), "no table header shows");
+
+        let clear = page_button(&harness, "Clear");
+        assert_eq!(clear.rect().height(), 28.0, "Clear is a full-height button");
+        click_page_button(&mut harness, "Clear");
+        assert_eq!(search_text(&harness), "");
+        assert!(!shown(&harness, "No structures match."));
+        assert!(shown(&harness, "4"));
+        assert!(shown(&harness, "Home Fort"));
+    }
+
+    #[test]
+    fn the_clear_mark_clear_button_and_escape_empty_the_search() {
+        let folders = Folders::new();
+        folders.write_picture_places();
+        folders.type_names();
+        let mut harness = start(&folders);
+        open_section(&mut harness, "Structures");
+
+        type_search(&mut harness, "perimeter");
+        assert_eq!(search_text(&harness), "perimeter");
+        click(&mut harness, "Clear search");
+        assert_eq!(search_text(&harness), "", "the x empties the search");
+        assert!(shown(&harness, "4"));
+        search_node(&harness).type_text("home fort");
+        harness.run_steps(3);
+        assert_eq!(
+            search_text(&harness),
+            "home fort",
+            "the cursor stays in the field"
+        );
+        assert!(shown(&harness, "Home Fort"));
+        assert!(shown(&harness, "1 of 4"));
+
+        replace_search(&mut harness, "dodixie");
+        click_page_button(&mut harness, "Clear");
+        assert_eq!(
+            search_text(&harness),
+            "",
+            "the Clear button empties the search"
+        );
+        assert!(shown(&harness, "4"));
+
+        type_search(&mut harness, "dodixie");
+        press(&mut harness, Key::Escape, 1);
+        assert_eq!(search_text(&harness), "", "Escape empties the search");
+        assert!(shown(&harness, "4"));
+    }
+
+    #[test]
+    fn escape_in_the_search_field_leaves_a_refused_name_in_its_field() {
+        let folders = Folders::new();
+        folders.write_picture_places();
+        folders.type_names();
+        let mut harness = start(&folders);
+        open_section(&mut harness, "Structures");
+        let too_long = "a".repeat(101);
+
+        replace_into(&mut harness, "Home Fort", &too_long);
+        press(&mut harness, Key::Enter, 1);
+        assert_eq!(
+            field_text(&harness, "Home Fort"),
+            too_long,
+            "the refused name stays in its field"
+        );
+
+        type_search(&mut harness, "home fort");
+        assert_eq!(search_text(&harness), "home fort");
+        assert!(shown(&harness, "Home Fort"));
+
+        press(&mut harness, Key::Escape, 1);
+        assert_eq!(
+            search_text(&harness),
+            "",
+            "the first Escape clears the search"
+        );
+        assert_eq!(
+            field_text(&harness, "Home Fort"),
+            too_long,
+            "the refused name stays in its field"
+        );
+
+        press(&mut harness, Key::Escape, 1);
+        assert_eq!(
+            field_text(&harness, "Home Fort"),
+            "Home Raitaru",
+            "the second Escape puts the saved name back"
+        );
+    }
+
+    #[test]
+    fn a_typed_name_is_saved_when_a_search_hides_its_row() {
+        let folders = Folders::new();
+        folders.write_picture_places();
+        folders.type_names();
+        let mut harness = start(&folders);
+        open_section(&mut harness, "Structures");
+
+        type_into(&mut harness, "Perimeter Post", "Perimeter Lab");
+        assert_eq!(
+            folders.store().structure_name(PERIMETER_POST).unwrap(),
+            None,
+            "Enter was not pressed"
+        );
+
+        type_search(&mut harness, "home fort");
+        assert!(!shown(&harness, "Perimeter Post"));
+        assert_eq!(
+            folders
+                .store()
+                .structure_name(PERIMETER_POST)
+                .unwrap()
+                .as_deref(),
+            Some("Perimeter Lab"),
+            "the hidden row's typed name is saved"
+        );
+    }
+
+    #[test]
+    fn a_typed_name_scrolled_out_of_view_is_saved_when_a_search_hides_its_row() {
+        let folders = Folders::new();
+        folders.write_fourteen_places();
+        folders.type_fourteen_names();
+        let mut harness = start(&folders);
+        open_section(&mut harness, "Structures");
+
+        type_into(&mut harness, "Jita - Bleak Forge", "Bleak Yard");
+        assert_eq!(folders.store().structure_name(BLEAK_FORGE).unwrap(), None);
+
+        assert!(
+            !shown(&harness, "Urlen - Storage Depot"),
+            "the last row starts out of view"
+        );
+        let at = rect_of(&harness, "Jita - Moon Drill").center();
+        harness.hover_at(at);
+        harness.run_steps(1);
+        harness.input_mut().events.push(Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, -1_000_000.0),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        });
+        harness.run_steps(60);
+        assert!(
+            shown(&harness, "Urlen - Storage Depot"),
+            "the last row scrolls into view"
+        );
+        assert!(
+            !shown(&harness, "Jita - Bleak Forge"),
+            "the first row is scrolled out of view"
+        );
+
+        type_search(&mut harness, "storage");
+        assert!(!shown(&harness, "Jita - Bleak Forge"));
+        assert_eq!(
+            folders
+                .store()
+                .structure_name(BLEAK_FORGE)
+                .unwrap()
+                .as_deref(),
+            Some("Bleak Yard"),
+            "the hidden row's typed name is saved"
+        );
+    }
+
+    #[test]
+    fn the_structures_card_pictures_show_the_search_field_and_its_states() {
+        let folders = Folders::new();
+        folders.write_fourteen_places();
+        folders.type_fourteen_names();
+        let mut harness = start_at(&folders, vec2(1280.0, 720.0));
+        open_section(&mut harness, "Structures");
+        crate::ui::hide_database_size(&harness);
+        assert!(shown(&harness, "14"), "the footer counts the fourteen rows");
+
+        type_search(&mut harness, "perimeter");
+        assert!(shown(&harness, "3 of 14"), "the search shows three rows");
+        assert!(shown(&harness, "Perimeter - Science Lab"));
+        assert!(shown(&harness, "Perimeter - Defense Line"));
+        assert!(shown(&harness, "Perimeter - Research Tower"));
+        assert!(!shown(&harness, "Jita - Bleak Forge"));
+        harness.remove_cursor();
+        harness.run_steps(2);
+        crate::ui::picture(&mut harness, "settings-structures-filtered");
+
+        replace_search(&mut harness, "dodixie");
+        assert!(shown(&harness, "No structures match."));
+        assert!(shown(&harness, "0 of 14"));
+        harness.remove_cursor();
+        harness.run_steps(2);
+        crate::ui::picture(&mut harness, "settings-structures-no-match");
+
+        harness.set_size(vec2(840.0, 509.0));
+        harness.run_steps(3);
+        replace_search(&mut harness, "");
+        assert_eq!(search_text(&harness), "");
+        assert!(shown(&harness, "14"));
+        press(&mut harness, Key::Enter, 1);
+        harness.remove_cursor();
+        harness.run();
+        crate::ui::picture(&mut harness, "settings-structures-840");
+
+        type_search(&mut harness, "perimeter");
+        assert!(shown(&harness, "3 of 14"));
+        harness.remove_cursor();
+        harness.run_steps(2);
+        crate::ui::picture(&mut harness, "settings-structures-filtered-840");
+
+        replace_search(&mut harness, "dodixie");
+        assert!(shown(&harness, "0 of 14"));
+        harness.remove_cursor();
+        harness.run_steps(2);
+        crate::ui::picture(&mut harness, "settings-structures-no-match-840");
     }
 
     #[test]

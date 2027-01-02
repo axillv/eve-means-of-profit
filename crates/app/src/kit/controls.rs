@@ -14,9 +14,9 @@ use std::sync::Arc;
 
 use egui::epaint::PathStroke;
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Galley, Layout, Margin, Rect,
-    Response, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, TextWrapMode, Ui, UiBuilder,
-    WidgetInfo, WidgetText, WidgetType, pos2, vec2,
+    Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Galley, Key, Layout, Margin,
+    Modifiers, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, TextWrapMode,
+    Ui, UiBuilder, WidgetInfo, WidgetText, WidgetType, pos2, vec2,
 };
 
 use crate::theme::{Style, height, space, text};
@@ -25,6 +25,10 @@ use crate::theme::{Style, height, space, text};
 pub const FIELD_WIDTH: f32 = 120.0;
 /// The side padding of a form field's text, in points.
 const FIELD_PAD: f32 = 8.0;
+/// The room a clearable search field keeps at its right end for the clear mark, in points.
+const CLEAR_WIDTH: f32 = 24.0;
+/// The right text margin of a clearable search field, leaving the clear mark clear of the text.
+const CLEAR_TEXT_RIGHT: i8 = 28;
 /// Half the width of a dropdown field's mark, in points.
 const DROP_HALF: f32 = 4.0;
 /// Half the height of a dropdown field's mark, in points.
@@ -182,6 +186,7 @@ pub fn text_input(
         height::CONTROL,
         text::BODY,
         align,
+        false,
     )
 }
 
@@ -210,12 +215,43 @@ pub fn search_input(
         field_height,
         font,
         Align::Min,
+        false,
+    )
+}
+
+/// Draws a search field like [`search_input`] with an x at its right end while it holds text.
+/// Clicking the x empties the field and leaves the cursor in it. Escape in a focused field empties
+/// it and is consumed, so nothing else reacts to the key.
+pub fn clearable_search_input(
+    ui: &mut Ui,
+    style: &Style,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+    compact: bool,
+) -> Response {
+    let (field_height, font) = if compact {
+        (height::COMPACT, text::LABEL)
+    } else {
+        (height::CONTROL, text::BODY)
+    };
+    input_field(
+        ui,
+        style,
+        text,
+        hint,
+        Some(hint),
+        width,
+        field_height,
+        font,
+        Align::Min,
+        true,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "one field: its text, names, optional hint, width, height, font and alignment"
+    reason = "one field: its text, names, optional hint, width, height, font, alignment and clear mark"
 )]
 fn input_field(
     ui: &mut Ui,
@@ -227,6 +263,7 @@ fn input_field(
     field_height: f32,
     font: text::Text,
     align: Align,
+    clearable: bool,
 ) -> Response {
     let (rect, _) = ui.allocate_exact_size(vec2(width, field_height), Sense::hover());
     paint_field(ui, style, rect, style.line);
@@ -253,11 +290,21 @@ fn input_field(
             .layout(Layout::left_to_right(Align::Center)),
     );
     let current = text.clone();
-    let response = child.add(
+    let margin = if clearable {
+        Margin {
+            left: 8,
+            right: CLEAR_TEXT_RIGHT,
+            top: 0,
+            bottom: 0,
+        }
+    } else {
+        Margin::symmetric(8, 0)
+    };
+    let mut response = child.add(
         TextEdit::singleline(text)
             .font(font.font())
             .text_color(style.text)
-            .frame(Frame::NONE.inner_margin(Margin::symmetric(8, 0)))
+            .frame(Frame::NONE.inner_margin(margin))
             .desired_width(rect.width())
             .min_size(vec2(rect.width(), rect.height()))
             .horizontal_align(align)
@@ -273,6 +320,40 @@ fn input_field(
         info.current_text_value = Some(current.clone());
         info
     });
+    if clearable {
+        if !text.is_empty() {
+            let clear_rect =
+                Rect::from_min_max(pos2(rect.right() - CLEAR_WIDTH, rect.top()), rect.max);
+            let galley = super::text_galley(
+                ui,
+                egui_phosphor::regular::X,
+                style.mute,
+                font.font(),
+                false,
+            );
+            super::paint_centered(ui, clear_rect, galley, style.mute);
+            let clear = ui
+                .interact(clear_rect, response.id.with("clear"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Clear");
+            clear.widget_info(|| {
+                WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Clear search")
+            });
+            if clear.clicked() {
+                text.clear();
+                response.mark_changed();
+                response.request_focus();
+            }
+        }
+        let has_keyboard = response.has_focus() || response.lost_focus();
+        if has_keyboard
+            && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+            && !text.is_empty()
+        {
+            text.clear();
+            response.mark_changed();
+        }
+    }
     response
 }
 
