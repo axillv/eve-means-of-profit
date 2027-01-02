@@ -265,13 +265,13 @@ fn check_key(key: &str) -> Result<()> {
     )))
 }
 
-fn bad_value(key: &str, text: &str) -> StoreError {
+pub(crate) fn bad_value(key: &str, text: &str) -> StoreError {
     StoreError::BadData(format!(
         "setting {key} has the value {text:?}, which is not valid"
     ))
 }
 
-fn read_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+pub(crate) fn read_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(
             "SELECT value FROM app_settings WHERE key = ?1",
@@ -295,7 +295,7 @@ pub(crate) fn settings_with_prefix(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-fn write_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+pub(crate) fn write_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO app_settings (key, value) VALUES (?1, ?2) \
          ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -304,7 +304,7 @@ fn write_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn clear_setting_in(conn: &Connection, key: &str) -> Result<()> {
+pub(crate) fn clear_setting_in(conn: &Connection, key: &str) -> Result<()> {
     conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
     Ok(())
 }

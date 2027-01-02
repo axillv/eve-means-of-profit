@@ -123,6 +123,33 @@ pub fn freight_unit(
     }
 }
 
+/// The price one unit sells at in `mode`: the hub's best buy order, or one step under its
+/// cheapest ask. `None` when there is no such price.
+pub fn sale_price(book: &Book, mode: SellMode) -> Option<Money> {
+    match mode {
+        SellMode::BuyOrders => book
+            .buy
+            .iter()
+            .filter(|order| order.units > 0)
+            .map(|order| order.price)
+            .max(),
+        SellMode::SellOrder => book.best_ask.and_then(one_step_under),
+    }
+}
+
+/// The profit per unit of one listing at `price`, after tax, the list broker fee, the unit
+/// cost and freight; `None` when the sale does not fit.
+pub fn listing_profit(
+    price: Money,
+    unit_cost: Money,
+    unit_freight: Money,
+    tax: Rate,
+    sell_fee: BrokerFee,
+) -> Option<Money> {
+    let sale = sell_order_per_unit(price, sell_fee, tax).ok()?;
+    sale.net.checked_sub(unit_cost)?.checked_sub(unit_freight)
+}
+
 /// Both ways' profit per unit after tax, the list broker fee and freight.
 pub fn unit_profits(
     book: &Book,
@@ -131,20 +158,12 @@ pub fn unit_profits(
     tax: Rate,
     sell_fee: BrokerFee,
 ) -> Ways {
-    let sell_now = book
-        .buy
-        .iter()
-        .filter(|order| order.units > 0)
-        .map(|order| order.price)
-        .max()
-        .and_then(|price| {
-            let sale = instant_sell(price, tax).ok()?;
-            sale.net.checked_sub(unit_cost)?.checked_sub(unit_freight)
-        });
-    let list = book.best_ask.and_then(one_step_under).and_then(|price| {
-        let sale = sell_order_per_unit(price, sell_fee, tax).ok()?;
+    let sell_now = sale_price(book, SellMode::BuyOrders).and_then(|price| {
+        let sale = instant_sell(price, tax).ok()?;
         sale.net.checked_sub(unit_cost)?.checked_sub(unit_freight)
     });
+    let list = sale_price(book, SellMode::SellOrder)
+        .and_then(|price| listing_profit(price, unit_cost, unit_freight, tax, sell_fee));
     Ways { sell_now, list }
 }
 

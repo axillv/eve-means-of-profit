@@ -1343,6 +1343,7 @@ fn draw_table_card(
                     freight: &inputs.freight,
                     values: &inputs.values,
                     ways: &inputs.ways,
+                    stands: &inputs.stands,
                 };
                 restock_view::show(ui, cx, data, &restock_inputs, &mut tabs).shown
             }
@@ -2590,6 +2591,8 @@ mod tests {
         seed_books(&mut shared, &[TRITANIUM], NOW);
         seed_week_history(&mut shared, &[TRITANIUM]);
         let hub = add_hub(&mut shared, "Main", &[TRITANIUM]);
+        // These rates make Tritanium lose money: with no margin the freight still has units to charge.
+        shared.store.set_hub_margin(hub, None).expect("no margin");
         let route = shared
             .store
             .add_route(JITA_SYSTEM, AMARR_SYSTEM)
@@ -3406,6 +3409,8 @@ mod tests {
         seed_books(&mut seeded, &[TRITANIUM], NOW);
         seed_week_history(&mut seeded, &[TRITANIUM]);
         let hub = add_hub(&mut seeded, "Main", &[TRITANIUM]);
+        // These rates make Tritanium lose money: with no margin the freight still has units to charge.
+        seeded.store.set_hub_margin(hub, None).expect("no margin");
         let route = seeded
             .store
             .add_route(JITA_SYSTEM, AMARR_SYSTEM)
@@ -3548,6 +3553,8 @@ mod tests {
         seed_books(&mut shared, &[TRITANIUM], NOW);
         seed_week_history(&mut shared, &[TRITANIUM]);
         let hub = add_hub(&mut shared, "Main", &[TRITANIUM]);
+        // These rates make Tritanium lose money: with no margin the freight still has units to charge.
+        shared.store.set_hub_margin(hub, None).expect("no margin");
         let mut stored = shared.store.hub(hub).expect("the hub");
         stored.hauling = mop_store::hubs::Hauling::OwnRates;
         stored.own_rates = mop_core::freight::RateCard {
