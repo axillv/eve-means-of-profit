@@ -6,6 +6,7 @@ mod build_ui;
 mod buy_list;
 mod characters;
 mod costs;
+mod folder_gate;
 mod history;
 mod invention;
 mod item_panel;
@@ -29,6 +30,7 @@ mod stockpile_edit;
 mod stockpiles;
 mod table;
 mod ui;
+mod whats_new;
 
 /// Frames [`egui_kittest::Harness::run`] may step to settle. The app's worker thread asks for a
 /// repaint as each background job ends, and that request can land on the last of the four frames

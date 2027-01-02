@@ -5,3 +5,4 @@
 {"_key": 60000682, "celestialIndex": 4, "operationID": 9, "orbitID": 40009261, "orbitIndex": 1, "ownerID": 1000007, "solarSystemID": 30000145, "typeID": 4023, "useOperationName": true}
 {"_key": 60002212, "celestialIndex": 4, "operationID": 20, "orbitID": 40319255, "orbitIndex": 1, "ownerID": 1000019, "solarSystemID": 30005038, "typeID": 1529, "useOperationName": true}
 {"_key": 60015187, "operationID": 121, "orbitID": 40488503, "ownerID": 1000438, "solarSystemID": 30100000, "typeID": 78334, "useOperationName": true}
+{"_key": 60008494, "celestialIndex": 8, "operationID": 132, "orbitID": 40000001, "ownerID": 1000061, "solarSystemID": 30002187, "useOperationName": true}

@@ -668,6 +668,39 @@ DROP TABLE net_worth_imported;
 ALTER TABLE net_worth_imported_new RENAME TO net_worth_imported;
 ";
 
+/// The character skills step of the user database layout: each character's skill levels and NPC
+/// standings with the times they were read, a hub's chosen seller and each plan item's chosen
+/// inventor. Old fee settings and invention skill settings stay as they are.
+const CHARACTER_SKILLS_LAYOUT: &str = "
+CREATE TABLE character_skills (
+    character_id INTEGER NOT NULL CHECK (character_id > 0),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    level INTEGER NOT NULL CHECK (level BETWEEN 0 AND 5),
+    PRIMARY KEY (character_id, type_id)
+) WITHOUT ROWID;
+CREATE TABLE character_standings (
+    character_id INTEGER NOT NULL CHECK (character_id > 0),
+    kind TEXT NOT NULL CHECK (kind IN ('agent', 'npc_corp', 'faction')),
+    from_id INTEGER NOT NULL CHECK (from_id > 0),
+    hundredths INTEGER NOT NULL CHECK (hundredths BETWEEN -1000 AND 1000),
+    PRIMARY KEY (character_id, kind, from_id)
+) WITHOUT ROWID;
+CREATE TABLE character_skill_reads (
+    character_id INTEGER PRIMARY KEY CHECK (character_id > 0),
+    name TEXT NOT NULL CHECK (length(name) > 0),
+    skills_at INTEGER,
+    standings_at INTEGER,
+    attempt_at INTEGER
+);
+ALTER TABLE hubs ADD COLUMN seller INTEGER CHECK (seller IS NULL OR seller > 0);
+CREATE TABLE plan_inventors (
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    character_id INTEGER NOT NULL CHECK (character_id >= 0),
+    PRIMARY KEY (plan_id, type_id)
+) WITHOUT ROWID;
+";
+
 /// The route ends step of the user database layout: either end of a freight route is a system
 /// (kind 0) or a region (kind 1), and `from_system` or `to_system` holds that id. Region ids and
 /// system ids come from disjoint ranges of the game data, so the unique pair of ids stays correct
@@ -717,6 +750,10 @@ const STEPS: &[Step] = &[
     },
     Step {
         sql: NEGATIVE_CONTRACTS_LAYOUT,
+        after: None,
+    },
+    Step {
+        sql: CHARACTER_SKILLS_LAYOUT,
         after: None,
     },
     route_ends_step(),

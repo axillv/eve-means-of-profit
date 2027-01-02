@@ -69,6 +69,7 @@ struct Folders {
     _dir: TempDir,
     data: PathBuf,
     cache: PathBuf,
+    config: PathBuf,
 }
 
 impl Folders {
@@ -76,12 +77,15 @@ impl Folders {
         let dir = TempDir::new().unwrap();
         let data = dir.path().join("data");
         let cache = dir.path().join("cache");
+        let config = dir.path().join("config");
         fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&config).unwrap();
         import(&fixture(), &data.join("sde.sqlite")).unwrap();
         let folders = Self {
             _dir: dir,
             data,
             cache,
+            config,
         };
         // The daily check is not due: the store says it ran today.
         let mut store = folders.store();
@@ -112,6 +116,18 @@ fn start(folders: &Folders) -> Harness<'static, App> {
 }
 
 fn start_at(folders: &Folders, size: egui::Vec2) -> Harness<'static, App> {
+    let mut harness = start_before_setup(folders, size);
+    click(&mut harness, Page::Setup.label());
+    assert!(shown(&harness, "Prices"), "the section list shows");
+    assert!(
+        shown(&harness, MARKET_DATA_OPENS),
+        "Market data opens first"
+    );
+    harness
+}
+
+/// The app with its start-up done and Setup not yet opened.
+fn start_before_setup(folders: &Folders, size: egui::Vec2) -> Harness<'static, App> {
     let config = AppConfig {
         data_dir: folders.data.clone(),
         cache_dir: folders.cache.clone(),
@@ -123,12 +139,6 @@ fn start_at(folders: &Folders, size: egui::Vec2) -> Harness<'static, App> {
     let mut harness = crate::ui::start_app(size, config);
     crate::ui::wait_for_app(&mut harness);
     harness.run_steps(2);
-    click(&mut harness, Page::Setup.label());
-    assert!(shown(&harness, "Prices"), "the section list shows");
-    assert!(
-        shown(&harness, MARKET_DATA_OPENS),
-        "Market data opens first"
-    );
     harness
 }
 
@@ -315,6 +325,7 @@ fn every_section_opens_its_body() {
         ("Structures", "No structures yet."),
         ("Display", "Interface size"),
         ("Markets", "Flag limits"),
+        ("Data and logs", "Data folder"),
         ("About", "EVE sign-up"),
     ];
     for (section, body) in sections {
@@ -334,7 +345,7 @@ fn the_title_and_the_section_list_stay_while_a_section_scrolls() {
     open_section(&mut harness, "Display");
     let at = harness.get_by_label("Interface size").rect();
     let list = harness.get_by_label("Market data").rect();
-    reveal_nth(&mut harness, "Save log file", 0);
+    reveal_nth(&mut harness, "Check now", 0);
     harness.run_steps(20);
     assert!(
         harness.get_by_label("Interface size").rect().top() < at.top(),

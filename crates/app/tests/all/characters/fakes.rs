@@ -1,5 +1,8 @@
+use std::collections::BTreeMap;
+
 use mop_esi::error::EsiError;
 use mop_esi::http::{Http, HttpResponse};
+use mop_esi::skills::{CharacterSkills, NpcStanding};
 
 use super::*;
 
@@ -99,6 +102,8 @@ pub(super) struct Log {
     pub(super) removed: Vec<u64>,
     pub(super) opened: Vec<String>,
     pub(super) begun: usize,
+    /// Each character whose skills and standings the app read, in order.
+    pub(super) skills_reads: Vec<u64>,
     /// The scopes each `begin_login_with` asked for, in order.
     pub(super) scopes: Vec<Vec<String>>,
     pub(super) keychain: usize,
@@ -130,6 +135,12 @@ pub(super) struct FakeEve {
     pub(super) cancels_alone: bool,
     /// The fake's wait for the browser panics.
     pub(super) panics: bool,
+    /// While set, reading skills and standings is refused for missing permission.
+    pub(super) skills_fail: Arc<AtomicBool>,
+    /// What the next finished login returns, when not the default new Gamma.
+    pub(super) finish_character: Option<Character>,
+    /// The fake's login fails because the PC clock is this many seconds ahead.
+    pub(super) clock_ahead: Option<u64>,
     pub(super) log: Arc<Mutex<Log>>,
 }
 
@@ -149,6 +160,9 @@ impl FakeEve {
             hold: Arc::new(AtomicBool::new(false)),
             cancels_alone: false,
             panics: false,
+            skills_fail: Arc::new(AtomicBool::new(false)),
+            finish_character: None,
+            clock_ahead: None,
             log: Arc::new(Mutex::new(Log::default())),
         }
     }
@@ -204,7 +218,13 @@ impl EveAccess for FakeEve {
         if code != "the code" {
             return Err(EsiError::StateMismatch);
         }
-        Ok(character(GAMMA, "Gamma", Login::Ok))
+        if let Some(seconds) = self.clock_ahead {
+            return Err(EsiError::ClockAhead { seconds });
+        }
+        Ok(self
+            .finish_character
+            .clone()
+            .unwrap_or_else(|| character(GAMMA, "Gamma", Login::Ok)))
     }
 
     fn let_keychain_ask(&mut self, may: bool) {
@@ -239,6 +259,27 @@ impl EveAccess for FakeEve {
 
     fn take_unsaved(&mut self) -> Vec<UnsavedLogin> {
         std::mem::take(&mut *self.unsaved.lock().expect("the unsaved logins"))
+    }
+
+    fn read_skills_and_standings(
+        &mut self,
+        character_id: u64,
+        _now: i64,
+    ) -> Result<(CharacterSkills, Vec<NpcStanding>), EsiError> {
+        self.write(|log| log.skills_reads.push(character_id));
+        if self.skills_fail.load(Ordering::Relaxed) {
+            Err(EsiError::NoPermission {
+                permission: "Skills",
+            })
+        } else {
+            Ok((
+                CharacterSkills {
+                    levels: BTreeMap::new(),
+                    total_sp: 0,
+                },
+                Vec::new(),
+            ))
+        }
     }
 
     fn name_structures(

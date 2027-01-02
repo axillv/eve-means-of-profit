@@ -6,6 +6,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::UpdateError;
+use crate::release::Platform;
+
+/// The file in the keep folder that names the kept program when it is a plain Linux program. Its
+/// content is the kept program's file name.
+pub const KEPT_PLAIN: &str = "kept-plain";
 
 /// The system the app is running on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +27,8 @@ pub enum Target {
     Windows(PathBuf),
     /// The AppImage file that was started.
     AppImage(PathBuf),
+    /// The plain Linux program file that was started.
+    LinuxProgram(PathBuf),
     /// The `.app` bundle folder that was started.
     MacApp(PathBuf),
 }
@@ -39,6 +46,7 @@ impl Target {
         Target::from_parts(
             system,
             std::env::var_os("APPIMAGE"),
+            std::env::var_os("APPDIR"),
             std::env::current_exe(),
             std::env::home_dir(),
         )
@@ -48,6 +56,7 @@ impl Target {
     pub fn from_parts(
         system: System,
         appimage: Option<OsString>,
+        appdir: Option<OsString>,
         exe: io::Result<PathBuf>,
         home: Option<PathBuf>,
     ) -> Result<Target, UpdateError> {
@@ -65,20 +74,95 @@ impl Target {
                 }
                 Ok(Target::MacApp(bundle))
             }
-            System::Other => match appimage {
-                Some(path) if Path::new(&path).is_absolute() => {
-                    Ok(Target::AppImage(PathBuf::from(path)))
-                }
-                _ => Err(UpdateError::NotARelease),
-            },
+            System::Other => linux_target(appimage, appdir, exe),
+        }
+    }
+
+    /// The release file that updates this program.
+    pub fn platform(&self) -> Platform {
+        match self {
+            Target::Windows(_) => Platform::Windows,
+            Target::AppImage(_) => Platform::LinuxAppImage,
+            Target::LinuxProgram(_) => Platform::LinuxPlain,
+            Target::MacApp(_) => Platform::MacApp,
         }
     }
 
     /// The file or bundle the player started.
     pub fn program(&self) -> &Path {
         match self {
-            Target::Windows(path) | Target::AppImage(path) | Target::MacApp(path) => path,
+            Target::Windows(path)
+            | Target::AppImage(path)
+            | Target::LinuxProgram(path)
+            | Target::MacApp(path) => path,
         }
+    }
+}
+
+/// The Linux rule. The AppImage runtime sets `APPIMAGE` to the file that was started and `APPDIR`
+/// to the folder it mounted. Programs started from an AppImage inherit both, so `APPIMAGE` is this
+/// app's own file only when this program runs from inside `APPDIR`. Otherwise an update would
+/// overwrite another app's file.
+fn linux_target(
+    appimage: Option<OsString>,
+    appdir: Option<OsString>,
+    exe: io::Result<PathBuf>,
+) -> Result<Target, UpdateError> {
+    let Some(appimage) = appimage.map(PathBuf::from) else {
+        let exe = exe.map_err(|error| UpdateError::Io(error.to_string()))?;
+        return plain_program(exe);
+    };
+    if !appimage.is_absolute() {
+        return Err(UpdateError::NotARelease);
+    }
+    let appdir = appdir.map(PathBuf::from).filter(|dir| dir.is_absolute());
+    if let (Some(appdir), Ok(exe)) = (appdir, exe)
+        && !lies_inside(&without_deleted_mark(exe.clone()), &appdir)
+    {
+        return plain_program(exe);
+    }
+    Ok(Target::AppImage(appimage))
+}
+
+/// The plain program at `exe`, which must be an absolute path.
+fn plain_program(exe: PathBuf) -> Result<Target, UpdateError> {
+    let exe = without_deleted_mark(exe);
+    if exe.is_absolute() {
+        Ok(Target::LinuxProgram(exe))
+    } else {
+        Err(UpdateError::NotARelease)
+    }
+}
+
+/// Whether `path` is inside `folder`, comparing the real paths where they can be resolved.
+fn lies_inside(path: &Path, folder: &Path) -> bool {
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_error| path.to_path_buf());
+    real(path).starts_with(real(folder))
+}
+
+/// Linux reports a running program whose file was replaced as `<path> (deleted)`. This gives the
+/// path without that mark, so a second update in one session still replaces the real file.
+#[cfg(unix)]
+fn without_deleted_mark(exe: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut bytes = exe.into_os_string().into_vec();
+    if let Some(length) = bytes.strip_suffix(b" (deleted)").map(<[u8]>::len) {
+        bytes.truncate(length);
+    }
+    PathBuf::from(OsString::from_vec(bytes))
+}
+
+/// The same rule where paths are not bytes. Only tests of the Linux rule reach it there.
+#[cfg(not(unix))]
+fn without_deleted_mark(exe: PathBuf) -> PathBuf {
+    let stripped = exe
+        .to_str()
+        .and_then(|text| text.strip_suffix(" (deleted)"))
+        .map(PathBuf::from);
+    match stripped {
+        Some(path) => path,
+        None => exe,
     }
 }
 
@@ -116,8 +200,9 @@ fn has_translocation_component(bundle: &Path) -> bool {
 /// Puts `new_program` in place of `target`'s program, first copying the old program into
 /// `keep_old_in` when it is given.
 ///
-/// The first failure wins. A failed AppImage replacement removes its `.new` file and leaves the
-/// running program as it was.
+/// The first failure wins. A failed replacement of an AppImage or a plain Linux program removes its
+/// `.new` file and leaves the running program as it was. On Linux the keep folder also records which
+/// kind was kept, for [`kept_fits`].
 pub fn install(
     new_program: &Path,
     target: &Target,
@@ -129,10 +214,62 @@ pub fn install(
             replace_running(new_program, target.program())
         }
         Target::AppImage(program) => {
-            keep_if_given(target.program(), keep_old_in)?;
-            install_appimage(new_program, program)
+            if let Some(dir) = keep_old_in {
+                keep_linux(program, dir)?;
+                unmark_plain(dir)?;
+            }
+            replace_by_rename(new_program, program)
+        }
+        Target::LinuxProgram(program) => {
+            if let Some(dir) = keep_old_in {
+                keep_linux(program, dir)?;
+                mark_plain(dir, file_name(program)?)?;
+            }
+            replace_by_rename(new_program, program)
         }
         Target::MacApp(bundle) => install_mac(new_program, bundle, keep_old_in),
+    }
+}
+
+/// Whether the copy called `kept_name` in `keep_dir` is of the same kind as `target`, so that a
+/// rollback never puts an AppImage in place of a plain program or the reverse. A copy without the
+/// plain mark counts as an AppImage, as older versions kept only those on Linux.
+pub fn kept_fits(keep_dir: &Path, kept_name: &OsStr, target: &Target) -> bool {
+    let marked_plain = || {
+        fs::read(keep_dir.join(KEPT_PLAIN)).is_ok_and(|held| held == kept_name.as_encoded_bytes())
+    };
+    match target {
+        Target::LinuxProgram(_) => marked_plain(),
+        Target::AppImage(_) => !marked_plain(),
+        Target::Windows(_) | Target::MacApp(_) => true,
+    }
+}
+
+/// [`keep_old`] for the Linux kinds. A program that has the mark's own name is refused, since the
+/// mark would overwrite or remove its kept copy.
+fn keep_linux(program: &Path, dir: &Path) -> Result<(), UpdateError> {
+    if file_name(program)? == OsStr::new(KEPT_PLAIN) {
+        return Err(UpdateError::Io(format!(
+            "{}: rename the program, the app uses this name itself",
+            program.display()
+        )));
+    }
+    keep_old(program, dir)
+}
+
+/// Records in `dir` that the kept copy called `name` is a plain Linux program.
+fn mark_plain(dir: &Path, name: &OsStr) -> Result<(), UpdateError> {
+    let mark = dir.join(KEPT_PLAIN);
+    fs::write(&mark, name.as_encoded_bytes()).map_err(|error| io_error(&mark, &error))
+}
+
+/// Removes the plain mark in `dir`; there not being one is fine.
+fn unmark_plain(dir: &Path) -> Result<(), UpdateError> {
+    let mark = dir.join(KEPT_PLAIN);
+    match fs::remove_file(&mark) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error(&mark, &error)),
     }
 }
 
@@ -246,8 +383,9 @@ pub fn remove_replaced(target: &Target) {
     drop(fs::remove_file(folder_of(program).join(name)));
 }
 
-/// Copies `new_program` beside `program`, makes it executable, and renames it over `program`.
-fn install_appimage(new_program: &Path, program: &Path) -> Result<(), UpdateError> {
+/// Copies `new_program` beside `program`, makes it executable, syncs it, and renames it over
+/// `program`. The program's path is never left empty.
+fn replace_by_rename(new_program: &Path, program: &Path) -> Result<(), UpdateError> {
     let folder = folder_of(program);
     let new_file = folder.join(new_file_name(program)?);
     let result = copy_new(new_program, &new_file, folder).and_then(|()| {
@@ -259,7 +397,7 @@ fn install_appimage(new_program: &Path, program: &Path) -> Result<(), UpdateErro
     result
 }
 
-/// Copies `new_program` to `new_file` and, on Unix, gives it the executable mode.
+/// Copies `new_program` to `new_file`, on Unix gives it the executable mode, and syncs it.
 fn copy_new(new_program: &Path, new_file: &Path, folder: &Path) -> Result<(), UpdateError> {
     fs::copy(new_program, new_file).map_err(|error| file_error(new_file, folder, &error))?;
     #[cfg(unix)]
@@ -268,7 +406,11 @@ fn copy_new(new_program: &Path, new_file: &Path, folder: &Path) -> Result<(), Up
         fs::set_permissions(new_file, fs::Permissions::from_mode(0o755))
             .map_err(|error| file_error(new_file, folder, &error))?;
     }
-    Ok(())
+    fs::File::options()
+        .write(true)
+        .open(new_file)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| file_error(new_file, folder, &error))
 }
 
 /// Removes the `.new` file after a failed replacement. The first failure is the one reported.
@@ -569,6 +711,7 @@ fn mac_error(path: &Path, folder: &Path, error: &io::Error) -> UpdateError {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     #[cfg(unix)]
     use std::ffi::OsString;
     use std::fs;
@@ -578,10 +721,11 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        System, Target, copy_and_sync, install, remove_replaced, replace_windows_program,
-        replace_windows_program_with,
+        System, Target, copy_and_sync, install, kept_fits, remove_replaced,
+        replace_windows_program, replace_windows_program_with,
     };
     use crate::UpdateError;
+    use crate::release::Platform;
 
     /// A temp folder with `apps/eve.AppImage` holding `b"old"` and `dl/new` holding `b"new"`.
     struct App {
@@ -645,6 +789,239 @@ mod tests {
         assert_eq!(install(&kept, &app.target(), None), Ok(()));
         assert_eq!(fs::read(&app.program).unwrap(), b"old");
         assert!(!app.dir.path().join("apps/.eve.AppImage.new").exists());
+    }
+
+    impl App {
+        /// The same folder holding a plain program instead of an AppImage.
+        fn plain() -> Self {
+            let mut app = Self::new();
+            let program = app.program.with_file_name("eve-means-of-profit");
+            fs::rename(&app.program, &program).unwrap();
+            app.program = program;
+            app
+        }
+
+        fn plain_target(&self) -> Target {
+            Target::LinuxProgram(self.program.clone())
+        }
+
+        fn new_file(&self) -> PathBuf {
+            self.dir.path().join("apps/.eve-means-of-profit.new")
+        }
+    }
+
+    #[test]
+    fn a_plain_program_is_replaced_and_rolled_back() {
+        let app = App::plain();
+        let keep = app.keep();
+        assert_eq!(
+            install(&app.new_program, &app.plain_target(), Some(&keep)),
+            Ok(())
+        );
+        assert_eq!(fs::read(&app.program).unwrap(), b"new");
+        let kept = keep.join("eve-means-of-profit");
+        assert_eq!(fs::read(&kept).unwrap(), b"old");
+        assert!(!app.new_file().exists());
+
+        assert_eq!(install(&kept, &app.plain_target(), None), Ok(()));
+        assert_eq!(fs::read(&app.program).unwrap(), b"old");
+        assert!(!app.new_file().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_plain_program_is_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let app = App::plain();
+        fs::set_permissions(&app.new_program, fs::Permissions::from_mode(0o444)).unwrap();
+        install(&app.new_program, &app.plain_target(), None).unwrap();
+        let mode = fs::metadata(&app.program).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+
+    #[test]
+    fn a_missing_new_plain_program_leaves_the_old_one() {
+        let app = App::plain();
+        let missing = app.dir.path().join("dl/missing");
+        assert!(matches!(
+            install(&missing, &app.plain_target(), None),
+            Err(UpdateError::Io(_))
+        ));
+        assert_eq!(fs::read(&app.program).unwrap(), b"old");
+        assert!(!app.new_file().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_program_in_a_read_only_folder_stays() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if running_as_root() {
+            println!("skipping the read-only folder test: root ignores file modes");
+            return;
+        }
+        let app = App::plain();
+        let folder = app.program.parent().unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = install(&app.new_program, &app.plain_target(), None);
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            result,
+            Err(UpdateError::ReadOnlyFolder(folder.to_path_buf()))
+        );
+        assert_eq!(fs::read(&app.program).unwrap(), b"old");
+        assert!(!app.new_file().exists());
+    }
+
+    const PLAIN_NAME: &str = "eve-means-of-profit";
+    const APPIMAGE_NAME: &str = "eve.AppImage";
+
+    fn fits(keep: &Path, name: &str, target: &Target) -> bool {
+        kept_fits(keep, OsStr::new(name), target)
+    }
+
+    #[test]
+    fn a_kept_plain_program_fits_only_a_plain_program() {
+        let app = App::plain();
+        let keep = app.keep();
+        install(&app.new_program, &app.plain_target(), Some(&keep)).unwrap();
+
+        assert_eq!(
+            fs::read(keep.join("kept-plain")).unwrap(),
+            b"eve-means-of-profit"
+        );
+        assert!(fits(&keep, PLAIN_NAME, &app.plain_target()));
+        assert!(!fits(&keep, PLAIN_NAME, &app.target()));
+
+        let kept = keep.join(PLAIN_NAME);
+        assert_eq!(install(&kept, &app.plain_target(), None), Ok(()));
+        assert_eq!(fs::read(&app.program).unwrap(), b"old");
+        assert!(fits(&keep, PLAIN_NAME, &app.plain_target()));
+    }
+
+    #[test]
+    fn a_kept_appimage_fits_only_an_appimage() {
+        let app = App::new();
+        let keep = app.keep();
+        install(&app.new_program, &app.target(), Some(&keep)).unwrap();
+
+        assert!(!keep.join("kept-plain").exists());
+        assert!(fits(&keep, APPIMAGE_NAME, &app.target()));
+        assert!(!fits(&keep, APPIMAGE_NAME, &app.plain_target()));
+
+        let kept = keep.join(APPIMAGE_NAME);
+        assert_eq!(install(&kept, &app.target(), None), Ok(()));
+        assert_eq!(fs::read(&app.program).unwrap(), b"old");
+    }
+
+    #[test]
+    fn keeping_an_appimage_after_a_plain_program_removes_the_mark() {
+        let plain = App::plain();
+        let appimage = App::new();
+        let keep = plain.keep();
+        install(&plain.new_program, &plain.plain_target(), Some(&keep)).unwrap();
+        install(&appimage.new_program, &appimage.target(), Some(&keep)).unwrap();
+
+        assert!(!keep.join("kept-plain").exists());
+        assert!(fits(&keep, APPIMAGE_NAME, &appimage.target()));
+        assert!(!fits(&keep, APPIMAGE_NAME, &plain.plain_target()));
+        assert!(!fits(&keep, PLAIN_NAME, &plain.plain_target()));
+    }
+
+    #[test]
+    fn keeping_a_plain_program_after_an_appimage_marks_only_its_name() {
+        let appimage = App::new();
+        let plain = App::plain();
+        let keep = appimage.keep();
+        install(&appimage.new_program, &appimage.target(), Some(&keep)).unwrap();
+        install(&plain.new_program, &plain.plain_target(), Some(&keep)).unwrap();
+
+        assert!(fits(&keep, PLAIN_NAME, &plain.plain_target()));
+        assert!(!fits(&keep, PLAIN_NAME, &appimage.target()));
+        // The mark names another file, so it says nothing about the AppImage's copy.
+        assert!(fits(&keep, APPIMAGE_NAME, &appimage.target()));
+        assert!(!fits(&keep, APPIMAGE_NAME, &plain.plain_target()));
+    }
+
+    #[test]
+    fn a_missing_or_stale_mark_counts_as_an_appimage() {
+        let app = App::new();
+        let keep = app.keep();
+        assert!(fits(&keep, APPIMAGE_NAME, &app.target()));
+        assert!(!fits(&keep, APPIMAGE_NAME, &app.plain_target()));
+
+        fs::create_dir_all(&keep).unwrap();
+        for held in [
+            "other",
+            "eve.AppImage.old",
+            "eve.AppImag",
+            "eve.AppImage\n",
+            "",
+        ] {
+            fs::write(keep.join("kept-plain"), held).unwrap();
+            assert!(fits(&keep, APPIMAGE_NAME, &app.target()), "{held:?}");
+            assert!(!fits(&keep, APPIMAGE_NAME, &app.plain_target()), "{held:?}");
+        }
+    }
+
+    #[test]
+    fn windows_and_mac_copies_always_fit() {
+        let app = App::new();
+        let keep = app.keep();
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(keep.join("kept-plain"), "eve.exe").unwrap();
+        for target in [
+            Target::Windows(PathBuf::from("eve.exe")),
+            Target::MacApp(PathBuf::from("EVE.app")),
+        ] {
+            assert!(fits(&keep, "eve.exe", &target), "{target:?}");
+            assert!(fits(&keep, "EVE.app", &target), "{target:?}");
+        }
+    }
+
+    #[test]
+    fn a_mark_that_cannot_be_written_or_removed_stops_before_the_program() {
+        for (app, plain) in [(App::plain(), true), (App::new(), false)] {
+            let keep = app.keep();
+            let mark = keep.join("kept-plain");
+            fs::create_dir_all(&mark).unwrap();
+            let target = if plain {
+                app.plain_target()
+            } else {
+                app.target()
+            };
+
+            let error = install(&app.new_program, &target, Some(&keep)).unwrap_err();
+
+            let UpdateError::Io(text) = error else {
+                panic!("expected Io, got {error:?}");
+            };
+            assert!(
+                text.starts_with(&mark.display().to_string()),
+                "{text:?} should name {mark:?}"
+            );
+            assert_eq!(fs::read(&app.program).unwrap(), b"old");
+            let folder = app.program.parent().unwrap();
+            assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_program_named_like_the_mark_is_refused() {
+        let app = App::new();
+        let program = app.program.with_file_name("kept-plain");
+        fs::rename(&app.program, &program).unwrap();
+        let keep = app.keep();
+        for target in [
+            Target::LinuxProgram(program.clone()),
+            Target::AppImage(program.clone()),
+        ] {
+            let result = install(&app.new_program, &target, Some(&keep));
+            assert!(matches!(result, Err(UpdateError::Io(_))), "{result:?}");
+            assert_eq!(fs::read(&program).unwrap(), b"old");
+            assert!(!keep.exists());
+        }
     }
 
     #[test]
@@ -892,6 +1269,7 @@ mod tests {
             Target::from_parts(
                 System::Other,
                 Some(OsString::from("/home/pilot/Apps/eve.AppImage")),
+                None,
                 Ok(exe.clone()),
                 None,
             ),
@@ -903,15 +1281,192 @@ mod tests {
             Target::from_parts(
                 System::Other,
                 Some(OsString::from("eve.AppImage")),
+                None,
                 Ok(exe.clone()),
                 None,
             ),
             Err(UpdateError::NotARelease)
         );
         assert_eq!(
-            Target::from_parts(System::Other, None, Ok(exe), None),
+            Target::from_parts(System::Other, None, None, Ok(exe.clone()), None),
+            Ok(Target::LinuxProgram(exe))
+        );
+    }
+
+    #[cfg(unix)]
+    fn linux(
+        appimage: Option<&str>,
+        appdir: Option<&str>,
+        exe: io::Result<PathBuf>,
+    ) -> Result<Target, UpdateError> {
+        Target::from_parts(
+            System::Other,
+            appimage.map(OsString::from),
+            appdir.map(OsString::from),
+            exe,
+            None,
+        )
+    }
+
+    #[cfg(unix)]
+    fn plain(path: &str) -> Target {
+        Target::LinuxProgram(PathBuf::from(path))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_appimage_the_running_program_is_the_target() {
+        let exe = "/home/pilot/eve/eve-means-of-profit";
+        assert_eq!(linux(None, None, Ok(PathBuf::from(exe))), Ok(plain(exe)));
+        assert_eq!(
+            linux(None, Some("/tmp/.mount_x"), Ok(PathBuf::from(exe))),
+            Ok(plain(exe))
+        );
+        assert_eq!(
+            linux(None, None, Ok(PathBuf::from("eve-means-of-profit"))),
             Err(UpdateError::NotARelease)
         );
+        assert_eq!(
+            linux(None, None, Err(io::Error::other("gone"))),
+            Err(UpdateError::Io("gone".to_owned()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_programs_deleted_mark_is_stripped() {
+        for (reported, path) in [
+            ("/opt/eve (deleted)", "/opt/eve"),
+            ("/opt/eve (deleted) (deleted)", "/opt/eve (deleted)"),
+            ("/opt/eve(deleted)", "/opt/eve(deleted)"),
+            ("/opt/eve (deleted) 2", "/opt/eve (deleted) 2"),
+            ("/opt/a (deleted)/eve", "/opt/a (deleted)/eve"),
+        ] {
+            assert_eq!(
+                linux(None, None, Ok(PathBuf::from(reported))),
+                Ok(plain(path)),
+                "{reported:?}"
+            );
+        }
+        assert_eq!(
+            linux(
+                Some("/apps/terminal.AppImage"),
+                Some("/tmp/.mount_term"),
+                Ok(PathBuf::from("/opt/eve (deleted)")),
+            ),
+            Ok(plain("/opt/eve"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_inside_appdir_updates_its_appimage() {
+        let appimage = "/home/pilot/eve.AppImage";
+        let own = Ok(Target::AppImage(PathBuf::from(appimage)));
+        let inside = PathBuf::from("/tmp/.mount_eve/usr/bin/eve-means-of-profit");
+        assert_eq!(
+            linux(Some(appimage), Some("/tmp/.mount_eve"), Ok(inside.clone())),
+            own
+        );
+        assert_eq!(linux(Some(appimage), None, Ok(inside.clone())), own);
+        assert_eq!(
+            linux(Some(appimage), Some("mount"), Ok(inside.clone())),
+            own
+        );
+        assert_eq!(linux(Some(appimage), Some(""), Ok(inside)), own);
+        assert_eq!(
+            linux(
+                Some(appimage),
+                Some("/tmp/.mount_eve"),
+                Err(io::Error::other("gone")),
+            ),
+            own
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_inherited_appimage_is_never_the_target() {
+        let other = "/apps/terminal.AppImage";
+        for exe in [
+            "/home/pilot/eve/eve-means-of-profit",
+            "/tmp/.mount_terminal/eve-means-of-profit",
+        ] {
+            assert_eq!(
+                linux(
+                    Some(other),
+                    Some("/tmp/.mount_term"),
+                    Ok(PathBuf::from(exe))
+                ),
+                Ok(plain(exe)),
+                "{exe:?}"
+            );
+        }
+        assert_eq!(
+            linux(
+                Some(other),
+                Some("/tmp/.mount_term"),
+                Ok(PathBuf::from("eve-means-of-profit")),
+            ),
+            Err(UpdateError::NotARelease)
+        );
+        assert_eq!(
+            linux(
+                Some("terminal.AppImage"),
+                Some("/tmp/.mount_term"),
+                Ok(PathBuf::from("/opt/eve")),
+            ),
+            Err(UpdateError::NotARelease)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn appdir_is_compared_by_real_path() {
+        let dir = TempDir::new().unwrap();
+        let mount = dir.path().join("mount");
+        fs::create_dir(&mount).unwrap();
+        let exe = mount.join("eve-means-of-profit");
+        fs::write(&exe, b"program").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&mount, &link).unwrap();
+        let appimage = "/home/pilot/eve.AppImage";
+        let own = Ok(Target::AppImage(PathBuf::from(appimage)));
+
+        assert_eq!(linux(Some(appimage), link.to_str(), Ok(exe)), own);
+        assert_eq!(
+            linux(
+                Some(appimage),
+                mount.to_str(),
+                Ok(link.join("eve-means-of-profit")),
+            ),
+            own
+        );
+
+        // A link inside the folder that leads out of it is not inside it.
+        let outside = dir.path().join("outside");
+        fs::write(&outside, b"program").unwrap();
+        let escape = mount.join("escape");
+        std::os::unix::fs::symlink(&outside, &escape).unwrap();
+        assert_eq!(
+            linux(Some(appimage), mount.to_str(), Ok(escape.clone())),
+            Ok(Target::LinuxProgram(escape))
+        );
+    }
+
+    #[test]
+    fn each_target_names_its_release_file() {
+        let path = PathBuf::from("eve");
+        assert_eq!(Target::Windows(path.clone()).platform(), Platform::Windows);
+        assert_eq!(
+            Target::AppImage(path.clone()).platform(),
+            Platform::LinuxAppImage
+        );
+        assert_eq!(
+            Target::LinuxProgram(path.clone()).platform(),
+            Platform::LinuxPlain
+        );
+        assert_eq!(Target::MacApp(path).platform(), Platform::MacApp);
     }
 
     #[test]
@@ -919,6 +1474,7 @@ mod tests {
         assert_eq!(
             Target::from_parts(
                 System::Windows,
+                None,
                 None,
                 Ok(PathBuf::from("C:/Games/eve.exe")),
                 None,
@@ -936,6 +1492,7 @@ mod tests {
             Target::from_parts(
                 System::Mac,
                 None,
+                None,
                 Ok(PathBuf::from(exe)),
                 Some(PathBuf::from("/Users/pilot")),
             ),
@@ -945,6 +1502,7 @@ mod tests {
             Target::from_parts(
                 System::Mac,
                 Some(OsString::from("/opt/eve.AppImage")),
+                None,
                 Ok(PathBuf::from(format!(
                     "{bundle}/Contents/MacOS/eve-means-of-profit"
                 ))),
@@ -967,7 +1525,7 @@ mod tests {
             "/Applications/EVE.app/Contents/MacOS/sub/eve-means-of-profit",
         ] {
             assert_eq!(
-                Target::from_parts(System::Mac, None, Ok(PathBuf::from(exe)), None),
+                Target::from_parts(System::Mac, None, None, Ok(PathBuf::from(exe)), None),
                 Err(UpdateError::NotARelease),
                 "{exe:?} should be refused"
             );
@@ -997,7 +1555,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                Target::from_parts(System::Mac, None, Ok(PathBuf::from(exe)), home,),
+                Target::from_parts(System::Mac, None, None, Ok(PathBuf::from(exe)), home,),
                 Err(UpdateError::MoveToApplications),
                 "{exe:?} should be sent to Applications"
             );
@@ -1016,6 +1574,7 @@ mod tests {
                 Target::from_parts(
                     System::Mac,
                     None,
+                    None,
                     Ok(PathBuf::from(exe)),
                     Some(PathBuf::from("/Users/pilot")),
                 ),
@@ -1029,12 +1588,12 @@ mod tests {
     fn from_parts_turns_an_exe_error_into_io() {
         let error = io::Error::new(io::ErrorKind::NotFound, "gone");
         assert_eq!(
-            Target::from_parts(System::Windows, None, Err(error), None),
+            Target::from_parts(System::Windows, None, None, Err(error), None),
             Err(UpdateError::Io("gone".to_owned()))
         );
         let error = io::Error::new(io::ErrorKind::NotFound, "gone");
         assert_eq!(
-            Target::from_parts(System::Mac, None, Err(error), None),
+            Target::from_parts(System::Mac, None, None, Err(error), None),
             Err(UpdateError::Io("gone".to_owned()))
         );
     }
@@ -1052,6 +1611,10 @@ mod tests {
         assert_eq!(
             Target::MacApp(PathBuf::from("/Applications/EVE.app")).program(),
             Path::new("/Applications/EVE.app")
+        );
+        assert_eq!(
+            Target::LinuxProgram(PathBuf::from("/opt/eve")).program(),
+            Path::new("/opt/eve")
         );
     }
 

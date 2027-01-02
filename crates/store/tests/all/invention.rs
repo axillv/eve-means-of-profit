@@ -5,7 +5,7 @@ mod tests {
 
     use mop_core::invention::AttemptRule;
     use mop_core::money::Rate;
-    use mop_store::{InventionChoice, Store, StoreError};
+    use mop_store::{DefaultInventor, InventionChoice, PlanInventor, Store, StoreError};
     use rusqlite::{Connection, params};
 
     const HOBGOBLIN: i64 = 1;
@@ -315,5 +315,137 @@ mod tests {
             Err(StoreError::BadData(what)) => assert!(what.contains("invention.attempts")),
             other => panic!("expected bad data, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_default_inventor_is_saved_read_and_validated() {
+        let (_dir, path, mut store) = fresh();
+        assert_eq!(
+            store.default_inventor().expect("default"),
+            DefaultInventor::BestSkilled
+        );
+        store
+            .set_default_inventor(DefaultInventor::Character(90_000_001))
+            .expect("set character");
+        assert_eq!(raw_setting(&path, "invention.default_inventor"), "90000001");
+        assert_eq!(
+            store.default_inventor().expect("read"),
+            DefaultInventor::Character(90_000_001)
+        );
+        drop(store);
+        let mut reopened = open(&path, 2_000);
+        assert_eq!(
+            reopened.default_inventor().expect("read"),
+            DefaultInventor::Character(90_000_001)
+        );
+
+        reopened
+            .set_default_inventor(DefaultInventor::BestSkilled)
+            .expect("set best");
+        assert_eq!(raw_setting(&path, "invention.default_inventor"), "best");
+        assert_eq!(
+            reopened.default_inventor().expect("read"),
+            DefaultInventor::BestSkilled
+        );
+
+        assert!(matches!(
+            reopened.set_default_inventor(DefaultInventor::Character(0)),
+            Err(StoreError::InvalidCosts(_))
+        ));
+        assert_eq!(raw_setting(&path, "invention.default_inventor"), "best");
+        for bad in ["", "0", "-5", "abc", "90000001x", "+90000001"] {
+            reopened
+                .set_setting("invention.default_inventor", bad)
+                .expect("raw");
+            match reopened.default_inventor() {
+                Err(StoreError::BadData(what)) => {
+                    assert!(what.contains("invention.default_inventor"), "{what}");
+                }
+                other => panic!("value {bad:?}: expected bad data, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn plan_inventors_save_clear_copy_and_are_removed_with_the_plan() {
+        let (_dir, path, mut store) = fresh();
+        let plan_one = 1;
+        let plan_two = 2;
+        assert!(store.plan_inventors(plan_one).expect("empty").is_empty());
+
+        store
+            .set_plan_inventor(plan_one, 2456, Some(PlanInventor::BestSkilled))
+            .expect("best on one");
+        store
+            .set_plan_inventor(plan_one, 2457, Some(PlanInventor::Character(90_000_001)))
+            .expect("named on one");
+        store
+            .set_plan_inventor(plan_two, 2456, Some(PlanInventor::Character(90_000_002)))
+            .expect("named on two");
+        assert_eq!(
+            store.plan_inventors(plan_one).expect("one"),
+            BTreeMap::from([
+                (2456, PlanInventor::BestSkilled),
+                (2457, PlanInventor::Character(90_000_001)),
+            ])
+        );
+        assert_eq!(
+            store.plan_inventors(plan_two).expect("two"),
+            BTreeMap::from([(2456, PlanInventor::Character(90_000_002))])
+        );
+
+        // Invalid choices and unknown plans write nothing.
+        let before = store.plan_inventors(plan_one).expect("before");
+        assert!(matches!(
+            store.set_plan_inventor(plan_one, 2456, Some(PlanInventor::Character(0))),
+            Err(StoreError::InvalidCosts(_))
+        ));
+        assert!(matches!(
+            store.set_plan_inventor(99, 2456, Some(PlanInventor::BestSkilled)),
+            Err(StoreError::NotFound)
+        ));
+        assert_eq!(store.plan_inventors(plan_one).expect("after"), before);
+
+        // Clearing removes one item's row and leaves the other plan alone.
+        store
+            .set_plan_inventor(plan_one, 2457, None)
+            .expect("clear");
+        assert_eq!(
+            store.plan_inventors(plan_one).expect("cleared"),
+            BTreeMap::from([(2456, PlanInventor::BestSkilled)])
+        );
+        assert_eq!(
+            store.plan_inventors(plan_two).expect("two"),
+            BTreeMap::from([(2456, PlanInventor::Character(90_000_002))])
+        );
+        store
+            .set_plan_inventor(plan_one, 2456, Some(PlanInventor::Character(90_000_001)))
+            .expect("change");
+        store
+            .set_plan_inventor(plan_one, 2457, Some(PlanInventor::BestSkilled))
+            .expect("set second item");
+
+        let copy = store.duplicate_plan(plan_one, 3_000).expect("duplicate");
+        assert_eq!(
+            store.plan_inventors(copy).expect("copy"),
+            store.plan_inventors(plan_one).expect("one")
+        );
+
+        store.delete_plan(plan_one).expect("delete");
+        assert!(store.plan_inventors(plan_one).expect("deleted").is_empty());
+        assert_eq!(
+            count(
+                &path,
+                "SELECT count(*) FROM plan_inventors WHERE plan_id = 1"
+            ),
+            0
+        );
+        assert_eq!(
+            store.plan_inventors(copy).expect("copy kept"),
+            BTreeMap::from([
+                (2456, PlanInventor::Character(90_000_001)),
+                (2457, PlanInventor::BestSkilled),
+            ])
+        );
     }
 }

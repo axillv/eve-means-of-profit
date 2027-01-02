@@ -162,7 +162,17 @@ pub(super) fn load_range(
     from: i64,
     left_out: &BTreeSet<CharacterKey>,
 ) -> Loaded {
-    load(store, Some(sde), from, NOW, &all_parts(), true, left_out).expect("the points load")
+    load(
+        store,
+        Some(sde),
+        from,
+        NOW,
+        &all_parts(),
+        true,
+        left_out,
+        &BTreeMap::new(),
+    )
+    .expect("the points load")
 }
 
 #[test]
@@ -412,6 +422,7 @@ fn read_on_a_temp_folder_returns_the_same_points_as_load() {
         &root.join("sde.sqlite"),
         LOAD_FROM,
         NOW,
+        &BTreeMap::new(),
     )
     .expect("the range reads");
     assert_eq!(found.points, expected.points);

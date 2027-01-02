@@ -5,10 +5,46 @@ use super::*;
 fn the_display_picture_is_taken() {
     let folders = Folders::new();
     let mut harness = start_at(&folders, vec2(1280.0, 720.0));
-    // The folder is a new temporary one in every run, so the picture shows a fixed one.
-    harness.state_mut().shared_mut().data_dir = PathBuf::from("/data/eve-means-of-profit");
     open_section(&mut harness, "Display");
     crate::ui::snapshot(&mut harness, "settings-display");
+}
+
+#[test]
+fn the_data_logs_picture_is_taken() {
+    let folders = Folders::new();
+    let mut harness = start_at(&folders, vec2(1280.0, 720.0));
+    crate::ui::set_shown_path(
+        &harness,
+        "~/Library/Application Support/eve-means-of-profit",
+    );
+    open_section(&mut harness, "Data and logs");
+    crate::ui::snapshot(&mut harness, "settings-data-logs");
+}
+
+#[test]
+fn the_change_folder_picture_is_taken() {
+    let folders = Folders::new();
+    let mut harness = start_at(&folders, vec2(1280.0, 720.0));
+    harness.state_mut().shared_mut().config_dir = folders.config.clone();
+    crate::ui::set_shown_path(
+        &harness,
+        "~/Library/Application Support/eve-means-of-profit",
+    );
+    open_section(&mut harness, "Data and logs");
+    click(&mut harness, "Change folder");
+    harness.ctx.data_mut(|data| {
+        data.insert_temp(
+            egui::Id::NULL,
+            eve_means_of_profit::settings_window::StubPickFolder(Some(PathBuf::from(
+                r"D:\EVE-MOP\data",
+            ))),
+        );
+    });
+    click(&mut harness, "Choose folder…");
+    harness.run_steps(2);
+    assert!(shown(&harness, "Change data folder"));
+    assert!(shown(&harness, "New folder"));
+    crate::ui::snapshot(&mut harness, "settings-data-logs-change");
 }
 
 #[test]
@@ -24,14 +60,34 @@ fn a_small_window_keeps_every_display_button_inside_its_card() {
     let folders = Folders::new();
     let size = vec2(840.0, 509.0);
     let mut harness = start_at(&folders, size);
-    harness.state_mut().shared_mut().data_dir = PathBuf::from("/data/eve-means-of-profit");
     open_section(&mut harness, "Display");
-    for label in ["200%", "Check now", "Open folder", "Save log file"] {
+    for label in ["200%", "Check now"] {
         reveal_nth(&mut harness, label, 0);
         let rect = harness.get_by_label(label).rect();
         assert!(rect.right() <= size.x - 32.0, "{label} ends at {rect:?}");
     }
     crate::ui::snapshot(&mut harness, "settings-display-small");
+}
+
+#[test]
+fn a_small_window_keeps_every_data_button_inside_its_card() {
+    let folders = Folders::new();
+    let size = vec2(840.0, 509.0);
+    let mut harness = start_at(&folders, size);
+    harness.state_mut().shared_mut().data_dir = PathBuf::from("/data/eve-means-of-profit");
+    open_section(&mut harness, "Data and logs");
+    for label in [
+        "Change folder",
+        "Open folder",
+        "Copy path",
+        "Open log folder",
+        "Save log file",
+    ] {
+        reveal_nth(&mut harness, label, 0);
+        let rect = harness.get_by_label(label).rect();
+        assert!(rect.right() <= size.x - 32.0, "{label} ends at {rect:?}");
+    }
+    crate::ui::snapshot(&mut harness, "settings-data-logs-small");
 }
 
 #[test]

@@ -55,7 +55,7 @@ fn the_need_hover_shows_the_assigned_running_jobs() {
             "{row} shows Running jobs: {lines:?}"
         );
     }
-    build_ui::fold(&mut harness, HOBGOBLIN_I);
+    build_ui::fold_name(&mut harness, "Hobgoblin I");
     let lines = need_hover(&mut harness, "Tritanium");
     assert_eq!(
         receipt_value(&lines, "Running jobs"),

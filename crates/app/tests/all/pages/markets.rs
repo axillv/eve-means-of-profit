@@ -14,6 +14,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use eve_means_of_profit::markets::{history_import, hub_update};
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use mop_core::fees::Standing;
 use mop_core::freight::RateCard;
 use mop_core::money::Rate;
 use mop_core::volume::Volume;
@@ -23,10 +24,11 @@ use mop_market::error::MarketError;
 use mop_market::fuzzwork::{BytesHttp, BytesResponse};
 use mop_sde::RouteKind;
 use mop_store::RouteEnd;
-use mop_store::Store;
 use mop_store::changes::OrderRow;
 use mop_store::hubs::Hauling;
+use mop_store::plans::SellMode;
 use mop_store::wallet::{JournalRow, TransactionRow};
+use mop_store::{CharacterStanding, StandingKind, Store};
 use rusqlite::{Connection, params};
 
 const JITA: i64 = 60_003_760;
@@ -166,11 +168,14 @@ pub(super) fn env_with_amarr() -> Env {
     )
     .expect("the system is named");
     db.execute(
-        "INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, ?3)",
+        "INSERT INTO stations (id, name, system_id, owner_id, faction_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
             60008494_i64,
             "Amarr VIII (FromOris) - Emperor Family Academy",
-            30_002_187_i64
+            30_002_187_i64,
+            1_000_061_i64,
+            500_003_i64
         ],
     )
     .expect("the station is named");
@@ -586,6 +591,14 @@ fn markets_harness_with_clock(
     env: &Env,
     clock: Box<dyn Fn() -> i64 + Send>,
 ) -> Harness<'static, App> {
+    markets_harness_for(env, clock, vec![character(MAIN, "Main")])
+}
+
+fn markets_harness_for(
+    env: &Env,
+    clock: Box<dyn Fn() -> i64 + Send>,
+    characters: Vec<Character>,
+) -> Harness<'static, App> {
     // The game data was checked just now, so no check runs against the test's missing network.
     Store::open(&env.data.join("user.sqlite"), NOW)
         .expect("the store opens")
@@ -597,7 +610,7 @@ fn markets_harness_with_clock(
         cache_dir: env.cache.clone(),
         fetch: Box::new(NoNetwork),
         clock,
-        eve: Box::new(FakeEve::new(vec![character(MAIN, "Main")], None)),
+        eve: Box::new(FakeEve::new(characters, None)),
         market: Box::new(crate::offline::Offline),
     };
     let mut harness = Harness::builder()
@@ -654,6 +667,30 @@ fn market_harness_with(env: &Env, esi: EsiFake) -> Harness<'static, App> {
     let mut harness = markets_harness(env);
     loaded(&mut harness);
     rail(&mut harness, "Markets");
+    hub_update::set_clients(
+        &harness.ctx,
+        Arc::new(Feed::new(&summary_text())),
+        Arc::new(esi),
+    );
+    harness.run_steps(2);
+    click_update(&mut harness);
+    wait_update(&mut harness);
+    until(&mut harness, "the restock rows", |h| shown(h, "Tritanium"));
+    harness.run_steps(2);
+    harness
+}
+
+fn market_harness_with_traders(env: &Env) -> Harness<'static, App> {
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let at = Arc::clone(&clock);
+    let mut harness = markets_harness_for(
+        env,
+        Box::new(move || at.load(Ordering::SeqCst)),
+        vec![character(MAIN, "Kessa Dorn"), character(ALT, "Tamo Rhul")],
+    );
+    loaded(&mut harness);
+    rail(&mut harness, "Markets");
+    let esi = EsiFake::new();
     hub_update::set_clients(
         &harness.ctx,
         Arc::new(Feed::new(&summary_text())),
@@ -1296,6 +1333,197 @@ fn both_ways_to_sell_picture_compares_them_on_hover() {
     crate::ui::picture(&mut harness, "markets-sell-ways");
 }
 
+/// A seeded route with two logged-in traders: Main (Kessa Dorn) Accounting V with standings
+/// at Jita and Amarr, and Alt (Tamo Rhul) Accounting 0. The hub sells by listing an order.
+fn trader_env() -> Env {
+    let env = seeded_env();
+    {
+        let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+            .expect("the store opens")
+            .store;
+        let mut hub = store.hubs().expect("the hubs read").pop().expect("the hub");
+        hub.sell_style = SellMode::SellOrder;
+        store.save_hub(&hub).expect("the hub saves");
+        let kessa_skills = BTreeMap::from([(16_622_u32, 5_u8), (3_446_u32, 5_u8)]);
+        store
+            .save_character_skills(MAIN, "Kessa Dorn", &kessa_skills, NOW)
+            .expect("main skills");
+        let kessa_standings = [
+            CharacterStanding {
+                from: StandingKind::Faction,
+                from_id: 500_001,
+                standing: Standing::from_hundredths(523).expect("standing"),
+            },
+            CharacterStanding {
+                from: StandingKind::NpcCorp,
+                from_id: 1_000_035,
+                standing: Standing::from_hundredths(610).expect("standing"),
+            },
+            CharacterStanding {
+                from: StandingKind::Faction,
+                from_id: 500_003,
+                standing: Standing::from_hundredths(200).expect("standing"),
+            },
+            CharacterStanding {
+                from: StandingKind::NpcCorp,
+                from_id: 1_000_061,
+                standing: Standing::from_hundredths(0).expect("standing"),
+            },
+        ];
+        store
+            .save_character_standings(MAIN, "Kessa Dorn", &kessa_standings, NOW)
+            .expect("main standings");
+        let alt_skills = BTreeMap::from([(16_622_u32, 0_u8), (3_446_u32, 0_u8)]);
+        store
+            .save_character_skills(ALT, "Tamo Rhul", &alt_skills, NOW)
+            .expect("alt skills");
+        store
+            .save_character_standings(ALT, "Tamo Rhul", &[], NOW)
+            .expect("alt standings");
+    }
+    env
+}
+
+fn set_hub_seller(harness: &mut Harness<'_, App>, seller: Option<u64>) {
+    let mut hub = harness
+        .state_mut()
+        .shared_mut()
+        .store
+        .hubs()
+        .expect("the hubs read")
+        .pop()
+        .expect("the hub");
+    hub.seller = seller;
+    harness
+        .state_mut()
+        .shared_mut()
+        .store
+        .save_hub(&hub)
+        .expect("the hub saves");
+    harness.run_steps(3);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one hub seller change checks the card, Restock and Explore receipts"
+)]
+fn seller_skills_and_fees_follow_the_hub_card_restock_and_explore() {
+    let env = trader_env();
+    let mut harness = market_harness_with_traders(&env);
+
+    let card = tips(&mut harness, "7d fees");
+    assert!(
+        card.iter()
+            .any(|tip| tip.contains("Skills: Kessa Dorn (Best skilled)")),
+        "{card:?}"
+    );
+    assert!(
+        card.iter()
+            .any(|tip| tip.contains("Accounting V, Broker Relations V")),
+        "{card:?}"
+    );
+    assert!(
+        card.iter()
+            .any(|tip| tip.contains("Amarr Empire 2.00, Emperor Family 0.00")),
+        "{card:?}"
+    );
+
+    let receipt = tips(&mut harness, "6.10");
+    for wanted in [
+        "Sales tax 3.375%",
+        "−0.21",
+        "Broker fee 1.44%",
+        "−0.09",
+        "1.79",
+    ] {
+        assert!(
+            receipt.iter().any(|tip| tip == wanted),
+            "the Best skilled receipt shows {wanted:?}: {receipt:?}"
+        );
+    }
+    assert!(
+        receipt.iter().any(|tip| tip.contains(
+            "Kessa Dorn: Accounting V, Broker Relations V, Amarr Empire 2.00, Emperor Family 0.00"
+        ) && tip.contains("Best skilled")),
+        "{receipt:?}"
+    );
+
+    crate::ui::click(&mut harness, "Explore");
+    harness.run_steps(2);
+    let explore = tips(&mut harness, "2.2M");
+    assert!(
+        explore.iter().any(|tip| tip == "Sales tax 3.375%"),
+        "{explore:?}"
+    );
+    assert!(
+        explore.iter().any(|tip| tip == "Broker fee 1.44%"),
+        "{explore:?}"
+    );
+    assert!(
+        explore.iter().any(|tip| tip.contains(
+            "Kessa Dorn: Accounting V, Broker Relations V, Amarr Empire 2.00, Emperor Family 0.00"
+        ) && tip.contains("Best skilled")),
+        "{explore:?}"
+    );
+
+    set_hub_seller(&mut harness, Some(ALT));
+    crate::ui::click(&mut harness, "Restock");
+    harness.run_steps(2);
+
+    let card = tips(&mut harness, "7d fees");
+    assert!(
+        card.iter().any(|tip| tip.contains("Skills: Tamo Rhul")),
+        "{card:?}"
+    );
+    assert!(
+        card.iter()
+            .any(|tip| tip.contains("Accounting 0, Broker Relations 0")),
+        "{card:?}"
+    );
+
+    let receipt = tips(&mut harness, "6.10");
+    for wanted in ["Sales tax 7.5%", "−0.46", "Broker fee 3%", "−0.18", "1.45"] {
+        assert!(
+            receipt
+                .iter()
+                .any(|tip| tip == wanted || tip.contains(wanted)),
+            "the named receipt shows {wanted:?}: {receipt:?}"
+        );
+    }
+    assert!(
+        receipt.iter().any(|tip| tip.contains(
+            "Tamo Rhul: Accounting 0, Broker Relations 0, Amarr Empire 0.00, Emperor Family 0.00"
+        ) && tip.contains("Named seller")),
+        "{receipt:?}"
+    );
+
+    crate::ui::click(&mut harness, "Explore");
+    harness.run_steps(2);
+    let at = {
+        let cell = harness
+            .query_all_by_label("1.7M")
+            .find(|node| node.rect().top() > 250.0)
+            .expect("the Explore profit cell");
+        cell.rect().center()
+    };
+    let explore = crate::ui::hover_at(&mut harness, at);
+    assert!(
+        explore.iter().any(|tip| tip == "Sales tax 7.5%"),
+        "{explore:?}"
+    );
+    assert!(
+        explore.iter().any(|tip| tip == "Broker fee 3%"),
+        "{explore:?}"
+    );
+    assert!(
+        explore.iter().any(|tip| tip.contains(
+            "Tamo Rhul: Accounting 0, Broker Relations 0, Amarr Empire 0.00, Emperor Family 0.00"
+        ) && tip.contains("Named seller")),
+        "{explore:?}"
+    );
+}
+
 /// A 1470x891 screen at 175% interface size has 840x509 points: the chips and the filters take a
 /// second line instead of running off the page.
 #[test]
@@ -1316,7 +1544,7 @@ fn a_zoomed_screen_keeps_every_control_on_the_page() {
     // The table's faded edges blend a little differently on each system. A changed digit still
     // differs by far more.
     crate::ui::hide_database_size(&harness);
-    harness.run_steps(1);
+    crate::ui::settle_images(&mut harness);
     harness.snapshot_options(
         "markets-zoomed",
         &egui_kittest::SnapshotOptions::default().threshold(3.0),

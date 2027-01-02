@@ -9,15 +9,30 @@ use mop_core::money::Rate;
 use rusqlite::{Transaction, params};
 
 use crate::error::{Result, StoreError};
-use crate::from_stored;
 use crate::migrate::Store;
 use crate::settings::settings_with_prefix;
+use crate::{from_stored, to_stored_u64};
 
 /// Whether one T2 part is invented, and the decryptor it uses when it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InventionChoice {
     pub invent: bool,
     pub decryptor: Option<TypeId>,
+}
+
+/// Which character invents a plan's parts by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DefaultInventor {
+    #[default]
+    BestSkilled,
+    Character(u64),
+}
+
+/// The inventor chosen for one plan item. A missing row follows the app default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanInventor {
+    BestSkilled,
+    Character(u64),
 }
 
 impl Default for InventionChoice {
@@ -32,6 +47,7 @@ impl Default for InventionChoice {
 
 const SKILL_PREFIX: &str = "invention.skill.";
 const KEY_ATTEMPTS: &str = "invention.attempts";
+const KEY_DEFAULT_INVENTOR: &str = "invention.default_inventor";
 const MAX_SKILL: u8 = 5;
 
 fn skill_key(type_id: TypeId) -> String {
@@ -42,6 +58,10 @@ fn bad_setting(key: &str, value: &str) -> StoreError {
     StoreError::BadData(format!(
         "setting {key} has the value {value:?}, which is not valid"
     ))
+}
+
+fn bad_character_id() -> StoreError {
+    StoreError::InvalidCosts("a character id must be greater than zero".to_owned())
 }
 
 /// Reads one stored choice row, refusing a flag or id that no choice has.
@@ -67,11 +87,16 @@ fn choice_from_row(
     Ok((part, InventionChoice { invent, decryptor }))
 }
 
-/// Copies the invention rows of a plan to its duplicate.
+/// Copies the invention rows of a plan to its duplicate, with its per-item inventor choices.
 pub(crate) fn copy_invention(tx: &Transaction<'_>, plan_id: i64, new_id: i64) -> Result<()> {
     tx.execute(
         "INSERT INTO plan_invention (plan_id, type_id, invent, decryptor) \
          SELECT ?2, type_id, invent, decryptor FROM plan_invention WHERE plan_id = ?1",
+        params![plan_id, new_id],
+    )?;
+    tx.execute(
+        "INSERT INTO plan_inventors (plan_id, type_id, character_id) \
+         SELECT ?2, type_id, character_id FROM plan_inventors WHERE plan_id = ?1",
         params![plan_id, new_id],
     )?;
     Ok(())
@@ -182,6 +207,93 @@ impl Store {
     /// Removes the saved skill level of a T2 product, so it counts as 0 again.
     pub fn clear_invention_skill(&mut self, type_id: TypeId) -> Result<()> {
         self.clear_setting(&skill_key(type_id))
+    }
+
+    /// The app-wide inventor choice for invention. Absent or `best` means Best skilled.
+    pub fn default_inventor(&self) -> Result<DefaultInventor> {
+        let Some(text) = self.setting(KEY_DEFAULT_INVENTOR)? else {
+            return Ok(DefaultInventor::BestSkilled);
+        };
+        if text == "best" {
+            return Ok(DefaultInventor::BestSkilled);
+        }
+        let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+        match digits.then(|| text.parse::<u64>().ok()).flatten() {
+            Some(id) if id > 0 => Ok(DefaultInventor::Character(id)),
+            _ => Err(bad_setting(KEY_DEFAULT_INVENTOR, &text)),
+        }
+    }
+
+    /// Saves the app-wide inventor choice. A character id must be greater than zero.
+    pub fn set_default_inventor(&mut self, inventor: DefaultInventor) -> Result<()> {
+        match inventor {
+            DefaultInventor::BestSkilled => self.set_setting(KEY_DEFAULT_INVENTOR, "best"),
+            DefaultInventor::Character(0) => Err(bad_character_id()),
+            DefaultInventor::Character(id) => {
+                self.set_setting(KEY_DEFAULT_INVENTOR, &id.to_string())
+            }
+        }
+    }
+
+    /// The per-item inventor choices of a plan. An item with no row follows the app default.
+    pub fn plan_inventors(&mut self, plan_id: i64) -> Result<BTreeMap<TypeId, PlanInventor>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT type_id, character_id FROM plan_inventors WHERE plan_id = ?1")?;
+        let rows = stmt.query_map(params![plan_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut inventors = BTreeMap::new();
+        for row in rows {
+            let (type_id, character_id) = row?;
+            let part: TypeId = from_stored(type_id, "plan_inventors", plan_id, "type_id")?;
+            let choice = if character_id == 0 {
+                PlanInventor::BestSkilled
+            } else {
+                let id: u64 = from_stored(character_id, "plan_inventors", plan_id, "character_id")?;
+                PlanInventor::Character(id)
+            };
+            inventors.insert(part, choice);
+        }
+        Ok(inventors)
+    }
+
+    /// Saves or clears one item's inventor choice for a plan. `None` removes the row; an unknown
+    /// plan is `NotFound`.
+    pub fn set_plan_inventor(
+        &mut self,
+        plan_id: i64,
+        type_id: TypeId,
+        inventor: Option<PlanInventor>,
+    ) -> Result<()> {
+        let character_id = match inventor {
+            None => None,
+            Some(PlanInventor::BestSkilled) => Some(0),
+            Some(PlanInventor::Character(0)) => return Err(bad_character_id()),
+            Some(PlanInventor::Character(id)) => Some(to_stored_u64(id)?),
+        };
+        let tx = self.conn.transaction()?;
+        let plans: i64 = tx.query_row(
+            "SELECT count(*) FROM plans WHERE id = ?1",
+            params![plan_id],
+            |row| row.get(0),
+        )?;
+        if plans == 0 {
+            return Err(StoreError::NotFound);
+        }
+        match character_id {
+            Some(character_id) => tx.execute(
+                "INSERT INTO plan_inventors (plan_id, type_id, character_id) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (plan_id, type_id) DO UPDATE SET character_id = excluded.character_id",
+                params![plan_id, i64::from(type_id), character_id],
+            )?,
+            None => tx.execute(
+                "DELETE FROM plan_inventors WHERE plan_id = ?1 AND type_id = ?2",
+                params![plan_id, i64::from(type_id)],
+            )?,
+        };
+        tx.commit()?;
+        Ok(())
     }
 
     /// How many attempts to buy. Absent means `Expected`.

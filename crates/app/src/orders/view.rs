@@ -11,7 +11,7 @@
 
 use egui::{Color32, Ui};
 use mop_core::industry::TypeId;
-use mop_core::money::Money;
+use mop_core::money::{Money, Rate};
 
 use crate::kit::fmt::{self, Separators};
 use crate::kit::notes::{self, ValueTone};
@@ -61,6 +61,7 @@ pub struct Line {
     pub expires: i64,
     pub escrow: Option<Money>,
     pub compared: Compared,
+    pub broker_rate: Option<Rate>,
     pub relist_fee: Option<Money>,
     pub near_system: Option<String>,
     pub region_name: Option<String>,
@@ -486,6 +487,13 @@ fn market_parts(
             false,
         ));
         lines.push((
+            "Broker fee".to_owned(),
+            line.broker_rate
+                .map_or_else(|| fmt::MISSING.to_owned(), |rate| percent_text(rate, sep)),
+            ValueTone::Plain,
+            false,
+        ));
+        lines.push((
             "Relist fee".to_owned(),
             money_text(line.relist_fee, sep),
             ValueTone::Plain,
@@ -585,6 +593,17 @@ fn money_text(amount: Option<Money>, sep: Separators) -> String {
         Some(amount) => fmt::isk(amount, sep),
         None => fmt::MISSING.to_owned(),
     }
+}
+
+/// A fee rate as the receipt writes it: at least two and at most four decimals, trailing zeros
+/// past the second dropped, with the player's decimal mark and `%`: `1.2211%`, `3.00%`.
+fn percent_text(rate: Rate, sep: Separators) -> String {
+    let ppm = rate.ppm();
+    let whole = ppm.div_euclid(10_000);
+    let fraction = format!("{:04}", ppm.rem_euclid(10_000));
+    let kept = fraction.trim_end_matches('0').len().max(2);
+    let digits = fraction.get(..kept).unwrap_or(&fraction);
+    format!("{}%", fmt::field(&format!("{whole}.{digits}"), sep))
 }
 
 fn position_text(position: Option<u64>) -> String {
@@ -751,6 +770,7 @@ mod tests {
             expires: NOW + 30 * DAY_SECS,
             escrow: None,
             compared: compared(Standing::First),
+            broker_rate: Some(Rate::from_ppm(30_000)),
             relist_fee: None,
             near_system: None,
             region_name: Some("The Forge".to_owned()),
@@ -1278,6 +1298,30 @@ mod tests {
     }
 
     #[test]
+    fn a_broker_fee_rate_keeps_two_to_four_decimals() {
+        assert_eq!(
+            percent_text(Rate::from_ppm(12_211), Separators::CommaDot),
+            "1.2211%"
+        );
+        assert_eq!(
+            percent_text(Rate::from_ppm(30_000), Separators::CommaDot),
+            "3.00%"
+        );
+        assert_eq!(
+            percent_text(Rate::from_ppm(10_000), Separators::CommaDot),
+            "1.00%"
+        );
+        assert_eq!(
+            percent_text(Rate::from_ppm(12_340), Separators::CommaDot),
+            "1.234%"
+        );
+        assert_eq!(
+            percent_text(Rate::from_ppm(12_211), Separators::DotComma),
+            "1,2211%"
+        );
+    }
+
+    #[test]
     fn ordinal_spells_place_suffixes() {
         for (number, expected) in [
             (1, "1st"),
@@ -1338,6 +1382,12 @@ mod tests {
                 (
                     "First place".to_owned(),
                     "1,078,000.00".to_owned(),
+                    ValueTone::Plain,
+                    false
+                ),
+                (
+                    "Broker fee".to_owned(),
+                    "3.00%".to_owned(),
                     ValueTone::Plain,
                     false
                 ),
@@ -1762,7 +1812,8 @@ mod tests {
         let mut line = sample_line(1, true, "Hobgoblin II");
         line.price = isk("1,089,000.00");
         line.compared = behind(Standing::Behind, true, "1,089,000.00", "1,079,000.00");
-        line.relist_fee = Some(isk("47,432.00"));
+        line.broker_rate = Some(Rate::from_ppm(12_211));
+        line.relist_fee = Some(isk("57,919.22"));
         let mut harness = harness(move |ui| {
             let style = Style::eve_dense();
             order_receipt(ui, &style, &line, NOW, Separators::CommaDot);
@@ -1783,8 +1834,10 @@ mod tests {
                 "140",
                 "First place",
                 "1,078,000.00",
+                "Broker fee",
+                "1.2211%",
                 "Relist fee",
-                "47,432.00",
+                "57,919.22",
                 "Undercut by",
                 "10,000.00",
                 "Amamake sell orders, ESI, 4 min ago",

@@ -61,6 +61,14 @@ pub(crate) fn wait_for_app(harness: &mut Harness<'_, App>) {
         wait_for_worker(harness.state_mut().shared_mut());
         harness.run_steps(1);
     }
+    wait_for_reads(harness);
+}
+
+/// Waits until the Assets page has taken in the facts it reads on a thread of its own.
+pub(crate) fn wait_for_reads(harness: &mut Harness<'_, App>) {
+    until(harness, "the end of the page's read", |harness| {
+        !harness.state().reading()
+    });
 }
 
 /// The app harness for a test, with Today on show. The start-up reads on the worker finish before

@@ -38,11 +38,16 @@ pub struct Log {
     full: bool,
 }
 
+/// The folder that holds the start files, `logs` inside the data folder.
+pub fn folder(data_dir: &Path) -> PathBuf {
+    data_dir.join("logs")
+}
+
 impl Log {
     /// Opens `data_dir/logs/start-<now>.log` for appending, creating the folder and the file when
     /// missing, then deletes the oldest start files so that at most [`KEEP`] remain.
     pub fn open(data_dir: &Path, now: i64) -> io::Result<(Log, PathBuf)> {
-        let folder = data_dir.join("logs");
+        let folder = folder(data_dir);
         fs::create_dir_all(&folder)?;
         let path = folder.join(format!("start-{now}.log"));
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
@@ -94,6 +99,12 @@ pub fn install(log: Log) {
     *slot() = Some(log);
 }
 
+/// Closes the installed log by dropping its file. Later [`write`] calls do nothing until a new log
+/// is installed; a start that launches another program calls this first so the log file is free.
+pub fn close() {
+    *slot() = None;
+}
+
 /// Writes one line to the installed log, stamped with the current time. Does nothing when no log
 /// is installed, and never panics: a poisoned lock is taken over.
 pub fn write(level: &str, text: &str) {
@@ -106,7 +117,7 @@ pub fn write(level: &str, text: &str) {
 /// The text of every start file in `data_dir/logs`, oldest first, each after a line naming it.
 /// A missing `logs` folder gives an empty string.
 pub fn kept_text(data_dir: &Path) -> io::Result<String> {
-    let folder = data_dir.join("logs");
+    let folder = folder(data_dir);
     if !folder.is_dir() {
         return Ok(String::new());
     }
@@ -434,10 +445,13 @@ fn bearer_value(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use tempfile::tempdir;
 
-    use super::{KEEP, Log, MAX_BYTES, hide_home, kept_text, redact, utc, write};
+    use super::{
+        KEEP, Log, MAX_BYTES, close, folder, hide_home, install, kept_text, redact, utc, write,
+    };
 
     const START: i64 = 1_765_450_923;
 
@@ -604,6 +618,11 @@ mod tests {
     }
 
     #[test]
+    fn folder_is_the_logs_folder_inside_the_data_folder() {
+        assert_eq!(folder(Path::new("data")), Path::new("data").join("logs"));
+    }
+
+    #[test]
     fn kept_text_reads_the_starts_oldest_first_and_a_missing_folder_is_empty() {
         let dir = tempdir().expect("tempdir");
         assert_eq!(kept_text(dir.path()).expect("kept"), "");
@@ -621,5 +640,15 @@ mod tests {
     #[test]
     fn write_with_no_log_installed_does_nothing() {
         write("error", "nothing installed");
+    }
+
+    #[test]
+    fn close_drops_the_installed_log_and_later_writes_do_nothing() {
+        let dir = tempdir().expect("tempdir");
+        let (log, path) = Log::open(dir.path(), START).expect("open");
+        install(log);
+        close();
+        write("error", "after close");
+        fs::remove_file(&path).expect("the log file is no longer held open");
     }
 }

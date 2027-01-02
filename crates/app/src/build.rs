@@ -22,7 +22,3 @@ pub(crate) mod tree;
 
 pub(crate) use inputs::{PRICE_RULES, rule_name};
 pub use page::{BuildPage, show};
-
-/// The setting that names the character the saved invention skills were read from. It is empty once a
-/// level was set by hand.
-pub(crate) const SKILLS_FROM: &str = "invention.skills_from";

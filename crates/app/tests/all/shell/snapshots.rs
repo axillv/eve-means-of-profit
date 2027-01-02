@@ -39,6 +39,7 @@ fn the_snapshots_for_the_owner_are_taken() {
             .is_some()
     });
     settle(&mut harness);
+    crate::ui::settle_images(&mut harness);
     harness.snapshot("shell-first-run");
     release
         .send(())
@@ -56,8 +57,6 @@ fn the_snapshots_for_the_owner_are_taken() {
     crate::ui::picture(&mut harness, "shell-setup-empty");
     harness.state_mut().show_page(Page::Build);
     until(&mut harness, "the build pages again", build_page_shown);
-    // The reference picture shows the `/tmp/...` data folder, so every system shows that text.
-    crate::ui::set_shown_path(&harness, "/tmp/eve-means-of-profit-shell-snapshots/data");
     settings::open_display(&mut harness);
     settle(&mut harness);
     assert_eq!(
@@ -67,11 +66,9 @@ fn the_snapshots_for_the_owner_are_taken() {
         0,
         "the Settings page stands in for the window"
     );
-    // The Display panel scrolls: its version line sits below the fold.
-    let at = harness.get_by_label("Interface size").rect().center();
-    settings::scroll_display(&mut harness, at, -400.0);
     harness.remove_cursor();
     harness.run();
+    crate::ui::settle_images(&mut harness);
     harness.snapshot("shell-settings");
 }
 
@@ -87,6 +84,7 @@ fn the_error_snapshot_is_taken_on_the_status_line() {
     });
     settle(&mut harness);
     assert!(shown(&harness, "Dismiss"));
+    crate::ui::settle_images(&mut harness);
     harness.snapshot("shell-status-error");
 }
 
