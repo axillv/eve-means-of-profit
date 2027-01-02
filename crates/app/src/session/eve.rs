@@ -254,6 +254,8 @@ pub struct LiveEve {
     jeve_dir: Option<PathBuf>,
     warning: Option<String>,
     pending: Option<LoginStart>,
+    /// The structures whose check failed since the app started. They are asked after the others.
+    unanswered: BTreeSet<i64>,
 }
 
 impl LiveEve {
@@ -277,6 +279,7 @@ impl LiveEve {
             jeve_dir: profiles_dir(),
             warning,
             pending: None,
+            unanswered: BTreeSet::new(),
         })
     }
 
@@ -545,15 +548,24 @@ impl EveAccess for LiveEve {
             .filter(|character| character.permits(permissions::STRUCTURE_NAMES))
             .filter_map(|character| i64::try_from(character.id).ok())
             .collect();
-        places::name_structures(
+        // A place that keeps failing would be first in line every time, and a refusal by one of
+        // its characters counts toward the run's limit. So it waits until the others are asked.
+        let mut ids = ids.to_vec();
+        ids.sort_by_key(|id| self.unanswered.contains(id));
+        let report = places::name_structures(
             &self.esi_dir,
             names,
-            ids,
+            &ids,
             &characters,
             &mut self.auth,
             &*self.http,
             now,
-        )
+        )?;
+        self.unanswered
+            .retain(|id| names.get(id).is_none_or(|entry| entry.checked_at != now));
+        self.unanswered
+            .extend(report.failed.iter().map(|(id, _)| *id));
+        Ok(report)
     }
 
     fn name_parties(&mut self, ids: &BTreeSet<i64>, now: i64) -> Result<PartyNames, EsiError> {
@@ -914,6 +926,7 @@ mod tests {
     use mop_core::money::Money;
     use mop_esi::auth::TOKEN_URL;
     use mop_esi::http::{Http, HttpRequest, HttpResponse, Method};
+    use mop_esi::places::FIRST_STRUCTURE_ID;
     use mop_esi::secrets::{FileStore, SecretStore, Secrets};
     use mop_esi::token::RefreshToken;
 
@@ -1044,6 +1057,64 @@ mod tests {
         }
     }
 
+    /// Names one structure. Every other one is refused to One and fails for Two.
+    struct OneOpenStructure {
+        open: i64,
+    }
+
+    impl Http for OneOpenStructure {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, EsiError> {
+            let open = request.url.contains(&self.open.to_string());
+            let one = request
+                .headers
+                .iter()
+                .any(|(_, value)| value.ends_with(&format!("access-{ONE}")));
+            let (status, body) = match (open, one) {
+                (true, _) => (200, r#"{"name":"Open Fort"}"#),
+                (false, true) => (403, ""),
+                (false, false) => (500, ""),
+            };
+            Ok(HttpResponse {
+                status,
+                headers: Vec::new(),
+                body: body.as_bytes().to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn places_that_keep_failing_do_not_keep_the_later_ones_unasked() {
+        let dir = tempfile::tempdir().expect("dir");
+        let auth = open_auth_with(
+            dir.path(),
+            &[permissions::STRUCTURE_NAMES],
+            &[permissions::STRUCTURE_NAMES],
+        )
+        .0;
+        // As many failing places as one run may refuse, and one after them.
+        let ids: Vec<i64> = (0..=20).map(|n| FIRST_STRUCTURE_ID + n).collect();
+        let open = FIRST_STRUCTURE_ID + 20;
+        let mut eve = LiveEve {
+            auth,
+            http: Box::new(OneOpenStructure { open }),
+            esi_dir: dir.path().to_path_buf(),
+            jeve_dir: None,
+            warning: None,
+            pending: None,
+            unanswered: BTreeSet::new(),
+        };
+        let mut names = StructureNames::new();
+        eve.name_structures(&mut names, &ids, NOW)
+            .expect("the first run");
+        assert!(!names.contains_key(&open), "the first run stops before it");
+        eve.name_structures(&mut names, &ids, NOW + 60)
+            .expect("the second run");
+        assert_eq!(
+            names.get(&open).and_then(|entry| entry.name.as_deref()),
+            Some("Open Fort")
+        );
+    }
+
     /// Records every ESI request and answers each from a queue of canned responses.
     struct ScriptedHttp {
         replies: Arc<Mutex<VecDeque<HttpResponse>>>,
@@ -1159,6 +1230,7 @@ mod tests {
             jeve_dir: None,
             warning: None,
             pending: None,
+            unanswered: BTreeSet::new(),
         };
         (live, store)
     }
@@ -1867,6 +1939,7 @@ mod tests {
             jeve_dir: None,
             warning: None,
             pending: None,
+            unanswered: BTreeSet::new(),
         };
         let structure = i64::try_from(STRUCTURE).expect("structure id");
         let mut names = StructureNames::new();
@@ -1917,6 +1990,7 @@ mod tests {
             jeve_dir: None,
             warning: None,
             pending: None,
+            unanswered: BTreeSet::new(),
         };
         let structure = i64::try_from(STRUCTURE).expect("structure id");
         let mut names = StructureNames::from([(
