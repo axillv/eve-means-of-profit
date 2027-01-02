@@ -517,14 +517,7 @@ fn save(
         items,
         kept,
     };
-    let value = json!({
-        "prices_at": saved.prices_at,
-        "fetched_at": saved.fetched_at,
-        "from": [saved.from.0, saved.from.1],
-        "to": [saved.to.0, saved.to.1],
-        "items": saved.items,
-        "kept": saved.kept,
-    });
+    let value = saved_text(&saved);
     cx.store.in_one_save(|store| -> Result<(), StoreError> {
         for item in &done.items {
             store.save_order_book(from_region, item.type_id, item.fetched_at, &item.source)?;
@@ -536,7 +529,7 @@ fn save(
             save_reads(store, done, hub_id, from_id, to_id, characters, now)?;
         }
         // With the rows: the clean-up of old history keeps the days of the items on this list.
-        store.set_setting(&saved_key(target), &value.to_string())
+        store.set_setting(&saved_key(target), &value)
     })??;
     remember(cx, target, Some(saved.clone()));
     Ok(saved)
@@ -810,6 +803,19 @@ struct Saved {
     items: Vec<TypeId>,
     /// Items whose book was kept from an earlier update because their fetch failed.
     kept: BTreeSet<TypeId>,
+}
+
+/// The setting text for one saved route: its times, places, items and kept items.
+fn saved_text(saved: &Saved) -> String {
+    json!({
+        "prices_at": saved.prices_at,
+        "fetched_at": saved.fetched_at,
+        "from": [saved.from.0, saved.from.1],
+        "to": [saved.to.0, saved.to.1],
+        "items": saved.items,
+        "kept": saved.kept,
+    })
+    .to_string()
 }
 
 fn saved_key(target: Target) -> String {
@@ -2805,5 +2811,43 @@ mod tests {
             env.cx.store.hub_reads(hub, TRITANIUM, 10).expect("reads"),
             before_reads
         );
+    }
+
+    #[test]
+    fn a_hub_saved_item_list_of_800_and_2000_items_round_trips() {
+        let mut env = env();
+        let key = saved_key(Target::Hub(7, JITA, AMARR));
+        for count in [800_usize, 2_000_usize] {
+            let items: Vec<TypeId> = (0..count)
+                .map(|index| 10_000 + u32::try_from(index).expect("a type id"))
+                .collect();
+            let saved = Saved {
+                prices_at: Some(NOW),
+                fetched_at: NOW,
+                from: (JITA_SYSTEM, FORGE),
+                to: (AMARR_SYSTEM, DOMAIN),
+                items: items.clone(),
+                kept: BTreeSet::from([items[0]]),
+            };
+            let text = saved_text(&saved);
+            assert!(
+                text.len() > 4_096,
+                "{count} items took only {} bytes",
+                text.len()
+            );
+            env.cx
+                .store
+                .set_setting(&key, &text)
+                .expect("the item list saves");
+            let read = env
+                .cx
+                .store
+                .setting(&key)
+                .expect("the setting reads")
+                .expect("the list is there");
+            let parsed = parse_saved(&read).expect("the list parses");
+            assert_eq!(parsed.items, items);
+            assert_eq!(parsed.kept, BTreeSet::from([items[0]]));
+        }
     }
 }

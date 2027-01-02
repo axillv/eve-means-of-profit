@@ -194,14 +194,14 @@ mod tests {
     }
 
     #[test]
-    fn a_value_of_4096_bytes_is_kept_and_a_longer_one_is_refused() {
+    fn a_value_of_1_mib_is_kept_and_a_longer_one_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut store = open_store(&dir.path().join("eve.db"), 1_000);
-        let largest = "x".repeat(4_096);
+        let largest = "x".repeat(1_048_576);
         store.set_setting("note", &largest).expect("set");
 
         let err = store
-            .set_setting("note", &"x".repeat(4_097))
+            .set_setting("note", &"x".repeat(1_048_577))
             .expect_err("must refuse");
 
         assert!(matches!(err, StoreError::TooLarge), "{err}");
