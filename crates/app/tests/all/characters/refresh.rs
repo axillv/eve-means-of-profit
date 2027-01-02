@@ -245,6 +245,41 @@ fn a_pressed_refresh_retries_a_skills_read_after_a_failure() {
 }
 
 #[test]
+fn a_press_during_the_automatic_refresh_retries_a_failed_skills_read() {
+    let env = env();
+    let mut eve = FakeEve::new(&env, all_not_yet);
+    eve.characters = vec![
+        character(MAIN, "Main", Login::Ok),
+        character(ALT, "Alt", Login::Ok),
+    ];
+    {
+        // Both characters' skills reads failed earlier today.
+        let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+            .expect("the store opens")
+            .store;
+        for (id, name) in [(ALT, "Alt"), (MAIN, "Main")] {
+            store
+                .note_character_skills_attempt(id, name, NOW)
+                .expect("the attempt is kept");
+        }
+    }
+    eve.hold.store(true, Ordering::Relaxed);
+    let mut harness = open_raw(&env, &eve);
+    until(&mut harness, "the automatic refresh", |_| {
+        eve.log(|log| log.refreshed.len()) == 1
+    });
+
+    let ctx = harness.ctx.clone();
+    eve_means_of_profit::characters::refresh_all(harness.state_mut().shared_mut(), &ctx, true);
+    eve.hold.store(false, Ordering::Relaxed);
+    until(&mut harness, "the skills to be asked again", |_| {
+        eve.log(|log| log.skills_reads.len()) == 2
+    });
+    assert_eq!(eve.log(|log| log.skills_reads.clone()), vec![ALT, MAIN]);
+    assert_eq!(eve.log(|log| log.refreshed.clone()), vec![ALT, MAIN]);
+}
+
+#[test]
 fn refresh_all_with_nothing_due_replaces_nothing_and_says_when() {
     let env = env();
     let eve = FakeEve::new(&env, all_not_yet);

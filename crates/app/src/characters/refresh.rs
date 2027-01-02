@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use mop_core::fees::Standing;
 use mop_esi::character_data::{CharacterData, JobStatus, Kind, Refreshed};
@@ -113,7 +113,7 @@ pub(super) fn run(
     now: i64,
     retry_skills: bool,
     send: &dyn Fn(Msg),
-) {
+) -> bool {
     let mut store = match Store::open(&data_dir.join(crate::USER_DB), now) {
         Ok(opened) => Some(opened.store),
         Err(error) => {
@@ -183,6 +183,7 @@ pub(super) fn run(
         let mut login = lock_eve(eve);
         name_structures(&mut **login, &places, names, now)
     };
+    let waited = wait.is_some();
     send(Msg::RefreshDone(Box::new(Done {
         nothing,
         wait,
@@ -190,6 +191,67 @@ pub(super) fn run(
         structures,
         names,
     })));
+    waited
+}
+
+/// Reads the skills of the characters a press asked about while the refresh ran. The refresh went
+/// by the tries already recorded, so those are forgotten. Only what is still due is asked.
+pub(super) fn skills_again(
+    eve: &Mutex<Box<dyn EveAccess>>,
+    asked: &Mutex<Vec<(u64, String)>>,
+    data_dir: &Path,
+    now: i64,
+    send: &dyn Fn(Msg),
+) {
+    let mut asked = std::mem::take(&mut *asked.lock().unwrap_or_else(PoisonError::into_inner));
+    if asked.is_empty() {
+        return;
+    }
+    asked.sort_by_key(|(_, name)| (name.to_lowercase(), name.clone()));
+    let mut store = match Store::open(&data_dir.join(crate::USER_DB), now) {
+        Ok(opened) => opened.store,
+        Err(error) => {
+            send(Msg::Notice(Notice::error(format!(
+                "Could not open the user database: {error}"
+            ))));
+            return;
+        }
+    };
+    let mut saved = false;
+    let mut notices = Vec::new();
+    let mut wait: Option<Wait> = None;
+    for (id, name) in asked {
+        if let Err(error) = store.clear_character_skills_attempt(id) {
+            notices.push(Notice::error(format!("Could not read {name}: {error}")));
+            continue;
+        }
+        let mut limited = None;
+        {
+            let mut login = lock_eve(eve);
+            saved |= refresh_skills(
+                &mut **login,
+                &mut store,
+                id,
+                &name,
+                now,
+                false,
+                &mut limited,
+                &mut notices,
+            );
+        }
+        if let Some(seconds) = limited {
+            let wait = wait.get_or_insert(Wait {
+                seconds,
+                characters: 0,
+                name,
+            });
+            wait.seconds = wait.seconds.max(seconds);
+            // Cannot saturate: at most one per character asked.
+            wait.characters = wait.characters.saturating_add(1);
+        }
+    }
+    notices.extend(wait.map(|wait| wait.notice()));
+    send(Msg::SkillsRead { saved, notices });
 }
 
 /// The wait in `error`, when EVE asks for one.
@@ -393,7 +455,16 @@ fn refresh_one(
         )));
     }
     let skills_changed = if let Some(store) = store.as_mut() {
-        refresh_skills(eve, store, id, &name, now, expired, &mut notices)
+        refresh_skills(
+            eve,
+            store,
+            id,
+            &name,
+            now,
+            expired,
+            &mut tally.limited,
+            &mut notices,
+        )
     } else {
         false
     };
@@ -431,7 +502,12 @@ fn refresh_one(
 
 /// Reads a character's skills and standings from EVE and keeps them when the stored copy is due.
 /// The attempt is recorded first so a failure or refusal is retried at most once a day, and the
-/// last good values stay. Returns whether any values were saved.
+/// last good values stay. EVE's wait is no failure: it joins `limited`, and the attempt is
+/// forgotten so the next refresh asks again. Returns whether any values were saved.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one read: its login, store, character, time, login state and the two replies"
+)]
 fn refresh_skills(
     eve: &mut dyn EveAccess,
     store: &mut Store,
@@ -439,6 +515,7 @@ fn refresh_skills(
     name: &str,
     now: i64,
     login_expired: bool,
+    limited: &mut Option<u64>,
     notices: &mut Vec<Notice>,
 ) -> bool {
     let due = match store.skills_standings_due(character_id, now) {
@@ -461,7 +538,12 @@ fn refresh_skills(
     let (skills, standings) = match eve.read_skills_and_standings(character_id, now) {
         Ok(read) => read,
         Err(error) => {
-            if is_refusal(&error) {
+            if let Some(seconds) = wait_of(&error) {
+                *limited = (*limited).max(Some(seconds));
+                if let Err(error) = store.clear_character_skills_attempt(character_id) {
+                    notices.push(Notice::error(format!("Could not read {name}: {error}")));
+                }
+            } else if is_refusal(&error) {
                 notices.push(Notice::info(skills_read_error(name, &error)));
             } else {
                 notices.push(Notice::error(skills_read_error(name, &error)));
@@ -1449,6 +1531,53 @@ mod tests {
                 .expect("read the journal")
                 .is_none()
         );
+    }
+
+    /// EVE's wait is no failed read: one line for every character, and each is read again at the
+    /// next refresh.
+    #[test]
+    fn a_wait_during_the_skills_read_is_said_once_and_uses_up_no_try() {
+        let dir = TempDir::new().expect("a temp folder");
+        let eve: Mutex<Box<dyn EveAccess>> =
+            Mutex::new(Box::new(FakeEve::new(assets_fetched).with_skills(|_| {
+                Err(EsiError::ErrorLimited { reset_seconds: 30 })
+            })));
+        let second = Target {
+            id: CHARACTER + 1,
+            name: "Alt".to_owned(),
+            data: CharacterData::new(CHARACTER + 1),
+        };
+        let seen = RefCell::new(Vec::new());
+        run(
+            &eve,
+            vec![target(), second],
+            StructureNames::new(),
+            BTreeSet::new(),
+            dir.path(),
+            1_000,
+            false,
+            &|msg| seen.borrow_mut().push(msg),
+        );
+        let mut said = Vec::new();
+        for msg in seen.into_inner() {
+            match msg {
+                Msg::Refreshed(outcome) => said.extend(outcome.notices),
+                Msg::RefreshDone(done) => said.extend(done.wait.map(|wait| wait.notice())),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            said,
+            [Notice::error(
+                "Could not refresh 2 characters: EVE asks to wait 30 s."
+            )]
+        );
+        let mut store = Store::open(&dir.path().join(crate::USER_DB), 1_000)
+            .expect("the store opens")
+            .store;
+        for id in [CHARACTER, CHARACTER + 1] {
+            assert!(store.skills_standings_due(id, 1_000).expect("due"), "{id}");
+        }
     }
 
     #[test]
