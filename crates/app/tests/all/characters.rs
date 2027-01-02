@@ -22,7 +22,7 @@ use egui_kittest::kittest::{NodeT, Queryable, by};
 use eve_means_of_profit::characters::accounts::{date_text, parse_date, plex_text};
 use eve_means_of_profit::characters::list::{kind_view, login_view, portrait_size};
 use eve_means_of_profit::characters::{
-    forget_state, set_account_read_hook, set_client_id_present, set_opener,
+    forget_state, refreshing, set_account_read_hook, set_client_id_present, set_opener,
 };
 use eve_means_of_profit::images::{self, Picture};
 use eve_means_of_profit::rail::Page;

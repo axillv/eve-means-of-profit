@@ -9,7 +9,7 @@ use mop_store::Density;
 use mop_store::net_worth::Account;
 
 use super::short_names;
-use super::{Inner, NameTarget};
+use super::{Inner, Job, NameTarget, Step};
 use crate::Shared;
 use crate::build::prices::age_text;
 use crate::images::{self, Picture};
@@ -21,6 +21,9 @@ use crate::session::eve::NO_CLIENT_ID;
 use crate::table::Table;
 use crate::table::model::{Cell, Column, ColumnKind, Row, row_height};
 use crate::theme::{Style, space, text};
+
+/// What the disabled buttons say while a login is on its way.
+const LOGIN_RUNS: &str = "waiting for the EVE login";
 
 /// One kind's column: the age text, its colour, and the hover.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,10 +271,19 @@ pub(super) fn show(
     ctx: &Context,
 ) -> Option<Click> {
     let style = cx.style;
-    let busy = inner.busy.as_deref().map(|what| format!("Busy: {what}"));
+    let job = inner.job.as_ref().map(Job::text);
+    let waiting = inner.waiting.as_ref().map(|_| LOGIN_RUNS.to_owned());
+    let busy = job.or(waiting.clone()).map(|what| format!("Busy: {what}"));
     let login_possible = super::login_possible(ctx);
-    let login = busy
-        .clone()
+    // A refresh does not keep the login button off; another login or a removal does.
+    let removing = inner
+        .job
+        .as_ref()
+        .filter(|job| matches!(job, Job::Remove(_)))
+        .map(Job::text);
+    let login = waiting
+        .or(removing)
+        .map(|what| format!("Busy: {what}"))
         .or_else(|| (!login_possible).then(|| NO_CLIENT_ID.to_owned()));
     let gates = Gates { busy, login };
     let mut click = header(ui, &style, &gates);
@@ -357,15 +369,32 @@ fn header(ui: &mut Ui, style: &Style, gates: &Gates) -> Option<Click> {
     click
 }
 
+/// Where a login stands: at the browser, or waiting for the character being loaded.
+fn login_line(held_up: Option<Step>, loading: Option<&str>) -> String {
+    let after = loading.map_or_else(
+        || "after the current load".to_owned(),
+        |name| format!("after {name} has loaded"),
+    );
+    match held_up {
+        None => "Waiting for the EVE login in the browser.".to_owned(),
+        Some(Step::Browser) => format!("Your browser opens {after}."),
+        Some(Step::Finish) => format!("The login finishes {after}."),
+    }
+}
+
 /// The lines under the header that apply: the browser wait, no login in this build, and the
 /// keychain warning.
 fn lines_below(ui: &mut Ui, inner: &Inner, style: &Style, login_possible: bool) -> Option<Click> {
     let mut click = None;
     let mut any = false;
-    if inner.waiting.is_some() {
+    if let Some(waiting) = &inner.waiting {
+        let loading = match &inner.job {
+            Some(Job::Refresh { left, .. }) => left.front().map(String::as_str),
+            Some(Job::Remove(_)) | None => None,
+        };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S;
-            ui.label("Waiting for the EVE login in the browser.");
+            ui.label(login_line(waiting.held_up, loading));
             if kit::add_small_button(ui, style, "Cancel", kit::ButtonKind::Plain).clicked() {
                 click = Some(Click::Cancel);
             }
@@ -418,7 +447,7 @@ fn characters_card(
             |_ui| {},
             |ui| {
                 if let Some(name) = confirm_name.as_deref()
-                    && let Some(chosen) = confirm(ui, style, name)
+                    && let Some(chosen) = confirm(ui, style, name, gates.busy.as_deref())
                 {
                     click = Some(chosen);
                 }
@@ -574,7 +603,7 @@ fn gated_small(ui: &mut Ui, style: &Style, label: &str, reason: Option<&str>) ->
 }
 
 /// The line that asks before a character is removed, at the top of the card's body.
-fn confirm(ui: &mut Ui, style: &Style, name: &str) -> Option<Click> {
+fn confirm(ui: &mut Ui, style: &Style, name: &str, busy: Option<&str>) -> Option<Click> {
     let mut click = None;
     ui.add_space(space::S);
     ui.horizontal(|ui| {
@@ -583,7 +612,13 @@ fn confirm(ui: &mut Ui, style: &Style, name: &str) -> Option<Click> {
         ui.label(format!(
             "Remove {name}? Its saved data is deleted. Net worth history is kept."
         ));
-        if kit::add_button(ui, style, "Remove", kit::ButtonKind::Plain).clicked() {
+        let remove =
+            kit::add_enabled_button(ui, style, busy.is_none(), "Remove", kit::ButtonKind::Plain);
+        let remove = match busy {
+            Some(reason) => remove.on_disabled_hover_text(reason),
+            None => remove,
+        };
+        if remove.clicked() {
             click = Some(Click::ConfirmRemove);
         }
         if kit::add_button(ui, style, "Keep", kit::ButtonKind::Plain).clicked() {

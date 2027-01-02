@@ -656,6 +656,13 @@ mod tests {
     }
 
     #[test]
+    fn a_closing_app_starts_no_login() {
+        let setup = setup(vec![]);
+        setup.auth.closing_switch().store(true, Ordering::SeqCst);
+        assert!(matches!(setup.auth.begin_login(), Err(EsiError::Cancelled)));
+    }
+
+    #[test]
     fn es256_tokens_are_accepted() {
         let keys = Jwks::parse(JWKS).expect("keys");
         let token = sign(Key::Es, &standard("CHARACTER:EVE:2112625428"));
