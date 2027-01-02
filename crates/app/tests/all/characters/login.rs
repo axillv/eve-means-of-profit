@@ -136,6 +136,34 @@ fn a_new_login_clears_a_failed_skills_try_and_reads_skills_again() {
 }
 
 #[test]
+fn a_login_queued_behind_a_load_asks_for_its_skills_again_and_for_no_one_elses() {
+    let env = env();
+    let mut eve = FakeEve::new(&env, all_not_yet);
+    eve.characters.push(character(ZED, "Zed", Login::Ok));
+    eve.skills_fail.store(true, Ordering::Relaxed);
+    eve.next_logins
+        .lock()
+        .expect("the next logins")
+        .push(character(ALT, "Alt", Login::Ok));
+    let mut harness = open(&env, &eve);
+    update_and_wait_on(&mut harness, &eve, ALT);
+    // Alt logs in again after its own load, while Zed has not loaded yet.
+    log_in_across(
+        &mut harness,
+        &eve,
+        [(ALT, "Alt"), (MAIN, "Main"), (ZED, "Zed")],
+    );
+    // Every skills read so far failed and is kept as tried. From here on they work.
+    eve.write(|log| log.skills_reads.clear());
+    eve.skills_fail.store(false, Ordering::Relaxed);
+    eve.let_go(ZED);
+    until(&mut harness, "the end of every load", |h| {
+        !disabled(h, "Update")
+    });
+    assert_eq!(eve.log(|log| log.skills_reads.clone()), vec![ZED, ALT]);
+}
+
+#[test]
 fn a_first_login_asks_for_exactly_the_default_scopes_in_order() {
     let env = env();
     let eve = FakeEve::new(&env, partial);
@@ -533,4 +561,304 @@ fn no_characters_says_how_to_add_one() {
     let harness = open(&env, &eve);
     assert!(shown(&harness, "No characters yet."));
     assert!(!shown(&harness, "Add character"));
+}
+
+const BROWSER_LINE: &str = "Waiting for the EVE login in the browser.";
+const XI: u64 = 2_112_000_005;
+const YAN: u64 = 2_112_000_006;
+const ZED: u64 = 2_112_000_007;
+const DELTA: u64 = 2_112_000_008;
+
+fn browser_after(name: &str) -> String {
+    format!("Your browser opens after {name} has loaded.")
+}
+
+fn finish_after(name: &str) -> String {
+    format!("The login finishes after {name} has loaded.")
+}
+
+/// Starts a refresh that stops while it loads the held character `first`.
+fn update_and_wait_on(harness: &mut Harness<'_, App>, eve: &FakeEve, first: u64) {
+    eve.hold_on(first);
+    harness.get_by_label("Update").click();
+    until(harness, "the held character's load", |_| {
+        eve.log(|log| log.refreshed.contains(&first))
+    });
+    frames(harness);
+}
+
+#[test]
+fn a_login_during_a_load_says_when_it_goes_on_and_is_loaded_after() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    update_and_wait_on(&mut harness, &eve, ALT);
+    assert!(!disabled(&harness, LOGIN));
+    assert!(disabled(&harness, "Update"));
+
+    harness.get_by_label(LOGIN).click();
+    until(&mut harness, "the wait for Alt", |h| {
+        shown(h, &browser_after("Alt"))
+    });
+    assert!(eve.log(|log| log.opened.is_empty()));
+    assert!(disabled(&harness, LOGIN));
+
+    eve.hold_on(MAIN);
+    eve.let_go(ALT);
+    until(&mut harness, "the browser to open", |h| {
+        !eve.log(|log| log.opened.is_empty()) && shown(h, BROWSER_LINE)
+    });
+    until(&mut harness, "Main's load", |_| {
+        eve.log(|log| log.refreshed.contains(&MAIN))
+    });
+    eve.release.store(true, Ordering::Relaxed);
+    until(&mut harness, "the wait for Main", |h| {
+        shown(h, &finish_after("Main"))
+    });
+    assert!(shown(&harness, "Cancel"));
+
+    // Gamma shows while its own load is still held.
+    eve.hold_on(GAMMA);
+    eve.let_go(MAIN);
+    until(&mut harness, "Gamma's row", |h| shown(h, "Gamma"));
+    assert!(!disabled(&harness, LOGIN));
+    assert!(disabled(&harness, "Update"));
+    eve.let_go(GAMMA);
+    until(&mut harness, "the end of Gamma's load", |h| {
+        !disabled(h, "Update")
+    });
+    assert_eq!(eve.log(|log| log.refreshed.clone()), vec![ALT, MAIN, GAMMA]);
+}
+
+#[test]
+fn cancel_during_a_load_leaves_the_refresh_running() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    update_and_wait_on(&mut harness, &eve, ALT);
+    harness.get_by_label(LOGIN).click();
+    until(&mut harness, "the wait for Alt", |h| {
+        shown(h, &browser_after("Alt"))
+    });
+    harness.get_by_label("Cancel").click();
+    until_notice(&mut harness);
+    assert_eq!(notices(&mut harness), vec!["Login cancelled.".to_owned()]);
+    frames(&mut harness);
+    assert!(!shown(&harness, &browser_after("Alt")));
+    assert!(!disabled(&harness, LOGIN));
+    assert!(disabled(&harness, "Update"));
+    assert_eq!(eve.log(|log| log.begun), 0);
+    eve.let_go(ALT);
+    until(&mut harness, "the end of the refresh", |h| {
+        !disabled(h, "Update")
+    });
+    assert_eq!(eve.log(|log| log.refreshed.clone()), vec![ALT, MAIN]);
+}
+
+#[test]
+fn a_refresh_that_ends_leaves_the_login_waiting_for_the_browser() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    update_and_wait_on(&mut harness, &eve, MAIN);
+    harness.get_by_label(LOGIN).click();
+    until(&mut harness, "the wait for Main", |h| {
+        shown(h, &browser_after("Main"))
+    });
+    eve.let_go(MAIN);
+    until(&mut harness, "the end of the refresh", |h| {
+        !eve.log(|log| log.named.is_empty()) && shown(h, BROWSER_LINE)
+    });
+    frames(&mut harness);
+    assert!(shown(&harness, BROWSER_LINE));
+    assert!(disabled(&harness, LOGIN));
+    assert!(disabled(&harness, "Update"));
+    // The other pages wait for a refresh, not for the browser.
+    assert!(!refreshing(&harness.ctx));
+    eve.release.store(true, Ordering::Relaxed);
+    until(&mut harness, "Gamma's row", |h| shown(h, "Gamma"));
+    until(&mut harness, "Gamma's load", |h| !disabled(h, "Update"));
+    assert_eq!(eve.log(|log| log.refreshed.clone()), vec![ALT, MAIN, GAMMA]);
+}
+
+#[test]
+fn a_login_at_the_browser_holds_up_no_refresh_of_another_page() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    harness.get_by_label(LOGIN).click();
+    until(&mut harness, "the browser line", |h| shown(h, BROWSER_LINE));
+    assert!(!refreshing(&harness.ctx));
+    harness.get_by_label("Refresh all").click();
+    until(&mut harness, "every load", |_| {
+        eve.log(|log| log.refreshed.len() == 2)
+    });
+    assert_eq!(eve.log(|log| log.refreshed.clone()), vec![ALT, MAIN]);
+    assert!(shown(&harness, BROWSER_LINE));
+    assert!(disabled(&harness, "Update"));
+    harness.get_by_label("Cancel").click();
+    until(&mut harness, "the end of the wait", |h| {
+        !shown(h, BROWSER_LINE) && !disabled(h, "Update")
+    });
+}
+
+/// A login clicked while `first` loads, which then finishes after `second` and before `third`.
+fn log_in_across(
+    harness: &mut Harness<'_, App>,
+    eve: &FakeEve,
+    [first, second, third]: [(u64, &str); 3],
+) {
+    eve.release.store(false, Ordering::Relaxed);
+    harness.get_by_label(LOGIN).click();
+    until(harness, "the wait for the first", |h| {
+        shown(h, &browser_after(first.1))
+    });
+    eve.hold_on(second.0);
+    eve.let_go(first.0);
+    until(harness, "the second's load", |h| {
+        shown(h, BROWSER_LINE) && eve.log(|log| log.refreshed.contains(&second.0))
+    });
+    eve.release.store(true, Ordering::Relaxed);
+    until(harness, "the wait for the second", |h| {
+        shown(h, &finish_after(second.1))
+    });
+    eve.hold_on(third.0);
+    eve.let_go(second.0);
+    until(harness, "the third's load", |h| {
+        eve.log(|log| log.refreshed.contains(&third.0)) && !disabled(h, LOGIN)
+    });
+}
+
+/// Two logins during one refresh of five characters. Gives the ids in the order they loaded.
+fn two_logins_in_one_refresh(logins: [Character; 2]) -> Vec<u64> {
+    let env = env();
+    let mut eve = FakeEve::new(&env, partial);
+    for (id, name) in [(XI, "Xi"), (YAN, "Yan"), (ZED, "Zed")] {
+        eve.characters.push(character(id, name, Login::Ok));
+    }
+    eve.next_logins
+        .lock()
+        .expect("the next logins")
+        .extend(logins);
+    let mut harness = open(&env, &eve);
+    update_and_wait_on(&mut harness, &eve, ALT);
+    log_in_across(
+        &mut harness,
+        &eve,
+        [(ALT, "Alt"), (MAIN, "Main"), (XI, "Xi")],
+    );
+    log_in_across(&mut harness, &eve, [(XI, "Xi"), (YAN, "Yan"), (ZED, "Zed")]);
+    eve.let_go(ZED);
+    until(&mut harness, "the end of every load", |h| {
+        !disabled(h, "Update")
+    });
+    eve.log(|log| log.refreshed.clone())
+}
+
+#[test]
+fn two_logins_are_loaded_after_the_refresh_in_the_order_they_came() {
+    // By name Delta would come first.
+    let loaded = two_logins_in_one_refresh([
+        character(GAMMA, "Gamma", Login::Ok),
+        character(DELTA, "Delta", Login::Ok),
+    ]);
+    assert_eq!(loaded, vec![ALT, MAIN, XI, YAN, ZED, GAMMA, DELTA]);
+}
+
+#[test]
+fn the_same_new_character_logged_in_twice_is_loaded_once() {
+    let loaded = two_logins_in_one_refresh([
+        character(GAMMA, "Gamma", Login::Ok),
+        character(GAMMA, "Gamma", Login::Ok),
+    ]);
+    assert_eq!(loaded, vec![ALT, MAIN, XI, YAN, ZED, GAMMA]);
+}
+
+#[test]
+fn a_character_logged_in_again_while_it_loads_keeps_its_data_and_loads_once_more() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    eve.next_logins
+        .lock()
+        .expect("the next logins")
+        .push(character(MAIN, "Main", Login::Ok));
+    let mut harness = open(&env, &eve);
+    update_and_wait_on(&mut harness, &eve, MAIN);
+    eve.release.store(true, Ordering::Relaxed);
+    harness.get_by_label(LOGIN).click();
+    until(&mut harness, "the wait for Main", |h| {
+        shown(h, &browser_after("Main"))
+    });
+    eve.let_go(MAIN);
+    until(&mut harness, "the end of every load", |h| {
+        !disabled(h, "Update") && eve.log(|log| log.refreshed.len() == 3)
+    });
+    assert_eq!(eve.log(|log| log.refreshed.clone()), vec![ALT, MAIN, MAIN]);
+    let session = &harness.state_mut().shared_mut().session;
+    assert!(
+        session
+            .character_data(MAIN)
+            .is_some_and(|data| data.assets.is_some() && data.wallet.is_some())
+    );
+    assert_eq!(count(&harness, "Gamma"), 0);
+}
+
+#[test]
+fn a_login_and_a_removal_never_overlap() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    // A Remove question left open while a login waits cannot be confirmed.
+    click_row_button(&mut harness, "Main", "Remove");
+    harness.get_by_label(LOGIN).click();
+    until(&mut harness, "the browser line", |h| shown(h, BROWSER_LINE));
+    assert!(disabled(&harness, "Remove"));
+    harness.get_by_label("Cancel").click();
+    until(&mut harness, "the end of the wait", |h| {
+        !shown(h, BROWSER_LINE)
+    });
+    assert!(!disabled(&harness, "Remove"));
+    // While the removal runs, no login starts.
+    eve.hold_on(MAIN);
+    harness.get_by_label("Remove").click();
+    frames(&mut harness);
+    assert!(disabled(&harness, LOGIN));
+    eve.let_go(MAIN);
+    until(&mut harness, "the end of the removal", |h| {
+        !disabled(h, LOGIN)
+    });
+    assert_eq!(eve.log(|log| log.removed.clone()), vec![MAIN]);
+}
+
+/// The page at rest for a picture: no pointer and no changed cell marked.
+fn rest(harness: &mut Harness<'_, App>) {
+    eve_means_of_profit::table::resort_all(&harness.ctx);
+    harness.remove_cursor();
+    frames(harness);
+}
+
+#[test]
+fn the_page_while_a_character_loads_matches_its_pictures() {
+    let env = env();
+    let eve = FakeEve::new(&env, partial);
+    let mut harness = open(&env, &eve);
+    until(&mut harness, "the jEve card", |h| {
+        shown(h, "No jEve data file.")
+    });
+    harness.set_size(vec2(1280.0, 720.0));
+    update_and_wait_on(&mut harness, &eve, ALT);
+    rest(&mut harness);
+    crate::ui::picture(&mut harness, "characters-loading");
+    harness.set_size(vec2(840.0, 509.0));
+    rest(&mut harness);
+    crate::ui::picture(&mut harness, "characters-loading-zoomed");
+    harness.set_size(vec2(1280.0, 720.0));
+    frames(&mut harness);
+    harness.get_by_label(LOGIN).click();
+    until(&mut harness, "the wait for Alt", |h| {
+        shown(h, &browser_after("Alt"))
+    });
+    rest(&mut harness);
+    crate::ui::picture(&mut harness, "characters-login-waits");
+    eve.let_go(ALT);
 }

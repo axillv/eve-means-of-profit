@@ -185,6 +185,22 @@ pub fn middle_over(days: &[HistoryDay], window: i64) -> Option<Money> {
     median(&mut averages)
 }
 
+/// The median of the daily average prices on the traded days (`volume > 0`) of the 30 days
+/// ending yesterday, both ends counted. `None` with fewer than five traded days.
+pub fn middle_ending_yesterday(days: &[HistoryDay], today: i64) -> Option<Money> {
+    let first_day = today.checked_sub(HISTORY_DAYS)?;
+    let last_day = today.checked_sub(1)?;
+    let mut averages: Vec<Money> = days
+        .iter()
+        .filter(|day| first_day <= day.day && day.day <= last_day && day.volume > 0)
+        .map(|day| day.average)
+        .collect();
+    if averages.len() < 5 {
+        return None;
+    }
+    median(&mut averages)
+}
+
 /// Summarises a history: units sold a day and the middle price over the 30 days ending at its
 /// newest day. Days missing from the history count as zero sales and have no price in the middle.
 pub fn summarise(days: &[HistoryDay]) -> Option<DayStat> {
@@ -543,5 +559,33 @@ mod tests {
         assert_eq!(middle_over(&days, 4), Some(m(250_000)));
         assert_eq!(middle_over(&days, 1), Some(m(300_000)));
         assert_eq!(middle_over(&days, 2), Some(m(350_000)));
+    }
+
+    #[test]
+    fn middle_ending_yesterday_needs_five_traded_days_in_the_window() {
+        let today = 20_500;
+        let days = vec![
+            day(20_469, 900_000, 10),
+            day(20_470, 110_000, 10),
+            day(20_471, 950_000, 0),
+            day(20_480, 130_000, 1),
+            day(20_485, 140_000, 2),
+            day(20_490, 150_000, 3),
+            day(20_499, 800_000, 5),
+            day(20_500, 990_000, 10),
+        ];
+        assert_eq!(middle_ending_yesterday(&days, today), Some(m(140_000)));
+
+        let four: Vec<HistoryDay> = days
+            .iter()
+            .filter(|entry| entry.day != 20_480)
+            .cloned()
+            .collect();
+        assert_eq!(middle_ending_yesterday(&four, today), None);
+        let old: Vec<HistoryDay> = (20_464..=20_468)
+            .map(|value| day(value, 100_000, 10))
+            .collect();
+        assert_eq!(middle_ending_yesterday(&old, today), None);
+        assert_eq!(middle_ending_yesterday(&[], today), None);
     }
 }

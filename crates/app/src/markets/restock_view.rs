@@ -12,12 +12,12 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use egui::{Align, Id, Label, Layout, RichText, Ui, UiBuilder, vec2};
+use egui::{Align, Id, Label, Layout, Rect, RichText, Ui, UiBuilder, vec2};
 use mop_core::fees::BrokerFee;
 use mop_core::freight::unit_charge;
 use mop_core::industry::TypeId;
 use mop_core::market_flags::{self, Limits, Quote};
-use mop_core::money::Money;
+use mop_core::money::{Money, Rate};
 use mop_core::restock::{
     CapReason, DaysLeft, RestockItem, RestockRow, RestockSettings, SalesRate, Sold, chosen_sold,
     restock,
@@ -34,14 +34,15 @@ use super::freight::Freight;
 use super::hover::{
     self, BrokerLine, FreightPart, HoverData, ProfitInput, ProfitReceipt, Restock as HoverRestock,
 };
-use super::inputs::{FeeProfile, StockValue};
-use super::sell_ways::{self, Comparison, RowWays, WayMap, Ways};
+use super::inputs::{FeeProfile, Stand, StockValue};
+use super::sell_ways::{self, Comparison, RowWays, Side, WayMap, Ways};
 use crate::Shared;
 use crate::kit::cards::table_card;
 use crate::kit::controls::{self, ChipState};
 use crate::kit::fmt::{self, Separators};
-use crate::kit::marks::{self, State};
+use crate::kit::marks::{self, State, Tone};
 use crate::kit::numbers;
+use crate::kit::one_of::one_of;
 use crate::orders::rows::grouped;
 use crate::status::Notice;
 use crate::table::Table;
@@ -56,6 +57,43 @@ pub const MIN_ORDER_DAYS: u64 = 3;
 /// The position of the Days left column.
 const DAYS_COLUMN: usize = 4;
 
+/// The Margin chip's choices.
+const MARGINS: [(Option<Rate>, &str); 7] = [
+    (None, "None"),
+    (Some(Rate::from_ppm(0)), "0%"),
+    (Some(Rate::from_ppm(50_000)), "5%"),
+    (Some(Rate::from_ppm(100_000)), "10%"),
+    (Some(Rate::from_ppm(150_000)), "15%"),
+    (Some(Rate::from_ppm(200_000)), "20%"),
+    (Some(Rate::from_ppm(300_000)), "30%"),
+];
+/// The word a quantity the margin refused is led by.
+const MARGIN_WORD: &str = "Margin";
+const MARGIN_HOVER: &str = "Items earning less than this share of the sell price after fees and freight get no To buy. Missing prices: hub listing, else 30-day median.";
+
+/// The Margin chip's list, kept between frames.
+#[derive(Debug, Clone, Copy, Default)]
+struct MarginMenu {
+    open: bool,
+    rect: Option<Rect>,
+}
+
+fn margin_menu_id() -> Id {
+    Id::new("markets restock margin")
+}
+
+/// The word of one of the chip's choices, or the percentage of a margin that is not one of them.
+fn margin_text(margin: Option<Rate>) -> String {
+    if let Some((_, word)) = MARGINS.iter().find(|(choice, _)| *choice == margin) {
+        return (*word).to_owned();
+    }
+    let ppm = margin.map_or(0, Rate::ppm);
+    let fraction = format!("{:04}", ppm.rem_euclid(10_000));
+    let fraction = fraction.trim_end_matches('0');
+    let point = if fraction.is_empty() { "" } else { "." };
+    format!("{}{point}{fraction}%", ppm.div_euclid(10_000))
+}
+
 /// What the caller passes in: worked out once when the page data loads, never per frame.
 #[derive(Debug, Clone, Copy)]
 pub struct Inputs<'a> {
@@ -69,6 +107,7 @@ pub struct Inputs<'a> {
     pub freight: &'a Freight,
     pub values: &'a BTreeMap<TypeId, StockValue>,
     pub ways: &'a WayMap,
+    pub stands: &'a BTreeMap<TypeId, Stand>,
 }
 
 /// The rows drawn, in drawn order, for the footer, and whether the Buy orders list is showing.
@@ -125,6 +164,8 @@ struct Line {
     comparison: Option<Comparison>,
     /// The source station's short name for the row's cap reason.
     source_name: String,
+    /// The hub median the margin was tested on, as its hover.
+    median: Option<String>,
 }
 
 fn filter_id() -> Id {
@@ -210,6 +251,7 @@ fn cap_label(cap: Option<CapReason>, source_name: &str) -> String {
             format!("{name} stock")
         }
         Some(CapReason::StockDays) => "Stock days".to_owned(),
+        Some(CapReason::Margin) => "Margin".to_owned(),
         Some(CapReason::PerItem) => "Max per item".to_owned(),
         Some(CapReason::Budget) => "Budget".to_owned(),
         Some(CapReason::Cargo) => "Cargo".to_owned(),
@@ -406,22 +448,45 @@ fn lines_from_named(
             )
         });
         let comparison = sale.map(|sale| sale.comparison);
+        let mut tags = tags_for(data, hub, inputs.fees, type_id);
+        let mut median = None;
+        match inputs.stands.get(&type_id) {
+            Some(Stand::Median(price)) => median = Some(median_hover(inputs.region_name, *price)),
+            Some(Stand::NoPrice) => tags.push(no_price_tag()),
+            None => {}
+        }
         lines.push(Line {
             row: *row,
             item,
             name,
-            tags: tags_for(data, hub, inputs.fees, type_id),
+            tags,
             style,
             profit,
             profit_source,
             row_ways,
             comparison,
             source_name: source_name.to_owned(),
+            median,
         });
     }
     let rate = settings_for(hub).rate;
     lines.sort_by(|left, right| compare_lines(left, right, rate));
     lines
+}
+
+/// The hover naming the median the margin was tested on.
+fn median_hover(region_name: &str, price: Money) -> String {
+    format!("{region_name} 30d median {}", price.format_isk())
+}
+
+/// The tag of a row bought without a margin test.
+fn no_price_tag() -> Tag {
+    Tag {
+        word: "No price",
+        tone: Tone::Warn,
+        hover: "No sell order here and fewer than 5 days with trades in 30, so the margin was not tested."
+            .to_owned(),
+    }
 }
 
 /// The small source and age line of a Restock row's profit receipt, with the seller's skills above.
@@ -758,6 +823,11 @@ fn status_cell(data: &PageData, type_id: TypeId) -> Cell {
     }
 }
 
+/// Whether the margin left the row with nothing to buy.
+fn refused_by_margin(row: &RestockRow) -> bool {
+    row.to_buy == 0 && row.cap == Some(CapReason::Margin)
+}
+
 fn restock_cells(
     line: &Line,
     data: &PageData,
@@ -771,9 +841,18 @@ fn restock_cells(
     let mut buy = quantity_cell(row.to_buy);
     if matches!(
         row.cap,
-        Some(CapReason::Listed | CapReason::PerItem | CapReason::Budget | CapReason::Cargo)
+        Some(
+            CapReason::Listed
+                | CapReason::Margin
+                | CapReason::PerItem
+                | CapReason::Budget
+                | CapReason::Cargo
+        )
     ) {
         buy.lead = Some("Capped".to_owned());
+    }
+    if refused_by_margin(row) {
+        buy.lead = Some(MARGIN_WORD.to_owned());
     }
     if filter == Filter::All {
         buy.note = row_order_hint(data, hub, inputs.fees, row);
@@ -862,9 +941,17 @@ fn buy_order_cells(line: &Line, data: &PageData) -> Vec<Cell> {
     let total = order
         .and_then(|order| order.checked_mul_qty(row.to_buy))
         .map_or_else(missing_cell, Cell::money);
+    let quantity = if refused_by_margin(row) {
+        Cell {
+            lead: Some(MARGIN_WORD.to_owned()),
+            ..quantity_cell(row.to_buy)
+        }
+    } else {
+        Cell::int(i128::from(row.to_buy), grouped(row.to_buy))
+    };
     vec![
         Cell::text(line.name.clone()),
-        Cell::int(i128::from(row.to_buy), grouped(row.to_buy)),
+        quantity,
         order.map_or_else(missing_cell, Cell::money),
         ask.map_or_else(missing_cell, Cell::money),
         saves,
@@ -896,6 +983,16 @@ fn table_rows(
         .collect()
 }
 
+/// What the units to buy earn before shared freight, from the way the row is marked: nothing
+/// for no units, and `None` when the way has no price. Only the units the buyers take count, as
+/// in Explore; a row whose buy orders take none adds nothing.
+fn before_freight(to_buy: u64, side: Option<&Side>) -> Option<Money> {
+    if to_buy == 0 {
+        return Some(Money::ZERO);
+    }
+    side.and_then(|side| side.before_freight)
+}
+
 fn shown_row(line: &Line, data: &PageData, inputs: &Inputs<'_>, buy_orders: bool) -> footer::Shown {
     let order_price = order_price(data, line.row.type_id);
     let total = order_price.and_then(|order| order.checked_mul_qty(line.row.to_buy));
@@ -914,7 +1011,7 @@ fn shown_row(line: &Line, data: &PageData, inputs: &Inputs<'_>, buy_orders: bool
         .as_ref()
         .map(|comparison| comparison.side(line.row_ways.chosen));
     let profit = chosen.and_then(|side| side.profit).unwrap_or(Money::ZERO);
-    let profit_before_freight = chosen.and_then(|side| side.before_freight);
+    let profit_before_freight = before_freight(line.row.to_buy, chosen);
     let unit_value = if line.style == BuyStyle::SellOrders && line.row.to_buy > 0 {
         line.row
             .cost
@@ -933,6 +1030,7 @@ fn shown_row(line: &Line, data: &PageData, inputs: &Inputs<'_>, buy_orders: bool
         cost,
         profit,
         profit_before_freight,
+        no_sale_price: line.row.to_buy > 0 && profit_before_freight.is_none(),
         order_price,
         placed: placed(data, line.row.type_id),
     }
@@ -1057,13 +1155,16 @@ fn price_cell(ui: &mut Ui, style: &Style, data: &PageData, line: &Line) -> bool 
         .color(style.text);
     let response = ui.add(Label::new(label).selectable(false));
     let medians = price_lines(data, line.row.type_id);
-    if line.profit.is_some() || medians.is_some() {
+    if line.profit.is_some() || medians.is_some() || line.median.is_some() {
         response.on_hover_ui(|ui| {
             if let Some(receipt) = &line.profit {
                 hover::show_profit(ui, style, &line.name, receipt, &line.profit_source);
             }
             if let Some(medians) = &medians {
                 ui.label(medians);
+            }
+            if let Some(median) = &line.median {
+                ui.label(median);
             }
         });
     }
@@ -1186,6 +1287,11 @@ pub fn show(
     };
     let stock = format!("{} days", hub.stock_days);
     let max = format!("{}/item", fmt::short(hub.max_per_item, sep));
+    let margin = data.margin;
+    let mut menu = ui
+        .data(|data| data.get_temp::<MarginMenu>(margin_menu_id()))
+        .unwrap_or_default();
+    let mut pending_margin = None;
     table_card(
         ui,
         &style,
@@ -1196,6 +1302,18 @@ pub fn show(
             }
             controls::compact_chip(ui, &style, "Stock", &stock, ChipState::Plain);
             controls::compact_chip(ui, &style, "Max", &max, ChipState::Plain);
+            pending_margin = one_of(
+                ui,
+                &style,
+                margin_menu_id(),
+                "Margin",
+                &margin_text(margin),
+                &MARGINS,
+                &mut menu.open,
+                &mut menu.rect,
+                true,
+                Some(MARGIN_HOVER),
+            );
             if inputs.left_out > 0 {
                 ui.add(Label::new(
                     RichText::new(format!("{} items have no price yet", inputs.left_out))
@@ -1245,6 +1363,17 @@ pub fn show(
                             true
                         }
                         "price" => price_cell(ui, &style, data, line),
+                        // Hover only: the table still draws the cell.
+                        "buy" | "qty" => {
+                            if let Some(median) = &line.median
+                                && refused_by_margin(&line.row)
+                            {
+                                let id = ui.id().with("median");
+                                ui.interact(ui.max_rect(), id, egui::Sense::hover())
+                                    .on_hover_text(median);
+                            }
+                            false
+                        }
                         "sell_now" | "list" => {
                             let mode = if column == "sell_now" {
                                 SellMode::BuyOrders
@@ -1318,16 +1447,27 @@ pub fn show(
                     cx,
                     &shown,
                     inputs.character_id,
-                    false,
+                    true,
                     inputs.freight,
                 );
             } else {
-                footer::multibuy_footer(ui, cx, &shown, false, inputs.freight);
+                footer::multibuy_footer(ui, cx, &shown, true, inputs.freight);
             }
             drawn_shown = shown;
             drawn_buy_orders = buy_orders;
         },
     );
+    ui.data_mut(|data| data.insert_temp(margin_menu_id(), menu));
+    if let Some(next) = pending_margin
+        && next != margin
+    {
+        match cx.store.set_hub_margin(hub.id, next) {
+            Ok(()) => data.invalidate(),
+            Err(error) => cx
+                .notices
+                .push(Notice::error(format!("Could not save the margin: {error}"))),
+        }
+    }
     if rate_clicked {
         let next = match hub.rate_mode {
             RateMode::Region => RateMode::Yours,
@@ -1381,7 +1521,7 @@ mod tests {
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
 
-    use egui::{Rect, Vec2, vec2};
+    use egui::{Rect, Vec2, pos2, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
     use mop_core::money::Rate;
@@ -1439,6 +1579,7 @@ mod tests {
             unit_cost: tt_money(1_000),
             unit_profit: tt_money(100),
             unit_volume: tt_volume(1),
+            margin_units: None,
         }
     }
 
@@ -1468,6 +1609,7 @@ mod tests {
             },
             comparison: None,
             source_name: "Jita".to_owned(),
+            median: None,
         }
     }
 
@@ -1514,6 +1656,7 @@ mod tests {
             freight: &freight,
             values: &values,
             ways: &ways,
+            stands: &BTreeMap::new(),
         };
         let rows = vec![
             a_row(7, DaysLeft::Days(30)),
@@ -1575,6 +1718,7 @@ mod tests {
             freight: &freight,
             values: &values,
             ways: &ways,
+            stands: &BTreeMap::new(),
         };
         let mut hub = Hub::default();
         let region = settings_for(&hub);
@@ -1680,6 +1824,7 @@ mod tests {
             },
             comparison: None,
             source_name: "Jita".to_owned(),
+            median: None,
         };
         let shorter = Line {
             row: RestockRow {
@@ -1705,6 +1850,7 @@ mod tests {
             },
             comparison: None,
             source_name: "Jita".to_owned(),
+            median: None,
         };
         assert_eq!(
             compare_lines(&shorter, &longer, SalesRate::Region),
@@ -1805,6 +1951,7 @@ mod tests {
         freight: Freight,
         values: BTreeMap<TypeId, StockValue>,
         ways: WayMap,
+        stands: BTreeMap<TypeId, Stand>,
         drawn: Drawn,
         card_rect: Rect,
     }
@@ -1830,6 +1977,7 @@ mod tests {
                     freight: &state.freight,
                     values: &state.values,
                     ways: &state.ways,
+                    stands: &state.stands,
                 };
                 let mut tabs = |ui: &mut Ui| {
                     crate::kit::tabs::view_tabs(ui, &style, &["Restock", "Explore"], 0);
@@ -1842,6 +1990,168 @@ mod tests {
         );
         harness.run_steps(2);
         harness
+    }
+
+    #[test]
+    fn the_margin_chip_saves_the_hubs_margin_and_says_when_it_cannot() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let bench = saved_bench(
+            &dir,
+            vec![an_item(34, 20)],
+            BTreeMap::from([(34, "Tritanium".to_owned())]),
+        );
+        let hub = bench.data.hub.as_ref().expect("a hub").id;
+        let mut harness = restock_harness(vec2(1092.0, 500.0), bench);
+        let pick = |harness: &mut Harness<'_, Bench>, chip: &str, option: &str| {
+            harness.get_by_label(chip).click();
+            harness.run_steps(2);
+            harness.get_by_label(option).click();
+            harness.run_steps(2);
+            let state = harness.state_mut();
+            let mut notices = Vec::new();
+            state
+                .data
+                .ensure(&mut state.cx.store, &[], 10_000_043, NOW, &mut notices);
+            harness.run_steps(2);
+        };
+        pick(&mut harness, "Margin 0%", "5%");
+        assert_eq!(
+            harness.state_mut().cx.store.hub_margin(hub).expect("saved"),
+            Some(Rate::from_ppm(50_000))
+        );
+        pick(&mut harness, "Margin 5%", "None");
+        assert_eq!(
+            harness.state_mut().cx.store.hub_margin(hub).expect("saved"),
+            None
+        );
+        assert!(harness.query_by_label("Margin None").is_some());
+
+        harness
+            .state_mut()
+            .cx
+            .store
+            .delete_hub(hub)
+            .expect("delete");
+        harness.get_by_label("Margin None").click();
+        harness.run_steps(2);
+        harness.get_by_label("10%").click();
+        harness.run_steps(2);
+        let said: Vec<&str> = harness
+            .state()
+            .cx
+            .notices
+            .iter()
+            .map(|notice| notice.text.as_str())
+            .collect();
+        assert_eq!(said, ["Could not save the margin: not found"]);
+    }
+
+    #[test]
+    fn a_margin_that_is_not_a_choice_is_written_as_its_percentage() {
+        assert_eq!(margin_text(None), "None");
+        assert_eq!(margin_text(Some(Rate::from_ppm(0))), "0%");
+        assert_eq!(margin_text(Some(Rate::from_ppm(300_000))), "30%");
+        assert_eq!(margin_text(Some(Rate::from_ppm(25_000))), "2.5%");
+        assert_eq!(margin_text(Some(Rate::from_ppm(70_000))), "7%");
+    }
+
+    #[test]
+    fn a_refused_row_says_margin_and_a_partly_refused_one_says_capped() {
+        let data = PageData::default();
+        let hub = Hub::default();
+        let inputs = Inputs {
+            items: &[],
+            names: &BTreeMap::new(),
+            region_name: "",
+            fees: &FeeProfile::from_settings(FeeSettings::default()),
+            character_id: None,
+            unknown_profit: &BTreeSet::new(),
+            left_out: 0,
+            freight: &Freight::NotCounted,
+            values: &BTreeMap::new(),
+            ways: &WayMap::new(),
+            stands: &BTreeMap::new(),
+        };
+        let mut line = a_line(34, BuyStyle::SellOrders, false);
+        line.row.cap = Some(CapReason::Margin);
+        for (to_buy, lead, text) in [(0, "Margin", fmt::MISSING), (5, "Capped", "5")] {
+            line.row.to_buy = to_buy;
+            let cells = restock_cells(
+                &line,
+                &data,
+                &hub,
+                &inputs,
+                Filter::All,
+                Separators::CommaDot,
+            );
+            assert_eq!(cells[5].lead.as_deref(), Some(lead));
+            assert_eq!(cells[5].text, text);
+        }
+        line.row.to_buy = 0;
+        let cells = buy_order_cells(&line, &data);
+        assert_eq!(cells[1].lead.as_deref(), Some("Margin"));
+        assert_eq!(cells[1].text, fmt::MISSING);
+        line.row.cap = None;
+        let cells = buy_order_cells(&line, &data);
+        assert_eq!(
+            (cells[1].lead.as_deref(), cells[1].text.as_str()),
+            (None, "0")
+        );
+        assert_eq!(cap_label(Some(CapReason::Margin), "Jita"), "Margin");
+
+        // Units to buy with no card have no profit to count; no units add nothing.
+        line.row.to_buy = 4;
+        let shown = shown_row(&line, &data, &inputs, false);
+        assert_eq!(
+            (shown.profit_before_freight, shown.no_sale_price),
+            (None, true)
+        );
+        line.row.to_buy = 0;
+        let shown = shown_row(&line, &data, &inputs, false);
+        assert_eq!(
+            (shown.profit_before_freight, shown.no_sale_price),
+            (Some(Money::ZERO), false)
+        );
+    }
+
+    #[test]
+    fn the_footer_counts_only_the_units_the_buy_orders_take() {
+        let side = |units: u64, before: &str| Side {
+            units: Some(units),
+            before_freight: Some(isk(before)),
+            ..Side::default()
+        };
+        assert_eq!(before_freight(0, None), Some(Money::ZERO));
+        assert_eq!(before_freight(5, None), None);
+        assert_eq!(before_freight(5, Some(&Side::default())), None);
+        assert_eq!(
+            before_freight(10, Some(&side(10, "1,000.00"))),
+            Some(isk("1,000.00"))
+        );
+        // Buy orders take 3 of 10 units for 100.00: only those 3 units count, as in Explore.
+        assert_eq!(
+            before_freight(10, Some(&side(3, "100.00"))),
+            Some(isk("100.00"))
+        );
+        assert_eq!(
+            before_freight(2, Some(&side(3, "-100.00"))),
+            Some(isk("-100.00"))
+        );
+        // No buy order earns: the row adds nothing.
+        let losing = Side {
+            units: Some(0),
+            profit_unit: Some(isk("-5.00")),
+            freight: Some(isk("2.00")),
+            before_freight: Some(Money::ZERO),
+            ..Side::default()
+        };
+        assert_eq!(before_freight(4, Some(&losing)), Some(Money::ZERO));
+        // A row with no buyer at all has no profit to count.
+        let missing = Side {
+            before_freight: None,
+            ..Side::default()
+        };
+        assert_eq!(before_freight(4, Some(&missing)), None);
     }
 
     #[test]
@@ -1864,6 +2174,7 @@ mod tests {
             unit_cost: tt_money(100_000_000_000),
             unit_profit: tt_money(100),
             unit_volume: tt_volume(1),
+            margin_units: None,
         }];
         let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
         let bench = Bench {
@@ -1879,6 +2190,7 @@ mod tests {
             freight: Freight::NotCounted,
             values: BTreeMap::new(),
             ways: WayMap::new(),
+            stands: BTreeMap::new(),
             drawn: Drawn::default(),
             card_rect: Rect::NOTHING,
         };
@@ -1925,6 +2237,7 @@ mod tests {
             freight: Freight::NotCounted,
             values: BTreeMap::new(),
             ways: WayMap::new(),
+            stands: BTreeMap::new(),
             drawn: Drawn::default(),
             card_rect: Rect::NOTHING,
         }
@@ -1952,6 +2265,7 @@ mod tests {
             "Rate Region",
             "Stock 7 days",
             "Max 200M/item",
+            "Margin 0%",
             "All 1",
             "Buy now 1",
             "Buy orders 0",
@@ -2024,12 +2338,12 @@ mod tests {
     }
 
     #[test]
-    fn restock_footer_has_no_profit_and_left_out_text_shows_only_when_positive() {
+    fn restock_footer_shows_profit_and_left_out_text_shows_only_when_positive() {
         let dir = TempDir::new().expect("a temporary directory");
         let items = vec![an_item(34, 20)];
         let names = BTreeMap::from([(34, "Tritanium".to_owned())]);
         let harness = restock_harness(vec2(1092.0, 400.0), saved_bench(&dir, items, names));
-        assert!(harness.query_by_label("Profit").is_none());
+        assert!(harness.query_by_label("Profit").is_some());
         assert!(harness.query_by_label("Items").is_some());
         assert!(harness.query_by_label("Volume").is_some());
         assert!(harness.query_by_label("Freight").is_some());
@@ -2083,7 +2397,7 @@ mod tests {
         let harness = restock_harness(vec2(1092.0, 400.0), bench);
         assert!(harness.query_by_label("Freight").is_some());
         assert!(harness.query_by_label("5,000").is_some());
-        assert!(harness.query_by_label("Profit").is_none());
+        assert!(harness.query_by_label("Profit").is_some());
     }
 
     #[test]
@@ -2159,6 +2473,7 @@ mod tests {
             freight: &built.freight,
             values: &built.values,
             ways: &built.ways,
+            stands: &built.stands,
         };
         let hub = Hub::default();
         let lines = lines_from_named(&data, &hub, &inputs, &restocked.rows, "Jita", Some(0));
@@ -2281,6 +2596,7 @@ mod tests {
             freight: &built.freight,
             values: &built.values,
             ways: &built.ways,
+            stands: &built.stands,
         };
         let hub = Hub::default();
         let lines = lines_from_named(&data, &hub, &inputs, &restocked.rows, "Jita", Some(0));
@@ -2319,6 +2635,7 @@ mod tests {
             freight: &built.freight,
             values: &built.values,
             ways: &built.ways,
+            stands: &built.stands,
         };
         let hub = Hub::default();
         let lines = lines_from_named(&data, &hub, &inputs, &restocked.rows, "Jita", Some(0));
@@ -2346,6 +2663,7 @@ mod tests {
             freight: &built.freight,
             values: &built.values,
             ways: &built.ways,
+            stands: &built.stands,
         };
         let hub = Hub::default();
         let lines = lines_from_named(&data, &hub, &inputs, &restocked.rows, "Jita", Some(0));
@@ -2472,6 +2790,7 @@ mod tests {
                 freight: &built.freight,
                 values: &built.values,
                 ways: &built.ways,
+                stands: &built.stands,
             };
             let hub = Hub::default();
             let lines = lines_from_named(&data, &hub, &inputs, &restocked.rows, "Jita", Some(0));
@@ -2545,7 +2864,39 @@ mod tests {
                 shown.profit_before_freight,
                 comparison.side(line.row_ways.chosen).before_freight
             );
+            // The footer takes the shared freight, 1,482,300, off the profit before freight.
+            let footer = footer::totals(&[shown], Separators::CommaDot, &built.freight);
+            assert_eq!(footer.profit, if list { "40.9M" } else { "28.9M" });
         }
+    }
+
+    #[test]
+    fn a_refused_buy_order_names_the_median_on_hover() {
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut item = an_item(34, 20);
+        item.margin_units = Some(0);
+        let mut bench = saved_bench(
+            &dir,
+            vec![item],
+            BTreeMap::from([(34, "Tritanium".to_owned())]),
+        );
+        if let Some(hub) = bench.data.hub.as_mut() {
+            hub.buy_style = BuyStyle::BuyOrder;
+        }
+        bench.stands.insert(34, Stand::Median(isk("1,000,000.00")));
+        let mut harness = restock_harness(vec2(1076.0, 400.0), bench);
+        harness.get_by_label("Buy orders 1").click();
+        harness.run_steps(2);
+        // The cell is painted, so it is found by its column and its row.
+        let column = harness.get_by_label("Qty").rect().center().x;
+        let row = harness.get_by_label("Tritanium").rect().center().y;
+        harness.hover_at(pos2(column, row));
+        harness.run_steps(40);
+        assert!(
+            harness
+                .query_by_label_contains("The Forge 30d median")
+                .is_some()
+        );
     }
 
     #[test]

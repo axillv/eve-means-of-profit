@@ -428,6 +428,41 @@ impl EsiFake {
             histories: Arc::new(histories),
         }
     }
+
+    /// Replaces one item's buy and sell order at Amarr.
+    fn set_hub_prices(&mut self, type_id: u32, bid: &str, ask: &str) {
+        let base = u64::from(JITA_SYSTEM) + u64::from(type_id) * 10;
+        let orders = [(3, true, bid, 10_000_000), (4, false, ask, 500_000)].map(
+            |(offset, is_buy, price, units)| {
+                esi_order(
+                    base + offset,
+                    type_id,
+                    AMARR,
+                    AMARR_SYSTEM,
+                    is_buy,
+                    price,
+                    units,
+                )
+            },
+        );
+        Arc::make_mut(&mut self.orders).insert((DOMAIN, type_id), json_list(&orders));
+    }
+
+    /// Takes away every order for one item at Amarr.
+    fn clear_hub_orders(&mut self, type_id: u32) {
+        Arc::make_mut(&mut self.orders).insert((DOMAIN, type_id), "[]".to_owned());
+    }
+
+    /// Replaces one item's history at Amarr with trades on the last 3 days only.
+    fn set_three_traded_days(&mut self, type_id: u32) {
+        let rows = [18, 19, 20].map(|date| {
+            format!(
+                r#"{{"average":150.00,"date":"1970-02-{date}","highest":150.00,"lowest":150.00,"order_count":3,"volume":6000}}"#
+            )
+        });
+        Arc::make_mut(&mut self.histories)
+            .insert((DOMAIN, type_id), format!("[{}]", rows.join(",")));
+    }
 }
 
 fn market_key(url: &str) -> (u32, u32) {
@@ -630,10 +665,13 @@ fn market_harness() -> (Env, Harness<'static, App>) {
 }
 
 fn market_harness_on(env: &Env) -> Harness<'static, App> {
+    market_harness_with(env, EsiFake::new())
+}
+
+fn market_harness_with(env: &Env, esi: EsiFake) -> Harness<'static, App> {
     let mut harness = markets_harness(env);
     loaded(&mut harness);
     rail(&mut harness, "Markets");
-    let esi = EsiFake::new();
     hub_update::set_clients(
         &harness.ctx,
         Arc::new(Feed::new(&summary_text())),
@@ -689,6 +727,84 @@ fn restock_picture_shows_sold_out_and_capped_rows() {
     assert!(shown(&harness, ITEMS[0].name));
     assert!(shown(&harness, ITEMS[6].name));
     crate::ui::snapshot(&mut harness, "markets-restock");
+}
+
+/// Isogen and Zydrine sell at Amarr for less than they cost at Jita, so the hub's 0% margin buys
+/// neither. Isogen is near the top of the table and Zydrine at its foot.
+#[test]
+fn margin_pictures_show_refused_items_and_the_choices() {
+    let env = seeded_env();
+    let mut esi = EsiFake::new();
+    esi.set_hub_prices(37, "130.00", "141.00");
+    esi.set_hub_prices(39, "2000.00", "2100.00");
+    let mut harness = market_harness_with(&env, esi);
+    crate::ui::click(&mut harness, "Margin 0%");
+    harness.run_steps(3);
+    for choice in ["None", "0%", "5%", "10%", "15%", "20%", "30%"] {
+        assert!(shown(&harness, choice), "the list offers {choice}");
+    }
+    harness.remove_cursor();
+    harness.run_steps(2);
+    crate::ui::snapshot(&mut harness, "markets-restock-margin");
+
+    harness.set_size(vec2(840.0, 509.0));
+    harness.run_steps(4);
+    for label in ["Margin 0%", "30%", "Copy multibuy"] {
+        let rect = harness.get_by_label(label).rect();
+        assert!(
+            rect.right() <= 840.0 && rect.bottom() <= 509.0,
+            "{label} {rect:?}"
+        );
+    }
+    crate::ui::hide_database_size(&harness);
+    harness.run_steps(1);
+    let zoomed = egui_kittest::SnapshotOptions::default().threshold(3.0);
+    harness.snapshot_options("markets-restock-margin-zoomed", &zoomed);
+
+    // The open list covers the quantities at this size, so the refused one is seen with it shut.
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    assert!(!shown(&harness, "30%"), "the list is shut");
+    harness.snapshot_options("markets-restock-margin-zoomed-shut", &zoomed);
+}
+
+/// Nobody sells Nocxium or Isogen at Amarr. Nocxium's margin is tested on the 30-day median.
+/// Isogen traded on 3 days only, so it is bought untested and tagged.
+#[test]
+fn margin_pictures_show_a_median_price_and_an_untested_item() {
+    let env = seeded_env();
+    let mut esi = EsiFake::new();
+    esi.clear_hub_orders(37);
+    esi.set_three_traded_days(37);
+    esi.clear_hub_orders(38);
+    let mut harness = market_harness_with(&env, esi);
+
+    let untested = tips(&mut harness, "No price");
+    assert!(
+        untested
+            .iter()
+            .any(|tip| tip.contains("so the margin was not tested")),
+        "the tag says why: {untested:?}"
+    );
+    harness.remove_cursor();
+    harness.run_steps(2);
+
+    // The first dash on Nocxium's row is its price.
+    let row = harness.get_by_label("Nocxium").rect().center().y;
+    let price = harness
+        .query_all_by_label("\u{2013}")
+        .map(|node| node.rect())
+        .filter(|rect| (rect.center().y - row).abs() < 6.0)
+        .min_by(|a, b| a.left().total_cmp(&b.left()))
+        .expect("Nocxium has no price at Amarr");
+    let median = crate::ui::hover_at(&mut harness, price.center());
+    assert!(
+        median
+            .iter()
+            .any(|tip| tip.contains("Domain 30d median 660")),
+        "the dash names the price the margin was tested on: {median:?}"
+    );
+    crate::ui::picture(&mut harness, "markets-restock-no-price");
 }
 
 /// Hovers the first label on screen that reads `text` and returns every tip line shown.

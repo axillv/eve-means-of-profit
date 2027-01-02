@@ -151,6 +151,10 @@ impl Auth {
     /// Starts a login that asks for `scopes`, in the order given: the authorize URL lists exactly
     /// those permissions.
     pub fn begin_login_with(&self, scopes: &[&str]) -> Result<LoginStart, EsiError> {
+        // A login that waited for a refresh can get here as the app closes: no browser then.
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(EsiError::Cancelled);
+        }
         if let Some(error) = self.characters.write_refusal() {
             return Err(error);
         }

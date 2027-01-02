@@ -7,12 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use mop_core::fees::BrokerFee;
 use mop_core::industry::TypeId;
 use mop_core::money::{Money, Rate};
-use mop_core::restock::RestockItem;
+use mop_core::restock::{RestockItem, earns_margin};
 use mop_core::stock::CharacterId;
+use mop_core::trade_route::Order;
 use mop_core::volume::Volume;
 use mop_sde::Sde;
 use mop_store::hubs::{BuyStyle, Hub};
 use mop_store::orders::OwnOrder;
+use mop_store::plans::SellMode;
 use mop_store::{FeeSettings, Store, StoreError};
 
 use crate::kit::presets::{Choice, Presets};
@@ -26,6 +28,15 @@ use super::settings_store;
 
 /// Ten-thousandths of a unit in one whole m³.
 const TEN_THOUSANDTHS_PER_M3: i64 = 10_000;
+
+/// What the margin used for an item with no price at the hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stand {
+    /// The destination region's 30-day median daily average.
+    Median(Money),
+    /// No median either: nothing was tested.
+    NoPrice,
+}
 
 /// One route's fee profiles: what is paid at the source for a buy order and at the destination
 /// for a sale, each with the skills and standings source that supplied it.
@@ -140,6 +151,9 @@ pub struct PageInputs {
     pub shares: Vec<Share>,
     /// Both ways and the way in use for each kept stock type.
     pub ways: WayMap,
+    /// The items whose marked way has no price, when the margin was not tested at one of the
+    /// hub's sell orders.
+    pub stands: BTreeMap<TypeId, Stand>,
 }
 
 /// The per-unit values the Restock footer needs beside each stock item.
@@ -214,8 +228,13 @@ pub fn build_with_profile(
     let buy_fee = buy_broker(hub_option, from_station, fees.buy_settings());
     let sell_fee = sell_broker(hub_option, to_station, fees.sell_settings());
 
-    let (items, unknown_profit, values, ways) =
-        stock_items(data, hub, tax, buy_fee, sell_fee, freight);
+    let StockItems {
+        items,
+        unknown_profit,
+        values,
+        ways,
+        stands,
+    } = stock_items(data, hub, tax, buy_fee, sell_fee, freight);
     // Each stock type is visited once, so the included items can never outnumber the stock list.
     let left_out = data.stock.len().saturating_sub(items.len());
 
@@ -258,7 +277,18 @@ pub fn build_with_profile(
         values,
         shares,
         ways,
+        stands,
     }
+}
+
+/// What [`stock_items`] works out, one entry per kept stock type in each map.
+#[derive(Default)]
+struct StockItems {
+    items: Vec<RestockItem>,
+    unknown_profit: BTreeSet<TypeId>,
+    values: BTreeMap<TypeId, StockValue>,
+    ways: WayMap,
+    stands: BTreeMap<TypeId, Stand>,
 }
 
 /// One item per stock type with a book and a known cost, the stock types with no hub price, and
@@ -270,16 +300,8 @@ fn stock_items(
     buy_fee: BrokerFee,
     sell_fee: BrokerFee,
     freight: &Freight,
-) -> (
-    Vec<RestockItem>,
-    BTreeSet<TypeId>,
-    BTreeMap<TypeId, StockValue>,
-    WayMap,
-) {
-    let mut items = Vec::new();
-    let mut unknown_profit = BTreeSet::new();
-    let mut values = BTreeMap::new();
-    let mut ways_by_type = WayMap::new();
+) -> StockItems {
+    let mut kept = StockItems::default();
     for &type_id in &data.stock {
         let Some(book) = data.books.iter().find(|book| book.type_id == type_id) else {
             continue;
@@ -330,18 +352,33 @@ fn stock_items(
         let chosen = sell_ways::in_use(saved, hub.sell_style, ways);
         let chosen_profit = if unknown { None } else { ways.profit(chosen) };
         let unit_profit = if unknown || chosen_profit.is_none() {
-            unknown_profit.insert(type_id);
+            kept.unknown_profit.insert(type_id);
             Money::ZERO
         } else {
             chosen_profit.unwrap_or(Money::ZERO)
         };
-        ways_by_type.insert(type_id, RowWays { ways, chosen });
-        let region_sold = data
-            .details
-            .get(&type_id)
-            .and_then(|detail| detail.sold(data.period()));
+        kept.ways.insert(type_id, RowWays { ways, chosen });
+        let detail = data.details.get(&type_id);
+        // A missing source price or freight charge leaves nothing to test.
+        let (margin_units, stand) = match data.margin.filter(|_| !unknown) {
+            Some(margin) => margin_limit(&MarginTest {
+                book,
+                marked: chosen,
+                median: detail.and_then(|detail| detail.margin_middle),
+                sell_orders: sell_orders.as_deref(),
+                unit_cost,
+                unit_freight,
+                margin,
+                freight,
+                tax,
+                sell_fee,
+            }),
+            None => (None, None),
+        };
+        kept.stands.extend(stand.map(|stand| (type_id, stand)));
+        let region_sold = detail.and_then(|detail| detail.sold(data.period()));
         let your_sold_a_week = your_week(data, type_id);
-        items.push(RestockItem {
+        kept.items.push(RestockItem {
             type_id,
             listed,
             sell_orders,
@@ -350,8 +387,9 @@ fn stock_items(
             unit_cost,
             unit_profit,
             unit_volume: book.unit_volume,
+            margin_units,
         });
-        values.insert(
+        kept.values.insert(
             type_id,
             StockValue {
                 unit_value: goods,
@@ -359,7 +397,82 @@ fn stock_items(
             },
         );
     }
-    (items, unknown_profit, values, ways_by_type)
+    kept
+}
+
+/// The price the margin is measured against, the way sold at it, and what stood in for a hub
+/// price. With no price for the marked way the item is tested as a listing: under the hub's
+/// cheapest sell order, else at the region's median. `None` when there is neither.
+fn margin_price(
+    book: &Book,
+    marked: SellMode,
+    median: Option<Money>,
+) -> Option<(Money, SellMode, Option<Stand>)> {
+    let at = |mode| sell_ways::sale_price(book, mode).map(|price| (price, mode, None));
+    at(marked)
+        .or_else(|| at(SellMode::SellOrder))
+        .or_else(|| median.map(|price| (price, SellMode::SellOrder, Some(Stand::Median(price)))))
+}
+
+/// What one item's margin is tested with.
+struct MarginTest<'a> {
+    book: &'a Book,
+    /// The source's sell orders, cheapest first, or `None` for an item bought with a buy order.
+    sell_orders: Option<&'a [Order]>,
+    unit_cost: Money,
+    unit_freight: Money,
+    /// The way of selling the row is marked with.
+    marked: SellMode,
+    /// The destination region's median price, when its history has one.
+    median: Option<Money>,
+    margin: Rate,
+    freight: &'a Freight,
+    tax: Rate,
+    sell_fee: BrokerFee,
+}
+
+/// The unit limit the margin sets, and what stood in for a hub price.
+fn margin_limit(test: &MarginTest<'_>) -> (Option<u64>, Option<Stand>) {
+    match margin_price(test.book, test.marked, test.median) {
+        Some((price, mode, stand)) => (margin_units(test, price, mode), stand),
+        None => (None, Some(Stand::NoPrice)),
+    }
+}
+
+/// The most units, cheapest first, that earn the margin; `None` when nothing limits the item,
+/// which includes a profit that cannot be worked out.
+fn margin_units(test: &MarginTest<'_>, price: Money, mode: SellMode) -> Option<u64> {
+    let profit = |cost, freight| match mode {
+        SellMode::SellOrder => {
+            sell_ways::listing_profit(price, cost, freight, test.tax, test.sell_fee)
+        }
+        SellMode::BuyOrders => {
+            sell_ways::unit_profits(test.book, cost, freight, test.tax, test.sell_fee).sell_now
+        }
+    };
+    let known = profit(test.unit_cost, test.unit_freight)?;
+    let earns = |profit| earns_margin(profit, price, test.margin);
+    let Some(orders) = test.sell_orders else {
+        return (!earns(known)).then_some(0);
+    };
+    let mut units = 0_u64;
+    for order in orders {
+        // An order the freight card cannot carry is judged before freight, as unknown freight is.
+        let freight = sell_ways::freight_unit(
+            test.freight,
+            test.book.type_id,
+            test.book.unit_volume,
+            order.price,
+        )
+        .unwrap_or(Money::ZERO);
+        let passes = profit(order.price, freight).is_some_and(earns);
+        if !passes {
+            break;
+        }
+        // More units than a u64 holds is refused by the restock itself.
+        units = units.checked_add(order.units)?;
+    }
+    Some(units)
 }
 
 /// One share per covered character, in the order given.
@@ -1277,6 +1390,275 @@ mod tests {
             &Freight::NotCounted,
         );
         assert_eq!(inputs.items[0].unit_profit, isk("950,000.00"));
+    }
+
+    /// One 1 m³ item sold into a 1,000,000 ISK buy order, with `asks` at the source.
+    fn margin_data(asks: &[(&str, u64)], margin_ppm: u32) -> PageData {
+        let mut data = PageData::default();
+        data.stock = BTreeSet::from([34]);
+        let mut item = book(34);
+        item.unit_volume = volume(1);
+        item.sell = asks
+            .iter()
+            .map(|&(price, units)| order(isk(price), units))
+            .collect();
+        item.buy = vec![order(isk("1,000,000.00"), 100)];
+        data.books = vec![item];
+        data.details.insert(34, detail(Some(700)));
+        data.margin = Some(Rate::from_ppm(margin_ppm));
+        data
+    }
+
+    fn margin_units_of(data: &PageData, freight: &Freight) -> Option<u64> {
+        let inputs = build(data, &FeeSettings::default(), &places(), name, &[], freight);
+        inputs.items[0].margin_units
+    }
+
+    fn own_card(card: RateCard) -> Freight {
+        Freight::Card {
+            name: "Own rates".to_owned(),
+            card,
+            jumps: 0,
+        }
+    }
+
+    #[test]
+    fn margin_and_profit_use_the_named_sellers_fees() {
+        // Accounting 5 leaves 3.375% tax on the 1,000,000 ISK sale, so 966,250 net. A 5% margin
+        // keeps 50,000, so 916,250 is the dearest price that passes. Without skills the tax is
+        // 7.5% and the dearest passing price is 875,000.
+        let asks = [
+            ("875,000.00", 10),
+            ("900,000.00", 10),
+            ("916,250.00", 10),
+            ("916,250.0001", 10),
+        ];
+        let data = margin_data(&asks, 50_000);
+        let typed = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
+        let seller = StationFees {
+            source: mop_store::FeeSource::Character {
+                id: 90_000_001,
+                name: "Seller".to_owned(),
+            },
+            named: true,
+            ..StationFees::from_settings(FeeSettings {
+                accounting: 5,
+                ..FeeSettings::default()
+            })
+        };
+        let fees = FeeProfile {
+            buy: StationFees::default(),
+            sell: seller,
+        };
+        let named = build_with_profile(&data, &fees, &places(), name, &[], &Freight::NotCounted);
+        assert_eq!(typed.items[0].margin_units, Some(10));
+        assert_eq!(typed.items[0].unit_profit, isk("50,000.00"));
+        assert_eq!(named.items[0].margin_units, Some(30));
+        assert_eq!(named.items[0].unit_profit, isk("91,250.00"));
+    }
+
+    #[test]
+    fn margin_stops_at_the_first_source_order_that_earns_too_little() {
+        // Sales tax 7.5% on 1,000,000 leaves 925,000. 5% of the price is 50,000, so 875,000
+        // is the dearest price that passes.
+        let asks = [("800,000.00", 10), ("875,000.00", 10), ("875,000.0001", 10)];
+        let data = margin_data(&asks, 50_000);
+        assert_eq!(margin_units_of(&data, &Freight::NotCounted), Some(20));
+        // At 0% an exact break-even passes: 925,000 bought, 925,000 earned.
+        let data = margin_data(&[("925,000.00", 10), ("925,000.0001", 10)], 0);
+        assert_eq!(margin_units_of(&data, &Freight::NotCounted), Some(10));
+        // No margin asked, nothing tested.
+        let mut data = margin_data(&asks, 0);
+        data.margin = None;
+        assert_eq!(margin_units_of(&data, &Freight::NotCounted), None);
+    }
+
+    #[test]
+    fn margin_counts_each_orders_own_freight_and_collateral() {
+        // 1% collateral is 8,000, 9,000 and 9,200 on the three prices. Profit before freight is
+        // 125,000, 25,000 and 5,000; after it 117,000, 16,000 and -4,200.
+        let asks = [("800,000.00", 10), ("900,000.00", 10), ("920,000.00", 10)];
+        let card = own_card(RateCard {
+            collateral: Some(Rate::parse_percent("1").expect("a rate")),
+            ..RateCard::default()
+        });
+        let data = margin_data(&asks, 0);
+        assert_eq!(margin_units_of(&data, &Freight::NotCounted), Some(30));
+        assert_eq!(margin_units_of(&data, &card), Some(20));
+        // 2% of the price is 20,000: the second order passes only without collateral.
+        let data = margin_data(&asks, 20_000);
+        assert_eq!(margin_units_of(&data, &Freight::NotCounted), Some(20));
+        assert_eq!(margin_units_of(&data, &card), Some(10));
+        // Freight that is not known is not taken off.
+        let unknown = Freight::Unknown("no route".to_owned());
+        assert_eq!(margin_units_of(&data, &unknown), Some(20));
+
+        // A contract limit of 850,000 cannot carry the dearer units, so their orders are judged
+        // before freight: the 920,000 order earns 5,000 (0.5%), under 2% (20,000), and fails.
+        let limited = own_card(RateCard {
+            max_collateral: Some(isk("850,000.00")),
+            ..RateCard::default()
+        });
+        let data = margin_data(&asks, 20_000);
+        assert_eq!(margin_units_of(&data, &limited), Some(20));
+        // At 0% the 920,000 order earns 5,000 and passes. A 5,000,000 ask loses 4,075,000 a
+        // unit before freight (925,000 - 5,000,000), so the limit cannot carry it past the test.
+        let dear = [
+            ("800,000.00", 10),
+            ("900,000.00", 10),
+            ("920,000.00", 10),
+            ("5,000,000.00", 10),
+        ];
+        let data = margin_data(&dear, 0);
+        assert_eq!(margin_units_of(&data, &limited), Some(30));
+        // It cannot carry even the cheapest: the first unit's profit is unknown and nothing is tested.
+        let none = own_card(RateCard {
+            max_collateral: Some(isk("1.00")),
+            ..RateCard::default()
+        });
+        assert_eq!(margin_units_of(&data, &none), None);
+    }
+
+    #[test]
+    fn margin_tests_the_way_the_row_is_marked() {
+        // List: one step under 1,200,000 is 1,199,000; 7.5% tax and 3% broker leave
+        // 1,073,105. 5% of 1,199,000 is 59,950: 1,000,000 earns 73,105 and 1,020,000 earns
+        // 53,105. Selling now leaves 925,000, so both lose.
+        let mut data = margin_data(&[("1,000,000.00", 5), ("1,020,000.00", 5)], 50_000);
+        data.books[0].best_ask = Some(isk("1,200,000.00"));
+        data.any_item_sells.insert(34, StoredSellMode::SellOrder);
+        assert_eq!(margin_units_of(&data, &Freight::NotCounted), Some(5));
+        data.any_item_sells.insert(34, StoredSellMode::BuyOrders);
+        assert_eq!(margin_units_of(&data, &Freight::NotCounted), Some(0));
+        let inputs = build(
+            &data,
+            &FeeSettings::default(),
+            &places(),
+            name,
+            &[],
+            &Freight::NotCounted,
+        );
+        let restocked = restock(&inputs.items, &RestockSettings::default()).expect("a restock");
+        assert_eq!(
+            (restocked.rows[0].to_buy, restocked.rows[0].cap),
+            (0, Some(CapReason::Margin))
+        );
+    }
+
+    /// Accounting 5 and a 1% broker, with the hub marked to list and one buyer at 8,000 ISK.
+    fn listing_data(asks: &[(&str, u64)], margin_ppm: u32, middle: Option<&str>) -> PageData {
+        let mut data = margin_data(asks, margin_ppm);
+        data.any_item_sells.insert(34, StoredSellMode::SellOrder);
+        data.books[0].buy = vec![order(isk("8,000.00"), 1_000)];
+        data.details.get_mut(&34).expect("a detail").margin_middle = middle.map(isk);
+        data
+    }
+
+    fn listing_build(data: &PageData) -> PageInputs {
+        let fees = FeeSettings {
+            accounting: 5,
+            broker_override: Some(Rate::from_ppm(10_000)),
+            ..FeeSettings::default()
+        };
+        build(data, &fees, &places(), name, &[], &Freight::NotCounted)
+    }
+
+    fn units_and_stand(data: &PageData) -> (Option<u64>, Option<Stand>) {
+        let inputs = listing_build(data);
+        let item = inputs.items.first().expect("the item");
+        (item.margin_units, inputs.stands.get(&34).copied())
+    }
+
+    fn stand_of(data: &PageData) -> Option<Stand> {
+        units_and_stand(data).1
+    }
+
+    #[test]
+    fn margin_without_a_listing_uses_the_hub_median() {
+        let median = Some(Stand::Median(isk("14,500.00")));
+        let asks = [("10,000.00", 247)];
+        let data = listing_data(&asks, 200_000, Some("14,500.00"));
+        assert_eq!(units_and_stand(&data), (Some(247), median));
+        let data = listing_data(&asks, 300_000, Some("14,500.00"));
+        assert_eq!(units_and_stand(&data), (Some(0), median));
+
+        let asks = [("9,500.00", 100), ("10,000.00", 147)];
+        let data = listing_data(&asks, 0, Some("10,400.00"));
+        let median = Some(Stand::Median(isk("10,400.00")));
+        assert_eq!(units_and_stand(&data), (Some(100), median));
+    }
+
+    #[test]
+    fn margin_without_any_price_buys_as_before_and_says_so() {
+        let data = listing_data(&[("10,000.00", 247)], 200_000, None);
+        assert_eq!(units_and_stand(&data), (None, Some(Stand::NoPrice)));
+    }
+
+    #[test]
+    fn margin_takes_the_hub_listing_before_the_median() {
+        let mut data = listing_data(&[("10,000.00", 247)], 0, Some("14,500.00"));
+        data.any_item_sells.clear();
+        data.books[0].buy = Vec::new();
+        data.books[0].best_ask = Some(isk("9,000.00"));
+        assert_eq!(units_and_stand(&data), (Some(0), None));
+    }
+
+    #[test]
+    fn no_margin_tests_and_tags_nothing() {
+        let mut data = listing_data(&[("10,000.00", 247)], 0, None);
+        data.margin = None;
+        assert_eq!(units_and_stand(&data), (None, None));
+    }
+
+    #[test]
+    fn a_listing_nets_the_price_less_tax_and_broker() {
+        let net = |price: &str| {
+            let tax = Rate::from_ppm(33_700);
+            let broker = BrokerFee::Npc(Rate::from_ppm(10_000));
+            sell_ways::listing_profit(isk(price), Money::ZERO, Money::ZERO, tax, broker)
+        };
+        assert_eq!(net("14,500.00"), Some(isk("13,866.35")));
+        assert_eq!(net("10,400.00"), Some(isk("9,945.52")));
+        assert_eq!(net("8,999.00"), Some(isk("8,605.7437")));
+    }
+
+    #[test]
+    fn margin_leaves_an_item_without_a_sale_price_alone() {
+        let mut data = margin_data(&[("2,000,000.00", 5)], 0);
+        assert_eq!(margin_units_of(&data, &Freight::NotCounted), Some(0));
+        data.books[0].buy = Vec::new();
+        assert_eq!(margin_units_of(&data, &Freight::NotCounted), None);
+        assert_eq!(stand_of(&data), Some(Stand::NoPrice));
+        let data = margin_data(&[], 0);
+        assert_eq!(margin_units_of(&data, &Freight::NotCounted), None);
+    }
+
+    #[test]
+    fn margin_tests_a_buy_order_item_with_its_fee() {
+        // The bid is one step over 1,000: 1,001, and 3% broker makes it 1,031.03. Selling into
+        // a 1,200 buy order leaves 1,110 after 7.5% tax: 78.97 a unit, over 5% (60).
+        let mut data = PageData::default();
+        data.stock = BTreeSet::from([34]);
+        let mut item = book(34);
+        item.best_bid = Some(isk("1,000.00"));
+        item.buy = vec![order(isk("1,200.00"), 100)];
+        data.books = vec![item];
+        data.details.insert(34, detail(Some(70)));
+        data.item_styles.insert(34, BuyStyle::BuyOrder);
+        data.margin = Some(Rate::from_ppm(50_000));
+        assert_eq!(margin_units_of(&data, &Freight::NotCounted), None);
+        // 1,120 leaves 1,036: 4.97 a unit, under 5% (56) and over 0%.
+        data.books[0].buy = vec![order(isk("1,120.00"), 100)];
+        assert_eq!(margin_units_of(&data, &Freight::NotCounted), Some(0));
+        data.margin = Some(Rate::from_ppm(0));
+        assert_eq!(margin_units_of(&data, &Freight::NotCounted), None);
     }
 
     #[test]
