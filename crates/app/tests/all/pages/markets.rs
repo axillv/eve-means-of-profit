@@ -23,6 +23,7 @@ use mop_esi::http::{Http, HttpRequest, HttpResponse};
 use mop_market::error::MarketError;
 use mop_market::fuzzwork::{BytesHttp, BytesResponse};
 use mop_sde::RouteKind;
+use mop_store::RouteEnd;
 use mop_store::changes::OrderRow;
 use mop_store::hubs::Hauling;
 use mop_store::plans::SellMode;
@@ -36,6 +37,8 @@ const JITA_SYSTEM: u32 = 30_000_142;
 const AMARR_SYSTEM: u32 = 30_002_187;
 const FORGE: u32 = 10_000_002;
 const DOMAIN: u32 = 10_000_043;
+const PERIMETER_STATION: i64 = 60_010_003;
+const PERIMETER_SYSTEM: u32 = 30_000_144;
 /// Day 51 of 1970, so the histories below reach back more than the 30 days Markets compares.
 const NOW: i64 = 1_000_000 + 40 * 86_400;
 const AT_NOW: &str = "Sat, 21 Feb 1970 13:46:40 GMT";
@@ -353,34 +356,61 @@ struct EsiFake {
 
 impl EsiFake {
     fn new() -> Self {
+        Self::with_perimeter_orders(false)
+    }
+
+    /// The same answers with orders at a Perimeter 2-1 station for a hub inside The Forge.
+    fn with_forge_pair() -> Self {
+        Self::with_perimeter_orders(true)
+    }
+
+    fn with_perimeter_orders(add_perimeter: bool) -> Self {
         let mut orders = BTreeMap::new();
         let mut histories = BTreeMap::new();
         let base = u64::from(JITA_SYSTEM);
         for item in ITEMS {
             let id = u64::from(item.type_id);
-            orders.insert(
-                (FORGE, item.type_id),
-                json_list(&[
-                    esi_order(
-                        base + id * 10 + 1,
-                        item.type_id,
-                        JITA,
-                        JITA_SYSTEM,
-                        false,
-                        item.jita_sell,
-                        item.jita_listed,
-                    ),
-                    esi_order(
-                        base + id * 10 + 2,
-                        item.type_id,
-                        JITA,
-                        JITA_SYSTEM,
-                        true,
-                        item.jita_buy,
-                        5_000_000,
-                    ),
-                ]),
-            );
+            let mut forge_orders = vec![
+                esi_order(
+                    base + id * 10 + 1,
+                    item.type_id,
+                    JITA,
+                    JITA_SYSTEM,
+                    false,
+                    item.jita_sell,
+                    item.jita_listed,
+                ),
+                esi_order(
+                    base + id * 10 + 2,
+                    item.type_id,
+                    JITA,
+                    JITA_SYSTEM,
+                    true,
+                    item.jita_buy,
+                    5_000_000,
+                ),
+            ];
+            if add_perimeter {
+                forge_orders.push(esi_order(
+                    base + id * 10 + 5,
+                    item.type_id,
+                    PERIMETER_STATION,
+                    PERIMETER_SYSTEM,
+                    false,
+                    item.jita_sell,
+                    item.jita_listed,
+                ));
+                forge_orders.push(esi_order(
+                    base + id * 10 + 6,
+                    item.type_id,
+                    PERIMETER_STATION,
+                    PERIMETER_SYSTEM,
+                    true,
+                    item.jita_buy,
+                    5_000_000,
+                ));
+            }
+            orders.insert((FORGE, item.type_id), json_list(&forge_orders));
             orders.insert(
                 (DOMAIN, item.type_id),
                 json_list(&[
@@ -630,10 +660,13 @@ fn market_harness() -> (Env, Harness<'static, App>) {
 }
 
 fn market_harness_on(env: &Env) -> Harness<'static, App> {
+    market_harness_with(env, EsiFake::new())
+}
+
+fn market_harness_with(env: &Env, esi: EsiFake) -> Harness<'static, App> {
     let mut harness = markets_harness(env);
     loaded(&mut harness);
     rail(&mut harness, "Markets");
-    let esi = EsiFake::new();
     hub_update::set_clients(
         &harness.ctx,
         Arc::new(Feed::new(&summary_text())),
@@ -1075,6 +1108,176 @@ fn freight_menu_picture_lists_every_choice() {
     assert!(shown(&harness, "ISK/m³"), "the own rates can be typed");
     assert!(shown(&harness, "Save as service"));
     crate::ui::picture(&mut harness, "markets-freight-menu");
+}
+
+/// Joins Jita to Amarr with a high-sec gate chain of `jumps` jumps through made-up systems.
+fn lay_high_sec_gates(env: &Env, jumps: u32) {
+    let db = Connection::open(env.data.join("sde.sqlite")).expect("the game data opens");
+    let between = (1..jumps).map(|step| 30_900_000 + step);
+    let chain: Vec<u32> = std::iter::once(JITA_SYSTEM)
+        .chain(between.clone())
+        .chain([AMARR_SYSTEM])
+        .collect();
+    for system in between {
+        db.execute(
+            "INSERT INTO systems (system_id, name, name_lower, region_id, security_millionths)
+             VALUES (?1, ?2, ?2, ?3, 1000000)",
+            params![system, format!("step {system}"), FORGE],
+        )
+        .expect("a system on the way");
+    }
+    for (at, next) in chain.iter().zip(chain.iter().skip(1)) {
+        for (from, to) in [(at, next), (next, at)] {
+            db.execute(
+                "INSERT INTO stargates (from_system, to_system) VALUES (?1, ?2)",
+                params![from, to],
+            )
+            .expect("a gate");
+        }
+    }
+}
+
+#[test]
+fn a_preset_in_the_freight_menu_adds_its_service_and_picks_it() {
+    let (env, mut harness) = freight_harness();
+    lay_high_sec_gates(&env, 42);
+    crate::ui::click(&mut harness, "Freight Alliance courier");
+    harness.run_steps(2);
+    assert!(shown(&harness, "Presets"));
+    crate::ui::click(&mut harness, "PushX 1.5M/warp");
+    harness.run_steps(3);
+    assert!(
+        shown(&harness, "Freight PushX"),
+        "the chip names the preset"
+    );
+    let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+        .expect("the store opens")
+        .store;
+    let route = store.routes().expect("the routes")[0].id;
+    let added = store
+        .services(route)
+        .expect("the services")
+        .into_iter()
+        .find(|service| service.name == "PushX")
+        .expect("the preset is saved");
+    assert_eq!(added.route_kind, RouteKind::HighSecOnly);
+    assert_eq!(
+        added.card.per_jump,
+        Some(Money::parse_isk("1,500,000.00").expect("a rate"))
+    );
+    let hub = store.hubs().expect("the hubs").pop().expect("the hub");
+    assert_eq!(hub.service, Some(added.id));
+    drop(store);
+    crate::ui::click(&mut harness, "Markets");
+    harness.run_steps(3);
+    crate::ui::picture(&mut harness, "markets-freight-preset");
+
+    // The same preset again: the route has that name already, so nothing is added.
+    crate::ui::click(&mut harness, "Freight PushX");
+    harness.run_steps(2);
+    crate::ui::click(&mut harness, "PushX 1.5M/warp");
+    harness.run_steps(3);
+    let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+        .expect("the store opens")
+        .store;
+    assert_eq!(store.services(route).expect("the services").len(), 2);
+    assert!(shown(&harness, "the name \"PushX\" is already used"));
+}
+
+#[test]
+fn a_region_route_prices_the_hub_by_the_jumps_between_its_stations() {
+    let env = seeded_env();
+    lay_high_sec_gates(&env, 42);
+    {
+        let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+            .expect("the store opens")
+            .store;
+        let route = store
+            .add_route_between(RouteEnd::Region(FORGE), RouteEnd::Region(DOMAIN))
+            .expect("the route is saved");
+        let flat = RateCard {
+            per_contract: Some(Money::parse_isk("5,000,000.00").expect("a rate")),
+            ..RateCard::default()
+        };
+        let service = store
+            .add_service(route, "Forge Local", &flat, RouteKind::Shortest, None)
+            .expect("the flat service is saved");
+        let per_warp = RateCard {
+            per_jump: Some(Money::parse_isk("1,500,000.00").expect("a rate")),
+            per_contract: Some(Money::parse_isk("1,500,000.00").expect("a rate")),
+            ..RateCard::default()
+        };
+        store
+            .add_service(
+                route,
+                "Warp courier",
+                &per_warp,
+                RouteKind::HighSecOnly,
+                None,
+            )
+            .expect("the jump service is saved");
+        let mut hub = store
+            .hubs()
+            .expect("the hubs read")
+            .pop()
+            .expect("the saved hub");
+        hub.hauling = Hauling::Service;
+        hub.service = Some(service);
+        store.save_hub(&hub).expect("the hub saves");
+    }
+    let mut harness = market_harness_on(&env);
+    assert!(shown(&harness, "Freight Forge Local"));
+    crate::ui::click(&mut harness, "Freight Forge Local");
+    harness.run_steps(3);
+    assert!(shown(&harness, "Forge Local 5M"), "the flat price");
+    assert!(shown(&harness, "Warp courier 64.5M"), "42 jumps, 43 warps");
+    crate::ui::picture(&mut harness, "markets-freight-region");
+}
+
+#[test]
+fn a_forge_route_prices_a_pair_inside_the_forge() {
+    let env = seeded_env();
+    {
+        let db = Connection::open(env.data.join("sde.sqlite")).expect("the game data opens");
+        db.execute(
+            "INSERT INTO stations (id, name, system_id) VALUES (?1, ?2, ?3)",
+            params![PERIMETER_STATION, "Perimeter 2-1", PERIMETER_SYSTEM],
+        )
+        .expect("the station is named");
+    }
+    {
+        let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+            .expect("the store opens")
+            .store;
+        let forge = RouteEnd::Region(FORGE);
+        let route = store
+            .add_route_between(forge, forge)
+            .expect("the route is saved");
+        let flat = RateCard {
+            per_contract: Some(Money::parse_isk("5,000,000.00").expect("a rate")),
+            ..RateCard::default()
+        };
+        let service = store
+            .add_service(route, "Forge Local", &flat, RouteKind::Shortest, None)
+            .expect("the flat service is saved");
+        let mut hub = store
+            .hubs()
+            .expect("the hubs read")
+            .pop()
+            .expect("the saved hub");
+        hub.name = "Perimeter".to_owned();
+        hub.from_station = JITA;
+        hub.to_station = PERIMETER_STATION;
+        hub.hauling = Hauling::Service;
+        hub.service = Some(service);
+        store.save_hub(&hub).expect("the hub saves");
+    }
+    let mut harness = market_harness_with(&env, EsiFake::with_forge_pair());
+    assert!(shown(&harness, "Freight Forge Local"));
+    crate::ui::click(&mut harness, "Freight Forge Local");
+    harness.run_steps(3);
+    assert!(shown(&harness, "Forge Local 5M"));
+    crate::ui::picture(&mut harness, "markets-forge-route");
 }
 
 #[test]

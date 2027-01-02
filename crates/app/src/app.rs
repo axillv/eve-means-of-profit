@@ -14,6 +14,7 @@ pub mod data_folder;
 pub mod dock;
 pub mod empty;
 pub mod first_run;
+pub mod freight_presets;
 pub mod history;
 pub mod images;
 pub mod item_panel;

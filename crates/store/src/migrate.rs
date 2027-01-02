@@ -701,6 +701,20 @@ CREATE TABLE plan_inventors (
 ) WITHOUT ROWID;
 ";
 
+/// The route ends step of the user database layout: either end of a freight route is a system
+/// (kind 0) or a region (kind 1), and `from_system` or `to_system` holds that id. Region ids and
+/// system ids come from disjoint ranges of the game data, so the unique pair of ids stays correct
+/// across the kinds.
+const fn route_ends_step() -> Step {
+    Step {
+        sql: "
+ALTER TABLE routes ADD COLUMN from_kind INTEGER NOT NULL DEFAULT 0 CHECK (from_kind IN (0, 1));
+ALTER TABLE routes ADD COLUMN to_kind INTEGER NOT NULL DEFAULT 0 CHECK (to_kind IN (0, 1));
+",
+        after: None,
+    }
+}
+
 /// One layout step: the SQL that builds it and, optionally, the data it copies after that SQL.
 struct Step {
     sql: &'static str,
@@ -742,6 +756,7 @@ const STEPS: &[Step] = &[
         sql: CHARACTER_SKILLS_LAYOUT,
         after: None,
     },
+    route_ends_step(),
 ];
 
 /// The high bytes of `PRAGMA application_id` for a file this app made ("MOP" and a zero byte); the

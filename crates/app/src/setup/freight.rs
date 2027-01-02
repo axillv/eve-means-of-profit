@@ -10,25 +10,29 @@ use mop_core::money::{Money, Rate};
 use mop_core::volume::Volume;
 use mop_sde::{RouteKind, Sde, StarMap};
 use mop_store::hubs::Hauling;
-use mop_store::{Density, RouteRow, ServiceRow, StoreError};
+use mop_store::{Density, RouteEnd, RouteRow, ServiceRow, StoreError};
 
 use super::fields;
 pub(crate) use super::fields::{isk as parse_isk, m3 as parse_m3, percent as parse_percent};
 use super::parts::{self, Search};
 use super::store_text;
 use crate::Shared;
+use crate::freight_presets::{PRESETS, Preset};
 use crate::kit::cards::{FormRows, dialog_footer, form_rows, table_card};
 use crate::kit::controls::{choices, text_input};
 use crate::kit::fmt::{self, Separators};
 use crate::kit::numbers;
-use crate::kit::{ButtonKind, add_button, add_enabled_button};
+use crate::kit::{ButtonKind, add_button, add_enabled_button, add_small_button};
+use crate::markets::freight::{end_label, route_label};
 use crate::status::Notice;
 use crate::table::Table;
 use crate::table::model::{Cell, Column, ColumnKind, Row, SortKey};
 use crate::theme::{Style, space, text};
 
-/// How many systems the search under a route field lists.
+/// How many places the search under a route field lists.
 const SEARCH_LIMIT: usize = 10;
+/// How many of those places may be regions.
+const REGION_LIMIT: usize = 3;
 /// The most service rows the list shows before it scrolls.
 const TABLE_ROWS: usize = 12;
 /// The card width under which the editor's two columns stack, in points.
@@ -80,7 +84,13 @@ struct ServiceEntry {
 
 impl ServiceEntry {
     fn route_label(&self) -> String {
-        format!("{} → {}", self.from_name, self.to_name)
+        route_label(&self.route, " → ", |end| {
+            if end == self.route.from {
+                self.from_name.clone()
+            } else {
+                self.to_name.clone()
+            }
+        })
     }
 }
 
@@ -89,9 +99,9 @@ impl ServiceEntry {
 struct ServiceForm {
     editing: Option<i64>,
     name: String,
-    from: Option<u32>,
+    from: Option<RouteEnd>,
     from_name: String,
-    to: Option<u32>,
+    to: Option<RouteEnd>,
     to_name: String,
     from_search: Search,
     to_search: Search,
@@ -117,6 +127,7 @@ struct ServiceValues {
 /// What a button or a form asked for in this frame.
 enum Action {
     NewService,
+    NewFromPreset(usize),
     SelectService(i64),
     Delete,
     Cancel,
@@ -164,10 +175,10 @@ impl ServiceForm {
         Self {
             editing: Some(service.id),
             name: service.name.clone(),
-            from: Some(entry.route.from_system),
-            from_name: entry.from_name.clone(),
-            to: Some(entry.route.to_system),
-            to_name: entry.to_name.clone(),
+            from: Some(entry.route.from),
+            from_name: field_name(entry.route.from, &entry.from_name),
+            to: Some(entry.route.to),
+            to_name: field_name(entry.route.to, &entry.to_name),
             from_search: Search::default(),
             to_search: Search::default(),
             route_kind: service.route_kind,
@@ -189,6 +200,68 @@ impl ServiceForm {
             max_collateral: money_field(card.max_collateral, sep),
         }
     }
+}
+
+/// A saved end's name as its field writes it.
+fn field_name(end: RouteEnd, name: &str) -> String {
+    match end {
+        RouteEnd::System(_) => name.to_owned(),
+        RouteEnd::Region(_) => region_field(name),
+    }
+}
+
+impl ServiceForm {
+    /// A new service with a preset's name, rates, limits and route kind. Its ends stay empty.
+    fn from_preset(preset: &Preset, sep: Separators) -> Self {
+        let card = &preset.card;
+        Self {
+            name: preset.name.to_owned(),
+            route_kind: preset.route_kind,
+            per_m3: card.per_m3.map_or_else(String::new, |amount| {
+                fmt::field(&two_decimals(&amount.to_plain()), sep)
+            }),
+            per_jump: money_field(card.per_jump, sep),
+            per_contract: money_field(card.per_contract, sep),
+            collateral: card.collateral.map_or_else(String::new, |rate| {
+                fmt::field(&rate.to_percent_string(), sep)
+            }),
+            minimum: money_field(card.minimum, sep),
+            max_m3: card
+                .max_m3
+                .map_or_else(String::new, |volume| fmt::field(&volume.to_plain(), sep)),
+            max_collateral: money_field(card.max_collateral, sep),
+            ..Self::new()
+        }
+    }
+}
+
+/// The Presets card: one small button per preset in its title row, with its tip on hover. Returns
+/// the index of the preset clicked this frame.
+fn presets_card(ui: &mut Ui, style: &Style) -> Option<usize> {
+    let mut picked = None;
+    table_card(
+        ui,
+        style,
+        |ui| {
+            ui.label(
+                RichText::new("Presets")
+                    .font(text::TITLE.font())
+                    .color(style.text),
+            );
+        },
+        |ui| {
+            // The title row fills from the right, so the last preset is drawn first.
+            for (index, preset) in PRESETS.iter().enumerate().rev() {
+                let response = add_small_button(ui, style, preset.name, ButtonKind::Plain)
+                    .on_hover_text(preset.tip);
+                if response.clicked() {
+                    picked = Some(index);
+                }
+            }
+        },
+        |_| {},
+    );
+    picked
 }
 
 /// An exact decimal with at least two decimals, as a rate is written: `300` is `300.00`.
@@ -237,10 +310,14 @@ fn read_data(cx: &mut Shared) -> Result<Data, String> {
     let routes = cx.store.routes().map_err(|error| store_text(&error))?;
     let hubs = cx.store.hubs().map_err(|error| store_text(&error))?;
     let mut names: BTreeMap<u32, String> = BTreeMap::new();
+    let mut name = |end| match end {
+        RouteEnd::System(id) => cached_system_name(sde, id, &mut names),
+        RouteEnd::Region(_) => end_label(Some(sde), end),
+    };
     let mut services = Vec::new();
     for route in &routes {
-        let from_name = cached_system_name(sde, route.from_system, &mut names);
-        let to_name = cached_system_name(sde, route.to_system, &mut names);
+        let from_name = name(route.from);
+        let to_name = name(route.to);
         let on_route = cx
             .store
             .services(route.id)
@@ -373,6 +450,11 @@ fn draw_loaded(
         action = Some(Action::SelectService(id));
     }
 
+    ui.add_space(space::M);
+    // A card remembers the width of its right side per id: two in one scope would repaint for ever.
+    if let Some(index) = ui.push_id("presets", |ui| presets_card(ui, style)).inner {
+        action = Some(Action::NewFromPreset(index));
+    }
     ui.add_space(space::M);
     let editor_action = match (panel.form.as_mut(), panel.error.as_deref()) {
         (Some(form), error) => editor_card(form, error, data, sde, ui, style, sep),
@@ -507,10 +589,10 @@ fn left_rows(
         text_input(ui, style, &mut form.name, "Name", width, Align::Min);
     });
     let from_shown = form.from.map_or("", |_| form.from_name.as_str()).to_owned();
-    let mut picked_from = None;
+    let mut picked_from: Option<(RouteEnd, String)> = None;
     rows.narrow("From", |ui| {
         let width = ui.available_width();
-        let mut find = |query: &str| search_system_names(sde, query);
+        let mut find = |query: &str| search_end_keys(sde, query);
         picked_from = parts::search_dropdown(
             ui,
             style,
@@ -519,7 +601,8 @@ fn left_rows(
             &from_shown,
             &mut form.from_search,
             &mut find,
-        );
+        )
+        .map(|(key, name)| (end_from_key(key), name));
     });
     if let Some((id, name)) = picked_from {
         if form.from != Some(id) {
@@ -530,10 +613,10 @@ fn left_rows(
         form.from_name = name;
     }
     let to_shown = form.to.map_or("", |_| form.to_name.as_str()).to_owned();
-    let mut picked_to = None;
+    let mut picked_to: Option<(RouteEnd, String)> = None;
     rows.narrow("To", |ui| {
         let width = ui.available_width();
-        let mut find = |query: &str| search_system_names(sde, query);
+        let mut find = |query: &str| search_end_keys(sde, query);
         picked_to = parts::search_dropdown(
             ui,
             style,
@@ -542,7 +625,8 @@ fn left_rows(
             &to_shown,
             &mut form.to_search,
             &mut find,
-        );
+        )
+        .map(|(key, name)| (end_from_key(key), name));
     });
     if let Some((id, name)) = picked_to {
         if form.to != Some(id) {
@@ -641,8 +725,7 @@ fn kept_route<'a>(data: &'a Data, form: &ServiceForm) -> Option<&'a ServiceEntry
     let id = form.editing?;
     let entry = data.services.iter().find(|entry| entry.service.id == id)?;
     let hauled = data.used_by.get(&id).is_some_and(|hubs| !hubs.is_empty());
-    let moved =
-        form.from != Some(entry.route.from_system) || form.to != Some(entry.route.to_system);
+    let moved = form.from != Some(entry.route.from) || form.to != Some(entry.route.to);
     (hauled && moved).then_some(entry)
 }
 
@@ -774,6 +857,13 @@ fn apply(panel: &mut Panel, cx: &mut Shared, action: Action) {
             panel.selected = None;
             panel.error = None;
         }
+        Action::NewFromPreset(index) => {
+            if let Some(preset) = PRESETS.get(index) {
+                panel.form = Some(ServiceForm::from_preset(preset, panel.sep));
+                panel.selected = None;
+                panel.error = None;
+            }
+        }
         Action::SelectService(id) => {
             if panel
                 .form
@@ -842,19 +932,19 @@ fn delete_service(panel: &mut Panel, cx: &mut Shared) {
 fn find_or_add_route(
     panel: &Panel,
     cx: &mut Shared,
-    from: u32,
-    to: u32,
+    from: RouteEnd,
+    to: RouteEnd,
 ) -> Result<(i64, bool), String> {
     if let Some(id) = panel.data.as_ref().and_then(|data| {
         data.routes
             .iter()
-            .find(|route| route.from_system == from && route.to_system == to)
+            .find(|route| route.from == from && route.to == to)
             .map(|route| route.id)
     }) {
         return Ok((id, false));
     }
     cx.store
-        .add_route(from, to)
+        .add_route_between(from, to)
         .map(|id| (id, true))
         .map_err(|error| store_text(&error))
 }
@@ -991,9 +1081,17 @@ fn cleanup_route(cx: &mut Shared, route_id: i64) {
     }
 }
 
-fn jumps_hint(map: &StarMap, from: Option<u32>, to: Option<u32>, kind: RouteKind) -> String {
+fn jumps_hint(
+    map: &StarMap,
+    from: Option<RouteEnd>,
+    to: Option<RouteEnd>,
+    kind: RouteKind,
+) -> String {
     let (Some(from), Some(to)) = (from, to) else {
         return "no route".to_owned();
+    };
+    let (RouteEnd::System(from), RouteEnd::System(to)) = (from, to) else {
+        return "varies by system".to_owned();
     };
     match map.jumps(from, to, kind) {
         Ok(Some(jumps)) => format!("from map: {jumps}"),
@@ -1002,12 +1100,52 @@ fn jumps_hint(map: &StarMap, from: Option<u32>, to: Option<u32>, kind: RouteKind
     }
 }
 
-fn search_system_names(sde: Option<&Sde>, query: &str) -> Result<Vec<(u32, String)>, String> {
+/// A region as the From and To fields write it.
+fn region_field(name: &str) -> String {
+    format!("{name} (region)")
+}
+
+/// The top id bit marks a region. The search dropdown only carries `u32` ids, and no system id
+/// reaches this bit (the largest system id is far below 2^31), so keys never collide.
+const REGION_KEY_BIT: u32 = 1 << 31;
+
+/// The dropdown key for a route end: the id, with the region bit set for a region.
+fn end_key(end: RouteEnd) -> u32 {
+    match end {
+        RouteEnd::System(id) => id,
+        RouteEnd::Region(id) => id | REGION_KEY_BIT,
+    }
+}
+
+/// The route end for a dropdown key made by `end_key`.
+fn end_from_key(key: u32) -> RouteEnd {
+    if key & REGION_KEY_BIT != 0 {
+        RouteEnd::Region(key & !REGION_KEY_BIT)
+    } else {
+        RouteEnd::System(key)
+    }
+}
+
+/// The search results as dropdown keys, for `parts::search_dropdown`.
+fn search_end_keys(sde: Option<&Sde>, query: &str) -> Result<Vec<(u32, String)>, String> {
+    Ok(search_ends(sde, query)?
+        .into_iter()
+        .map(|(end, name)| (end_key(end), name))
+        .collect())
+}
+
+/// Systems first, then regions. A region reads "The Forge (region)" so it is told from a system.
+/// Regions keep their places in the list: the systems take what is left.
+fn search_ends(sde: Option<&Sde>, query: &str) -> Result<Vec<(RouteEnd, String)>, String> {
     let Some(sde) = sde else {
-        return Err("Load the game data to search the systems.".to_owned());
+        return Err("Load the game data to search the systems and regions.".to_owned());
     };
+    let regions = sde
+        .search_regions(query, REGION_LIMIT)
+        .map_err(|error| error.to_string())?;
+    // Cannot saturate: at most REGION_LIMIT regions were asked for, fewer than SEARCH_LIMIT.
     let ids = sde
-        .search_systems(query, SEARCH_LIMIT)
+        .search_systems(query, SEARCH_LIMIT.saturating_sub(regions.len()))
         .map_err(|error| error.to_string())?;
     let mut found = Vec::with_capacity(ids.len());
     for id in ids {
@@ -1016,8 +1154,13 @@ fn search_system_names(sde: Option<&Sde>, query: &str) -> Result<Vec<(u32, Strin
             Ok(None) => format!("system {id}"),
             Err(error) => return Err(error.to_string()),
         };
-        found.push((id, name));
+        found.push((RouteEnd::System(id), name));
     }
+    found.extend(
+        regions
+            .into_iter()
+            .map(|(id, name)| (RouteEnd::Region(id), region_field(&name))),
+    );
     Ok(found)
 }
 
@@ -1108,5 +1251,39 @@ fn service_row(entry: &ServiceEntry, sep: Separators) -> Row {
             card.max_m3
                 .map_or_else(missing_cell, |volume| volume_cell(volume, sep)),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use mop_sde::{Sde, import};
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn the_search_lists_at_most_ten_places_and_keeps_the_regions() {
+        let dir = tempdir().expect("a temp folder");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../sde/tests/fixtures/sde-3607705");
+        let db = dir.path().join("sde.sqlite");
+        import(&source, &db).expect("the fixture imports");
+        let sde = Sde::open(&db).expect("the fixture opens");
+
+        let places = search_ends(Some(&sde), "e").expect("the places");
+
+        assert!(
+            places.len() <= SEARCH_LIMIT,
+            "{} places listed",
+            places.len()
+        );
+        assert!(
+            places
+                .iter()
+                .any(|(end, _)| matches!(end, RouteEnd::Region(_))),
+            "a region keeps its place beside the systems"
+        );
     }
 }

@@ -48,7 +48,7 @@ pub use character_skills::{CharacterRead, CharacterStanding, StandingKind};
 pub use costs::{FacilityCosts, FeeSettings, FeeSource, ResolvedFees};
 pub use error::{Result, StoreError};
 pub use facilities::FacilityRow;
-pub use freight::{RouteRow, ServiceRow};
+pub use freight::{RouteEnd, RoutePlace, RouteRow, ServiceRow, matching_routes};
 pub use invention::{DefaultInventor, InventionChoice, PlanInventor};
 pub use migrate::{OpenedStore, Store, copy_database};
 pub use net_worth::{ImportReport, NetWorthSettings, PriceHistory};

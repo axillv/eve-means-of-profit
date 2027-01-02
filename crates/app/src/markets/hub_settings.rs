@@ -115,8 +115,7 @@ struct Editor {
     own_collateral: String,
     own_minimum: String,
     own_max_contract: String,
-    services: Vec<mop_store::ServiceRow>,
-    route_id: Option<i64>,
+    services: Vec<freight::RouteService>,
     from_system: Option<u32>,
     to_system: Option<u32>,
     service_name: Option<String>,
@@ -255,7 +254,6 @@ impl HubSettings {
             own_minimum: hub.own_rates.minimum.map(money_text).unwrap_or_default(),
             own_max_contract: hub.own_rates.max_m3.map(volume_text).unwrap_or_default(),
             services: Vec::new(),
-            route_id: None,
             from_system: None,
             to_system: None,
             service_name: None,
@@ -539,57 +537,43 @@ fn place_system(cx: &Shared, id: i64) -> Option<u32> {
     freight::place_system(id, cx.sde.as_ref(), &cx.session)
 }
 
-/// Re-reads the route between the two places and its services from the store. With
-/// `clear_on_change`, a moved route drops the service that belonged to the old one.
+/// Re-reads the services of the routes between the two places from the store. With
+/// `clear_on_change`, a service that no longer carries between them is dropped, and so is a
+/// started "Save as service" when the places moved to other systems.
 fn refresh_route(ed: &mut Editor, cx: &mut Shared, clear_on_change: bool) {
     let from_system = place_system(cx, ed.from.id);
     let to_system = place_system(cx, ed.to.id);
-    let (route_id, services) = route_and_services(cx, from_system, to_system);
-    let route_changed = ed.route_id != route_id;
+    let services = services_between(cx, from_system, to_system);
+    let moved = (ed.from_system, ed.to_system) != (from_system, to_system);
     ed.from_system = from_system;
     ed.to_system = to_system;
-    ed.route_id = route_id;
     ed.services = services;
-    if clear_on_change && route_changed {
+    if !clear_on_change {
+        return;
+    }
+    if let Some(id) = ed.service
+        && !ed.services.iter().any(|found| found.service.id == id)
+    {
         ed.service = None;
+    }
+    if moved {
         ed.service_open = false;
         ed.service_name = None;
     }
 }
 
-fn route_and_services(
+fn services_between(
     cx: &mut Shared,
     from: Option<u32>,
     to: Option<u32>,
-) -> (Option<i64>, Vec<mop_store::ServiceRow>) {
-    let (Some(from), Some(to)) = (from, to) else {
-        return (None, Vec::new());
-    };
-    let route = match cx.store.routes() {
-        Ok(routes) => routes
-            .into_iter()
-            .find(|route| route.from_system == from && route.to_system == to)
-            .map(|route| route.id),
-        Err(error) => {
-            cx.notices.push(Notice::error(format!(
-                "Could not read the freight routes: {error}"
-            )));
-            return (None, Vec::new());
-        }
-    };
-    let Some(route_id) = route else {
-        return (None, Vec::new());
-    };
-    let services = match cx.store.services(route_id) {
+) -> Vec<freight::RouteService> {
+    match freight::route_services(&mut cx.store, cx.sde.as_ref(), from, to) {
         Ok(services) => services,
         Err(error) => {
-            cx.notices.push(Notice::error(format!(
-                "Could not read the freight services: {error}"
-            )));
+            cx.notices.push(Notice::error(error));
             Vec::new()
         }
-    };
-    (Some(route_id), services)
+    }
 }
 
 /// The narrowest the window's body may be and still hold two columns.
@@ -1224,8 +1208,8 @@ fn service_rows(
         .and_then(|id| {
             ed.services
                 .iter()
-                .find(|service| service.id == id)
-                .map(|service| service.name.clone())
+                .find(|found| found.service.id == id)
+                .map(|found| found.name.clone())
         })
         .unwrap_or_else(|| "Pick a service".to_owned());
     let mut anchor = Rect::NOTHING;
@@ -1276,15 +1260,15 @@ fn service_rows(
                     crate::kit::sheet_body(ui, style, vec2(space::XS, space::XS), |ui| {
                         ui.set_width(anchor.width());
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        for service in services {
+                        for found in services {
                             if ui
                                 .selectable_label(
-                                    selected_id == Some(service.id),
-                                    service.name.as_str(),
+                                    selected_id == Some(found.service.id),
+                                    found.name.as_str(),
                                 )
                                 .clicked()
                             {
-                                *pick_service = Some(service.id);
+                                *pick_service = Some(found.service.id);
                             }
                         }
                     });
@@ -1294,8 +1278,8 @@ fn service_rows(
     }
     if let Some(card) = ed
         .service
-        .and_then(|id| ed.services.iter().find(|service| service.id == id))
-        .map(|service| service.card.clone())
+        .and_then(|id| ed.services.iter().find(|found| found.service.id == id))
+        .map(|found| found.service.card.clone())
     {
         read_only_card(rows, style, &card);
     }
@@ -1495,9 +1479,12 @@ fn preview_choice(ed: &Editor) -> Option<PreviewChoice> {
             to_system: ed.to_system,
         }),
         Hauling::Service => {
-            let service = ed
-                .service
-                .and_then(|id| ed.services.iter().find(|service| service.id == id).cloned());
+            let service = ed.service.and_then(|id| {
+                ed.services
+                    .iter()
+                    .find(|found| found.service.id == id)
+                    .map(|found| found.service.clone())
+            });
             Some(PreviewChoice::Service {
                 service,
                 from_system: ed.from_system,
@@ -1798,7 +1785,7 @@ mod tests {
     use mop_sde::{Fetch, FetchError, RouteKind, Sde};
     use mop_store::hubs::{BuyStyle, Hauling, Hub, PriceMode, RateMode, Reach};
     use mop_store::plans::SellMode;
-    use mop_store::{Density, Store, StoreError};
+    use mop_store::{Density, RouteEnd, Store, StoreError};
     use rusqlite::{Connection, params};
     use tempfile::TempDir;
 
@@ -3628,9 +3615,12 @@ mod tests {
         assert_eq!(
             routes
                 .iter()
-                .map(|route| (route.from_system, route.to_system))
+                .map(|route| (route.from, route.to))
                 .collect::<Vec<_>>(),
-            vec![(JITA_SYSTEM, AMARR_SYSTEM)]
+            vec![(
+                RouteEnd::System(JITA_SYSTEM),
+                RouteEnd::System(AMARR_SYSTEM)
+            )]
         );
         assert_eq!(services.len(), 1);
         assert_eq!(services[0].name, "Alliance courier");
@@ -3704,6 +3694,55 @@ mod tests {
     }
 
     #[test]
+    fn a_picked_service_stays_while_its_route_still_carries_between_the_places() {
+        const PERIMETER_STATION: i64 = 90_000_003;
+        let dir = TempDir::new().expect("a temporary directory");
+        let mut shared = shared(&dir);
+        shared.sde = Some(amarr_sde(&dir));
+        Connection::open(dir.path().join("sde.sqlite"))
+            .expect("the game data opens")
+            .execute(
+                "INSERT INTO stations (id, name, system_id) VALUES (?1, 'Perimeter', 30000144)",
+                params![PERIMETER_STATION],
+            )
+            .expect("a station in another system of the region");
+        let forge = RouteEnd::Region(10_000_002);
+        let route = shared
+            .store
+            .add_route_between(forge, forge)
+            .expect("a route");
+        let service = shared
+            .store
+            .add_service(
+                route,
+                "Region courier",
+                &RateCard::default(),
+                RouteKind::Shortest,
+                None,
+            )
+            .expect("a service");
+        let hub = Hub {
+            name: "Main".to_owned(),
+            from_station: STATION,
+            to_station: OTHER_STATION,
+            hauling: Hauling::Service,
+            service: Some(service),
+            ..Hub::default()
+        };
+        let mut settings = HubSettings::default();
+        settings.open(hub, &BTreeSet::new(), &mut shared);
+        let ed = settings.editor.as_mut().expect("editor");
+        ed.to.id = PERIMETER_STATION;
+        super::refresh_route(ed, &mut shared, true);
+        assert_eq!(ed.to_system, Some(30_000_144));
+        assert_eq!(ed.service, Some(service));
+        ed.to.id = AMARR_STATION;
+        super::refresh_route(ed, &mut shared, true);
+        assert_eq!(ed.service, None);
+        assert!(ed.services.is_empty());
+    }
+
+    #[test]
     fn changing_to_to_another_route_drops_the_picked_service() {
         let dir = TempDir::new().expect("a temporary directory");
         let mut shared = shared(&dir);
@@ -3757,7 +3796,7 @@ mod tests {
         {
             let ed = harness.state().settings.editor.as_ref().expect("editor");
             assert_eq!(ed.service, None);
-            assert_eq!(ed.route_id, None);
+            assert_eq!(ed.service_name, None);
             assert!(ed.services.is_empty());
         }
         assert!(

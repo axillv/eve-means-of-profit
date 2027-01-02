@@ -1,9 +1,11 @@
 use super::*;
 use crate::ui;
+use eve_means_of_profit::freight_presets::PRESETS;
 use mop_core::freight::RateCard;
 use mop_core::money::Rate;
 use mop_core::volume::Volume;
 use mop_sde::RouteKind;
+use mop_store::RouteEnd;
 use mop_store::hubs::Hauling;
 
 /// The rect of the button whose accessible name is `name`, or starts with `name` and a space.
@@ -89,11 +91,26 @@ fn route(folders: &Folders, from: u32, to: u32) -> i64 {
         .routes()
         .unwrap()
         .into_iter()
-        .find(|route| route.from_system == from && route.to_system == to)
+        .find(|route| route.from == RouteEnd::System(from) && route.to == RouteEnd::System(to))
     {
         return route.id;
     }
     store.add_route(from, to).expect("a route")
+}
+
+/// The route from The Forge to The Forge, added when it is missing.
+fn forge_route(folders: &Folders) -> i64 {
+    let forge = RouteEnd::Region(10_000_002);
+    let mut store = folders.store();
+    if let Some(route) = store
+        .routes()
+        .unwrap()
+        .into_iter()
+        .find(|route| route.from == forge && route.to == forge)
+    {
+        return route.id;
+    }
+    store.add_route_between(forge, forge).expect("a route")
 }
 
 fn service(folders: &Folders, route: i64, name: &str, card: &RateCard) -> i64 {
@@ -387,7 +404,7 @@ fn changing_a_route_keeps_the_service_id_and_removes_an_empty_route() {
     let routes = store.routes().unwrap();
     assert_eq!(routes.len(), 1, "the old empty route is deleted");
     let moved_route = routes[0].id;
-    assert_eq!(routes[0].to_system, 30_000_205);
+    assert_eq!(routes[0].to, RouteEnd::System(30_000_205));
     let services = store.services(moved_route).unwrap();
     assert_eq!(services.len(), 1);
     assert_eq!(services[0].id, id, "the service keeps its id");
@@ -436,7 +453,7 @@ fn another_destination_for_a_hubs_service_is_saved_as_a_new_one() {
         .routes()
         .unwrap()
         .into_iter()
-        .find(|route| route.to_system == 30_000_205)
+        .find(|route| route.to == RouteEnd::System(30_000_205))
         .expect("the new route");
     let added = store.services(obe.id).unwrap();
     assert_eq!(added.len(), 1);
@@ -523,9 +540,7 @@ fn the_freight_services_picture_for_the_owner_is_taken() {
     let folders = Folders::new();
     let jita = 30_000_142;
     let kiainti = 30_000_189;
-    let obe = 30_000_205;
     let amamake = route(&folders, jita, kiainti);
-    let amarr = route(&folders, jita, obe);
     let first = service(
         &folders,
         amamake,
@@ -538,44 +553,186 @@ fn the_freight_services_picture_for_the_owner_is_taken() {
         },
     );
     hub_using(&folders, "Amamake", first);
+    let forge = forge_route(&folders);
     service(
         &folders,
-        amamake,
-        "PushX BR",
+        forge,
+        "Forge Local",
         &RateCard {
-            per_jump: Some(Money::from_ten_thousandths(37_500_000_000)),
-            per_contract: Some(Money::from_ten_thousandths(37_500_000_000)),
-            max_m3: Some(Volume::from_ten_thousandths(125_000_000)),
+            per_contract: Some(Money::from_ten_thousandths(50_000_000_000)),
             ..RateCard::default()
         },
     );
-    service(
-        &folders,
-        amarr,
-        "PushX",
-        &RateCard {
-            per_jump: Some(Money::from_ten_thousandths(15_000_000_000)),
-            per_contract: Some(Money::from_ten_thousandths(15_000_000_000)),
-            max_m3: Some(Volume::from_ten_thousandths(625_000_000)),
-            ..RateCard::default()
-        },
-    );
-    service(
-        &folders,
-        amarr,
-        "PushX Freighter",
-        &RateCard {
-            per_jump: Some(Money::from_ten_thousandths(25_000_000_000)),
-            per_contract: Some(Money::from_ten_thousandths(25_000_000_000)),
-            max_m3: Some(Volume::from_ten_thousandths(9_500_000_000)),
-            ..RateCard::default()
-        },
-    );
+    folders
+        .store()
+        .add_service(
+            forge,
+            "PushX",
+            &PRESETS[0].card,
+            PRESETS[0].route_kind,
+            None,
+        )
+        .expect("a service");
     let mut harness = start_at(&folders, vec2(1280.0, 720.0));
     ui::hide_database_size(&harness);
     open_section(&mut harness, "Freight services");
     ui::click(&mut harness, "Alliance courier");
     assert!(ui::shown(&harness, "Used by Amamake"));
+    ui::click(&mut harness, "PushX");
     harness.run_steps(3);
     ui::picture(&mut harness, "settings-freight");
+}
+
+#[test]
+fn the_pushx_preset_opens_a_new_service_and_saves_its_rates() {
+    let folders = Folders::new();
+    let mut harness = start(&folders);
+    open_section(&mut harness, "Freight services");
+    ui::click(&mut harness, "PushX");
+    // Fails when the cards keep asking for repaints.
+    harness.run();
+    assert_eq!(field_text(&harness, "Name"), "PushX");
+    choose_system(&mut harness, "From", "Search From", "jita", "Jita");
+    choose_system(&mut harness, "To", "Search To", "kiainti", "Kiainti");
+    ui::click(&mut harness, "Save");
+    harness.run_steps(3);
+    let mut store = folders.store();
+    let routes = store.routes().unwrap();
+    let services = store.services(routes[0].id).unwrap();
+    assert_eq!(services.len(), 1);
+    assert_eq!(services[0].name, "PushX");
+    assert_eq!(services[0].card, PRESETS[0].card);
+    assert_eq!(services[0].route_kind, RouteKind::HighSecOnly);
+}
+
+#[test]
+fn editing_a_saved_preset_service_leaves_the_preset_unchanged() {
+    let folders = Folders::new();
+    let mut harness = start(&folders);
+    open_section(&mut harness, "Freight services");
+    ui::click(&mut harness, "PushX");
+    choose_system(&mut harness, "From", "Search From", "jita", "Jita");
+    choose_system(&mut harness, "To", "Search To", "kiainti", "Kiainti");
+    ui::click(&mut harness, "Save");
+    harness.run_steps(3);
+
+    replace_into(&mut harness, "Name", "My PushX");
+    replace_into(&mut harness, "Jump rate", "2,000,000");
+    ui::click(&mut harness, "Save");
+    harness.run_steps(3);
+
+    let mut store = folders.store();
+    let routes = store.routes().unwrap();
+    let services = store.services(routes[0].id).unwrap();
+    assert_eq!(services.len(), 1);
+    assert_eq!(services[0].name, "My PushX");
+    assert_eq!(
+        services[0].card.per_jump,
+        Some(Money::parse_isk("2,000,000.00").expect("a rate"))
+    );
+    assert_eq!(PRESETS[0].name, "PushX");
+    assert_eq!(
+        PRESETS[0].card.per_jump,
+        Some(Money::parse_isk("1,500,000.00").expect("a rate"))
+    );
+    assert_eq!(
+        PRESETS[0].card.per_contract,
+        Some(Money::parse_isk("1,500,000.00").expect("a rate"))
+    );
+}
+
+#[test]
+fn a_region_route_is_labelled_and_removed_with_its_service() {
+    let folders = Folders::new();
+    let mut harness = start(&folders);
+    open_section(&mut harness, "Freight services");
+    open_new_service(&mut harness);
+    type_into(&mut harness, "Name", "Forge Local");
+    choose_system(
+        &mut harness,
+        "From",
+        "Search From",
+        "forge",
+        "The Forge (region)",
+    );
+    choose_system(
+        &mut harness,
+        "To",
+        "Search To",
+        "forge",
+        "The Forge (region)",
+    );
+    assert!(ui::shown(&harness, "varies by system"));
+    type_into(&mut harness, "Contract rate", "5,000,000");
+    ui::click(&mut harness, "Save");
+    harness.run_steps(3);
+    let mut store = folders.store();
+    let routes = store.routes().unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].from, RouteEnd::Region(10_000_002));
+    assert_eq!(routes[0].to, RouteEnd::Region(10_000_002));
+    assert!(ui::shown(&harness, "The Forge"));
+    ui::click(&mut harness, "Forge Local");
+    ui::click(&mut harness, "Delete");
+    assert!(ui::shown(&harness, "No services"));
+    assert!(folders.store().routes().unwrap().is_empty());
+}
+
+#[test]
+fn a_system_service_moved_to_a_region_route_shows_the_region_names() {
+    let folders = Folders::new();
+    let jita_kiainti = route(&folders, 30_000_142, 30_000_189);
+    service(
+        &folders,
+        jita_kiainti,
+        "Alliance",
+        &RateCard {
+            per_m3: Some(Money::from_ten_thousandths(8_500_000)),
+            ..RateCard::default()
+        },
+    );
+    let mut harness = start(&folders);
+    open_section(&mut harness, "Freight services");
+    ui::click(&mut harness, "Alliance");
+    choose_system(
+        &mut harness,
+        "From",
+        "Search From",
+        "forge",
+        "The Forge (region)",
+    );
+    choose_system(
+        &mut harness,
+        "To",
+        "Search To",
+        "forge",
+        "The Forge (region)",
+    );
+    ui::click(&mut harness, "Save");
+    harness.run_steps(3);
+    let routes = folders.store().routes().unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].from, RouteEnd::Region(10_000_002));
+    ui::click(&mut harness, "Alliance");
+    assert!(ui::shown(&harness, "From The Forge (region)"));
+    assert!(ui::shown(&harness, "To The Forge (region)"));
+}
+
+#[test]
+fn a_search_that_finds_many_systems_still_lists_regions() {
+    let folders = Folders::new();
+    let mut harness = start(&folders);
+    open_section(&mut harness, "Freight services");
+    open_new_service(&mut harness);
+    click_button(&mut harness, "From");
+    type_into(&mut harness, "Search From", "e");
+    harness.run_steps(3);
+    let regions = harness
+        .query_all_by(|node| {
+            node.label()
+                .is_some_and(|label| label.ends_with(" (region)"))
+        })
+        .count();
+    assert!(regions > 0, "a region is offered beside the systems");
+    assert!(regions <= 3, "at most three regions are listed");
 }

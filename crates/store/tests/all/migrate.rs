@@ -2,9 +2,12 @@
 mod tests {
     use std::collections::BTreeMap;
 
+    use mop_core::freight::{CargoLine, Packing, quote};
     use mop_core::money::Money;
     use mop_core::net_worth::{CharacterKey, Part, Record, Snapshot};
-    use mop_store::{Store, StoreError, copy_database};
+    use mop_core::volume::Volume;
+    use mop_store::hubs::Hauling;
+    use mop_store::{RouteEnd, RouteRow, Store, StoreError, copy_database};
     use rusqlite::types::{FromSql, Value};
     use rusqlite::{Connection, params};
     use std::path::{Path, PathBuf};
@@ -256,7 +259,7 @@ mod tests {
         );
         assert_eq!(scalar::<i64>(&path, "SELECT created_at FROM meta"), 1_000);
         assert_eq!(scalar::<u32>(&path, "PRAGMA user_version"), 0);
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_464);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_465);
         assert_eq!(scalar::<i64>(&path, "SELECT count(*) FROM hubs"), 0);
         assert!(!table_exists(&path, "migrations"));
         assert!(!aside_of(&path).exists());
@@ -301,7 +304,7 @@ mod tests {
         drop(opened);
         assert_eq!(scalar::<i64>(&path, "SELECT count(*) FROM plans"), 1);
         assert_eq!(scalar::<i64>(&path, "SELECT created_at FROM meta"), 1_000);
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_464);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_465);
         assert_eq!(scalar::<u32>(&path, "PRAGMA user_version"), 0);
         assert!(dir.path().join("backups/user-step-1-2000.sqlite").exists());
         assert!(!aside_of(&path).exists());
@@ -313,7 +316,7 @@ mod tests {
         let path = dir.path().join("eve.db");
         drop(Store::open(&path, 1_000).expect("open"));
         raw(&path)
-            .pragma_update(None, "application_id", 1_297_043_465)
+            .pragma_update(None, "application_id", 1_297_043_466)
             .expect("mark newer");
         let before = std::fs::read(&path).expect("read");
 
@@ -1391,7 +1394,7 @@ CREATE TABLE order_placements (
             std::fs::read(dir.path().join("backups/user-step-2-3000.sqlite")).expect("backup"),
             before
         );
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_464);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_465);
         assert_eq!(
             hubs(&path),
             vec![HubRow(
@@ -1563,7 +1566,7 @@ CREATE TABLE order_placements (
                 0,
                 "step {step} rows"
             );
-            assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_464);
+            assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_465);
         }
     }
 
@@ -1755,7 +1758,7 @@ CREATE TABLE stockpile_plans (
         );
         drop(opened);
         assert!(dir.path().join("backups/user-step-4-3000.sqlite").exists());
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_464);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_465);
         let mut after = step_three_rows(&path);
         after.push(snapshot(&path, old_columns));
         assert_eq!(after, before);
@@ -1786,7 +1789,7 @@ CREATE TABLE stockpile_plans (
             std::fs::read(dir.path().join("backups/user-step-3-3000.sqlite")).expect("backup"),
             before
         );
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_464);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_465);
         assert_eq!(step_three_rows(&path), rows_before);
         assert_eq!(
             scalar::<i64>(
@@ -1941,7 +1944,7 @@ ALTER TABLE net_worth_records ADD COLUMN contract_set INTEGER REFERENCES item_se
         assert_eq!(store.records(0, 3_000).expect("records"), records);
         drop(store);
         assert!(dir.path().join("backups/user-step-5-3000.sqlite").exists());
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_464);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_465);
         let mut after = step_three_rows(&path);
         after.extend(net_worth_rows(&path));
         assert_eq!(after, before);
@@ -2039,7 +2042,7 @@ ALTER TABLE net_worth_imported_new RENAME TO net_worth_imported;
         assert_eq!(net_worth_rows(&path), rows_before_refusal);
         drop(store);
         assert!(dir.path().join("backups/user-step-6-3000.sqlite").exists());
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_464);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_465);
     }
 
     #[test]
@@ -2082,7 +2085,7 @@ ALTER TABLE net_worth_imported_new RENAME TO net_worth_imported;
         assert_eq!(opened.started_fresh, None);
         let mut store = opened.store;
         assert!(dir.path().join("backups/user-step-6-3000.sqlite").exists());
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_464);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_465);
         for table in [
             "character_skills",
             "character_standings",
@@ -2154,7 +2157,7 @@ ALTER TABLE net_worth_imported_new RENAME TO net_worth_imported;
         assert_eq!(opened.started_fresh, None);
         let mut store = opened.store;
         assert!(dir.path().join("backups/user-step-7-3000.sqlite").exists());
-        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_464);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_465);
         assert_eq!(net_worth_rows(&path), before);
         let old = store.records(0, 2_000).expect("records");
         assert_eq!(
@@ -2169,5 +2172,253 @@ ALTER TABLE net_worth_imported_new RENAME TO net_worth_imported;
         ] {
             assert!(table_exists(&path, table), "{table}");
         }
+    }
+
+    /// The stored rows that hang together on a freight route.
+    fn freight_rows(path: &Path) -> Vec<Vec<String>> {
+        vec![
+            snapshot(
+                path,
+                "SELECT id, from_system, to_system FROM routes ORDER BY id",
+            ),
+            snapshot(path, "SELECT * FROM services ORDER BY id"),
+            snapshot(
+                path,
+                "SELECT id, name, from_station, to_station, buy_style, sell_style,
+                        fill_days, buy_structure_fee, sell_structure_fee, stock_days,
+                        max_per_item, min_sold_day, rate_mode, price_mode, top_n,
+                        cargo_m3, budget, outbid, undercut, hauling, service, own_per_m3,
+                        own_per_jump, own_per_contract, own_collateral_ppm, own_minimum,
+                        own_max_m3, own_max_collateral
+                 FROM hubs ORDER BY id",
+            ),
+            snapshot(path, "SELECT * FROM plans ORDER BY id"),
+            snapshot(path, "SELECT * FROM stockpiles ORDER BY id"),
+            snapshot(
+                path,
+                "SELECT stockpile, type, units, ignore_multiplier, follows, build \
+                 FROM stockpile_targets ORDER BY stockpile, type",
+            ),
+            snapshot(path, "SELECT parent, child, count FROM stockpile_includes"),
+            snapshot(
+                path,
+                "SELECT stockpile, position, place_kind, place_id, assets, sell_orders, \
+                        buy_orders, jobs \
+                 FROM stockpile_filters ORDER BY id",
+            ),
+            snapshot(
+                path,
+                "SELECT filter, character FROM stockpile_filter_characters ORDER BY filter, \
+                        character",
+            ),
+            snapshot(path, "SELECT * FROM stockpile_plans ORDER BY plan"),
+        ]
+    }
+
+    /// A file from the previous layout, whose routes joined two systems only, upgrades in place:
+    /// its routes, services, hubs, plans and stockpiles stay as they were, a route reads as system
+    /// to system, and its services still quote the same amounts.
+    #[test]
+    fn a_file_from_the_previous_layout_reads_its_routes_as_system_to_system() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        step_three_fixture(&path);
+        {
+            let conn = raw(&path);
+            for layout in [
+                STEP_FOUR_LAYOUT,
+                STEP_FIVE_LAYOUT,
+                STEP_SIX_LAYOUT,
+                STEP_SEVEN_LAYOUT,
+            ] {
+                conn.execute_batch(layout).expect("a later layout");
+            }
+            add_service(&conn, 8);
+            conn.execute_batch(
+                "INSERT INTO services (id, route_id, name, per_jump, route_kind, jumps_override) \
+                 VALUES (9, 1, 'Second', 15000000000, 1, 42);
+                 UPDATE hubs SET hauling = 1, service = 8 WHERE id = 5;
+                 UPDATE plans SET route = 1, service = 9 WHERE id = 7;
+                 UPDATE stockpiles SET freight = 9 WHERE id = 3;
+                 INSERT INTO stockpile_plans (plan, stockpile) VALUES (7, 3);",
+            )
+            .expect("a hub, a plan and a stockpile on the route");
+            conn.pragma_update(None, "application_id", 1_297_043_463)
+                .expect("mark the previous layout");
+        }
+        let before = freight_rows(&path);
+
+        let opened = Store::open(&path, 3_000).expect("open");
+
+        assert_eq!(opened.started_fresh, None);
+        let mut store = opened.store;
+        assert_eq!(freight_rows(&path), before);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_465);
+        assert_eq!(
+            store.routes().expect("routes"),
+            vec![RouteRow {
+                id: 1,
+                from: RouteEnd::System(30_000_142),
+                to: RouteEnd::System(30_002_187),
+            }]
+        );
+        assert_eq!(store.services(1).expect("services").len(), 2);
+        let hub = store.hub(5).expect("hub");
+        assert_eq!((hub.hauling, hub.service), (Hauling::Service, Some(8)));
+        let plan = store.plan(7).expect("plan").expect("the plan is there");
+        assert_eq!((plan.route, plan.service), (Some(1), Some(9)));
+        let stockpile = store
+            .stockpile(3)
+            .expect("stockpile")
+            .expect("the stockpile is there");
+        assert_eq!(stockpile.freight, Some(9));
+        assert_eq!(
+            store.stockpile_plans().expect("stockpile plans"),
+            BTreeMap::from([(7, 3)])
+        );
+        let service = store
+            .services(1)
+            .expect("services")
+            .into_iter()
+            .find(|service| service.id == 9)
+            .expect("the second service");
+        let cargo = [CargoLine {
+            type_id: 34,
+            units: 1,
+            unit_volume: Volume::parse_decimal("100").expect("a volume"),
+            unit_value: Money::parse_isk("1,000,000.00").expect("a value"),
+        }];
+        let charged = quote(
+            &service.card,
+            service.jumps_override.expect("the jumps count"),
+            &cargo,
+            Packing::TopUp,
+        )
+        .expect("a quote");
+        assert_eq!(
+            charged.total,
+            Money::parse_isk("63,000,000.00").expect("an amount")
+        );
+        assert!(matches!(
+            store.add_route(30_000_142, 30_002_187),
+            Err(StoreError::RouteExists)
+        ));
+        store
+            .add_route_between(RouteEnd::Region(10_000_002), RouteEnd::Region(10_000_043))
+            .expect("a route between regions");
+    }
+
+    #[test]
+    fn an_unknown_route_end_kind_is_bad_data() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        let mut store = Store::open(&path, 1_000).expect("open").store;
+        store.add_route(30_000_142, 30_002_187).expect("route");
+        raw(&path)
+            .execute_batch("PRAGMA ignore_check_constraints = ON; UPDATE routes SET to_kind = 7;")
+            .expect("a code the layout refuses");
+
+        let err = store.routes().expect_err("an unknown code");
+
+        assert!(
+            matches!(&err, StoreError::BadData(what) if what.contains("to_kind") && what.contains('7')),
+            "{err}"
+        );
+    }
+
+    const STEP_EIGHT_LAYOUT: &str = "
+CREATE TABLE character_skills (
+    character_id INTEGER NOT NULL CHECK (character_id > 0),
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    level INTEGER NOT NULL CHECK (level BETWEEN 0 AND 5),
+    PRIMARY KEY (character_id, type_id)
+) WITHOUT ROWID;
+CREATE TABLE character_standings (
+    character_id INTEGER NOT NULL CHECK (character_id > 0),
+    kind TEXT NOT NULL CHECK (kind IN ('agent', 'npc_corp', 'faction')),
+    from_id INTEGER NOT NULL CHECK (from_id > 0),
+    hundredths INTEGER NOT NULL CHECK (hundredths BETWEEN -1000 AND 1000),
+    PRIMARY KEY (character_id, kind, from_id)
+) WITHOUT ROWID;
+CREATE TABLE character_skill_reads (
+    character_id INTEGER PRIMARY KEY CHECK (character_id > 0),
+    name TEXT NOT NULL CHECK (length(name) > 0),
+    skills_at INTEGER,
+    standings_at INTEGER,
+    attempt_at INTEGER
+);
+ALTER TABLE hubs ADD COLUMN seller INTEGER CHECK (seller IS NULL OR seller > 0);
+CREATE TABLE plan_inventors (
+    plan_id INTEGER NOT NULL REFERENCES plans (id) ON DELETE CASCADE,
+    type_id INTEGER NOT NULL CHECK (type_id >= 0),
+    character_id INTEGER NOT NULL CHECK (character_id >= 0),
+    PRIMARY KEY (plan_id, type_id)
+) WITHOUT ROWID;
+";
+
+    /// The rows that hang together on the character skills.
+    fn skill_rows(path: &Path) -> Vec<Vec<String>> {
+        [
+            "SELECT * FROM character_skills ORDER BY character_id, type_id",
+            "SELECT * FROM character_standings ORDER BY character_id, kind, from_id",
+            "SELECT * FROM character_skill_reads ORDER BY character_id",
+            "SELECT id, seller FROM hubs ORDER BY id",
+            "SELECT * FROM plan_inventors ORDER BY plan_id, type_id",
+        ]
+        .into_iter()
+        .map(|sql| snapshot(path, sql))
+        .collect()
+    }
+
+    /// A file from the character skills layout, with skills data in it, keeps every row of it
+    /// while its routes gain their end kinds.
+    #[test]
+    fn a_file_with_skills_data_gains_route_ends_and_keeps_the_skills() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("eve.db");
+        step_three_fixture(&path);
+        {
+            let conn = raw(&path);
+            for layout in [
+                STEP_FOUR_LAYOUT,
+                STEP_FIVE_LAYOUT,
+                STEP_SIX_LAYOUT,
+                STEP_SEVEN_LAYOUT,
+                STEP_EIGHT_LAYOUT,
+            ] {
+                conn.execute_batch(layout).expect("a later layout");
+            }
+            add_service(&conn, 8);
+            conn.execute_batch(
+                "INSERT INTO character_skills (character_id, type_id, level) VALUES (90, 3443, 5);
+                 INSERT INTO character_standings (character_id, kind, from_id, hundredths) \
+                 VALUES (90, 'npc_corp', 1000035, 512), (90, 'faction', 500001, -125);
+                 INSERT INTO character_skill_reads \
+                 (character_id, name, skills_at, standings_at, attempt_at) \
+                 VALUES (90, 'Trader', 100, 200, 300);
+                 UPDATE hubs SET seller = 90, hauling = 1, service = 8 WHERE id = 5;
+                 INSERT INTO plan_inventors (plan_id, type_id, character_id) VALUES (7, 34, 90);",
+            )
+            .expect("skills data and a route");
+            conn.pragma_update(None, "application_id", 1_297_043_464)
+                .expect("mark the character skills layout");
+        }
+        let before = skill_rows(&path);
+        assert!(before.iter().all(|rows| !rows.is_empty()));
+
+        let mut opened = Store::open(&path, 3_000).expect("open");
+
+        assert_eq!(opened.started_fresh, None);
+        assert_eq!(skill_rows(&path), before);
+        assert_eq!(scalar::<i64>(&path, "PRAGMA application_id"), 1_297_043_465);
+        assert!(dir.path().join("backups/user-step-8-3000.sqlite").exists());
+        assert_eq!(
+            opened.store.routes().expect("routes"),
+            vec![RouteRow {
+                id: 1,
+                from: RouteEnd::System(30_000_142),
+                to: RouteEnd::System(30_002_187),
+            }]
+        );
     }
 }

@@ -3469,7 +3469,8 @@ mod tests {
         let stored = first.state_mut().shared.store.hub(hub).expect("the hub");
         assert_eq!(stored.hauling, mop_store::hubs::Hauling::Service);
         assert_eq!(stored.service, Some(service));
-        first.get_by_label("PushX").click();
+        // The service's own row: a preset below it has the same name.
+        first.get_by_label("PushX 6,000").click();
         first.run_steps(2);
         assert!(first.query_by_label("Freight PushX").is_some());
         first.key_press(Key::Escape);

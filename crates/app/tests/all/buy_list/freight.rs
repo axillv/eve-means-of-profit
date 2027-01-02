@@ -1,6 +1,7 @@
 use super::*;
 
 use mop_core::freight::Packing;
+use mop_store::RouteEnd;
 
 #[test]
 fn the_freight_popover_lists_every_service_with_its_charge() {
@@ -262,4 +263,50 @@ fn a_cheaper_second_service_is_the_cheapest() {
     let harness = complete_list(&world, &services);
     assert_eq!(build_ui::chip_value(&harness, "Freight"), "Cheap");
     assert_eq!(footer_value(&harness, "Freight"), "12,110");
+}
+
+#[test]
+fn a_region_route_is_listed_by_its_name_and_a_jump_price_asks_for_jumps() {
+    let world = World::new();
+    let env = make_env(&standard_services());
+    {
+        let mut store = Store::open(&env.data.join("user.sqlite"), NOW)
+            .expect("the store opens")
+            .store;
+        let forge = RouteEnd::Region(10_000_002);
+        let route = store
+            .add_route_between(forge, forge)
+            .expect("the route is saved");
+        let flat = RateCard {
+            per_contract: Some(Money::from_ten_thousandths(50_000_000_000)),
+            ..RateCard::default()
+        };
+        store
+            .add_service(route, "Forge Local", &flat, RouteKind::Shortest, None)
+            .expect("the flat service is saved");
+        let jumps = RateCard {
+            per_jump: Some(Money::from_ten_thousandths(2_500_000_000)),
+            ..RateCard::default()
+        };
+        store
+            .add_service(route, "Jump courier", &jumps, RouteKind::Shortest, None)
+            .expect("the jump service is saved");
+    }
+    let mut harness = start_sized(&env, &world, 1280.0);
+    harness.run();
+    crate::ui::wait_for_app(&mut harness);
+    buy_list_for(&mut harness);
+    settle(&mut harness, "Updated 4 min ago");
+    lock_folders(&world).push(env);
+
+    pick(&mut harness, "Freight", "The Forge");
+    harness.run_steps(4);
+    assert_eq!(build_ui::chip_value(&harness, "Freight"), "Forge Local");
+    assert_eq!(footer_value(&harness, "Freight"), "5M");
+    open_chip(&mut harness, "Freight");
+    assert!(
+        shown(&harness, "Set Jumps for this service."),
+        "a jump price on a region route names what is missing"
+    );
+    crate::ui::picture(&mut harness, "build-freight-region");
 }

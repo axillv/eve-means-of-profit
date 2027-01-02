@@ -27,7 +27,7 @@ use mop_core::reserve::ShortMode;
 use mop_core::stock::CharacterId;
 use mop_core::stockpile::{Characters, Filter, Include, Place, Source, Stockpile, Target};
 use mop_sde::Sde;
-use mop_store::{Store, StoreError};
+use mop_store::{RouteEnd, RouteRow, Store, StoreError};
 
 use crate::Shared;
 use crate::build::state::{push_error, type_name};
@@ -37,6 +37,7 @@ use crate::kit::fmt as kit_fmt;
 use crate::kit::marks::icon_button;
 use crate::kit::numbers;
 use crate::kit::{ButtonKind, add_button, add_enabled_button, add_small_button, sheet_body};
+use crate::markets::freight::route_label;
 use crate::session::Session;
 use crate::status::Notice;
 use crate::theme::{Style, height, space, text, width};
@@ -932,6 +933,11 @@ fn system_label(sde: Option<&Sde>, id: u32) -> String {
     }
 }
 
+fn region_label(sde: Option<&Sde>, id: u32) -> String {
+    sde.and_then(|sde| sde.region_name(id).ok().flatten())
+        .unwrap_or_else(|| format!("Region {id}"))
+}
+
 /// The label a place shows in the editor.
 fn place_label(session: &Session, sde: Option<&Sde>, recents: &Recents, place: Place) -> String {
     match place {
@@ -959,12 +965,12 @@ fn load_freight(
             return Vec::new();
         }
     };
-    let mut raw: Vec<(i64, String, u32, u32)> = Vec::new();
+    let mut raw: Vec<(i64, String, RouteRow)> = Vec::new();
     for route in routes {
         match store.services(route.id) {
             Ok(services) => {
                 for service in services {
-                    raw.push((service.id, service.name, route.from_system, route.to_system));
+                    raw.push((service.id, service.name, route.clone()));
                 }
             }
             Err(error) => push_error(
@@ -974,21 +980,21 @@ fn load_freight(
         }
     }
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for (_, name, _, _) in &raw {
+    for (_, name, _) in &raw {
         let count = counts.entry(name.to_lowercase()).or_insert(0);
         // Counts freight services in memory, far from the top of usize.
         *count = count.saturating_add(1);
     }
     let mut options: Vec<(i64, String)> = raw
         .into_iter()
-        .map(|(id, name, from, to)| {
+        .map(|(id, name, route)| {
             let shared = counts.get(&name.to_lowercase()).copied().unwrap_or(0) > 1;
             let label = if shared {
-                format!(
-                    "{name} ({} to {})",
-                    system_label(sde, from),
-                    system_label(sde, to)
-                )
+                let ends = route_label(&route, " to ", |end| match end {
+                    RouteEnd::System(id) => system_label(sde, id),
+                    RouteEnd::Region(id) => region_label(sde, id),
+                });
+                format!("{name} ({ends})")
             } else {
                 name
             };

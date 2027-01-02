@@ -10,7 +10,9 @@ use mop_core::invention::AttemptRule;
 use mop_core::money::Money;
 use mop_sde::map::StarMap;
 use mop_sde::{Sde, Security};
-use mop_store::{FacilityCosts, FacilityRow, PlanRecord, RouteRow, ServiceRow, StoreError};
+use mop_store::{
+    FacilityCosts, FacilityRow, PlanRecord, RouteEnd, RouteRow, ServiceRow, StoreError,
+};
 
 use super::buy_list::{Bought, contract_line};
 use super::data::{FacilityOption, FreightChoice, Game, ServiceOption};
@@ -18,6 +20,7 @@ use super::invention::InventorData;
 use super::prices::Held;
 use super::state::{push_error, type_name};
 use crate::Shared;
+use crate::markets::freight::{end_name, region_jumps, route_label, unnamed_end};
 use crate::status::Notice;
 
 /// A freight service on a route: its rate card, and the jumps it charges for, or the reason it has
@@ -177,9 +180,10 @@ impl Sources {
             .routes
             .iter()
             .map(|route| {
-                let from = system_name(route.from_system, cx.sde.as_ref(), &mut cx.notices);
-                let to = system_name(route.to_system, cx.sde.as_ref(), &mut cx.notices);
-                (route.id, format!("{from} to {to}"))
+                let label = route_label(route, " to ", |end| {
+                    noted_end_name(end, cx.sde.as_ref(), &mut cx.notices)
+                });
+                (route.id, label)
             })
             .collect();
         let services = bought.map_or_else(Vec::new, |bought| {
@@ -231,17 +235,21 @@ fn route_legs(route: &RouteRow, services: Vec<ServiceRow>, star: Option<&StarMap
         .collect()
 }
 
-/// The jumps a service charges for: its own count when set, else the map's jumps between the
-/// route's two systems. `Ok(None)` when there is no map, or no route between the systems.
+/// The jumps a service charges for. Between two systems: its own count when set, else the map's
+/// jumps, and `Ok(None)` when there is no map or no route. A route with a region end has only the
+/// service's own count.
 fn service_jumps(
     service: &ServiceRow,
     route: &RouteRow,
     star: Option<&StarMap>,
 ) -> Result<Option<u32>, String> {
+    let (RouteEnd::System(from), RouteEnd::System(to)) = (route.from, route.to) else {
+        return region_jumps(service).map(Some);
+    };
     match (service.jumps_override, star) {
         (Some(jumps), _) => Ok(Some(jumps)),
         (None, Some(star)) => star
-            .jumps(route.from_system, route.to_system, service.route_kind)
+            .jumps(from, to, service.route_kind)
             .map_err(|error| error.to_string()),
         (None, None) => Ok(None),
     }
@@ -255,18 +263,19 @@ fn security_text(security: Security) -> &'static str {
     }
 }
 
-/// The name of a system in the game data, or `system <id>` when the data has no such system. A
-/// lookup that fails is reported to `notices` and also reads as `system <id>`.
-fn system_name(id: u32, sde: Option<&Sde>, notices: &mut Vec<Notice>) -> String {
+/// A route end's name in the game data, or `system <id>` or `region <id>` when the data has none.
+/// A lookup that fails is reported to `notices` and also reads that way.
+fn noted_end_name(end: RouteEnd, sde: Option<&Sde>, notices: &mut Vec<Notice>) -> String {
     let Some(sde) = sde else {
-        return format!("system {id}");
+        return unnamed_end(end);
     };
-    match sde.system(id) {
-        Ok(Some(system)) => system.name,
-        Ok(None) => format!("system {id}"),
+    match end_name(sde, end) {
+        Ok(Some(name)) => name,
+        Ok(None) => unnamed_end(end),
         Err(error) => {
-            push_error(notices, format!("Could not read system {id}: {error}"));
-            format!("system {id}")
+            let name = unnamed_end(end);
+            push_error(notices, format!("Could not read {name}: {error}"));
+            name
         }
     }
 }
