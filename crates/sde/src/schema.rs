@@ -5,7 +5,7 @@
 use mop_core::industry::Activity;
 
 /// Written to `PRAGMA user_version`. A database with any other value is not read.
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// The text stored for an activity in `recipes.activity`.
 pub(crate) fn activity_name(activity: Activity) -> &'static str {
@@ -162,6 +162,17 @@ pub(crate) const CREATE_TABLES: &str = "
     CREATE TABLE stations (
         id INTEGER PRIMARY KEY,
         name TEXT NOT NULL,
-        system_id INTEGER NOT NULL
+        system_id INTEGER NOT NULL,
+        owner_id INTEGER NOT NULL DEFAULT 0,
+        faction_id INTEGER
+    );
+    CREATE TABLE npc_corporations (
+        corporation_id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        faction_id INTEGER
+    );
+    CREATE TABLE factions (
+        faction_id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL
     );
 ";

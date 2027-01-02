@@ -115,6 +115,55 @@ fn the_login_button_opens_the_browser_and_adds_the_character_that_logs_in() {
 }
 
 #[test]
+fn a_new_login_clears_a_failed_skills_try_and_reads_skills_again() {
+    let env = env();
+    let mut eve = FakeEve::new(&env, all_not_yet);
+    eve.skills_fail.store(true, Ordering::Relaxed);
+    eve.finish_character = Some(character(MAIN, "Main", Login::Ok));
+    let mut harness = open(&env, &eve);
+    // The start-up refresh failed skills for Main and Alt and recorded its try.
+    eve.skills_fail.store(false, Ordering::Relaxed);
+
+    harness.get_by_label(LOGIN).click();
+    until(&mut harness, "the waiting text", |h| {
+        shown(h, "Waiting for the EVE login in the browser.")
+    });
+    eve.release.store(true, Ordering::Relaxed);
+    until(&mut harness, "the skills read after logging in", |_| {
+        !eve.log(|log| log.skills_reads.is_empty())
+    });
+    assert_eq!(eve.log(|log| log.skills_reads.clone()), vec![MAIN]);
+}
+
+#[test]
+fn a_login_queued_behind_a_load_asks_for_its_skills_again_and_for_no_one_elses() {
+    let env = env();
+    let mut eve = FakeEve::new(&env, all_not_yet);
+    eve.characters.push(character(ZED, "Zed", Login::Ok));
+    eve.skills_fail.store(true, Ordering::Relaxed);
+    eve.next_logins
+        .lock()
+        .expect("the next logins")
+        .push(character(ALT, "Alt", Login::Ok));
+    let mut harness = open(&env, &eve);
+    update_and_wait_on(&mut harness, &eve, ALT);
+    // Alt logs in again after its own load, while Zed has not loaded yet.
+    log_in_across(
+        &mut harness,
+        &eve,
+        [(ALT, "Alt"), (MAIN, "Main"), (ZED, "Zed")],
+    );
+    // Every skills read so far failed and is kept as tried. From here on they work.
+    eve.write(|log| log.skills_reads.clear());
+    eve.skills_fail.store(false, Ordering::Relaxed);
+    eve.let_go(ZED);
+    until(&mut harness, "the end of every load", |h| {
+        !disabled(h, "Update")
+    });
+    assert_eq!(eve.log(|log| log.skills_reads.clone()), vec![ZED, ALT]);
+}
+
+#[test]
 fn a_first_login_asks_for_exactly_the_default_scopes_in_order() {
     let env = env();
     let eve = FakeEve::new(&env, partial);

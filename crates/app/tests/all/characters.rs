@@ -205,6 +205,7 @@ fn clear_log(harness: &mut Harness<'_, App>, eve: &FakeEve) {
         log.removed.clear();
         log.opened.clear();
         log.begun = 0;
+        log.skills_reads.clear();
         log.scopes.clear();
     });
     drop(harness.state_mut().shared_mut().market.take_outcomes());

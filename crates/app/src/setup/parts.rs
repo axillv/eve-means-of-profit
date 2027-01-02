@@ -286,8 +286,29 @@ pub(crate) fn search_dropdown(
     search: &mut Search,
     find: Find<'_>,
 ) -> Option<(u32, String)> {
+    search_dropdown_with_hover(ui, style, label, field_width, shown, search, find, "")
+}
+
+/// A [`search_dropdown`] that shows `hover` while the pointer rests on its field.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a search dropdown's own arguments, plus the words it shows on hover"
+)]
+pub(crate) fn search_dropdown_with_hover(
+    ui: &mut Ui,
+    style: &Style,
+    label: &str,
+    field_width: f32,
+    shown: &str,
+    search: &mut Search,
+    find: Find<'_>,
+    hover: &str,
+) -> Option<(u32, String)> {
     ui.push_id(("settings search", label), |ui| {
-        let field = field(ui, style, label, shown, field_width);
+        let mut field = field(ui, style, label, shown, field_width);
+        if !hover.is_empty() {
+            field = field.on_hover_text(hover);
+        }
         search_popup(
             style,
             &field,

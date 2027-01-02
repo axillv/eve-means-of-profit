@@ -181,6 +181,8 @@ fn the_market_data_section_matches_its_picture() {
     assert!(shown(&harness, "Amarr VIII"), "its station shows");
     assert!(shown(&harness, "+ Region"), "the add region button shows");
 
+    // The sales history rows are counted on the worker.
+    crate::ui::wait_for_app(&mut harness);
     harness.remove_cursor();
     harness.run();
     crate::ui::picture(&mut harness, "settings-market-data");
@@ -282,6 +284,8 @@ fn a_shorter_period_asks_before_it_deletes() {
         "nothing changes before the answer"
     );
     harness.state_mut().shared_mut().notices.clear();
+    // The sales history rows are counted on the worker.
+    crate::ui::wait_for_app(&mut harness);
     harness.remove_cursor();
     harness.run();
     crate::ui::picture(&mut harness, "settings-market-data-delete");
@@ -487,6 +491,9 @@ fn the_download_waits_while_the_question_is_open() {
 
     crate::ui::pick(&mut harness, "Keep Domain", "30 days");
     settle_steps(&mut harness, &clock, 3);
+    // The 2 s steps above last as long as the hold, so a request can leave in them and
+    // still be on its way: count it too.
+    crate::ui::wait_for_app(&mut harness);
     let asked = requests.calls().len();
     for _ in 0..10 {
         clock.fetch_add(1, Ordering::SeqCst);
@@ -617,6 +624,8 @@ fn a_typed_period_saves_in_its_unit_and_refuses_what_is_out_of_range() {
         Some("10000002=30,10000043=180"),
         "30 days show as 1 month, so the 6 is months"
     );
+    // The sales history rows are counted on the worker.
+    crate::ui::wait_for_app(&mut harness);
     harness.remove_cursor();
     harness.run();
     crate::ui::picture(&mut harness, "settings-market-data-typed");
