@@ -234,6 +234,29 @@ pub struct Model {
     pub parts: Vec<PartRow>,
 }
 
+impl Model {
+    /// For each pair of neighbouring segments, the two records either side of the gap between
+    /// them: the last record before the gap and the first record after it.
+    pub fn gaps(&self) -> Vec<Range<usize>> {
+        let mut gaps = Vec::new();
+        for pair in self.segments.windows(2) {
+            let (Some(left), Some(right)) = (pair.first(), pair.get(1)) else {
+                continue;
+            };
+            let Some(before) = left.end.checked_sub(1) else {
+                continue;
+            };
+            let Some(end) = before.checked_add(2) else {
+                continue;
+            };
+            if right.start == left.end {
+                gaps.push(before..end);
+            }
+        }
+        gaps
+    }
+}
+
 /// What the model is built from.
 pub struct Input<'a> {
     pub points: &'a [ValuedPoint],
@@ -2408,6 +2431,51 @@ mod tests {
             .expect("model")
             .expect("points");
         assert_eq!(model.segments, vec![0..2, 2..3]);
+    }
+
+    #[test]
+    fn a_gap_starts_only_beyond_the_limit() {
+        let at_limit = vec![
+            one_member_point(0, "1.00", copy_source()),
+            one_member_point(GAP_SECS, "2.00", copy_source()),
+        ];
+        let model = build_default(&at_limit, None, &Pick::All, &all_bands(), -DAY, Some(90))
+            .expect("model")
+            .expect("points");
+        assert!(model.gaps().is_empty());
+
+        let over = vec![
+            one_member_point(0, "1.00", copy_source()),
+            one_member_point(GAP_SECS + 1, "2.00", copy_source()),
+        ];
+        let model = build_default(&over, None, &Pick::All, &all_bands(), -DAY, Some(90))
+            .expect("model")
+            .expect("points");
+        assert_eq!(model.gaps(), vec![0..2]);
+    }
+
+    #[test]
+    fn every_pair_of_segments_is_a_gap_of_the_two_records_either_side() {
+        let points = vec![
+            one_member_point(0, "1.00", copy_source()),
+            one_member_point(2 * GAP_SECS, "2.00", copy_source()),
+            one_member_point(4 * GAP_SECS, "3.00", copy_source()),
+        ];
+        let model = build_default(&points, None, &Pick::All, &all_bands(), -DAY, Some(90))
+            .expect("model")
+            .expect("points");
+        assert_eq!(model.segments, vec![0..1, 1..2, 2..3]);
+        assert_eq!(model.gaps(), vec![0..2, 1..3]);
+    }
+
+    #[test]
+    fn one_record_has_no_gaps() {
+        let points = vec![one_member_point(0, "1.00", copy_source())];
+        let model = build_default(&points, None, &Pick::All, &all_bands(), -DAY, Some(90))
+            .expect("model")
+            .expect("points");
+        assert_eq!(model.segments, vec![0..1]);
+        assert!(model.gaps().is_empty());
     }
 
     #[test]

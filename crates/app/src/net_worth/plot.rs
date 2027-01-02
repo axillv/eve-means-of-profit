@@ -1,6 +1,8 @@
 //! Drawing the Net worth chart: the stacked bands, axis grid, band names, total line and hover
 //! receipt.
 
+use std::ops::Range;
+
 use egui::epaint::Mesh;
 use egui::{
     Align, Align2, Area, Color32, CornerRadius, FontId, Frame, Id, Layout, Order, Painter, Popup,
@@ -31,6 +33,16 @@ const BELOW: f32 = 22.0;
 const AXIS_GAP: f32 = space::S;
 /// The width of the total line.
 const TOTAL_WIDTH: f32 = 2.0;
+/// The strength of a recorded day's band colour.
+const FULL_STRENGTH: f32 = 1.0;
+/// The strength of a band's colour across days with no record.
+const GAP_STRENGTH: f32 = 0.28;
+/// The width of the dashed total line across days with no record.
+const GAP_LINE_WIDTH: f32 = 1.5;
+/// The length of one dash across days with no record.
+const GAP_DASH: f32 = 5.0;
+/// The length of the gap between two dashes across days with no record.
+const GAP_DASH_GAP: f32 = 5.0;
 /// The width of a negative day's bar when it is the only day.
 const NEGATIVE_MIN_WIDTH: f32 = 6.0;
 /// The greatest width of a negative day's bar.
@@ -89,9 +101,38 @@ pub fn show(ui: &mut Ui, cx: &Shared, model: &Model, menu: &mut Option<i64>) -> 
                 .max()
                 .unwrap_or(Money::ZERO)
         });
+    let gaps = model.gaps();
     draw_axis(&painter, plot, &style, &sep, model, axis_top);
-    draw_areas(&painter, plot, model, axis_top, &tops);
-    draw_band_lines(&painter, plot, &style, model, axis_top, &tops);
+    draw_areas(
+        &painter,
+        plot,
+        model,
+        axis_top,
+        &tops,
+        &model.segments,
+        FULL_STRENGTH,
+    );
+    draw_areas(&painter, plot, model, axis_top, &tops, &gaps, GAP_STRENGTH);
+    draw_band_lines(
+        &painter,
+        plot,
+        &style,
+        model,
+        axis_top,
+        &tops,
+        &model.segments,
+        FULL_STRENGTH,
+    );
+    draw_band_lines(
+        &painter,
+        plot,
+        &style,
+        model,
+        axis_top,
+        &tops,
+        &gaps,
+        GAP_STRENGTH,
+    );
     draw_total(&painter, plot, &style, model, axis_top);
     draw_negatives(&painter, plot, &style, model, axis_top, &tops);
     draw_band_names(&painter, plot, &style, model, axis_top, &tops);
@@ -101,10 +142,13 @@ pub fn show(ui: &mut Ui, cx: &Shared, model: &Model, menu: &mut Option<i64>) -> 
     response
         .widget_info(|| WidgetInfo::labeled(WidgetType::Other, ui.is_enabled(), "Net worth chart"));
     if response.secondary_clicked() {
-        *menu = response
-            .interact_pointer_pos()
-            .and_then(|pointer| nearest(model, plot, pointer))
-            .map(|day| day.at);
+        *menu = response.interact_pointer_pos().and_then(|pointer| {
+            if gap_at(model, plot, pointer).is_some() {
+                None
+            } else {
+                nearest(model, plot, pointer).map(|day| day.at)
+            }
+        });
     }
     // The menu keeps the point it was opened on, whatever the pointer passes over since.
     if let Some(day) = menu.and_then(|at| model.days.iter().find(|day| day.at == at)) {
@@ -229,13 +273,21 @@ fn draw_axis(
     }
 }
 
-/// Each band's area as one mesh per segment.
-fn draw_areas(painter: &Painter, plot: Rect, model: &Model, axis_top: Money, tops: &[Vec<Money>]) {
+/// Each band's area as one mesh per day range, in the colour at `strength`.
+fn draw_areas(
+    painter: &Painter,
+    plot: Rect,
+    model: &Model,
+    axis_top: Money,
+    tops: &[Vec<Money>],
+    ranges: &[Range<usize>],
+    strength: f32,
+) {
     let first_at = model.days.first().map_or(0, |day| day.at);
     let last_at = model.days.last().map_or(0, |day| day.at);
     for (band_index, band) in model.bands.iter().enumerate() {
-        let color = band_color(*band);
-        for segment in &model.segments {
+        let color = band_color(*band).gamma_multiply(strength);
+        for segment in ranges {
             if segment.len() < 2 {
                 continue;
             }
@@ -275,7 +327,11 @@ fn draw_areas(painter: &Painter, plot: Rect, model: &Model, axis_top: Money, top
     }
 }
 
-/// A one point panel-coloured line along the top of each tall band.
+/// A one point panel-coloured line along the top of each tall band, in the colour at `strength`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one band's line: where it is, the chart it reads, the style and the day range"
+)]
 fn draw_band_lines(
     painter: &Painter,
     plot: Rect,
@@ -283,6 +339,8 @@ fn draw_band_lines(
     model: &Model,
     axis_top: Money,
     tops: &[Vec<Money>],
+    ranges: &[Range<usize>],
+    strength: f32,
 ) {
     let first_at = model.days.first().map_or(0, |day| day.at);
     let last_at = model.days.last().map_or(0, |day| day.at);
@@ -308,7 +366,7 @@ fn draw_band_lines(
         if bottom_y - top_y <= TALL_BAND {
             continue;
         }
-        for segment in &model.segments {
+        for segment in ranges {
             if segment.len() < 2 {
                 continue;
             }
@@ -327,7 +385,10 @@ fn draw_band_lines(
                     ))
                 })
                 .collect();
-            painter.add(Shape::line(points, Stroke::new(1.0, style.panel)));
+            painter.add(Shape::line(
+                points,
+                Stroke::new(1.0, style.panel.gamma_multiply(strength)),
+            ));
         }
     }
 }
@@ -359,6 +420,32 @@ fn draw_total(painter: &Painter, plot: Rect, style: &theme::Style, model: &Model
             })
             .collect();
         painter.add(Shape::line(points, Stroke::new(TOTAL_WIDTH, style.accent)));
+    }
+    for range in model.gaps() {
+        let before = model.days.get(range.start);
+        let after = range
+            .end
+            .checked_sub(1)
+            .and_then(|index| model.days.get(index));
+        let (Some(before), Some(after)) = (before, after) else {
+            continue;
+        };
+        let points = [
+            pos2(
+                x_of(before.at, first_at, last_at, plot),
+                y_of(before.total, axis_top, plot),
+            ),
+            pos2(
+                x_of(after.at, first_at, last_at, plot),
+                y_of(after.total, axis_top, plot),
+            ),
+        ];
+        painter.extend(Shape::dashed_line(
+            &points,
+            Stroke::new(GAP_LINE_WIDTH, style.accent),
+            GAP_DASH,
+            GAP_DASH_GAP,
+        ));
     }
 }
 
@@ -515,6 +602,10 @@ fn hover(
     model: &Model,
     axis_top: Money,
 ) {
+    if let Some((before, after)) = gap_at(model, plot, pointer) {
+        hover_gap(ui, painter, plot, pointer, style, sep, model, before, after);
+        return;
+    }
     let Some(day) = nearest(model, plot, pointer) else {
         return;
     };
@@ -570,6 +661,90 @@ fn hover(
         source: source.as_str(),
     };
     let (width, height) = receipt_size(ui, style, &receipt, lines.len());
+    hover_box(ui, x, pointer.y, width, height, |ui| {
+        notes::detailed_receipt(ui, style, &receipt);
+    });
+}
+
+/// The two records around the gap whose interior holds `pointer`: more than `HOVER_RADIUS` right
+/// of the record before and more than `HOVER_RADIUS` left of the record after.
+fn gap_at(model: &Model, plot: Rect, pointer: Pos2) -> Option<(usize, usize)> {
+    let first_at = model.days.first().map_or(0, |day| day.at);
+    let last_at = model.days.last().map_or(0, |day| day.at);
+    for range in model.gaps() {
+        let before = range.start;
+        let Some(after) = range.end.checked_sub(1) else {
+            continue;
+        };
+        let (Some(before_day), Some(after_day)) = (model.days.get(before), model.days.get(after))
+        else {
+            continue;
+        };
+        let left = x_of(before_day.at, first_at, last_at, plot) + HOVER_RADIUS;
+        let right = x_of(after_day.at, first_at, last_at, plot) - HOVER_RADIUS;
+        if pointer.x > left && pointer.x < right {
+            return Some((before, after));
+        }
+    }
+    None
+}
+
+/// The guide line and box of a pointer inside a gap between two records.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one hover in a gap: where it is, the chart it reads and the style it draws in"
+)]
+fn hover_gap(
+    ui: &Ui,
+    painter: &Painter,
+    plot: Rect,
+    pointer: Pos2,
+    style: &theme::Style,
+    sep: &Separators,
+    model: &Model,
+    before_index: usize,
+    after_index: usize,
+) {
+    let (Some(before), Some(after)) = (model.days.get(before_index), model.days.get(after_index))
+    else {
+        return;
+    };
+    let (Some(first_missing), Some(last_missing)) = (
+        day_of(before.at).checked_add(1),
+        day_of(after.at).checked_sub(1),
+    ) else {
+        return;
+    };
+    painter.vline(pointer.x, plot.y_range(), Stroke::new(1.0, style.tick));
+    let subtitle = format!(
+        "{} to {}",
+        day_title_of(first_missing),
+        day_title_of(last_missing)
+    );
+    let before_label = day_title(before.at);
+    let after_label = day_title(after.at);
+    let before_value = with_minus(fmt::isk(before.total, *sep));
+    let after_value = with_minus(fmt::isk(after.total, *sep));
+    let rows = [
+        (before_label.as_str(), before_value.as_str()),
+        (after_label.as_str(), after_value.as_str()),
+    ];
+    let source = "The dashed line is not a value";
+    let (width, height) = gap_box_size(ui, style, "No record", Some(&subtitle), &rows, source);
+    hover_box(ui, pointer.x, pointer.y, width, height, |ui| {
+        notes::list_with_subtitle(ui, style, "No record", Some(&subtitle), &rows, source);
+    });
+}
+
+/// Places a hover box beside `x`, at `pointer_y` and kept inside the window.
+fn hover_box(
+    ui: &Ui,
+    x: f32,
+    pointer_y: f32,
+    width: f32,
+    height: f32,
+    content: impl FnOnce(&mut Ui),
+) {
     let screen = ui.ctx().content_rect();
     let mut left = x + space::M;
     if left + width > screen.right() - WINDOW_MARGIN {
@@ -578,16 +753,59 @@ fn hover(
     left = left.max(screen.left() + WINDOW_MARGIN);
     let top_limit = screen.top() + WINDOW_MARGIN;
     let bottom_limit = (screen.bottom() - height - WINDOW_MARGIN).max(top_limit);
-    let top = (pointer.y - space::M).clamp(top_limit, bottom_limit);
+    let top = (pointer_y - space::M).clamp(top_limit, bottom_limit);
     Area::new(Id::new("net_worth_receipt"))
         .order(Order::Foreground)
         .fixed_pos(pos2(left, top))
         .interactable(false)
         .show(ui.ctx(), |ui| {
-            Frame::popup(ui.style())
-                .inner_margin(0.0)
-                .show(ui, |ui| notes::detailed_receipt(ui, style, &receipt));
+            Frame::popup(ui.style()).inner_margin(0.0).show(ui, content);
         });
+}
+
+/// The width and approximate height of a gap's hover box.
+fn gap_box_size(
+    ui: &Ui,
+    style: &theme::Style,
+    title_text: &str,
+    subtitle: Option<&str>,
+    lines: &[(&str, &str)],
+    source: &str,
+) -> (f32, f32) {
+    let small = text::SMALL.font();
+    let body = text::BODY.font();
+    let strong = text::Text {
+        semibold: true,
+        ..text::BODY
+    }
+    .font();
+    let width_of = |content: &str, font: FontId| -> f32 {
+        ui.painter()
+            .layout_no_wrap(content.to_owned(), font, style.text)
+            .size()
+            .x
+    };
+    let mut width = RECEIPT_MIN;
+    let title_width = width_of(title_text, strong);
+    width = width.max(title_width);
+    if let Some(subtitle) = subtitle {
+        width = width.max(title_width + space::S + width_of(subtitle, body));
+    }
+    for (label, value) in lines {
+        width =
+            width.max(width_of(label, small.clone()) + width_of(value, small.clone()) + space::L);
+    }
+    for line in source.split('\n') {
+        width = width.max(width_of(line, small.clone()));
+    }
+    let source_lines = source.split('\n').count().max(1);
+    let height = 2.0 * space::S
+        + TITLE_ROW
+        + space::S
+        + f32::from(u16::try_from(lines.len()).unwrap_or(u16::MAX)) * theme::height::RECEIPT_ROW
+        + space::XS
+        + f32::from(u16::try_from(source_lines).unwrap_or(u16::MAX)) * SOURCE_ROW;
+    (width + 2.0 * space::M + 2.0, height + 2.0 * space::S)
 }
 
 /// The width and approximate height of a receipt.
@@ -645,10 +863,15 @@ fn receipt_size(
 
 /// A moment's short day, such as `23 Nov`.
 fn day_title(at: i64) -> String {
-    let (year, month, day) = civil_from_days(day_of(at));
+    day_title_of(day_of(at))
+}
+
+/// A calendar day number as `23 Nov`.
+fn day_title_of(day: i64) -> String {
+    let (year, month, date) = civil_from_days(day);
     match month_name(month) {
-        "" => format!("{year:04}-{month:02}-{day:02}"),
-        name => format!("{day} {name}"),
+        "" => format!("{year:04}-{month:02}-{date:02}"),
+        name => format!("{date} {name}"),
     }
 }
 

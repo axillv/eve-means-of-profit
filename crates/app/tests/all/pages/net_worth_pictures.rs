@@ -258,8 +258,11 @@ fn seed_jeve(env: &Env) -> PathBuf {
     folder
 }
 
-fn seed_daily(store: &mut Store) {
+fn seed_daily(store: &mut Store, skip: impl Fn(usize) -> bool) {
     for day in 0..=LAST_DAY {
+        if skip(day) {
+            continue;
+        }
         let at = day_at(day);
         store
             .add_record(&Record {
@@ -335,6 +338,10 @@ fn save_settings(store: &mut Store) {
 }
 
 fn seed_store(env: &Env) {
+    seed_store_skipping(env, |_day| false);
+}
+
+fn seed_store_skipping(env: &Env, skip: impl Fn(usize) -> bool) {
     let mut store = Store::open(&env.data.join("user.sqlite"), NW_NOW)
         .expect("the store opens")
         .store;
@@ -349,7 +356,7 @@ fn seed_store(env: &Env) {
     store
         .set_plex(kessa_account, PLEX_UNITS, NW_FIRST)
         .expect("the PLEX count is written");
-    seed_daily(&mut store);
+    seed_daily(&mut store, skip);
     save_settings(&mut store);
 }
 
@@ -651,6 +658,42 @@ fn networth_hover_picture_names_the_parts_of_23_november() {
         "{tip:?}"
     );
     picture(&mut harness, "networth-hover");
+}
+
+#[test]
+fn networth_gaps_picture_joins_the_records_across_the_gaps() {
+    let env = env();
+    let jeve = seed_jeve(&env);
+    seed_store_skipping(&env, |day| {
+        (23..=45).contains(&day) || (71..=75).contains(&day)
+    });
+    let mut harness = pictures_start(&env, Some(jeve), login_characters(), vec2(1280.0, 720.0));
+    open_page(&mut harness, "Net worth chart");
+
+    let plot = harness
+        .query_all_by_label("Net worth chart")
+        .next()
+        .expect("the chart")
+        .rect();
+    let first = day_at(1);
+    let last = day_at(LAST_DAY);
+    let at = day_at(35);
+    let fraction = fraction(at - first, last - first);
+    let x = plot.min.x + plot.width() * fraction;
+    let tip = hover_at(&mut harness, pos2(x, plot.center().y));
+    for text in [
+        "No record",
+        "19 Oct to 10 Nov",
+        "18 Oct",
+        "7,279,248,567.02",
+        "11 Nov",
+        "7,920,532,643.62",
+        "The dashed line is not a value",
+    ] {
+        assert!(has_line(&tip, text), "missing {text:?} in {tip:?}");
+    }
+    assert!(!has_line(&tip, "Total"), "{tip:?}");
+    picture(&mut harness, "networth-gaps");
 }
 
 #[test]
