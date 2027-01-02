@@ -36,6 +36,7 @@ pub mod plans;
 pub mod price_history;
 pub mod reservations;
 pub mod settings;
+pub mod statements;
 pub mod stockpiles;
 pub mod structure_names;
 pub mod trade_routes;
