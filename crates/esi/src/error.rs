@@ -27,7 +27,7 @@ pub enum EsiError {
     LoginExpired,
     /// EVE's login server refused a request.
     Sso { status: u16, body: String },
-    /// EVE's login server failed.
+    /// EVE's server failed.
     Server(u16),
     /// A token or key from EVE failed a check.
     BadToken(&'static str),
@@ -109,7 +109,7 @@ impl fmt::Display for EsiError {
             Self::Sso { status, body } => {
                 write!(f, "EVE's login server answered {status}: {body}")
             }
-            Self::Server(status) => write!(f, "EVE's login server failed with status {status}"),
+            Self::Server(status) => write!(f, "EVE's server failed with status {status}"),
             Self::BadToken(check) => {
                 write!(f, "EVE sent a login token that failed the {check} check")
             }

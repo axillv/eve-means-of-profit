@@ -307,10 +307,7 @@ mod tests {
         let (result, _fake, _dir) = fetch(vec![reply(503, &[], "")]);
         let error = result.expect_err("server error");
         assert!(matches!(error, StructureError::Esi(EsiError::Server(503))));
-        assert_eq!(
-            error.to_string(),
-            "EVE's login server failed with status 503"
-        );
+        assert_eq!(error.to_string(), "EVE's server failed with status 503");
     }
 
     #[test]
